@@ -19,7 +19,10 @@ use codex_protocol::protocol::TurnTimingToolCallSource;
 use serde_json::Value;
 use serde_json::json;
 
-use super::dependency::{Inputs, handler_lifecycle_is_partial, handler_spans};
+use super::dependency::{
+    Inputs, Span, handler_lifecycle_is_partial, handler_spans, merge_spans as merged, ns,
+    request_inventory_complete, tool_inventory_complete,
+};
 
 mod critical_path;
 mod execution;
@@ -37,29 +40,25 @@ use scheduling::{
 const SCHEMA_VERSION: u16 = 1;
 const MAX_REASONS: usize = 16;
 
-type Span = (u64, u64);
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MetricStatus {
+    Available,
+    Partial,
+    Unavailable,
+    RequiresMatchedComparison,
+    RequiresChildCapture,
+}
 
-fn ns(ms: Option<u64>) -> Option<u64> {
-    ms?.checked_mul(1_000_000)
+impl MetricStatus {
+    fn for_coverage(complete: bool) -> Self {
+        if complete { Self::Available } else { Self::Partial }
+    }
 }
 
 fn span(start: Option<u64>, end: Option<u64>) -> Option<Span> {
     let (start, end) = (start?, end?);
     (start <= end).then_some((start, end))
-}
-
-/// Sorted, disjoint, nonempty spans.
-fn merged(mut spans: Vec<Span>) -> Vec<Span> {
-    spans.retain(|(start, end)| start < end);
-    spans.sort_unstable();
-    let mut out: Vec<Span> = Vec::with_capacity(spans.len());
-    for (start, end) in spans {
-        match out.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => out.push((start, end)),
-        }
-    }
-    out
 }
 
 fn length(spans: &[Span]) -> u64 {
@@ -103,8 +102,8 @@ fn summary(spans: &[Span]) -> Value {
     })
 }
 
-fn status(gaps: &BTreeSet<&'static str>) -> &'static str {
-    if gaps.is_empty() { "available" } else { "partial" }
+fn status(gaps: &BTreeSet<&'static str>) -> MetricStatus {
+    MetricStatus::for_coverage(gaps.is_empty())
 }
 
 fn reasons(gaps: &BTreeSet<&'static str>) -> Vec<&'static str> {
@@ -112,7 +111,7 @@ fn reasons(gaps: &BTreeSet<&'static str>) -> Vec<&'static str> {
 }
 
 fn unavailable(reason: &str) -> Value {
-    json!({"status": "unavailable", "reason": reason})
+    json!({"status": MetricStatus::Unavailable, "reason": reason})
 }
 
 struct ToolOperation<'a> {
@@ -308,32 +307,13 @@ fn share(numerator: u64, exclusive: u64, duration: u64, valid: bool) -> Value {
         return unavailable("zero_turn_duration");
     }
     json!({
-        "status": "available",
+        "status": MetricStatus::Available,
         "ratio": ratio(numerator, duration),
         "numeratorNs": numerator,
         "denominatorNs": duration,
         "exclusiveOnlyRatio": ratio(exclusive, duration),
         "exclusiveOnlyNs": exclusive,
     })
-}
-
-fn request_inventory_complete(timing: &TurnTiming) -> bool {
-    let generations = timing
-        .model_requests
-        .iter()
-        .map(|request| request.generation_index)
-        .collect::<BTreeSet<_>>();
-    timing.model_request_history_truncated == Some(false)
-        && generations
-            .into_iter()
-            .eq(0..timing.counters.logical_generation_count)
-        && timing.counters.saturation_count == 0
-}
-
-fn tool_inventory_complete(timing: &TurnTiming) -> bool {
-    timing.tool_closure.has_complete_coverage()
-        && timing.tool_call_timing_overflow == 0
-        && timing.tool_calls.len() == timing.tool_closure.accepted_count as usize
 }
 
 /// Builds `performanceObservations.wallClockProfile` for a terminal record.
@@ -349,10 +329,13 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Value {
     });
     let inputs = Inputs::new(timing);
     let mut ops = Operations::collect(timing, duration, &inputs);
-    if !request_inventory_complete(timing) {
+    let generations = timing.model_requests.iter().map(|request| request.generation_index).collect::<BTreeSet<_>>();
+    let requests_complete = request_inventory_complete(timing, generations.into_iter());
+    let tools_complete = tool_inventory_complete(timing);
+    if !requests_complete {
         ops.gaps.insert("incomplete_request_inventory");
     }
-    if !tool_inventory_complete(timing) {
+    if !tools_complete {
         ops.gaps.insert("incomplete_tool_inventory");
     }
     let parents = ops
@@ -365,7 +348,7 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Value {
     let (utilization, work_span, amplification) = critical_share(&path, duration);
     let (efficiency, effective, overlap, opportunity, serialization) =
         concurrency_metrics(&ops, timing, duration);
-    let (first, last, post) = material_progress(timing, duration);
+    let (first, last, post) = material_progress(timing, duration, tools_complete);
     let valid = timing.profile_valid;
     let unions = &timing.unions;
     json!({
@@ -378,8 +361,8 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Value {
             "profileValid": valid,
             "activityTimelineExact": exact,
             "dependencyGraphComplete": path.is_ok(),
-            "requestInventoryComplete": request_inventory_complete(timing),
-            "toolInventoryComplete": tool_inventory_complete(timing),
+            "requestInventoryComplete": requests_complete,
+            "toolInventoryComplete": tools_complete,
             "blockingEvidenceRecorded": timeline.is_some_and(|timeline| timeline.blocking.is_some()),
             "operationGaps": reasons(&ops.gaps),
             "resolution": "operation endpoints are millisecond offsets; timeline and graph spans are nanoseconds",
@@ -410,7 +393,7 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Value {
             "recoveryLatencyAmplification": recovery_amplification(&ops, timing, &path, duration),
             "delegationBreakEvenLatency": delegation(&ops, timing, &inputs),
             "endToEndSpeedupEfficiency": {
-                "status": "requires_matched_comparison",
+                "status": MetricStatus::RequiresMatchedComparison,
                 "inputs": ["turnDurationNs", "metrics.wallClockRegressionAttribution.components",
                     "metrics.inclusiveExecutionLatency.classes"],
             },

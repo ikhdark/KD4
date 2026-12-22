@@ -26,6 +26,9 @@ pub struct ThreadArchiveResponse {}
 #[ts(export_to = "v2/")]
 pub struct ThreadDeleteParams {
     pub thread_id: String,
+    /// Require the thread and every descendant to still be archived at deletion.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived_only: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -313,12 +316,17 @@ pub struct ThreadBackgroundTerminalsTerminateResponse {
 /// Deprecated: `thread/rollback`.
 pub struct ThreadRollbackParams {
     pub thread_id: String,
-    /// The number of turns to drop from the end of the thread. Must be >= 1.
+    /// The number of instruction turns to drop from the end of the thread. Must be >= 1.
     ///
     /// This only modifies the thread's history and does not revert local file changes
     /// that have been made by the agent. Clients are responsible for reverting these changes.
     #[schemars(range(min = 1))]
     pub num_turns: u32,
+    /// If supplied, the oldest instruction turn being removed must have this ID.
+    /// Standalone compactions do not count; committed input and mailbox turns do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected_turn_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

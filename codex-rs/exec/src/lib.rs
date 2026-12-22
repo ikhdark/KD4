@@ -19,7 +19,6 @@ mod thread_lifecycle;
 
 pub use cli::Cli;
 pub use cli::Command;
-pub use cli::ReviewArgs;
 use codex_arg0::Arg0DispatchPaths;
 use codex_cloud_config::cloud_config_bundle_loader_for_storage;
 use codex_config::CloudConfigBundleLoader;
@@ -177,9 +176,6 @@ fn exec_stderr_env_filter() -> EnvFilter {
 }
 
 pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result<()> {
-    if matches!(cli.command, Some(ExecCommand::Review(_))) {
-        anyhow::bail!("review requests are not available through the app-server protocol");
-    }
     if let Some(ExecCommand::Resume(args)) = cli.command.as_ref() {
         anyhow::ensure!(
             args.last || args.session_id.is_some(),
@@ -307,7 +303,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
 
     let overrides = ConfigOverrides {
         model: model_cli_arg,
-        review_model: None,
         // Default to never ask for approvals in headless mode.
         approval_policy: None,
         headless_approval_policy: Some(AskForApproval::Never),

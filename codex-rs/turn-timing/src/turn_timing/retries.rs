@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use codex_protocol::protocol::TurnTimingAttemptKind;
 
+use super::labels::RetryPhase;
 use super::{TurnTimingState, TurnTimingStateInner};
 
 static NEXT_DECISION_ID: AtomicU64 = AtomicU64::new(1);
@@ -85,7 +86,7 @@ pub struct RetryDecision {
     schema_version: u16,
     clock_id: &'static str,
     decision_id: u64,
-    phase: &'static str,
+    phase: RetryPhase,
     trigger: RetryTrigger,
     http_status: Option<u16>,
     stream_failure: Option<RetryStreamFailure>,
@@ -183,7 +184,7 @@ impl RetryDecisionLedger {
             schema_version: 2,
             clock_id: plan.clock_id,
             decision_id: NEXT_DECISION_ID.fetch_add(1, Ordering::Relaxed),
-            phase: "planned",
+            phase: RetryPhase::Planned,
             trigger: plan.trigger,
             http_status: plan.http_status,
             stream_failure: plan.stream_failure,
@@ -239,9 +240,9 @@ impl RetryDecisionLedger {
         }) {
             decision.executed_sampling_request_id = Some(execution.sampling_request_id.to_owned());
             decision.executed_physical_attempt_id = Some(execution.physical_attempt_id.to_owned());
-            "executed"
+            RetryPhase::Executed
         } else {
-            "not_executed"
+            RetryPhase::NotExecuted
         };
         if emit {
             decision.emit();
@@ -346,9 +347,7 @@ impl TurnTimingState {
             |state| {
                 let source = source?;
                 let request = state.model_requests.last()?;
-                (Some(request.generation_index) == state.current_generation_index
-                    && request.sampling_request_id.as_deref() == Some(source.sampling_request_id.as_str())
-                    && request.dispatched_attempt_ids.contains(&source.physical_attempt_id))
+                request.is_retry_source(state.current_generation_index, source)
                 .then(|| RetrySource {
                     sampling_request_id: source.sampling_request_id.clone(),
                     physical_attempt_id: source.physical_attempt_id.clone(),
@@ -399,7 +398,7 @@ impl TurnTimingState {
             self.observe_runtime_queued("recovery_retry_decision", &decision.decision_id.to_string(),
                 serde_json::json!({
                     "decision_id":decision.decision_id, "generation_index":decision.generation_index,
-                    "owner_at_ns":decision.started_ns, "phase":decision.phase,
+                    "owner_at_ns":decision.started_ns, "phase":decision.phase.as_str(),
                     "source_sampling_request_id":decision.source_sampling_request_id,
                     "source_physical_attempt_id":decision.source_physical_attempt_id,
                     "trigger":decision.trigger, "http_status":decision.http_status,

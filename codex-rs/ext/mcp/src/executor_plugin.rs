@@ -332,6 +332,9 @@ impl McpServerContributor<Config> for SelectedExecutorPluginMcpContributor {
             plugins.sort_unstable_by_key(|(selection_order, _)| *selection_order);
             let mut contributions = Vec::new();
             for (selection_order, plugin) in plugins {
+                if plugin.servers.is_empty() && plugin.connector_ids.is_empty() {
+                    continue;
+                }
                 let mut servers = plugin.servers.into_iter().collect::<HashMap<_, _>>();
                 context
                     .config()
@@ -347,7 +350,6 @@ impl McpServerContributor<Config> for SelectedExecutorPluginMcpContributor {
                         config: Box::new(config),
                     }
                 }));
-                // Keep the package visible even when it contributes only skills.
                 contributions.push(McpServerContribution::SelectedPluginPackage {
                     plugin_id: plugin.plugin_id,
                     plugin_display_name: plugin.plugin_display_name,

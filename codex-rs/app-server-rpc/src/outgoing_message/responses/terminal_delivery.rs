@@ -25,6 +25,25 @@ use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 /// log otherwise holds nothing about a request after its receipt.
 const SLOW_REQUEST: std::time::Duration = std::time::Duration::from_secs(1);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponseAdmission {
+    Enqueued,
+    Closed,
+    Timeout,
+    Cancelled,
+}
+
+impl ResponseAdmission {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Enqueued => "enqueued",
+            Self::Closed => "closed",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
 impl ThreadScopedOutgoingMessageSender {
     /// Bound the terminal acknowledgement even when pause persistence failed.
     pub async fn send_error_before(
@@ -252,16 +271,16 @@ impl OutgoingMessageSender {
             }
             message => message,
         };
-        let message_kind = if let OutgoingMessage::Error(error) = &message {
+        let is_error = if let OutgoingMessage::Error(error) = &message {
             if let Some(context) = request_context.as_ref() {
                 let reason: String = error.error.message.chars().take(200).collect();
                 tracing::info!(target: "codex_request_outcome", parent: &context.span,
                     outcome = "error", code = error.error.code, elapsed_ms = context.elapsed_ms(), %reason,
                     "app-server request settled");
             }
-            "error"
+            true
         } else {
-            "response"
+            false
         };
         let request_span = request_context.as_ref().map(RequestContext::span);
         if let Some(span) = request_span.as_ref() {
@@ -285,30 +304,30 @@ impl OutgoingMessageSender {
         };
         let send = async {
             if tokio::time::Instant::now() >= enqueue_deadline {
-                return Err(ResponseEnqueueDeadlineExpired);
+                return ResponseAdmission::Timeout;
             }
             let Ok(permit) = self.sender.reserve().await else {
-                return Ok(Some(false));
+                return ResponseAdmission::Closed;
             };
             let active = self.active_connections.lock().await;
             if !route.is_current(active.get(&connection_id)) || self.delivery_shutdown.is_cancelled() {
-                return Ok(None);
+                return ResponseAdmission::Cancelled;
             }
             // Tokio can poll a ready inner future after expiry. Recheck at
             // the queue commit, even when there is no caller-provided deadline.
             if tokio::time::Instant::now() >= enqueue_deadline {
-                return Err(ResponseEnqueueDeadlineExpired);
+                return ResponseAdmission::Timeout;
             }
             permit.send(envelope);
-            Ok(Some(true))
+            ResponseAdmission::Enqueued
         };
         let send = async {
             tokio::select! {
                 biased;
-                _ = route.failed.cancelled() => Ok(None),
-                _ = self.delivery_shutdown.cancelled() => Ok(None),
+                _ = route.failed.cancelled() => ResponseAdmission::Cancelled,
+                _ = self.delivery_shutdown.cancelled() => ResponseAdmission::Cancelled,
                 result = tokio::time::timeout_at(enqueue_deadline, send) => {
-                    result.unwrap_or(Err(ResponseEnqueueDeadlineExpired))
+                    result.unwrap_or(ResponseAdmission::Timeout)
                 }
             }
         };
@@ -318,22 +337,14 @@ impl OutgoingMessageSender {
             send.await
         };
         if let Some(span) = request_span.as_ref() {
-            span.record(
-                "app_server.delivery_outcome",
-                match send_result {
-                    Ok(Some(true)) => "enqueued",
-                    Ok(Some(false)) => "closed",
-                    Err(_) => "timeout",
-                    Ok(None) => "cancelled",
-                },
-            );
+            span.record("app_server.delivery_outcome", send_result.as_str());
         }
 
-        let enqueued = matches!(send_result, Ok(Some(true)));
-        if matches!(send_result, Ok(Some(false)) | Err(_)) {
+        let enqueued = send_result == ResponseAdmission::Enqueued;
+        if matches!(send_result, ResponseAdmission::Closed | ResponseAdmission::Timeout) {
             self.fail_captured_delivery(connection_id, &route).await;
         }
-        if message_kind == "response"
+        if !is_error
             && let Some(context) = request_context.as_ref()
             && context.received.elapsed() >= SLOW_REQUEST
         {
@@ -343,11 +354,18 @@ impl OutgoingMessageSender {
         }
         // Keep the exact claim through either admission or route failure.
         delivery.finish();
+        let message_kind = if is_error { "error" } else { "response" };
         match send_result {
-            Ok(Some(false)) => warn!(target: "codex_app_server_rpc::outgoing_message", ?connection_id, "output lane closed while enqueueing {message_kind}"),
-            Err(_) => warn!(target: "codex_app_server_rpc::outgoing_message", ?connection_id, "timed out enqueueing {message_kind}"),
-            _ => {}
+            ResponseAdmission::Enqueued => Ok(true),
+            ResponseAdmission::Cancelled => Ok(false),
+            ResponseAdmission::Closed => {
+                warn!(target: "codex_app_server_rpc::outgoing_message", ?connection_id, "output lane closed while enqueueing {message_kind}");
+                Ok(false)
+            }
+            ResponseAdmission::Timeout => {
+                warn!(target: "codex_app_server_rpc::outgoing_message", ?connection_id, "timed out enqueueing {message_kind}");
+                Err(ResponseEnqueueDeadlineExpired)
+            }
         }
-        send_result.map(|result| result == Some(true))
     }
 }

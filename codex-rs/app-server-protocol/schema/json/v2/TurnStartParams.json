@@ -54,10 +54,6 @@
                 },
                 "sandbox_approval": {
                   "type": "boolean"
-                },
-                "skill_approval": {
-                  "default": false,
-                  "type": "boolean"
                 }
               },
               "required": [
@@ -290,30 +286,6 @@
             },
             "type": {
               "enum": [
-                "skill"
-              ],
-              "title": "SkillUserInputType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "name",
-            "path",
-            "type"
-          ],
-          "title": "SkillUserInput",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "name": {
-              "type": "string"
-            },
-            "path": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
                 "mention"
               ],
               "title": "MentionUserInputType",
@@ -369,6 +341,12 @@
         }
       ],
       "description": "Override the approval policy for this turn and subsequent turns."
+    },
+    "approvalsReviewer": {
+      "enum": [
+        "user",
+        null
+      ]
     },
     "clientUserMessageId": {
       "description": "Retry identity scoped to this thread. While the receipt is retained, retrying the same request returns the original turn without starting another. Reusing the ID with different contents is rejected.",
@@ -566,6 +544,20 @@
             "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
           }
         }
+      ]
+    },
+    "sandbox": {
+      "enum": [
+        "danger-full-access",
+        null
+      ]
+    },
+    "sandboxPolicy": {
+      "enum": [
+        {
+          "type": "dangerFullAccess"
+        },
+        null
       ]
     },
     "serviceTier": {

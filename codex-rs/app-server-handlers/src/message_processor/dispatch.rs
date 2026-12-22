@@ -398,12 +398,6 @@ impl MessageProcessor {
                         .conversation_summary(params)
                         .await
                         .map(|response| Some(response.into())),
-                    ClientRequest::SkillsList { params, .. } => {
-                        self.catalog_processor.skills_list(params).await
-                    }
-                    ClientRequest::SkillsExtraRootsSet { params, .. } => {
-                        self.catalog_processor.skills_extra_roots_set(params).await
-                    }
                     ClientRequest::HooksList { params, .. } => self
                         .catalog_processor
                         .hooks_list(params, mobile_observation_id.as_deref())
@@ -425,9 +419,6 @@ impl MessageProcessor {
                     }
                     ClientRequest::PluginRead { params, .. } => {
                         self.plugin_processor.plugin_read(params).await
-                    }
-                    ClientRequest::PluginSkillRead { params, .. } => {
-                        self.plugin_processor.plugin_skill_read(params).await
                     }
                     ClientRequest::PluginShareSave { params, .. } => {
                         self.plugin_processor.plugin_share_save(params).await
@@ -454,9 +445,6 @@ impl MessageProcessor {
                         .apps_installed(params)
                         .await
                         .map(|response| Some(response.into())),
-                    ClientRequest::SkillsConfigWrite { params, .. } => {
-                        self.catalog_processor.skills_config_write(params).await
-                    }
                     ClientRequest::PluginInstall { params, .. } => {
                         self.plugin_processor.plugin_install(params).await
                     }
@@ -532,9 +520,6 @@ impl MessageProcessor {
                         .turn_interrupt(&request_id, params, &self.thread_queue_processor)
                         .await
                         .map(|response| response.map(Into::into)),
-                    ClientRequest::BugCreate { params, .. } => {
-                        self.turn_processor.bug_create(params).await
-                    }
                     ClientRequest::McpServerRefresh { .. } => {
                         self.mcp_processor.mcp_server_refresh().await
                     }
@@ -649,9 +634,6 @@ impl MessageProcessor {
                         self.process_exec_processor
                             .process_resize_pty(request_id.clone(), params)
                             .await
-                    }
-                    ClientRequest::FeedbackUpload { params, .. } => {
-                        self.feedback_processor.feedback_upload(params).await
                     }
                 };
 

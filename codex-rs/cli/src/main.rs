@@ -11,8 +11,6 @@ use codex_cli::run_login_with_chatgpt;
 use codex_cli::run_login_with_device_code;
 use codex_cli::run_logout;
 use codex_exec::Cli as ExecCli;
-use codex_exec::Command as ExecCommand;
-use codex_exec::ReviewArgs;
 use codex_execpolicy::ExecPolicyCheckCommand;
 
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -155,10 +153,6 @@ enum Subcommand {
     /// Run Codex non-interactively.
     Exec(ExecCli),
 
-    /// Unavailable: review is not supported by the exec app-server protocol.
-    #[command(hide = true)]
-    Review(ReviewCommand),
-
     /// Manage login.
     Login(LoginCommand),
 
@@ -253,7 +247,6 @@ impl Subcommand {
     fn routing_policy(&self) -> SubcommandRoutingPolicy {
         match self {
             Self::Exec(_) => SubcommandRoutingPolicy::new("exec", true, true),
-            Self::Review(_) => SubcommandRoutingPolicy::new("review", true, true),
             Self::Login(_) => SubcommandRoutingPolicy::new("login", false, false),
             Self::Logout(_) => SubcommandRoutingPolicy::new("logout", false, false),
             Self::Mcp(_) => SubcommandRoutingPolicy::new("mcp", true, false),
@@ -296,16 +289,6 @@ impl Subcommand {
             }
         }
     }
-}
-
-#[derive(Debug, Parser)]
-struct ReviewCommand {
-    /// Error out when config.toml contains fields that are not recognized by this version of Codex.
-    #[arg(long = "strict-config", default_value_t = false)]
-    strict_config: bool,
-
-    #[clap(flatten)]
-    args: ReviewArgs,
 }
 
 #[derive(Debug, Parser)]
@@ -424,20 +407,6 @@ async fn cli_main(
         Some(Subcommand::Exec(mut exec_cli)) => {
             inherit_exec_root_options(&mut exec_cli, &root)?;
             exec_cli.strict_config |= root_strict_config;
-            prepend_config_flags(
-                &mut exec_cli.config_overrides,
-                root_config_overrides.clone(),
-            );
-            codex_exec::run_main(exec_cli, arg0_paths.clone()).await?;
-        }
-        Some(Subcommand::Review(ReviewCommand {
-            strict_config,
-            args: review_args,
-        })) => {
-            let mut exec_cli = ExecCli::try_parse_from(["codex", "exec"])?;
-            exec_cli.shared.inherit_exec_root_options(&root.shared);
-            exec_cli.command = Some(ExecCommand::Review(review_args));
-            exec_cli.strict_config = strict_config || root_strict_config;
             prepend_config_flags(
                 &mut exec_cli.config_overrides,
                 root_config_overrides.clone(),

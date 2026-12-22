@@ -9,12 +9,7 @@ use codex_tool_artifacts::source::ranges;
 use codex_tool_artifacts::source::structure;
 use structure::FileSelector;
 
-#[derive(Clone, Copy, Deserialize, PartialEq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ReadIntent {
-    Browse,
-    Exact,
-}
+pub(super) use codex_protocol::artifact::ReadIntent;
 
 #[derive(Deserialize)]
 #[serde(try_from = "RawReadFileArgs")]
@@ -55,6 +50,14 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
         // Don't pass the entire transcript to Windows or guess the first match.
         if raw.revision.is_none() && raw.path.contains(['\r', '\n']) {
             return Err("read_file requires one path, not newline-delimited output. Select the exact file from the existing results or pass distinct paths to read_files.".into());
+        }
+        if raw.intent == Some(ReadIntent::Confined)
+            && (raw.revision.is_some() || raw.encoding.is_some() || raw.if_file_revision.is_some()
+                || raw.path.contains(':') || raw.path.trim().is_empty()
+                || std::path::Path::new(&raw.path).components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_))))
+        {
+            return Err("confined reads require a cwd-relative file snapshot without parent segments".into());
         }
         // Dispatch consumes this flag before replay lookup/storage; the handler
         // always reads the selected filesystem when it is actually invoked.
@@ -105,7 +108,11 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
         }
         Ok(Self {
             path: raw.path,
-            intent: if raw.force_fresh { Some(ReadIntent::Exact) } else { raw.intent },
+            intent: if raw.force_fresh && raw.intent != Some(ReadIntent::Confined) {
+                Some(ReadIntent::Exact)
+            } else {
+                raw.intent
+            },
             revision: raw.revision,
             if_source_hash,
             if_file_revision: raw.if_file_revision,
@@ -201,7 +208,8 @@ pub(crate) fn canonical_read_file_arguments(arguments: &str) -> Option<serde_jso
     let args = parse_arguments::<ReadFileArgs>(arguments).ok()?;
     // Mutable revisions must resolve again; workspace replay guards cannot
     // establish Git ref/object identity (nor may they credit current source).
-    if args.path == crate::session::resume_inventory::LOCATOR
+    // A replay guard cannot prove a fresh no-follow open.
+    if args.confined() || args.path == crate::session::resume_inventory::LOCATOR
         || args.path == crate::turn_diff_tracker::TURN_DIFF_LOCATOR || args.revision.is_some() || args.if_file_revision.is_some() || args.encoding.is_some() {
         return None;
     }
@@ -227,9 +235,13 @@ pub(crate) fn canonical_read_file_arguments(arguments: &str) -> Option<serde_jso
 }
 
 impl ReadFileArgs {
+    pub(super) fn confined(&self) -> bool {
+        self.intent == Some(ReadIntent::Confined)
+    }
+
     pub(super) fn browses_rust_module(&self) -> bool {
         self.path.ends_with(".rs")
-            && self.intent != Some(ReadIntent::Exact)
+            && ReadIntent::permits_module_lookup(self.intent)
             && self.revision.is_none() && self.if_source_hash.is_none()
             && self.encoding.is_none() && self.if_file_revision.is_none()
             && self.selectors.as_ref().map_or(self.intent == Some(ReadIntent::Browse), |selectors| {

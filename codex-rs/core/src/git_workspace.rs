@@ -13,7 +13,7 @@ use codex_otel::MetricsClient;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use tokio::sync::Mutex;
-use tracing::warn;
+use crate::project_discovery::{DiscoveryConsumer, DiscoveryOutcome};
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::file_dependency::DependencyState;
 use crate::file_dependency::file_dependency_state;
@@ -325,15 +325,15 @@ async fn matching_checkout_root(
     metrics: Option<&MetricsClient>,
 ) -> Option<AbsolutePathBuf> {
     let Some(discovery) = project_discovery else {
-        record_project_discovery_reuse(metrics, "git", "miss", "context_unavailable");
+        DiscoveryConsumer::Git.record(metrics, DiscoveryOutcome::ContextUnavailable);
         return None;
     };
     if !discovery.matches_cwd(cwd) {
-        record_project_discovery_reuse(metrics, "git", "miss", "cwd_mismatch");
+        DiscoveryConsumer::Git.record(metrics, DiscoveryOutcome::CwdMismatch);
         return None;
     }
     let Some(checkout_root) = discovery.git_checkout_root() else {
-        record_project_discovery_reuse(metrics, "git", "miss", "checkout_root_unavailable");
+        DiscoveryConsumer::Git.record(metrics, DiscoveryOutcome::CheckoutRootUnavailable);
         return None;
     };
     if !cwd.as_path().starts_with(checkout_root.as_path()) {
@@ -350,40 +350,22 @@ async fn matching_checkout_root(
         {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             _ => {
-                record_project_discovery_reuse(
-                    metrics,
-                    "git",
-                    "miss",
-                    "nearer_marker_or_unavailable",
-                );
+                DiscoveryConsumer::Git.record(metrics, DiscoveryOutcome::NearerMarkerOrUnavailable);
                 return None;
             }
         }
     }
     let marker = PathUri::from_abs_path(&checkout_root.join(".git"));
     let Ok(metadata) = fs.get_metadata(&marker, /*sandbox*/ None).await else {
-        record_project_discovery_reuse(metrics, "git", "miss", "git_marker_unavailable");
+        DiscoveryConsumer::Git.record(metrics, DiscoveryOutcome::GitMarkerUnavailable);
         return None;
     };
     if metadata.is_directory || metadata.is_file {
-        record_project_discovery_reuse(metrics, "git", "hit", "matched");
+        DiscoveryConsumer::Git.record(metrics, DiscoveryOutcome::Matched);
         Some(checkout_root.clone())
     } else {
-        record_project_discovery_reuse(metrics, "git", "miss", "git_marker_invalid");
+        DiscoveryConsumer::Git.record(metrics, DiscoveryOutcome::GitMarkerInvalid);
         None
-    }
-}
-
-fn record_project_discovery_reuse(
-    metrics: Option<&MetricsClient>,
-    consumer: &'static str,
-    result: &'static str,
-    reason: &'static str,
-) {
-    if let Err(err) = crate::project_discovery::record_project_discovery_reuse(
-        metrics, consumer, result, reason,
-    ) {
-        warn!("project discovery reuse metric failed: {err}");
     }
 }
 

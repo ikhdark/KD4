@@ -45,7 +45,6 @@ fn serialized_request_queue_overloaded() -> JSONRPCErrorError {
 fn request_retains_settlement(request: &ClientRequest) -> bool {
     matches!(request,
             ClientRequest::ConfigValueWrite { .. } | ClientRequest::ConfigBatchWrite { .. }
-            | ClientRequest::SkillsExtraRootsSet { .. } | ClientRequest::SkillsConfigWrite { .. }
             | ClientRequest::PluginInstall { .. } | ClientRequest::PluginUninstall { .. }
             | ClientRequest::PluginShareSave { .. }
             | ClientRequest::PluginShareCheckout { .. } | ClientRequest::PluginShareDelete { .. }

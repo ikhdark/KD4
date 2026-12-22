@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use codex_analytics::SkillInvocation;
 use codex_async_utils::OrCancelExt;
 use codex_protocol::ResponseItemId;
 use codex_protocol::error::CodexErr;
@@ -81,7 +80,6 @@ pub(super) fn run_sampling_request<'a>(
     responses_metadata: &'a CodexResponsesMetadata,
     world_state: &'a mut Arc<WorldState>,
     prepare_input: impl std::future::Future<Output = CodexResult<PreparedPromptInput>> + 'a,
-    selected_skill_invocations: &'a [SkillInvocation],
     prebuilt_router: &'a mut Option<Arc<ToolRouter>>,
     base_instructions: &'a BaseInstructions,
     preparation_timing_guard: &'a mut Option<TurnTimingGuard>,
@@ -124,7 +122,6 @@ pub(super) fn run_sampling_request<'a>(
                 built_tools(
                     sess.as_ref(),
                     &step_context,
-                    selected_skill_invocations,
                     &cancellation_token,
                 )
                 .await?
@@ -133,7 +130,6 @@ pub(super) fn run_sampling_request<'a>(
                 built_tools(
                     sess.as_ref(),
                     &step_context,
-                    selected_skill_invocations,
                     &cancellation_token,
                 )
                 .await?
@@ -441,7 +437,6 @@ pub(super) fn run_sampling_request<'a>(
                     router = built_tools(
                         sess.as_ref(),
                         &step_context,
-                        selected_skill_invocations,
                         &cancellation_token,
                     )
                     .await?;

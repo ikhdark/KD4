@@ -121,7 +121,7 @@ fn build_rollout_turn_window<'a>(
             {
                 message_sources.insert(location, &completion.item);
             }
-            if matches!(event, EventMsg::ThreadRolledBack(_)) {
+            if matches!(event, EventMsg::ThreadRolledBack(rollback) if rollback.num_turns != 0) {
                 message_sources.retain(|location, _| location.turn < builder.turns.len());
             }
         }
@@ -145,7 +145,15 @@ fn build_rollout_turn_window<'a>(
                 let (user, agent) = super::turn_summary_item_indices(&turn.items, |item| item);
                 turn.items = user.into_iter().chain(agent).map(|item| {
                     let source = message_sources[&ItemLocation { turn: position, item }];
-                    ThreadItem::from((*source).clone())
+                    let mut hydrated = ThreadItem::from((*source).clone());
+                    if let (
+                        ThreadItem::UserMessage { is_turn_start, .. },
+                        ThreadItem::UserMessage { is_turn_start: marker, .. },
+                    ) = (&mut hydrated, &turn.items[item])
+                    {
+                        *is_turn_start = *marker;
+                    }
+                    hydrated
                 }).collect();
             }
         }

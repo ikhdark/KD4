@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use crate::FunctionCallError;
+use crate::session::turn_execution::SamplingToolOutcomeKind;
 use crate::tools::context::boxed_tool_output;
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::TerminalInteractionEvent;
+use codex_protocol::protocol::Event;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_protocol::tool_failure::ToolOperationHandle;
@@ -55,7 +55,7 @@ pub(super) fn completed_process_output(
     let mut retained_signal = result.as_object_mut()
         .and_then(|result| result.remove("_sampling_request_signal"))
         .or_else(|| (success == Some(false)).then(|| serde_json::json!({
-            "outcome": "failure",
+            "outcome": SamplingToolOutcomeKind::Failure.as_str(),
             "failure": {"fingerprint": "unified_exec.completed_process_recovery"}
         })));
     // Recovery can settle an outstanding launch by process ID. It must
@@ -100,21 +100,22 @@ pub(super) fn durable_evidence_note(cause: &str) -> String {
 /// Transfer the original publication, not the input operation. Dropping this
 /// waiter cannot interrupt an accepted rollout write or replay stdin. The
 /// session's commit barrier retains publication ahead of turn terminalization.
-pub(super) async fn publish_failure_interaction(
+pub(super) async fn publish_interaction(
     session: &Arc<crate::session::Session>,
-    turn: &Arc<crate::session::turn_context::TurnContext>,
-    bound: tokio::time::Instant,
-    interaction: TerminalInteractionEvent,
+    bound: Option<tokio::time::Instant>,
+    interaction: Event,
 ) -> bool {
+    let Some(bound) = bound else {
+        return session.send_event_raw_confirmed(interaction).await;
+    };
     let commit = session.retain_tool_dispatch_commit();
     let tasks = session.terminal_tasks.clone();
     let session = Arc::clone(session);
-    let turn = Arc::clone(turn);
     let publication = tasks.spawn(async move {
         let _commit = commit;
-        session.send_event(&turn, EventMsg::TerminalInteraction(interaction)).await;
+        session.send_event_raw_confirmed(interaction).await
     });
-    matches!(tokio::time::timeout_at(bound, publication).await, Ok(Ok(())))
+    matches!(tokio::time::timeout_at(bound, publication).await, Ok(Ok(true)))
 }
 
 pub(super) fn unconfirmed_interaction_publication() -> &'static str {
@@ -143,7 +144,7 @@ pub(super) async fn stdin_failure(
         Ok(None) => crate::tools::command_output_artifact::RawOutputArtifact::output_reference(None),
         Err(_) => {
             let mut reference = crate::tools::command_output_artifact::RawOutputArtifact::output_reference(None);
-            reference["retrieval_availability"] = "unknown".into();
+            reference["retrieval_availability"] = codex_tool_artifacts::RetrievalAvailability::Unknown.as_str().into();
             reference["observation_error"] = "process capture metadata was not observed before nested handback".into();
             reference
         }

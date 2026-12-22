@@ -15,6 +15,7 @@ use codex_code_mode_protocol::host::DelegateRequestId;
 use codex_code_mode_protocol::host::DelegateResponse;
 use codex_code_mode_protocol::host::HostToClient;
 use codex_code_mode_protocol::host::RequestId;
+use codex_code_mode_protocol::host::RequestKind;
 use codex_code_mode_protocol::host::SessionId;
 use codex_code_mode_protocol::host::WireCellId;
 use codex_code_mode_protocol::host::WireWaitRequest;
@@ -66,10 +67,14 @@ pub(in crate::remote_session::connection) enum DriverCommand {
 
 impl DriverCommand {
     pub(in crate::remote_session::connection) fn is_destructive_control(&self) -> bool {
-        match self {
-            Self::Terminate { .. } | Self::ShutdownSession { .. } => true,
-            Self::OpenSession { .. } | Self::Execute { .. } | Self::Wait { .. } => false,
-        }
+        let kind = match self {
+            Self::OpenSession { .. } => RequestKind::OpenSession,
+            Self::Execute { .. } => RequestKind::Execute,
+            Self::Wait { .. } => RequestKind::Wait,
+            Self::Terminate { .. } => RequestKind::Terminate,
+            Self::ShutdownSession { .. } => RequestKind::ShutdownSession,
+        };
+        kind.is_control()
     }
 }
 
@@ -85,6 +90,10 @@ pub(in crate::remote_session::connection) enum DriverEvent {
     },
     RequestCancelled(RequestId),
     Failed(String),
+}
+
+pub(super) fn observer_gone<T>(token: &CancellationToken, response_tx: &oneshot::Sender<T>) -> bool {
+    token.is_cancelled() || response_tx.is_closed()
 }
 
 pub(super) struct CancellableRequest {
@@ -104,6 +113,10 @@ impl CancellableRequest {
 
     pub(super) fn is_cancelled(&self) -> bool {
         self.caller_cancellation.is_cancelled()
+    }
+
+    pub(super) fn observer_gone<T>(&self, response_tx: &oneshot::Sender<T>) -> bool {
+        observer_gone(&self.caller_cancellation, response_tx)
     }
 
     pub(super) fn mark_reported(&mut self) -> bool {

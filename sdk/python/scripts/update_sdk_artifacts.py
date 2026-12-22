@@ -35,7 +35,6 @@ _generation_inputs: ContextVar[dict[Path, bytes] | None] = ContextVar(
     "generation_inputs", default=None
 )
 _COMPATIBILITY = Path(__file__).with_name("compatibility")
-_LEGACY_GOALS = _COMPATIBILITY / "thread_goals.cli-0.149.0.json"
 _EXPERIMENTAL_NOTIFICATIONS = _COMPATIBILITY / "experimental_notifications.json"
 _EXPERIMENTAL_OUTPUT_FIELDS = _COMPATIBILITY / "experimental_output_fields.json"
 _EXPERIMENTAL_REQUEST_VARIANTS = _COMPATIBILITY / "experimental_request_variants.json"
@@ -763,58 +762,6 @@ def _normalize_open_ended_error_enum(definition: dict[str, Any]) -> None:
         definition["anyOf"].append(object_fallback)
 
 
-def _legacy_goal_contract() -> tuple[dict[str, Any], dict[str, str]]:
-    """Load the SDK-only contract for the explicitly supported older runtime."""
-    path = _LEGACY_GOALS
-    contract = _read_generation_json(path)
-    if contract.get("schema_version") != 1 or contract.get("runtime_version") != "0.149.0":
-        raise RuntimeError(f"Unsupported legacy Goal contract: {path}")
-    definitions = contract.get("definitions")
-    notifications = contract.get("notifications")
-    if not isinstance(definitions, dict) or not definitions or not isinstance(notifications, dict):
-        raise RuntimeError(f"Invalid legacy Goal contract: {path}")
-    if notifications.keys() != {"thread/goal/cleared", "thread/goal/updated"}:
-        raise RuntimeError(f"Legacy Goal contract must retain both notification methods: {path}")
-    if any(
-        not name.startswith("ThreadGoal") or not isinstance(value, dict)
-        for name, value in definitions.items()
-    ):
-        raise RuntimeError("Legacy Goal definitions must remain scoped to ThreadGoal models")
-
-    allowed_refs = {f"#/definitions/{name}" for name in (*definitions, "RequestId")}
-
-    def require_refs(schema: dict[str, Any]) -> None:
-        ref = schema.get("$ref")
-        if ref is not None and (not isinstance(ref, str) or ref not in allowed_refs):
-            raise RuntimeError(f"Unsupported legacy Goal schema reference: {ref}")
-        for child in _schema_children(schema):
-            require_refs(child)
-
-    for definition in definitions.values():
-        require_refs(definition)
-    for method, model in notifications.items():
-        if not method.startswith("thread/goal/") or model not in definitions:
-            raise RuntimeError(f"Invalid legacy Goal notification: {method}")
-    return definitions, notifications
-
-
-def _merge_legacy_goal_definitions(schema: dict[str, Any]) -> None:
-    """Retain Python models, never re-register retired current-server methods."""
-    definitions = schema.get("definitions")
-    if not isinstance(definitions, dict):
-        raise RuntimeError("Schema bundle is missing definitions")
-    legacy, _ = _legacy_goal_contract()
-    collisions = sorted(definitions.keys() & legacy.keys())
-    if collisions:
-        raise RuntimeError(
-            "Current schema collides with the versioned legacy Goal contract; "
-            "reconcile compatibility before generation: " + ", ".join(collisions)
-        )
-    # Standalone definitions preserve public helper types. Deliberately leave
-    # ClientRequest/ServerNotification unions and Rust schema files untouched.
-    definitions.update(legacy)
-
-
 def _notification_method(variant: dict[str, Any]) -> str | None:
     properties = variant.get("properties")
     return _string_literal(properties.get("method")) if isinstance(properties, dict) else None
@@ -950,8 +897,6 @@ def _preserve_schema_assertion_field_types(definitions: dict[str, Any]) -> None:
         "ProjectRoot": ("path",),
         "ServerPackageLayout": ("packageDir", "binDir", "resourcesDir", "pathDir"),
         "ServerRuntimeInfo": ("executablePath", "expectedLocalBinaryPath"),
-        "SkillInterface": ("iconLarge", "iconSmall"),
-        "SkillMetadata": ("path",),
         "ThreadBackgroundTerminal": ("cwd",),
         "ThreadForkParams": ("runtimeWorkspaceRoots",),
         "ThreadListResponse": ("data",),
@@ -1061,7 +1006,6 @@ def _retain_legacy_directory_response(definitions: dict[str, Any]) -> None:
 def _normalized_schema_bundle_text(schema_dir: Path) -> str:
     """Normalize the schema bundle before feeding it to the Python type generator."""
     schema = _read_generation_json(schema_bundle_path(schema_dir))
-    _merge_legacy_goal_definitions(schema)
     definitions = schema["definitions"]
     _retain_experimental_output_fields(definitions)
     _retain_compatible_request_variants(definitions)
@@ -1610,22 +1554,6 @@ def _notification_specs(
     classes = _generated_classes(tree)
     declarations = classes | _generated_assignments(tree)
 
-    _, legacy_notifications = _legacy_goal_contract()
-    current_methods = set(by_method)
-    for variant in variants:
-        # Preserve collision detection for the non-singleton enum case, which
-        # has no single dispatch method and is not entered in the registry.
-        if not isinstance(variant, dict) or _notification_method(variant) is not None:
-            continue
-        props = variant.get("properties")
-        if isinstance(props, dict):
-            current_methods.update(_enum_literals(props.get("method")) or ())
-    if collisions := current_methods & legacy_notifications.keys():
-        raise RuntimeError(
-            "Current notification methods collide with the legacy Goal contract: "
-            + ", ".join(sorted(collisions))
-        )
-
     specs: list[tuple[str, str]] = []
     for method, variant in by_method.items():
         params = variant["properties"].get("params")
@@ -1640,10 +1568,6 @@ def _notification_specs(
         raise RuntimeError(
             "Missing generated experimental notification payloads: " + ", ".join(sorted(missing))
         )
-    for method, class_name in legacy_notifications.items():
-        if class_name not in classes:
-            raise RuntimeError(f"Missing generated legacy Goal payload for {method}: {class_name}")
-        specs.append((method, class_name))
     return sorted(specs)
 
 
@@ -1652,7 +1576,6 @@ def _notification_turn_id_specs(
     specs: list[tuple[str, str]],
 ) -> tuple[list[str], list[str]]:
     """Classify notification payloads by where their turn id is carried."""
-    _merge_legacy_goal_definitions(server_notifications)
     definitions = server_notifications.get("definitions", {})
     if not isinstance(definitions, dict):
         return ([], [])
@@ -2331,7 +2254,6 @@ def generate_types_from_schema_dir(schema_dir: Path) -> None:
         input_paths = (
             schema_bundle_path(schema_dir),
             schema_dir / "ServerNotification.json",
-            _LEGACY_GOALS,
             _EXPERIMENTAL_NOTIFICATIONS,
             _EXPERIMENTAL_OUTPUT_FIELDS,
             _EXPERIMENTAL_REQUEST_VARIANTS,

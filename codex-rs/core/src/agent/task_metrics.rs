@@ -29,13 +29,6 @@ const MAX_METRIC_ROWS: usize = 256;
 
 pub(super) const TASK_FIRST_MEANINGFUL_PROGRESS_DURATION_METRIC: &str =
     "codex.multi_agent.task.first_meaningful_progress.duration_ms";
-pub(crate) const fn assignment_kind_label(kind: AssignmentKind) -> &'static str {
-    match kind {
-        AssignmentKind::ReadOnly => "read_only",
-        AssignmentKind::ScopedWrite => "scoped_write",
-        AssignmentKind::Review => "review",
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum CapabilityLabel {
@@ -173,60 +166,13 @@ pub(crate) struct UsageTotals {
     pub calls: u64,
 }
 
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FinalOutcome {
-    Completed,
-    NeedsMain,
-    Blocked,
-    Failed,
-    Violated,
-    Abandoned,
-}
-
-impl FinalOutcome {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Completed => "completed",
-            Self::NeedsMain => "needs_main",
-            Self::Blocked => "blocked",
-            Self::Failed => "failed",
-            Self::Violated => "violated",
-            Self::Abandoned => "abandoned",
-        }
-    }
-}
-
-impl From<AgentStatusClaim> for FinalOutcome {
-    fn from(status: AgentStatusClaim) -> Self {
-        match status {
-            AgentStatusClaim::Completed => Self::Completed,
-            AgentStatusClaim::NeedsMain => Self::NeedsMain,
-            AgentStatusClaim::Blocked => Self::Blocked,
-            AgentStatusClaim::Failed => Self::Failed,
-            AgentStatusClaim::Violated => Self::Violated,
-            AgentStatusClaim::Abandoned => Self::Abandoned,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TaskMetricInput {
     pub duration: Duration,
     /// Time with no active assignments anywhere in this coordinator, within this task's lifetime.
     pub coordinator_zero_active_time: Duration,
     pub kind_usage: Vec<KindUsage>,
-    pub acceptance_total: u32,
-    pub acceptance_first_pass_closed: Option<u32>,
-    pub acceptance_final_closed: u32,
-    pub read_scope_overlap: Option<u32>,
-    pub conflicts: u32,
-    pub drift: u32,
-    pub review_gate_status: Option<GateStatus>,
-    pub corrections: u32,
-    pub waivers: u32,
-    pub violations: u32,
-    pub final_outcome: FinalOutcome,
+    pub terminal: TaskMetricTerminalInput,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -246,7 +192,7 @@ pub(crate) struct TaskMetrics {
     pub corrections: u32,
     pub waivers: u32,
     pub violations: u32,
-    pub final_outcome: FinalOutcome,
+    pub final_outcome: AgentStatusClaim,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,7 +207,7 @@ pub(crate) struct TaskMetricTerminalInput {
     pub corrections: u32,
     pub waivers: u32,
     pub violations: u32,
-    pub final_outcome: FinalOutcome,
+    pub final_outcome: AgentStatusClaim,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,17 +329,7 @@ impl TaskMetricRecorder {
                 duration: elapsed,
                 coordinator_zero_active_time,
                 kind_usage,
-                acceptance_total: terminal.acceptance_total,
-                acceptance_first_pass_closed: terminal.acceptance_first_pass_closed,
-                acceptance_final_closed: terminal.acceptance_final_closed,
-                read_scope_overlap: terminal.read_scope_overlap,
-                conflicts: terminal.conflicts,
-                drift: terminal.drift,
-                review_gate_status: terminal.review_gate_status,
-                corrections: terminal.corrections,
-                waivers: terminal.waivers,
-                violations: terminal.violations,
-                final_outcome: terminal.final_outcome,
+                terminal,
             },
             weighted_active_time,
             weighted_capacity_time,
@@ -656,32 +592,21 @@ fn terminal_input(task: &AgentTask) -> TaskMetricTerminalInput {
     }
 }
 
-const fn review_gate_status_label(status: GateStatus) -> &'static str {
-    match status {
-        GateStatus::Pending => "pending",
-        GateStatus::Passed => "passed",
-        GateStatus::ChangesRequested => "changes_requested",
-        GateStatus::Failed => "failed",
-        GateStatus::Waived => "waived",
-        GateStatus::Violated => "violated",
-    }
-}
-
-fn final_outcome(task: &AgentTask) -> FinalOutcome {
+fn final_outcome(task: &AgentTask) -> AgentStatusClaim {
     match task.current_attempt.state {
         AttemptState::Completed => task
             .receipt
             .as_ref()
-            .map(|receipt| receipt.status.into())
-            .unwrap_or(FinalOutcome::Completed),
+            .map(|receipt| receipt.status)
+            .unwrap_or(AgentStatusClaim::Completed),
         AttemptState::NeedsMain => match task.receipt.as_ref().map(|receipt| receipt.status) {
-            Some(AgentStatusClaim::Blocked) => FinalOutcome::Blocked,
-            Some(AgentStatusClaim::Failed) => FinalOutcome::Failed,
-            _ => FinalOutcome::NeedsMain,
+            Some(AgentStatusClaim::Blocked) => AgentStatusClaim::Blocked,
+            Some(AgentStatusClaim::Failed) => AgentStatusClaim::Failed,
+            _ => AgentStatusClaim::NeedsMain,
         },
-        AttemptState::Violated => FinalOutcome::Violated,
-        AttemptState::Abandoned => FinalOutcome::Abandoned,
-        AttemptState::Active => FinalOutcome::NeedsMain,
+        AttemptState::Violated => AgentStatusClaim::Violated,
+        AttemptState::Abandoned => AgentStatusClaim::Abandoned,
+        AttemptState::Active => AgentStatusClaim::NeedsMain,
     }
 }
 

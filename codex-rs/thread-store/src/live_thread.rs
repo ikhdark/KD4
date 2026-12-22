@@ -256,15 +256,7 @@ impl LiveThread {
     pub async fn flush_with_metadata_result(&self) -> ThreadStoreResult<ThreadStoreResult<()>> {
         let mut metadata_sync = self.metadata_sync.lock().await;
         self.thread_store.flush_thread(self.thread_id).await?;
-        let metadata_result = async {
-            self.settle_uncertain_history_after_barrier(&mut metadata_sync)
-                .await?;
-            let update = metadata_sync.take_due_pending_update_for_existing_history();
-            self.apply_pending_metadata_update(&mut metadata_sync, update)
-                .await
-        }
-        .await;
-        Ok(metadata_result)
+        Ok(self.settle_due_metadata_after_barrier(&mut metadata_sync).await)
     }
 
     /// [`Self::flush`] with the store's stable-storage barrier, for terminal checkpoints.
@@ -277,11 +269,16 @@ impl LiveThread {
         self.thread_store
             .flush_thread_durable(self.thread_id)
             .await?;
-        self.settle_uncertain_history_after_barrier(&mut metadata_sync)
-            .await?;
-        let update = metadata_sync.take_due_pending_update_for_existing_history();
-        self.apply_pending_metadata_update(&mut metadata_sync, update)
-            .await
+        self.settle_due_metadata_after_barrier(&mut metadata_sync).await
+    }
+
+    async fn settle_due_metadata_after_barrier(
+        &self,
+        sync: &mut ThreadMetadataSync,
+    ) -> ThreadStoreResult<()> {
+        self.settle_uncertain_history_after_barrier(sync).await?;
+        let update = sync.take_due_pending_update_for_existing_history();
+        self.apply_pending_metadata_update(sync, update).await
     }
 
     pub async fn shutdown(&self) -> ThreadStoreResult<()> {

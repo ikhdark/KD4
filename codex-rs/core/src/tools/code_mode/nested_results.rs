@@ -1,7 +1,9 @@
 //! Nested-result recovery, bounded previews, and exact duplicate detection.
 
 use codex_code_mode::CellId;
+use codex_code_mode::command_outcome::CommandOutcome;
 use codex_protocol::models::FunctionCallOutputContentItem;
+use codex_protocol::tool_failure::{ToolExecutionState, ToolFailureCode};
 use codex_tools::ToolName;
 use futures::FutureExt;
 use serde_json::Value as JsonValue;
@@ -13,6 +15,7 @@ use crate::FunctionCallError;
 use super::BoundedJsonWriter;
 use super::CodeModeNestedResultEvidence;
 use super::ExecContext;
+use super::packet_admission::InlineResult;
 
 mod compaction;
 pub(super) mod script;
@@ -159,14 +162,14 @@ pub(super) fn directory_covers_command(
     if !preview.failed || entry["failed"] != true
         || entry["call_id"].as_str() != Some(preview.call_id.as_str())
         || entry["tool_name"].as_str() != Some(preview.tool_name.as_str())
-        || !matches!(preview.tool_name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin")
+        || !codex_code_mode::is_command_name(&preview.tool_name)
     {
         return false;
     }
     let result = &entry["outcome"]["result"];
-    if result["execution_state"] != "exited" || result["process_exited"] != true
+    if !CommandOutcome::from_receipt(result).closed()
         || result["output_drained"] != true || result["output_complete"] != true
-        || !result["session_id"].is_null() || !result["tool_failure"].is_null()
+        || !result["tool_failure"].is_null()
         || !result["output"].is_string() || !result["exit_code"].as_i64().is_some_and(|code| code != 0)
     {
         return false;
@@ -177,6 +180,15 @@ pub(super) fn directory_covers_command(
         /*native_command*/ true, result, String::new(),
     );
     overflow.is_none() && rendered == preview.output
+}
+
+// Read only the authority fields. Decoding the full envelope would require
+// unrelated optional details and copy potentially large recovery payloads.
+fn effect_free_failure(failure: &JsonValue) -> Option<(ToolFailureCode, ToolExecutionState)> {
+    if !super::no_effects(failure) {
+        return None;
+    }
+    Some((super::receipt_status(&failure["code"])?, super::receipt_status(&failure["execution_state"])?))
 }
 
 /// Move a bulky settled result out of a retained packet, not out of custody.
@@ -190,17 +202,16 @@ pub(super) async fn retain_bulk_settled_result(exec: &ExecContext, entry: &mut J
     let summary_keys: &[&str] = match (entry["failed"].as_bool(), entry["tool_name"].as_str()) {
         (Some(false), Some("apply_patch"))
             if result["success"] == true && result["changes_exact"] == true
-                && result["outcome"] == "committed" && result["operation_id"].is_string()
+                && result["outcome"] == codex_code_mode::PatchOutcome::Committed.as_str() && result["operation_id"].is_string()
                 && result["manifest"].is_array() =>
         {
             &["operation_id", "outcome", "environment_id", "changes_exact"]
         }
-        (Some(false), Some("exec_command" | "cargo_workspace" | "write_stdin"))
-            if result["execution_state"] == "exited"
-                && result["process_exited"] == true
+        (Some(false), Some(tool))
+            if codex_code_mode::is_command_name(tool)
+                && CommandOutcome::from_receipt(result).closed()
                 && result["output_drained"] == true
                 && result["exit_code"] == 0
-                && result["session_id"].is_null()
                 && result["error"].is_null()
                 && result["tool_failure"].is_null()
                 && result["pending_deferred_completions"].is_null()
@@ -243,14 +254,14 @@ pub(super) async fn retain_bulk_settled_result(exec: &ExecContext, entry: &mut J
             &["path", "environment_id", "source_sha256", "complete", "file_complete"]
         }
         (Some(true), Some(tool))
-            if (matches!(tool, "read_file" | "read_tool_output" | "list_files")
-                && matches!(result["tool_failure"]["code"].as_str(), Some("invalid_input" | "failed"))
-                && matches!(result["tool_failure"]["execution_state"].as_str(), Some("not_started" | "completed"))
-                || result["payload_authority"] == "requested"
-                    && result["tool_failure"]["code"] == "invalid_input"
-                    && result["tool_failure"]["execution_state"] == "not_started")
-                && result["tool_failure"]["effects"] == "none"
-                && result["tool_failure"]["live_operations"].as_array().is_some_and(Vec::is_empty) =>
+            if effect_free_failure(&result["tool_failure"]).is_some_and(|(code, execution)| {
+                (codex_code_mode::is_read_name(tool) || tool == "list_files")
+                    && matches!(code, ToolFailureCode::InvalidInput | ToolFailureCode::Failed)
+                    && matches!(execution, ToolExecutionState::NotStarted | ToolExecutionState::Completed)
+                    || result["payload_authority"] == "requested"
+                        && code == ToolFailureCode::InvalidInput
+                        && execution == ToolExecutionState::NotStarted
+            }) && result["tool_failure"]["live_operations"].as_array().is_some_and(Vec::is_empty) =>
         {
             &["tool_failure", "payload_authority"]
         }
@@ -324,11 +335,46 @@ pub(super) async fn retain_bulk_settled_result(exec: &ExecContext, entry: &mut J
         "artifact_id": id,
         "canonical_sha256": canonical.sha256,
         "canonical_bytes": canonical.exact_bytes,
-        "recovery": {"tool":"read_tool_output","arguments": {
-            "artifact_id":id,
-            "selectors":[{"kind":"bytes","start":0,"end":canonical.exact_bytes}]
-        }},
+        "recovery": byte_recovery(Some(&id), canonical.exact_bytes),
     });
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CanonicalRetention {
+    Pending,
+    Complete,
+}
+
+pub(super) enum RecoveryView {
+    Packet,
+    Transport,
+}
+
+pub(super) fn byte_recovery(id: Option<&str>, bytes: u64) -> JsonValue {
+    serde_json::json!({"tool":"read_tool_output","arguments":{
+        "artifact_id":id, "selectors":[{"kind":"bytes", "start":0, "end":bytes}]
+    }})
+}
+
+pub(super) fn artifact_reference(id: &str, sha256: &str, bytes: u64) -> JsonValue {
+    serde_json::json!({
+        "artifact_id":id, "canonical_sha256":sha256, "canonical_bytes":bytes,
+        "recovery":byte_recovery(Some(id), bytes),
+    })
+}
+
+// The transport needs the canonical size; the packet only promises an
+// owner-issued route until storage has settled. Neither is retry authority.
+pub(super) fn pending_reference(id: Option<&str>, bytes: u64, view: RecoveryView) -> JsonValue {
+    let mut reference = serde_json::json!({"artifact_id":id});
+    if matches!(view, RecoveryView::Transport) {
+        reference["canonical_bytes"] = bytes.into();
+    }
+    reference["canonical_retention"] = serde_json::json!(CanonicalRetention::Pending);
+    reference["retry_safe"] = false.into();
+    reference["recovery"] = byte_recovery(id, bytes);
+    reference
 }
 
 pub(super) const MAX_INLINE_RUNTIME_RESULT_BYTES: usize = 32 * 1024 * 1024;
@@ -348,12 +394,22 @@ pub(super) fn retention_failure(output: &str, output_truncated: bool) -> JsonVal
     })
 }
 
+// Storage can finish in a later packet than the dispatch transition.
+fn retained_settlement(mut entry: JsonValue, dispatch_aborted: bool) -> JsonValue {
+    if dispatch_aborted {
+        entry["dispatch_aborted"] = JsonValue::Bool(true);
+    }
+    entry
+}
+
 pub(super) async fn settle_packet_recovery(
     exec: &ExecContext,
     cell_id: &CellId,
     packet_ordinal: usize,
     settlement: JsonValue,
+    dispatch_aborted: bool,
 ) {
+    let settlement = retained_settlement(settlement, dispatch_aborted);
     if !exec.session.services.code_mode_service.record_packet_recovery(
         cell_id, packet_ordinal, settlement.clone(),
     ) {
@@ -368,28 +424,27 @@ pub(super) async fn settle_packet_recovery(
 }
 
 pub(super) fn retain_failed_dispatch_result(
-    exec: &ExecContext,
-    cell_id: &CellId,
+    identity: super::operation_evidence::CallIdentity<'_>,
     packet_ordinal: usize,
-    nested_call_id: &str,
-    tool_name: &ToolName,
+    dispatch: &crate::tools::context::ToolDispatchState,
     result: std::sync::Arc<JsonValue>,
     message: &str,
 ) -> Option<FailedDispatchRetention> {
+    let super::operation_evidence::CallIdentity {
+        exec, cell_id, call_id: nested_call_id, tool_name, ..
+    } = identity;
+    let dispatch_aborted = dispatch.is_aborted();
     let canonical = codex_tools::CanonicalToolResult::json_bytes(&result);
     let service = &exec.session.services.code_mode_service;
     let result_bytes = usize::try_from(canonical.exact_bytes).unwrap_or(usize::MAX);
     let failure = &result["tool_failure"];
-    let syntax_refusal = failure["code"] == "invalid_syntax"
-        && failure["execution_state"] == "not_started"
-        && failure["effects"] == "none"
+    let refusal = effect_free_failure(failure);
+    let syntax_refusal = refusal == Some((ToolFailureCode::InvalidSyntax, ToolExecutionState::NotStarted))
         && failure["details"]["handler_refusal"] == "powershell_syntax";
     // A rejected plan transition already describes the conflict and remedy
     // in its script error. Preserve the exact receipt without echoing it.
     let settled_plan_refusal = tool_name == &ToolName::plain("update_plan")
-        && failure["code"] == "failed"
-        && failure["execution_state"] == "completed"
-        && failure["effects"] == "none"
+        && refusal == Some((ToolFailureCode::Failed, ToolExecutionState::Completed))
         && failure["live_operations"].as_array().is_some_and(Vec::is_empty);
     let exact_recovery_for_compact_display = syntax_refusal || settled_plan_refusal;
     let inline = || serde_json::json!({
@@ -400,7 +455,9 @@ pub(super) fn retain_failed_dispatch_result(
     // Use the existing full-result owner rather than substituting the summary
     // for this failure in the recovery directory.
     if !exact_recovery_for_compact_display
-        && service.try_record_inline_packet_recovery(cell_id, packet_ordinal, result_bytes, inline)
+        && service.try_record_inline_packet_recovery(
+            cell_id, packet_ordinal, InlineResult::Canonical { bytes: result_bytes }, inline,
+        )
     {
         return None;
     }
@@ -413,18 +470,14 @@ pub(super) fn retain_failed_dispatch_result(
         (result_bytes >= super::operation_evidence::MAX_INLINE_RECEIPT_BYTES)
             .then(|| std::sync::Arc::new(std::sync::OnceLock::new()));
     let exact_owner = exact.clone();
+    let artifact_id = id.to_string();
     let transport_receipt = (result_bytes > MAX_INLINE_RUNTIME_RESULT_BYTES).then(|| {
         serde_json::json!({"result_retained":true, "failed":true, "call_id":nested_call_id,
-            "outcome":{"artifact_id":id.to_string(),"canonical_bytes":bytes,
-                "canonical_retention":"pending","retry_safe":false,
-                "recovery":{"tool":"read_tool_output","arguments":{"artifact_id":id.to_string(),
-                    "selectors":[{"kind":"bytes","start":0,"end":bytes}]}}}})
+            "outcome": pending_reference(Some(&artifact_id), bytes, RecoveryView::Transport)})
     });
     service.record_packet_recovery(cell_id, packet_ordinal, serde_json::json!({
         "call_id":nested_call_id, "tool_name":tool_name.to_string(), "failed":true,
-        "outcome":{"artifact_id":id.to_string(), "canonical_retention":"pending", "retry_safe":false,
-            "recovery":{"tool":"read_tool_output", "arguments":{"artifact_id":id.to_string(),
-                "selectors":[{"kind":"bytes", "start":0, "end":bytes}]}}}
+        "outcome":pending_reference(Some(&artifact_id), bytes, RecoveryView::Packet),
     }));
     let nested_call_id = nested_call_id.to_owned();
     let tool_name = tool_name.to_string();
@@ -444,15 +497,14 @@ pub(super) fn retain_failed_dispatch_result(
             if let Some(slot) = exact_owner {
                 let _ = slot.set((id.clone(), canonical.sha256.clone(), canonical.exact_bytes));
             }
-            serde_json::json!({"artifact_id":id, "canonical_sha256":canonical.sha256,
-                "canonical_bytes":canonical.exact_bytes, "recovery":{"tool":"read_tool_output",
-                    "arguments":{"artifact_id":id, "selectors":[{"kind":"bytes", "start":0,
-                        "end":canonical.exact_bytes}]}}})
+            artifact_reference(&id, &canonical.sha256, canonical.exact_bytes)
         } else if exact_recovery_for_compact_display
             && retention_exec.session.services.code_mode_service.try_record_inline_packet_recovery(
-                &retention_cell, packet_ordinal, result_bytes,
-                || serde_json::json!({"call_id":nested_call_id, "tool_name":tool_name,
-                    "failed":true, "outcome":{"result":result.as_ref()}}),
+                &retention_cell, packet_ordinal, InlineResult::Canonical { bytes: result_bytes },
+                || retained_settlement(serde_json::json!({
+                    "call_id":nested_call_id, "tool_name":tool_name,
+                    "failed":true, "outcome":{"result":result.as_ref()},
+                }), dispatch_aborted),
             )
         {
             return;
@@ -461,7 +513,9 @@ pub(super) fn retain_failed_dispatch_result(
         };
         let settlement = serde_json::json!({"call_id":nested_call_id, "tool_name":tool_name,
             "failed":true, "outcome":outcome});
-        settle_packet_recovery(&retention_exec, &retention_cell, packet_ordinal, settlement).await;
+        settle_packet_recovery(
+            &retention_exec, &retention_cell, packet_ordinal, settlement, dispatch_aborted,
+        ).await;
     };
     Some(FailedDispatchRetention {
         work: retention.boxed(),

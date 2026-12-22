@@ -171,7 +171,7 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
         searchable,
         TypedToolClass::ReadSearch,
     );
-    // Host skill locators remain readable even when no execution environment exists.
+    // Host context locators remain readable even when no execution environment exists.
     // The handler still requires an environment for ordinary filesystem paths.
     planned_tools.add_with_authorization_class(ReadFileHandler, TypedToolClass::ReadSearch);
     if local_ready || environments.starting().is_some() {

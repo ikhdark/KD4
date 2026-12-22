@@ -85,21 +85,16 @@ pub(super) fn non_null_property(name: &str) -> Schema {
 /// changing the schema used for start events, history, or other snapshots.
 pub(super) fn schema_excluding_fields<T: schemars::JsonSchema>(
     generator: &mut schemars::r#gen::SchemaGenerator,
-    fields: &[(&str, &str)],
+    fields: impl IntoIterator<Item = (&'static str, serde_json::Value)>,
 ) -> schemars::schema::Schema {
-    use schemars::schema::{ObjectValidation, SubschemaValidation};
+    use schemars::schema::SubschemaValidation;
 
-    let excluded = SchemaObject {
-        object: Some(Box::new(ObjectValidation {
-            required: fields.iter().map(|(name, _)| (*name).to_owned()).collect(),
-            properties: fields
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), constant_schema(*value)))
-                .collect(),
-            ..Default::default()
-        })),
-        ..Default::default()
-    };
+    let mut excluded = SchemaObject::default();
+    let object = excluded.object();
+    for (name, value) in fields {
+        object.required.insert(name.to_owned());
+        object.properties.insert(name.to_owned(), constant_schema(value));
+    }
     SchemaObject {
         subschemas: Some(Box::new(SubschemaValidation {
             all_of: Some(vec![generator.subschema_for::<T>()]),

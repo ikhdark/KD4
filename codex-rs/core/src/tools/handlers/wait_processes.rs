@@ -27,6 +27,8 @@ use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use crate::unified_exec::MAX_UNIFIED_EXEC_PROCESSES;
 use crate::unified_exec::ProcessEventFilter;
+use crate::unified_exec::process_inventory::EventLifecycle;
+use crate::unified_exec::process_inventory::ProcessWaitStatus;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +43,36 @@ enum Mode {
     Any,
     #[default]
     All,
+}
+
+impl Mode {
+    const ALL: [Self; 2] = [Self::Any, Self::All];
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WaitStatus {
+    Completed,
+    TimedOut,
+    DeadlineExceeded,
+    Cancelled,
+}
+
+impl WaitStatus {
+    const ALL: [Self; 4] = [
+        Self::Completed,
+        Self::TimedOut,
+        Self::DeadlineExceeded,
+        Self::Cancelled,
+    ];
+
+    fn unresolved(self) -> ProcessWaitStatus {
+        match self {
+            Self::Completed => ProcessWaitStatus::Pending,
+            Self::Cancelled => ProcessWaitStatus::Cancelled,
+            Self::TimedOut | Self::DeadlineExceeded => ProcessWaitStatus::TimedOut,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -66,47 +98,36 @@ impl WaitProcessesHandler {
     }
 }
 
-fn outcome(handle: ProcessHandle, result: Result<Value, String>) -> Value {
-    let mut value = json!({
-        "session_id": handle.session_id,
-        "incarnation": handle.incarnation,
-    });
-    match result {
-        Ok(observation) => {
-            let events = observation["events"].as_array();
-            let exited = events.and_then(|events| events.iter().find(|e| e["kind"] == "exited"));
-            let failed = events.and_then(|events| events.iter().find(|e| e["kind"] == "failed"));
-            let expired = events.is_some_and(|events| events.iter().any(|e| {
-                e["kind"] == "output_gap" && e["reason"] == "history_expired"
-            }));
-            value["status"] = json!(if failed.is_some() {
-                "failed"
-            } else if exited.is_some() {
-                "exited"
-            } else if expired {
-                "unavailable"
-            } else {
-                "timed_out"
-            });
-            if let Some(exited) = exited {
-                value["exit_code"] = exited["exit_code"].clone();
+fn outcome(
+    handle: ProcessHandle,
+    result: Result<(EventLifecycle, Value), String>,
+) -> (ProcessWaitStatus, Value) {
+    let mut value = json!(handle);
+    let status = match result {
+        Ok((lifecycle, observation)) => {
+            let status = lifecycle.wait_status();
+            value["status"] = status.as_str().into();
+            if lifecycle.exited {
+                value["exit_code"] = json!(lifecycle.exit_code);
                 // Exit-only evidence cannot classify an exceptional exit or
                 // certify a clean shutdown. A retained verdict is joined below.
-                value["succeeded"] = if failed.is_some() { json!(false) } else { Value::Null };
+                value["succeeded"] = if lifecycle.failure.is_some() { json!(false) } else { Value::Null };
             }
-            if let Some(failed) = failed {
-                value["error"] = failed["message"].clone();
-            } else if expired {
+            if let Some(message) = lifecycle.failure {
+                value["error"] = json!(message);
+            } else if lifecycle.history_expired {
                 value["error"] = json!("process event history expired; exit status is unavailable");
             }
             value["observation"] = observation;
+            status
         }
         Err(error) => {
-            value["status"] = json!("unavailable");
+            value["status"] = ProcessWaitStatus::Unavailable.as_str().into();
             value["error"] = json!(error);
+            ProcessWaitStatus::Unavailable
         }
-    }
-    value
+    };
+    (status, value)
 }
 
 impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
@@ -149,7 +170,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                     ..JsonSchema::array(handle, Some("Existing process handles in result order; duplicate session_id values are rejected.".into()))
                 }),
                 ("mode".into(), JsonSchema {
-                    enum_values: Some(vec![json!("any"), json!("all")]),
+                    enum_values: Some(Mode::ALL.into_iter().map(|mode| json!(mode)).collect()),
                     ..JsonSchema::string(Some("Wait for any or all independent outcomes; default all.".into()))
                 }),
                 ("timeout_ms".into(), JsonSchema {
@@ -162,8 +183,8 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                 "type": "object",
                 "required": ["mode", "status", "elapsed_ms", "outcomes"],
                 "properties": {
-                    "mode": {"enum": ["any", "all"]},
-                    "status": {"enum": ["completed", "timed_out", "deadline_exceeded", "cancelled"]},
+                    "mode": {"enum": Mode::ALL},
+                    "status": {"enum": WaitStatus::ALL},
                     "elapsed_ms": {"type": "integer", "minimum": 0},
                     "outcomes": {"type": "array", "items": {
                         "type": "object",
@@ -171,7 +192,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                         "properties": {
                             "session_id": {"type": "integer"},
                             "incarnation": {"type": "string"},
-                            "status": {"enum": ["exited", "failed", "unavailable", "pending", "timed_out", "cancelled"]},
+                            "status": {"enum": ProcessWaitStatus::ALL},
                             "exit_code": {"type": ["integer", "null"]},
                             "succeeded": {"type": ["boolean", "null"], "description": "Owner verdict when available; an exit event alone is not a verdict."},
                             "error": {"type": ["string", "null"]}
@@ -221,9 +242,9 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                 crate::unified_exec::nested_poll_bound(invocation.source.nested_deadline())
                     .map_or(requested, |bound| bound.min(requested));
             let timeout_status = if deadline < requested {
-                "deadline_exceeded"
+                WaitStatus::DeadlineExceeded
             } else {
-                "timed_out"
+                WaitStatus::TimedOut
             };
             let manager = &invocation.session.services.unified_exec_manager;
             let session = &invocation.session;
@@ -261,16 +282,21 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                             }
                         };
                         if let Some(receipt) = receipt {
-                            return (index, json!({
+                            let status = if receipt["process_exited"] == true {
+                                ProcessWaitStatus::Exited
+                            } else {
+                                ProcessWaitStatus::Unavailable
+                            };
+                            return (index, status, json!({
                                 "session_id": handle.session_id, "incarnation": handle.incarnation,
-                                "status": if receipt["process_exited"] == true { "exited" } else { "unavailable" },
+                                "status": status,
                                 "exit_code": receipt["exit_code"], "succeeded": receipt["success"],
                                 "error": receipt["error"], "completion_provenance": receipt["completion_provenance"],
                                 "output_drained": receipt["output_drained"], "output_reference": receipt["output_reference"],
                             }));
                         }
                     }
-                    let mut value = outcome(
+                    let (status, mut value) = outcome(
                         handle,
                         manager
                             .filtered_process_events(
@@ -282,7 +308,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                             )
                             .await,
                     );
-                    if value["status"] == "exited" {
+                    if status == ProcessWaitStatus::Exited {
                         let verdict = match manager.finished_success(handle.session_id, handle.incarnation).await {
                             Some(verdict) => Some(verdict),
                             None => session.services.command_execution
@@ -293,7 +319,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                     if let Some(cause) = durable_error {
                         value["durable_evidence_error"] = json!(cause);
                     }
-                    (index, value)
+                    (index, status, value)
                 });
             }
             // Reuse call-scoped observers, never consuming write_stdin/racing
@@ -303,7 +329,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
             let status = loop {
                 tokio::select! {
                     biased;
-                    _ = invocation.cancellation_token.cancelled() => break "cancelled",
+                    _ = invocation.cancellation_token.cancelled() => break WaitStatus::Cancelled,
                     _ = tokio::time::sleep_until(deadline) => break timeout_status,
                     next = pending.next() => {
                         // A ready poll can spend the remaining budget scanning
@@ -311,21 +337,22 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                         if Instant::now() >= deadline {
                             break timeout_status;
                         }
-                        let Some((index, value)) = next else { break "completed" };
-                        let settled = value["status"] != "timed_out";
+                        let Some((index, observed, value)) = next else {
+                            break WaitStatus::Completed;
+                        };
                         outcomes[index] = Some(value);
-                        if !settled {
+                        if !observed.is_settled() {
                             break timeout_status;
                         }
                         if pending.is_empty() {
-                            break "completed";
+                            break WaitStatus::Completed;
                         }
                         if matches!(args.mode, Mode::Any) {
                             // Keep the timely winner and any timely ready siblings,
                             // but do not start another poll or accept a late result
                             // after the original group deadline.
                             while Instant::now() < deadline {
-                                let Some(Some((index, value))) = pending.next().now_or_never() else {
+                                let Some(Some((index, _, value))) = pending.next().now_or_never() else {
                                     break;
                                 };
                                 if Instant::now() >= deadline {
@@ -333,7 +360,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                                 }
                                 outcomes[index] = Some(value);
                             }
-                            break "completed";
+                            break WaitStatus::Completed;
                         }
                     }
                 }
@@ -348,11 +375,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                         json!({
                             "session_id": handle.session_id,
                             "incarnation": handle.incarnation,
-                            "status": match status {
-                                "completed" => "pending",
-                                "cancelled" => "cancelled",
-                                _ => "timed_out",
-                            },
+                            "status": status.unresolved(),
                         })
                     })
                 })
@@ -365,7 +388,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
             }));
             // A completed group (including an any winner) is an observation,
             // not command collection. Keep elapsed time out of repeat identity.
-            let result = if status == "completed" {
+            let result = if status == WaitStatus::Completed {
                 result.with_sampling_request_signal(json!({"settled_process_wait": outcomes}))
             } else {
                 result

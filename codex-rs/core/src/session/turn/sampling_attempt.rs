@@ -51,7 +51,6 @@ use crate::client::ModelClientSession;
 use crate::client::StartupPrewarmClaim;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
-use crate::feedback_tags;
 use crate::invariants::error_or_panic;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::session::session::Session;
@@ -234,14 +233,6 @@ pub(super) fn try_run_sampling_request<'a>(
         }
         let request_effort = sess.request_reasoning_effort(&turn_context).await;
         let service_tier = service_tier_for_sampling(&sess, &turn_context).await;
-        feedback_tags!(
-            model = turn_context.model_info.slug.clone(),
-            approval_policy = turn_context.approval_policy.value(),
-            sandbox_policy = &turn_context.sandbox_policy(),
-            effort = request_effort,
-            auth_mode = sess.services.auth_manager.auth_mode(),
-            features = sess.features.enabled_features(),
-        );
         let sampling_timing_guard = turn_context.turn_timing_state.begin_sampling();
         client_session.set_turn_timing(Arc::clone(&turn_context.turn_timing_state));
         client_session.set_startup_timing(Arc::clone(&sess.startup_timing));
@@ -258,7 +249,8 @@ pub(super) fn try_run_sampling_request<'a>(
                 )
                 .await;
             drop(startup_wait);
-            let (timing_status, claim_status) = match resolution {
+            use crate::startup_timing::PrewarmStatus;
+            let timing_status = match resolution {
                 SessionStartupPrewarmResolution::Cancelled => return Err(CodexErr::TurnAborted),
                 SessionStartupPrewarmResolution::Ready(prewarmed_session) => {
                     turn_context
@@ -276,29 +268,23 @@ pub(super) fn try_run_sampling_request<'a>(
                         )
                         .await?;
                     match claim {
-                        StartupPrewarmClaim::ResponseChain => {
-                            ("prewarm_winner", "ready_compatible_reuse")
-                        }
-                        StartupPrewarmClaim::TransportOnly => {
-                            ("prewarm_transport_winner", "ready_transport_reuse")
-                        }
-                        StartupPrewarmClaim::Rejected => {
-                            ("stale_incompatible", "stale_incompatible")
-                        }
+                        StartupPrewarmClaim::ResponseChain => PrewarmStatus::PrewarmWinner,
+                        StartupPrewarmClaim::TransportOnly => PrewarmStatus::PrewarmTransportWinner,
+                        StartupPrewarmClaim::Rejected => PrewarmStatus::StaleIncompatible,
                     }
                 }
                 SessionStartupPrewarmResolution::Unavailable {
-                    status: "disabled", ..
-                } => ("disabled", "disabled"),
+                    status: PrewarmStatus::Disabled, ..
+                } => PrewarmStatus::Disabled,
                 SessionStartupPrewarmResolution::Unavailable { .. } => {
-                    ("ordinary_dispatch_winner", "ordinary_dispatch_winner")
+                    PrewarmStatus::OrdinaryDispatchWinner
                 }
             };
             sess.startup_timing.record_prewarm_status(timing_status);
             turn_context.session_telemetry.record_startup_phase(
                 "startup_prewarm_claim",
                 claim_started_at.elapsed(),
-                Some(claim_status),
+                Some(timing_status.claim_label()),
             );
         }
         let model_request_timing_guard = turn_context.turn_timing_state.begin_model_request_wait();
@@ -557,9 +543,8 @@ pub(super) fn try_run_sampling_request<'a>(
             // local checkpoint nor missing final usage settles a remote effect.
             if let ResponseEvent::OutputItemAdded(item) | ResponseEvent::OutputItemDone(item) = &event
                 && !matches!(item, ResponseItem::Reasoning { .. } | ResponseItem::Message { .. }
-                    | ResponseItem::AgentMessage { .. } | ResponseItem::FunctionCall { .. }
-                    | ResponseItem::CustomToolCall { .. })
-                && !matches!(item, ResponseItem::ToolSearchCall { execution, .. } if execution == "client")
+                    | ResponseItem::AgentMessage { .. })
+                && !item.is_client_tool_call()
             {
                 attempt_progress.provider_action_possible = true;
             }
@@ -580,11 +565,7 @@ pub(super) fn try_run_sampling_request<'a>(
                         ));
                     }
                     let accepted_tool_candidate = provider_item_id
-                        .filter(|_| match &item {
-                            ResponseItem::FunctionCall { .. } | ResponseItem::CustomToolCall { .. } => true,
-                            ResponseItem::ToolSearchCall { execution, .. } => execution == "client",
-                            _ => false,
-                        })
+                        .filter(|_| item.is_client_tool_call())
                         .map(|id| (id.clone(), item.clone()));
                     assign_missing_streamed_response_item_id(&mut item, active_item.as_ref());
                     let previously_active_item = active_item.take();
@@ -823,8 +804,6 @@ pub(super) fn try_run_sampling_request<'a>(
                     });
                 }
                 ResponseEvent::OutputTextDelta(delta) => {
-                    // In review child threads, suppress assistant text deltas; the
-                    // UI will show a selection popup from the final ReviewOutput.
                     if let Some(active) = active_item.as_mut() {
                         if !active_item_is_streaming_to_client {
                             continue;
@@ -884,9 +863,17 @@ pub(super) fn try_run_sampling_request<'a>(
                     }
                 }
                 ResponseEvent::ReasoningSummaryPartAdded { summary_index } => {
-                    if let Some(active) = active_item.as_ref() {
+                    if let Some(active) = active_item.as_mut() {
                         if !active_item_is_streaming_to_client {
                             continue;
+                        }
+                        // Empty sections still occupy a slot in an interrupted snapshot.
+                        if let TurnItem::Reasoning(reasoning) = active {
+                            append_partial_reasoning_text(
+                                &mut reasoning.summary_text,
+                                summary_index,
+                                "",
+                            );
                         }
                         let event =
                             EventMsg::AgentReasoningSectionBreak(AgentReasoningSectionBreakEvent {

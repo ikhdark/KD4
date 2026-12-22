@@ -38,7 +38,7 @@ impl AgentTaskCoordinator {
         session_telemetry.counter(
             "codex.multi_agent.first_meaningful_progress",
             1,
-            &[("kind", observation_metric_label(kind))],
+            &[("kind", kind.as_str())],
         );
         // These are persisted UTC timestamps, possibly from different
         // processes. A backward wall-clock adjustment is not zero latency.
@@ -49,7 +49,7 @@ impl AgentTaskCoordinator {
             session_telemetry.record_duration(
                 TASK_FIRST_MEANINGFUL_PROGRESS_DURATION_METRIC,
                 duration,
-                &[("kind", observation_metric_label(kind))],
+                &[("kind", kind.as_str())],
             );
         }
         true
@@ -489,26 +489,4 @@ fn saturating_active_turns(active: usize) -> u32 {
 
 fn metric_capacity(metrics: &TaskMetricIndex, active_turns: u32) -> u32 {
     metrics.configured_capacity.unwrap_or(1).max(active_turns)
-}
-
-const fn observation_metric_label(kind: ObservationKind) -> &'static str {
-    match kind {
-        ObservationKind::Accepted => "accepted",
-        ObservationKind::Starting => "starting",
-        ObservationKind::Reading => "reading",
-        ObservationKind::Editing => "editing",
-        ObservationKind::Reviewing => "reviewing",
-        ObservationKind::Validating => "validating",
-        ObservationKind::Blocked => "blocked",
-        ObservationKind::ToolCall => "tool_call",
-        ObservationKind::Mutation => "mutation",
-        ObservationKind::GateChanged => "gate_changed",
-        ObservationKind::ReceiptSealed => "receipt_sealed",
-        ObservationKind::HostCompletion => "host_completion",
-        ObservationKind::Completed => "completed",
-        ObservationKind::PartialResult => "partial_result",
-        ObservationKind::NeedsMain => "needs_main",
-        ObservationKind::Violated => "violated",
-        ObservationKind::Abandoned => "abandoned",
-    }
 }

@@ -2,6 +2,8 @@
 //! Facts are recorded at transport/result ownership boundaries. Semantic work
 //! labels are explicit assertions, never inferred from a failed call or edit.
 use super::*;
+use super::labels::{AttemptRetention, RecoveryOutcome, WorkKind};
+use codex_protocol::timing::ModelAttemptOutcome;
 use serde_json::{Value, json};
 
 mod annotations;
@@ -15,6 +17,14 @@ pub use structural::structural_observer_for_source;
 const LIMIT: usize = 1024;
 const QUOTA_LIMIT: usize = 128;
 const LOGICAL_CONTEXT_BASIS: &str = "full_logical_prompt_v2_with_text_controls_before_transport_delta";
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FinalRequestStatus {
+    NoAcceptedMessage,
+    Accepted,
+    Unavailable,
+}
 
 // Context changes (including a first sighting or rollover) are useful, but
 // aren't comparable percentage transitions.
@@ -251,7 +261,7 @@ impl Capture {
         self.actual_attempts = self.actual_attempts.saturating_add(1);
         if self.annotations.get("next").is_some_and(|row| row["afterRequestId"].as_str() != Some(request))
             && let Some(mut annotation) = self.annotations.remove("next") {
-            if annotation["workKind"] != "rework"
+            if annotation["workKind"] != WorkKind::Rework.as_str()
                 || annotation["revision"]["implementedAtMs"].as_u64().is_some_and(|milestone| milestone <= at_ms)
             {
                 annotation["samplingRequestId"] = json!(request);
@@ -270,7 +280,7 @@ impl Capture {
         self.attempts.insert(attempt.to_owned(), json!({
             "request_id":request, "attempt_id":attempt, "parent_request_id":null,
             "start_time":elapsed_ns as f64 / 1e9, "first_token_time":null,
-            "end_time":null, "outcome":null, "retention_status":"incomplete",
+            "end_time":null, "outcome":null, "retention_status":AttemptRetention::Incomplete.as_str(),
             "recovery_reason":if retry { Some("native_model_retry") } else { None },
             "recovery_induced":retry,
             "recovery_event_id":if retry { Some(format!("retry:{attempt}")) } else { None },
@@ -283,16 +293,16 @@ impl Capture {
         self.dropped_attempts != 0 && !self.attempts.contains_key(attempt)
     }
 
-    pub(super) fn finish(&mut self, attempt: &str, elapsed_ns: u128, outcome: &str, progress: bool, usage: Option<&TokenUsage>) {
+    pub(super) fn finish(&mut self, attempt: &str, elapsed_ns: u128, outcome: ModelAttemptOutcome, progress: bool, usage: Option<&TokenUsage>) {
         // A request owner can outlive the physical attempt, for example during
         // retry backoff. Its later drop cannot revise an observed terminal row.
         if let Some(row) = self.attempts.get_mut(attempt)
             && row["outcome"].is_null()
         {
             row["end_time"] = json!(elapsed_ns as f64 / 1e9);
-            row["outcome"] = json!(outcome);
+            row["outcome"] = json!(outcome.as_str());
             row["native_actionable_output_observed"] = json!(progress);
-            row["retention_status"] = json!("complete");
+            row["retention_status"] = json!(AttemptRetention::Complete.as_str());
             if let Some(usage) = usage {
                 Self::fill_attempt_usage(row, usage);
             }
@@ -433,12 +443,12 @@ impl TurnTimingState {
     }
 
     pub fn accepted_final_request(&self, message: Option<&codex_protocol::protocol::AcceptedFinalMessage>) -> Value {
-        let Some(message) = message else { return json!({"status":"no_accepted_message"}); };
+        let Some(message) = message else { return json!({"status":FinalRequestStatus::NoAcceptedMessage}); };
         let state = self.state();
         match state.measurements.final_candidates.get(&message.completion_attempt_id)
             .filter(|row| row["itemId"].as_str() == Some(message.item_id.as_str())) {
-            Some(row) => { let mut row = row.clone(); row["status"] = json!("accepted"); row },
-            None => json!({"status":"unavailable", "reason":"originating_request_not_recorded"}),
+            Some(row) => { let mut row = row.clone(); row["status"] = json!(FinalRequestStatus::Accepted); row },
+            None => json!({"status":FinalRequestStatus::Unavailable, "reason":"originating_request_not_recorded"}),
         }
     }
 
@@ -488,11 +498,7 @@ impl TurnTimingState {
     ) {
         let mut state = self.state();
         let Some(request) = state.model_requests.iter_mut().rev().find(|request| {
-            request.sampling_request_id.as_deref() == Some(sampling_request_id)
-                && request
-                    .physical_attempt_ids
-                    .iter()
-                    .any(|id| id == physical_attempt_id)
+            request.has_attempt(sampling_request_id, physical_attempt_id)
         }) else {
             return;
         };
@@ -533,12 +539,7 @@ impl TurnTimingState {
     }
 
     pub fn record_model_attempt_outcome(&self, attempt: &str, outcome: &str, progress: bool, usage: Option<&TokenUsage>) {
-        let outcome = match outcome {
-            "success" => "success",
-            "failed" => "failed",
-            "cancelled" => "cancelled",
-            _ => return,
-        };
+        let Some(outcome) = ModelAttemptOutcome::from_wire(outcome) else { return; };
         let observed = self.clock.sample().time.monotonic_ns;
         let mut archive = ArchiveProducer::default();
         let mut state = self.state();
@@ -565,7 +566,7 @@ impl TurnTimingState {
         }
         if may_have_spilled && state.completed_snapshot.is_none() {
             state.archive_model_record(&mut archive, || ArchiveEvent::ModelAttemptOutcome {
-                physical_attempt_id: attempt.to_owned(), at_ms, outcome,
+                physical_attempt_id: attempt.to_owned(), at_ms, outcome: outcome.as_str(),
                 native_actionable_output_observed: progress, usage: usage.cloned(),
             });
         }
@@ -580,7 +581,7 @@ impl TurnTimingState {
                 "sampling_request_id": sampling_request_id,
                 "physical_attempt_id": attempt,
                 "observed_offset_ns": u64::try_from(elapsed_ns).ok(),
-                "outcome": outcome,
+                "outcome": outcome.as_str(),
                 "native_actionable_output_observed": progress,
                 "usage": usage.map(TurnTimingProviderTokenUsage::from),
             }));

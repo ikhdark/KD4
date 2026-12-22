@@ -104,9 +104,8 @@ impl PlanState {
             let row = self.lineage.requirements.get(id)?;
             let source = row.source.as_ref()?;
             // A paraphrase can cite the same input. Never label it as the input itself.
-            (id.strip_prefix("pin-").is_some_and(|digest| {
-                digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-            }) && source.sha256 == hex::encode(Sha256::digest(row.text.as_bytes())))
+            (id.strip_prefix("pin-").is_some_and(crate::digest_writer::is_sha256_hex)
+                && source.sha256 == hex::encode(Sha256::digest(row.text.as_bytes())))
             .then_some((id, source, row.text.len()))
         });
         let mut pins = Vec::new();
@@ -145,7 +144,6 @@ impl PlanSamplingRevision {
         else {
             return false;
         };
-        let hex = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
         let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
             return false;
         };
@@ -156,7 +154,7 @@ impl PlanSamplingRevision {
         ) else {
             return false;
         };
-        hex(revision, 64)
+        crate::digest_writer::is_sha256_hex(revision)
             && value["scope"] == Self::HOST_PIN_SCOPE
             && value.as_object().is_some_and(|fields| fields.len() == 4)
             && (1..=MAX_INLINE_PINS).contains(&pins.len())
@@ -164,10 +162,12 @@ impl PlanSamplingRevision {
             && omitted.checked_add(pins.len() as u64).is_some_and(|n| n <= unresolved)
             && pins.iter().all(|pin| {
                 pin.as_object().is_some_and(|fields| fields.len() == 4)
-                    && pin["id"].as_str().and_then(|s| s.strip_prefix("pin-")).is_some_and(|s| hex(s, 64))
+                    && pin["id"].as_str().and_then(|s| s.strip_prefix("pin-"))
+                        .is_some_and(crate::digest_writer::is_sha256_hex)
                     && pin.get("user_from_latest").is_some_and(|v| v.is_null() || v.is_u64())
                     && pin["utf8_bytes"].is_u64()
-                    && pin["sha256_prefix"].as_str().is_some_and(|s| hex(s, 16))
+                    && pin["sha256_prefix"].as_str().is_some_and(|s|
+                        s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             })
     }
 

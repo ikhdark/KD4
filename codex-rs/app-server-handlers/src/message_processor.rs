@@ -23,7 +23,6 @@ use crate::request_processors::AppsRequestProcessor;
 use crate::request_processors::CatalogRequestProcessor;
 use crate::request_processors::CommandExecRequestProcessor;
 use crate::request_processors::ConfigRequestProcessor;
-use crate::request_processors::FeedbackRequestProcessor;
 use crate::request_processors::FsRequestProcessor;
 use crate::request_processors::InitializeRequestProcessor;
 use crate::request_processors::MarketplaceRequestProcessor;
@@ -38,7 +37,6 @@ use crate::request_processors::ThreadQueueRequestProcessor;
 use crate::request_processors::ThreadRequestProcessor;
 use crate::request_processors::TurnRequestProcessor;
 use crate::request_serialization::RequestSerializationQueues;
-use crate::skills_watcher::SkillsWatcher;
 use crate::thread_state::ConnectionCapabilities;
 use crate::thread_state::DirectTurnStartCancellation;
 use crate::thread_state::DirectTurnStartRegistration;
@@ -58,7 +56,6 @@ use codex_chatgpt::workspace_settings;
 use codex_core::ThreadManager;
 use codex_core::config::Config;
 use codex_exec_server::EnvironmentManager;
-use codex_feedback::CodexFeedback;
 use codex_home::CodexHomeUserInstructionsProvider;
 use codex_login::AuthManager;
 use codex_protocol::ThreadId;
@@ -118,14 +115,12 @@ pub struct MessageProcessor {
     draining: AtomicBool,
     outgoing: Arc<OutgoingMessageSender>,
     models_refresh_worker: ModelsRefreshWorker,
-    skills_watcher: Arc<SkillsWatcher>,
     pub(crate) account_processor: AccountRequestProcessor,
     apps_processor: AppsRequestProcessor,
     catalog_processor: CatalogRequestProcessor,
     command_exec_processor: CommandExecRequestProcessor,
     process_exec_processor: ProcessExecRequestProcessor,
     config_processor: ConfigRequestProcessor,
-    feedback_processor: FeedbackRequestProcessor,
     fs_processor: FsRequestProcessor,
     pub(crate) initialize_processor: InitializeRequestProcessor,
     marketplace_processor: MarketplaceRequestProcessor,
@@ -138,7 +133,6 @@ pub struct MessageProcessor {
     pub(crate) thread_manager: Arc<ThreadManager>,
     turn_processor: TurnRequestProcessor,
     thread_queue_processor: ThreadQueueRequestProcessor,
-    bug_worker_shutdown: CancellationToken,
     request_serialization_queues: RequestSerializationQueues,
     _managed_root_admission_reclaimer: codex_utils_pty::ManagedRootAdmissionReclaimerGuard,
 }
@@ -152,7 +146,6 @@ pub struct MessageProcessorArgs {
     pub config: Arc<Config>,
     pub config_manager: ConfigManager,
     pub environment_manager: Arc<EnvironmentManager>,
-    pub feedback: CodexFeedback,
     pub log_db: Option<LogDbLayer>,
     pub state_db: Option<StateDbHandle>,
     pub config_warnings: Vec<ConfigWarningNotification>,
@@ -249,7 +242,6 @@ impl MessageProcessor {
             config,
             config_manager,
             environment_manager,
-            feedback,
             log_db,
             state_db,
             config_warnings,
@@ -260,7 +252,6 @@ impl MessageProcessor {
             remote_control_handle,
             plugin_startup_tasks,
         } = args;
-        let bug_worker_shutdown = CancellationToken::new();
         let thread_state_manager = ThreadStateManager::new();
         // The thread store is intentionally process-scoped. Config reloads can
         // affect per-thread behavior, but they must not move newly started,
@@ -279,7 +270,6 @@ impl MessageProcessor {
                     BuiltinExtensionDependencies {
                         auth_manager: auth_manager.clone(),
                         environment_manager: Arc::clone(&environment_manager_for_extensions),
-                        session_source,
                     },
                 ),
                 Arc::new(CodexHomeUserInstructionsProvider::new(
@@ -301,7 +291,6 @@ impl MessageProcessor {
         thread_manager
             .plugins_manager()
             .set_analytics_events_client(analytics_events_client.clone());
-        let skills_watcher = SkillsWatcher::new(thread_manager.skills_service(), outgoing.clone());
 
         let pending_thread_unloads = Arc::new(PendingThreadUnloads::default());
         let eviction_authority = Arc::clone(&pending_thread_unloads);
@@ -340,8 +329,6 @@ impl MessageProcessor {
             Arc::clone(&workspace_settings_cache),
         );
         let catalog_processor = CatalogRequestProcessor::new(
-            outgoing.clone(),
-            Arc::clone(&skills_watcher),
             auth_manager.clone(),
             Arc::clone(&thread_manager),
             Arc::clone(&config),
@@ -354,14 +341,6 @@ impl MessageProcessor {
             config_manager.clone(),
         );
         let process_exec_processor = ProcessExecRequestProcessor::new(outgoing.clone());
-        let feedback_processor = FeedbackRequestProcessor::new(
-            auth_manager.clone(),
-            Arc::clone(&thread_manager),
-            Arc::clone(&config),
-            feedback,
-            log_db.clone(),
-            state_db.clone(),
-        );
         let initialize_processor = InitializeRequestProcessor::new(
             outgoing.clone(),
             analytics_events_client.clone(),
@@ -401,7 +380,6 @@ impl MessageProcessor {
             Arc::clone(&thread_list_state_permit),
             state_db.clone(),
             log_db,
-            Arc::clone(&skills_watcher),
             config_warnings,
         );
         let project_processor = ProjectRequestProcessor::new(
@@ -414,13 +392,10 @@ impl MessageProcessor {
             Arc::clone(&thread_manager),
             outgoing.clone(),
             analytics_events_client.clone(),
-            Arc::clone(&config),
             config_manager.clone(),
             thread_state_manager,
-            bug_worker_shutdown.clone(),
             thread_processor.background_tasks.clone(),
         );
-        turn_processor.resume_durable_bug_dispatch();
         let thread_queue_processor = ThreadQueueRequestProcessor::new(
             state_db,
             &thread_processor,
@@ -433,7 +408,7 @@ impl MessageProcessor {
             let input = config.plugins_config_input();
             if config.isolated_exec_inputs() {
                 // Project already committed bundles for this account, but don't
-                // race local skill discovery with downloads or auto-upgrades.
+                // start downloads or auto-upgrades.
                 plugins.arm_remote_installed_plugins_seed(&input, auth_manager.auth_cached().as_ref());
             } else {
                 plugins.maybe_start_plugin_startup_tasks_for_config(
@@ -459,14 +434,12 @@ impl MessageProcessor {
             outgoing,
             draining: AtomicBool::new(false),
             models_refresh_worker,
-            skills_watcher,
             account_processor,
             apps_processor,
             catalog_processor,
             command_exec_processor,
             process_exec_processor,
             config_processor,
-            feedback_processor,
             fs_processor,
             initialize_processor,
             marketplace_processor,
@@ -479,7 +452,6 @@ impl MessageProcessor {
             thread_manager,
             turn_processor,
             thread_queue_processor,
-            bug_worker_shutdown,
             request_serialization_queues: RequestSerializationQueues::default(),
             _managed_root_admission_reclaimer: managed_root_admission_reclaimer,
         }
@@ -487,7 +459,6 @@ impl MessageProcessor {
 
     pub async fn clear_runtime_references(&self) {
         self.models_refresh_worker.shutdown();
-        self.skills_watcher.shutdown();
     }
 
     pub fn begin_drain(&self) {
@@ -545,7 +516,6 @@ impl MessageProcessor {
     }
 
     pub async fn drain_background_tasks(&self) {
-        self.bug_worker_shutdown.cancel();
         self.models_refresh_worker.shutdown_and_wait().await;
         self.thread_processor.drain_background_tasks().await;
     }

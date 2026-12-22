@@ -19,7 +19,6 @@ from ._inputs import (
     LocalImageInput as LocalImageInput,
     MentionInput as MentionInput,
     RunInput,
-    SkillInput as SkillInput,
     TextInput as TextInput,
     _normalize_run_input,
     _to_wire_input,

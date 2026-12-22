@@ -62,9 +62,8 @@ pub struct ApplyPatchRuntime {
     failure: Option<codex_protocol::tool_failure::ToolFailure>,
     reconciliation: Option<(Arc<crate::tools::source_path_repair::completion::Admission>, Vec<String>)>,
     mutation_in_progress: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Typed-attempt endpoints this patch was admitted for; recorded in the
-    /// attempt's write ledger once the patch changed files.
-    admitted_writes: Option<(codex_agent_task_store::AttemptId, Vec<String>)>,
+    /// Preserve the authorized relative name for each exact native endpoint.
+    admitted_writes: Option<(codex_agent_task_store::AttemptId, std::collections::HashMap<PathUri, String>)>,
 }
 
 #[derive(Debug)]
@@ -281,8 +280,16 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
             if let Some((attempt_id, paths)) = self.admitted_writes.take()
                 && !retry_safe
             {
-                ctx.session.services.agent_control.task_coordinator()
-                    .record_attempt_writes(attempt_id, paths);
+                let coordinator = ctx.session.services.agent_control.task_coordinator();
+                let written = self.committed_delta.changes().iter()
+                    .flat_map(|change| std::iter::once(change.path_uri()).chain(change.move_path_uri()))
+                    .map(|path| paths.get(path).cloned())
+                    .collect::<Option<Vec<_>>>();
+                if self.committed_delta.is_exact() && let Some(written) = written {
+                    coordinator.record_attempt_writes(attempt_id, written);
+                } else {
+                    coordinator.forget_attempt_writes(attempt_id);
+                }
             }
             if failed && !retry_safe {
                 stderr.push_str("Automatic patch retry withheld because files changed or a failed write may have changed them.\n");

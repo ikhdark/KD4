@@ -8,15 +8,10 @@ use crate::store::PluginStore;
 use codex_config::ConfigLayerStack;
 use codex_config::types::McpServerConfig;
 use codex_config::types::PluginConfig;
-use codex_core_skills::PluginSkillSnapshots;
-use codex_core_skills::config_rules::SkillConfigRules;
-use codex_core_skills::config_rules::skill_config_rules_from_stack;
 use codex_plugin::LoadedPlugin;
 use codex_plugin::PluginHookSource;
 use codex_plugin::PluginId;
-use codex_protocol::protocol::Product;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::instrument;
 use tracing::warn;
@@ -30,10 +25,6 @@ pub use cache_refresh::curated_plugin_cache_version;
 pub use cache_refresh::refresh_curated_plugin_cache;
 pub(crate) use cache_refresh::refresh_non_curated_plugin_cache_from_marketplaces;
 pub(crate) use cache_refresh::refresh_non_curated_plugin_cache_if_contents_changed_detailed;
-use capabilities::PluginHookDiscovery;
-use capabilities::PluginMcpDiscovery;
-pub(crate) use capabilities::PluginSkillInventory;
-pub use capabilities::ResolvedPluginSkills;
 use capabilities::discover_plugin_apps_from_manifest;
 use capabilities::discover_plugin_hooks;
 use capabilities::discover_plugin_mcp_servers_from_manifest;
@@ -42,12 +33,8 @@ pub(crate) use capabilities::load_plugin_apps_from_manifest;
 pub use capabilities::load_plugin_hooks;
 pub use capabilities::load_plugin_mcp_servers;
 pub(crate) use capabilities::load_plugin_mcp_servers_from_manifest;
-pub(crate) use capabilities::load_plugin_skill_inventory;
-use capabilities::load_plugin_skill_inventory_from_roots;
-pub use capabilities::load_plugin_skills;
 pub use capabilities::plugin_app_declarations_from_value;
 pub use capabilities::plugin_capability_summary_from_root;
-use capabilities::plugin_skill_roots;
 pub use materialize::MaterializedMarketplacePluginSource;
 pub use materialize::materialize_marketplace_plugin_source;
 
@@ -64,13 +51,7 @@ pub(crate) struct LoadedPlugins {
 }
 
 enum PluginLoadScope {
-    WithSkills {
-        all_capabilities: bool,
-        configured_remote_skills_only: bool,
-        restriction_product: Option<Product>,
-        skill_config_rules: SkillConfigRules,
-        plugin_skill_snapshots: Option<PluginSkillSnapshots>,
-    },
+    Full,
     HooksOnly,
 }
 
@@ -116,74 +97,16 @@ pub(crate) async fn load_plugins_from_layer_stack(
     config_layer_stack: &ConfigLayerStack,
     extra_plugins: HashMap<String, PluginConfig>,
     store: &PluginStore,
-    plugin_skill_snapshots: Option<&PluginSkillSnapshots>,
-    restriction_product: Option<Product>,
     remote_global_catalog_active: bool,
-    configured_remote_skills_only: bool,
 ) -> Result<LoadedPlugins, String> {
     load_plugins_from_layer_stack_with_scope(
         config_layer_stack,
         extra_plugins,
         store,
         remote_global_catalog_active,
-        PluginLoadScope::WithSkills {
-            all_capabilities: true,
-            configured_remote_skills_only,
-            restriction_product,
-            skill_config_rules: skill_config_rules_from_stack(config_layer_stack),
-            plugin_skill_snapshots: plugin_skill_snapshots.cloned(),
-        },
+        PluginLoadScope::Full,
     )
     .await
-}
-
-/// Apply the same skill and required-app rules without reading hooks or MCP.
-pub(crate) async fn load_plugin_skill_roots_from_layer_stack(
-    config_layer_stack: &ConfigLayerStack,
-    extra_plugins: HashMap<String, PluginConfig>,
-    store: &PluginStore,
-    plugin_skill_snapshots: Option<&PluginSkillSnapshots>,
-    restriction_product: Option<Product>,
-    remote_global_catalog_active: bool,
-    configured_remote_skills_only: bool,
-) -> Result<LoadedPlugins, String> {
-    load_plugins_from_layer_stack_with_scope(
-        config_layer_stack,
-        extra_plugins,
-        store,
-        remote_global_catalog_active,
-        PluginLoadScope::WithSkills {
-            all_capabilities: false,
-            configured_remote_skills_only,
-            restriction_product,
-            skill_config_rules: skill_config_rules_from_stack(config_layer_stack),
-            plugin_skill_snapshots: plugin_skill_snapshots.cloned(),
-        },
-    )
-    .await
-}
-
-/// A plugin's skills drive the app it declares `required`. When config
-/// disables that app its tools are never exposed, so listing the skills would
-/// only offer a dead end.
-fn withhold_skills_without_required_apps(
-    config_layer_stack: &ConfigLayerStack,
-    plugins: &mut [LoadedPlugin<McpServerConfig>],
-) {
-    // An invalid apps policy is reported where apps are resolved; do not guess here.
-    let Ok(policy) = codex_connectors::AppToolPolicyEvaluator::new(config_layer_stack) else {
-        return;
-    };
-    for plugin in plugins {
-        if plugin
-            .apps
-            .iter()
-            .any(|app| app.required && !policy.app_enabled(&app.connector_id.0))
-        {
-            plugin.skill_roots.clear();
-            plugin.has_enabled_skills = false;
-        }
-    }
 }
 
 async fn load_plugins_from_layer_stack_with_scope(
@@ -195,26 +118,9 @@ async fn load_plugins_from_layer_stack_with_scope(
 ) -> Result<LoadedPlugins, String> {
     let stack_for_config = config_layer_stack.clone();
     let store_for_config = store.clone();
-    let configured_only = matches!(&scope, PluginLoadScope::WithSkills {
-        configured_remote_skills_only: true, ..
-    });
-    let (configured_plugins, marketplace_sources, implicit_skills) = tokio::task::spawn_blocking(move || {
+    let (configured_plugins, marketplace_sources) = tokio::task::spawn_blocking(move || {
         let marketplace_config = stack_for_config.effective_config();
         let configured = configured_plugins_from_stack(&stack_for_config, store_for_config.codex_home().as_path());
-        // Preserve MCP, apps and hooks; filter only auto-added remote skill
-        // roots, before inventory parsing and before cache publication.
-        let mut implicit_skills = HashSet::new();
-        if configured_only {
-            for key in extra_plugins.keys() {
-                if let Ok(id) = PluginId::parse(key)
-                    && id.marketplace_name() == REMOTE_GLOBAL_MARKETPLACE_NAME
-                    && !configured.contains_key(key)
-                    && !configured.contains_key(&format!("{}@{}", id.plugin_name(), crate::OPENAI_CURATED_MARKETPLACE_NAME))
-                {
-                    implicit_skills.insert(key.clone());
-                }
-            }
-        }
         let configured_plugins = merge_configured_plugins_with_remote_installed(
             configured,
             extra_plugins,
@@ -240,7 +146,7 @@ async fn load_plugins_from_layer_stack_with_scope(
                 });
             }
         }
-        (configured_plugins, marketplace_sources, implicit_skills)
+        (configured_plugins, marketplace_sources)
     })
     .await
     .map_err(|err| format!("failed to resolve configured plugins: {err}"))?;
@@ -262,10 +168,9 @@ async fn load_plugins_from_layer_stack_with_scope(
                 .and_then(|id| marketplace_sources.get(id.marketplace_name()).cloned());
             let store = store.clone();
             let scope = Arc::clone(&scope);
-            let skip_skills = implicit_skills.contains(&configured_name);
             in_flight.spawn(async move {
                 let (plugin, retryable_failure) =
-                    load_plugin(configured_name, &plugin, &store, &scope, expected_source, skip_skills).await;
+                    load_plugin(configured_name, &plugin, &store, &scope, expected_source).await;
                 (index, plugin, retryable_failure)
             });
         }
@@ -279,20 +184,17 @@ async fn load_plugins_from_layer_stack_with_scope(
     }
     // Consumers keep the first active plugin for duplicates. Do not expose completion order.
     completed.sort_unstable_by_key(|(index, _)| *index);
-    let mut plugins = completed
+    let plugins = completed
         .into_iter()
         .map(|(_, plugin)| plugin)
         .collect::<Vec<_>>();
-    if matches!(&*scope, PluginLoadScope::WithSkills { .. }) {
-        withhold_skills_without_required_apps(config_layer_stack, &mut plugins);
-    }
     Ok(LoadedPlugins {
         plugins,
         retryable_failure,
     })
 }
 
-/// Load hooks from enabled plugins without loading their skills, MCP servers, or apps.
+/// Load hooks from enabled plugins without loading their MCP servers, or apps.
 pub async fn load_plugin_hooks_from_layer_stack(
     config_layer_stack: &ConfigLayerStack,
     extra_plugins: HashMap<String, PluginConfig>,
@@ -472,7 +374,6 @@ async fn load_plugin(
     store: &PluginStore,
     scope: &PluginLoadScope,
     expected_source: Option<Result<String, String>>,
-    skip_skills: bool,
 ) -> (LoadedPlugin<McpServerConfig>, bool) {
     let plugin_id = PluginId::parse(&config_name);
     let installation_retryable = plugin_id.is_ok();
@@ -498,13 +399,9 @@ async fn load_plugin(
         manifest_name: None,
         plugin_namespace: None,
         manifest_description: None,
-        tool_exposure: None,
         root,
         installation_id: installation.as_ref().ok().and_then(|installation| installation.installation_id.clone()),
         enabled: plugin.enabled,
-        skill_roots: Vec::new(),
-        disabled_skill_paths: HashSet::new(),
-        has_enabled_skills: false,
         mcp_servers: HashMap::new(),
         apps: Vec::new(),
         hook_sources: Vec::new(),
@@ -517,7 +414,7 @@ async fn load_plugin(
         return (loaded_plugin, false);
     }
 
-    // Keep this shared lease through manifest, MCP, hook and skill parsing.
+    // Keep this shared lease through manifest, MCP, app and hook parsing.
     // Publishers fail busy rather than replacing files midway through a read.
     let installation = match installation {
         Ok(installation) => installation,
@@ -554,40 +451,18 @@ async fn load_plugin(
         }
     };
 
-    if let PluginLoadScope::WithSkills {
-        plugin_skill_snapshots: Some(snapshots),
-        ..
-    } = scope
-    {
-        let store = store.clone();
-        let id = loaded_plugin_id.clone();
-        let root = plugin_root.clone();
-        let installation_id = installation.installation_id.clone();
-        snapshots.bind_installation(plugin_root.clone(), loaded_plugin_id.as_key(), Arc::new(move || {
-            store.read_plugin(&id).ok().filter(|current|
-                current.root.as_ref() == Some(&root) && current.installation_id == installation_id)
-                .map(|lease| Box::new(lease) as Box<dyn Send + Sync>)
-        }));
-    }
-
     let root_for_manifest = plugin_root.clone();
-    let load_skill_roots = !skip_skills && matches!(scope, PluginLoadScope::WithSkills { .. });
     let manifest = tokio::task::spawn_blocking(move || {
         if !root_for_manifest.as_path().is_dir() {
             return Err("path does not exist or is not a directory".to_string());
         }
         let manifest = load_plugin_manifest(root_for_manifest.as_path())
             .ok_or_else(|| "missing or invalid plugin.json".to_string())?;
-        let skill_roots = if load_skill_roots {
-            plugin_skill_roots(&root_for_manifest, &manifest.paths)
-        } else {
-            Vec::new()
-        };
-        Ok((manifest, skill_roots))
+        Ok(manifest)
     })
     .await
     .unwrap_or_else(|err| Err(format!("failed to read plugin manifest: {err}")));
-    let (manifest, skill_roots) = match manifest {
+    let manifest = match manifest {
         Ok(manifest) => manifest,
         Err(err) => {
             loaded_plugin.error = Some(err);
@@ -597,18 +472,7 @@ async fn load_plugin(
 
     let manifest_paths = &manifest.paths;
     loaded_plugin.plugin_namespace = Some(manifest.name.clone());
-    let read_full = matches!(
-        scope,
-        PluginLoadScope::WithSkills {
-            all_capabilities: true,
-            ..
-        }
-    );
-    let read_hooks = read_full || matches!(scope, PluginLoadScope::HooksOnly);
     let hooks = async {
-        if !read_hooks {
-            return Ok(PluginHookDiscovery::default());
-        }
         let plugin_root = plugin_root.clone();
         let plugin_id = loaded_plugin_id.clone();
         let plugin_data_root = store.plugin_data_root(&plugin_id);
@@ -620,19 +484,10 @@ async fn load_plugin(
     };
     let mut retryable_failure = false;
     let hooks = match scope {
-        PluginLoadScope::WithSkills {
-            restriction_product,
-            skill_config_rules,
-            plugin_skill_snapshots,
-            ..
-        } => {
+        PluginLoadScope::Full => {
             loaded_plugin.manifest_name = Some(manifest.display_name().to_string());
             loaded_plugin.manifest_description = manifest.description.clone();
-            loaded_plugin.skill_roots = skill_roots;
             let mcp = async {
-                if !read_full {
-                    return PluginMcpDiscovery::default();
-                }
                 discover_plugin_mcp_servers_from_manifest(
                     plugin_root.as_path(),
                     manifest_paths,
@@ -640,29 +495,16 @@ async fn load_plugin(
                 )
                 .await
             };
-            let (inventory, mcp_servers, apps, hooks) = tokio::join!(
-                load_plugin_skill_inventory_from_roots(
-                    &plugin_root,
-                    &loaded_plugin_id,
-                    &manifest,
-                    loaded_plugin.skill_roots.clone(),
-                    *restriction_product,
-                    plugin_skill_snapshots.as_ref(),
-                ),
+            let (mcp_servers, apps, hooks) = tokio::join!(
                 mcp,
                 discover_plugin_apps_from_manifest(plugin_root.as_path(), manifest_paths),
                 hooks,
             );
-            retryable_failure |= inventory.retryable_failure;
-            let resolved_skills = inventory.resolve(skill_config_rules);
-            loaded_plugin.has_enabled_skills = resolved_skills.has_enabled_skills();
-            loaded_plugin.disabled_skill_paths = resolved_skills.disabled_skill_paths;
             loaded_plugin.mcp_servers = mcp_servers.mcp_servers;
             loaded_plugin.apps = apps.apps;
             retryable_failure |= mcp_servers.retryable_failure || apps.retryable_failure;
             loaded_plugin.load_warnings.extend(mcp_servers.warnings);
             loaded_plugin.load_warnings.extend(apps.warnings);
-            loaded_plugin.tool_exposure = manifest.tool_exposure.clone();
             hooks
         }
         PluginLoadScope::HooksOnly => hooks.await,

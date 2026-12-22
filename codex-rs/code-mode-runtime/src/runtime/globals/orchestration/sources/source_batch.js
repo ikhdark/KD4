@@ -2,10 +2,14 @@
 function renderRangeUpdates(updates, lines, check) {
   const files = new Map();
   let remaining = 8 * 1024 * 1024;
-  const append = (file, part, pending) => {
+  // Native edits borrow each replaced line's ending, repeating the last
+  // donor when a range grows. Insertions borrow the following line at a gap.
+  const ending = (text, end) => text[end - 1] === "\n"
+    ? (text[end - 2] === "\r" ? "\r\n" : "\n") : "";
+  const append = (file, part, pending = "") => {
     if (file.pending) {
-      file.parts.push(file.newline);
-      remaining -= file.newline.length;
+      file.parts.push(file.pending);
+      remaining -= file.pending.length;
     }
     remaining -= part.length;
     check(remaining >= 0, previewLimitMessage);
@@ -16,39 +20,56 @@ function renderRangeUpdates(updates, lines, check) {
     if (end <= file.cursor) return;
     const {original, offsets, cursor, bom} = file;
     const kept = original.slice(cursor ? offsets[cursor] : bom.length, offsets[end]);
-    append(file, kept, !kept.endsWith("\n"));
+    append(file, kept, kept.endsWith("\n") ? "" : file.fallback);
   };
   for (const [path, hash, start, end, replacement] of updates) {
     const {text, offsets} = lines(path);
     check(end < offsets.length, "range outside source: " + path);
     let file = files.get(path);
     if (!file) {
-      const newline = text.includes("\r\n") ? "\r\n" : "\n";
-      check(!/\r(?!\n)/.test(text) && (newline === "\n" || !/(?:^|[^\r])\n/.test(text)),
-        "preview needs uniform LF or CRLF line endings: " + path);
+      check(!/\r(?!\n)/.test(text), "preview needs LF or CRLF line endings: " + path);
+      const fallback = ending(text, offsets.at(-2)) || ending(text, offsets[1]) || "\n";
       const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
-      file = {path, hash, newline, original:text, offsets, bom, parts:[bom], cursor:0, pending:false};
+      file = {path, hash, fallback, original:text, offsets, bom, parts:[bom], cursor:0, pending:""};
       files.set(path, file);
       remaining -= bom.length;
     }
     keep(file, start === "after" ? end : start - 1);
-    for (const line of replacement) {
+    for (const [index, line] of replacement.entries()) {
       check(!line.startsWith("\uFEFF") && line.isWellFormed(), "ambiguous signature or malformed line: " + path);
-      append(file, line, true);
+      const donor = start === "after" ? Math.min(end + 1, offsets.length - 1) : Math.min(start + index, end);
+      append(file, line, ending(text, offsets[donor]) || file.fallback);
     }
     file.cursor = end;
   }
   return Array.from(files.values(), file => {
     const {path, hash, original, offsets, parts} = file;
     keep(file, offsets.length - 1);
-    if (file.pending && (!original || original.endsWith("\n"))) append(file, "", false);
+    if (file.pending && (!original || original.endsWith("\n"))) append(file, "");
     const text = parts.join("");
     check(text !== original, "unchanged postimage: " + path);
     return {path, source_sha256:hash, text};
   });
 }
 
+// Navigation within acquired evidence only; never use this name as a write target.
+function snapshotRelativePath(row) {
+  const initial = row.value?.initial;
+  const alias = initial?.cwd_relative_path;
+  if (row.file_complete && row.value?.file_complete && row.path === initial?.path &&
+      !initial.git_source && !initial.module_resolution && initial.snapshot_original_utf8 === true &&
+      typeof alias === "string" && alias && !alias.includes(":") &&
+      alias.split("/").every(part => part && part !== "." && part !== "..")) return alias;
+}
+
 function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan) {
+  const SourceState = Object.freeze({
+    Rejected: BatchStatus.Rejected, Unchanged: "unchanged", Clipped: "clipped", Full: "full", Partial: "partial",
+  });
+  const SourceChange = Object.freeze({
+    Unavailable: "unavailable", NewScope: "new_scope", Unknown: "unknown", DifferentSource: "different_source",
+    SameHash: "same_hash", Changed: "changed", OutsideScope: "outside_scope",
+  });
   // An index over existing receipts, never a replacement for their authority.
   // No cell-global cache: a new batch cannot inherit another read's coverage.
   Object.defineProperty(globalThis, "source_batch", {
@@ -62,31 +83,29 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
       for (const row of rows) {
         const path = row?.path;
         check(typeof path === "string" && path.trim() && !entries.has(path) &&
-          (row.status === "fulfilled" || row.status === "rejected"), "expected distinct read_files paths");
+          (row.status === BatchStatus.Fulfilled || row.status === BatchStatus.Rejected), "expected distinct read_files paths");
         const value = row.value;
         const initial = value?.initial;
-        if (row.status === "rejected") {
-          entries.set(path, { row, info: { path, state: "rejected",
+        if (row.status === BatchStatus.Rejected) {
+          entries.set(path, { row, info: { path, state: SourceState.Rejected,
             reason: String(row.reason?.message ?? row.reason) } });
           continue;
         }
-        const { environment_id, path: resolved, source_sha256, git_source } = initial ?? {};
+        check(initial, "expected a read_files row with value.initial for " + path +
+          "; for a direct read_file receipt use its results instead");
+        const { environment_id, path: resolved, source_sha256, git_source } = initial;
         check(typeof environment_id === "string" && environment_id && typeof resolved === "string" && resolved && typeof source_sha256 === "string" &&
           /^[a-f0-9]{64}$/.test(source_sha256), "missing source identity: " + path);
-        const state = value.unchanged === true ? "unchanged" :
-          value.selection_complete === false ? "clipped" :
-          row.file_complete && value.file_complete ? "full" : "partial";
+        const state = value.unchanged === true ? SourceState.Unchanged :
+          value.selection_complete === false ? SourceState.Clipped :
+          row.file_complete && value.file_complete ? SourceState.Full : SourceState.Partial;
         const info = { path, state, environment_id, resolved, source_sha256,
           ...(initial.module_resolution && { requested_path: initial.requested_path,
             resolved_path: resolved, module_resolution: initial.module_resolution }),
           ...(git_source && { commit: git_source.commit_oid }) };
         entries.set(path, { row, info });
-        const alias = initial.cwd_relative_path;
-        if (state === "full" && path === resolved && !git_source && !initial.module_resolution &&
-            initial.snapshot_original_utf8 === true && typeof alias === "string" && alias &&
-            !alias.includes(":") && alias.split("/").every(part => part && part !== "." && part !== "..")) {
-          relative.set(alias, relative.has(alias) ? null : path);
-        }
+        const alias = state === SourceState.Full && snapshotRelativePath(row);
+        if (alias) relative.set(alias, relative.has(alias) ? null : path);
       }
       const manifest = () => Array.from(entries.values(), ({ info }) => ({ ...info }));
       const delta = prior => {
@@ -97,19 +116,25 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
         for (const [path, { info }] of entries) {
           const old = before.get(path);
           before.delete(path);
-          const status = info.state === "rejected" ? "unavailable" : !old ? "new_scope" :
-            old.state === "rejected" || !/^[a-f0-9]{64}$/.test(old.source_sha256) ? "unknown" :
+          const status = info.state === SourceState.Rejected ? SourceChange.Unavailable : !old ? SourceChange.NewScope :
+            old.state === SourceState.Rejected || !/^[a-f0-9]{64}$/.test(old.source_sha256) ? SourceChange.Unknown :
             old.environment_id !== info.environment_id || old.resolved !== info.resolved ||
-            old.commit !== info.commit ? "different_source" :
-            old.source_sha256 === info.source_sha256 ? "same_hash" : "changed";
+            old.commit !== info.commit ? SourceChange.DifferentSource :
+            old.source_sha256 === info.source_sha256 ? SourceChange.SameHash : SourceChange.Changed;
           changes.push({ path, status });
         }
-        for (const path of before.keys()) changes.push({ path, status: "outside_scope" });
+        for (const path of before.keys()) changes.push({ path, status: SourceChange.OutsideScope });
         return changes;
       };
-      const file = path => {
+      const available = path => {
         const entry = entries.get(path);
-        check(entry && entry.info.state !== "rejected", "unavailable path: " + path);
+        if (entry?.info.state === SourceState.Rejected)
+          fail("source_batch: unavailable path: " + path + ": " + entry.info.reason.slice(0, 400), rows);
+        check(entry, "unavailable path: " + path);
+        return entry;
+      };
+      const file = path => {
+        const entry = available(path);
         const { row, info } = entry;
         const initial = row.value.initial;
         check(initial.source_sha256 === info.source_sha256 && initial.path === info.resolved &&
@@ -182,8 +207,9 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
         rows, manifest, delta,
         async refresh() {
           const hashes = [];
-          for (const [path, { info }] of entries) {
-            check(info.state === "full" && !info.commit, "refresh requires full live sources: " + path);
+          for (const path of entries.keys()) {
+            const { info } = available(path);
+            check(info.state === SourceState.Full && !info.commit, "refresh requires full live sources: " + path);
             file(path);
             hashes.push([path, info.source_sha256]);
           }
@@ -216,7 +242,8 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
           // as windows(); no request means the original line_ranges selection.
           const selected = new Map();
           if (requests === undefined) {
-            for (const [path, { row }] of entries) {
+            for (const path of entries.keys()) {
+              const { row } = available(path);
               check(Array.isArray(row.value?.line_windows), "expected line_ranges results: " + path);
               selected.set(path, row.value.line_windows);
             }

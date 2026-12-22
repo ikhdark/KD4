@@ -29,7 +29,6 @@ use crate::config_lock::read_config_lock_from_path;
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct ConfigOverrides {
     pub model: Option<String>,
-    pub review_model: Option<String>,
     pub cwd: Option<PathBuf>,
     pub approval_policy: Option<AskForApproval>,
     /// Default approval policy for headless clients when no explicit override is set.
@@ -232,6 +231,26 @@ impl ConfigBuilder {
 }
 
 impl Config {
+    pub fn has_inherited_reasoning_effort(&self) -> bool {
+        self.config_layer_stack.layers_high_to_low().iter()
+            .find(|layer| layer.config.get("model_reasoning_effort").is_some())
+            .is_some_and(|layer| layer.name.precedence() < ConfigLayerSource::SessionFlags.precedence())
+    }
+
+    /// Typed model selections replace the merged model; RPC config and CLI
+    /// overrides share the session layer. Only lower-priority defaults may
+    /// be reconsidered when the selected model differs from the saved one.
+    pub fn inherits_reasoning_effort_for_model(&self, model: &str) -> bool {
+        if !self.has_inherited_reasoning_effort() {
+            return false;
+        }
+        let layers = self.config_layer_stack.layers_high_to_low();
+        let saved_model = layers.iter()
+            .filter(|layer| !is_session_layer(&layer.name))
+            .find_map(|layer| layer.config.get("model").and_then(TomlValue::as_str));
+        saved_model != Some(model)
+    }
+
     pub async fn rebuild_preserving_session_layers(
         &self,
         refreshed_config: &Config,

@@ -155,7 +155,6 @@ async fn maybe_run_model_transition_compact(
     run_auto_compact(
         sess,
         step_context,
-        /*selected_skill_invocations*/ &[],
         client_session,
         /*prefetched_world_state*/ None,
         reason,

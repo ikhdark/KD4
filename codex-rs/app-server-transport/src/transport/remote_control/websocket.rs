@@ -20,6 +20,7 @@ use super::diagnostic_remote_control_url;
 use super::protocol::ClientId;
 use super::protocol::RemoteControlTarget;
 use super::protocol::StreamId;
+use super::publish_status_change;
 use super::remote_control_status_with_connection_status;
 use super::segment::ClientSegmentReassembler;
 use crate::transport::ControlReserveSender;
@@ -70,6 +71,13 @@ fn observe_socket(generation: Option<uuid::Uuid>, kind: &str, mut facts: serde_j
         facts["socket_generation"] = generation.to_string().into();
         let _ = codex_protocol::timing::observations::record(kind, "", "", "", facts);
     }
+}
+
+fn socket_failure_facts(error: &std::io::Error) -> serde_json::Value {
+    let class = error.get_ref()
+        .and_then(|source| source.downcast_ref::<tungstenite::Error>())
+        .map(websocket_error_class);
+    serde_json::json!({"io_error_kind": format!("{:?}", error.kind()), "websocket_error_class": class})
 }
 
 fn websocket_error_class(error: &tungstenite::Error) -> &'static str {
@@ -146,7 +154,14 @@ pub(super) struct RemoteControlAuthContext<'a> {
     auth_change_rx: &'a mut watch::Receiver<u64>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkerJoin {
+    Drained,
+    AbortRequestedThenDrained,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 enum ConnectionEndReason {
     Shutdown,
     Disabled,
@@ -187,20 +202,8 @@ impl RemoteControlStatusPublisher {
     }
 
     fn publish_status(&self, connection_status: RemoteControlConnectionStatus) {
-        let mut status_change = None;
-        self.tx.send_if_modified(|status| {
-            if self.retired() {
-                return false;
-            }
-            let next_status =
-                remote_control_status_with_connection_status(status, connection_status);
-            if *status == next_status {
-                return false;
-            }
-
-            status_change = Some((status.clone(), next_status.clone()));
-            *status = next_status;
-            true
+        let status_change = publish_status_change(&self.tx, |status| {
+            (!self.retired()).then(|| remote_control_status_with_connection_status(status, connection_status))
         });
         if let Some((previous_status, next_status)) = status_change {
             info!(
@@ -245,24 +248,14 @@ impl RemoteControlStatusPublisher {
     }
 
     pub(super) fn publish_environment_id(&self, environment_id: Option<String>) {
-        let mut status_change = None;
-        self.tx.send_if_modified(|status| {
+        let status_change = publish_status_change(&self.tx, |status| {
             if self.retired() || status.status == RemoteControlConnectionStatus::Disabled {
-                return false;
+                return None;
             }
-            let next_status = RemoteControlStatusChangedNotification {
-                status: status.status,
-                server_name: status.server_name.clone(),
-                installation_id: status.installation_id.clone(),
+            Some(RemoteControlStatusChangedNotification {
                 environment_id,
-            };
-            if *status == next_status {
-                return false;
-            }
-
-            status_change = Some((status.clone(), next_status.clone()));
-            *status = next_status;
-            true
+                ..status.clone()
+            })
         });
         if let Some((previous_status, next_status)) = status_change {
             info!(
@@ -499,7 +492,7 @@ impl RemoteControlWebsocket {
             socket_generation,
             "mobile_socket_reconnect_scheduled",
             serde_json::json!({
-                "reason": format!("{connection_end_reason:?}"),
+                "reason": connection_end_reason,
                 "retry_delay_ms": u64::try_from(reconnect_delay.as_millis()).ok(),
             }),
         );
@@ -780,7 +773,7 @@ impl RemoteControlWebsocket {
         // the connection owner's cancellation boundary, not the first signal.
         let cancel_boundary_ns = socket_generation.and_then(|_| journal_ns(std::time::Instant::now()));
 
-        let abort_requested = Self::join_connection_workers(&mut join_set, REMOTE_CONTROL_CONNECTION_SHUTDOWN_TIMEOUT)
+        let worker_join = Self::join_connection_workers(&mut join_set, REMOTE_CONTROL_CONNECTION_SHUTDOWN_TIMEOUT)
             .await;
         if matches!(connection_end_reason, ConnectionEndReason::ConnectionWorkerStopped)
             && self.server_event_rx.lock().await.capacity_recovery_requested
@@ -789,10 +782,10 @@ impl RemoteControlWebsocket {
         }
         if socket_generation.is_some() {
             observe_socket(socket_generation, "mobile_socket_ended", serde_json::json!({
-                "reason": format!("{connection_end_reason:?}"),
+                "reason": connection_end_reason,
                 "socket_cancel_boundary_ns": cancel_boundary_ns,
                 "connection_workers_joined_ns": journal_ns(std::time::Instant::now()),
-                "connection_worker_join": if abort_requested { "abort_requested_then_drained" } else { "drained" },
+                "connection_worker_join": worker_join,
             }));
         }
         if matches!(
@@ -854,12 +847,12 @@ impl RemoteControlWebsocket {
     async fn join_connection_workers(
         join_set: &mut tokio::task::JoinSet<()>,
         shutdown_timeout: std::time::Duration,
-    ) -> bool {
+    ) -> WorkerJoin {
         if tokio::time::timeout(shutdown_timeout, Self::drain_join_set(join_set))
             .await
             .is_ok()
         {
-            return false;
+            return WorkerJoin::Drained;
         }
 
         warn!(
@@ -869,7 +862,7 @@ impl RemoteControlWebsocket {
         );
         join_set.abort_all();
         Self::drain_join_set(join_set).await;
-        true
+        WorkerJoin::AbortRequestedThenDrained
     }
 
     async fn drain_join_set(join_set: &mut tokio::task::JoinSet<()>) {

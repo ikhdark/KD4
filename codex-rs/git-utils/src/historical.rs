@@ -88,6 +88,10 @@ pub(crate) fn relative_git_path(path: &str) -> Result<String, String> {
     Ok(path)
 }
 
+pub(crate) fn relative_git_paths(paths: &[String]) -> Result<Vec<String>, String> {
+    paths.iter().map(|path| relative_git_path(path)).collect()
+}
+
 pub(crate) fn valid_oid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }

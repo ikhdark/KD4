@@ -33,10 +33,6 @@
                 },
                 "sandbox_approval": {
                   "type": "boolean"
-                },
-                "skill_approval": {
-                  "default": false,
-                  "type": "boolean"
                 }
               },
               "required": [
@@ -69,6 +65,12 @@
         {
           "type": "null"
         }
+      ]
+    },
+    "approvalsReviewer": {
+      "enum": [
+        "user",
+        null
       ]
     },
     "baseInstructions": {
@@ -152,6 +154,20 @@
             "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
           }
         }
+      ]
+    },
+    "sandbox": {
+      "enum": [
+        "danger-full-access",
+        null
+      ]
+    },
+    "sandboxPolicy": {
+      "enum": [
+        {
+          "type": "dangerFullAccess"
+        },
+        null
       ]
     },
     "serviceTier": {

@@ -101,19 +101,22 @@ struct CustodyDiagnostics {
     state: AtomicUsize,
 }
 
+#[derive(Clone, Copy)]
+enum CustodyChange {
+    Reserved { wait_micros: u128 },
+    Released,
+}
+
 impl CustodyDiagnostics {
-    fn record(&self, bytes: usize, release: bool, wait_micros: u128) {
+    fn record(&self, bytes: usize, change: CustodyChange) {
         const MIB: usize = 1024 * 1024;
         const SAMPLED: usize = 1 << (usize::BITS - 1);
         if bytes == 0 {
             return;
         }
-        let count_after = |previous| {
-            if release {
-                previous - bytes
-            } else {
-                previous + bytes
-            }
+        let count_after = |previous| match change {
+            CustodyChange::Reserved { .. } => previous + bytes,
+            CustodyChange::Released => previous - bytes,
         };
         let previous_state = self
             .state
@@ -124,10 +127,17 @@ impl CustodyDiagnostics {
             });
         let previous = previous_state & !SAMPLED;
         let resident = count_after(previous);
-        let global = if release {
-            DIAGNOSTIC_GLOBAL_BYTES.fetch_sub(bytes, Ordering::Relaxed) - bytes
-        } else {
-            DIAGNOSTIC_GLOBAL_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes
+        let (phase, wait_micros, global) = match change {
+            CustodyChange::Reserved { wait_micros } => (
+                "reserved",
+                wait_micros,
+                DIAGNOSTIC_GLOBAL_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes,
+            ),
+            CustodyChange::Released => (
+                "released",
+                0,
+                DIAGNOSTIC_GLOBAL_BYTES.fetch_sub(bytes, Ordering::Relaxed) - bytes,
+            ),
         };
         // Coalesce by MiB boundary and report the end of the sampled burst.
         // Counters are diagnostic; never log bytes, command, path or credentials.
@@ -136,7 +146,7 @@ impl CustodyDiagnostics {
         {
             log::debug!(target: DIAGNOSTIC_TARGET,
                 "stdin_custody channel={} phase={} bytes={} resident={} global={} wait_us={}",
-                self.channel, if release { "released" } else { "reserved" }, bytes,
+                self.channel, phase, bytes,
                 resident, global, wait_micros);
         }
     }
@@ -163,7 +173,7 @@ impl StdinPayload {
 impl Drop for StdinPayload {
     fn drop(&mut self) {
         if let Some(diagnostics) = &self.diagnostics {
-            diagnostics.record(self.charged_len, true, 0);
+            diagnostics.record(self.charged_len, CustodyChange::Released);
         }
     }
 }
@@ -204,7 +214,10 @@ struct StdinReservation<'a> {
 impl<'a> StdinReservation<'a> {
     fn finish(self, bytes: Vec<u8>) -> StdinPermit<'a> {
         if let (Some(diagnostics), Some(started)) = (&self.diagnostics, self.diagnostic_started) {
-            diagnostics.record(bytes.len(), false, started.elapsed().as_micros());
+            diagnostics.record(
+                bytes.len(),
+                CustodyChange::Reserved { wait_micros: started.elapsed().as_micros() },
+            );
         }
         StdinPermit {
             slot: self.slot,

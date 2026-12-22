@@ -10,7 +10,7 @@ use super::floor_char_boundary;
 /// receipts are unchanged. Short bodies cost less than a reference.
 pub(in crate::tools::code_mode) fn compact_emitted_native_read(entry: &JsonValue, emitted: &[&str]) -> Option<JsonValue> {
     if entry["failed"] != false
-        || !matches!(entry["tool_name"].as_str(), Some("read_file" | "read_tool_output"))
+        || !entry["tool_name"].as_str().is_some_and(codex_code_mode::is_read_name)
     {
         return None;
     }
@@ -27,7 +27,7 @@ pub(in crate::tools::code_mode) fn compact_emitted_native_read(entry: &JsonValue
     let mut presentation = result.clone();
     let mut changed = false;
     for row in presentation.get_mut("results")?.as_array_mut()? {
-        if row["status"] != "ok" || row["complete"] != true {
+        if !codex_tool_artifacts::ToolOutputSelectorResult::is_complete_row(row) {
             continue;
         }
         changed |= compact_emitted_source_text(row, emitted);
@@ -101,7 +101,7 @@ pub(in crate::tools::code_mode) fn compact_emitted_packet_recovery(
             "canonical_bytes": serialized.len(),
             "notice": "Exact result appears earlier in this cell output and its canonical artifact; do not replay the call.",
         });
-    } else if matches!(entry["tool_name"].as_str(), Some("exec_command" | "cargo_workspace"))
+    } else if entry["tool_name"].as_str().is_some_and(codex_code_mode::is_command_launch_name)
         && result["process_exited"] == true
         && result["exit_code"] == 0
         && result.get("session_id").is_none_or(JsonValue::is_null)
@@ -140,7 +140,7 @@ pub(in crate::tools::code_mode) fn compact_emitted_packet_recovery(
 pub(in crate::tools::code_mode) fn compact_escaped_command_display(entry: &mut JsonValue, emitted: &str) -> bool {
     if emitted.is_empty()
         || entry["failed"] != false
-        || !matches!(entry["tool_name"].as_str(), Some("exec_command" | "cargo_workspace" | "write_stdin"))
+        || !entry["tool_name"].as_str().is_some_and(codex_code_mode::is_command_name)
     {
         return false;
     }
@@ -204,10 +204,7 @@ fn exact_emitted_offset(expected: &str, emitted: &str) -> Option<usize> {
 /// completed failure's display. The canonical directory retains both.
 pub(in crate::tools::code_mode) fn compact_exact_failed_command_streams(entry: &mut JsonValue) -> bool {
     if entry["failed"] != true
-        || !matches!(
-            entry["tool_name"].as_str(),
-            Some("exec_command" | "cargo_workspace" | "write_stdin")
-        )
+        || !entry["tool_name"].as_str().is_some_and(codex_code_mode::is_command_name)
     {
         return false;
     }
@@ -217,7 +214,8 @@ pub(in crate::tools::code_mode) fn compact_exact_failed_command_streams(entry: &
     else {
         return false;
     };
-    if result.get("execution_state").and_then(JsonValue::as_str) != Some("exited")
+    if result.get("execution_state").and_then(JsonValue::as_str)
+        != Some(codex_code_mode::command_outcome::ExecutionState::Exited.as_str())
         || !result
             .get("exit_code")
             .and_then(JsonValue::as_i64)
@@ -312,7 +310,7 @@ pub(in crate::tools::code_mode) fn is_complete_text_read(result: &JsonValue) -> 
         && result["file_complete"] == true
         && result["results"].as_array().is_some_and(|rows| {
             !rows.is_empty() && rows.iter().all(|row| {
-                row["status"] == "ok" && row["complete"] == true && row["text"].is_string()
+                codex_tool_artifacts::ToolOutputSelectorResult::is_complete_row(row) && row["text"].is_string()
             })
         })
 }

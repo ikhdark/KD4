@@ -196,6 +196,7 @@ pub async fn read_mcp_resource(
 #[derive(Debug, Clone)]
 pub struct McpServerStatusSnapshot {
     pub server_infos: HashMap<String, McpServerInfo>,
+    pub server_capabilities: HashMap<String, serde_json::Value>,
     pub tools_by_server: HashMap<String, HashMap<String, Tool>>,
     pub resources: HashMap<String, Vec<Resource>>,
     pub resource_templates: HashMap<String, Vec<ResourceTemplate>>,
@@ -252,6 +253,7 @@ async fn collect_mcp_server_status_snapshot_impl(
     if mcp_servers.is_empty() {
         return McpServerStatusSnapshot {
             server_infos: HashMap::new(),
+            server_capabilities: HashMap::new(),
             tools_by_server: HashMap::new(),
             resources: HashMap::new(),
             resource_templates: HashMap::new(),
@@ -437,9 +439,9 @@ async fn collect_mcp_server_status_snapshot_from_manager(
     resource_templates: crate::McpServerCollection<rmcp::model::ListResourceTemplatesResult>,
     mut tool_errors: Vec<McpServerCollectionError>,
 ) -> McpServerStatusSnapshot {
-    let (tools, server_infos) = tokio::join!(
+    let (tools, (server_infos, server_capabilities)) = tokio::join!(
         mcp_connection_manager.list_all_tools_snapshot(),
-        mcp_connection_manager.list_available_server_infos(),
+        mcp_connection_manager.list_available_server_metadata(),
     );
 
     let mut tools_by_server = HashMap::<String, HashMap<String, Tool>>::new();
@@ -466,6 +468,7 @@ async fn collect_mcp_server_status_snapshot_from_manager(
     let mut resource_errors: Vec<_> = resources.errors.into_iter().chain(resource_templates.errors).collect();
     McpServerStatusSnapshot {
         server_infos,
+        server_capabilities,
         tools_by_server,
         tool_errors,
         resources: convert_mcp_resources(

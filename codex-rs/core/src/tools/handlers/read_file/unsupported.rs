@@ -1,3 +1,5 @@
+use codex_tool_artifacts::SelectionStatus;
+use codex_tool_artifacts::source::ReadMode;
 use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
 use serde_json::json;
@@ -111,34 +113,50 @@ impl WithheldSearch {
     }
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ClassificationScope {
+    CompleteFile,
+    Prefix,
+}
+
 pub(super) async fn unsupported_text_output(
     invocation: &ToolInvocation,
+    args: &ReadFileArgs,
     path: &codex_utils_path_uri::PathUri,
     environment_id: &str,
     (file_bytes, inspected_bytes, revision): (u64, usize, Option<&str>),
     classification: encoding::Classification,
-    snapshot: Option<Vec<u8>>,
-    search: Option<WithheldSearch>,
+    (snapshot, search): (Option<Vec<u8>>, Option<WithheldSearch>),
 ) -> Result<EnvironmentFileRead, FunctionCallError> {
-    let options = ranges::binary_recovery(path, 0, file_bytes, revision);
+    let scope = if inspected_bytes as u64 == file_bytes {
+        ClassificationScope::CompleteFile
+    } else {
+        ClassificationScope::Prefix
+    };
     let mut output = json!({
         "path":path.inferred_native_path_string(), "canonical_uri":path.to_string(),
-        "environment_id":environment_id, "read_mode":"unsupported_text",
-        "file_bytes":file_bytes, "classification":classification, "binary_recovery":options,
-        "classification_scope":if inspected_bytes as u64 == file_bytes { "complete_file" } else { "prefix" },
+        "environment_id":environment_id, "read_mode":ReadMode::UnsupportedText,
+        "file_bytes":file_bytes, "classification":classification,
+        "classification_scope":scope,
         "inspected_bytes":inspected_bytes,
-        "complete":false, "delivered_selection_complete":false, "selection_status":"failed",
+        "complete":false, "delivered_selection_complete":false, "selection_status":SelectionStatus::Failed,
         "file_complete":false, "retained_bytes":0, "retained_artifact_complete":false, "results":[],
-        "delivery_note":"Content was withheld before display. Classification covers only inspected_bytes in classification_scope, not definitive format detection. No snapshot was retained; recovery reads current original bytes through the same filesystem permissions and bounds.",
     });
+    if args.confined() {
+        output["intent"] = json!(super::arguments::ReadIntent::Confined);
+        output["delivery_note"] = json!("Content was withheld before display. No snapshot was retained. Confined reads do not support live byte recovery; do not reopen without confinement.");
+    } else {
+        output["binary_recovery"] = ranges::binary_recovery(path, 0, file_bytes, revision);
+        output["delivery_note"] = json!("Content was withheld before display. Classification covers only inspected_bytes in classification_scope, not definitive format detection. No snapshot was retained; recovery reads current original bytes through the same filesystem permissions and bounds.");
+    }
     if let Some(revision) = revision {
         output["file_revision"] = json!(revision);
     }
     if let Some(search) = search
         && snapshot.is_none()
-        && inspected_bytes as u64 == file_bytes
-        && output["classification"]["kind"] == "likely_binary"
-        && output["classification"]["encoding"] == "utf-8"
+        && matches!(scope, ClassificationScope::CompleteFile)
+        && classification.is_likely_binary_utf8()
         && let Some(positions) = search.positions(invocation).await
     {
         // Fit only the optional spans. Keep exact counts (including misses)
@@ -164,7 +182,6 @@ pub(super) async fn unsupported_text_output(
             }
         }
     }
-    let mut model = output.clone();
     if let Some(bytes) = snapshot
         && !invocation.cancellation_token.is_cancelled()
     {
@@ -177,10 +194,16 @@ pub(super) async fn unsupported_text_output(
             output["retained_bytes"] = json!(canonical.exact_bytes);
             output["retained_artifact_complete"] = json!(true);
             output["delivery_note"] = json!("Binary bytes withheld. Use read_tool_output with this artifact_id and a bytes selector to recover the immutable original.");
-            model = codex_code_mode::model_visible_tool_result(&ToolName::plain("read_file"), &output)
-                .unwrap_or_else(|| output.clone());
+        } else {
+            output["snapshot_error"] = json!(super::snapshot_failure(&artifact));
         }
     }
+    let model = if output["retained_artifact_complete"] == true {
+        codex_code_mode::model_visible_tool_result(&ToolName::plain("read_file"), &output)
+            .unwrap_or_else(|| output.clone())
+    } else {
+        output.clone()
+    };
     let result = JsonToolOutput::with_success(output, Some(false))
         .with_code_mode_failure_as_data()
         .with_model_value(model);

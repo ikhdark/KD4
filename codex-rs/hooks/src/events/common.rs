@@ -14,6 +14,7 @@ use crate::engine::ConfiguredHandler;
 use crate::engine::ScopedRunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
+use crate::engine::output_parser::BlockDecision;
 use crate::engine::output_parser::OutputParseError;
 
 /// Hook stdin `cwd` for tool events: the local command's execution cwd when the
@@ -155,9 +156,55 @@ pub(super) fn decision_output(result: &CommandRunResult) -> Result<DecisionOutpu
     }
 }
 
-pub(super) fn missing_block_feedback(event: HookEventName, expected: &str) -> String {
+/// Exit 2 blocks even without feedback. Missing feedback is diagnostic only:
+/// it cannot supply a continuation prompt or substitute for a denial reason.
+pub(super) fn record_exit_block(
+    entries: &mut Vec<HookOutputEntry>,
+    event: HookEventName,
+    reason: Option<String>,
+    expected: &str,
+    fallback: Option<&str>,
+) -> String {
+    if let Some(reason) = reason {
+        append_feedback(entries, &reason);
+        return reason;
+    }
     let event = event.as_pascal_case_label();
-    format!("{event} hook exited with code 2 but did not write {expected} to stderr")
+    let diagnostic = format!("{event} hook exited with code 2 but did not write {expected} to stderr");
+    let reason = fallback.map_or_else(|| diagnostic.clone(), str::to_owned);
+    entries.push(HookOutputEntry {
+        kind: HookOutputEntryKind::Error,
+        text: diagnostic,
+    });
+    reason
+}
+
+pub(super) fn append_feedback(entries: &mut Vec<HookOutputEntry>, reason: &str) {
+    entries.push(HookOutputEntry {
+        kind: HookOutputEntryKind::Feedback,
+        text: reason.to_owned(),
+    });
+}
+
+/// A missing decision preserves any earlier validation failure. An independent
+/// block still wins, without discarding diagnostics recorded by the event.
+pub(super) fn record_block_decision(
+    entries: &mut Vec<HookOutputEntry>,
+    status: &mut HookRunStatus,
+    decision: BlockDecision,
+) -> Option<String> {
+    match decision {
+        BlockDecision::NoDecision(_) => None,
+        BlockDecision::Invalid(reason) => {
+            *status = record_failure(entries, reason);
+            None
+        }
+        BlockDecision::Block(reason) => {
+            *status = HookRunStatus::Blocked;
+            append_feedback(entries, &reason);
+            Some(reason)
+        }
+    }
 }
 
 fn exit_error_message(exit_code: Option<i32>, stderr: &str) -> String {
@@ -177,7 +224,8 @@ fn command_failure_message(message: &str, stderr: &str) -> String {
     }
 }
 
-pub(crate) fn output_parse_error_message(event_name: &str, error: &OutputParseError) -> String {
+pub(crate) fn output_parse_error_message(event: HookEventName, error: &OutputParseError) -> String {
+    let event_name = event.as_pascal_case_label();
     bounded_error_message(&format!("hook returned invalid {event_name} JSON output: {error}"))
 }
 
@@ -198,7 +246,7 @@ pub(super) fn record_parse_failure(
     event: HookEventName,
     error: &OutputParseError,
 ) -> HookRunStatus {
-    record_failure(entries, output_parse_error_message(event.as_pascal_case_label(), error))
+    record_failure(entries, output_parse_error_message(event, error))
 }
 
 pub(super) fn append_system_message(entries: &mut Vec<HookOutputEntry>, message: Option<String>) {

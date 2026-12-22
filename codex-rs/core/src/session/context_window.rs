@@ -17,6 +17,12 @@ pub(crate) struct ContextWindowTokenStatus {
     pub(crate) token_limit_reached: bool,
 }
 
+enum WindowBoundary {
+    Active(i64),
+    Projected(i64),
+    Prepared,
+}
+
 struct BodyAfterPrefixWindowStatus {
     auto_compact_window_prefill_tokens: Option<i64>,
 }
@@ -62,8 +68,7 @@ pub(crate) fn prepared_context_window_limits_reached(
 ) -> (bool, bool) {
     context_window_limits_reached(
         turn_context,
-        "prepared",
-        None,
+        WindowBoundary::Prepared,
         projected_context_tokens.max(0),
         projected_auto_compact_scope_tokens.max(0),
         turn_context.model_context_window(),
@@ -74,8 +79,7 @@ pub(crate) fn prepared_context_window_limits_reached(
 /// Returns (physical-window limit reached, either limit reached).
 fn context_window_limits_reached(
     turn: &TurnContext,
-    boundary: &'static str,
-    active: Option<i64>,
+    boundary: WindowBoundary,
     total_tokens: i64,
     scope_tokens: i64,
     full_context_window_limit: Option<i64>,
@@ -85,6 +89,11 @@ fn context_window_limits_reached(
     let soft = auto_compact_scope_limit.is_some_and(|limit| scope_tokens >= limit);
     // A threshold hit is independent of any later waiver or retirement.
     // Do not label a projected request as already consumed context.
+    let (boundary, active, consumed_scope) = match boundary {
+        WindowBoundary::Active(tokens) => ("active", Some(tokens), Some(scope_tokens)),
+        WindowBoundary::Projected(tokens) => ("projected", Some(tokens), None),
+        WindowBoundary::Prepared => ("prepared", None, None),
+    };
     let model = &turn.model_info;
     let raw_window = model.resolved_context_window();
     let scope_id = match turn.config.model_auto_compact_token_limit_scope {
@@ -121,7 +130,7 @@ fn context_window_limits_reached(
                 configured: model.auto_compact_token_limit,
                 effective: auto_compact_scope_limit,
                 demand: Some(scope_tokens),
-                consumed: (boundary == "active").then_some(scope_tokens),
+                consumed: consumed_scope,
                 hit: auto_compact_scope_limit.map(|_| soft),
                 ..Default::default()
             },
@@ -168,8 +177,11 @@ async fn context_window_token_status_for_pressure(
         .and_then(|window| window.auto_compact_window_prefill_tokens);
     let (full_context_window_limit_reached, token_limit_reached) = context_window_limits_reached(
         turn_context,
-        if projected_auto_compact_scope_tokens.is_some() { "projected" } else { "active" },
-        Some(active_context_tokens),
+        if projected_auto_compact_scope_tokens.is_some() {
+            WindowBoundary::Projected(active_context_tokens)
+        } else {
+            WindowBoundary::Active(active_context_tokens)
+        },
         pressure_context_tokens,
         auto_compact_scope_tokens,
         full_context_window_limit,

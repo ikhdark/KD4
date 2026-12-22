@@ -1039,9 +1039,9 @@ fn record_refs<'doc>(
         if reference == "#" {
             continue;
         }
-        if reference.starts_with('#') {
+        if let Some(fragment) = reference.strip_prefix('#') {
             if record_local_ref_visit(visited, base, reference) {
-                let Ok(pointer_path) = crate::pointer::decode_fragment(&reference[1..]) else {
+                let Ok(pointer_path) = crate::pointer::decode_fragment(fragment) else {
                     continue;
                 };
                 if let Some(referenced) = pointer(root, &pointer_path) {

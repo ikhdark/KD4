@@ -180,7 +180,7 @@ pub fn select_current_file_snapshot(
         && (continuation.is_none()
             || (key.inputs.is_none()
                 && matches!(continuation, Some(ToolOutputSelector::Bytes { .. }))))
-        && result.selection_status() == "complete"
+        && result.selection_outcome() == crate::SelectionStatus::Complete
         && result.results.iter().all(|row| {
             !row.selector.is_search()
                 || row.value.as_ref().is_some_and(|value| {
@@ -312,7 +312,13 @@ pub fn select_file_snapshot_for_script(
                 .saturating_add(serialized.len())
                 .saturating_add(usize::from(!response.results.is_empty()));
             let fits = envelope_bytes.saturating_add(next_bytes) <= MAX_SCRIPT_BYTES - 128 * 1024;
-            if fits && !semantic_overflow {
+            // Preserve terminal failures in the reserved manifest space. An
+            // aggregate omission would advertise a retry for an invalid selector.
+            let terminal = !selected.status.is_resumable();
+            if terminal && !fits && selected.message.take().is_some() {
+                continue;
+            }
+            if terminal || (fits && !semantic_overflow) {
                 result_bytes = next_bytes;
                 cost.push(selected_cost);
                 response.results.push(selected);

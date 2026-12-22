@@ -328,10 +328,12 @@ pub(in crate::session) async fn user_input_or_turn_inner(
     // input (session/turn/input.rs inspect_inputs), so rejected prompts are never exported.
     sess.refresh_mcp_servers_if_requested(&current_context)
         .await;
-    let additional_context = match sess
-        .recoverable_additional_context(additional_context)
-        .await
-    {
+    let prepared = async {
+        Session::validate_attachments(&items)?;
+        let context = sess.recoverable_additional_context(additional_context).await?;
+        Ok::<_, CodexErr>((items, context))
+    }.await;
+    let (items, additional_context) = match prepared {
         Ok(values) => values,
         Err(error) => {
             sess.send_event_raw(Event {

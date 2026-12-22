@@ -34,13 +34,22 @@ const BUSY_RECHECK_MAX: Duration = Duration::from_millis(500);
 
 pub(crate) struct WaitForFileHandler;
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Condition {
     Exists,
     Absent,
     #[default]
     Changed,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WaitStatus {
+    Matched,
+    Cancelled,
+    DeadlineExceeded,
+    TimedOut,
 }
 
 #[derive(Deserialize)]
@@ -166,7 +175,7 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
 
     fn spec(&self) -> ToolSpec {
         let condition = JsonSchema {
-            enum_values: Some(vec![json!("exists"), json!("absent"), json!("changed")]),
+            enum_values: Some(vec![json!(Condition::Exists), json!(Condition::Absent), json!(Condition::Changed)]),
             ..JsonSchema::string(Some(
                 "Requested state; default changed. changed requires a regular file with revision support; a directory fails."
                     .into(),
@@ -296,10 +305,10 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
                 outcome
             };
             let status = match outcome {
-                WaitOutcome::Satisfied => "matched",
-                WaitOutcome::Cancelled => "cancelled",
-                WaitOutcome::TimedOut if deadline < requested_deadline => "deadline_exceeded",
-                WaitOutcome::TimedOut => "timed_out",
+                WaitOutcome::Satisfied => WaitStatus::Matched,
+                WaitOutcome::Cancelled => WaitStatus::Cancelled,
+                WaitOutcome::TimedOut if deadline < requested_deadline => WaitStatus::DeadlineExceeded,
+                WaitOutcome::TimedOut => WaitStatus::TimedOut,
             };
             let mut value = json!({
                 "path": args.path,

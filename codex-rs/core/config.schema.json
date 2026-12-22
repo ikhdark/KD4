@@ -270,16 +270,6 @@
       },
       "type": "object"
     },
-    "FeedbackConfigToml": {
-      "additionalProperties": false,
-      "properties": {
-        "enabled": {
-          "description": "When `false`, disables the feedback flow across Codex product surfaces.",
-          "type": "boolean"
-        }
-      },
-      "type": "object"
-    },
     "FileSystemAccessMode": {
       "description": "Access mode for a filesystem entry.\n\nWhen two equally specific entries target the same path, we compare these by conflict precedence rather than by capability breadth: `deny` beats `write`, and `write` beats `read`.",
       "enum": [
@@ -358,11 +348,6 @@
         },
         "sandbox_approval": {
           "description": "Whether to allow ordinary command and patch approval prompts. This compatibility key does not enable a sandbox.",
-          "type": "boolean"
-        },
-        "skill_approval": {
-          "default": false,
-          "description": "Whether to allow approval prompts triggered by skill script execution.",
           "type": "boolean"
         }
       },
@@ -1324,65 +1309,6 @@
             "type": "string"
           },
           "type": "object"
-        }
-      },
-      "type": "object"
-    },
-    "SkillConfig": {
-      "additionalProperties": false,
-      "properties": {
-        "description_override": {
-          "description": "Local catalog applicability text; does not modify the provider's skill file.",
-          "type": "string"
-        },
-        "enabled": {
-          "type": "boolean"
-        },
-        "name": {
-          "description": "Name-based selector. Surrounding whitespace is ignored.",
-          "minLength": 1,
-          "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
-          "type": "string"
-        },
-        "path": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/AbsolutePathBuf"
-            }
-          ],
-          "description": "Path-based selector."
-        }
-      },
-      "required": [
-        "enabled"
-      ],
-      "type": "object"
-    },
-    "SkillsConfig": {
-      "additionalProperties": false,
-      "properties": {
-        "config": {
-          "description": "Each rule must select a skill using either `path` or a non-blank `name`, not both.",
-          "items": {
-            "allOf": [
-              {
-                "$ref": "#/definitions/SkillConfig"
-              }
-            ],
-            "oneOf": [
-              {
-                "required": [
-                  "path"
-                ]
-              },
-              {
-                "required": [
-                  "name"
-                ]
-              }
-            ]
-          },
-          "type": "array"
         }
       },
       "type": "object"
@@ -2909,14 +2835,6 @@
       },
       "type": "object"
     },
-    "feedback": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/FeedbackConfigToml"
-        }
-      ],
-      "description": "Feedback collection settings. Set `enabled = false` under `[feedback]` to disable feedback collection (enabled by default)."
-    },
     "file_opener": {
       "allOf": [
         {
@@ -3099,10 +3017,6 @@
       },
       "type": "object"
     },
-    "review_model": {
-      "description": "Review model override used by the `/review` feature.",
-      "type": "string"
-    },
     "service_tier": {
       "description": "Optional explicit service tier request id for new turns (for example `default`, `priority`, or `flex`).",
       "type": "string"
@@ -3119,14 +3033,6 @@
       "default": true,
       "description": "When set to `true`, `AgentReasoningRawContentEvent` events will be shown in the UI/output. Defaults to `true`.",
       "type": "boolean"
-    },
-    "skills": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/SkillsConfig"
-        }
-      ],
-      "description": "User-level skill configuration selected by skill name or local SKILL.md path."
     },
     "sqlite_home": {
       "allOf": [

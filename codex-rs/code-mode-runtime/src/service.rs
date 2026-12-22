@@ -171,13 +171,7 @@ impl InProcessCodeModeSession {
         }
         match observation {
             Ok(pending_event) => Box::pin(async move {
-                match pending_event.event().await {
-                    Ok(event) => Ok(WaitOutcome::LiveCell(runtime_response(&cell_id, event)?)),
-                    Err(runtime::Error::MissingCell(_) | runtime::Error::ClosedCell(_)) => {
-                        Ok(WaitOutcome::MissingCell(missing_cell_response(cell_id)))
-                    }
-                    Err(error) => Err(error.to_string()),
-                }
+                wait_outcome(cell_id, pending_event.event().await)
             }),
             Err(runtime::Error::MissingCell(_) | runtime::Error::ClosedCell(_)) => {
                 missing_wait(cell_id)
@@ -196,17 +190,8 @@ impl InProcessCodeModeSession {
         interrupt_cause: Option<CancellationCause>,
     ) -> Result<WaitOutcome, String> {
         let cause = interrupt_cause.unwrap_or(CancellationCause::RuntimeShutdown);
-        match self
-            .runtime
-            .terminate(&runtime_cell_id(&cell_id), cause)
-            .await
-        {
-            Ok(event) => Ok(WaitOutcome::LiveCell(runtime_response(&cell_id, event)?)),
-            Err(runtime::Error::MissingCell(_) | runtime::Error::ClosedCell(_)) => {
-                Ok(WaitOutcome::MissingCell(missing_cell_response(cell_id)))
-            }
-            Err(error) => Err(error.to_string()),
-        }
+        let result = self.runtime.terminate(&runtime_cell_id(&cell_id), cause).await;
+        wait_outcome(cell_id, result)
     }
 
     pub async fn shutdown(&self) -> Result<(), String> {
@@ -410,9 +395,22 @@ fn output_item(item: runtime::OutputItem) -> FunctionCallOutputContentItem {
     }
 }
 
+fn wait_outcome(
+    cell_id: CellId,
+    result: Result<runtime::CellEvent, runtime::Error>,
+) -> Result<WaitOutcome, String> {
+    match result {
+        Ok(event) => Ok(WaitOutcome::LiveCell(runtime_response(&cell_id, event)?)),
+        Err(runtime::Error::MissingCell(_) | runtime::Error::ClosedCell(_)) => {
+            Ok(WaitOutcome::MissingCell(missing_cell_response(cell_id)))
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn missing_cell_response(cell_id: CellId) -> RuntimeResponse {
     RuntimeResponse::Result {
-        error_text: Some(runtime::unavailable_result(cell_id.as_str(), None).to_string()),
+        error_text: Some(runtime::unavailable_result(cell_id.as_str(), runtime::TerminalState::Unknown).to_string()),
         output_loss: None,
         cell_id,
         content_items: Vec::new(),

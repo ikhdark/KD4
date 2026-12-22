@@ -62,47 +62,12 @@ impl FileSystemSandboxPolicy {
         exclude_tmpdir_env_var: bool,
         gitdirs: &mut GitdirCache,
     ) -> Self {
-        let mut entries = vec![FileSystemSandboxEntry {
-            path: FileSystemPath::Special {
-                value: FileSystemSpecialPath::Root,
-            },
-            access: FileSystemAccessMode::Read,
-        }];
-
-        entries.push(FileSystemSandboxEntry {
-            path: FileSystemPath::Special {
-                value: FileSystemSpecialPath::project_roots(/*subpath*/ None),
-            },
-            access: FileSystemAccessMode::Write,
-        });
-        if !exclude_tmpdir_env_var {
-            entries.push(FileSystemSandboxEntry {
-                path: FileSystemPath::Special {
-                    value: FileSystemSpecialPath::Tmpdir,
-                },
-                access: FileSystemAccessMode::Write,
-            });
-        }
-        entries.extend(
-            writable_roots
-                .iter()
-                .cloned()
-                .map(|path| FileSystemSandboxEntry {
-                    path: FileSystemPath::Path { path },
-                    access: FileSystemAccessMode::Write,
-                }),
-        );
+        let mut entries = workspace_write_entries(writable_roots, exclude_tmpdir_env_var);
 
         append_default_read_only_project_root_subpath_if_no_explicit_rule(&mut entries, ".git");
         append_default_read_only_project_root_subpath_if_no_explicit_rule(&mut entries, ".agents");
         append_default_read_only_project_root_subpath_if_no_explicit_rule(&mut entries, ".codex");
-        for writable_root in writable_roots {
-            for protected_path in gitdirs
-                .default_read_only_subpaths(writable_root, /*protect_missing_dot_codex*/ false)
-            {
-                append_default_read_only_path_if_no_explicit_rule(&mut entries, protected_path);
-            }
-        }
+        append_explicit_root_protections(&mut entries, writable_roots, gitdirs);
 
         FileSystemSandboxPolicy::restricted(entries)
     }
@@ -131,16 +96,7 @@ impl FileSystemSandboxPolicy {
         );
         // workspace_write already expands the explicit roots. Only the cwd
         // needs the additional expansion that protects a missing .codex.
-        if let Ok(cwd_root) = AbsolutePathBuf::from_absolute_path(cwd) {
-            for protected_path in gitdirs
-                .default_read_only_subpaths(&cwd_root, /*protect_missing_dot_codex*/ true)
-            {
-                append_default_read_only_path_if_no_explicit_rule(
-                    &mut file_system_policy.entries,
-                    protected_path,
-                );
-            }
-        }
+        append_cwd_protections(&mut file_system_policy.entries, cwd, &mut gitdirs);
 
         file_system_policy
     }
@@ -309,6 +265,17 @@ pub(super) fn legacy_runtime_file_system_policy_for_cwd(
         return FileSystemSandboxPolicy::from(sandbox_policy);
     };
 
+    let mut entries = workspace_write_entries(writable_roots, *exclude_tmpdir_env_var);
+    append_cwd_protections(&mut entries, cwd, gitdirs);
+    append_explicit_root_protections(&mut entries, writable_roots, gitdirs);
+
+    FileSystemSandboxPolicy::restricted(entries)
+}
+
+fn workspace_write_entries(
+    writable_roots: &[AbsolutePathBuf],
+    exclude_tmpdir_env_var: bool,
+) -> Vec<FileSystemSandboxEntry> {
     let mut entries = vec![
         FileSystemSandboxEntry {
             path: FileSystemPath::Special {
@@ -324,7 +291,7 @@ pub(super) fn legacy_runtime_file_system_policy_for_cwd(
         },
     ];
 
-    if !*exclude_tmpdir_env_var {
+    if !exclude_tmpdir_env_var {
         entries.push(FileSystemSandboxEntry {
             path: FileSystemPath::Special {
                 value: FileSystemSpecialPath::Tmpdir,
@@ -341,23 +308,35 @@ pub(super) fn legacy_runtime_file_system_policy_for_cwd(
                 access: FileSystemAccessMode::Write,
             }),
     );
+    entries
+}
 
+fn append_cwd_protections(
+    entries: &mut Vec<FileSystemSandboxEntry>,
+    cwd: &Path,
+    gitdirs: &mut GitdirCache,
+) {
     if let Ok(cwd_root) = AbsolutePathBuf::from_absolute_path(cwd) {
         for protected_path in
             gitdirs.default_read_only_subpaths(&cwd_root, /*protect_missing_dot_codex*/ true)
         {
-            append_default_read_only_path_if_no_explicit_rule(&mut entries, protected_path);
+            append_default_read_only_path_if_no_explicit_rule(entries, protected_path);
         }
     }
+}
+
+fn append_explicit_root_protections(
+    entries: &mut Vec<FileSystemSandboxEntry>,
+    writable_roots: &[AbsolutePathBuf],
+    gitdirs: &mut GitdirCache,
+) {
     for writable_root in writable_roots {
         for protected_path in gitdirs
             .default_read_only_subpaths(writable_root, /*protect_missing_dot_codex*/ false)
         {
-            append_default_read_only_path_if_no_explicit_rule(&mut entries, protected_path);
+            append_default_read_only_path_if_no_explicit_rule(entries, protected_path);
         }
     }
-
-    FileSystemSandboxPolicy::restricted(entries)
 }
 
 fn append_default_read_only_project_root_subpath_if_no_explicit_rule(

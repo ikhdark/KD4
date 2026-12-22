@@ -5,6 +5,8 @@ use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
 use serde_json::json;
 
+use super::PathStyle;
+
 pub(super) fn create_list_files_tool() -> ToolSpec {
     let mut depth = JsonSchema::integer(Some(
         "Maximum descendant depth, 0 for an immediate directory listing; default 8, clamped to 64 (returned in effective_walk_options).".into(),
@@ -22,7 +24,7 @@ pub(super) fn create_list_files_tool() -> ToolSpec {
         parameters: JsonSchema::object(BTreeMap::from([
             ("path".into(), JsonSchema::string(Some("Directory path, relative to the environment cwd or absolute.".into()))),
             ("path_style".into(), JsonSchema::string_enum(
-                vec![json!("cwd_relative"), json!("root_relative")],
+                vec![json!(PathStyle::CwdRelative), json!(PathStyle::RootRelative)],
                 Some("With root_relative, nonabsolute entry, error and cutoff paths use the response's absolute path as their base, not cwd. Join them to that base in the selected environment before passing them to read_file or inspect_files (operation: \"list\"); '.' denotes the root. Paths that cannot be shortened losslessly are left unchanged. Default cwd_relative.".into()),
             )),
             ("max_depth".into(), depth),

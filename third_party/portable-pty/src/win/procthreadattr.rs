@@ -1,4 +1,4 @@
-use crate::win::psuedocon::HPCON;
+use crate::win::psuedocon::Hpcon;
 use anyhow::{ensure, Error};
 use std::io::Error as IoError;
 use std::{mem, ptr};
@@ -53,14 +53,14 @@ impl ProcThreadAttributeList {
         self.data
     }
 
-    pub fn set_pty(&mut self, con: HPCON) -> Result<(), Error> {
+    pub fn set_pty(&mut self, con: Hpcon) -> Result<(), Error> {
         let res = unsafe {
             UpdateProcThreadAttribute(
                 self.as_mut_ptr(),
                 0,
                 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                 con,
-                mem::size_of::<HPCON>(),
+                mem::size_of::<Hpcon>(),
                 ptr::null_mut(),
                 ptr::null_mut(),
             )

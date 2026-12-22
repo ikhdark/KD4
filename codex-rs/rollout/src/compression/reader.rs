@@ -335,9 +335,7 @@ impl RolloutLineReader {
         }
         if let Some(versions) = &mut self.payload_versions {
             for version in dependencies {
-                // Retain the first pre-hydration observation for repeated references:
-                // replacement during replay must invalidate this projection.
-                versions.entry(version.path.clone()).or_insert(version);
+                version.record(versions);
             }
         }
         match result {
@@ -356,17 +354,10 @@ impl RolloutLineReader {
 /// Blocking open with the same bounded representation-transition retry as
 /// [`open_rollout_line_reader`].
 pub(crate) fn open_rollout_file_with_retry(path: &Path) -> io::Result<(PathBuf, File)> {
-    open_rollout_file_with(path, |physical| File::open(physical))
-}
-
-fn open_rollout_file_with(
-    path: &Path,
-    open: impl Fn(&Path) -> io::Result<File>,
-) -> io::Result<(PathBuf, File)> {
     let open_once = || {
         let physical = path::try_existing_rollout_path_blocking(path)?
             .unwrap_or_else(|| path.to_path_buf());
-        open(&physical).map(|file| (physical, file))
+        File::open(&physical).map(|file| (physical, file))
     };
     for _ in 0..MAX_OPEN_RETRIES {
         match open_once() {
@@ -380,57 +371,15 @@ fn open_rollout_file_with(
     open_once()
 }
 
-/// Hydrates a selected rollout for feedback on a blocking thread. Both raw
-/// records and referenced bodies are bounded before allocation. On any gap the
-/// caller omits this attachment with the record-specific error, never silently
-/// uploads a smaller stub-only history. The source and sidecars are read-only.
-pub fn read_rollout_for_feedback(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    use std::io::BufRead;
-    use std::io::Read;
-
-    let (physical, file) = open_rollout_file_with(path, |physical| {
-        codex_file_system::open_regular_file_for_read(physical).map(|(file, _)| file)
-    })?;
-    let input: Box<dyn Read> = if path::is_compressed_rollout_path(&physical) {
-        Box::new(zstd::stream::read::Decoder::new(file)?)
+/// Blocking metadata and dependency scans choose by physical extension.
+pub(crate) fn scan_input<'a>(
+    physical: &Path,
+    file: impl Read + Send + 'a,
+) -> io::Result<Box<dyn Read + Send + 'a>> {
+    if physical.extension().is_some_and(|extension| extension == "zst") {
+        Ok(Box::new(zstd::stream::read::Decoder::new(file)?))
     } else {
-        Box::new(file)
-    };
-    let mut reader = io::BufReader::new(input);
-    let mut output = Vec::new();
-    let mut record = 0_u64;
-    let mut wire_format = RolloutWireFormat::default();
-    loop {
-        let remaining = max_bytes.saturating_sub(output.len());
-        let mut line = Vec::new();
-        let read = reader
-            .by_ref()
-            .take((remaining as u64).saturating_add(1))
-            .read_until(b'\n', &mut line)?;
-        if read == 0 {
-            return Ok(output);
-        }
-        record = record.saturating_add(1);
-        if read > remaining {
-            return Err(io::Error::other(format!(
-                "rollout record {record} exceeds the remaining {remaining}-byte export budget"
-            )));
-        }
-        let line = String::from_utf8(line)
-            .map_err(|_| io::Error::other(format!("rollout record {record} has invalid UTF-8")))?;
-        wire_format.observe_line(&line)?;
-        let line = crate::payload_artifact::hydrate_line_bounded(&physical, line, remaining as u64)
-            .map_err(|error| io::Error::other(format!("rollout record {record}: {error}")))?;
-        let needs_newline = !line.ends_with('\n');
-        if line.len().saturating_add(usize::from(needs_newline)) > remaining {
-            return Err(io::Error::other(format!(
-                "hydrated rollout record {record} exceeds the remaining {remaining}-byte export budget"
-            )));
-        }
-        output.extend_from_slice(line.as_bytes());
-        if needs_newline {
-            output.push(b'\n');
-        }
+        Ok(Box::new(file))
     }
 }
 

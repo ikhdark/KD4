@@ -11,7 +11,17 @@ use super::plain_rollout_path;
 /// Owns archive/unarchive decisions across both physical collections. Keep this
 /// guard through lookups and movement (or an artifact reclamation decision).
 pub async fn lock_rollout_moves(codex_home: &Path) -> io::Result<File> {
-    try_lock_rollout_moves(codex_home).await?.ok_or_else(|| {
+    let home = codex_home.to_path_buf();
+    tokio::task::spawn_blocking(move || foreground_moves(&home))
+        .await
+        .map_err(io::Error::other)?
+}
+
+fn foreground_moves(home: &Path) -> io::Result<File> {
+    try_moves(home)?.ok_or_else(|| {
+        crate::payload_artifact::request_collection_yield(
+            &home.join(crate::payload_artifact::PAYLOAD_DIRECTORY),
+        );
         io::Error::new(
             io::ErrorKind::WouldBlock,
             "rollout movement is busy; retry after the current operation",
@@ -22,16 +32,18 @@ pub async fn lock_rollout_moves(codex_home: &Path) -> io::Result<File> {
 /// Reclamation is optional: skip it when another owner can change locations.
 pub async fn try_lock_rollout_moves(codex_home: &Path) -> io::Result<Option<File>> {
     let home = codex_home.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let file = open_lock_file(&home.join("rollout-moves.lock"))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    })
-    .await
-    .map_err(io::Error::other)?
+    tokio::task::spawn_blocking(move || try_moves(&home))
+        .await
+        .map_err(io::Error::other)?
+}
+
+fn try_moves(home: &Path) -> io::Result<Option<File>> {
+    let file = open_lock_file(&home.join("rollout-moves.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Moves the current physical rollout representation while excluding compression.
@@ -68,11 +80,7 @@ pub async fn move_rollout_to_directory_with_owner(
         // Owned by the blocking mover even when its async caller is cancelled.
         let _move_owner = match owner {
             Some(owner) => owner,
-            None => {
-                let owner = open_lock_file(&home.join("rollout-moves.lock"))?;
-                owner.try_lock().map_err(io::Error::from)?;
-                owner
-            }
+            None => foreground_moves(home)?,
         };
         let plain_path = plain_rollout_path(&path);
         let parent = plain_path.parent().ok_or_else(|| {

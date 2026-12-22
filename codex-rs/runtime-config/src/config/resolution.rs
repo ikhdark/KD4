@@ -165,7 +165,6 @@ impl Config {
         // Destructure ConfigOverrides fully to ensure all overrides are applied.
         let ConfigOverrides {
             model,
-            review_model: override_review_model,
             cwd,
             approval_policy: approval_policy_override,
             headless_approval_policy,
@@ -428,8 +427,6 @@ impl Config {
                     .then_some(Personality::Pragmatic)
             });
 
-        let review_model = override_review_model.or(cfg.review_model);
-
         let log_dir = cfg
             .log_dir
             .as_ref()
@@ -465,7 +462,6 @@ impl Config {
         let config = Self {
             model,
             service_tier,
-            review_model,
             model_auto_compact_token_limit_scope: cfg
                 .model_auto_compact_token_limit_scope
                 .unwrap_or(AutoCompactTokenLimitScope::BodyAfterPrefix),
@@ -486,7 +482,6 @@ impl Config {
             personality,
             developer_instructions,
             include_permissions_instructions,
-            include_skill_instructions: true,
             include_environment_context,
 
             mcp_servers,
@@ -566,11 +561,6 @@ impl Config {
             notices,
             disable_paste_burst: cfg.disable_paste_burst.unwrap_or(false),
             analytics_enabled: cfg.analytics.as_ref().and_then(|a| a.enabled),
-            feedback_enabled: cfg
-                .feedback
-                .as_ref()
-                .and_then(|feedback| feedback.enabled)
-                .unwrap_or(true),
             tool_suggest,
             tui_notifications: cfg
                 .tui

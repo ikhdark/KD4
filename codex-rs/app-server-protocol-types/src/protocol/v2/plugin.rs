@@ -250,7 +250,7 @@ fn plugin_target_params_schema(
         "remoteMarketplaceName".to_string(),
         Option::<String>::json_schema(generator),
     );
-    // Like skills/config/write, preserve the ordinary top-level object shape
+    // Preserve the ordinary top-level object shape
     // for generated clients, and use a conditional rule for selector exclusivity.
     let rules = schema.subschemas();
     rules.if_schema = Some(Box::new(
@@ -265,27 +265,6 @@ fn plugin_target_params_schema(
     remote.object().properties.insert("pluginName".into(), id.into());
     rules.else_schema = Some(Box::new(remote.into()));
     schema.into()
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct PluginSkillReadParams {
-    /// Use a remote marketplace name returned by the catalog.
-    #[schemars(length(min = 1))]
-    pub remote_marketplace_name: String,
-    #[schemars(length(min = 1), regex(pattern = r"^[A-Za-z0-9_~-]+$"))]
-    pub remote_plugin_id: String,
-    #[schemars(length(min = 1))]
-    pub skill_name: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct PluginSkillReadResponse {
-    /// Complete skill contents when available. This read is not pinned to a release.
-    pub contents: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -399,6 +378,10 @@ pub struct PluginInstallParams {
     #[ts(optional = nullable)]
     pub remote_marketplace_name: Option<String>,
     pub plugin_name: String,
+    /// Correlation ID for the remote installation attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub install_attempt_id: Option<String>,
 }
 
 impl JsonSchema for PluginInstallParams {
@@ -407,7 +390,12 @@ impl JsonSchema for PluginInstallParams {
     }
 
     fn json_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-        plugin_target_params_schema(generator)
+        let mut schema = plugin_target_params_schema(generator).into_object();
+        schema.object().properties.insert(
+            "installAttemptId".to_string(),
+            Option::<String>::json_schema(generator),
+        );
+        schema.into()
     }
 }
 

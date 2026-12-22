@@ -2541,11 +2541,11 @@ pub mod meta {
             if draft != Draft::Unknown {
                 return Ok(draft);
             }
-            current_uri = schema
+            schema
                 .get("$schema")
                 .and_then(Value::as_str)
                 .expect("An unknown draft has a declaration")
-                .to_owned();
+                .clone_into(&mut current_uri);
         }
     }
 

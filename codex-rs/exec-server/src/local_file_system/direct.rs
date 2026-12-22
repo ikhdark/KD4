@@ -43,6 +43,36 @@ use crate::WalkOutcome;
 use crate::regular_file;
 
 impl DirectFileSystem {
+    fn bounded_source<'a>(
+        path: &'a PathUri,
+        max_bytes: usize,
+        open: fn(&std::path::Path) -> io::Result<(std::fs::File, std::fs::Metadata)>,
+    ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<PathBuf>)>> {
+        Box::pin(async move {
+            let path = path.to_abs_path()?;
+            run_cancellable_file_system_task(move |cancel| {
+                let mut source = None;
+                let bytes = read_bounded_file_sync(
+                    || {
+                        let (file, metadata) = open(path.as_path())?;
+                        let opened = codex_file_system::resolved_file_path(&file)?;
+                        if source.as_ref().is_some_and(|first| first != &opened) {
+                            return Err(io::Error::other(
+                                "opened source changed during acquisition",
+                            ));
+                        }
+                        source = Some(opened);
+                        Ok((file, metadata))
+                    },
+                    max_bytes,
+                    &cancel,
+                )?;
+                Ok(bytes.map(|bytes| (bytes, source)))
+            })
+            .await
+        })
+    }
+
     async fn open_file_for_read(
         &self,
         path: &PathUri,
@@ -445,32 +475,18 @@ impl ExecutorFileSystem for DirectFileSystem {
         &'a self,
         path: &'a PathUri,
         max_bytes: usize,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<PathBuf>)>> {
-        Box::pin(async move {
-            let _ = sandbox;
-            let path = path.to_abs_path()?;
-            run_cancellable_file_system_task(move |cancel| {
-                let mut source = None;
-                let bytes = read_bounded_file_sync(
-                    || {
-                        let (file, metadata) = regular_file::open_sync(path.as_path())?;
-                        let opened = codex_file_system::resolved_file_path(&file)?;
-                        if source.as_ref().is_some_and(|first| first != &opened) {
-                            return Err(io::Error::other(
-                                "opened source changed during acquisition",
-                            ));
-                        }
-                        source = Some(opened);
-                        Ok((file, metadata))
-                    },
-                    max_bytes,
-                    &cancel,
-                )?;
-                Ok(bytes.map(|bytes| (bytes, source)))
-            })
-            .await
-        })
+        Self::bounded_source(path, max_bytes, regular_file::open_sync)
+    }
+
+    fn read_file_bounded_no_follow<'a>(
+        &'a self,
+        path: &'a PathUri,
+        max_bytes: usize,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<PathBuf>)>> {
+        Self::bounded_source(path, max_bytes, codex_file_system::open_guarded_file_no_follow)
     }
 
     fn read_file_bounded_confined<'a>(

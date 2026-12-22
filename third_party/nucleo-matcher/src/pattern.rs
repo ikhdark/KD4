@@ -614,7 +614,7 @@ impl Pattern {
         normalize: Normalization,
     ) -> bool {
         let old_len = self.atoms.len();
-        let mut narrows = self.atoms.last().map_or(true, |last| !last.negative);
+        let mut narrows = self.atoms.last().is_none_or(|last| !last.negative);
         let mut new_len = 0;
         for atom in Self::parsed_atoms(pattern, case_matching, normalize) {
             if let Some(old) = self.atoms.get_mut(new_len) {

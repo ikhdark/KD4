@@ -39,11 +39,20 @@ enum JobState {
     Terminated,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobCustodyPhase {
+    Contained,
+    Preserved,
+    TerminateRequested,
+    ShutdownConfirmed,
+}
+
 /// One Job Object custody phase, as handed to the process's record sink.
 pub struct JobCustodyDiagnostic {
     pub elapsed_us: u128,
     pub job: usize,
-    pub phase: &'static str,
+    pub phase: JobCustodyPhase,
     pub flags: u32,
     pub queried: i32,
     pub active: u32,
@@ -114,7 +123,7 @@ impl JobObject {
         (queried, accounting.ActiveProcesses)
     }
 
-    fn custody_diagnostic(&self, phase: &'static str, flags: u32) -> Option<JobCustodyDiagnostic> {
+    fn custody_diagnostic(&self, phase: JobCustodyPhase, flags: u32) -> Option<JobCustodyDiagnostic> {
         CUSTODY_SINK.get()?;
         let (queried, active) = self.query_active_processes();
         static ORIGIN: OnceLock<Instant> = OnceLock::new();
@@ -139,7 +148,7 @@ impl JobObject {
     pub(crate) fn create_contained() -> io::Result<Self> {
         let job = Self::create_with_breakaway(false)?;
         if let Some(diagnostic) =
-            job.custody_diagnostic("contained", JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+            job.custody_diagnostic(JobCustodyPhase::Contained, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
         {
             diagnostic.emit();
         }
@@ -228,7 +237,7 @@ impl JobObject {
         }
         Self::set_limit_flags(&self.handle, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
         *state = JobState::Active { allow_breakaway: false };
-        let diagnostic = self.custody_diagnostic("contained", JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
+        let diagnostic = self.custody_diagnostic(JobCustodyPhase::Contained, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
         drop(state);
         if let Some(diagnostic) = diagnostic {
             diagnostic.emit();
@@ -255,7 +264,7 @@ impl JobObject {
 
         Self::set_limit_flags(&self.handle, flags)?;
         *state = JobState::PreserveDescendants;
-        let diagnostic = self.custody_diagnostic("preserved", flags);
+        let diagnostic = self.custody_diagnostic(JobCustodyPhase::Preserved, flags);
         drop(state);
         if let Some(diagnostic) = diagnostic {
             diagnostic.emit();
@@ -358,7 +367,7 @@ impl JobObject {
             JobState::TerminationRequested => {}
         }
 
-        let requested = self.custody_diagnostic("terminate_requested", 0);
+        let requested = self.custody_diagnostic(JobCustodyPhase::TerminateRequested, 0);
         // SAFETY: self.handle owns the live job throughout the call; the exit code is a scalar
         // and the state mutex serializes transitions.
         let terminated = unsafe {
@@ -378,7 +387,7 @@ impl JobObject {
         }
         let mut state = self.lock_state()?;
         *state = JobState::Terminated;
-        Ok(self.custody_diagnostic("shutdown_confirmed", 0))
+        Ok(self.custody_diagnostic(JobCustodyPhase::ShutdownConfirmed, 0))
     }
 
     fn wait_for_empty(&self, deadline: Instant) -> io::Result<Option<JobCustodyDiagnostic>> {

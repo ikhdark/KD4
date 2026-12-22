@@ -1,4 +1,5 @@
 use super::*;
+use super::input_receipts::ReceiptKind;
 use codex_protocol::models::LocalImagePreparation;
 use codex_protocol::protocol::NonSteerableTurnKind;
 
@@ -63,6 +64,52 @@ impl SteerInputError {
                 codex_error_info: Some(CodexErrorInfo::ServerOverloaded),
             },
         }
+    }
+}
+
+enum SteerKey {
+    Client(String),
+    Queue(String),
+}
+
+impl SteerKey {
+    fn parts<'a>(&'a self, turn_id: &'a str) -> (&'a str, &'a str) {
+        match self {
+            Self::Client(id) => (turn_id, id),
+            Self::Queue(id) => (crate::CodexThread::UNKEYED_QUEUE_STEER_SCOPE, id),
+        }
+    }
+}
+
+impl crate::CodexThread {
+    // Client steers are scoped to nonempty turn IDs. A queue submission ID
+    // is already unique within the thread and must never alias a client key.
+    pub const UNKEYED_QUEUE_STEER_SCOPE: &'static str = "";
+
+    pub fn queued_steer_client_id(submission_id: &str) -> String {
+        format!("thread-queue:{submission_id}")
+    }
+
+    pub async fn steer_unkeyed_queue_input(
+        &self,
+        input: Vec<UserInput>,
+        additional_context: IndexMap<String, AdditionalContextEntry>,
+        expected_turn_id: &str,
+        submission_id: &str,
+        metadata: Option<HashMap<String, String>>,
+    ) -> Result<String, SteerInputError> {
+        self.codex.session.steer_receipted_input(
+            input, additional_context, Some(expected_turn_id),
+            SteerKey::Queue(Self::queued_steer_client_id(submission_id)), metadata,
+        ).await
+    }
+
+    pub fn steer_input_fingerprint(
+        input: &[UserInput],
+        additional_context: &IndexMap<String, AdditionalContextEntry>,
+        metadata: &Option<HashMap<String, String>>,
+    ) -> std::io::Result<String> {
+        input_receipts::fingerprint(&(input, additional_context, metadata))
     }
 }
 
@@ -190,17 +237,29 @@ impl Session {
         client_user_message_id: Option<String>,
         responsesapi_client_metadata: Option<HashMap<String, String>>,
     ) -> Result<String, SteerInputError> {
-        if client_user_message_id.is_none() {
+        let Some(client_id) = client_user_message_id else {
             return self.steer_input_inner(input, additional_context, expected_turn_id,
-                client_user_message_id, responsesapi_client_metadata).await;
-        }
+                None, responsesapi_client_metadata).await;
+        };
+        self.steer_receipted_input(input, additional_context, expected_turn_id,
+            SteerKey::Client(client_id), responsesapi_client_metadata).await
+    }
+
+    async fn steer_receipted_input(
+        self: &Arc<Self>,
+        input: Vec<UserInput>,
+        additional_context: IndexMap<String, AdditionalContextEntry>,
+        expected_turn_id: Option<&str>,
+        key: SteerKey,
+        responsesapi_client_metadata: Option<HashMap<String, String>>,
+    ) -> Result<String, SteerInputError> {
         // Acceptance outlives an RPC disconnect: once its durable write begins,
         // the same owner must publish pending input or retain it for recovery.
         let session = Arc::clone(self);
         let expected_turn_id = expected_turn_id.map(str::to_owned);
         self.terminal_tasks.spawn(async move {
             session.steer_input_inner(input, additional_context, expected_turn_id.as_deref(),
-                client_user_message_id, responsesapi_client_metadata).await
+                Some(key), responsesapi_client_metadata).await
         }).await.map_err(|error| SteerInputError::ReceiptUnavailable {
             message: format!("steering admission task failed: {error}"),
         })?
@@ -213,7 +272,7 @@ impl Session {
         client_id: &str,
         fingerprint: &str,
     ) -> Result<Option<String>, SteerInputError> {
-        let original = db.input_receipt(self.thread_id, "steer", scope, client_id).await
+        let original = db.input_receipt(self.thread_id, ReceiptKind::Steer.as_str(), scope, client_id).await
             .map_err(|error| SteerInputError::ReceiptUnavailable { message: error.to_string() })?;
         match original {
             Some(receipt) if receipt.fingerprint == fingerprint => Ok(Some(receipt.turn_id)),
@@ -231,24 +290,28 @@ impl Session {
         input: Vec<UserInput>,
         additional_context: IndexMap<String, AdditionalContextEntry>,
         expected_turn_id: Option<&str>,
-        client_user_message_id: Option<String>,
+        key: Option<SteerKey>,
         responsesapi_client_metadata: Option<HashMap<String, String>>,
     ) -> Result<String, SteerInputError> {
-        let _receipt_gate = if client_user_message_id.is_some() { Some(self.input_receipt_gate.lock().await) } else { None };
-        if client_user_message_id.is_some() && self.shutting_down.load(Ordering::Acquire) {
+        let _receipt_gate = if key.is_some() { Some(self.input_receipt_gate.lock().await) } else { None };
+        if key.is_some() && self.shutting_down.load(Ordering::Acquire) {
             return Err(SteerInputError::ReceiptUnavailable { message: "the thread is shutting down".into() });
         }
-        let fingerprint = if client_user_message_id.is_some() {
-            input_receipts::fingerprint(&(&input, &additional_context, &responsesapi_client_metadata))
+        let fingerprint = if key.is_some() {
+            crate::CodexThread::steer_input_fingerprint(&input, &additional_context, &responsesapi_client_metadata)
                 .map_err(|error| SteerInputError::ReceiptUnavailable { message: error.to_string() })?
         } else { String::new() };
-        let db = if client_user_message_id.is_some() {
+        let db = if key.is_some() {
             Some(self.receipt_db().map_err(|error| SteerInputError::ReceiptUnavailable { message: error.to_string() })?)
         } else { None };
-        if let (Some(db), Some(client_id), Some(scope)) = (&db, &client_user_message_id, expected_turn_id)
-            && let Some(turn_id) = self.find_steer_receipt(db, scope, client_id, &fingerprint).await?
-        {
-            return Ok(turn_id);
+        if let (Some(db), Some(key), Some(expected)) = (&db, &key, expected_turn_id) {
+            let (scope, client_id) = key.parts(expected);
+            if let Some(turn_id) = self.find_steer_receipt(db, scope, client_id, &fingerprint).await? {
+                if turn_id != expected {
+                    return Err(SteerInputError::IdempotencyConflict);
+                }
+                return Ok(turn_id);
+            }
         }
         let (active_turn_context, target_turn_state, target_task, _preparation_custody) = {
             let active = self.active_turn.lock().await;
@@ -276,11 +339,6 @@ impl Session {
 
             match active_task.kind {
                 crate::state::TaskKind::Regular => {}
-                crate::state::TaskKind::Review => {
-                    return Err(SteerInputError::ActiveTurnNotSteerable {
-                        turn_kind: NonSteerableTurnKind::Review,
-                    });
-                }
                 crate::state::TaskKind::Compact => {
                     return Err(SteerInputError::ActiveTurnNotSteerable {
                         turn_kind: NonSteerableTurnKind::Compact,
@@ -293,7 +351,7 @@ impl Session {
 
             // Keyed requests already run on terminal_tasks. Track inline requests
             // too so shutdown drains artifact preparation before retiring its writer.
-            let preparation_custody = client_user_message_id
+            let preparation_custody = key
                 .is_none()
                 .then(|| self.terminal_tasks.token());
             (
@@ -307,23 +365,28 @@ impl Session {
         // Generic user submissions infer the scope from the running task.
         // Replay before preparing context or charging queue capacity again.
         if expected_turn_id.is_none()
-            && let (Some(db), Some(client_id)) = (&db, &client_user_message_id)
+            && let (Some(db), Some(SteerKey::Client(client_id))) = (&db, &key)
             && let Some(turn_id) = self.find_steer_receipt(db, &active_turn_id, client_id, &fingerprint).await?
         {
             return Ok(turn_id);
         }
         // Recoverable context can wait on artifact I/O; do not block the turn
         // worker or terminal coordinator while preparing it.
+        Self::validate_attachments(&input)
+            .map_err(|error| SteerInputError::AdditionalContextUnavailable {
+                message: error.to_string(),
+            })?;
         let additional_context = self
             .recoverable_additional_context(additional_context)
             .await
             .map_err(|error| SteerInputError::AdditionalContextUnavailable {
                 message: error.to_string(),
             })?;
-        let (receipt, identity) = match client_user_message_id {
-            Some(client_id) => {
-                let mut receipt = codex_state::InputReceipt { kind: "steer".into(), scope: active_turn_id.clone(),
-                    client_id, fingerprint, turn_id: active_turn_id.clone(), payload: None };
+        let (receipt, identity) = match key {
+            Some(key) => {
+                let (scope, client_id) = key.parts(&active_turn_id);
+                let mut receipt = codex_state::InputReceipt { kind: ReceiptKind::Steer.as_str().into(), scope: scope.to_owned(),
+                    client_id: client_id.to_owned(), fingerprint, turn_id: active_turn_id.clone(), payload: None };
                 let (payload, item_id_suffix) = self.receipt_payload(&receipt, &input, &additional_context)
                     .map_err(|error| SteerInputError::ReceiptUnavailable { message: error.to_string() })?;
                 let identity = UserInputIdentity::Receipted(
@@ -388,7 +451,7 @@ impl Session {
                         if !accepted
                             && self.find_steer_receipt(
                                 db, &receipt.scope, &receipt.client_id, &receipt.fingerprint,
-                            ).await?.is_none()
+                            ).await?.as_deref() != Some(receipt.turn_id.as_str())
                         {
                             return Err(SteerInputError::IdempotencyConflict);
                         }

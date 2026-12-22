@@ -8,10 +8,12 @@ use std::io::Result as IoResult;
 use std::sync::Arc;
 
 use crate::AppServerEvent;
+use crate::event_delivery::Delivery;
+use crate::event_delivery::DeliveryPolicy;
+use crate::event_delivery::try_deliver;
 use codex_app_server_protocol_types::JSONRPCNotification;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
-use codex_app_server_protocol_types::server_notification_requires_delivery;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
@@ -119,16 +121,6 @@ pub(super) fn app_server_event_from_notification(
         })
 }
 
-fn remote_event_requires_delivery(event: &AppServerEvent) -> bool {
-    match event {
-        AppServerEvent::ServerNotification(notification) => {
-            server_notification_requires_delivery(notification)
-        }
-        AppServerEvent::Disconnected { .. } => true,
-        AppServerEvent::Lagged { .. } | AppServerEvent::ServerRequest(_) => false,
-    }
-}
-
 pub(super) fn forward_remote_event(
     event_tx: &mpsc::Sender<BudgetedRemoteEvent>,
     pending_delivery: &mut PendingRemoteEvents,
@@ -136,74 +128,34 @@ pub(super) fn forward_remote_event(
     event: AppServerEvent,
     credit: OwnedSemaphorePermit,
 ) -> IoResult<Option<ServerRequest>> {
-    fn closed() -> IoError { IoError::new(ErrorKind::BrokenPipe, "remote app-server event consumer channel is closed") }
-    fn rejected(event: BudgetedRemoteEvent) -> Option<ServerRequest> {
-        match event.event { AppServerEvent::ServerRequest(request) => Some(request), _ => None }
-    }
-    if event_tx.is_closed() { return Err(closed()); }
-    let required = remote_event_requires_delivery(&event);
+    let policy = match &event {
+        AppServerEvent::ServerNotification(notification) => DeliveryPolicy::notification(notification),
+        AppServerEvent::Disconnected { .. } => DeliveryPolicy::Required,
+        AppServerEvent::ServerRequest(_) => DeliveryPolicy::Request,
+        AppServerEvent::Lagged { .. } => DeliveryPolicy::Update,
+    };
     let event = BudgetedRemoteEvent { event, _credit: Some(credit) };
-    if required {
-        let event = if pending_delivery.is_empty() && *skipped_events == 0 {
-            match event_tx.try_send(event) {
-                Ok(()) => return Ok(None),
-                Err(mpsc::error::TrySendError::Full(event)) => event,
-                Err(mpsc::error::TrySendError::Closed(_)) => return Err(closed()),
+    let lagged = |skipped| BudgetedRemoteEvent::metadata(AppServerEvent::Lagged { skipped });
+    match try_deliver(event_tx, event, policy, pending_delivery.is_empty(), skipped_events, lagged) {
+        Delivery::Sent => Ok(None),
+        Delivery::Retain(event) => {
+            if *skipped_events > 0 {
+                pending_delivery.push_back(lagged(std::mem::take(skipped_events)))?;
             }
-        } else { event };
-        if *skipped_events > 0 {
-            pending_delivery.push_back(BudgetedRemoteEvent::metadata(AppServerEvent::Lagged { skipped: std::mem::take(skipped_events) }))?;
+            pending_delivery.push_back(event)?;
+            Ok(None)
         }
-        pending_delivery.push_back(event)?;
-        return Ok(None);
-    }
-    if !pending_delivery.is_empty() {
-        *skipped_events = skipped_events.saturating_add(1);
-        return Ok(rejected(event));
-    }
-    if *skipped_events > 0 && !matches!(&event.event, AppServerEvent::ServerRequest(_)) {
-        // Like the in-process path, reserve the usable update first. With
-        // one available slot, an advisory lag marker must not displace it.
-        let permit = match event_tx.try_reserve() {
-            Ok(permit) => permit,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                *skipped_events = skipped_events.saturating_add(1);
-                return Ok(None);
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => return Err(closed()),
-        };
-        match event_tx.try_send(BudgetedRemoteEvent::metadata(AppServerEvent::Lagged {
-            skipped: *skipped_events,
-        })) {
-            Ok(()) => *skipped_events = 0,
-            Err(mpsc::error::TrySendError::Full(_)) => {}
-            Err(mpsc::error::TrySendError::Closed(_)) => return Err(closed()),
-        }
-        permit.send(event);
-        return Ok(None);
-    }
-    let mut sent_lagged = false;
-    if *skipped_events > 0 {
-        match event_tx.try_send(BudgetedRemoteEvent::metadata(AppServerEvent::Lagged { skipped: *skipped_events })) {
-            Ok(()) => { *skipped_events = 0; sent_lagged = true; }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                *skipped_events = skipped_events.saturating_add(1);
-                return Ok(rejected(event));
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => return Err(closed()),
-        }
-    }
-    match event_tx.try_send(event) {
-        Ok(()) => Ok(None),
-        Err(mpsc::error::TrySendError::Full(event)) => {
-            if sent_lagged && matches!(&event.event, AppServerEvent::ServerRequest(_)) {
-                pending_delivery.push_back(event)?;
-                return Ok(None);
-            }
+        Delivery::Skipped(event) => {
             *skipped_events = skipped_events.saturating_add(1);
-            Ok(rejected(event))
+            Ok(match event.event {
+                AppServerEvent::ServerRequest(request) => Some(request),
+                _ => None,
+            })
         }
-        Err(mpsc::error::TrySendError::Closed(_)) => Err(closed()),
+        Delivery::Closed(_) => Err(IoError::new(
+            ErrorKind::BrokenPipe,
+            "remote app-server event consumer channel is closed",
+        )),
     }
 }
 

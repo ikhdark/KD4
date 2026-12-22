@@ -14,6 +14,19 @@ pub struct InputReceipt {
     pub payload: Option<String>,
 }
 
+impl InputReceipt {
+    fn from_row(row: sqlx::sqlite::SqliteRow) -> Self {
+        Self {
+            kind: row.get("kind"),
+            scope: row.get("scope"),
+            client_id: row.get("client_id"),
+            fingerprint: row.get("fingerprint"),
+            turn_id: row.get("turn_id"),
+            payload: row.get("payload"),
+        }
+    }
+}
+
 const CONSUME_INPUT_RECEIPT_SQL: &str = "UPDATE input_receipts SET consumed = 1, payload = NULL WHERE thread_id = ? AND kind = ? AND scope = ? AND client_id = ? AND turn_id = ? AND fingerprint = ?";
 
 impl StateRuntime {
@@ -84,10 +97,7 @@ impl StateRuntime {
         let row = sqlx::query("SELECT kind, scope, client_id, fingerprint, turn_id, payload FROM input_receipts WHERE thread_id = ? AND kind = ? AND scope = ? AND client_id = ?")
             .bind(thread_id.to_string()).bind(kind).bind(scope).bind(client_id)
             .fetch_optional(self.pool.as_ref()).await?;
-        Ok(row.map(|row| InputReceipt {
-            kind: row.get("kind"), scope: row.get("scope"), client_id: row.get("client_id"),
-            fingerprint: row.get("fingerprint"), turn_id: row.get("turn_id"), payload: row.get("payload"),
-        }))
+        Ok(row.map(InputReceipt::from_row))
     }
 
     /// Recover only missing keys. Never replace an intact admission receipt.
@@ -149,10 +159,7 @@ impl StateRuntime {
     pub async fn pending_input_receipts(&self, thread_id: ThreadId) -> anyhow::Result<Vec<InputReceipt>> {
         let rows = sqlx::query("SELECT kind, scope, client_id, fingerprint, turn_id, payload FROM input_receipts WHERE thread_id = ? AND (payload IS NOT NULL OR kind = 'start') AND consumed = 0 ORDER BY rowid")
             .bind(thread_id.to_string()).fetch_all(self.pool.as_ref()).await?;
-        Ok(rows.into_iter().map(|row| InputReceipt {
-            kind: row.get("kind"), scope: row.get("scope"), client_id: row.get("client_id"),
-            fingerprint: row.get("fingerprint"), turn_id: row.get("turn_id"), payload: row.get("payload"),
-        }).collect())
+        Ok(rows.into_iter().map(InputReceipt::from_row).collect())
     }
 
     pub async fn consume_input_receipt(&self, thread_id: ThreadId, receipt: &InputReceipt) -> anyhow::Result<()> {

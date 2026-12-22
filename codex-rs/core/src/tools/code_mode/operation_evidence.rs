@@ -72,7 +72,7 @@ fn result_diagnostics(result: &JsonValue, read: bool, failed: bool) -> Option<Js
     let mut ranges = Vec::with_capacity(rows.len());
     for row in rows {
         let kind = row.pointer("/selector/kind")?.as_str()?;
-        if !matches!(kind, "lines" | "bytes") || row["complete"] != true || row["status"] != "ok" {
+        if !matches!(kind, "lines" | "bytes") || !codex_tool_artifacts::ToolOutputSelectorResult::is_complete_row(row) {
             return None;
         }
         ranges.push(serde_json::json!({
@@ -117,6 +117,19 @@ pub(super) struct CallIdentity<'a> {
     pub(super) native_name: Option<&'a str>,
 }
 
+pub(super) async fn wait_for_previous(
+    previous: Option<super::PacketRetentionTail>,
+    cancellation: &codex_code_mode::NestedCancellation,
+) {
+    if let Some(previous) = previous {
+        tokio::select! {
+            biased;
+            _ = previous => {}
+            _ = cancellation.token().cancelled() => {}
+        }
+    }
+}
+
 pub(super) fn publish(
     identity: CallIdentity<'_>,
     payload: &ToolPayload,
@@ -125,7 +138,7 @@ pub(super) fn publish(
     duration: Duration,
     exact_result: Option<ExactResultArtifact>,
     preceding: Option<futures::future::BoxFuture<'static, ()>>,
-) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>> {
+) -> Option<super::PacketRetentionTail> {
     // Keep the executed payload, including hook replacements, and the native
     // result before script-visible compaction. Neither JS prints nor cell/turn
     // completion can substitute for this receipt.
@@ -158,7 +171,7 @@ pub(super) fn publish_rejection(
     failure: ToolFailure,
     duration: Duration,
     preceding: Option<futures::future::BoxFuture<'static, ()>>,
-) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>> {
+) -> Option<super::PacketRetentionTail> {
     let payload = payload.map_or_else(
         || match tool_kind {
             CodeModeToolKind::Function if identity.native_name == Some(codex_tools::TOOL_SEARCH_TOOL_NAME) =>
@@ -186,7 +199,7 @@ fn publish_envelope(
     duration: Duration,
     exact_result: Option<ExactResultArtifact>,
     preceding: Option<futures::future::BoxFuture<'static, ()>>,
-) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>> {
+) -> Option<super::PacketRetentionTail> {
     let CallIdentity { exec, cell_id, call_id, parent_call_id, runtime_tool_call_id, tool_name, native_name } = identity;
     let arguments = serde_json::json!({
         "call_id": call_id, "parent_call_id": parent_call_id,
@@ -194,7 +207,7 @@ fn publish_envelope(
         "runtime_tool_call_id": runtime_tool_call_id,
         "tool_name": tool_name.to_string(),
     });
-    let tool_is_launch = matches!(native_name, Some("exec_command" | "cargo_workspace"));
+    let tool_is_launch = native_name.is_some_and(codex_code_mode::is_command_launch_name);
     let read = native_name == Some("read_file");
     // These receipts are also native lifecycle boundaries, rather than only
     // passive export evidence. Keep the plan before direct delivery and a
@@ -232,12 +245,7 @@ fn publish_envelope(
                 |(id, sha256, bytes)| {
                     let mut reference = serde_json::json!({
                         "payload": payload,
-                        "result_reference": {
-                            "artifact_id": id, "canonical_sha256": sha256, "canonical_bytes": bytes,
-                            "recovery": {"tool": "read_tool_output", "arguments": {
-                                "artifact_id": id, "selectors": [{"kind": "bytes", "start": 0, "end": bytes}],
-                            }},
-                        },
+                        "result_reference": super::nested_results::artifact_reference(id, sha256, *bytes),
                     });
                     if let Some(view) = &command_view {
                         reference["command_view"] = view.clone();
@@ -271,13 +279,11 @@ fn publish_envelope(
                         session.register_tool_artifact_origin(
                             id.clone(), call_id.clone(), canonical.exact_bytes, canonical.sha256.clone(),
                         ).await;
-                        let mut reference = serde_json::json!({"evidence_reference": {
-                            "artifact_id": id, "canonical_sha256": canonical.sha256,
-                            "canonical_bytes": canonical.exact_bytes,
-                            "recovery": {"tool": "read_tool_output", "arguments": {
-                                "artifact_id": id, "selectors": [{"kind": "bytes", "start": 0, "end": canonical.exact_bytes}],
-                            }},
-                        }});
+                        let mut reference = serde_json::json!({
+                            "evidence_reference": super::nested_results::artifact_reference(
+                                &id, &canonical.sha256, canonical.exact_bytes,
+                            )
+                        });
                         if let Some(view) = command_view {
                             reference["command_view"] = view;
                         }

@@ -1317,37 +1317,6 @@ function Get-LocalPublishBuildInputSnapshot {
         $relevantPaths.Add(([string]$inputPath -replace "\\", "/"))
     }
 
-    # skills/build.rs stages the filesystem, not the Git index. Bind ignored
-    # files and directory names (including empty directories) to the skip key.
-    # Keep the file-only receipt separate from these directory records.
-    $skillDirectories = [Collections.Generic.List[string]]::new()
-    $skillRoot = "codex-rs/skills/src/assets/samples"
-    try {
-        $ancestor = $RepoRoot
-        foreach ($part in $skillRoot.Split('/')) {
-            $ancestor = [IO.Path]::Combine($ancestor, $part)
-            if ([IO.File]::GetAttributes($ancestor) -band [IO.FileAttributes]::ReparsePoint) { return $null }
-        }
-        $pending = [Collections.Generic.Stack[string]]::new()
-        $pending.Push($skillRoot)
-        while ($pending.Count) {
-            $relative = $pending.Pop()
-            $skillDirectories.Add($relative)
-            $directory = [IO.DirectoryInfo]::new([IO.Path]::Combine($RepoRoot, $relative))
-            foreach ($entry in $directory.EnumerateFileSystemInfos()) {
-                if ($entry -is [IO.DirectoryInfo] -and $entry.Name -ceq "__pycache__") { continue }
-                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $null }
-                $child = "$relative/$($entry.Name)"
-                if ($entry -is [IO.DirectoryInfo]) { $pending.Push($child) }
-                else { $relevantPaths.Add($child) }
-            }
-        }
-    }
-    catch {
-        Write-Verbose "Bundled skill inventory unavailable: $($_.Exception.Message)"
-        return $null
-    }
-    $skillDirectories.Sort([StringComparer]::Ordinal)
     [string[]]$sortedPaths = @($relevantPaths.ToArray())
     [Array]::Sort($sortedPaths, [StringComparer]::Ordinal)
 
@@ -1361,10 +1330,6 @@ function Get-LocalPublishBuildInputSnapshot {
         $recipeFingerprint = Get-LocalPublishBuildRecipeFingerprint -RepoRoot $RepoRoot
         $prefixBytes = $utf8.GetBytes("codex-local-publish-inputs-v7`nhead=$(([string]$headCommit[0]).Trim())`nrecipe=$recipeFingerprint`n")
         [void]$sha256.TransformBlock($prefixBytes, 0, $prefixBytes.Length, $prefixBytes, 0)
-        foreach ($directory in $skillDirectories) {
-            $bytes = $utf8.GetBytes("dir:$($utf8.GetByteCount($directory)):$directory`n")
-            [void]$sha256.TransformBlock($bytes, 0, $bytes.Length, $bytes, 0)
-        }
         $previousPath = $null
         foreach ($normalized in $sortedPaths) {
             if ($normalized -ceq $previousPath) {

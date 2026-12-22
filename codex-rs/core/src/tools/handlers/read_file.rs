@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use codex_tool_artifacts::SelectionStatus;
+use codex_tool_artifacts::source::UNCHANGED_SELECTION_STATUS;
 use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
@@ -40,10 +42,11 @@ mod arguments;
 mod environment;
 /// Text of an HTML document: block structure as lines, markup removed.
 mod html_text;
+mod image_assets;
 mod locators;
 
 pub(super) fn is_host_locator(path: &str) -> bool {
-    path.starts_with(codex_core_skills::SKILL_CATALOG_LOCATOR_PREFIX) || path.starts_with("context:")
+    path.starts_with("context:")
 }
 
 mod projection;
@@ -62,6 +65,7 @@ pub(crate) use environment::obligation_source_fingerprint;
 use projection::compact_file_diagnostics;
 pub(super) use projection::attach_source_inspection_evidence;
 pub(super) use projection::completed_source_inspection_evidence;
+pub(super) use projection::canonical_range;
 pub(super) use projection::native_read_measurement;
 pub(super) use projection::source_inspection_selectors;
 pub(crate) use spec::eager_read_file_description;
@@ -99,6 +103,33 @@ async fn create_backed_snapshot(
         .await
 }
 
+fn snapshot_failure(artifact: &CanonicalOutputArtifact) -> String {
+    artifact.error.clone().unwrap_or_else(|| "unable to retain the complete file snapshot".into())
+}
+
+// Both initial selection and envelope refitting can emit recovery instructions.
+// Drop unusable cursors, not independent selector errors or missing-key hints.
+fn without_snapshot(result: &mut codex_tool_artifacts::ReadToolOutputResult) {
+    use codex_tool_artifacts::ToolOutputSelectorStatus as Status;
+
+    result.retained_bytes = 0;
+    for row in &mut result.results {
+        let had_cursor = row.continuation.take().is_some();
+        row.child_selectors.clear();
+        row.subdivision_plan = None;
+        let needs_snapshot = match row.status {
+            Status::Invalid | Status::NotFound => false,
+            Status::SelectorTooLarge => !row.selector.is_paged(),
+            Status::AggregateOmitted => true,
+            Status::Ok => had_cursor || (row.selector.is_search()
+                && row.value.as_ref().is_some_and(|v| v.get("missing_context").is_some())),
+        };
+        if needs_snapshot {
+            row.message = Some("No snapshot continuation is available; use read_file with smaller selections.".into());
+        }
+    }
+}
+
 impl ToolExecutor<ToolInvocation> for ReadFileHandler {
     fn tool_name(&self) -> ToolName {
         ToolName::plain("read_file")
@@ -120,6 +151,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 ));
             };
             let mut args = parse_read_file_arguments(arguments)?;
+            let confined = args.confined();
             let script_consumer = matches!(&invocation.source, ToolCallSource::CodeMode { .. });
             let full_snapshot = args.full_snapshot;
             if full_snapshot && !script_consumer {
@@ -242,7 +274,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     tracker.review_snapshot(&environment.environment_id, MAX_FILE_BYTES)
                         .map_err(FunctionCallError::RespondToModel)?
                 };
-                (contents, args.path.clone(), "host-context".to_string(), args.path.clone())
+                locators::context_snapshot(&args.path, contents)
             } else if let Some(snapshot) = locators::read_host_locator(&invocation, &mut args).await? {
                 snapshot
             } else {
@@ -292,7 +324,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             }
             .min(RECOVERY_AGGREGATE_TOKEN_CEILING.saturating_sub(1_000));
             let default_preview = !explicit_selection
-                && !matches!(environment_id.as_str(), "host-context" | "host-skills");
+                && !matches!(environment_id.as_str(), "host-context");
             let selection_ceiling = if default_preview {
                 if script_consumer {
                     token_ceiling
@@ -375,7 +407,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             })?
             .map_err(|err| FunctionCallError::RespondToModel(err.for_model()))?;
             let canonical = Arc::new(canonical);
-            let workspace_activity = if environment_id == "local" && args.revision.is_none()
+            let workspace_activity = if !confined && environment_id == "local" && args.revision.is_none()
                 && turn.file_system_sandbox_policy().has_full_disk_read_access() {
                 super::workspace::read_activity(turn.config.codex_home.as_path(),
                     std::path::Path::new(&resolved_path), &invocation.session.thread_id.to_string()).await
@@ -386,7 +418,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             // delivered-evidence signal is created by this freshness-only reply.
             let source_hash = decoded_source.as_ref().map_or(canonical.sha256.as_str(), |source| source.sha256.as_str());
             if selected.as_ref().is_none_or(|(result, _, _, errors, bindings, _)| {
-                errors.is_empty() && result.selection_status() == "complete"
+                errors.is_empty() && result.selection_outcome() == SelectionStatus::Complete
                     && bindings.iter().all(|binding| binding["parse_complete"] != false)
                     && if_source_hash.as_deref().is_some_and(|hash| source_hash.starts_with(hash))
             }) {
@@ -399,7 +431,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     "canonical_bytes": canonical.exact_bytes,
                     "total_lines": total_lines,
                     "unchanged": true,
-                    "selection_status": "unchanged",
+                    "selection_status": UNCHANGED_SELECTION_STATUS,
                     "complete": false,
                     "delivered_selection_complete": false,
                     "file_complete": false,
@@ -442,7 +474,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     None => note,
                 });
             }
-            let mut successful = result.selection_status() == "complete";
+            let mut successful = result.selection_outcome() == SelectionStatus::Complete;
             let file_complete = selector_errors.is_empty() && file_selection_complete(&result);
             // Explicit selections retain the existing immutable-snapshot contract.
             // Complete default reads stay inline; omitted bytes need one durable
@@ -507,22 +539,10 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 artifact
                     .as_ref()
                     .filter(|_| artifact_id.is_none())
-                    .map(|artifact| {
-                        artifact.error.clone().unwrap_or_else(|| {
-                            "unable to retain the complete file snapshot".to_string()
-                        })
-                    }));
+                    .map(snapshot_failure));
             if artifact_id.is_none() {
-                result.retained_bytes = 0;
                 continuation = None;
-                for selected in &mut result.results {
-                    selected.child_selectors.clear();
-                    selected.continuation = None;
-                    selected.subdivision_plan = None;
-                    if !selected.complete {
-                        selected.message = Some("Selection is incomplete and snapshot recovery is unavailable; use read_file to read current file contents.".to_string());
-                    }
-                }
+                without_snapshot(&mut result);
             }
             // A default preview's byte row is only its first page. Refitting
             // it as an explicit selector would lose the suffix through EOF.
@@ -628,13 +648,12 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                         let retained = create_backed_snapshot(&invocation, &canonical).await;
                         artifact_id = retained.complete.then(|| retained.artifact_id()).flatten();
                         if artifact_id.is_none() {
-                            projected["snapshot_error"] = json!(retained.error.unwrap_or_else(|| "snapshot retention unavailable".into()));
+                            projected["snapshot_error"] = json!(snapshot_failure(&retained));
                         }
                     }
                     successful = false;
                     projected["complete"] = json!(false);
                     projected["delivered_selection_complete"] = json!(false);
-                    projected["selection_status"] = json!("partial");
                     projected["file_complete"] = json!(false);
                     if let Some(fields) = projected.as_object_mut() {
                         fields.remove("readback_sha256");
@@ -642,7 +661,9 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     projected["artifact_id"] = json!(artifact_id);
                     projected["retained_artifact_complete"] = json!(artifact_id.is_some());
                     projected["retained_bytes"] = json!(if artifact_id.is_some() { canonical.exact_bytes } else { 0 });
-                    projected["delivery_note"] = if explicit_selection {
+                    projected["delivery_note"] = if explicit_selection && artifact_id.is_none() {
+                        json!("The selection was refitted without a retained snapshot. Use smaller read_file selections; original-selector coverage is incomplete.")
+                    } else if explicit_selection {
                         json!("The requested envelope exceeded delivery capacity. Exact selections were refitted; when no selector resolved, a source prefix is provided. This is not complete original-selector coverage. Recover the immutable continuation; retry a smaller original-selector batch for omitted diagnostics.")
                     } else if rendered_from.is_some() {
                         // Refitting replaces the row carrying the HTML representation warning.
@@ -661,13 +682,12 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                         }).await.map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?
                             .map_err(|error| FunctionCallError::RespondToModel(error.for_model()))?;
                         if artifact_id.is_none() {
-                            prefix.retained_bytes = 0;
-                            for selected in &mut prefix.results {
-                                selected.child_selectors.clear();
-                                selected.continuation = None;
-                                selected.subdivision_plan = None;
-                            }
+                            without_snapshot(&mut prefix);
                         }
+                        // A refit is incomplete for the original request and
+                        // may have omitted every successful selector.
+                        prefix.complete = false;
+                        projected["selection_status"] = json!(prefix.selection_outcome());
                         projected["results"] = serde_json::to_value(&prefix).map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?["results"].take();
                         if let Some(fields) = projected.as_object_mut() {
                             fields.remove("continuation");
@@ -729,7 +749,9 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     output[field] = value.clone();
                 }
             }
-            let ordinary_snapshot = module_resolution.is_none() && fixture.is_none() && source_inspection.is_none()
+            // Ordinary snapshot follow-ups can resolve aliases or reopen by
+            // path. Confined reads only offer evidence from the pinned handle.
+            let ordinary_snapshot = !confined && module_resolution.is_none() && fixture.is_none() && source_inspection.is_none()
                 && projected.get("inspection_proof_error").is_none()
                 && git_source.is_none()
                 && decoded_source.is_none()
@@ -821,6 +843,9 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             if ordinary_snapshot && successful
                 && let Some(uri) = output.value()["canonical_uri"].as_str()
             {
+                if original_utf8 && environment_id == "local" && turn.file_system_sandbox_policy().has_full_disk_read_access() {
+                    crate::tools::source_changes::remember(turn, &resolved_path, uri, &canonical.sha256);
+                }
                 crate::session::turn_execution::record_complete_obligation_read(
                     &invocation,
                     &args.path,

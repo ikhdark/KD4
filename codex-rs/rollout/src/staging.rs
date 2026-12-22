@@ -4,6 +4,41 @@ use std::path::Path;
 
 pub const RECOVERABLE_DELETE_PREFIX: &str = "thread-delete-v2-";
 
+/// On-disk batch layout shared by the deletion owner and conservative rollout GC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteStageKind {
+    LegacyIndexed,
+    LegacyUnindexed,
+    SqliteBacked,
+    SqliteLess,
+    Committed,
+}
+
+impl DeleteStageKind {
+    pub const OWNER_FILE: &str = ".owner";
+    pub const ALL: [Self; 5] = [
+        Self::LegacyIndexed,
+        Self::LegacyUnindexed,
+        Self::SqliteBacked,
+        Self::SqliteLess,
+        Self::Committed,
+    ];
+
+    pub const fn directory_name(self) -> &'static str {
+        match self {
+            Self::LegacyIndexed => "indexed",
+            Self::LegacyUnindexed => "unindexed",
+            Self::SqliteBacked => "sqlite-backed",
+            Self::SqliteLess => "sqlite-less",
+            Self::Committed => "committed",
+        }
+    }
+
+    pub fn is_directory_name(name: &std::ffi::OsStr) -> bool {
+        Self::ALL.iter().any(|kind| name == kind.directory_name())
+    }
+}
+
 /// Call while owning rollout moves. This does not recover or reacquire locks.
 /// Unknown layouts defer optional reclamation; resolved committed-only stages
 /// do not. Errors likewise must never be interpreted as proven deletion.
@@ -42,10 +77,10 @@ pub async fn has_recoverable_delete_staging(home: &Path) -> io::Result<bool> {
             }
             let name = child.file_name();
             let kind = child.file_type().await?;
-            if name == ".owner" && kind.is_file() {
+            if name == DeleteStageKind::OWNER_FILE && kind.is_file() {
                 continue;
             }
-            if name == "committed" && kind.is_dir() {
+            if name == DeleteStageKind::Committed.directory_name() && kind.is_dir() {
                 continue;
             }
             // Indexed stages require a DB witness, which GC deliberately does

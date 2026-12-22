@@ -8,6 +8,18 @@ use serde_json::json;
 use super::TrackedPath;
 use super::TurnDiffTracker;
 
+#[derive(PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProposedEndpoint {
+    PreimageChanged,
+    PriorNetZero,
+    RestoresBaseline,
+    ReversesLastWrite,
+    RevisesPriorChange,
+    Unavailable,
+    Unchanged,
+}
+
 impl TurnDiffTracker {
     /// Inspect every repeat, including a second edit whose span evidence is
     /// incomplete. The committed audit alone attributes actual overlap: a
@@ -30,21 +42,21 @@ impl TurnDiffTracker {
             // A delete, move or revised instruction can end the overlap streak
             // without erasing a known endpoint (including known absence).
             let state = if self.unavailable_paths.contains(path) {
-                "unavailable"
+                ProposedEndpoint::Unavailable
             } else if source != tracked {
-                "preimage_changed"
+                ProposedEndpoint::PreimageChanged
             } else if proposed == tracked {
-                "unchanged"
+                ProposedEndpoint::Unchanged
             } else if proposed == baseline {
-                "restores_baseline"
+                ProposedEndpoint::RestoresBaseline
             } else if edits.is_some_and(|prior| {
                 self.prior_patch_input(prior.last, path) == Some(proposed)
             }) {
-                "reverses_last_write"
+                ProposedEndpoint::ReversesLastWrite
             } else if tracked == baseline {
-                "prior_net_zero"
+                ProposedEndpoint::PriorNetZero
             } else {
-                "revises_prior_change"
+                ProposedEndpoint::RevisesPriorChange
             };
             results.push((
                 self.display_path(path),

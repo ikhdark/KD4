@@ -286,6 +286,7 @@ impl Queue {
                 id: params.queued_submission_id.clone(),
                 client_user_message_id: None,
                 input: params.input.clone(),
+                additional_context: None,
             }),
             receipt.disposition.pending_submissions_superseded != 0,
         )))
@@ -353,7 +354,7 @@ impl Queue {
                 .iter()
                 .find(|item| item.client_user_message_id.as_ref() == Some(client_id))
             {
-                if existing.input != params.input {
+                if existing.input != params.input || existing.additional_context != params.additional_context {
                     return Err(conflict());
                 }
                 return Ok(Some((**existing).clone()));
@@ -365,8 +366,7 @@ impl Queue {
                 for (index, original) in &receipt.original_paths {
                     let path = match input.to_mut().get_mut(*index) {
                         Some(V2UserInput::LocalImage { path, .. }
-                            | V2UserInput::LocalPath { path, .. }
-                            | V2UserInput::Skill { path, .. }) => path,
+                | V2UserInput::LocalPath { path, .. }) => path,
                         _ => return Err(conflict()),
                     };
                     if path.as_path() != original.as_path() {
@@ -374,7 +374,7 @@ impl Queue {
                     }
                     path.clone_from(original);
                 }
-                let input_sha256 = queue_input_sha256(&input).map_err(queue_error)?;
+                let input_sha256 = queue_input_sha256(&input, params.additional_context.as_ref()).map_err(queue_error)?;
                 if receipt.input_sha256.as_ref() != Some(&input_sha256) {
                     return Err(conflict());
                 }
@@ -382,6 +382,7 @@ impl Queue {
                     id: receipt.queued_submission_id.clone(),
                     client_user_message_id: Some(client_id.clone()),
                     input: input.into_owned(),
+                    additional_context: params.additional_context.clone(),
                 }));
             }
         }
@@ -404,6 +405,7 @@ impl Queue {
             id: uuid::Uuid::new_v4().to_string(),
             client_user_message_id: params.client_user_message_id,
             input: params.input,
+            additional_context: params.additional_context,
         };
         self.submissions.push(QueueContent::new(submission.clone()));
         self.task_observations.insert(
@@ -442,9 +444,29 @@ impl Queue {
             .ne(before.iter()))
     }
 
+    pub(super) fn execution_input(&self, item: &QueuedSubmission) -> Result<Vec<V2UserInput>, JSONRPCErrorError> {
+        let mut execution_input = match self.execution_inputs.get(&item.id) {
+            Some(input) => (**input).clone(),
+            None if item
+                .input
+                .iter()
+                .any(|input| matches!(input, V2UserInput::LocalImage { .. })) =>
+            {
+                return Err(invalid_request(
+                    "queued local image predates immutable snapshots; update the submission before starting it",
+                ));
+            }
+            None => item.input.clone(),
+        };
+        super::validate_queue_submission_content(&execution_input)?;
+        super::retain_valid_text_spans(&mut execution_input);
+        Ok(execution_input)
+    }
+
     pub(super) fn page(
         &self,
         params: &ThreadQueueListParams,
+        manual_only_submission_ids: Vec<String>,
     ) -> Result<ThreadQueueListResponse, JSONRPCErrorError> {
         let offset = match params.cursor.as_deref() {
             None => 0,
@@ -475,6 +497,9 @@ impl Queue {
             snapshot: Some(codex_app_server_protocol_types::ThreadQueueSnapshot {
                 revision: self.revision,
                 supports_expected_revision: Some(true),
+                supports_queued_steer: Some(true),
+                supports_additional_context: Some(true),
+                manual_only_submission_ids: Some(manual_only_submission_ids),
                 paused: self.paused,
                 pending_start: self.pending_start.as_ref().map(|pending| {
                     codex_app_server_protocol_types::ThreadQueuePendingStart {

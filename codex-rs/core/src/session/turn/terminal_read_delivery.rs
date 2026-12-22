@@ -8,11 +8,14 @@ use std::sync::Mutex;
 
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::ResponseInputItem;
+use codex_tool_artifacts::HistoricalAuthenticity;
 use codex_tool_artifacts::ReadToolOutputError;
 use codex_tool_artifacts::ReadToolOutputResult;
+use codex_tool_artifacts::SelectionStatus;
 use codex_tool_artifacts::ToolOutputSelector;
 use codex_tool_artifacts::ToolOutputSelectorResult;
 use codex_tool_artifacts::ToolOutputSelectorStatus;
+use codex_tool_artifacts::ToolOutputSnapshot;
 use codex_tool_artifacts::load_tool_output_snapshot;
 use serde_json::Map;
 use serde_json::Value;
@@ -143,6 +146,21 @@ impl RecoverySource<'_> {
         Ok(())
     }
 
+    async fn authenticated_snapshot(
+        &self,
+        turn: &TurnContext,
+        artifact: &str,
+        unauthenticated: &'static str,
+    ) -> Result<Arc<ToolOutputSnapshot>, RecoveryFailure> {
+        let snapshot = load_tool_output_snapshot(&turn.config.codex_home, self.owner, artifact)
+            .await
+            .map_err(|error| self.snapshot_failure(error))?;
+        if snapshot.authenticity() != HistoricalAuthenticity::Authenticated {
+            return Err(self.failure(RecoveryCause::UnauthenticatedSnapshot, unauthenticated));
+        }
+        Ok(snapshot)
+    }
+
     fn verify_snapshot_identity(&self, result: &ReadToolOutputResult) -> Result<(), RecoveryFailure> {
         if self.artifact_id != Some(result.artifact_id.as_str())
             || self.canonical_bytes != Some(result.canonical_bytes)
@@ -208,6 +226,10 @@ fn range(row: &Value) -> Option<(u64, u64)> {
     ))
 }
 
+fn is_oversized(row: &Value) -> bool {
+    ToolOutputSelectorResult::row_status(row) == Some(ToolOutputSelectorStatus::SelectorTooLarge)
+}
+
 pub(crate) fn is_clipped_selection(packet: &Value) -> bool {
     let Some(bytes) = packet["canonical_bytes"].as_u64() else {
         return false;
@@ -240,17 +262,17 @@ pub(crate) fn is_clipped_selection(packet: &Value) -> bool {
         .iter()
         .all(|key| packet.get(*key).is_none())
         && rows.len() <= 64
-        && rows.iter().any(|row| row["status"] == "selector_too_large")
+        && rows.iter().any(is_oversized)
         && rows.iter().all(|row| {
             matches!(row["selector"]["kind"].as_str(), Some("bytes" | "lines"))
                 && range(row).is_some_and(|(start, end)| {
                     start < end
                         && end <= bytes
-                        && match row["status"].as_str() {
-                            Some("selector_too_large") => {
+                        && match ToolOutputSelectorResult::row_status(row) {
+                            Some(ToolOutputSelectorStatus::SelectorTooLarge) => {
                                 row["complete"] == false && row.get("text").is_none()
                             }
-                            Some("ok") => {
+                            Some(ToolOutputSelectorStatus::Ok) => {
                                 row["complete"] == true
                                     && row["text"]
                                         .as_str()
@@ -358,29 +380,23 @@ pub(super) async fn project(
             .ok_or_else(|| invalid_receipt("missing results"))?;
         let needed = rows
             .iter()
-            .filter(|row| row["status"] == "selector_too_large")
+            .filter(|row| is_oversized(row))
             .try_fold(0_u64, |total, row| {
                 let (start, end) = range(row)?;
                 total.checked_add(end.checked_sub(start)?)
             })
             .ok_or_else(|| invalid_receipt("invalid clipped selector ranges"))?;
         source.reserve(&mut remaining, needed)?;
-        let snapshot = load_tool_output_snapshot(&turn.config.codex_home, &thread_id, artifact)
-            .await
-            .map_err(|error| source.snapshot_failure(error))?;
-        if snapshot.historical_authenticity() != "authenticated" {
-            return Err(source.failure(
-                RecoveryCause::UnauthenticatedSnapshot,
-                "snapshot is not authenticated",
-            ));
-        }
+        let snapshot = source
+            .authenticated_snapshot(turn, artifact, "snapshot is not authenticated")
+            .await?;
         let mut rows = rows.clone();
         let mut ranges = Vec::with_capacity(rows.len());
         for row in &mut rows {
             let (start, end) =
                 range(row).ok_or_else(|| invalid_receipt("missing selector range"))?;
             ranges.push((start, end));
-            if row["status"] != "selector_too_large" {
+            if !is_oversized(row) {
                 continue;
             }
             let selected = snapshot
@@ -427,7 +443,7 @@ pub(super) async fn project(
             ] {
                 fields.remove(key);
             }
-            row["status"] = json!("ok");
+            row["status"] = json!(ToolOutputSelectorStatus::Ok);
             row["complete"] = json!(true);
             row["exact_bytes"] = json!(end - start);
             row["text"] = json!(text);
@@ -439,7 +455,7 @@ pub(super) async fn project(
         packet.insert("results".into(), json!(rows));
         packet.insert("complete".into(), json!(true));
         packet.insert("delivered_selection_complete".into(), json!(true));
-        packet.insert("selection_status".into(), json!("complete"));
+        packet.insert("selection_status".into(), json!(SelectionStatus::Complete));
         packet.insert("file_complete".into(), json!(covered == Some(bytes)));
         packet.insert(
             "delivery_note".into(),
@@ -530,15 +546,9 @@ async fn recover_compacted_read(
         return Err(invalid_locator("incomplete or incompatible compaction locator"));
     }
     source.reserve(remaining, bytes)?;
-    let snapshot = load_tool_output_snapshot(&turn.config.codex_home, thread_id, artifact)
-        .await
-        .map_err(|error| source.snapshot_failure(error))?;
-    if snapshot.historical_authenticity() != "authenticated" {
-        return Err(source.failure(
-            RecoveryCause::UnauthenticatedSnapshot,
-            "compaction snapshot is not authenticated",
-        ));
-    }
+    let snapshot = source
+        .authenticated_snapshot(turn, artifact, "compaction snapshot is not authenticated")
+        .await?;
     let result = snapshot
         .select_within_source_bytes(
             vec![ToolOutputSelector::JsonPointer {

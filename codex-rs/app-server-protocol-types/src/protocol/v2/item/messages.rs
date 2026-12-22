@@ -51,7 +51,10 @@ fn completed_item_schema(
 ) -> schemars::schema::Schema {
     crate::protocol::serde_helpers::schema_excluding_fields::<ThreadItem>(
         generator,
-        &[("type", "mcpToolCall"), ("status", "inProgress")],
+        [
+            ("type", "mcpToolCall".into()),
+            ("status", serde_json::json!(super::McpToolCallStatus::InProgress)),
+        ],
     )
 }
 

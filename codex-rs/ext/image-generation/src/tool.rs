@@ -26,6 +26,7 @@ use codex_extension_api::ToolSpec;
 use codex_extension_api::TurnItemEmitter;
 use codex_extension_items::ExtensionItem;
 use codex_extension_items::image_generation::ImageGenerationItem;
+use codex_extension_items::image_generation::ImageGenerationStatus;
 use codex_extension_items::image_generation::ImageGenerationUsage;
 use codex_protocol::models::DEFAULT_IMAGE_DETAIL;
 use codex_protocol::models::FunctionCallOutputBody;
@@ -171,15 +172,40 @@ async fn run_image_completion<T: Send + 'static>(
     result
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImagePhase {
+    PrepareReferences,
+    PublishStart,
+    SettleStart,
+    Provider,
+    Validate,
+    Save,
+    PublishTerminal,
+}
+
+impl ImagePhase {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::PrepareReferences => "prepare_references",
+            Self::PublishStart => "publish_start",
+            Self::SettleStart => "settle_start",
+            Self::Provider => "provider",
+            Self::Validate => "validate",
+            Self::Save => "save",
+            Self::PublishTerminal => "publish_terminal",
+        }
+    }
+}
+
 async fn bounded_image_phase<T>(
-    phase: &'static str,
+    phase: ImagePhase,
     budget: Duration,
     work: impl Future<Output = T>,
 ) -> Result<T, tokio::time::error::Elapsed> {
     let start = tokio::time::Instant::now();
     let result = tokio::time::timeout(budget, work).await;
     tracing::debug!(
-        phase,
+        phase = phase.as_str(),
         elapsed_ms = start.elapsed().as_millis() as u64,
         timed_out = result.is_err(),
         "image tool phase settled"
@@ -193,7 +219,7 @@ async fn publish_image_completion(
 ) -> bool {
     let call_id = item.id.clone();
     let published = bounded_image_phase(
-        "publish_terminal",
+        ImagePhase::PublishTerminal,
         IMAGE_EVENT_TIMEOUT,
         emitter.emit_completed(ExtensionItem::ImageGeneration(item)),
     )
@@ -245,7 +271,7 @@ impl ImageGenerationTool {
         let Some(request) = call
             .cancellation_token
             .run_until_cancelled(bounded_image_phase(
-                "prepare_references",
+                ImagePhase::PrepareReferences,
                 REFERENCE_PREPARATION_TIMEOUT,
                 request_for_call_args(
                     &args,
@@ -276,7 +302,7 @@ impl ImageGenerationTool {
                 let mut start = emitter.emit_started(ExtensionItem::ImageGeneration(
                     ImageGenerationItem {
                         id: call_id.clone(),
-                        status: "in_progress".to_string(),
+                        status: ImageGenerationStatus::InProgress.as_str().to_owned(),
                         revised_prompt: None,
                         result: None,
                         error: None,
@@ -289,7 +315,7 @@ impl ImageGenerationTool {
                     biased;
                     _ = &mut dropped => None,
                     () = cancelled.cancelled() => None,
-                    result = bounded_image_phase("publish_start", IMAGE_EVENT_TIMEOUT, poll_fn(|cx| {
+                    result = bounded_image_phase(ImagePhase::PublishStart, IMAGE_EVENT_TIMEOUT, poll_fn(|cx| {
                         polled = true;
                         start.as_mut().poll(cx)
                     })) => Some(result),
@@ -300,7 +326,7 @@ impl ImageGenerationTool {
                     None => ImageFailure::CANCELLED_BEFORE_REQUEST,
                 };
                 if polled {
-                    if bounded_image_phase("settle_start", IMAGE_EVENT_TIMEOUT, start).await.is_ok() {
+                    if bounded_image_phase(ImagePhase::SettleStart, IMAGE_EVENT_TIMEOUT, start).await.is_ok() {
                         emit_failed_result(&call_id, emitter.as_ref(), &prompt, None, failure).await;
                     } else {
                         tracing::warn!(%call_id, "image start publication is unconfirmed; no provider request was sent");
@@ -321,7 +347,7 @@ impl ImageGenerationTool {
             match call
                 .cancellation_token
                 .run_until_cancelled(bounded_image_phase(
-                    "provider",
+                    ImagePhase::Provider,
                     IMAGE_OPERATION_TIMEOUT,
                     operation,
                 ))
@@ -410,7 +436,7 @@ async fn complete_image_generation(
     thread_id: &str,
     provider_usage: Option<ImageGenerationUsage>,
 ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
-    let validation = bounded_image_phase("validate", IMAGE_VALIDATION_TIMEOUT, async {
+    let validation = bounded_image_phase(ImagePhase::Validate, IMAGE_VALIDATION_TIMEOUT, async {
         let retain_bytes = save_root.is_some();
         process_image(move || validate_generated_image(result, retain_bytes))
             .await
@@ -442,7 +468,7 @@ async fn complete_image_generation(
         persist_generated_image(LOCAL_FS.as_ref(), save_root, thread_id, call_id, bytes).await;
     let item = ImageGenerationItem {
         id: call_id.to_string(),
-        status: "completed".to_string(),
+        status: ImageGenerationStatus::Completed.as_str().to_owned(),
         revised_prompt: Some(prompt),
         result: Some(Arc::clone(&result)),
         error: None,
@@ -635,7 +661,7 @@ async fn emit_failed_result(
 ) {
     let item = ImageGenerationItem {
         id: call_id.to_string(),
-        status: "failed".to_string(),
+        status: ImageGenerationStatus::Failed.as_str().to_owned(),
         revised_prompt: Some(prompt.to_string()),
         result: None,
         error: Some(failure.event_error()),
@@ -655,7 +681,7 @@ async fn persist_generated_image(
     match save_root {
         Some(save_root) => {
             match bounded_image_phase(
-                "save",
+                ImagePhase::Save,
                 IMAGE_SAVE_TIMEOUT,
                 save_image_generation_result(fs, save_root, thread_id, call_id, bytes),
             )

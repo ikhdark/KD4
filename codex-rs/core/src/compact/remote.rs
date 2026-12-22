@@ -27,7 +27,6 @@ use crate::turn_timing::TurnTimingState;
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
 use codex_analytics::CompactionTrigger;
-use codex_analytics::SkillInvocation;
 use codex_model_provider_info::STREAM_IDLE_TIMEOUT;
 use codex_model_provider_info::STREAM_MAX_RETRIES;
 use codex_protocol::error::CodexErr;
@@ -63,7 +62,6 @@ fn remote_compaction_progress_timeout() -> Duration {
 pub(crate) async fn run_inline_remote_compact_task(
     sess: &Arc<Session>,
     step_context: &Arc<StepContext>,
-    selected_skill_invocations: &[SkillInvocation],
     client_session: &mut ModelClientSession,
     world_state: &WorldState,
     reason: CompactionReason,
@@ -86,7 +84,6 @@ pub(crate) async fn run_inline_remote_compact_task(
     let result = run_remote_compact_task_inner(
         sess,
         step_context,
-        selected_skill_invocations,
         Some(client_session),
         world_state,
         compaction_metadata,
@@ -117,7 +114,6 @@ pub(crate) async fn run_remote_compact_task(
     run_remote_compact_task_inner(
         &sess,
         &step_context,
-        /*selected_skill_invocations*/ &[],
         /*client_session*/ None,
         &world_state,
         compaction_metadata,
@@ -130,7 +126,6 @@ pub(crate) async fn run_remote_compact_task(
 async fn run_remote_compact_task_inner(
     sess: &Arc<Session>,
     step_context: &Arc<StepContext>,
-    selected_skill_invocations: &[SkillInvocation],
     client_session: Option<&mut ModelClientSession>,
     world_state: &WorldState,
     compaction_metadata: CompactionTurnMetadata,
@@ -183,7 +178,6 @@ async fn run_remote_compact_task_inner(
     let result = run_remote_compact_task_inner_impl(
         sess,
         step_context,
-        selected_skill_invocations,
         client_session,
         world_state,
         compaction_metadata,
@@ -237,7 +231,6 @@ async fn run_remote_compact_task_inner(
 async fn run_remote_compact_task_inner_impl(
     sess: &Arc<Session>,
     step_context: &Arc<StepContext>,
-    selected_skill_invocations: &[SkillInvocation],
     mut client_session: Option<&mut ModelClientSession>,
     world_state: &WorldState,
     compaction_metadata: CompactionTurnMetadata,
@@ -251,7 +244,6 @@ async fn run_remote_compact_task_inner_impl(
     let attempt = run_remote_compact_v2_attempt(
         sess,
         step_context,
-        selected_skill_invocations,
         client_session.as_deref_mut(),
         compaction_metadata,
         analytics_details,

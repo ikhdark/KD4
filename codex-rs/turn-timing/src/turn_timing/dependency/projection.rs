@@ -209,7 +209,7 @@ pub(super) fn insert_handoffs(
             let mut through = previous;
             // Sampling awaits belong only to a sampling transition, not a
             // concurrent tool or to the turn-wide finishing boundary.
-            if id.starts_with("generation-") {
+            if id.starts_with(crate::turn_timing::GENERATION_PREFIX) {
                 let first = sampling_waits.partition_point(|span| span.1 <= previous);
                 for &(a, b) in &sampling_waits[first..] {
                     let wait_start = a.max(previous);

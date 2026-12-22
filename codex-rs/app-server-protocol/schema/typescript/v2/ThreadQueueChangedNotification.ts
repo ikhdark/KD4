@@ -7,5 +7,6 @@ export type ThreadQueueChangedNotification = { threadId: string,
  * Committed revision at publication; this is an invalidation, not a queue
  * snapshot. Notifications may coalesce; refresh after reconnect or a lost
  * acknowledgement. A replacement no-op does not advance the revision.
+ * An invalidation without a revision may signal changed automatic-start capabilities.
  */
 revision?: number, };

@@ -30,15 +30,6 @@ impl WorkerEvidenceRequirement {
     }
 }
 
-impl InventoryStatus {
-    pub(super) fn closes(self) -> bool {
-        match self {
-            Self::Verified | Self::NoDefect => true,
-            Self::NotApplicable | Self::Blocked | Self::Unverified => false,
-        }
-    }
-}
-
 impl PlanRequirement {
     /// Apply an admitted disposition without changing its evidence or owner.
     /// The caller has already excluded authorized retirements.
@@ -113,7 +104,7 @@ impl PlanLineage {
                             NextOperation::ReportGap,
                         ),
                         Some(status) if status.needs_gate_review() => (
-                            "Inspect the exact completed attempt and decide its pending review or verification gates before native settlement.",
+                            "Inspect the exact completed attempt and decide the gates listed in pending_gates before native settlement.",
                             NextOperation::ReviewGates,
                         ),
                         Some(_) => ("exact native follow-up settlement", NextOperation::AwaitOwner),
@@ -265,6 +256,9 @@ impl PlanLineage {
         item: &InventoryItem,
     ) -> serde_json::Value {
         let mut row = serde_json::json!({"requirement": requirement.text});
+        if item.native_followup {
+            row["native_followup"] = serde_json::Value::Bool(true);
+        }
         if let Some(identity) = &item.validation_argv {
             row["validation_argv"] = serde_json::json!(identity);
         }
@@ -273,7 +267,8 @@ impl PlanLineage {
         }
         if let Some(reference) = self.authorized_supersession(id) {
             row["disposition"] = serde_json::json!({
-                "status": "superseded", "evidence": requirement.superseded_reason, "source": reference["source"],
+                "status": super::lineage::RequirementState::Superseded,
+                "evidence": requirement.superseded_reason, "source": reference["source"],
             });
         } else if let Some(disposition) = &item.disposition {
             row["disposition"] = serde_json::json!(disposition);

@@ -11,6 +11,35 @@ use codex_app_server_protocol_types::ReasoningSummaryTextDeltaNotification;
 use codex_app_server_protocol_types::ReasoningTextDeltaNotification;
 use codex_app_server_protocol_types::TerminalInteractionNotification;
 use codex_protocol::protocol::EventMsg;
+use codex_app_server_protocol_types::ThreadItem;
+use codex_protocol::ThreadId;
+use codex_protocol::items::TurnItem;
+use codex_protocol::user_input::InputReceiptKind;
+use codex_protocol::user_input::USER_INPUT_ITEM_ID_BASE;
+use codex_protocol::user_input::input_receipt_suffix;
+
+/// Use the original event owner even when projecting history copied into a fork.
+pub(crate) fn turn_start_marker(thread_id: ThreadId, source: &TurnItem) -> Option<bool> {
+    let TurnItem::UserMessage(user) = source else {
+        return None;
+    };
+    let client = user.client_id.as_deref()?;
+    let suffix = user.id.strip_prefix(USER_INPUT_ITEM_ID_BASE)?.strip_prefix('_')?;
+    if suffix.len() != 64 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let start = input_receipt_suffix(thread_id, InputReceiptKind::Start.as_str(), "", client).ok()?;
+    Some(start == suffix)
+}
+
+pub(crate) fn project_event_item(thread_id: ThreadId, item: TurnItem) -> ThreadItem {
+    let marker = turn_start_marker(thread_id, &item);
+    let mut projected = ThreadItem::from(item);
+    if let ThreadItem::UserMessage { is_turn_start, .. } = &mut projected {
+        *is_turn_start = marker;
+    }
+    projected
+}
 
 /// Project a live or active-replay item event, skipping reasoning data whose part
 /// index cannot be represented by the v2 wire contract.
@@ -96,7 +125,7 @@ pub fn item_event_to_server_notification(
             ServerNotification::ItemStarted(ItemStartedNotification {
                 thread_id,
                 turn_id,
-                item: item_started_event.item.into(),
+                item: project_event_item(item_started_event.thread_id, item_started_event.item),
                 started_at_ms: item_started_event.started_at_ms,
             })
         }
@@ -104,7 +133,7 @@ pub fn item_event_to_server_notification(
             ServerNotification::ItemCompleted(ItemCompletedNotification {
                 thread_id,
                 turn_id,
-                item: item_completed_event.item.into(),
+                item: project_event_item(item_completed_event.thread_id, item_completed_event.item),
                 completed_at_ms: item_completed_event.completed_at_ms,
             })
         }

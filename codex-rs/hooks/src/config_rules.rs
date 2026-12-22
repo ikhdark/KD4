@@ -10,7 +10,7 @@ use codex_config::TomlValue;
 /// user preferences.
 ///
 /// This intentionally reads only user and session flag layers, including
-/// disabled layers, to match the skills config behavior. Project, managed, and
+/// disabled layers. Project, managed, and
 /// plugin layers can discover hooks, but they do not get to write user hook
 /// state.
 pub fn hook_states_from_stack(

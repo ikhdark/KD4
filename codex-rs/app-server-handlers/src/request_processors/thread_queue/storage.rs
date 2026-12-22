@@ -1,5 +1,8 @@
+use super::GUARDED_QUEUE_VERSION;
 use super::LEGACY_QUEUE_VERSION;
 use super::MAX_QUEUE_BYTES;
+use super::PendingStart;
+use super::PendingSteer;
 use super::QUEUE_VERSION;
 use super::Queue;
 use super::QueueAttemptError;
@@ -25,6 +28,32 @@ use tokio::sync::OwnedSemaphorePermit;
 
 const QUEUE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
+pub(super) fn decode_stored_queue(payload: &str) -> serde_json::Result<Queue> {
+    use codex_protocol::user_input::decode_stored_input;
+    use codex_protocol::user_input::discard_retired_selections;
+    use serde_json::Value;
+
+    decode_stored_input(payload, |queue| {
+        let mut changed = false;
+        if let Some(submissions) = queue.get_mut("submissions").and_then(Value::as_array_mut) {
+            for submission in submissions {
+                changed |= discard_retired_selections(submission.get_mut("input"));
+            }
+        }
+        if let Some(inputs) = queue.get_mut("executionInputs").and_then(Value::as_object_mut) {
+            for input in inputs.values_mut() {
+                changed |= discard_retired_selections(Some(input));
+            }
+        }
+        if let Some(accepted) = queue.get_mut("accepted").and_then(Value::as_array_mut) {
+            for receipt in accepted {
+                changed |= discard_retired_selections(receipt.pointer_mut("/submission/input"));
+            }
+        }
+        changed
+    })
+}
+
 pub(super) struct QueueLock {
     // Release the cross-process guard before admitting another local poller.
     _file: File,
@@ -32,6 +61,54 @@ pub(super) struct QueueLock {
 }
 
 pub(super) type QueueAdmission = (QueueLock, Arc<QueueGate>);
+
+pub(super) enum QueueWrite {
+    State,
+    Input,
+    Replacement { changed: bool, operation_id: String },
+}
+
+impl Queue {
+    // A start retains the original input until history takes custody. A
+    // different submission may be steered while that start is still pending.
+    fn ensure_claim_capacity(&self, bytes: usize) -> Result<(), JSONRPCErrorError> {
+        let uuid = uuid::Uuid::nil().to_string();
+        let max_digits = u64::MAX.to_string().len();
+        // A failed handoff can retain its execution timestamp after recovery.
+        let timestamps = self.submissions.iter()
+            .filter_map(|item| self.task_observations.get(&item.id))
+            .filter(|observation| observation.execution_started_at_unix_ms.is_none())
+            .count();
+        let growth = max_digits - self.revision.to_string().len() + usize::from(self.paused)
+            + timestamps * (max_digits - b"null".len());
+        let start = if self.pending_start.is_some() {
+            0
+        } else {
+            let claim = PendingStart { submission_id: uuid.clone(), turn_id: uuid.clone() };
+            serde_json::to_vec(&claim).map_err(queue_error)?.len() - b"null".len()
+        };
+        let mut steer = 0;
+        for item in &self.submissions {
+            // Include a pending start too: recovery may release its claim.
+            let mut claim = PendingSteer::new(item, &uuid, Some(u64::MAX), Some("0".repeat(64)));
+            if item.client_user_message_id.is_some() {
+                claim.fingerprint = Some("0".repeat(64));
+            }
+            let size = br#","pendingSteer":"#.len() + serde_json::to_vec(&claim).map_err(queue_error)?.len();
+            steer = steer.max(size);
+        }
+        let claims = if self.submissions.len() > 1 { start + steer } else { start.max(steer) };
+        let budget = MAX_QUEUE_BYTES.saturating_sub(growth + claims);
+        if bytes > budget {
+            // Claims advance the revision, so even current no-op receipts can
+            // then be evicted. Do not discard any of them at admission.
+            let mut future = self.clone();
+            future.replacement_receipts.clear();
+            future.encode_with_budget(budget, None)?;
+        }
+        Ok(())
+    }
+}
 
 impl ThreadQueueRequestProcessor {
     pub(super) fn db(&self) -> Result<&StateDbHandle, JSONRPCErrorError> {
@@ -187,22 +264,21 @@ impl ThreadQueueRequestProcessor {
                     return Ok(snapshot.queue);
                 }
             }
-            serde_json::from_str(&payload)
+            decode_stored_queue(&payload)
         })
         .await?
         .map_err(queue_error)
     }
 
     fn validate_queue_version(queue: &Queue) -> Result<(), JSONRPCErrorError> {
-        if !matches!(queue.version, LEGACY_QUEUE_VERSION | QUEUE_VERSION) {
+        if !matches!(queue.version, LEGACY_QUEUE_VERSION | QUEUE_VERSION | GUARDED_QUEUE_VERSION) {
             return Err(internal_error("unsupported persisted thread queue version"));
         }
         Ok(())
     }
 
     // A page may reuse only the projection of the exact row this read obtained.
-    // This keeps the durable row readable/writable by older binaries, and never
-    // trusts a revision number alone across replacement or external writers.
+    // Never trust a revision number alone across replacement or external writers.
     pub(super) async fn load_list_snapshot(&self, id: ThreadId) -> Result<Arc<Queue>, JSONRPCErrorError> {
         self.wait_for_queue_thread_index(id).await?;
         let memo = Arc::clone(&self.list_memo);
@@ -229,7 +305,7 @@ impl ThreadQueueRequestProcessor {
             {
                 return Ok(Arc::clone(queue));
             }
-            let mut queue: Queue = serde_json::from_str(&payload).map_err(queue_error)?;
+            let mut queue = decode_stored_queue(&payload).map_err(queue_error)?;
             Self::validate_queue_version(&queue)?;
             // No cache entry for an active transfer or an out-of-budget row.
             // Store only what Queue::page uses, never the sealed execution data.
@@ -276,17 +352,20 @@ impl ThreadQueueRequestProcessor {
     }
 
     pub(super) async fn save(&self, id: ThreadId, queue: &mut Queue) -> Result<(), QueueAttemptError> {
-        self.save_payload(id, queue, /*advance_revision*/ true, None)
-            .await
+        self.save_payload(id, queue, QueueWrite::State).await
     }
 
     pub(super) async fn save_payload(
         &self,
         id: ThreadId,
         queue: &mut Queue,
-        advance_revision: bool,
-        protected_operation: Option<&str>,
+        write: QueueWrite,
     ) -> Result<(), QueueAttemptError> {
+        let (advance_revision, check_claims, protected_operation) = match write {
+            QueueWrite::State => (true, false, None),
+            QueueWrite::Input => (true, true, None),
+            QueueWrite::Replacement { changed, operation_id } => (changed, changed, Some(operation_id)),
+        };
         let epoch = Arc::clone(
             &self.write_memo
                 .lock()
@@ -321,14 +400,29 @@ impl ThreadQueueRequestProcessor {
                 .checked_add(1)
                 .ok_or_else(|| internal_error("queue revision overflow"))?;
         }
-        // Accept persisted v1 receipts on read; write the compact v2 representation.
-        queue.version = QUEUE_VERSION;
+        // A v2 writer would silently discard context or transfer identity.
+        // Keep ordinary queues interoperable once those fields are gone.
+        queue.version = if queue.submissions.iter().any(|item| item.additional_context.is_some())
+            || queue.pending_steer.as_ref().is_some_and(|steer| {
+                steer.expected_revision.is_some() || steer.fingerprint.is_some() || steer.receipt_scope.is_empty()
+            })
+            || queue.accepted.iter().any(|receipt| receipt.0.steered_revision.is_some())
+        {
+            GUARDED_QUEUE_VERSION
+        } else {
+            QUEUE_VERSION
+        };
         // Move only the codec off-worker, not the durable write or its lock.
         // A codec cancelled by its caller has no storage side effects.
         let mut owned_queue = std::mem::take(queue);
-        let protected_operation = protected_operation.map(str::to_owned);
         let (encoded_queue, payload) = self.queue_codec(move || {
-            let payload = owned_queue.encode_with_budget(MAX_QUEUE_BYTES, protected_operation.as_deref());
+            let payload = owned_queue.encode_with_budget(MAX_QUEUE_BYTES, protected_operation.as_deref())
+                .and_then(|payload| {
+                    if check_claims {
+                        owned_queue.ensure_claim_capacity(payload.len())?;
+                    }
+                    Ok(payload)
+                });
             (owned_queue, payload)
         }).await?;
         *queue = encoded_queue;

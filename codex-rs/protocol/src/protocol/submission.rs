@@ -32,7 +32,6 @@ use crate::request_user_input::RequestUserInputResponse;
 use crate::user_input::UserInput;
 
 use super::ReviewDecision;
-use super::ReviewRequest;
 use super::deserialize_native_cwd;
 use super::deserialize_present_option;
 
@@ -264,10 +263,11 @@ pub enum Op {
     ///
     /// This does not attempt to revert local filesystem changes. Clients are
     /// responsible for undoing any edits on disk.
-    ThreadRollback { num_turns: u32 },
-
-    /// Request a code review from the agent.
-    Review { review_request: ReviewRequest },
+    ThreadRollback {
+        num_turns: u32,
+        /// When present, require the rollback boundary to match this instruction turn.
+        expected_turn_id: Option<String>,
+    },
 
     /// Request to shut down codex instance.
     Shutdown,
@@ -471,7 +471,6 @@ impl Op {
             Self::ReloadUserConfig => "reload_user_config",
             Self::Compact => "compact",
             Self::ThreadRollback { .. } => "thread_rollback",
-            Self::Review { .. } => "review",
             Self::Shutdown => "shutdown",
             Self::RunUserShellCommand { .. } => "run_user_shell_command",
         }
@@ -526,9 +525,6 @@ pub struct GranularApprovalConfig {
     pub sandbox_approval: bool,
     /// Whether to allow prompts triggered by execpolicy `prompt` rules.
     pub rules: bool,
-    /// Whether to allow approval prompts triggered by skill script execution.
-    #[serde(default)]
-    pub skill_approval: bool,
     /// Whether to allow legacy permission request prompts. This does not register a tool.
     #[serde(default)]
     pub request_permissions: bool,
@@ -543,10 +539,6 @@ impl GranularApprovalConfig {
 
     pub const fn allows_rules_approval(self) -> bool {
         self.rules
-    }
-
-    pub const fn allows_skill_approval(self) -> bool {
-        self.skill_approval
     }
 
     pub const fn allows_request_permissions(self) -> bool {

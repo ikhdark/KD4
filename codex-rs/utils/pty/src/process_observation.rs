@@ -26,6 +26,7 @@ pub struct CargoObservation {
 }
 
 const DETAIL_LIMIT: usize = 256;
+pub(crate) const UNIFIED_PIPE_PRODUCER: &str = "unified_pipe";
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 static RECORDER_ID: LazyLock<String> =
     LazyLock::new(|| format!("{}-{}", std::process::id(), unix_ms()));
@@ -43,6 +44,13 @@ pub enum DescendantCleanupObservation {
     ContainedWindowsJobEmpty,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessProvenance {
+    BackendAcknowledgment,
+    LocalOsCreation,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProcessStart {
     /// Local image observation; absent for remote/opaque or inaccessible roots.
@@ -56,7 +64,7 @@ pub struct ProcessStart {
     pub os_pid: Option<u32>,
     /// An acknowledgment identifies a remote backend root, never a local OS PID.
     pub backend_identity: Option<String>,
-    pub provenance: String,
+    pub provenance: ProcessProvenance,
     pub observed_at_unix_ms: u64,
     pub cleanup_observation: Option<String>,
     /// Separate native containment evidence, not an inference from root exit.
@@ -169,7 +177,7 @@ impl ProcessStartRecorder {
             && details.roots.len() < DETAIL_LIMIT
         {
             #[cfg(windows)]
-            let cargo = (creation.producer == "unified_pipe"
+            let cargo = (creation.producer == UNIFIED_PIPE_PRODUCER
                 && creation.role == ProcessRole::RequestedRoot
                 && creation.resolved_executable.as_deref().and_then(|s| std::path::Path::new(s).file_name())
                     .is_some_and(|s| s.eq_ignore_ascii_case("cargo.exe") || s.eq_ignore_ascii_case("cargo-real.exe")))
@@ -312,6 +320,11 @@ impl ObservedProcess {
         self.update_cleanup(|cleanup| cleanup.outcome = Some(outcome));
     }
 
+    /// A native root wait establishes no fact about its descendants.
+    pub fn root_reaped(&self) {
+        self.cleanup_observed("root_reaped; descendants_unknown");
+    }
+
     #[cfg(windows)]
     pub(crate) fn contained_windows_job_emptied(&self) {
         self.update_cleanup(|cleanup| {
@@ -374,11 +387,10 @@ pub fn observe_process_start(
         role,
         os_pid,
         provenance: if backend_identity.is_some() {
-            "backend_acknowledgment"
+            ProcessProvenance::BackendAcknowledgment
         } else {
-            "local_os_creation"
-        }
-        .into(),
+            ProcessProvenance::LocalOsCreation
+        },
         backend_identity,
         observed_at_unix_ms,
         cleanup_observation: None,

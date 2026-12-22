@@ -11,6 +11,26 @@ use crate::StoreError;
 use crate::StoreResult;
 use crate::WakeEventId;
 
+// Keep persisted spellings, schema choices and metric labels on the same declaration.
+macro_rules! task_wire_enum {
+    ($(#[$meta:meta])* pub enum $name:ident {
+        $($(#[$attr:meta])* $variant:ident => $wire:literal),+ $(,)?
+    }) => {
+        $(#[$meta])*
+        pub enum $name {
+            $($(#[$attr])* #[serde(rename = $wire)] $variant),+
+        }
+
+        impl $name {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $wire),+ }
+            }
+        }
+    };
+}
+
 mod assignment;
 mod evidence;
 
@@ -28,14 +48,15 @@ pub const DEFAULT_WORKSPACE_LEASE_SECONDS: i64 = 120;
 pub const MAX_VALIDATION_LEASE_SECONDS: i64 = 120;
 pub const NONPRODUCTIVE_RECOVERY_POLICY_VERSION: u32 = 1;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AttemptState {
-    Active,
-    Completed,
-    NeedsMain,
-    Violated,
-    Abandoned,
+task_wire_enum! {
+    #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub enum AttemptState {
+        Active => "active",
+        Completed => "completed",
+        NeedsMain => "needs_main",
+        Violated => "violated",
+        Abandoned => "abandoned",
+    }
 }
 
 impl AttemptState {
@@ -119,28 +140,29 @@ impl TaskActor {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ObservationKind {
-    Accepted,
-    Starting,
-    Reading,
-    Editing,
-    Reviewing,
-    Validating,
-    Blocked,
-    ToolCall,
-    Mutation,
-    GateChanged,
-    ReceiptSealed,
-    /// Provisional evidence publication, never a receipt or terminal outcome.
-    PartialResult,
-    /// Host-only terminal diagnostics; does not modify acceptance or sealed receipts.
-    HostCompletion,
-    Completed,
-    NeedsMain,
-    Violated,
-    Abandoned,
+task_wire_enum! {
+    #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub enum ObservationKind {
+        Accepted => "accepted",
+        Starting => "starting",
+        Reading => "reading",
+        Editing => "editing",
+        Reviewing => "reviewing",
+        Validating => "validating",
+        Blocked => "blocked",
+        ToolCall => "tool_call",
+        Mutation => "mutation",
+        GateChanged => "gate_changed",
+        ReceiptSealed => "receipt_sealed",
+        /// Provisional evidence publication, never a receipt or terminal outcome.
+        PartialResult => "partial_result",
+        /// Host-only terminal diagnostics; does not modify acceptance or sealed receipts.
+        HostCompletion => "host_completion",
+        Completed => "completed",
+        NeedsMain => "needs_main",
+        Violated => "violated",
+        Abandoned => "abandoned",
+    }
 }
 
 impl ObservationKind {
@@ -182,15 +204,28 @@ pub struct RuntimeObservation {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentStatusClaim {
-    Completed,
-    NeedsMain,
-    Blocked,
-    Failed,
-    Violated,
-    Abandoned,
+const PARENT_DELIVERY_SUFFIX: &str = ":parent-delivery";
+pub(crate) const DELIVERY_RECOVERY_SUFFIXES: [&str; 2] = [PARENT_DELIVERY_SUFFIX, ":result-retention"];
+
+pub fn parent_delivery_origin(turn_id: &str) -> String {
+    format!("{turn_id}{PARENT_DELIVERY_SUFFIX}")
+}
+
+/// Delivery failures are not a newer execution terminal, including old retention keys.
+pub fn delivery_recovery_turn(origin: &str) -> Option<&str> {
+    DELIVERY_RECOVERY_SUFFIXES.iter().find_map(|suffix| origin.strip_suffix(*suffix))
+}
+
+task_wire_enum! {
+    #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub enum AgentStatusClaim {
+        Completed => "completed",
+        NeedsMain => "needs_main",
+        Blocked => "blocked",
+        Failed => "failed",
+        Violated => "violated",
+        Abandoned => "abandoned",
+    }
 }
 
 impl AgentStatusClaim {
@@ -208,12 +243,13 @@ impl AgentStatusClaim {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CriterionStatus {
-    Passed,
-    Failed,
-    NotRun,
+task_wire_enum! {
+    #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub enum CriterionStatus {
+        Passed => "passed",
+        Failed => "failed",
+        NotRun => "not_run",
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -328,19 +364,24 @@ pub enum NonproductiveRecovery {
     },
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GateKind {
-    Risk,
-    Review,
-    Verification,
-    Mutation,
-    Ownership,
+task_wire_enum! {
+    #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+    pub enum GateKind {
+        Risk => "risk",
+        Review => "review",
+        Verification => "verification",
+        Mutation => "mutation",
+        Ownership => "ownership",
+    }
 }
 
 impl GateKind {
+    pub(crate) const ATTEMPT_SCOPED: [Self; 2] = [Self::Review, Self::Verification];
+    // The pending-gate fence follows waiver policy, not verdict lifetime.
+    pub(crate) const WAIVABLE: [Self; 2] = [Self::Review, Self::Verification];
+
     pub fn is_waivable(self) -> bool {
-        matches!(self, Self::Review | Self::Verification)
+        Self::WAIVABLE.contains(&self)
     }
 }
 
@@ -354,18 +395,21 @@ impl std::fmt::Display for GateKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GateStatus {
-    Pending,
-    Passed,
-    ChangesRequested,
-    Failed,
-    Waived,
-    Violated,
+task_wire_enum! {
+    #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub enum GateStatus {
+        Pending => "pending",
+        Passed => "passed",
+        ChangesRequested => "changes_requested",
+        Failed => "failed",
+        Waived => "waived",
+        Violated => "violated",
+    }
 }
 
 impl GateStatus {
+    pub(crate) const REJECTED: [Self; 3] = [Self::Failed, Self::ChangesRequested, Self::Violated];
+
     pub fn is_sealed(self) -> bool {
         self != Self::Pending
     }

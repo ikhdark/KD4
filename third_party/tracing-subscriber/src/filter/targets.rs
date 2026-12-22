@@ -563,12 +563,9 @@ impl Iterator for IntoIter {
 /// [level]: tracing_core::Level
 /// [`iter`]: Targets::iter
 #[derive(Debug)]
-pub struct Iter<'a>(
-    FilterMap<
-        slice::Iter<'a, StaticDirective>,
-        fn(&'a StaticDirective) -> Option<(&'a str, LevelFilter)>,
-    >,
-);
+pub struct Iter<'a>(FilterMap<slice::Iter<'a, StaticDirective>, TargetFilter<'a>>);
+
+type TargetFilter<'a> = fn(&'a StaticDirective) -> Option<(&'a str, LevelFilter)>;
 
 impl<'a> Iter<'a> {
     fn new(targets: &'a Targets) -> Self {

@@ -31,7 +31,6 @@ use codex_app_server_protocol_types::TurnError;
 use codex_app_server_protocol_types::TurnItemsView;
 use codex_app_server_protocol_types::TurnStatus;
 use codex_core::CodexThread;
-use codex_file_watcher::WatchRegistration;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
@@ -230,13 +229,12 @@ pub(crate) struct ThreadState {
     listener_command_tx: Option<mpsc::Sender<ThreadListenerCommand>>,
     current_turn_history: ThreadHistoryBuilder,
     active_stream_replay: active_stream_replay::ActiveStreamReplay,
-    listener_usage: Option<(String, codex_protocol::protocol::TokenUsageInfo)>,
+    listener_usage: Option<String>,
     turn_index: ThreadTurnIndex,
     turn_index_source_partial: bool,
     turn_index_rollback_generation: u64,
     turn_origin_tracker: TurnOriginTracker,
     listener_thread: Option<Weak<CodexThread>>,
-    watch_registration: WatchRegistration,
 }
 
 impl ThreadState {
@@ -329,7 +327,6 @@ impl ThreadState {
         &mut self,
         cancellation: CancellationToken,
         conversation: &Arc<CodexThread>,
-        watch_registration: WatchRegistration,
         thread_settings_baseline: ThreadSettings,
     ) -> (mpsc::Receiver<ThreadListenerCommand>, u64) {
         if let Some(previous) = self.listener_cancellation.replace(cancellation) {
@@ -343,7 +340,6 @@ impl ThreadState {
         let (listener_command_tx, listener_command_rx) = thread_listener_command_channel();
         self.listener_command_tx = Some(listener_command_tx);
         self.listener_thread = Some(Arc::downgrade(conversation));
-        self.watch_registration = watch_registration;
         (listener_command_rx, self.listener_generation)
     }
 
@@ -360,7 +356,6 @@ impl ThreadState {
         self.turn_summary_id = None;
         self.pending_turn_summaries.clear();
         self.listener_thread = None;
-        self.watch_registration = WatchRegistration::default();
     }
 
     pub(crate) fn listener_command_tx(&self) -> Option<mpsc::Sender<ThreadListenerCommand>> {
@@ -387,9 +382,17 @@ impl ThreadState {
     }
 
     pub(crate) fn listener_usage(&self) -> Option<(String, codex_protocol::protocol::TokenUsageInfo)> {
-        self.listener_usage.as_ref()
-            .filter(|(turn_id, _)| self.turn_index.turns.contains_key(turn_id))
-            .cloned()
+        let id = self.listener_usage.as_ref()?;
+        self.turn_index.turns.get(id)?;
+        Some((id.clone(), self.turn_index.usage.get(id)?.clone()))
+    }
+
+    /// A paged rejoin may have no rollout to read. Retain the count per
+    /// indexed owner so rollback also exposes the last surviving snapshot.
+    pub(crate) fn indexed_usage(&self) -> Option<(String, codex_protocol::protocol::TokenUsageInfo)> {
+        self.turn_index.order.iter().rev().find_map(|id| {
+            self.turn_index.usage.get(id).map(|info| (id.clone(), info.clone()))
+        })
     }
 
     pub(crate) fn note_turn_snapshot(&mut self, notification: &codex_app_server_protocol_types::ServerNotification) {
@@ -473,6 +476,12 @@ impl ThreadState {
         let mut index = ThreadTurnIndex::default();
         let mut builder = ThreadHistoryBuilder::new();
         for item in items {
+            if let RolloutItem::EventMsg(EventMsg::TokenCount(count)) = item
+                && let Some(info) = &count.info
+                && let Some(id) = builder.active_turn_id()
+            {
+                index.usage.insert(id.to_owned(), info.clone());
+            }
             let changes = builder.handle_rollout_item_with_changes(item);
             for turn_id in changes
                 .changed_turns
@@ -486,23 +495,38 @@ impl ThreadState {
             }
             index.apply_changes(changes);
         }
+        index.implicit_boundaries = builder.take_implicit_rollback_boundaries();
         (index, builder)
     }
 
     fn install_turn_index(&mut self, mut index: ThreadTurnIndex, source_partial: bool) {
         self.turn_index_source_partial = source_partial;
         let mut live_index = std::mem::take(&mut self.turn_index);
+        index.usage.extend(live_index.usage);
         index
             .rollback_eligible_turn_ids
             .extend(live_index.rollback_eligible_turn_ids);
+        let persisted_len = index.order.len();
         if !live_index.order.is_empty() {
-            for turn_id in live_index.order {
-                if let Some(turn) = live_index.turns.remove(&turn_id) {
+            for turn_id in &live_index.order {
+                if !index.turns.contains_key(turn_id)
+                    && index.implicit_boundaries.rejects_overlay(turn_id, &live_index.implicit_boundaries)
+                {
+                    index.implicit_boundaries.remove_owner(turn_id);
+                    index.rollback_eligible_turn_ids.remove(turn_id);
+                    index.usage.remove(turn_id);
+                    if self.current_turn_history.active_turn_id() == Some(turn_id.as_str()) {
+                        self.current_turn_history.reset();
+                    }
+                    continue;
+                }
+                if let Some(turn) = live_index.turns.remove(turn_id) {
                     index.overlay_turn(turn);
                 }
             }
             index.rebuild_positions();
         }
+        index.overlay_boundaries(live_index.implicit_boundaries, &live_index.order, persisted_len);
         index.initialized = true;
         self.turn_index = index;
     }
@@ -597,7 +621,8 @@ impl ThreadState {
         {
             // The event envelope still has the exact owner; a stored count
             // alone can only infer it from neighboring rollout records.
-            self.listener_usage = Some((event_turn_id.to_owned(), info.clone()));
+            self.turn_index.usage.insert(event_turn_id.to_owned(), info.clone());
+            self.listener_usage = Some(event_turn_id.to_owned());
         }
         if let EventMsg::TurnStarted(payload) = event {
             if self.turn_summary_id.as_deref() != Some(event_turn_id) {
@@ -615,18 +640,11 @@ impl ThreadState {
                 self.turn_index_rollback_generation.wrapping_add(1);
             // The current-turn reducer is reset at terminal boundaries. Only
             // the pagination index retains the complete ordered live history.
-            let mut remaining = usize::try_from(rollback.num_turns).unwrap_or(usize::MAX);
-            let mut retained = self.turn_index.order.len();
-            while retained > 0 && remaining > 0 {
-                retained -= 1;
-                if self
-                    .turn_index
-                    .rollback_eligible_turn_ids
-                    .contains(&self.turn_index.order[retained])
-                {
-                    remaining -= 1;
-                }
-            }
+            let retained = self.turn_index.implicit_boundaries.retained_len(
+                self.turn_index.order.len(),
+                usize::try_from(rollback.num_turns).unwrap_or(usize::MAX),
+                |i| self.turn_index.rollback_eligible_turn_ids.contains(&self.turn_index.order[i]),
+            );
             let removed_turn_ids = self.turn_index.order[retained..].to_vec();
             for turn_id in &removed_turn_ids {
                 self.pending_turn_summaries.remove(turn_id);
@@ -635,7 +653,11 @@ impl ThreadState {
                     self.turn_summary = TurnSummary::default();
                 }
             }
-            self.current_turn_history.handle_event(event);
+            if rollback.num_turns > 0 {
+                // The index already applied the cut. A partial reducer must
+                // not independently walk a different visible suffix.
+                self.current_turn_history.reset();
+            }
             self.turn_index.apply_changes(ThreadHistoryChangeSet {
                 removed_turn_ids,
                 ..Default::default()
@@ -646,31 +668,34 @@ impl ThreadState {
             // Every listener requests these events, including trusted mailbox
             // inputs that have no visible UserMessage. Do not expose raw bytes
             // or resurrect a removed turn just to retain rollback provenance.
-            if self.turn_index.turns.contains_key(event_turn_id)
-                && self
-                    .current_turn_history
-                    .record_raw_user_turn_boundary(event_turn_id, &payload.item)
-            {
-                self.turn_index
-                    .rollback_eligible_turn_ids
-                    .insert(event_turn_id.to_string());
+            if !self.turn_index.turns.contains_key(event_turn_id) {
+                self.turn_index.implicit_boundaries.record_raw(
+                    self.turn_index.order.len(), event_turn_id, &payload.item,
+                );
+            } else if self.current_turn_history.record_raw_user_turn_boundary(event_turn_id, &payload.item) {
+                self.turn_index.rollback_eligible_turn_ids.insert(event_turn_id.to_owned());
             }
             return Vec::new();
         }
-        let retained_turn = ThreadHistoryBuilder::scoped_event_turn_id(event)
+        let scoped_id = ThreadHistoryBuilder::scoped_event_turn_id(event);
+        // An install can reject an implicit owner already finished in the
+        // listener's reducer. A later event must not re-index that snapshot.
+        if scoped_id.is_some_and(|id| !self.turn_index.turns.contains_key(id)
+            && self.turn_index.implicit_boundaries.removed_owner(id))
+        {
+            return Vec::new();
+        }
+        let retained_id = scoped_id
             .filter(|id| !self.current_turn_history.contains_turn(id))
-            .and_then(|id| self.turn_index.turns.get_mut(id).map(|turn| (id, turn)));
-        let has_retained_turn = retained_turn.is_some();
-        let changes = if let Some((turn_id, turn)) = retained_turn {
-            let changes = self
-                .current_turn_history
-                .handle_event_with_retained_turn(event, turn);
-            self.turn_index
-                .index_retained_turn_changes(turn_id, &changes);
-            changes
-        } else {
-            self.current_turn_history.handle_event_with_changes(event)
-        };
+            .filter(|id| self.turn_index.turns.contains_key(*id));
+        let changes = self.current_turn_history.handle_indexed_event_with_changes(
+            event,
+            retained_id.and_then(|id| self.turn_index.turns.get_mut(id)),
+            &mut self.turn_index.implicit_boundaries,
+        );
+        if let Some(id) = retained_id {
+            self.turn_index.index_retained_turn_changes(id, &changes);
+        }
         // Ordinary item events already emit their own notifications. Only abort
         // reconciliation creates terminal items that have no core ItemCompleted.
         let reconciled_wait_items = if matches!(event, EventMsg::TurnAborted(_)) {
@@ -704,7 +729,7 @@ impl ThreadState {
                     .insert(turn_id.clone());
             }
         }
-        if !has_retained_turn {
+        if retained_id.is_none() {
             self.turn_index.apply_changes(changes);
         }
         if matches!(event, EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_))
@@ -732,7 +757,9 @@ impl ThreadState {
             // The index collects change sets from the same builder that
             // tracks the listener's active turn. Reuse that replay.
             let (index, history) = Self::project_turn_index(items);
-            (Some(index), needs_current_history.then_some(history))
+            // Installing the index can retire the live implicit turn. Keep
+            // the projected fallback until the listener chooses its history.
+            (Some(index), Some(history))
         } else {
             let history = needs_current_history.then(|| {
                 let mut history = ThreadHistoryBuilder::new();

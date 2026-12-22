@@ -194,10 +194,14 @@ pub(crate) async fn run_turn_stop_hooks(
     let mut outcome = hooks.run_stop(request, dispatched_mcp_servers).await;
     // Failed execution or unusable output cannot authorize replay, even if a
     // sibling hook supplied an explicit blocking decision requesting repair.
-    let failed = outcome.hook_events.iter().any(|event| {
-        event.run.status == HookRunStatus::Failed
-            || (event.run.status == HookRunStatus::Blocked
-                && event.run.entries.iter().any(|entry| entry.kind == HookOutputEntryKind::Error))
+    let failed = outcome.hook_events.iter().any(|event| match event.run.status {
+        HookRunStatus::Failed => true,
+        HookRunStatus::Blocked => event
+            .run
+            .entries
+            .iter()
+            .any(|entry| entry.kind == HookOutputEntryKind::Error),
+        HookRunStatus::Running | HookRunStatus::Completed | HookRunStatus::Stopped => false,
     });
     events.complete(std::mem::take(&mut outcome.hook_events)).await;
     match admit_stop_hook_fragments(
@@ -342,7 +346,7 @@ pub(crate) async fn inspect_pending_input(
     pending_input_item: &TurnInput,
 ) -> HookRuntimeOutcome {
     match pending_input_item {
-        TurnInput::UserInput { content, .. } => {
+        TurnInput::UserInput { content, identity, .. } => {
             let hooks = sess.hooks();
             if !hooks.has_handler_for(HookEventName::UserPromptSubmit) {
                 return HookRuntimeOutcome::default();
@@ -363,7 +367,13 @@ pub(crate) async fn inspect_pending_input(
                 turn_context,
                 preview_runs,
                 /*start_hook_invocation*/ None,
-                hooks.run_user_prompt_submit(request),
+                async {
+                    let mut outcome = hooks.run_user_prompt_submit(request).await;
+                    for event in &mut outcome.hook_events {
+                        event.run.client_user_message_id = identity.client_id().map(str::to_owned);
+                    }
+                    outcome
+                },
             )
             .await
         }
@@ -387,6 +397,7 @@ pub(crate) async fn record_pending_input(
                 .await?;
         }
         TurnInput::UserInput { content, identity, .. } => {
+            let content = sess.preserve_input_attachments(content).await.map_err(std::io::Error::other)?;
             sess.record_user_prompt_and_emit_turn_item(turn_context, content.as_slice(), identity, steering)
                 .await?;
         }
@@ -454,7 +465,7 @@ impl HookRuntimeOutcome {
             emit_hook_stop_reason(
                 sess,
                 turn_context,
-                "SessionStart",
+                HookEventName::SessionStart.as_pascal_case_label(),
                 self.stop_reason.as_deref(),
             )
             .await;

@@ -204,6 +204,15 @@ pub fn guard_patch_read(path: &Path) -> io::Result<Option<File>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
+    lock_shared(file).map(Some)
+}
+
+pub(super) fn guard_read_for_resolved_parent(parent: &Path) -> io::Result<File> {
+    let lock_path = patch_capture_lock_path_for(parent);
+    lock_shared(open_patch_capture_lock(&lock_path)?)
+}
+
+fn lock_shared(file: File) -> io::Result<File> {
     fs2::FileExt::try_lock_shared(&file).map_err(|error| {
         if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
             io::Error::new(
@@ -214,5 +223,5 @@ pub fn guard_patch_read(path: &Path) -> io::Result<Option<File>> {
             error
         }
     })?;
-    Ok(Some(file))
+    Ok(file)
 }

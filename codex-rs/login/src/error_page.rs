@@ -1,5 +1,6 @@
 //! User-facing OAuth callback failures and their escaped HTML representation.
 
+use crate::auth::error::OAuthErrorCode;
 use codex_utils_template::Template;
 use std::sync::LazyLock;
 
@@ -10,7 +11,7 @@ static LOGIN_ERROR_PAGE_TEMPLATE: LazyLock<Template> = LazyLock::new(|| {
 
 /// Returns true when the OAuth callback represents a missing Codex entitlement.
 fn is_missing_codex_entitlement_error(error_code: &str, error_description: Option<&str>) -> bool {
-    error_code == "access_denied"
+    OAuthErrorCode::parse(error_code) == OAuthErrorCode::AccessDenied
         && error_description.is_some_and(|description| {
             description
                 .to_ascii_lowercase()

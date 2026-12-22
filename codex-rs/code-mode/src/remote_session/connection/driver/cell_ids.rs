@@ -10,36 +10,30 @@ use codex_code_mode_protocol::host::WireWaitRequest;
 use super::RemoteSession;
 
 pub(super) fn public_cell_id(generation: u64, cell_id: &WireCellId) -> CellId {
-    if generation == 1 {
-        CellId::new(cell_id.as_str().to_string())
-    } else {
-        CellId::new(format!("g{generation}:{}", cell_id.as_str()))
-    }
+    generation_cell_id(generation, cell_id.as_str())
 }
 
-pub(super) fn public_cell_id_from_protocol(generation: u64, cell_id: &CellId) -> CellId {
-    public_cell_id(generation, &WireCellId::new(cell_id.as_str()))
+fn generation_cell_id(generation: u64, id: &str) -> CellId {
+    if generation == 1 {
+        CellId::new(id.to_string())
+    } else {
+        CellId::new(format!("g{generation}:{id}"))
+    }
 }
 
 pub(in crate::remote_session::connection) fn remote_cell_id(
     session: &RemoteSession,
     cell_id: &CellId,
 ) -> Result<WireCellId, String> {
-    if session.generation == 1 {
-        if cell_id.as_str().starts_with('g') && cell_id.as_str().contains(':') {
-            return Err(format!(
-                "cell {cell_id} belongs to a stale code-mode host generation"
-            ));
-        }
-        return Ok(WireCellId::new(cell_id.as_str()));
-    }
-    let prefix = format!("g{}:", session.generation);
-    let Some(remote_id) = cell_id.as_str().strip_prefix(&prefix) else {
-        return Err(format!(
-            "cell {cell_id} belongs to a stale code-mode host generation"
-        ));
+    let id = cell_id.as_str();
+    let remote_id = if session.generation == 1 {
+        (!(id.starts_with('g') && id.contains(':'))).then_some(id)
+    } else {
+        id.strip_prefix(&format!("g{}:", session.generation))
     };
-    Ok(WireCellId::new(remote_id))
+    remote_id
+        .map(WireCellId::new)
+        .ok_or_else(|| format!("cell {cell_id} belongs to a stale code-mode host generation"))
 }
 
 pub(super) fn remote_wait_request(
@@ -73,42 +67,11 @@ pub(super) fn remote_wait_request(
 
 pub(super) fn public_runtime_response(
     generation: u64,
-    response: RuntimeResponse,
+    mut response: RuntimeResponse,
 ) -> RuntimeResponse {
-    match response {
-        RuntimeResponse::Yielded {
-            cell_id,
-            content_items,
-        } => RuntimeResponse::Yielded {
-            cell_id: public_cell_id_from_protocol(generation, &cell_id),
-            content_items,
-        },
-        RuntimeResponse::ExplicitYield {
-            cell_id,
-            content_items,
-        } => RuntimeResponse::ExplicitYield {
-            cell_id: public_cell_id_from_protocol(generation, &cell_id),
-            content_items,
-        },
-        RuntimeResponse::Terminated {
-            cell_id,
-            content_items,
-        } => RuntimeResponse::Terminated {
-            cell_id: public_cell_id_from_protocol(generation, &cell_id),
-            content_items,
-        },
-        RuntimeResponse::Result {
-            cell_id,
-            content_items,
-            error_text,
-            output_loss,
-        } => RuntimeResponse::Result {
-            cell_id: public_cell_id_from_protocol(generation, &cell_id),
-            content_items,
-            error_text,
-            output_loss,
-        },
-    }
+    let id = response.cell_id_mut();
+    *id = generation_cell_id(generation, id.as_str());
+    response
 }
 
 pub(super) fn public_wait_outcome(generation: u64, outcome: WaitOutcome) -> WaitOutcome {

@@ -15,7 +15,6 @@ use codex_protocol::models::is_local_image_open_tag_text;
 use codex_protocol::protocol::APPS_INSTRUCTIONS_OPEN_TAG;
 use codex_protocol::protocol::MULTI_AGENT_MODE_OPEN_TAG;
 use codex_protocol::protocol::PLUGINS_INSTRUCTIONS_OPEN_TAG;
-use codex_protocol::protocol::SKILLS_INSTRUCTIONS_OPEN_TAG;
 use codex_protocol::user_input::UserInput;
 use tracing::warn;
 use uuid::Uuid;
@@ -24,7 +23,6 @@ use crate::context::ContextualUserFragment;
 use crate::context::ModelSwitchInstructions;
 use crate::context::PermissionsInstructions;
 use crate::context::PersonalitySpecInstructions;
-use crate::context::SKILLS_USAGE_INSTRUCTIONS_OPEN_TAG;
 pub use codex_context_fragments::is_user_input_item_id;
 use codex_context_fragments::user_context::is_contextual_user_message_content;
 use crate::context::parse_visible_hook_prompt_message;
@@ -32,7 +30,7 @@ use crate::context::parse_visible_hook_prompt_message;
 // Only accepted user-input ingestion assigns this durable origin marker.
 // Generic legacy `msg_` IDs also belong to host context (including hooks), so
 // their content-based classification must remain unchanged.
-pub const USER_INPUT_ITEM_ID_BASE: &str = "msg_user";
+pub use codex_protocol::user_input::USER_INPUT_ITEM_ID_BASE;
 
 pub fn is_contextual_user_message(item: &ResponseItem) -> bool {
     matches!(item, ResponseItem::Message { id, role, content, .. }
@@ -72,8 +70,6 @@ fn is_contextual_dev_fragment(content_item: &ContentItem) -> bool {
         APPS_INSTRUCTIONS_OPEN_TAG,
         MULTI_AGENT_MODE_OPEN_TAG,
         PLUGINS_INSTRUCTIONS_OPEN_TAG,
-        SKILLS_INSTRUCTIONS_OPEN_TAG,
-        SKILLS_USAGE_INSTRUCTIONS_OPEN_TAG,
         PersonalitySpecInstructions::type_markers().0,
     ]
     .iter()
@@ -178,6 +174,7 @@ pub fn parse_turn_item(item: &ResponseItem) -> Option<TurnItem> {
             "user" if id.as_ref().is_some_and(|id| is_user_input_item_id(id)) => {
                 Some(TurnItem::UserMessage(parse_user_message_content(content)))
             }
+            "user" if crate::stable_context::is_retired_user_context(item) => None,
             "user" => parse_visible_hook_prompt_message(id.as_deref(), content)
                 .map(TurnItem::HookPrompt)
                 .or_else(|| parse_user_message(content).map(TurnItem::UserMessage)),

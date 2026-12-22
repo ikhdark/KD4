@@ -177,7 +177,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Returned when `turn/start` or `turn/steer` is submitted while the current active turn cannot accept same-turn steering, for example `/review` or manual `/compact`.",
+          "description": "Returned when `turn/start` or `turn/steer` is submitted while the current active turn cannot accept same-turn steering, for example manual `/compact`.",
           "properties": {
             "activeTurnNotSteerable": {
               "properties": {
@@ -1161,6 +1161,13 @@
             },
             "id": {
               "type": "string"
+            },
+            "isTurnStart": {
+              "description": "True for a receipted turn start, false for a steer, absent for legacy input.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "type": {
               "enum": [
@@ -5921,13 +5928,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "skills": {
-          "default": 0,
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        },
         "toolOutputSerializedBytes": {
           "description": "Serialized tool-result bytes in this request's full logical input, including retained results. Subset of conversation_history; not transport bytes.",
           "format": "uint64",
@@ -7109,30 +7109,6 @@
             "type"
           ],
           "title": "LocalPathUserInput",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "name": {
-              "type": "string"
-            },
-            "path": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "skill"
-              ],
-              "title": "SkillUserInputType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "name",
-            "path",
-            "type"
-          ],
-          "title": "SkillUserInput",
           "type": "object"
         },
         {

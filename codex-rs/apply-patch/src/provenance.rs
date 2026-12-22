@@ -219,27 +219,46 @@ impl AppliedPatchDelta {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HintStatus {
+    Unknown,
+    RecordedHint,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UnknownReason {
+    UnrecordedChange,
+    LineageEvicted,
+    AmbiguousOrUnrecordedMutation,
+    ObservedContentDoesNotMatchRecordedEdit,
+}
+
 struct Hint<'a> {
     path: &'a Path,
     latest: Option<usize>,
-    reason: Option<&'static str>,
+    reason: Option<UnknownReason>,
 }
 
 #[derive(Serialize)]
 struct HintHeader<'a> {
     path: &'a Path,
-    status: &'static str,
-    unknown_reason: Option<&'static str>,
+    status: HintStatus,
+    unknown_reason: Option<UnknownReason>,
     producing_agent: Option<&'a str>,
     producing_operation: Option<&'a str>,
 }
 
 impl Hint<'_> {
     fn header<'a>(&'a self, edits: &'a [Arc<Edit>]) -> HintHeader<'a> {
-        let attributable = self.latest.filter(|_| self.reason.is_none()).map(|id| &edits[id]);
+        let (status, attributable) = match self.reason {
+            Some(_) => (HintStatus::Unknown, None),
+            None => (HintStatus::RecordedHint, self.latest.map(|id| &edits[id])),
+        };
         HintHeader {
             path: self.path,
-            status: if self.reason.is_some() { "unknown" } else { "recorded_hint" },
+            status,
             unknown_reason: self.reason,
             producing_agent: attributable.and_then(|edit| edit.agent.as_deref()),
             producing_operation: attributable.and_then(|edit| edit.operation.as_deref()),
@@ -397,13 +416,13 @@ impl HistoryView {
         let hints = observed.iter().map(|(path, current)| {
             let latest = key(path).and_then(|path| index.by_path.get(path.as_ref()).copied());
             let reason = match latest {
-                None => Some("unrecorded_change"),
-                Some(id) if index.ancestors[id].missing => Some("lineage_evicted"),
+                None => Some(UnknownReason::UnrecordedChange),
+                Some(id) if index.ancestors[id].missing => Some(UnknownReason::LineageEvicted),
                 Some(id) if self.edits[id].ambiguous || self.edits[id].sequence <= self.unknown_since => {
-                    Some("ambiguous_or_unrecorded_mutation")
+                    Some(UnknownReason::AmbiguousOrUnrecordedMutation)
                 }
                 Some(id) if self.edits[id].after != *current => {
-                    Some("observed_content_does_not_match_recorded_edit")
+                    Some(UnknownReason::ObservedContentDoesNotMatchRecordedEdit)
                 }
                 _ => None,
             };

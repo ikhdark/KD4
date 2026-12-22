@@ -19,6 +19,7 @@ use super::OutputItem;
 use super::PendingEvent;
 use super::SessionRuntime;
 use super::SessionRuntimeDelegate;
+use super::TerminalState;
 use super::actor_error;
 use super::snapshot;
 use crate::cell_actor::CellError;
@@ -41,14 +42,14 @@ pub(super) struct TerminalCellCache {
     order: VecDeque<CellId>,
     retained_bytes: usize,
     // Bounded lifecycle evidence only, never inferred from allocated IDs.
-    expired: VecDeque<(CellId, bool)>,
+    expired: VecDeque<(CellId, TerminalState)>,
 }
 
 pub(super) enum CachedCellEvent {
     Inline(Arc<CellEvent>, usize),
     Durable(Arc<snapshot::CompletedSnapshotEvent>),
     // Lifecycle survives payload eviction without reopening the spill under a lock.
-    Spilled(Option<TerminalSpill>, usize, Option<bool>),
+    Spilled(Option<TerminalSpill>, usize, TerminalState),
 }
 
 pub(super) struct TerminalSpill {
@@ -130,12 +131,12 @@ impl CachedCellEvent {
         match self {
             Self::Inline(event, _) => Ok(event.as_ref().clone()),
             Self::Durable(event) => Ok(event.read()),
-            Self::Spilled(Some(spill), _, completed) => spill.file().reopen()
+            Self::Spilled(Some(spill), _, terminal_state) => spill.file().reopen()
                 .map_err(|error| {
-                    let state = match completed {
-                        Some(true) => "completed",
-                        Some(false) => "was interrupted",
-                        None => "ended",
+                    let state = match terminal_state {
+                        TerminalState::Completed => "completed",
+                        TerminalState::Interrupted => "was interrupted",
+                        TerminalState::Unknown => "ended",
                     };
                     Error::Runtime(format!(
                         "terminal cell result is unavailable: {error}; the cell {state}; {NO_REPLAY}"
@@ -161,9 +162,9 @@ impl TerminalCellCache {
                 (Arc::clone(event), bytes)
             })
             .ok_or_else(|| match self.expired.iter().find(|(id, _)| id == cell_id) {
-                Some((_, completed)) => Error::ExpiredResult {
+                Some((_, terminal_state)) => Error::ExpiredResult {
                     cell_id: cell_id.clone(),
-                    completed: *completed,
+                    terminal_state: *terminal_state,
                 },
                 None => Error::MissingCell(cell_id.clone()),
             })
@@ -188,9 +189,9 @@ impl TerminalCellCache {
     pub(super) fn take_spills(&mut self) -> Vec<Arc<CachedCellEvent>> {
         let mut retired = Vec::new();
         for (event, _) in self.events.values_mut() {
-            if let CachedCellEvent::Spilled(Some(_), bytes, completed) = event.as_ref() {
+            if let CachedCellEvent::Spilled(Some(_), bytes, terminal_state) = event.as_ref() {
                 // Keep the shutdown lookup and lifecycle result for this ID.
-                let marker = Arc::new(CachedCellEvent::Spilled(None, *bytes, *completed));
+                let marker = Arc::new(CachedCellEvent::Spilled(None, *bytes, *terminal_state));
                 retired.push(std::mem::replace(event, marker));
             }
         }
@@ -239,13 +240,13 @@ impl TerminalCellCache {
                 self.retained_bytes = self.retained_bytes.saturating_sub(expired_bytes);
                 // Spilled receipts exceed the byte cap but may still represent
                 // interruption. Do not hydrate disk data under this cache lock.
-                let completed = match event.as_ref() {
+                let terminal_state = match event.as_ref() {
                     CachedCellEvent::Inline(event, _) => terminal_completion(event),
                     CachedCellEvent::Durable(event) => event.completion(),
-                    CachedCellEvent::Spilled(_, _, completed) => *completed,
+                    CachedCellEvent::Spilled(_, _, terminal_state) => *terminal_state,
                 };
-                if let Some(completed) = completed {
-                    self.expired.push_back((expired, completed));
+                if terminal_state != TerminalState::Unknown {
+                    self.expired.push_back((expired, terminal_state));
                 }
                 while self.expired.len() > TERMINAL_CELL_CACHE_CAPACITY {
                     self.expired.pop_front();
@@ -275,11 +276,11 @@ async fn observation_release(release: Option<&CancellationToken>) {
     }
 }
 
-pub(super) fn terminal_completion(event: &CellEvent) -> Option<bool> {
+pub(super) fn terminal_completion(event: &CellEvent) -> TerminalState {
     match event {
-        CellEvent::Completed { .. } => Some(true),
-        CellEvent::Terminated { .. } => Some(false),
-        _ => None,
+        CellEvent::Completed { .. } => TerminalState::Completed,
+        CellEvent::Terminated { .. } => TerminalState::Interrupted,
+        CellEvent::Yielded { .. } | CellEvent::ExplicitYield { .. } => TerminalState::Unknown,
     }
 }
 

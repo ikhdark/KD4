@@ -61,7 +61,6 @@ impl ThreadRequestProcessor {
             pending_thread_unloads: Arc::clone(&self.pending_thread_unloads),
             thread_watch_manager: self.thread_watch_manager.clone(),
             thread_list_state_permit: self.thread_list_state_permit.clone(),
-            skills_watcher: Arc::clone(&self.skills_watcher),
         }
     }
 

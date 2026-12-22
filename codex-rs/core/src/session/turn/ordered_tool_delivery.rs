@@ -34,7 +34,8 @@ pub(super) type BackgroundCommandCompletion = (u32, crate::tools::context::ExecC
 /// Render the results of ordinary empty polls. A short batch uses one
 /// fragment; oversized batches keep each terminal receipt intact rather than
 /// letting the envelope splice together fields from different commands.
-fn background_completion_receipts(
+async fn background_completion_receipts(
+    sess: &Session,
     receipts: &[BackgroundCommandCompletion],
 ) -> Vec<ResponseItem> {
     use crate::context::AdditionalContextUserFragment;
@@ -43,7 +44,7 @@ fn background_completion_receipts(
     fn encode(entries: &[serde_json::Value]) -> String {
         serde_json::json!({
             "background_completion": entries,
-            "note": "Commands started earlier with a short yield exited before this result was returned. Each entry is the terminal result an empty poll returned, so no poll is needed to learn it; a later poll of a drained session returns only its completion status and output reference. When output_drained is false, poll that session_id only for the remainder. Recover omitted output with read_tool_output and raw_output_artifact_id; do not rerun the command.",
+            "note": "Execution evidence only. Check shutdown and success separately from exit. Use continuation only for remaining output. For cached terminal streams use manage_process/interact with session_id, incarnation, chars:\"\", recover_streams:true; check streams_complete. Only available output references support read_tool_output; incomplete capture may lack bytes. Do not rerun.",
         })
         .to_string()
     }
@@ -59,27 +60,40 @@ fn background_completion_receipts(
         return Vec::new();
     }
     let per_receipt_tokens = (BACKGROUND_COMPLETION_OUTPUT_TOKENS / receipts.len()).max(120);
-    let entries = receipts
-        .iter()
-        .map(|(session_id, output)| {
-            let artifact_id = output
-                .raw_output_artifact
-                .as_ref()
-                .and_then(|artifact| artifact.model_projection().0.map(|id| id.to_string()));
-            serde_json::json!({
-                "session_id": session_id,
-                "command": output.hook_command.as_deref().map(|command| {
-                    command.chars().take(160).collect::<String>()
-                }),
-                "exit_code": output.exit_code,
-                "process_exited": output.process_exited,
-                "output_drained": output.process_id.is_none(),
-                "error": output.error,
-                "output": output.truncated_output(per_receipt_tokens),
-                "raw_output_artifact_id": artifact_id,
-            })
-        })
-        .collect::<Vec<_>>();
+    let mut entries = Vec::with_capacity(receipts.len());
+    for (session_id, output) in receipts {
+        let reference = crate::tools::command_output_artifact::RawOutputArtifact::output_reference(
+            output.raw_output_artifact.as_ref(),
+        );
+        let incarnation = sess.services.unified_exec_manager.receipt_incarnation(*session_id).await;
+        let artifact_id = output
+            .raw_output_artifact
+            .as_ref()
+            .and_then(|artifact| artifact.model_projection().0.map(|id| id.to_string()));
+        let mut entry = serde_json::json!({
+            "session_id": session_id,
+            "command": output.hook_command.as_deref().map(|command| {
+                command.chars().take(160).collect::<String>()
+            }),
+            "exit_code": output.exit_code,
+            "process_exited": output.process_exited,
+            "output_drained": output.output_drained(),
+            "incarnation": incarnation,
+            "shutdown": output.session_capabilities.and_then(|caps| caps.shutdown),
+            "success": output.terminal_success(),
+            "capture_complete": reference["capture_complete"],
+            "retrieval_availability": reference["retrieval_availability"],
+            "missing_bytes": reference["missing_bytes"],
+            "retained_bytes": reference["retained_bytes"],
+            "error": output.error,
+            "output": output.truncated_output(per_receipt_tokens),
+            "raw_output_artifact_id": artifact_id,
+        });
+        if let Some(handle) = output.collection_handle() {
+            entry["continuation"] = serde_json::json!(handle);
+        }
+        entries.push(entry);
+    }
     let batch = encode(&entries);
     if !AdditionalContextUserFragment::value_requires_recovery(&batch) {
         return vec![fragment(batch)];
@@ -104,6 +118,8 @@ fn background_completion_receipts(
                 value = encode(std::slice::from_ref(&entry));
                 if AdditionalContextUserFragment::value_requires_recovery(&value) {
                     entry["output"] = "Output preview omitted.".into();
+                    entry["command"] = serde_json::Value::Null;
+                    entry["error"] = entry["error"].as_str().map(|_| "Error detail omitted.").into();
                     value = encode(std::slice::from_ref(&entry));
                 }
             }
@@ -145,7 +161,7 @@ pub(super) async fn collect_ready_validation_before_history(
                 ) => {}
             }
             if !receipts.is_empty() {
-                let items = background_completion_receipts(&receipts);
+                let items = background_completion_receipts(&sess, &receipts).await;
                 sess.record_conversation_items(&turn_context, &items).await?;
             }
             Ok(receipts)
@@ -290,7 +306,7 @@ pub(super) async fn drain_in_flight_with_buffer(
                             &mut receipts,
                         ) => {}
                     }
-                    response_items.extend(background_completion_receipts(&receipts));
+                    response_items.extend(background_completion_receipts(&sess, &receipts).await);
                     sess.record_tool_completion_ordered(
                         &turn_context, &call_id, &response_items, pending_continuation_ack,
                     )

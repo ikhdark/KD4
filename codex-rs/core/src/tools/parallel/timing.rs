@@ -9,6 +9,7 @@ use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
 use crate::turn_timing::ToolCallTimingLineage;
 use crate::turn_timing::TurnTimingState;
 use codex_protocol::protocol::TurnTimingToolCallSource;
+use codex_turn_timing::ToolDispatchOutcome;
 
 use super::ToolCallRuntime;
 
@@ -26,26 +27,26 @@ impl ToolCallRuntime {
     }
 }
 
-pub(super) fn tool_dispatch_outcome_label(result: &Result<AnyToolResult, FunctionCallError>) -> &'static str {
+pub(super) fn tool_dispatch_outcome(result: &Result<AnyToolResult, FunctionCallError>) -> ToolDispatchOutcome {
     match result {
         Ok(result) => match result.outcome_for_logging() {
-            codex_tools::ToolOutputOutcome::Success => "success",
-            codex_tools::ToolOutputOutcome::Failure => "failure",
-            codex_tools::ToolOutputOutcome::TimedOut => "timed_out",
-            codex_tools::ToolOutputOutcome::Yielded => "yielded",
-            codex_tools::ToolOutputOutcome::Skipped => "skipped",
+            codex_tools::ToolOutputOutcome::Success => ToolDispatchOutcome::Success,
+            codex_tools::ToolOutputOutcome::Failure => ToolDispatchOutcome::Failure,
+            codex_tools::ToolOutputOutcome::TimedOut => ToolDispatchOutcome::TimedOut,
+            codex_tools::ToolOutputOutcome::Yielded => ToolDispatchOutcome::Yielded,
+            codex_tools::ToolOutputOutcome::Skipped => ToolDispatchOutcome::Skipped,
         },
         Err(
             FunctionCallError::DeniedToModel(_) | FunctionCallError::RequiredOperationBlocked(_),
-        ) => "blocked",
+        ) => ToolDispatchOutcome::Blocked,
         Err(FunctionCallError::Structured(failure)) => match failure.code {
             codex_protocol::tool_failure::ToolFailureCode::PermissionDenied
-            | codex_protocol::tool_failure::ToolFailureCode::RequiredOperationBlocked => "blocked",
-            codex_protocol::tool_failure::ToolFailureCode::Cancelled => "cancelled",
-            _ => "failure",
+            | codex_protocol::tool_failure::ToolFailureCode::RequiredOperationBlocked => ToolDispatchOutcome::Blocked,
+            codex_protocol::tool_failure::ToolFailureCode::Cancelled => ToolDispatchOutcome::Cancelled,
+            _ => ToolDispatchOutcome::Failure,
         },
-        Err(FunctionCallError::RespondToModel(_)) => "failure",
-        Err(FunctionCallError::Fatal(_)) => "fatal",
+        Err(FunctionCallError::RespondToModel(_)) => ToolDispatchOutcome::Failure,
+        Err(FunctionCallError::Fatal(_)) => ToolDispatchOutcome::Fatal,
     }
 }
 
@@ -56,7 +57,7 @@ pub(super) struct ToolCallTimingGuard {
     turn_id: String,
     call_id: String,
     tool_name: codex_tools::ToolName,
-    tool_source: &'static str,
+    tool_source: TurnTimingToolCallSource,
     parent_cell_id: String,
     parent_model_call_id: Option<String>,
     runtime_tool_call_id: String,
@@ -152,14 +153,14 @@ impl ToolCallTimingGuard {
     ) -> Self {
         let (tool_source, parent_cell_id, parent_model_call_id, runtime_tool_call_id) = match source
         {
-            ToolCallSource::Direct => ("direct", String::new(), None, String::new()),
+            ToolCallSource::Direct => (TurnTimingToolCallSource::Direct, String::new(), None, String::new()),
             ToolCallSource::CodeMode {
                 cell_id,
                 parent_call_id,
                 runtime_tool_call_id,
                 ..
             } => (
-                "code_mode",
+                TurnTimingToolCallSource::CodeMode,
                 cell_id.clone(),
                 parent_call_id.clone(),
                 runtime_tool_call_id.clone(),
@@ -190,19 +191,15 @@ impl Drop for ToolCallTimingGuard {
         // Snapshot once so concurrent boundary updates cannot make one event
         // internally inconsistent. Keep the legacy dispatch field as a
         // compatibility alias for parallel-gate wait.
-        let snapshot = if self.tool_source == "direct" {
-            self.timing.snapshot(completed_at)
-        } else {
-            self.timing.snapshot_for_nested_result(completed_at)
+        let (snapshot, source_label) = match self.tool_source {
+            TurnTimingToolCallSource::Direct => (self.timing.snapshot(completed_at), "direct"),
+            TurnTimingToolCallSource::CodeMode => (self.timing.snapshot_for_nested_result(completed_at), "code_mode"),
         };
         if let Some(turn_timing_state) = self.turn_timing_state.as_ref() {
             turn_timing_state.record_tool_dispatch_timing(
                 &self.call_id,
                 &self.tool_name.to_string(),
-                match self.tool_source {
-                    "direct" => TurnTimingToolCallSource::Direct,
-                    _ => TurnTimingToolCallSource::CodeMode,
-                },
+                self.tool_source,
                 ToolCallTimingLineage {
                     parent_call_id: self.parent_model_call_id.as_deref(),
                     parent_cell_id: (!self.parent_cell_id.is_empty())
@@ -228,7 +225,7 @@ impl Drop for ToolCallTimingGuard {
             turn_id = %self.turn_id,
             tool_name = %self.tool_name,
             call_id = %self.call_id,
-            tool_source = self.tool_source,
+            tool_source = source_label,
             parent_cell_id = %self.parent_cell_id,
             parent_model_call_id = self.parent_model_call_id.as_deref().unwrap_or_default(),
             runtime_tool_call_id = %self.runtime_tool_call_id,

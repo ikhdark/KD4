@@ -2,10 +2,10 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::path::PathBuf;
 
 use super::SourceDependencyV1;
 use super::cargo::cargo_argv_dependencies;
+use super::workspace_path;
 
 pub(super) fn dependencies_for_command(
     command: &[String],
@@ -32,11 +32,7 @@ pub(super) fn dependencies_for_command(
         .iter()
         .map(|value| value.to_ascii_lowercase())
         .collect::<Vec<_>>();
-    let is_test = (program == "cargo"
-        && lower
-            .get(1)
-            .is_some_and(|arg| arg == "test" || arg == "nextest"))
-        || matches!(program.as_str(), "pytest" | "nextest")
+    let is_test = matches!(program.as_str(), "pytest" | "nextest")
         || (matches!(program.as_str(), "python" | "python3" | "py")
             && lower
                 .windows(2)
@@ -66,7 +62,7 @@ pub(super) fn dependencies_for_command(
     }
     if !matches!(
         program.as_str(),
-        "rg" | "ripgrep" | "grep" | "ag" | "fd" | "find"
+        "rg" | "ripgrep" | "ag" | "fd" | "find"
     ) {
         return BTreeSet::new();
     }
@@ -121,7 +117,7 @@ fn runner_source_dependencies(
             },
         );
     }
-    if runner.admission_runner.as_deref() == Some("rust_build_status")
+    if runner.is_rust_build_status()
         && command_basename(program) == "just"
         && args.first().is_some_and(|arg| arg == "check-lane")
     {
@@ -296,14 +292,7 @@ fn dependencies_for_search_scopes(scopes: Vec<String>, cwd: &Path) -> BTreeSet<S
     }
     scopes
         .into_iter()
-        .map(PathBuf::from)
-        .map(|path| {
-            if path.is_absolute() {
-                path
-            } else {
-                cwd.join(path)
-            }
-        })
+        .map(|path| workspace_path(cwd, path))
         .map(|path| {
             let recursive = path.is_dir() || path.extension().is_none();
             SourceDependencyV1::new(&path, recursive)
@@ -357,20 +346,15 @@ fn dependencies_for_read_command(
         }
         paths.push(arg.as_str());
     }
-    if paths.is_empty() {
-        return BTreeSet::new();
-    }
-    paths
-        .into_iter()
-        .map(PathBuf::from)
-        .map(|path| {
-            if path.is_absolute() {
-                path
-            } else {
-                cwd.join(path)
-            }
-        })
-        .map(|path| SourceDependencyV1::new(&path, false))
+    file_dependencies(paths, cwd)
+}
+
+fn file_dependencies<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    cwd: &Path,
+) -> BTreeSet<SourceDependencyV1> {
+    paths.into_iter()
+        .map(|path| SourceDependencyV1::new(&workspace_path(cwd, path), false))
         .collect()
 }
 
@@ -761,20 +745,9 @@ fn literal_path_dependencies(
     {
         return Some(PlainCommandDependencies::Unknown);
     }
-    Some(PlainCommandDependencies::Scoped(
-        paths
-            .into_iter()
-            .map(PathBuf::from)
-            .map(|path| {
-                if path.is_absolute() {
-                    path
-                } else {
-                    cwd.join(path)
-                }
-            })
-            .map(|path| SourceDependencyV1::new(&path, false))
-            .collect(),
-    ))
+    Some(PlainCommandDependencies::Scoped(file_dependencies(
+        paths.iter().map(String::as_str), cwd,
+    )))
 }
 
 fn command_basename(value: &str) -> String {

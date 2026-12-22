@@ -239,6 +239,7 @@ pub(crate) fn native_instance_at<'i, F: crate::Json>(
 }
 
 /// Older generated callers pass a materialization thunk rather than native traversal.
+#[cfg(feature = "macros")]
 pub(crate) fn materialized_instance_at<'i>(
     path: &Location,
     root: impl FnOnce() -> LazyInstance<'i>,
@@ -615,6 +616,7 @@ fn same_error_payload(left: &ValidationError<'_>, right: &ValidationError<'_>) -
         ) => a == b && ma == mb && left.instance() == right.instance(),
         (K::ExclusiveMaximum { limit: a }, K::ExclusiveMaximum { limit: b })
         | (K::ExclusiveMinimum { limit: a }, K::ExclusiveMinimum { limit: b })
+        | (K::MultipleOf { multiple_of: a }, K::MultipleOf { multiple_of: b })
         | (K::Maximum { limit: a }, K::Maximum { limit: b })
         | (K::Minimum { limit: a }, K::Minimum { limit: b })
         | (K::Not { schema: a }, K::Not { schema: b })
@@ -626,7 +628,6 @@ fn same_error_payload(left: &ValidationError<'_>, right: &ValidationError<'_>) -
         | (K::MinItems { limit: a }, K::MinItems { limit: b })
         | (K::MinLength { limit: a }, K::MinLength { limit: b })
         | (K::MinProperties { limit: a }, K::MinProperties { limit: b }) => a == b,
-        (K::MultipleOf { multiple_of: a }, K::MultipleOf { multiple_of: b }) => a == b,
         (K::PropertyNames { error: a }, K::PropertyNames { error: b }) => {
             a.instance() == b.instance() && same_nested_error(a, b)
         }
@@ -649,53 +650,4 @@ fn same_error_payload(left: &ValidationError<'_>, right: &ValidationError<'_>) -
         (K::Referencing(a), K::Referencing(b)) => a.to_string() == b.to_string(),
         _ => false,
     }
-}
-
-// Compatibility for generated and runtime entrypoints until both are migrated to visitors.
-pub(crate) enum Outcomes<T> {
-    Assumed {
-        results: Vec<T>,
-        failure: MatchFailure,
-    },
-    Undecided(MatchFailure),
-}
-
-#[cold]
-pub(crate) fn assume_each_outcome<T>(
-    run: impl FnMut(&mut Option<Box<MatchAssumptions>>) -> T,
-    first: MatchAssumptions,
-) -> Outcomes<T> {
-    let mut results = Vec::new();
-    let ControlFlow::Continue(end) = visit_outcomes(run, first, |result| {
-        results.push(result);
-        ControlFlow::<std::convert::Infallible>::Continue(())
-    });
-    match end {
-        RecoveryEnd::Complete(failure) => Outcomes::Assumed { results, failure },
-        RecoveryEnd::Undecided(failure) => Outcomes::Undecided(failure),
-    }
-}
-
-pub(crate) fn validity(outcomes: Outcomes<bool>) -> bool {
-    match outcomes {
-        Outcomes::Assumed { results, .. } => results.into_iter().all(|valid| valid),
-        Outcomes::Undecided(_) => false,
-    }
-}
-
-pub(crate) fn errors<'i>(
-    outcomes: Outcomes<Vec<ValidationError<'i>>>,
-    instance: impl FnOnce() -> LazyInstance<'i>,
-) -> Vec<ValidationError<'i>> {
-    let mut intersection = ErrorIntersection::default();
-    let end = match outcomes {
-        Outcomes::Assumed { results, failure } => {
-            for errors in results {
-                intersection.observe(errors);
-            }
-            RecoveryEnd::Complete(failure)
-        }
-        Outcomes::Undecided(failure) => RecoveryEnd::Undecided(failure),
-    };
-    intersection.finish(end, |path| materialized_instance_at(path, instance))
 }

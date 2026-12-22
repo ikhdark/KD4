@@ -55,7 +55,7 @@ async fn search(
 }
 
 fn refused(selector: &FileSelector, message: &str) -> Value {
-    json!({"selector":selector, "status":"invalid", "complete":false, "message":message})
+    json!({"selector":selector, "status":Status::Invalid, "complete":false, "message":message})
 }
 
 pub(super) async fn select(
@@ -67,8 +67,8 @@ pub(super) async fn select(
     let index = Index::scan(reader, selectors, size, first).await?;
     let mut output = json!({
         "path":reader.path.inferred_native_path_string(), "canonical_uri":reader.path.to_string(),
-        "environment_id":environment_id, "read_mode":"byte_ranges",
-        "selector_coordinate_space":"source_bytes", "file_revision":reader.revision,
+        "environment_id":environment_id, "read_mode":crate::source::ReadMode::ByteRanges,
+        "selector_coordinate_space":crate::source::encoding::SelectorCoordinateSpace::SourceBytes, "file_revision":reader.revision,
         "file_bytes":size, "file_complete":false,
         "retained_bytes":0, "retained_artifact_complete":false,
         "delivery_note":"Live selection, not a snapshot. Pass file_revision as if_file_revision to read_file for continuations, missing_context or child byte selectors.",
@@ -156,8 +156,8 @@ pub(super) async fn select(
     };
     let update_status = |output: &mut Value| {
         let rows = output["results"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let complete = rows.iter().all(|row| row["complete"] == true);
-        let any = rows.iter().any(|row| row["status"] == "ok");
+        let complete = rows.iter().all(Row::is_complete_row);
+        let any = rows.iter().any(|row| Row::row_status(row) == Some(Status::Ok));
         output["complete"] = json!(complete);
         output["delivered_selection_complete"] = json!(complete);
         output["selection_status"] = json!(crate::selector::selection_status_from_outcomes(
@@ -170,8 +170,14 @@ pub(super) async fn select(
 
     output["delivery_note"] = json!("Live selection exceeds delivery capacity. Retry fewer selectors or fewer matches/context lines with if_file_revision; use bounded bytes for oversized lines.");
     for (i, request) in selectors.iter().enumerate().rev() {
-        output["results"][i] = json!({"selector_index":i, "selector":request,
-            "status":"aggregate_omitted", "complete":false});
+        let row = &mut output["results"][i];
+        if Row::row_status(row).is_some_and(Status::is_resumable) {
+            *row = json!({"selector_index":i, "selector":request,
+                "status":Status::AggregateOmitted, "complete":false});
+        } else if let Some(fields) = row.as_object_mut() {
+            // Bound the diagnostic without making a refusal look resumable.
+            fields.remove("message");
+        }
         update_status(&mut output);
         if fits(&output) { return Ok(output); }
     }

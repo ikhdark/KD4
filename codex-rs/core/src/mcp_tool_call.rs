@@ -28,7 +28,6 @@ use codex_protocol::mcp::with_tool_call_progress_token_meta;
 use codex_protocol::mcp::with_tool_call_thread_id_meta;
 use codex_protocol::protocol::McpInvocation;
 use codex_protocol::tool_failure::ToolDispatchState;
-use codex_protocol::tool_failure::ToolExecutionState;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_rmcp_client::is_timeout_error;
@@ -105,9 +104,9 @@ pub(crate) async fn handle_mcp_tool_call(
         metadata: metadata.as_ref(),
     };
     events.started(&sess, turn_context).await;
-    let (outcome, metric_outcome) = match live.as_ref() {
+    let outcome = match live.as_ref() {
         Some(tool) if mcp_tool_contract_matches(tool_info, tool) => {
-            let outcome = approve_and_dispatch_mcp_tool_call(
+            approve_and_dispatch_mcp_tool_call(
                 &sess,
                 step_context,
                 &call_id,
@@ -116,34 +115,28 @@ pub(crate) async fn handle_mcp_tool_call(
                 metadata.as_ref(),
                 &cancellation_token,
             )
-            .await;
-            let metrics = mcp_call_metric_outcome(&outcome.result);
-            (outcome, metrics)
+            .await
         }
         stale => {
             let (message, phase) = match stale {
-                Some(tool) => (changed_mcp_contract_message(tool), "catalog_contract_changed"),
+                Some(tool) => (
+                    changed_mcp_contract_message(tool),
+                    McpFailurePhase::CatalogContractChanged,
+                ),
                 None => (
                     format!(
                         "MCP tool `{sampled_server}/{sampled_tool_name}` is no longer available to the model"
                     ),
-                    "catalog_unavailable",
+                    McpFailurePhase::CatalogUnavailable,
                 ),
             };
-            // A stale catalog is not an MCP request failure.
-            (
-                McpToolCallOutcome::skipped(
-                    message,
-                    McpFailure::not_admitted(ToolFailureCode::StaleInput, phase),
-                ),
-                McpCallMetricOutcome::from_status("error"),
-            )
+            McpToolCallOutcome::skipped(message, McpFailure::new(ToolFailureCode::StaleInput, phase))
         }
     };
     events.completed(&sess, turn_context, &outcome).await;
     emit_mcp_call_metrics(
         turn_context,
-        &metric_outcome,
+        &outcome.metric,
         &invocation.server,
         &invocation.tool,
         outcome.metric_duration,
@@ -202,36 +195,36 @@ async fn approve_and_dispatch_mcp_tool_call(
                 McpToolApprovalDecision::Decline { message } => {
                     return McpToolCallOutcome::skipped(
                         message.unwrap_or_else(|| "user rejected MCP tool call".to_string()),
-                        McpFailure::not_admitted(
+                        McpFailure::new(
                             ToolFailureCode::PermissionDenied,
-                            "approval_declined",
+                            McpFailurePhase::ApprovalDeclined,
                         ),
                     );
                 }
                 McpToolApprovalDecision::Cancel => {
                     return McpToolCallOutcome::skipped(
                         "MCP tool approval was cancelled".to_string(),
-                        McpFailure::not_admitted(ToolFailureCode::Cancelled, "approval_cancelled"),
+                        McpFailure::new(ToolFailureCode::Cancelled, McpFailurePhase::ApprovalCancelled),
                     );
                 }
                 McpToolApprovalDecision::NoDecision(failure) => {
                     let (message, reason) = match failure {
                         ElicitationReplyFailure::ClientUnavailable => (
                             "MCP tool approval could not reach an authorized client",
-                            "approval_client_unavailable",
+                            McpFailurePhase::ApprovalClientUnavailable,
                         ),
                         ElicitationReplyFailure::MissingResponse => (
                             "MCP tool approval did not receive a client response",
-                            "approval_missing_response",
+                            McpFailurePhase::ApprovalMissingResponse,
                         ),
                         ElicitationReplyFailure::InvalidResponse => (
                             "MCP tool approval received an invalid client response",
-                            "approval_invalid_response",
+                            McpFailurePhase::ApprovalInvalidResponse,
                         ),
                     };
                     return McpToolCallOutcome::skipped(
                         message.to_string(),
-                        McpFailure::not_admitted(ToolFailureCode::RequiredOperationBlocked, reason),
+                        McpFailure::new(ToolFailureCode::RequiredOperationBlocked, reason),
                     );
                 }
             }
@@ -285,27 +278,68 @@ struct McpDispatchObservation {
     attempted: AtomicBool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 enum McpFailureState {
     NotAdmitted,
     DispatchAttempted,
     ResponseReceived,
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum McpFailurePhase {
+    CatalogContractChanged,
+    CatalogUnavailable,
+    ApprovalDeclined,
+    ApprovalCancelled,
+    ApprovalClientUnavailable,
+    ApprovalMissingResponse,
+    ApprovalInvalidResponse,
+    CancelledAfterDispatchAttempt,
+    CancelledBeforeDispatch,
+    CatalogChangedDuringApproval,
+    AuthorityChangedDuringApproval,
+    RequestMetadata,
+    OutputContract,
+    Transport,
+    CallWithoutValidResponse,
+    CallNotAdmitted,
+    ResponseFailure,
+}
+
+impl McpFailurePhase {
+    fn dispatch(self) -> McpFailureState {
+        match self {
+            Self::CancelledAfterDispatchAttempt | Self::Transport | Self::CallWithoutValidResponse => {
+                McpFailureState::DispatchAttempted
+            }
+            Self::OutputContract | Self::ResponseFailure => McpFailureState::ResponseReceived,
+            Self::CatalogContractChanged
+            | Self::CatalogUnavailable
+            | Self::ApprovalDeclined
+            | Self::ApprovalCancelled
+            | Self::ApprovalClientUnavailable
+            | Self::ApprovalMissingResponse
+            | Self::ApprovalInvalidResponse
+            | Self::CancelledBeforeDispatch
+            | Self::CatalogChangedDuringApproval
+            | Self::AuthorityChangedDuringApproval
+            | Self::RequestMetadata
+            | Self::CallNotAdmitted => McpFailureState::NotAdmitted,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct McpFailure {
     code: ToolFailureCode,
-    phase: &'static str,
-    state: McpFailureState,
+    phase: McpFailurePhase,
 }
 
 impl McpFailure {
-    fn not_admitted(code: ToolFailureCode, phase: &'static str) -> Self {
-        Self {
-            code,
-            phase,
-            state: McpFailureState::NotAdmitted,
-        }
+    fn new(code: ToolFailureCode, phase: McpFailurePhase) -> Self {
+        Self { code, phase }
     }
 
     // Dropping an in-flight request stops local work; MCP does not acknowledge remote cancellation.
@@ -313,43 +347,33 @@ impl McpFailure {
         if dispatched {
             (
                 "MCP tool call cancellation requested; remote completion status is unknown",
-                Self {
-                    code: ToolFailureCode::Cancelled,
-                    phase: "cancelled_after_dispatch_attempt",
-                    state: McpFailureState::DispatchAttempted,
-                },
+                Self::new(ToolFailureCode::Cancelled, McpFailurePhase::CancelledAfterDispatchAttempt),
             )
         } else {
             (
                 "MCP tool call aborted by user before dispatch; the remote tool was not invoked",
-                Self::not_admitted(ToolFailureCode::Cancelled, "cancelled_before_dispatch"),
+                Self::new(ToolFailureCode::Cancelled, McpFailurePhase::CancelledBeforeDispatch),
             )
         }
     }
 
     fn into_tool_failure(self, owner_call_id: &str, server: &str, tool: &str) -> ToolFailure {
-        let (mut failure, dispatch) = match self.state {
+        let dispatch = self.phase.dispatch();
+        let mut failure = match dispatch {
             McpFailureState::NotAdmitted => {
                 let mut failure = ToolFailure::no_effects(self.code, "MCP tools/call was not dispatched.");
-                failure.execution_state = ToolExecutionState::NotStarted;
                 failure.dispatch_state = Some(ToolDispatchState::NotAdmitted);
-                (failure, "not_admitted")
+                failure
             }
-            McpFailureState::DispatchAttempted => (
-                ToolFailure::new(
-                    self.code,
-                    "MCP dispatch was attempted; remote completion and effects are unknown.",
-                ),
-                "dispatch_attempted",
+            McpFailureState::DispatchAttempted => ToolFailure::new(
+                self.code,
+                "MCP dispatch was attempted; remote completion and effects are unknown.",
             ),
-            McpFailureState::ResponseReceived => (
-                ToolFailure::new(
-                    self.code,
-                    "MCP responded, but the failure does not establish remote effects.",
-                )
-                .with_completed_execution(),
-                "response_received",
-            ),
+            McpFailureState::ResponseReceived => ToolFailure::new(
+                self.code,
+                "MCP responded, but the failure does not establish remote effects.",
+            )
+            .with_completed_execution(),
         };
         if failure.effects == codex_protocol::tool_failure::ToolEffectsState::Unknown {
             failure.safe_next_actions = vec![
@@ -373,6 +397,7 @@ struct McpToolCallOutcome {
     result: Result<CallToolResult, String>,
     failure: Option<McpFailure>,
     duration: Duration,
+    metric: McpCallMetricOutcome,
     metric_duration: Option<Duration>,
 }
 
@@ -382,6 +407,13 @@ impl McpToolCallOutcome {
             result: Err(message),
             failure: Some(failure),
             duration: Duration::ZERO,
+            // A stale catalog on entry is not an MCP request failure.
+            metric: match failure.phase {
+                McpFailurePhase::CatalogContractChanged | McpFailurePhase::CatalogUnavailable => {
+                    McpCallMetricOutcome::StaleCatalog
+                }
+                _ => McpCallMetricOutcome::RequestFailure,
+            },
             metric_duration: None,
         }
     }
@@ -392,6 +424,7 @@ impl McpToolCallOutcome {
             result: Err(message.to_string()),
             failure: Some(failure),
             duration,
+            metric: McpCallMetricOutcome::RequestFailure,
             metric_duration: Some(duration),
         }
     }
@@ -421,9 +454,9 @@ async fn execute_approved_mcp_tool_call(
                     .unwrap_or_else(|| {
                         "MCP tool is no longer available; no tool was executed".to_string()
                     }),
-                McpFailure::not_admitted(
+                McpFailure::new(
                     ToolFailureCode::StaleInput,
-                    "catalog_changed_during_approval",
+                    McpFailurePhase::CatalogChangedDuringApproval,
                 ),
             );
         }
@@ -436,7 +469,10 @@ async fn execute_approved_mcp_tool_call(
     {
         return McpToolCallOutcome::skipped(
             "MCP provider authority changed during approval; no tool was executed. Request fresh consent.".into(),
-            McpFailure::not_admitted(ToolFailureCode::PermissionDenied, "authority_changed_during_approval"),
+            McpFailure::new(
+                ToolFailureCode::PermissionDenied,
+                McpFailurePhase::AuthorityChangedDuringApproval,
+            ),
         );
     }
 
@@ -461,12 +497,17 @@ async fn execute_approved_mcp_tool_call(
     )
     .instrument(span.clone())
     .await;
-    record_mcp_result_span_telemetry(&span, &result);
+    let metric = (!span.is_disabled()).then(|| {
+        let metric = mcp_call_metric_outcome(&result);
+        record_mcp_result_span_telemetry(&span, &result, &metric);
+        metric
+    });
     if let Err(error) = &result {
         tracing::warn!("MCP tool call error: {error:?}");
     }
     let duration = start.elapsed();
     McpToolCallOutcome {
+        metric: metric.unwrap_or_else(|| mcp_call_metric_outcome(&result)),
         result,
         failure,
         duration,
@@ -532,7 +573,7 @@ async fn execute_mcp_tool_call(
         Err(error) => {
             return (
                 Err(format!("failed to build MCP tool request metadata: {error:#}")),
-                Some(McpFailure::not_admitted(ToolFailureCode::Failed, "request_metadata")),
+                Some(McpFailure::new(ToolFailureCode::Failed, McpFailurePhase::RequestMetadata)),
             );
         }
     };
@@ -561,11 +602,7 @@ async fn execute_mcp_tool_call(
                 // consumers.
                 return (
                     Ok(failure),
-                    Some(McpFailure {
-                        code: ToolFailureCode::Failed,
-                        phase: "output_contract",
-                        state: McpFailureState::ResponseReceived,
-                    }),
+                    Some(McpFailure::new(ToolFailureCode::Failed, McpFailurePhase::OutputContract)),
                 );
             }
             Err(error) => {
@@ -576,28 +613,21 @@ async fn execute_mcp_tool_call(
                 } else {
                     ToolFailureCode::Failed
                 };
-                let failure = if dispatched.load(Ordering::Acquire) {
-                    McpFailure {
-                        code,
-                        phase: if is_transport_failure(&error) {
-                            "transport"
-                        } else {
-                            "call_without_valid_response"
-                        },
-                        state: McpFailureState::DispatchAttempted,
-                    }
+                let phase = if !dispatched.load(Ordering::Acquire) {
+                    McpFailurePhase::CallNotAdmitted
+                } else if is_transport_failure(&error) {
+                    McpFailurePhase::Transport
                 } else {
-                    McpFailure::not_admitted(code, "call_not_admitted")
+                    McpFailurePhase::CallWithoutValidResponse
                 };
-                return (Err(format!("tool call error: {error:?}")), Some(failure));
+                return (Err(format!("tool call error: {error:?}")), Some(McpFailure::new(code, phase)));
             }
         },
     };
-    let failure = (!result.success()).then_some(McpFailure {
-        code: ToolFailureCode::Failed,
-        phase: "response_failure",
-        state: McpFailureState::ResponseReceived,
-    });
+    let failure = (!result.success()).then_some(McpFailure::new(
+        ToolFailureCode::Failed,
+        McpFailurePhase::ResponseFailure,
+    ));
     (Ok(result), failure)
 }
 
@@ -627,22 +657,8 @@ async fn augment_mcp_tool_request_meta_with_sandbox_state(
         sandbox_cwd,
     })?;
 
-    match meta.as_mut() {
-        Some(serde_json::Value::Object(map)) => {
-            map.insert(
-                codex_mcp::MCP_SANDBOX_STATE_META_CAPABILITY.to_string(),
-                sandbox_state,
-            );
-        }
-        Some(_) => {}
-        None => {
-            let mut map = serde_json::Map::new();
-            map.insert(
-                codex_mcp::MCP_SANDBOX_STATE_META_CAPABILITY.to_string(),
-                sandbox_state,
-            );
-            meta = Some(serde_json::Value::Object(map));
-        }
+    if let JsonValue::Object(map) = meta.get_or_insert_with(|| JsonValue::Object(Default::default())) {
+        map.insert(codex_mcp::MCP_SANDBOX_STATE_META_CAPABILITY.to_string(), sandbox_state);
     }
 
     Ok(meta)

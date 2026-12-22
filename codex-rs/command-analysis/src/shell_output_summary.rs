@@ -268,13 +268,7 @@ pub fn summarize_shell_output_with_source(
     // the final status even though selection explicitly retained it.
     let available_lines =
         (SUMMARY_MAX_LINES - SUMMARY_FOOTER_LINES).saturating_sub(builder.lines);
-    let diagnostic_indexes = selected
-        .iter()
-        .filter_map(|(index, line)| {
-            let kind = classify_line(line);
-            (kind.critical || kind.advisory || kind.status).then_some(*index)
-        })
-        .collect::<Vec<_>>();
+    let diagnostic_indexes = selected_diagnostic_indexes(&selected);
     let mut removal_order = selected
         .iter()
         .map(|(index, line)| {
@@ -383,13 +377,7 @@ pub fn summarize_shell_output_with_source(
         // downstream truncation cannot discard a middle diagnostic region.
         // Give diagnostic context priority over extra head/tail lines before
         // shortening diagnostics themselves. Every omission remains explicit.
-        let diagnostic_indexes = selected
-            .iter()
-            .filter_map(|(index, line)| {
-                let kind = classify_line(line);
-                (kind.critical || kind.advisory || kind.status).then_some(*index)
-            })
-            .collect::<Vec<_>>();
+        let diagnostic_indexes = selected_diagnostic_indexes(&selected);
         let (kept, mut pruned): (Vec<_>, Vec<_>) = std::mem::take(&mut selected)
             .into_iter()
             .partition(|(index, _)| {
@@ -481,6 +469,13 @@ fn omitted_lines_marker(count: usize) -> String {
     format!("... [{count} lines omitted]")
 }
 
+fn selected_diagnostic_indexes(selected: &[(usize, &str)]) -> Vec<usize> {
+    selected
+        .iter()
+        .filter_map(|(index, line)| classify_line(line).is_diagnostic().then_some(*index))
+        .collect()
+}
+
 fn render_selected_lines(
     mut builder: SummaryBuilder,
     selected: &[(usize, &str)],
@@ -499,8 +494,7 @@ fn render_selected_lines(
         // Only collapse a consecutive run actually selected for display.
         // Never make separated occurrences or distinct diagnostic lines equal.
         let count = if collapse_adjacent && line.len() >= 24 {
-            let kind = classify_line(line);
-            if kind.critical || kind.advisory || kind.status {
+            if classify_line(line).is_diagnostic() {
                 1
             } else {
                 let mut next = index + 1;

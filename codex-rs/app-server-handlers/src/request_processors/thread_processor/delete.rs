@@ -57,6 +57,7 @@ impl ThreadRequestProcessor {
                         processor
                             .thread_delete_response(
                                 thread_id,
+                                params.archived_only,
                                 &mut deleted_thread_ids,
                                 &mut related_thread_ids,
                             )
@@ -130,6 +131,7 @@ impl ThreadRequestProcessor {
     async fn thread_delete_response(
         &self,
         thread_id: ThreadId,
+        archived_only: bool,
         deleted_thread_ids: &mut Vec<ThreadId>,
         related_thread_ids: &mut Vec<ThreadId>,
     ) -> Result<ThreadDeleteResponse, JSONRPCErrorError> {
@@ -141,8 +143,14 @@ impl ThreadRequestProcessor {
 
         // Preserve the original deepest-first storage and receipt order.
         // Keep depth boundaries only for the runtime quiescence barrier.
-        self.validate_root_thread_delete(thread_id, levels.len() > 1)
-            .await?;
+        if archived_only {
+            if self.state_db.is_none() {
+                return Err(internal_error("cannot verify archive state without the thread index"));
+            }
+        } else {
+            self.validate_root_thread_delete(thread_id, levels.len() > 1)
+                .await?;
+        }
         levels.reverse();
         for level in &mut levels {
             level.reverse();
@@ -161,14 +169,28 @@ impl ThreadRequestProcessor {
         // same first failure, before stopping or deleting any thread.
         {
             let mut preflights = futures::stream::iter(delete_order.iter().copied())
-                .map(|thread_id| {
+                .map(|thread_id| async move {
+                    if archived_only {
+                        let stored = self.thread_store.read_thread(StoreReadThreadParams {
+                            thread_id,
+                            include_archived: true,
+                            include_history: false,
+                        }).await?;
+                        if stored.archived_at.is_none() {
+                            return Err(ThreadStoreError::InvalidRequest {
+                                message: format!("thread is not archived: {thread_id}"),
+                            });
+                        }
+                    }
                     self.thread_store
                         .preflight_delete_thread(StoreDeleteThreadParams { thread_id })
+                        .await
                 })
                 .buffered(SUBTREE_PREFLIGHT_CONCURRENCY);
             while let Some(result) = preflights.next().await {
                 match result {
-                    Ok(()) | Err(ThreadStoreError::ThreadNotFound { .. }) => {}
+                    Ok(()) => {}
+                    Err(ThreadStoreError::ThreadNotFound { .. }) if !archived_only => {}
                     Err(err) => return Err(thread_store_delete_error(err)),
                 }
             }
@@ -207,14 +229,24 @@ impl ThreadRequestProcessor {
             }
         }
 
-        let staged_delete = self
+        let mut staged_delete = self
             .thread_store
             .stage_thread_deletes(delete_order.as_slice())
             .await
             .map_err(thread_store_delete_error)?;
+        if archived_only && let Err(err) = staged_delete.verify_archived_only().await {
+            staged_delete.rollback().await;
+            return Err(thread_store_delete_error(err));
+        }
         if let Some(state_db) = self.state_db.as_ref()
-            && let Err(err) = state_db
-                .delete_thread_subtree_strict(thread_id, delete_order.as_slice())
+            && let Err(err) = staged_delete
+                .database_decision(async {
+                    if archived_only {
+                        state_db.delete_archived_thread_subtree_strict(thread_id, &delete_order).await
+                    } else {
+                        state_db.delete_thread_subtree_strict(thread_id, &delete_order).await
+                    }
+                })
                 .await
         {
             staged_delete.rollback().await;

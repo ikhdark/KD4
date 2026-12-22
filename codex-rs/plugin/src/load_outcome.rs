@@ -1,15 +1,12 @@
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::PluginSkillRoot;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
 use crate::AppDeclaration;
 use crate::PluginCapabilitySummary;
 use crate::PluginHookSource;
 use crate::app_connector_ids_from_declarations;
-use crate::manifest::PluginToolExposure;
 use crate::prompt_safe_plugin_description;
 
 /// A plugin that was loaded from disk, including merged MCP server definitions.
@@ -19,14 +16,10 @@ pub struct LoadedPlugin<M> {
     pub manifest_name: Option<String>,
     pub plugin_namespace: Option<String>,
     pub manifest_description: Option<String>,
-    pub tool_exposure: Option<PluginToolExposure>,
     pub root: AbsolutePathBuf,
     /// Exact committed publication observed while parsing this capability snapshot.
     pub installation_id: Option<String>,
     pub enabled: bool,
-    pub skill_roots: Vec<AbsolutePathBuf>,
-    pub disabled_skill_paths: HashSet<AbsolutePathBuf>,
-    pub has_enabled_skills: bool,
     pub mcp_servers: HashMap<String, M>,
     pub apps: Vec<AppDeclaration>,
     pub hook_sources: Vec<PluginHookSource>,
@@ -59,13 +52,11 @@ fn plugin_capability_summary_from_active<M>(
         config_name: plugin.config_name.clone(),
         display_name: plugin.display_name().to_string(),
         description: prompt_safe_plugin_description(plugin.manifest_description.as_deref()),
-        has_skills: plugin.has_enabled_skills,
         mcp_server_names,
         app_connector_ids: app_connector_ids_from_declarations(&plugin.apps),
     };
 
-    (summary.has_skills
-        || !summary.mcp_server_names.is_empty()
+        (!summary.mcp_server_names.is_empty()
         || !summary.app_connector_ids.is_empty())
     .then_some(summary)
 }
@@ -106,38 +97,6 @@ impl<M: Clone> PluginLoadOutcome<M> {
 
     pub fn load_warnings(&self) -> &[String] {
         &self.load_warnings
-    }
-
-    pub fn effective_skill_roots(&self) -> Vec<AbsolutePathBuf> {
-        let mut skill_roots: Vec<AbsolutePathBuf> = active_plugins(&self.plugins)
-            .flat_map(|plugin| plugin.skill_roots.iter().cloned())
-            .collect();
-        skill_roots.sort_unstable();
-        skill_roots.dedup();
-        skill_roots
-    }
-
-    pub fn effective_plugin_skill_roots(&self) -> Vec<PluginSkillRoot> {
-        let mut skill_roots = Vec::new();
-        let mut seen_paths = HashSet::new();
-        for plugin in active_plugins(&self.plugins) {
-            let Some(plugin_namespace) = &plugin.plugin_namespace else {
-                continue;
-            };
-            for path in &plugin.skill_roots {
-                if seen_paths.insert(path) {
-                    skill_roots.push(PluginSkillRoot {
-                        path: path.clone(),
-                        plugin_id: plugin.config_name.clone(),
-                        plugin_namespace: plugin_namespace.clone(),
-                        plugin_root: plugin.root.clone(),
-                    });
-                }
-            }
-        }
-
-        skill_roots.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        skill_roots
     }
 
     pub fn effective_mcp_servers(&self) -> HashMap<String, M> {

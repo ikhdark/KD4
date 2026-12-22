@@ -379,7 +379,7 @@ impl AttemptIndex {
                 state.unsuccessful += 1;
                 state.latest_unsuccessful = Some(position);
             }
-            if attempt.outcome == "success" {
+            if attempt.outcome == super::AttemptOutcome::Known(codex_tools::ToolOutputOutcome::Success) {
                 return state.pending_recovery.take();
             }
             if attempt.requires_owner_recovery() {

@@ -1,6 +1,8 @@
-function installJsonFiles() {
-  const jsonPointer = (value) => typeof value === "string" &&
-    (value === "" || value.startsWith("/")) && !/~(?:[^01]|$)/.test(value);
+function jsonPointer(value) {
+  return typeof value === "string" && (value === "" || value.startsWith("/")) && !/~(?:[^01]|$)/.test(value);
+}
+
+function installJsonFiles({patchHash, apply}) {
   const jsonScalar = (value) => value === null || typeof value === "string" ||
     typeof value === "boolean" || Number.isSafeInteger(value);
   const readJsonValue = async (path, pointer) => {
@@ -9,8 +11,8 @@ function installJsonFiles() {
     const result = await capability("read_file")({ path, selectors: [{ kind: "json_pointer", pointer }] });
     const row = result.results?.[0];
     if (result.complete !== true || result.results?.length !== 1 ||
-        row?.status !== "ok" || row.complete !== true || !Object.hasOwn(row, "value"))
-      throw Object.assign(new Error("one complete JSON selection is required"), { evidence: result });
+        row == null || !selectorComplete(row) || !Object.hasOwn(row, "value"))
+      throw Object.assign(new Error(fileReadFailure(result, "one complete JSON selection is required")), { evidence: result });
     return { result, value: row.value };
   };
 
@@ -24,20 +26,20 @@ function installJsonFiles() {
       if (!jsonScalar(before.value) || type(before.value) !== type(value))
         throw new TypeError("replacement must match the existing JSON scalar type");
       const source_sha256 = before.result.source_sha256;
-      if (typeof source_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(source_sha256))
+      if (!patchHash(source_sha256))
         throw Object.assign(new Error("no current source identity"), { evidence: before.result });
-      if (before.value === value) return { status: "unchanged", value, source_sha256 };
+      if (before.value === value) return { status: EditStatus.Unchanged, value, source_sha256 };
 
       const operation = JSON.stringify([{ op: "replace", path: pointer, value }]);
-      const patch = await capability("apply_patch")("*** Begin Patch\n*** Update File: " + path +
-        "\n@@ codex-json sha256:" + source_sha256 + "\n+" + operation + "\n*** End Patch");
-      if (patch.success !== true || patch.changes_exact !== true || patch.outcome !== "committed")
+      const patch = await apply("*** Update File: " + path +
+        "\n@@ codex-json sha256:" + source_sha256 + "\n+" + operation + "\n");
+      if (!exactCommit(patch))
         throw Object.assign(new Error("guarded JSON update was not confirmed"), { evidence: patch });
       // Never retry the completed write, even when readback fails or disagrees.
       try {
         const after = await readJsonValue(path, pointer);
         if (after.value !== value) throw Object.assign(new Error("JSON value changed after update"), { evidence: after.result });
-        return { status: "verified", value: after.value, source_sha256: after.result.source_sha256 };
+        return { status: EditStatus.Verified, value: after.value, source_sha256: after.result.source_sha256 };
       } catch (cause) {
         throw Object.assign(new Error("guarded JSON update committed; readback did not verify it", { cause }),
           { evidence: { patch, readback: cause.evidence } });
@@ -57,8 +59,8 @@ function installJsonFiles() {
       const result = await capability("read_file")({ path, selectors });
       const rows = result.results;
       if (result.complete !== true || rows?.length !== selectors.length ||
-          rows.some(row => row.status !== "ok" || row.complete !== true || !Object.hasOwn(row, "value")))
-        throw Object.assign(new Error("every report field requires a complete JSON selection"), { evidence: result });
+          rows.some(row => !selectorComplete(row) || !Object.hasOwn(row, "value")))
+        throw Object.assign(new Error(fileReadFailure(result, "every report field requires a complete JSON selection")), { evidence: result });
       const indexes = new Map(rows.map((row, index) => [row.selector?.pointer, index]));
       if (addresses.some(address => !indexes.has(address)))
         throw Object.assign(new Error("report selection identity mismatch"), { evidence: result });

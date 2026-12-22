@@ -1,5 +1,32 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "anyOf": [
+    {
+      "properties": {
+        "expectedRevision": {
+          "type": "null"
+        },
+        "queuedSubmissionId": {
+          "type": "null"
+        }
+      }
+    },
+    {
+      "properties": {
+        "expectedRevision": {
+          "type": "integer"
+        },
+        "queuedSubmissionId": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "queuedSubmissionId",
+        "expectedRevision"
+      ]
+    }
+  ],
   "definitions": {
     "AdditionalContextEntry": {
       "properties": {
@@ -204,30 +231,6 @@
             },
             "type": {
               "enum": [
-                "skill"
-              ],
-              "title": "SkillUserInputType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "name",
-            "path",
-            "type"
-          ],
-          "title": "SkillUserInput",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "name": {
-              "type": "string"
-            },
-            "path": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
                 "mention"
               ],
               "title": "MentionUserInputType",
@@ -273,6 +276,16 @@
         "null"
       ]
     },
+    "expectedRevision": {
+      "description": "Revision of the selected queued submission. Not valid for direct steering.",
+      "format": "uint64",
+      "maximum": 18446744073709551615,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "expectedTurnId": {
       "description": "Nonempty turn ID. New steering requires this to match the active turn. A retry with a retained acceptance receipt can return that turn's ID even if it is no longer active.",
       "minLength": 1,
@@ -306,6 +319,13 @@
             }
           }
         }
+      ]
+    },
+    "queuedSubmissionId": {
+      "description": "Select a queued entry instead of directly steering. Requires the matching expectedRevision and a peer advertising supportsQueuedSteer. The stored input and additionalContext are authoritative. Supply the entry's clientUserMessageId (null for an unkeyed entry); success consumes the entry without a separate delete.",
+      "type": [
+        "string",
+        "null"
       ]
     },
     "responsesapiClientMetadata": {

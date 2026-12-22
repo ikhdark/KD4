@@ -59,6 +59,16 @@ pub fn compilation_wrapper_context(command: &[String]) -> Vec<Vec<String>> {
     context
 }
 
+pub(crate) fn is_typescript_launch(command: &[String]) -> bool {
+    let Some(launch) = literal_compilation_launch(command, 0, &mut Vec::new()) else { return false; };
+    let Some((program, args)) = launch.split_first() else { return false; };
+    match literal_program_name(program).map(str::to_ascii_lowercase).as_deref() {
+        Some("tsc" | "vue-tsc") => true,
+        Some("node") => codex_shell_command::validation::node_typescript_args(args).is_some(),
+        _ => false,
+    }
+}
+
 pub fn explicit_compilation_inputs(selection: &str, launch_command: &[String]) -> Option<Vec<std::path::PathBuf>> {
     let commands = serde_json::from_str::<Vec<Vec<String>>>(selection).ok()?;
     let [command] = commands.as_slice() else { return None; };
@@ -68,6 +78,15 @@ pub fn explicit_compilation_inputs(selection: &str, launch_command: &[String]) -
     let (actual_program, actual_args) = actual.split_first()?;
     if !literal_program_name(actual_program)?.eq_ignore_ascii_case(binary)
         || actual_args != args { return None; }
+    // This only establishes named repair inputs. Retain the complete Node
+    // invocation in the admission identity; it is not reusable success.
+    let (binary, args) = if binary == "node"
+        && let Some(tail) = codex_shell_command::validation::node_typescript_args(args)
+    {
+        ("tsc", tail)
+    } else {
+        (binary, args)
+    };
     let paths = if binary == "node" {
         match args {
             [flag, path] if matches!(flag.as_str(), "--check" | "-c") => std::slice::from_ref(path),
@@ -77,7 +96,28 @@ pub fn explicit_compilation_inputs(selection: &str, launch_command: &[String]) -
         let (module, tail) = codex_shell_command::validation::python_module(args)?;
         if module != "py_compile" { return None; }
         tail
-    } else if matches!(binary, "tsc" | "vue-tsc" | "javac" | "deno") {
+    } else if matches!(binary, "tsc" | "vue-tsc") {
+        use codex_shell_command::validation::TypeScriptArgument;
+        let mut files = Vec::new();
+        for arg in codex_shell_command::validation::typescript_arguments(args) {
+            match arg {
+                TypeScriptArgument::Source(file) => {
+                    let (_, extension) = file.rsplit_once('.')?;
+                    if file.contains("://") || file.contains(['*', '?', '[', ']', '$', '`'])
+                        || !matches!(extension.to_ascii_lowercase().as_str(),
+                            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "vue")
+                    {
+                        return None;
+                    }
+                    files.push(std::path::PathBuf::from(file));
+                }
+                TypeScriptArgument::NoEmit(_) | TypeScriptArgument::CompilerOption => {}
+                TypeScriptArgument::Project | TypeScriptArgument::NonCheck
+                | TypeScriptArgument::Unknown => return None,
+            }
+        }
+        return (!files.is_empty()).then_some(files);
+    } else if matches!(binary, "javac" | "deno") {
         let args = if binary == "deno" {
             if args.first().is_none_or(|arg| arg != "check") { return None; }
             &args[1..]
@@ -85,9 +125,10 @@ pub fn explicit_compilation_inputs(selection: &str, launch_command: &[String]) -
         let mut files = Vec::new();
         let mut index = 0;
         while let Some(arg) = args.get(index) {
-            if binary == "javac" && matches!(arg.as_str(), "-d" | "-encoding" | "--release" | "-source" | "-target") {
+            if matches!(arg.as_str(), "--noEmit" | "--strict" | "--skipLibCheck" | "--allowJs") {
+            } else if binary == "javac" && matches!(arg.as_str(), "-d" | "-encoding" | "--release" | "-source" | "-target") {
                 index += 1; args.get(index)?;
-            } else if matches!(arg.as_str(), "--noEmit" | "--strict" | "--skipLibCheck" | "--allowJs" | "-Werror" | "-nowarn" | "-parameters" | "-g") {
+            } else if matches!(arg.as_str(), "-Werror" | "-nowarn" | "-parameters" | "-g") {
             } else if !arg.starts_with('-') && !arg.contains("://")
                 && (if binary == "javac" { arg.ends_with(".java") } else {
                     [".ts", ".tsx", ".js", ".jsx", ".vue"].iter().any(|extension| arg.ends_with(extension))
@@ -120,8 +161,7 @@ pub fn compilation_cargo_cwd(command: &[String], cwd: &std::path::Path) -> Optio
     }
     if matches!(binary.as_str(), "cargo" | "cargo-real") { return Some(cwd.to_path_buf()); }
     let runners = repository_runners(cwd);
-    let owner = runners.iter().find(|runner| runner.admission_runner.as_deref() == Some("rust_build_status")
-        && runner.matches(program, args))?;
+    let owner = runners.iter().find(|runner| runner.is_rust_build_status() && runner.matches(program, args))?;
     let root = &owner.path_context.as_ref()?.0;
     if binary == "just" {
         let source = read_current_justfile(&root.join("justfile"))?;

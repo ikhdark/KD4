@@ -7,6 +7,13 @@ impl Session {
             .await;
     }
 
+    /// Confirms live queue acceptance, not rollout durability or client delivery.
+    pub(crate) async fn send_event_raw_confirmed(&self, event: Event) -> bool {
+        let mut receipt = None;
+        self.send_event_raw_with_receipt(event, /*persist*/ true, Some(&mut receipt), None).await;
+        receipt.is_some()
+    }
+
     /// Delivers an event without creating a local rollout for a thread that has not materialized.
     pub(crate) async fn send_event_raw_without_materializing_rollout(&self, event: Event) {
         let persist = match self.current_rollout_path().await {

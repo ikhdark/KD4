@@ -2,10 +2,6 @@
 
 use crate::accepted_lines::accepted_line_repo_hash_for_cwd;
 use crate::events::TrackEventRequest;
-use crate::skill_identity::skill_id_for_local_skill;
-use codex_git_utils::collect_git_info;
-use codex_git_utils::get_git_repo_root;
-use std::collections::HashMap;
 use std::io;
 use std::io::Write;
 use std::path::PathBuf;
@@ -145,16 +141,14 @@ impl Default for RepositoryEnricher {
 impl RepositoryEnricher {
     pub(crate) async fn prepare(&self, events: Vec<DispatchEvent>) -> (Option<Vec<u8>>, bool) {
         let deadline = Instant::now() + ENRICHMENT_BUDGET;
-        let mut repos = HashMap::new();
         let mut payload = PREFIX.to_vec();
         let mut dropped = false;
         for event in events {
             let json = match event.payload {
                 EventPayload::Ready(json) => Some(json),
                 EventPayload::NeedsRepo { event, path } => {
-                    let (event, updated_repos) = self.enrich(*event, path, repos, deadline).await;
-                    repos = updated_repos;
-                    event.as_ref().and_then(|event| bounded_json(event, MAX_EVENT_BYTES))
+                    let event = self.enrich(*event, path, deadline).await;
+                    bounded_json(&event, MAX_EVENT_BYTES)
                 }
             };
             let Some(json) = json else {
@@ -182,20 +176,17 @@ impl RepositoryEnricher {
         &self,
         event: TrackEventRequest,
         path: PathBuf,
-        repos: HashMap<PathBuf, Option<String>>,
         deadline: Instant,
-    ) -> (Option<TrackEventRequest>, HashMap<PathBuf, Option<String>>) {
-        let accepted_line = matches!(event, TrackEventRequest::AcceptedLineFingerprints(_));
+    ) -> TrackEventRequest {
         let permit = if Instant::now() < deadline {
             Arc::clone(&self.available).try_acquire_owned().ok()
         } else {
             None
         };
         let Some(permit) = permit else {
-            return (accepted_line.then_some(event), repos);
+            return event;
         };
-        // Keep the un-enriched accepted-line event for a lookup timeout. A
-        // skill has no useful identity until its repository context is known.
+        // Keep the un-enriched accepted-line event for a lookup timeout.
         if let TrackEventRequest::AcceptedLineFingerprints(mut event) = event {
             let lookup = tokio::spawn(async move {
                 let _permit = permit;
@@ -203,41 +194,8 @@ impl RepositoryEnricher {
             });
             event.event_params.repo_hash = tokio::time::timeout_at(deadline, lookup)
                 .await.ok().and_then(Result::ok).flatten();
-            return (Some(TrackEventRequest::AcceptedLineFingerprints(event)), repos);
+            return TrackEventRequest::AcceptedLineFingerprints(event);
         }
-        let TrackEventRequest::SkillInvocation(mut event) = event else {
-            return (Some(event), repos);
-        };
-        let lookup = tokio::spawn(async move {
-            let _permit = permit;
-            let (path, root) = tokio::task::spawn_blocking(move || {
-                let root = get_git_repo_root(&path);
-                (path, root)
-            }).await.ok()?;
-            let mut repos = repos;
-            let repo_url = if let Some(root) = root.as_ref() {
-                if let Some(url) = repos.get(root) {
-                    url.clone()
-                } else {
-                    let url = collect_git_info(root).await.and_then(|info| info.repository_url);
-                    repos.insert(root.clone(), url.clone());
-                    url
-                }
-            } else {
-                None
-            };
-            event = tokio::task::spawn_blocking(move || {
-                event.skill_id = skill_id_for_local_skill(
-                    repo_url.as_deref(), root.as_deref(), &path, &event.skill_name,
-                );
-                event.event_params.repo_url = repo_url;
-                event
-            }).await.ok()?;
-            Some((TrackEventRequest::SkillInvocation(event), repos))
-        });
-        match tokio::time::timeout_at(deadline, lookup).await {
-            Ok(Ok(Some((event, repos)))) => (Some(event), repos),
-            _ => (None, HashMap::new()),
-        }
+        event
     }
 }

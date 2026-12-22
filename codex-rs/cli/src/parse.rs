@@ -105,6 +105,9 @@ fn try_parse_multitool_cli(
         .is_some_and(|index| args.get(index + 1).is_some_and(|arg| arg == "setup"));
     let command = MultitoolCli::command();
     let matches = command.clone().try_get_matches_from(&args)?;
+    if let Some(exec) = matches.subcommand_matches("exec") {
+        codex_exec::Cli::validate_command(exec, &args)?;
+    }
     let has_overrides = matches.get_many::<String>("raw_overrides").is_some()
         || matches.get_many::<String>("enable").is_some()
         || matches.get_many::<String>("disable").is_some();
@@ -166,7 +169,6 @@ fn try_parse_multitool_cli(
             cli.subcommand.as_ref(),
             Some(
                 Subcommand::Exec(_)
-                    | Subcommand::Review(_)
                     | Subcommand::Doctor(_)
                     | Subcommand::Debug(DebugCommand {
                         subcommand: DebugSubcommand::PromptInput(_),

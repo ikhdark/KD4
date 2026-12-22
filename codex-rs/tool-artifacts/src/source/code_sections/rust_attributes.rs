@@ -197,7 +197,7 @@ pub(super) fn module_directories(
 
 // Decode only the string node selected by the grammar, never parse an attribute
 // a second time. Unsupported or malformed literals do not advertise a path.
-fn rust_string_value(node: tree_sitter::Node<'_>, source: &str, deadline: Instant) -> Option<String> {
+pub(super) fn rust_string_value(node: tree_sitter::Node<'_>, source: &str, deadline: Instant) -> Option<String> {
     if node.has_error() {
         return None;
     }

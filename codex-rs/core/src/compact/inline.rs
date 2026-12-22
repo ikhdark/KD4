@@ -5,7 +5,6 @@ use std::sync::Mutex;
 
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
-use codex_analytics::SkillInvocation;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::EventMsg;
@@ -75,7 +74,6 @@ impl InlineCompaction {
 pub(crate) async fn compact_at_boundary(
     sess: &Arc<Session>,
     ctx: &Arc<TurnContext>,
-    skills: &[SkillInvocation],
     client: &mut ModelClientSession,
     cancel: &CancellationToken,
 ) -> CodexResult<bool> {
@@ -87,7 +85,6 @@ pub(crate) async fn compact_at_boundary(
     let result = super::remote::run_inline_remote_compact_task(
         sess,
         &step,
-        skills,
         client,
         &world,
         CompactionReason::UserRequested,

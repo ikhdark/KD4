@@ -1,5 +1,6 @@
 //! Derive check descriptions and actionable notes for the human report.
 
+use super::super::CheckHighlight;
 use super::CheckStatus;
 use super::DisplayStatus;
 use super::DoctorCheck;
@@ -74,8 +75,7 @@ fn find_check<'a>(report: &'a DoctorReport, category: &str) -> Option<&'a Doctor
 }
 
 fn update_note(check: &DoctorCheck, report: &DoctorReport) -> Option<DoctorNote> {
-    let status = detail::detail_value(check, "latest version status")?;
-    if !status.contains("newer version is available") {
+    if check.highlight != Some(CheckHighlight::UpdateAvailable) {
         return None;
     }
     let latest = detail::detail_value(check, "latest version")
@@ -114,12 +114,12 @@ fn rollout_note(check: &DoctorCheck, options: HumanOutputOptions) -> Option<Doct
 }
 
 fn sandbox_note(check: &DoctorCheck, options: HumanOutputOptions) -> Option<DoctorNote> {
+    if check.highlight != Some(CheckHighlight::SandboxAccess) {
+        return None;
+    }
     let sep = inline_separator(options);
     let filesystem = detail::detail_value(check, "filesystem sandbox")?;
     let network = detail::detail_value(check, "network sandbox")?;
-    if filesystem == "restricted" && network == "restricted" {
-        return None;
-    }
     Some(DoctorNote {
         status: DisplayStatus::Warning,
         name: "sandbox".to_string(),
@@ -229,14 +229,7 @@ fn title_summary(check: &DoctorCheck, options: HumanOutputOptions) -> String {
 }
 
 fn state_summary(check: &DoctorCheck) -> String {
-    let databases_ok = [
-        "state DB integrity",
-        "log DB integrity",
-        "goals DB integrity",
-    ]
-    .into_iter()
-    .all(|label| detail::detail_value(check, label).is_some_and(|value| value == "ok"));
-    if check.status == CheckStatus::Ok && databases_ok {
+    if check.highlight == Some(CheckHighlight::DatabasesHealthy) {
         "databases healthy".to_string()
     } else {
         check.summary.clone()

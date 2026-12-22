@@ -1,5 +1,6 @@
 use crate::session::BackgroundCommandAppendReceipt;
 use crate::unified_exec::MAX_UNIFIED_EXEC_PROCESSES;
+use crate::unified_exec::ProcessEntry;
 use crate::unified_exec::UnifiedExecError;
 use crate::unified_exec::UnifiedExecProcessManager;
 use crate::unified_exec::process::UnifiedExecProcess;
@@ -8,6 +9,7 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use super::AppendFailureKind;
 use super::BackgroundAppendPending;
 use super::BackgroundTerminalAppend;
 use super::PendingProcessCleanup;
@@ -84,16 +86,16 @@ impl BackgroundTerminalAppend {
     pub(in crate::unified_exec) fn record(&self, receipt: BackgroundCommandAppendReceipt) {
         let failure = match receipt {
             BackgroundCommandAppendReceipt::Accepted | BackgroundCommandAppendReceipt::NotRequired => None,
-            BackgroundCommandAppendReceipt::Failed(error) => Some((true, error)),
+            BackgroundCommandAppendReceipt::Failed(error) => Some((AppendFailureKind::Failed, error)),
         };
         self.settle(failure);
     }
 
     pub(in crate::unified_exec) fn record_unknown(&self, reason: String) {
-        self.settle(Some((false, reason)));
+        self.settle(Some((AppendFailureKind::Unknown, reason)));
     }
 
-    pub(super) fn settle(&self, failure: Option<(bool, String)>) {
+    pub(super) fn settle(&self, failure: Option<(AppendFailureKind, String)>) {
         let Some(owners) = self.owners.upgrade() else {
             return;
         };
@@ -103,7 +105,7 @@ impl BackgroundTerminalAppend {
         if self.settled.is_cancelled() {
             return;
         }
-        if let Some((was_observed, error)) = failure {
+        if let Some((kind, error)) = failure {
             let process_id = self.process_id;
             let incarnation = self.incarnation;
             let phase = match self.owner {
@@ -111,14 +113,17 @@ impl BackgroundTerminalAppend {
                 TerminalAppendOwner::AbandonedStartup => "startup command rollout custody",
                 TerminalAppendOwner::ShutdownCorrection => "shutdown correction append",
             };
-            let outcome = if was_observed { "failed" } else { "is unknown" };
+            let outcome = match kind {
+                AppendFailureKind::Failed => "failed",
+                AppendFailureKind::Unknown => "is unknown",
+            };
             let message = format!("process {process_id} ({incarnation}) {phase} {outcome}: {error}");
             // Keep one example per owner and failure class for the shutdown
             // result. Log each abandoned startup's exact failure separately.
             let first = !retained.iter().any(|entry| matches!(
                 entry,
-                PendingProcessOwner::BackgroundAppendFailure { owner, was_observed: previous, .. }
-                    if *owner == self.owner && *previous == was_observed
+                PendingProcessOwner::BackgroundAppendFailure { owner, kind: previous, .. }
+                    if *owner == self.owner && *previous == kind
             ));
             if first || self.owner == TerminalAppendOwner::AbandonedStartup {
                 tracing::warn!(target: "codex_core::unified_exec::process_manager", %message);
@@ -126,7 +131,7 @@ impl BackgroundTerminalAppend {
             if first {
                 retained.push(PendingProcessOwner::BackgroundAppendFailure {
                     owner: self.owner,
-                    was_observed,
+                    kind,
                     message,
                 });
             }
@@ -419,6 +424,23 @@ pub(super) async fn cleanup_pending_process_registration(
     Ok(())
 }
 
+impl ProcessEntry {
+    async fn finish_cleanup_accounting(&self) {
+        if let Some(session) = self.session.upgrade() {
+            session
+                .services
+                .command_execution
+                .finish_running_process_with_execution_id(
+                    self.process_id,
+                    self.command_execution_id,
+                    &self.parent_tool_execution_id,
+                    self.process.exit_code(),
+                )
+                .await;
+        }
+    }
+}
+
 impl UnifiedExecProcessManager {
     pub(in crate::unified_exec) fn track_shutdown_correction(
         &self, process_id: u32, incarnation: Uuid,
@@ -645,18 +667,7 @@ impl UnifiedExecProcessManager {
             // Do not release the process ID or hide the entry from another
             // abort drain before the exact command's ledger has been settled.
             for entry in &entries {
-                if let Some(session) = entry.session.upgrade() {
-                    session
-                        .services
-                        .command_execution
-                        .finish_running_process_with_execution_id(
-                            entry.process_id,
-                            entry.command_execution_id,
-                            &entry.parent_tool_execution_id,
-                            entry.process.exit_code(),
-                        )
-                        .await;
-                }
+                entry.finish_cleanup_accounting().await;
             }
 
             let removed_entries = {
@@ -746,18 +757,7 @@ impl UnifiedExecProcessManager {
             entry
         };
 
-        if let Some(session) = entry.session.upgrade() {
-            session
-                .services
-                .command_execution
-                .finish_running_process_with_execution_id(
-                    entry.process_id,
-                    entry.command_execution_id,
-                    &entry.parent_tool_execution_id,
-                    entry.process.exit_code(),
-                )
-                .await;
-        }
+        entry.finish_cleanup_accounting().await;
         true
     }
 }

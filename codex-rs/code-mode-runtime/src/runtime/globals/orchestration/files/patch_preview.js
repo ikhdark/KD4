@@ -1,5 +1,9 @@
 const previewLimitMessage = "preview exceeds 8 Mi UTF-16 units";
 function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey, originals}, planBuilder) {
+  const checkOriginal = (text, hash, path) => {
+    if (!text.isWellFormed() || snapshotBytes(text) !== hash)
+      throw new Error("stale original: " + path + "; reconcile the guarded revision before preview");
+  };
   // As in native counted replacements, locate every site in one original, even if a replacement contains another term.
   const previewReplacements = (before, edits) => {
     if (!Array.isArray(before) || !before.length || before.length > 32 ||
@@ -14,8 +18,10 @@ function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey
       if (!key || !patchPath(path) || files.has(path) || endpoints.has(key) || r.git_source || r.module_resolution ||
           !patchHash(r.source_sha256) || !hasOriginalUtf8(r, r.source_sha256))
         throw new TypeError("expected distinct live original UTF-8 files");
+      const hash = r.source_sha256;
+      checkOriginal(original, hash, path);
       endpoints.add(key);
-      files.set(path, { original, key, hash: r.source_sha256, sites: [] });
+      files.set(path, { original, key, hash, sites: [] });
     }
     let remainingSites = 100000, remainingChars = 8 * 1024 * 1024;
     const replace = Array.from(edits, (item, index) => {
@@ -38,10 +44,16 @@ function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey
       let found = 0;
       for (let at = original.indexOf(from); at >= 0; at = original.indexOf(from, at + from.length)) {
         if (--remainingSites < 0) throw new RangeError("too many replacement sites");
-        sites.push({ at, end: at + from.length, to });
+        sites.push({ at, end: at + from.length, index });
         ++found;
       }
-      if (found !== count) throw new Error("literal count mismatch in " + path + ": expected " + count + ", found " + found);
+      if (found !== count) {
+        // These sites are still in tuple order; report only this edit's matches.
+        const first = sites.length - found;
+        const offsets = sites.slice(first, first + 8).map(site => site.at);
+        throw new Error(where + "literal count mismatch: expected " + count + ", found " + found +
+          (found ? "; original UTF-16 offsets: " + offsets.join(", ") + (found > offsets.length ? ", ..." : "") : ""));
+      }
       return [path, file.hash, from, to, count];
     });
     const guard = [];
@@ -53,9 +65,12 @@ function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey
     if (guard.length + replace.length > patchLimit) throw new RangeError("too many edits and guards");
     const expected = Array.from(files, ([path, { original, hash, key, sites }]) => {
       const parts = [];
-      let offset = 0;
-      for (const { at, end, to } of sites.sort((a, b) => a.at - b.at)) {
-        if (at < offset) throw new Error("overlapping replacements: " + path);
+      let offset = 0, previous;
+      for (const { at, end, index } of sites.sort((a, b) => a.at - b.at)) {
+        if (at < offset) throw new Error("overlapping replacements: " + path +
+          " edits[" + previous + "] and edits[" + index + "] at original UTF-16 offset " + at);
+        previous = index;
+        const to = replace[index][3];
         remainingChars -= at - offset + to.length;
         if (remainingChars < 0) throw new RangeError(previewLimitMessage);
         parts.push(original.slice(offset, at), to);
@@ -77,24 +92,53 @@ function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey
   Object.defineProperty(globalThis, "preview_patch_plan", {
     value: async function preview_patch_plan(plan, before) {
       const {draft} = await planBuilder.prepare(plan, true);
-      if (before === undefined) {
-        const sources = new Map(["guard","remove","replace","update"].flatMap(kind =>
-          draft[kind].slice().reverse().map(([path, hash]) => [path, hash])));
-        const creates = new Set(draft.add.map(([path]) => path));
-        before = Array.from(originals.values(), v => v.row).filter(row =>
-          creates.has(row.path) || (sources.has(row.path) &&
-            sources.get(row.path) === row.value?.initial?.source_sha256));
-      }
+      // The first guard binds the disk revision; a range chain checks its
+      // own intermediate revisions. Keep draft spellings for publication.
+      const sources = new Map();
+      for (const kind of ["guard","remove","replace","update"])
+        for (const [path, hash] of draft[kind])
+          if (!sources.has(path)) sources.set(path, hash);
+      const pathKey = path => publishedPathKey(path) ?? path.replaceAll("\\", "/");
+      const cached = before === undefined;
+      const aliases = new Map(Array.from(sources, ([path, hash]) => [pathKey(path), hash]));
+      const creates = new Set(draft.add.map(([path]) => pathKey(path)));
       const rows = new Map(), endpoints = new Set(), kinds = new Map();
-      for (const row of before) {
-        if (rows.has(row.path)) throw new Error("ambiguous original: " + row.path);
-        rows.set(row.path, row);
+      const originalsByPath = new Map();
+      for (const row of cached ? Array.from(originals.values(), v => v.row) : before) {
+        const initial = row.value?.initial;
+        const keys = new Set([pathKey(row.path)]);
+        // A staged fresh literal uses the resolved checksum path even when
+        // read_files was called relatively. Readbacks can prove the reverse.
+        if (row.file_complete && row.value?.file_complete && !initial?.git_source &&
+            !initial?.module_resolution && initial?.snapshot_original_utf8 === true) {
+          const absolute = publishedPathKey(initial.path);
+          if (absolute) keys.add(absolute);
+          const relative = snapshotRelativePath(row);
+          if (relative) keys.add(pathKey(relative));
+        }
+        for (const key of keys) {
+          if (cached && !creates.has(key) && aliases.get(key) !== initial?.source_sha256) continue;
+          originalsByPath.set(key, originalsByPath.has(key) ? null : row);
+        }
       }
+      // Validate every tuple here. Each renderer hashes the actual text it
+      // consumes once per source, so only guards and removals need a check here.
       const claim = (kind, path, hash) => {
+        // Join review readbacks for preview only. Never rewrite the plan,
+        // infer a base directory, or substitute a hash for the caller's guard.
+        if (!rows.has(path)) {
+          const original = originalsByPath.get(pathKey(path));
+          if (original === null) throw new Error("ambiguous original: " + path);
+          if (original) rows.set(path, original.path === path ? original : {...original, path});
+        }
         const row = rows.get(path), initial = row?.value?.initial;
-        if (kind !== "add" && (!initial || initial.git_source || initial.module_resolution ||
-            initial.source_sha256 !== hash || snapshotBytes(full_read_text(row)) !== hash))
-          throw new Error("missing or stale original: " + path);
+        if (kind !== "add") {
+          if (!initial || initial.git_source || initial.module_resolution)
+            throw new Error("missing live original: " + path + "; pass the complete read_files row for this path");
+          if (initial.source_sha256 !== hash || sources.get(path) !== hash)
+            throw new Error("stale original: " + path + "; reconcile the guarded revision before preview");
+          if (kind === "guard" || kind === "remove") checkOriginal(full_read_text(row), hash, path);
+        }
         if (!kinds.has(path)) {
           const key = (initial?.path ?? path).replaceAll("\\", "/").toLowerCase();
           if (endpoints.has(key)) throw new Error("aliased endpoint: " + path);
@@ -130,6 +174,7 @@ function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey
       }
       for (const [path, source_sha256] of draft.remove) expected.push({path, source_sha256, text:null});
       const files = expected.map(({path, source_sha256, text}) => {
+        if (source_sha256 !== sources.get(path)) throw new Error("stale original: " + path);
         const preview_sha256 = text === null ? null : snapshotBytes(text);
         if (text !== null && (!text.isWellFormed() || !preview_sha256)) throw new Error("invalid or oversized preview: " + path);
         return {path, kind:kinds.get(path), before_sha256:source_sha256 ?? null, preview_sha256};

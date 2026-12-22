@@ -14,6 +14,18 @@ export type TurnSteerParams = { threadId: string,
  */
 clientUserMessageId?: string | null,
 /**
+ * Select a queued entry instead of directly steering. Requires the
+ * matching expectedRevision and a peer advertising supportsQueuedSteer.
+ * The stored input and additionalContext are authoritative. Supply the
+ * entry's clientUserMessageId (null for an unkeyed entry); success
+ * consumes the entry without a separate delete.
+ */
+queuedSubmissionId?: string | null,
+/**
+ * Revision of the selected queued submission. Not valid for direct steering.
+ */
+expectedRevision?: number | null,
+/**
  * New steering requires nonempty input.
  */
 input: Array<SubmittedUserInput>,
@@ -36,4 +48,4 @@ additionalContext?: { [key in string]: AdditionalContextEntry } | null,
  * A retry with a retained acceptance receipt can return that turn's ID
  * even if it is no longer active.
  */
-expectedTurnId: string, } & { input: [SubmittedUserInput, ...SubmittedUserInput[]], toolOutput?: null };
+expectedTurnId: string, } & { input: [SubmittedUserInput, ...SubmittedUserInput[]], toolOutput?: null } & ({ queuedSubmissionId?: null, expectedRevision?: null } | { queuedSubmissionId: string, expectedRevision: number });

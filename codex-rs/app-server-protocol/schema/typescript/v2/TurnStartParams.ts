@@ -78,4 +78,4 @@ outputSchema?: { [key in string]: JsonValue } | null,
  * Defaults to false. Does not waive required work or completion hooks,
  * and is ignored when an output schema applies. Later accepted input revokes it.
  */
-allowNoProse?: boolean | null, } & { toolOutput?: null, disabledPluginIds?: [] | null, collaborationMode?: { mode: "default", settings: { model?: string | null, reasoning_effort?: ReasoningEffort | null } } | null };
+allowNoProse?: boolean | null, } & { toolOutput?: null, disabledPluginIds?: [] | null, collaborationMode?: { mode: "default", settings: { model?: string | null, reasoning_effort?: ReasoningEffort | null } } | null } & { sandbox?: "danger-full-access" | null, sandboxPolicy?: {"type":"dangerFullAccess"} | null, approvalsReviewer?: "user" | null };

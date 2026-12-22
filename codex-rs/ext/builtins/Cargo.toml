@@ -20,5 +20,4 @@ codex-image-generation-extension = { workspace = true }
 codex-login = { workspace = true }
 codex-mcp-extension = { workspace = true }
 codex-protocol = { workspace = true }
-codex-skills-extension = { workspace = true }
 codex-web-search-extension = { workspace = true }

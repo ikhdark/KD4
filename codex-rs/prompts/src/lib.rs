@@ -1,20 +1,9 @@
 mod apply_patch;
 mod compact;
 mod permissions_instructions;
-mod review;
 
 pub use apply_patch::APPLY_PATCH_EAGER_INSTRUCTIONS;
 pub use apply_patch::APPLY_PATCH_TOOL_INSTRUCTIONS;
 pub use compact::COMPACT_TASK_STATE_MAX_TOKENS;
 pub use permissions_instructions::ApprovalPromptContext;
 pub use permissions_instructions::PermissionsInstructions;
-pub use review::exit::IncompleteReviewStatus;
-pub use review::exit::render_review_exit_incomplete;
-pub use review::exit::render_review_exit_interrupted;
-pub use review::exit::render_review_exit_success;
-pub use review::instructions::REVIEW_PROMPT;
-pub use review::instructions::review_base_instructions;
-pub use review::ResolvedReviewRequest;
-pub use review::resolve_review_request;
-pub use review::review_prompt;
-pub use review::user_facing_hint;

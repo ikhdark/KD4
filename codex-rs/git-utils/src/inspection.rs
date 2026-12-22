@@ -20,7 +20,7 @@ use crate::historical::disabled_filter_config;
 use crate::historical::read_git;
 use crate::historical::read_git_command;
 use crate::historical::read_git_command_with;
-use crate::historical::relative_git_path;
+use crate::historical::relative_git_paths;
 use crate::historical::resolve_read_revision;
 use crate::historical::spawn_git_read;
 use crate::historical::strip_git_line_ending;
@@ -35,6 +35,7 @@ use diff_output::covers_file;
 use diff_output::parse_diff;
 use diff_output::project_after_renames;
 use diff_output::unmatched_paths;
+pub use literal_history::LiteralDirection;
 
 const CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_WARNING_BYTES: usize = 2 * 1024;
@@ -49,12 +50,55 @@ pub enum DiffComparison {
     Revisions,
 }
 
+impl DiffComparison {
+    pub const ALL: [Self; 3] = [Self::Staged, Self::Unstaged, Self::Revisions];
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffEndpointKind {
+    CommitTree,
+    EmptyTree,
+    Index,
+    WorkingTree,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchEncoding {
+    Utf8,
+    Hex,
+}
+
+impl PatchEncoding {
+    pub const ALL: [Self; 2] = [Self::Utf8, Self::Hex];
+}
+
 #[derive(Serialize)]
 pub struct DiffEndpoint {
-    pub kind: &'static str,
+    pub kind: DiffEndpointKind,
     pub revision: Option<String>,
     pub commit_oid: Option<String>,
     pub tree_oid: Option<String>,
+}
+
+// Classify only the Git raw codes that change record layout. Preserve the
+// full code (including similarity or unknown suffixes) on the public item.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiffStatus {
+    RenameOrCopy,
+    TypeChange,
+    Other,
+}
+
+impl DiffStatus {
+    pub(crate) fn parse(raw: &str) -> Self {
+        match raw {
+            "T" => Self::TypeChange,
+            value if value.starts_with(['R', 'C']) => Self::RenameOrCopy,
+            _ => Self::Other,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -93,7 +137,7 @@ pub struct DiffInspection {
     pub deletions: u64,
     pub binary_files: usize,
     pub patch: String,
-    pub patch_encoding: &'static str,
+    pub patch_encoding: PatchEncoding,
     /// Unknown when the optional metadata-only capture does not ask Git for a patch.
     pub total_patch_bytes: Option<usize>,
     pub returned_patch_bytes: usize,
@@ -161,7 +205,7 @@ fn endpoint(
         return Err("Git did not return one tree identity".into());
     }
     Ok(DiffEndpoint {
-        kind: "commit_tree",
+        kind: DiffEndpointKind::CommitTree,
         revision: Some(revision),
         commit_oid: Some(commit_oid),
         tree_oid: Some(tree_oid),
@@ -208,7 +252,7 @@ fn sole_merge_base(
     }
 }
 
-fn live_endpoint(kind: &'static str) -> DiffEndpoint {
+fn live_endpoint(kind: DiffEndpointKind) -> DiffEndpoint {
     DiffEndpoint {
         kind,
         revision: None,
@@ -246,10 +290,7 @@ fn capture_diff(
     {
         return Err("diff limits: patch 0..131072 bytes, files 1..1000, at most 64 paths".into());
     }
-    let paths = paths
-        .iter()
-        .map(|path| relative_git_path(path))
-        .collect::<Result<Vec<_>, _>>()?;
+    let paths = relative_git_paths(&paths)?;
     if select_after_renames && (comparison != DiffComparison::Revisions || paths.is_empty()) {
         return Err("post-rename path selection requires revisions and one or more paths".into());
     }
@@ -274,7 +315,7 @@ fn capture_diff(
                 return Err("base/head are only valid for revisions comparisons".into());
             }
             if comparison == DiffComparison::Unstaged {
-                (live_endpoint("index"), live_endpoint("working_tree"))
+                (live_endpoint(DiffEndpointKind::Index), live_endpoint(DiffEndpointKind::WorkingTree))
             } else {
                 // Do not confuse a broken/missing HEAD object with an unborn branch.
                 let head_ref = read_git_command(
@@ -287,7 +328,7 @@ fn capture_diff(
                     let oid = String::from_utf8(head_ref.stdout).map_err(|_| "invalid HEAD")?;
                     (
                         endpoint(root, oid.trim().to_string(), control)?,
-                        live_endpoint("index"),
+                        live_endpoint(DiffEndpointKind::Index),
                     )
                 } else {
                     let branch = read_git(
@@ -315,12 +356,12 @@ fn capture_diff(
                     .to_string();
                     (
                         DiffEndpoint {
-                            kind: "empty_tree",
+                            kind: DiffEndpointKind::EmptyTree,
                             revision: None,
                             commit_oid: None,
                             tree_oid: Some(tree),
                         },
-                        live_endpoint("index"),
+                        live_endpoint(DiffEndpointKind::Index),
                     )
                 }
             }

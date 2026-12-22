@@ -168,6 +168,21 @@ fn open_disk_file(path: &Path, not_disk: impl FnOnce() -> io::Error) -> io::Resu
 /// Opens a regular file without following a reparse point in any component.
 /// Parents remain pinned until the final no-delete-sharing handle opens.
 pub fn open_regular_file_no_follow(path: &Path) -> io::Result<File> {
+    open_no_follow(path, |_| Ok(())).map(|(file, _)| file)
+}
+
+/// Acquire patch admission from the pinned parent, never by resolving
+/// an untrusted path before the reparse checks.
+pub fn open_guarded_file_no_follow(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
+    open_no_follow(path, |directory| {
+        crate::patch_capture::guard_read_for_resolved_parent(&resolved_file_path(directory)?)
+    })
+}
+
+fn open_no_follow<G>(
+    path: &Path,
+    guard: impl FnOnce(&File) -> io::Result<G>,
+) -> io::Result<(File, std::fs::Metadata)> {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Foundation::GENERIC_READ;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
@@ -189,6 +204,7 @@ pub fn open_regular_file_no_follow(path: &Path) -> io::Result<File> {
     let directory = parents
         .last()
         .ok_or_else(crate::directory_guard::missing_guarded_root)?;
+    let _guard = guard(directory)?;
     let file = crate::directory_guard::open_pinned_existing(
         directory,
         name,
@@ -203,7 +219,7 @@ pub fn open_regular_file_no_follow(path: &Path) -> io::Result<File> {
             "regular file read refuses a reparse point",
         ));
     }
-    Ok(file)
+    Ok((file, metadata))
 }
 
 fn open_confined_file_impl(

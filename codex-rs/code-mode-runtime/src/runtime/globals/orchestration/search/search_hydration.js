@@ -38,7 +38,7 @@ function createSearchHydrator({hydrationHits, enclosing, context_lines, read, en
         let source = entry.source = await read({ path: entry.path, selectors: windows });
         if (windows.length < selectors.length && source.complete !== true &&
             (source.continuation != null || source.results?.some(row =>
-              row.status === "selector_too_large" || row.status === "aggregate_omitted"))) {
+              selectorOmitted(row.status)))) {
           // The incomplete union cannot establish the requested coverage.
           // Retain it on drift or a failed split; don't combine snapshots.
           const split = await read({ path: entry.path, selectors });
@@ -61,7 +61,7 @@ function createSearchHydrator({hydrationHits, enclosing, context_lines, read, en
             const hit = selectors[binding.selector_index];
             const range = binding.resolved_selectors?.[0];
             if (hit?.kind !== "enclosing" || range?.kind !== "bytes" ||
-                !source.results?.some(row => row.status === "ok" && row.complete === true &&
+                !source.results?.some(row => selectorComplete(row) &&
                   typeof row.text === "string" && row.canonical_range?.start <= range.start &&
                   row.canonical_range.end >= range.end)) continue;
             if (binding.parse_complete !== true || binding.syntax_error === true) {
@@ -91,7 +91,7 @@ function createSearchHydrator({hydrationHits, enclosing, context_lines, read, en
             selectionComplete = errors.length === contextOnly.length &&
               !source.selector_errors_omitted && !source.selector_bindings_omitted &&
               !source.continuation && source.results?.every(row =>
-                row.complete === true && row.status === "ok" && typeof row.text === "string") &&
+                row.complete === true && row.status === SelectorStatus.Ok && typeof row.text === "string") &&
               selectors.every(request => request.kind === "enclosing" ||
                 source.results.some(({ selector }) => selector.kind === "lines" &&
                   selector.start <= request.start && selector.end >= Math.min(request.end, source.total_lines)));
@@ -102,13 +102,13 @@ function createSearchHydrator({hydrationHits, enclosing, context_lines, read, en
         }
         if (!selectionComplete) reasons.push("selection_incomplete");
         truncated ||= source.continuation != null || source.results?.some(row =>
-          ["selector_too_large", "aggregate_omitted"].includes(row.status) ||
+          selectorOmitted(row.status) ||
           row.continuation != null) === true;
         // rg and read_file observe mutable files at different instants.
         // Bind only exact hit bytes at their original UTF-8 offsets to
         // this hash; never stamp the rg previews with an unverified hash.
         const ranges = (source.results ?? []).filter(row =>
-          row.status === "ok" && typeof row.text === "string" && row.canonical_range
+          row.status === SelectorStatus.Ok && typeof row.text === "string" && row.canonical_range
         ).map(row => ({ ...row.canonical_range, bytes: encoder.encode(row.text) }));
         let verified = 0;
         for (const hit of hits) {

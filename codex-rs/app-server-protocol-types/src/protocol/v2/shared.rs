@@ -13,36 +13,40 @@ use serde::de::Visitor;
 use std::fmt;
 use ts_rs::TS;
 
-// Macro to declare a camelCased API v2 enum mirroring a core enum which
-// tends to use either snake_case or kebab-case.
+// Mirror a unit enum while preserving each API's wire names and trait surface.
+// Output-only projections must not imply a supported reverse conversion.
 macro_rules! v2_enum_from_core {
     (
-        rename_all = $rename_all:literal;
-        $(export_to = $export_to:literal;)?
+        project;
         $(#[$enum_meta:meta])*
         pub enum $Name:ident from $Src:path {
             $( $(#[$variant_meta:meta])* $Variant:ident ),+ $(,)?
         }
     ) => {
-        #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
         $(#[$enum_meta])*
-        #[serde(rename_all = $rename_all)]
-        #[ts(rename_all = $rename_all)]
-        $(#[ts(export_to = $export_to)])?
         pub enum $Name {
             $( $(#[$variant_meta])* $Variant ),+
-        }
-
-        impl $Name {
-            pub fn to_core(self) -> $Src {
-                match self { $( $Name::$Variant => <$Src>::$Variant ),+ }
-            }
         }
 
         impl From<$Src> for $Name {
             fn from(value: $Src) -> Self {
                 match value { $( <$Src>::$Variant => $Name::$Variant ),+ }
             }
+        }
+    };
+    (
+        rename_all = $rename_all:literal;
+        $(export_to = $export_to:literal;)?
+        $(#[$enum_meta:meta])*
+        pub enum $Name:ident from $Src:path { $($variants:tt)* }
+    ) => {
+        v2_enum_from_core! {
+            mirror;
+            $(#[$enum_meta])*
+            #[serde(rename_all = $rename_all)]
+            #[ts(rename_all = $rename_all)]
+            $(#[ts(export_to = $export_to)])?
+            pub enum $Name from $Src { $($variants)* }
         }
 
         impl From<$Name> for $Src {
@@ -52,17 +56,17 @@ macro_rules! v2_enum_from_core {
         }
     };
     (
+        mirror;
         $(#[$enum_meta:meta])*
         pub enum $Name:ident from $Src:path {
             $( $(#[$variant_meta:meta])* $Variant:ident ),+ $(,)?
         }
     ) => {
-        #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
-        $(#[$enum_meta])*
-        #[serde(rename_all = "camelCase")]
-        #[ts(export_to = "v2/")]
-        pub enum $Name {
-            $( $(#[$variant_meta])* $Variant ),+
+        v2_enum_from_core! {
+            project;
+            #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+            $(#[$enum_meta])*
+            pub enum $Name from $Src { $( $(#[$variant_meta])* $Variant ),+ }
         }
 
         impl $Name {
@@ -70,11 +74,17 @@ macro_rules! v2_enum_from_core {
                 match self { $( $Name::$Variant => <$Src>::$Variant ),+ }
             }
         }
-
-        impl From<$Src> for $Name {
-            fn from(value: $Src) -> Self {
-                match value { $( <$Src>::$Variant => $Name::$Variant ),+ }
-            }
+    };
+    (
+        $(#[$enum_meta:meta])*
+        pub enum $Name:ident from $Src:path { $($variants:tt)* }
+    ) => {
+        v2_enum_from_core! {
+            mirror;
+            $(#[$enum_meta])*
+            #[serde(rename_all = "camelCase")]
+            #[ts(export_to = "v2/")]
+            pub enum $Name from $Src { $($variants)* }
         }
     };
 }
@@ -98,12 +108,15 @@ pub struct PtyTerminalSize {
     pub cols: u16,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub enum NonSteerableTurnKind {
-    Review,
-    Compact,
+v2_enum_from_core! {
+    project;
+    #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+    #[serde(rename_all = "camelCase")]
+    #[ts(export_to = "v2/")]
+    pub enum NonSteerableTurnKind from CoreNonSteerableTurnKind {
+        Review,
+        Compact,
+    }
 }
 
 /// This translation layer make sure that we expose codex error code in camel case.
@@ -147,7 +160,7 @@ pub enum CodexErrorInfo {
         http_status_code: Option<u16>,
     },
     /// Returned when `turn/start` or `turn/steer` is submitted while the current active turn
-    /// cannot accept same-turn steering, for example `/review` or manual `/compact`.
+    /// cannot accept same-turn steering, for example manual `/compact`.
     ActiveTurnNotSteerable {
         #[serde(rename = "turnKind")]
         #[ts(rename = "turnKind")]
@@ -262,14 +275,6 @@ impl From<CoreCodexErrorInfo> for CodexErrorInfo {
     }
 }
 
-impl From<CoreNonSteerableTurnKind> for NonSteerableTurnKind {
-    fn from(value: CoreNonSteerableTurnKind) -> Self {
-        match value {
-            CoreNonSteerableTurnKind::Review => Self::Review,
-            CoreNonSteerableTurnKind::Compact => Self::Compact,
-        }
-    }
-}
 /// Approval reviewer reported to API clients. This build supports user review only.
 #[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
@@ -295,8 +300,6 @@ pub enum AskForApproval {
         sandbox_approval: bool,
         rules: bool,
         #[serde(default)]
-        skill_approval: bool,
-        #[serde(default)]
         request_permissions: bool,
         mcp_elicitations: bool,
     },
@@ -311,13 +314,11 @@ impl AskForApproval {
             AskForApproval::Granular {
                 sandbox_approval,
                 rules,
-                skill_approval,
                 request_permissions,
                 mcp_elicitations,
             } => CoreAskForApproval::Granular(CoreGranularApprovalConfig {
                 sandbox_approval,
                 rules,
-                skill_approval,
                 request_permissions,
                 mcp_elicitations,
             }),
@@ -334,7 +335,6 @@ impl From<CoreAskForApproval> for AskForApproval {
             CoreAskForApproval::Granular(granular_config) => AskForApproval::Granular {
                 sandbox_approval: granular_config.sandbox_approval,
                 rules: granular_config.rules,
-                skill_approval: granular_config.skill_approval,
                 request_permissions: granular_config.request_permissions,
                 mcp_elicitations: granular_config.mcp_elicitations,
             },
@@ -343,22 +343,15 @@ impl From<CoreAskForApproval> for AskForApproval {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "kebab-case")]
-#[ts(rename_all = "kebab-case", export_to = "v2/")]
-pub enum SandboxMode {
-    ReadOnly,
-    WorkspaceWrite,
-    DangerFullAccess,
-}
-
-impl From<CoreSandboxMode> for SandboxMode {
-    fn from(value: CoreSandboxMode) -> Self {
-        match value {
-            CoreSandboxMode::ReadOnly => SandboxMode::ReadOnly,
-            CoreSandboxMode::WorkspaceWrite => SandboxMode::WorkspaceWrite,
-            CoreSandboxMode::DangerFullAccess => SandboxMode::DangerFullAccess,
-        }
+v2_enum_from_core! {
+    project;
+    #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+    #[serde(rename_all = "kebab-case")]
+    #[ts(rename_all = "kebab-case", export_to = "v2/")]
+    pub enum SandboxMode from CoreSandboxMode {
+        ReadOnly,
+        WorkspaceWrite,
+        DangerFullAccess,
     }
 }
 

@@ -22,7 +22,7 @@ use super::super::EventFacts;
 use super::super::Lane;
 use super::super::LaneTarget;
 use super::super::MAX_BYTES;
-use super::super::PreparedRow;
+use super::super::GapReason;
 use super::super::Receipt;
 use super::super::TERMINAL_SUFFIX;
 use super::super::journal_directory;
@@ -118,22 +118,10 @@ fn write_terminal_lane(
                 let facts = EventFacts::new(
                     kind, [&pending.thread, &pending.turn, &pending.operation], &data, &[],
                 );
-                let written = PreparedRow::new(&facts).and_then(|row| {
-                    lane.write(row, pending.sequence, &pending.receipt, &target, &[])
-                });
-                // If a start cannot be retained, the writer cannot advance to
-                // its finish. No retry or later row can bridge a file failure.
-                if written.is_none() {
-                    if !lane.stopped {
-                        let _ = lane.write_handoff_gap(
-                            pending.receipt.at_ns, "row_serialization_failed", &target,
-                        );
-                    }
-                    return None;
-                }
+                lane.write_async_row(&facts, pending.sequence, &pending.receipt, &target)?;
             }
             AsyncRead::Loss(first_dropped_at_ns) => {
-                return lane.write_handoff_gap(first_dropped_at_ns, "terminal_handoff_loss", &target);
+                return lane.write_handoff_gap(first_dropped_at_ns, GapReason::TerminalHandoffLoss, &target);
             }
             AsyncRead::Closed => return None,
         }
@@ -144,6 +132,23 @@ pub enum CoreTerminalOutcome {
     Success,
     Failed,
     Cancelled(TurnAbortReason),
+}
+
+impl CoreTerminalOutcome {
+    pub const fn execution_label(&self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::Cancelled(_) => "cancelled",
+        }
+    }
+
+    pub const fn review_label(&self) -> &'static str {
+        match self {
+            Self::Success => "completed",
+            Self::Failed | Self::Cancelled(_) => self.execution_label(),
+        }
+    }
 }
 
 pub fn record_core_terminal(scope: &str, turn: &str, outcome: CoreTerminalOutcome, persist: bool) {
@@ -235,7 +240,9 @@ impl TerminalSpanKind {
 }
 
 enum TerminalEnd {
-    OwnerOutcome(&'static str),
+    Acknowledged(TerminalPhase),
+    Error,
+    Abandoned,
     RolloutSynced {
         materialized: bool,
         pending_items: usize,
@@ -246,7 +253,9 @@ enum TerminalEnd {
 impl TerminalEnd {
     fn into_parts(self) -> (&'static str, Value) {
         match self {
-            Self::OwnerOutcome(outcome) => (outcome, Value::Null),
+            Self::Acknowledged(phase) => (phase.kinds_and_ack().2, Value::Null),
+            Self::Error => ("error", Value::Null),
+            Self::Abandoned => ("abandoned", Value::Null),
             Self::RolloutSynced {
                 materialized,
                 pending_items,
@@ -292,16 +301,18 @@ enum TerminalObservation {
 impl TerminalObservation {
     fn into_parts(self, at_ns: u64) -> (&'static str, Value) {
         match self {
-            Self::Core { outcome, persist } => (
-                "core_terminal",
-                match outcome {
-                    CoreTerminalOutcome::Success => json!({"outcome":"success", "persist":persist}),
-                    CoreTerminalOutcome::Failed => json!({"outcome":"failed", "persist":persist}),
-                    CoreTerminalOutcome::Cancelled(reason) => {
-                        json!({"outcome":"cancelled", "reason":reason, "persist":persist})
+            Self::Core { outcome, persist } => {
+                let label = outcome.execution_label();
+                let data = match outcome {
+                    CoreTerminalOutcome::Success | CoreTerminalOutcome::Failed => {
+                        json!({"outcome":label, "persist":persist})
                     }
-                },
-            ),
+                    CoreTerminalOutcome::Cancelled(reason) => {
+                        json!({"outcome":label, "reason":reason, "persist":persist})
+                    }
+                };
+                ("core_terminal", data)
+            }
             Self::AgentJoined(join) => ("agent_joined", json!(join)),
             Self::Start { kind, file_at_ns } => {
                 file_at_ns.store(at_ns, Ordering::Relaxed);
@@ -343,12 +354,11 @@ impl TerminalSpan {
     }
 
     pub fn finish(mut self, acknowledged: bool) {
-        let outcome = if acknowledged {
-            self.phase.kinds_and_ack().2
+        self.span.close(if acknowledged {
+            TerminalEnd::Acknowledged(self.phase)
         } else {
-            "error"
-        };
-        self.span.close(TerminalEnd::OwnerOutcome(outcome));
+            TerminalEnd::Error
+        });
     }
 
     /// Observe the actual recorder barrier. This does not prepare or wait for the lane.
@@ -360,7 +370,7 @@ impl TerminalSpan {
 
 impl DurableRolloutSpan {
     pub fn fail(mut self) {
-        self.0.close(TerminalEnd::OwnerOutcome("error"));
+        self.0.close(TerminalEnd::Error);
     }
 
     pub fn finish(
@@ -417,6 +427,6 @@ impl QueuedTerminalSpan {
 
 impl Drop for QueuedTerminalSpan {
     fn drop(&mut self) {
-        self.close(TerminalEnd::OwnerOutcome("abandoned"));
+        self.close(TerminalEnd::Abandoned);
     }
 }

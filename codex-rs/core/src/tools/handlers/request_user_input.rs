@@ -7,8 +7,10 @@ use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::checksum_file::FileChecksum;
 use crate::tools::handlers::checksum_file::checksum_source;
+use crate::tools::handlers::checksum_file::is_sha256_hex;
 use crate::tools::handlers::deserialize_argument_value;
 use crate::tools::handlers::parse_function_argument_value;
+use codex_tools::builtin_specs::ArtifactHandoffStatus;
 use codex_tools::builtin_specs::REQUEST_USER_INPUT_TOOL_NAME;
 use codex_tools::builtin_specs::create_request_user_input_tool;
 use codex_tools::builtin_specs::normalize_request_user_input_args;
@@ -157,11 +159,11 @@ impl RequestUserInputHandler {
         let (response, decision_id) = match response {
             UserInputOutcome::Response(response, decision_id) => (response, decision_id),
             UserInputOutcome::Dismissed => {
-                let receipt = serde_json::json!({"status": "dismissed"});
+                let receipt = serde_json::json!({"status": ArtifactHandoffStatus::Dismissed});
                 let content = serde_json::json!({
                     "answers": {},
                     "interrupted": false,
-                    "disposition": "skipped",
+                    "disposition": RequestUserInputDisposition::Skipped,
                 });
                 return Ok(input_output(content, None, Some(receipt)));
             }
@@ -206,16 +208,16 @@ impl RequestUserInputHandler {
                 if let Some(verified) = verified.filter(|current| same_artifacts(&offered, current)) {
                     let artifact = &verified[index];
                     let receipt = serde_json::json!({
-                        "status":"selected",
+                        "status":ArtifactHandoffStatus::Selected,
                         "path":artifact.path,
                         "sha256":artifact.sha256,
                         "size":artifact.bytes_hashed,
                     });
                     return Ok(input_output(content, decision_id, Some(receipt)));
                 }
-                content["artifact_handoff"] = serde_json::json!({"status":"artifact_state_changed"});
+                content["artifact_handoff"] = serde_json::json!({"status":ArtifactHandoffStatus::ArtifactStateChanged});
             } else {
-                content["artifact_handoff"] = serde_json::json!({"status":"no_structured_selection"});
+                content["artifact_handoff"] = serde_json::json!({"status":ArtifactHandoffStatus::NoStructuredSelection});
             }
         }
         Ok(input_output(content, decision_id, None))
@@ -298,8 +300,7 @@ fn parse_tool_args(
             .map_err(|_| handoff_error("expected exactly two path and SHA-256 bindings"))?;
         if !artifacts.iter().all(|artifact| {
             std::path::Path::new(&artifact.path).is_absolute()
-                && artifact.sha256.len() == 64
-                && artifact.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && is_sha256_hex(&artifact.sha256)
         }) {
             return Err(handoff_error("expected two absolute paths and 64-hex SHA-256 values"));
         }

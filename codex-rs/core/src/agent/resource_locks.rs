@@ -145,9 +145,28 @@ struct AgentLockWait {
     last_observed_holder: AgentResourceLock,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AgentLockStatus {
+    Acquired,
+    Busy,
+    ShuttingDown,
+    OrderViolation,
+    TimedOut,
+    Cancelled,
+    Released,
+    NotFound,
+    NotOwner,
+    StaleToken,
+    Listed,
+    RecoveryBlocked,
+    HolderActive,
+    Recovered,
+}
+
 #[derive(Serialize)]
 pub(crate) struct AgentLockResult {
-    pub(crate) status: &'static str,
+    status: AgentLockStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     lock: Option<AgentResourceLock>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -160,7 +179,7 @@ pub(crate) struct AgentLockResult {
 
 impl AgentLockResult {
     fn new(
-        status: &'static str,
+        status: AgentLockStatus,
         lock: Option<AgentResourceLock>,
         reason: Option<&'static str>,
     ) -> Self {
@@ -175,14 +194,14 @@ impl AgentLockResult {
 
     fn timed_out(holder: Option<AgentResourceLock>) -> Self {
         Self::new(
-            "timed_out",
+            AgentLockStatus::TimedOut,
             holder,
             Some("the lock-wait deadline elapsed; the waiter was removed and no ownership was granted. Retry in a later call; do not busy-loop"),
         )
     }
 
     fn cancelled() -> Self {
-        Self::new("cancelled", None, Some("acquisition was cancelled"))
+        Self::new(AgentLockStatus::Cancelled, None, Some("acquisition was cancelled"))
     }
 
     fn with_wait(mut self, started: Option<tokio::time::Instant>, holder: Option<AgentResourceLock>) -> Self {
@@ -243,7 +262,7 @@ impl AgentResourceLocks {
                         registration.as_ref().map(|current| current.id),
                     )
                 };
-                let next = if result.status == "busy" {
+                let next = if result.status == AgentLockStatus::Busy {
                     let id = Uuid::now_v7();
                     let (sender, receiver) = oneshot::channel();
                     state
@@ -327,7 +346,7 @@ impl AgentResourceLocks {
         }
         if session.shutting_down.load(Ordering::Acquire) {
             return AgentLockResult::new(
-                "shutting_down",
+                AgentLockStatus::ShuttingDown,
                 None,
                 Some("draining agents cannot acquire locks"),
             );
@@ -339,7 +358,7 @@ impl AgentResourceLocks {
             // Idempotent, not reference-counted: one matching release suffices.
             let info = held.info.clone();
             state.wake_runtime(&resource, &runtime);
-            return AgentLockResult::new("acquired", Some(info), None);
+            return AgentLockResult::new(AgentLockStatus::Acquired, Some(info), None);
         }
         // A pending wait is this runtime's next ordered acquisition. Until it
         // returns, only the same resource (its retry or an idempotent duplicate)
@@ -349,7 +368,7 @@ impl AgentResourceLocks {
         })
         {
             return AgentLockResult::new(
-                "order_violation",
+                AgentLockStatus::OrderViolation,
                 None,
                 Some(
                     "this runtime has a pending wait:true acquisition; no other acquisition can commit until it returns",
@@ -361,7 +380,7 @@ impl AgentResourceLocks {
             .any(|held| held.runtime.ptr_eq(&runtime) && held.info.resource >= resource)
         {
             return AgentLockResult::new(
-                "order_violation",
+                AgentLockStatus::OrderViolation,
                 None,
                 Some(
                     "acquire new resources in strictly increasing case-sensitive UTF-8 order; release held locks before retrying a lower resource",
@@ -370,7 +389,7 @@ impl AgentResourceLocks {
         }
         if let Some(held) = locks.get(&resource) {
             return AgentLockResult::new(
-                "busy",
+                AgentLockStatus::Busy,
                 Some(held.info.clone()),
                 Some(
                     "no acquisition was queued; retry acquire with wait:true for a targeted release wakeup. Do not busy-loop or hold resources needed by the owner; finish blocked only if no viable release route exists",
@@ -390,7 +409,7 @@ impl AgentResourceLocks {
             },
         );
         state.wake_runtime(&resource, &runtime);
-        AgentLockResult::new("acquired", Some(info), None)
+        AgentLockResult::new(AgentLockStatus::Acquired, Some(info), None)
     }
 
     pub(crate) fn release(
@@ -401,18 +420,18 @@ impl AgentResourceLocks {
     ) -> AgentLockResult {
         let mut state = self.lock();
         let Some(held) = state.locks.get(resource) else {
-            return AgentLockResult::new("not_found", None, None);
+            return AgentLockResult::new(AgentLockStatus::NotFound, None, None);
         };
         if held.info.owner != session.thread_id || !held.runtime.ptr_eq(&Arc::downgrade(session)) {
             return AgentLockResult::new(
-                "not_owner",
+                AgentLockStatus::NotOwner,
                 Some(held.info.clone()),
                 Some("only the acquiring runtime may release this lock"),
             );
         }
         if held.info.token != token {
             return AgentLockResult::new(
-                "stale_token",
+                AgentLockStatus::StaleToken,
                 Some(held.info.clone()),
                 Some("the acquisition token does not match the current lock"),
             );
@@ -421,12 +440,12 @@ impl AgentResourceLocks {
         // Owner, runtime, token and deletion share the same critical section.
         state.locks.remove(resource);
         state.notify_next(resource);
-        AgentLockResult::new("released", Some(info), None)
+        AgentLockResult::new(AgentLockStatus::Released, Some(info), None)
     }
 
     pub(crate) fn list(&self) -> AgentLockResult {
         AgentLockResult {
-            status: "listed",
+            status: AgentLockStatus::Listed,
             lock: None,
             locks: self
                 .lock()
@@ -443,11 +462,11 @@ impl AgentResourceLocks {
         let held = {
             let state = self.lock();
             let Some(held) = state.locks.get(resource) else {
-                return AgentLockResult::new("not_found", None, None);
+                return AgentLockResult::new(AgentLockStatus::NotFound, None, None);
             };
             if held.info.token != token {
                 return AgentLockResult::new(
-                    "stale_token",
+                    AgentLockStatus::StaleToken,
                     Some(held.info.clone()),
                     Some("ownership has changed; inspect the current lock"),
                 );
@@ -458,7 +477,7 @@ impl AgentResourceLocks {
         // mutex. Missing runtimes and terminal status labels are not drain proof.
         let Some(session) = held.runtime.upgrade() else {
             return AgentLockResult::new(
-                "recovery_blocked",
+                AgentLockStatus::RecoveryBlocked,
                 Some(held.info),
                 Some(
                     "holder runtime is unavailable without a confirmed drain receipt; retain the lock",
@@ -467,7 +486,7 @@ impl AgentResourceLocks {
         };
         if !session.shutting_down.load(Ordering::Acquire) {
             return AgentLockResult::new(
-                "holder_active",
+                AgentLockStatus::HolderActive,
                 Some(held.info),
                 Some(
                     "holder has not shut down; an idle, interrupted, completed or errored turn is not agent termination",
@@ -481,7 +500,7 @@ impl AgentResourceLocks {
             .clone();
         if !matches!(retirement, Some(Ok(()))) {
             return AgentLockResult::new(
-                "recovery_blocked",
+                AgentLockStatus::RecoveryBlocked,
                 Some(held.info),
                 Some(
                     "shutdown/drain is unconfirmed or failed; accepted producers or persistence may still be active; retain the lock until lifecycle cleanup completes",
@@ -490,16 +509,16 @@ impl AgentResourceLocks {
         }
         let mut state = self.lock();
         match state.locks.get(resource) {
-            None => AgentLockResult::new("not_found", None, None),
+            None => AgentLockResult::new(AgentLockStatus::NotFound, None, None),
             Some(current)
                 if current.info.token == token && current.runtime.ptr_eq(&held.runtime) =>
             {
                 state.locks.remove(resource);
                 state.notify_next(resource);
-                AgentLockResult::new("recovered", Some(held.info), None)
+                AgentLockResult::new(AgentLockStatus::Recovered, Some(held.info), None)
             }
             Some(current) => AgentLockResult::new(
-                "stale_token",
+                AgentLockStatus::StaleToken,
                 Some(current.info.clone()),
                 Some("ownership changed while checking drain proof; no lock was removed"),
             ),

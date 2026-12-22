@@ -3,6 +3,7 @@ use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
+use codex_utils_output_truncation::OutputOutcome;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -33,7 +34,8 @@ pub use telemetry::telemetry_preview_text_parts;
 use telemetry::telemetry_preview_joined_parts;
 
 /// Typed result state used by model-output projection.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ToolOutputOutcome {
     Success,
     Failure,
@@ -41,6 +43,33 @@ pub enum ToolOutputOutcome {
     /// Execution is still live and can be resumed by the host.
     Yielded,
     Skipped,
+}
+
+impl ToolOutputOutcome {
+    pub const fn from_success(success: bool) -> Self {
+        if success { Self::Success } else { Self::Failure }
+    }
+
+    /// Live executions use the success budget, not a terminal success verdict.
+    pub const fn for_output_limit(self) -> OutputOutcome {
+        match self {
+            Self::Success | Self::Yielded => OutputOutcome::Success,
+            Self::Failure => OutputOutcome::Failure,
+            Self::TimedOut => OutputOutcome::TimedOut,
+            Self::Skipped => OutputOutcome::Skipped,
+        }
+    }
+
+    /// The projection envelope uses "timeout"; durable logging uses "timed_out".
+    pub const fn projection_label(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::TimedOut => "timeout",
+            Self::Yielded => "yielded",
+            Self::Skipped => "skipped",
+        }
+    }
 }
 
 /// Why a tool result could not exercise the requested capability.
@@ -79,11 +108,7 @@ impl ToolOutputOutcomeContext {
 }
 
 /// Producer-supplied diagnostic classification used by model-output projection.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ToolOutputDiagnosticClass {
-    Normal,
-    HighSignal,
-}
+pub use codex_utils_output_truncation::OutputDiagnosticClass as ToolOutputDiagnosticClass;
 
 /// Producer-owned category for a structured model-projection fragment.
 ///
@@ -192,11 +217,7 @@ pub trait ToolOutput: Send {
     fn success_for_logging(&self) -> bool;
 
     fn outcome_for_logging(&self) -> ToolOutputOutcome {
-        if self.success_for_logging() {
-            ToolOutputOutcome::Success
-        } else {
-            ToolOutputOutcome::Failure
-        }
+        ToolOutputOutcome::from_success(self.success_for_logging())
     }
 
     fn outcome_context(&self) -> ToolOutputOutcomeContext {
@@ -486,11 +507,7 @@ impl ToolOutputProjectionMetadata {
             Arc::clone(&serialized),
         ));
         Self {
-            outcome: if result.success() {
-                ToolOutputOutcome::Success
-            } else {
-                ToolOutputOutcome::Failure
-            },
+            outcome: ToolOutputOutcome::from_success(result.success()),
             diagnostic_class: if result.is_error == Some(true) {
                 ToolOutputDiagnosticClass::HighSignal
             } else {

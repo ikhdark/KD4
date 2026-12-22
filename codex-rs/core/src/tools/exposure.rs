@@ -8,28 +8,12 @@ pub(crate) enum AgentSurfaceStage {
     TypedAdministration,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum GoalSurfaceState {
-    Disabled,
-    Inactive,
-    Active,
-}
-
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub(crate) struct DirectMcpToolEntrypoint {
-    pub(crate) server_name: String,
-    pub(crate) tool_name: String,
-}
-
 /// Coarse inputs that can change which schemas are model-visible.
 ///
 /// Runtime authorization and fine-grained subsystem state deliberately do not belong here.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct ToolExposureIdentity {
-    pub(crate) selected_skill_direct_mcp_entrypoints: Vec<DirectMcpToolEntrypoint>,
     pub(crate) agent_surface_stage: AgentSurfaceStage,
-    pub(crate) goal_surface_state: GoalSurfaceState,
     pub(crate) extension_tool_surface_revision: u64,
     pub(crate) mcp_tool_catalog_revision: u64,
     pub(crate) mcp_resources_available: bool,
@@ -81,9 +65,7 @@ impl Default for ToolExposureIdentity {
     fn default() -> Self {
         // Callers without session state retain the historical surface.
         Self {
-            selected_skill_direct_mcp_entrypoints: Vec::new(),
             agent_surface_stage: AgentSurfaceStage::TypedAdministration,
-            goal_surface_state: GoalSurfaceState::Active,
             extension_tool_surface_revision: 0,
             mcp_tool_catalog_revision: 0,
             mcp_resources_available: true,

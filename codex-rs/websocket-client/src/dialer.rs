@@ -13,6 +13,7 @@ use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyRoute;
 use codex_http_client::TransportIntervalObservation;
 use codex_http_client::TransportIntervalObserver;
+use codex_http_client::TransportIntervalOutcome;
 use codex_http_client::build_rustls_client_config_with_custom_ca;
 use codex_http_client::current_transport_interval_observer;
 use rustls::ClientConfig;
@@ -95,16 +96,7 @@ async fn connect_route(
         .map(|(observer, _)| (observer, std::time::Instant::now()));
     let stream = if let Some(stream) = warm_key.as_ref().and_then(take_warm_stream) {
         if let Some((observer, started_at)) = warm_acquire {
-            observer(TransportIntervalObservation {
-                phase: "websocket_warm_transport_acquire",
-                started_at,
-                completed_at: std::time::Instant::now(),
-                wire_bytes: None,
-                provenance: "websocket_warm_stream_pool",
-                connection_id: None,
-                connection_scoped: true,
-                outcome: "success",
-            });
+            DialPhase::WarmAcquire.report(observer, started_at, TransportIntervalOutcome::Success);
         }
         stream
     } else {
@@ -134,8 +126,7 @@ async fn connect_route(
     let refill = warm_key.map(|key| (key, request.uri().clone()));
     let (stream, response) = observe_dial_interval(
         observer.as_ref(),
-        "websocket_upgrade",
-        "websocket_http_upgrade",
+        DialPhase::Upgrade,
         async {
             timeout_at(deadline, client_async_with_config(request, stream, Some(config)))
                 .await
@@ -184,8 +175,7 @@ async fn connect_routed_stream(
         let server_name = proxy_server_name(host)?;
         let stream = observe_dial_interval(
             observer,
-            "tls_handshake",
-            "websocket_destination_tls",
+            DialPhase::DestinationTls,
             TlsConnector::from(Arc::clone(tls_config)).connect(server_name, stream),
         )
         .await
@@ -271,24 +261,21 @@ async fn connect_route_transport(
                 let server_name = proxy_server_name(&proxy.config.host)?;
                 let stream = observe_dial_interval(
                     observer,
-                    "tls_handshake",
-                    "websocket_proxy_tls",
+                    DialPhase::ProxyTls,
                     TlsConnector::from(proxy_tls_config()?).connect(server_name, stream),
                 )
                 .await
                 .map_err(WebSocketError::Io)?;
                 Box::new(observe_dial_interval(
                     observer,
-                    "proxy_connect",
-                    "websocket_proxy_tunnel",
+                    DialPhase::ProxyTunnel,
                     connect_via_proxy(stream, &proxy.config, host, port),
                 )
                 .await?)
             } else {
                 Box::new(observe_dial_interval(
                     observer,
-                    "proxy_connect",
-                    "websocket_proxy_tunnel",
+                    DialPhase::ProxyTunnel,
                     connect_tcp_via_proxy_with(stream, &proxy.config, host, port, || {
                         connect_tcp(proxy.config.authority(), tcp_nodelay, observer)
                     }),
@@ -373,45 +360,77 @@ fn host_port(host: &str, port: u16) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DialPhase {
+    WarmAcquire,
+    DnsLookup,
+    TcpConnect,
+    ProxyTls,
+    ProxyTunnel,
+    DestinationTls,
+    Upgrade,
+}
+
+impl DialPhase {
+    fn report(
+        self,
+        observer: &TransportIntervalObserver,
+        started_at: std::time::Instant,
+        outcome: TransportIntervalOutcome,
+    ) {
+        let (phase, provenance) = match self {
+            Self::WarmAcquire => (TransportIntervalObservation::WARM_WEBSOCKET_ACQUISITION, "websocket_warm_stream_pool"),
+            Self::DnsLookup => ("dns_lookup", "websocket_host_resolver"),
+            Self::TcpConnect => ("tcp_connect", "websocket_happy_eyeballs_dial"),
+            Self::ProxyTls => ("tls_handshake", "websocket_proxy_tls"),
+            Self::ProxyTunnel => ("proxy_connect", "websocket_proxy_tunnel"),
+            Self::DestinationTls => ("tls_handshake", "websocket_destination_tls"),
+            Self::Upgrade => ("websocket_upgrade", "websocket_http_upgrade"),
+        };
+        observer(TransportIntervalObservation {
+            phase,
+            started_at,
+            completed_at: std::time::Instant::now(),
+            wire_bytes: None,
+            provenance,
+            connection_id: None,
+            connection_scoped: true,
+            outcome: match outcome {
+                TransportIntervalOutcome::Unfinished => "abandoned",
+                TransportIntervalOutcome::Success => "success",
+                TransportIntervalOutcome::Failure => "failed",
+            },
+        });
+    }
+}
+
 async fn observe_dial_interval<T, E>(
     observer: Option<&TransportIntervalObserver>,
-    phase: &'static str,
-    provenance: &'static str,
+    phase: DialPhase,
     future: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
     struct DialInterval<'a> {
         observer: &'a TransportIntervalObserver,
-        phase: &'static str,
-        provenance: &'static str,
+        phase: DialPhase,
         started_at: std::time::Instant,
-        outcome: &'static str,
+        outcome: TransportIntervalOutcome,
     }
 
     impl Drop for DialInterval<'_> {
         fn drop(&mut self) {
-            (self.observer)(TransportIntervalObservation {
-                phase: self.phase,
-                started_at: self.started_at,
-                completed_at: std::time::Instant::now(),
-                wire_bytes: None,
-                provenance: self.provenance,
-                connection_id: None,
-                connection_scoped: true,
-                outcome: self.outcome,
-            });
+            self.phase.report(self.observer, self.started_at, self.outcome);
         }
     }
 
     let mut interval = observer.map(|observer| DialInterval {
         observer,
         phase,
-        provenance,
         started_at: std::time::Instant::now(),
-        outcome: "abandoned",
+        outcome: TransportIntervalOutcome::Unfinished,
     });
     let result = future.await;
     if let Some(interval) = &mut interval {
-        interval.outcome = if result.is_ok() { "success" } else { "failed" };
+        interval.outcome = TransportIntervalOutcome::from(&result);
     }
     result
 }

@@ -9,7 +9,7 @@
   };
   const complete = initial => initial?.complete === true &&
     Array.isArray(initial.results) && initial.results.length > 0 &&
-    initial.results.every(row => row.status === "ok" && row.complete === true);
+    initial.results.every(row => selectorComplete(row));
   const hasOwner = r => typeof r?.canonical_uri === "string" && typeof r.environment_id === "string";
   const sameOwner = (a, b) => hasOwner(a) && a.canonical_uri === b?.canonical_uri && a.environment_id === b.environment_id;
   // Native JSON selectors compare object fields by name, not insertion order.
@@ -57,7 +57,7 @@
       const { preview_lines, previous,
         detail = selectors !== undefined ? "ranges" : preview_lines !== undefined ? "preview" : "full",
       } = options;
-      if (typeof path !== "string" || !path || /^(?:context|skill):/.test(path))
+      if (typeof path !== "string" || !path || /^context:/.test(path))
         throw new TypeError("read_context requires a filesystem path");
       if (!["ranges", "preview", "full", "defer"].includes(detail))
         throw new TypeError("read_context detail must be ranges, preview, full or defer");
@@ -84,7 +84,7 @@
           full: true,
           ...(prior && { refresh_hashes: Object.fromEntries([[path, prior.source_sha256]]) }),
         });
-        if (row.status !== "fulfilled") throw row.reason;
+        if (row.status !== BatchStatus.Fulfilled) throw row.reason;
         const result = row.value;
         const receipt = { ...result, query, selection_complete: result.file_complete === true };
         if (!result.unchanged) return receipt;
@@ -113,7 +113,7 @@
         if (!complete(initial) || initial.retained_artifact_complete !== true ||
             typeof initial.artifact_id !== "string" || !initial.artifact_id ||
             !hash(sha256) || !Number.isSafeInteger(bytes) || bytes < 1)
-          fail("no complete native snapshot; use full or ranges", initial);
+          fail(fileReadFailure(initial, "no complete native snapshot", "; use full or ranges"), initial);
         return { artifact_id: initial.artifact_id, sha256, bytes };
       }
       return { query, initial, pages: [], selection_complete: complete(initial) };
@@ -143,7 +143,7 @@
       const selected = await select_output({ artifact_id, selectors }, {
         expected_sha256: sha256, expected_bytes: bytes,
       });
-      if (selected.initial.historical_authenticity !== "authenticated")
+      if (selected.initial.historical_authenticity !== Authenticity.Authenticated)
         fail("restoration did not return an authenticated snapshot", selected);
       return selected;
     },

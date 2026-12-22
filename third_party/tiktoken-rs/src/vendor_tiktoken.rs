@@ -607,7 +607,7 @@ impl CoreBPE {
                     end -= last.len_utf8();
                 }
             }
-            let piece = text[mat.start()..end].as_bytes();
+            let piece = &text.as_bytes()[mat.start()..end];
             // At this point the regex matched successfully. A complete byte
             // vocabulary cannot fail to encode the piece, and no token can
             // span more bytes than the longest ordinary token.

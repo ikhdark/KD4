@@ -25,4 +25,4 @@ threadSource?: ThreadSource | null,
 /**
  * Capability roots selected for this thread by the hosting platform.
  */
-selectedCapabilityRoots?: Array<SelectedCapabilityRoot> | null} & { ephemeral?: false | null, disabledPluginIds?: [] | null, /** @internal */ experimentalRawEvents?: boolean };
+selectedCapabilityRoots?: Array<SelectedCapabilityRoot> | null} & { ephemeral?: false | null, disabledPluginIds?: [] | null, /** @internal */ experimentalRawEvents?: boolean } & { sandbox?: "danger-full-access" | null, sandboxPolicy?: {"type":"dangerFullAccess"} | null, approvalsReviewer?: "user" | null };

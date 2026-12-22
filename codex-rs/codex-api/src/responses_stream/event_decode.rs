@@ -1,5 +1,6 @@
 //! Decode admitted wire events, including provider errors and retry advice.
 
+use super::FrameKind;
 use super::ResponsesEventError;
 use super::ResponsesStreamEvent;
 use super::decode_diagnostic;
@@ -217,17 +218,17 @@ pub(super) fn process_responses_event(
     completion_usage: Option<TokenUsage>,
     received_at: Instant,
 ) -> Result<Option<ResponseEvent>, ResponsesEventError> {
-    match event.kind.as_ref() {
-        "response.output_item.done" => {
-            let item = parse_required_response_item("response.output_item.done", event.item)?;
+    match event.kind {
+        FrameKind::ItemDone => {
+            let item = parse_required_response_item(FrameKind::ItemDone, event.item)?;
             return Ok(Some(ResponseEvent::OutputItemDone(item)));
         }
-        "response.output_text.delta" | "response.refusal.delta" => {
+        FrameKind::OutputTextDelta | FrameKind::RefusalDelta => {
             if let Some(delta) = event.delta {
                 return Ok(Some(ResponseEvent::OutputTextDelta(delta)));
             }
         }
-        "response.custom_tool_call_input.delta" | "response.function_call_arguments.delta" => {
+        FrameKind::CustomInputDelta | FrameKind::ArgumentsDelta => {
             if let (Some(delta), Some(item_id)) =
                 (event.delta, event.item_id.or_else(|| event.call_id.clone()))
             {
@@ -238,7 +239,7 @@ pub(super) fn process_responses_event(
                 }));
             }
         }
-        "response.reasoning_summary_text.delta" => {
+        FrameKind::SummaryTextDelta => {
             if let (Some(delta), Some(summary_index)) = (event.delta, event.summary_index) {
                 return Ok(Some(ResponseEvent::ReasoningSummaryDelta {
                     delta,
@@ -246,7 +247,7 @@ pub(super) fn process_responses_event(
                 }));
             }
         }
-        "response.reasoning_summary_text.done" => {
+        FrameKind::SummaryTextDone => {
             if let (Some(item_id), Some(text), Some(summary_index)) =
                 (event.item_id, event.text, event.summary_index)
             {
@@ -257,7 +258,7 @@ pub(super) fn process_responses_event(
                 }));
             }
         }
-        "response.reasoning_text.delta" => {
+        FrameKind::ReasoningTextDelta => {
             if let (Some(delta), Some(content_index)) = (event.delta, event.content_index) {
                 return Ok(Some(ResponseEvent::ReasoningContentDelta {
                     delta,
@@ -265,14 +266,14 @@ pub(super) fn process_responses_event(
                 }));
             }
         }
-        "response.created" => {
+        FrameKind::Created => {
             if let Some(response) = event.response {
                 let response_id = response.id.as_ref().and_then(Value::as_str)
                     .filter(|id| valid_receipt_identity(id)).map(str::to_owned);
                 return Ok(Some(ResponseEvent::Created { response_id }));
             }
         }
-        "response.failed" => {
+        FrameKind::Failed => {
             let envelope_advice = retry_after_from_json_headers(
                 event.response.as_ref().and_then(|response| response.headers.as_ref()),
                 received_at,
@@ -300,7 +301,7 @@ pub(super) fn process_responses_event(
                 token_usage,
             }));
         }
-        "response.incomplete" => {
+        FrameKind::Incomplete => {
             let response = event.response;
             let reason = response
                 .as_ref()
@@ -323,7 +324,7 @@ pub(super) fn process_responses_event(
                 }),
             )));
         }
-        "response.completed" => {
+        FrameKind::Completed => {
             let response = event.response.ok_or_else(|| {
                 ResponsesEventError::Api(ApiError::invalid_response(
                     "response.completed event missing response",
@@ -354,26 +355,28 @@ pub(super) fn process_responses_event(
                 end_turn,
             }));
         }
-        "response.output_item.added" => {
-            let item = parse_required_response_item("response.output_item.added", event.item)?;
+        FrameKind::ItemAdded => {
+            let item = parse_required_response_item(FrameKind::ItemAdded, event.item)?;
             return Ok(Some(ResponseEvent::OutputItemAdded(item)));
         }
-        "response.reasoning_summary_part.added" => {
+        FrameKind::SummaryPartAdded => {
             if let Some(summary_index) = event.summary_index {
                 return Ok(Some(ResponseEvent::ReasoningSummaryPartAdded {
                     summary_index,
                 }));
             }
         }
-        _ => trace!(target: super::TRACE_TARGET, "unhandled responses event: {}", event.kind),
+        _ => trace!(target: super::TRACE_TARGET, "unhandled responses event: {}", event.kind.diagnostic_name()),
     }
     Ok(None)
 }
 
 pub(super) fn parse_required_response_item(
-    event_kind: &str,
+    event_kind: FrameKind<'_>,
     item: Option<Value>,
 ) -> Result<ResponseItem, ResponsesEventError> {
+    let done = event_kind == FrameKind::ItemDone;
+    let event_kind = event_kind.as_str();
     let item = item.ok_or_else(|| {
         let message = format!("{event_kind} event missing item");
         debug!(target: super::TRACE_TARGET, "{message}");
@@ -382,7 +385,7 @@ pub(super) fn parse_required_response_item(
     // The event name is not sufficient authority to execute a tool. Check
     // explicit provider finality before deserialization can discard status
     // (notably for legacy FunctionCall). Omitted/null status remains compatible.
-    if event_kind == "response.output_item.done"
+    if done
         && matches!(
             item.get("type").and_then(Value::as_str),
             Some("function_call" | "custom_tool_call" | "tool_search_call")

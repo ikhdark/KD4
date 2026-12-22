@@ -41,10 +41,11 @@ impl TaskMetrics {
         if input.coordinator_zero_active_time > input.duration {
             return Err(MetricsError::InvalidCoordinatorZeroActiveTime);
         }
-        if input
+        let terminal = input.terminal;
+        if terminal
             .acceptance_first_pass_closed
-            .is_some_and(|closed| closed > input.acceptance_final_closed)
-            || input.acceptance_final_closed > input.acceptance_total
+            .is_some_and(|closed| closed > terminal.acceptance_final_closed)
+            || terminal.acceptance_final_closed > terminal.acceptance_total
         {
             return Err(MetricsError::InvalidAcceptanceClosure);
         }
@@ -74,21 +75,21 @@ impl TaskMetrics {
                 active_time.as_nanos(),
                 capacity_time.as_nanos(),
             ),
-            first_pass_acceptance_basis_points: input
+            first_pass_acceptance_basis_points: terminal
                 .acceptance_first_pass_closed
-                .map(|closed| ratio(u128::from(closed), u128::from(input.acceptance_total))),
+                .map(|closed| ratio(u128::from(closed), u128::from(terminal.acceptance_total))),
             final_acceptance_basis_points: ratio(
-                u128::from(input.acceptance_final_closed),
-                u128::from(input.acceptance_total),
+                u128::from(terminal.acceptance_final_closed),
+                u128::from(terminal.acceptance_total),
             ),
-            read_scope_overlap: input.read_scope_overlap,
-            conflicts: input.conflicts,
-            drift: input.drift,
-            review_gate_status: input.review_gate_status,
-            corrections: input.corrections,
-            waivers: input.waivers,
-            violations: input.violations,
-            final_outcome: input.final_outcome,
+            read_scope_overlap: terminal.read_scope_overlap,
+            conflicts: terminal.conflicts,
+            drift: terminal.drift,
+            review_gate_status: terminal.review_gate_status,
+            corrections: terminal.corrections,
+            waivers: terminal.waivers,
+            violations: terminal.violations,
+            final_outcome: terminal.final_outcome,
         })
     }
 
@@ -152,7 +153,7 @@ impl TaskMetrics {
         // timing or outcome series.
         for (kind_capability, usage) in self.usage_by_kind.iter().filter(|_| !usage_recording_gap) {
             let tags = [
-                (ASSIGNMENT_KIND_TAG, assignment_kind_label(kind_capability.assignment_kind)),
+                (ASSIGNMENT_KIND_TAG, kind_capability.assignment_kind.as_str()),
                 (CAPABILITY_TAG, kind_capability.capability.as_str()),
             ];
             // Report the provider-reported total and each class separately. A single
@@ -171,11 +172,7 @@ impl TaskMetrics {
                 session_telemetry.histogram(
                     token_usage_metric,
                     saturating_metric_value(value),
-                    &[
-                        (ASSIGNMENT_KIND_TAG, assignment_kind_label(kind_capability.assignment_kind)),
-                        (CAPABILITY_TAG, kind_capability.capability.as_str()),
-                        (TOKEN_CLASS_TAG, token_class),
-                    ],
+                    &[tags[0], tags[1], (TOKEN_CLASS_TAG, token_class)],
                 );
             }
             session_telemetry.histogram(
@@ -210,7 +207,7 @@ impl TaskMetrics {
             session_telemetry.counter(
                 TASK_REVIEW_GATE_METRIC,
                 1,
-                &[("status", review_gate_status_label(status))],
+                &[("status", status.as_str())],
             );
         }
         session_telemetry.histogram(TASK_CORRECTION_METRIC, i64::from(self.corrections), &[]);
@@ -231,7 +228,7 @@ impl TerminalTaskMetrics {
             TASK_TERMINAL_STATE_METRIC,
             1,
             &[
-                ("state", attempt_state_metric_label(self.state)),
+                ("state", self.state.as_str()),
                 (
                     "usage_scope",
                     if self.usage_recording_gap {
@@ -244,16 +241,6 @@ impl TerminalTaskMetrics {
                 ),
             ],
         );
-    }
-}
-
-const fn attempt_state_metric_label(state: AttemptState) -> &'static str {
-    match state {
-        AttemptState::Active => "active",
-        AttemptState::Completed => "completed",
-        AttemptState::NeedsMain => "needs_main",
-        AttemptState::Violated => "violated",
-        AttemptState::Abandoned => "abandoned",
     }
 }
 

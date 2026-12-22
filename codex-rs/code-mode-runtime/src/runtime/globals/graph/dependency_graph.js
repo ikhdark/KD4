@@ -4,6 +4,8 @@
 const observeGraph = globalThis.__codex_graph_observation;
 const monotonicNow = globalThis.__codex_monotonic_now;
 const originalResolveTool = globalThis.resolve_tool;
+const groupedWaitStatuses = Object.freeze(["completed", "timed_out", "deadline_exceeded", "cancelled"]);
+const GraphOutcome = Object.freeze({Success: "success", Failed: "failed", Interrupted: "interrupted"});
 delete globalThis.__codex_graph_observation;
 async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerObservation) {
     if (!Array.isArray(nodes) || nodes.length === 0 || nodes.length > 256) {
@@ -30,7 +32,7 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
     // A grouped wait owns observations, not command output or completion.
     const isGroupedProcessObservation = (value) =>
       (value?.mode === "all" || value?.mode === "any") &&
-      ["completed", "timed_out", "deadline_exceeded", "cancelled"].includes(value.status) &&
+      groupedWaitStatuses.includes(value.status) &&
       Number.isSafeInteger(value.elapsed_ms) && value.elapsed_ms >= 0 &&
       Array.isArray(value.outcomes) && value.outcomes.length > 0 &&
       value.outcomes.every((outcome) =>
@@ -40,7 +42,7 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
       receipt.success !== false && !commandNeedsDecision(receipt) && receipt.tool_failure == null &&
       receipt.session_id == null && receipt.status_only !== true && receipt.output_drained !== false &&
       !shutdownConfirmed(receipt) &&
-      (receipt.execution_state == null || receipt.execution_state === "exited") &&
+      (receipt.execution_state == null || receipt.execution_state === ExecutionState.Exited) &&
       (receipt.process_exited == null || receipt.process_exited === true) &&
       (receipt.completion_recovered !== true || receipt.success === true);
     const settledNonzero = (receipt) =>
@@ -49,11 +51,11 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
     // does not mean every member succeeded. Match the helpers' row shapes,
     // not arbitrary domain values that happen to have a status field.
     const isFailedBatchRow = (item) =>
-      (item?.status === "rejected" || item?.status === "skipped") &&
+      (item?.status === BatchStatus.Rejected || item?.status === BatchStatus.Skipped) &&
       Object.hasOwn(item, "reason") &&
-      ((item.status === "rejected" && typeof item.path === "string" && item.file_complete === false) ||
+      ((item.status === BatchStatus.Rejected && typeof item.path === "string" && item.file_complete === false) ||
         (Number.isSafeInteger(item.input_index) && item.input_index >= 0 &&
-          (item.status === "rejected" || Array.isArray(item.blocked_by))));
+          (item.status === BatchStatus.Rejected || Array.isArray(item.blocked_by))));
     // Display helpers return the original owner receipt when they cannot
     // project it faithfully. Classify that receipt, not the display shell.
     const resultReceipt = (result) => {
@@ -61,7 +63,7 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
           Object.keys(result).length === 2) return result.receipt;
       // A fulfilled collect_commands or run_recipe row reports settlement,
       // including expected nonzero exits, cancellation and compilation reuse.
-      if (result?.status === "fulfilled" && Number.isSafeInteger(result.input_index) &&
+      if (result?.status === BatchStatus.Fulfilled && Number.isSafeInteger(result.input_index) &&
           result.input_index >= 0 && result.success !== false && result.tool_failure == null) {
         const command = result.value?.command ?? result.value;
         if (command?.compilation_evidence_reused === true ||
@@ -92,8 +94,8 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
     // acquiring the source. The filename does not make it an optional input.
     const isReadSourceAbsent = (item) =>
       typeof item?.path === "string" && typeof item.environment_id === "string" &&
-      ((item.read_mode === "not_found" && item.file_complete === false && item.selection_status === "failed") ||
-        (item.status === "not_found" && item.exists === false));
+      ((item.read_mode === ReadMode.NotFound && item.file_complete === false && item.selection_status === SelectionStatus.Failed) ||
+        (item.status === PathStatus.NotFound && item.exists === false));
     const defaultRejection = (value) => {
       let reason = "postcondition failed";
       const accepted = resultItems(value).every((result) => {
@@ -426,7 +428,7 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
       const startedAt = startedRoots?.get(id);
       if (startedAt !== undefined) {
         startedRoots.delete(id);
-        if (results[id]?.status === "fulfilled")
+        if (results[id]?.status === BatchStatus.Fulfilled)
           completedService.set(id, monotonicNow() - startedAt);
       }
       --remaining;
@@ -497,9 +499,9 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
           reason = "postcondition failed";
         }
         if (reason !== undefined) {
-          results[id] = { status: "rejected", value, reason };
+          results[id] = { status: BatchStatus.Rejected, value, reason };
         } else {
-          results[id] = { status: "fulfilled", value };
+          results[id] = { status: BatchStatus.Fulfilled, value };
         }
       } catch (reason) {
         // Acceptance can fail after a successful, expensive effect. Keep its
@@ -507,12 +509,13 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
         // Preserve object identity for recovery scripts. The display serializer
         // projects bounded diagnostics without modifying the settled evidence.
         results[id] = produced
-          ? { status: "rejected", value, reason }
-          : { status: "rejected", reason };
+          ? { status: BatchStatus.Rejected, value, reason }
+          : { status: BatchStatus.Rejected, reason };
       } finally {
-        observeGraph?.("leave", observation, id, index, previousContext, results[id]?.status ?? "interrupted");
+        observeGraph?.("leave", observation, id, index, previousContext, results[id]?.status ?? GraphOutcome.Interrupted);
       }
     }
+    const blocked = dep => results[dep].status !== BatchStatus.Fulfilled;
     while (remaining) {
       let skipped = false;
       // Ready higher-ranked work must not be starved by refilling its resource
@@ -522,13 +525,11 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
         waitingWrites = new Map();
       for (const id of readyInPriorityOrder()) {
         const node = graph.get(id);
-        if (node.deps.some((dep) => results[dep].status !== "fulfilled")) {
+        if (node.deps.some(blocked)) {
           results[id] = {
-            status: "skipped",
+            status: BatchStatus.Skipped,
             reason: "dependency failed",
-            blocked_by: node.deps.filter(
-              (dep) => results[dep].status !== "fulfilled",
-            ),
+            blocked_by: node.deps.filter(blocked),
           };
           pending.delete(id);
           settled(id);
@@ -571,8 +572,8 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
         throw new Error("dependency graph cannot make progress; no nodes are running");
     }
     const ordered = Object.create(null);
-    observeGraph?.("finish", observation,
-      Object.values(results).every((result) => result.status === "fulfilled") ? "success" : "failed");
+    const succeeded = Object.values(results).every(result => result.status === BatchStatus.Fulfilled);
+    observeGraph?.("finish", observation, succeeded ? GraphOutcome.Success : GraphOutcome.Failed);
     for (const [id, node] of graph) {
       if (!selected.has(id)) continue;
       ordered[id] = results[id];
@@ -581,9 +582,7 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
       ordered[id].input_index = node.ordinal;
       if (node.step_id !== undefined) ordered[id].step_id = node.step_id;
     }
-    if (
-      Object.values(ordered).some((result) => result.status !== "fulfilled")
-    ) {
+    if (!succeeded) {
       const error = new Error(
         "dependency graph failed; all started nodes settled; no node was retried",
       );

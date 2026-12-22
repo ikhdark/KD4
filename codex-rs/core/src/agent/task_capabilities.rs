@@ -395,22 +395,10 @@ impl CapabilityRefusals {
         evidence: String,
     ) {
         assessment.verification_gaps.push(gap);
-        let disposition = assessment.task_disposition.get_or_insert_with(|| {
-            codex_protocol::protocol::TurnTaskDisposition {
-                schema_version: 1,
-                plan_revision: None,
-                input_revision: None,
-                mutation_revision: 0,
-                request_state: String::new(),
-                artifact_state: "semantic_acceptance_unverified".into(),
-                terminal_action: String::new(),
-                unmet_obligations: Vec::new(),
-                evidence_refs: Vec::new(),
-                authority: "host_capability_refusal; not independent task acceptance".into(),
-            }
-        });
-        disposition.request_state = "incomplete".into();
-        disposition.terminal_action = "handoff_with_gaps".into();
+        let disposition = crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
+            &mut assessment.task_disposition,
+            "host_capability_refusal; not independent task acceptance",
+        );
         if !disposition.evidence_refs.contains(&evidence) {
             disposition.evidence_refs.push(evidence);
         }

@@ -565,19 +565,12 @@ async fn drive_cell(
     initial_response_sent_tx: oneshot::Sender<()>,
     active_cell: ActiveCell,
 ) {
-    let mut initial_response_sent_tx = Some(initial_response_sent_tx);
     let initial_response = started.initial_response();
     tokio::pin!(initial_response);
-    let closed = loop {
+    let first_response = loop {
         tokio::select! {
             biased;
-            result = &mut initial_response => {
-                peer.initial_response(request_id, result.map(Into::into)).await;
-                if let Some(initial_response_sent_tx) = initial_response_sent_tx.take() {
-                    let _ = initial_response_sent_tx.send(());
-                }
-                break false;
-            }
+            result = &mut initial_response => break Some(result),
             message = messages_rx.recv() => match message {
                 Some(CellMessage::Delegate {
                     id,
@@ -586,7 +579,7 @@ async fn drive_cell(
                 }) => {
                     peer.send_delegate_if_pending(id, key.0.clone(), *request, dispatched_tx).await;
                 }
-                Some(CellMessage::Closed) | None => break true,
+                Some(CellMessage::Closed) | None => break None,
             },
             _ = peer.disconnected.cancelled() => {
                 peer.remove_cell_route(&key);
@@ -595,19 +588,23 @@ async fn drive_cell(
         }
     };
 
-    if closed {
-        let result = tokio::select! {
+    // Closure can arrive first. In either order acknowledge the initial
+    // response exactly once, after delivery and before reporting CellClosed.
+    let closed = first_response.is_none();
+    let result = match first_response {
+        Some(result) => result,
+        None => tokio::select! {
             result = &mut initial_response => result,
             _ = peer.disconnected.cancelled() => {
                 peer.remove_cell_route(&key);
                 return;
             }
-        };
-        peer.initial_response(request_id, result.map(Into::into)).await;
-        if let Some(initial_response_sent_tx) = initial_response_sent_tx.take() {
-            let _ = initial_response_sent_tx.send(());
-        }
-    } else {
+        },
+    };
+    peer.initial_response(request_id, result.map(Into::into)).await;
+    let _ = initial_response_sent_tx.send(());
+
+    if !closed {
         loop {
             tokio::select! {
                 message = messages_rx.recv() => match message {

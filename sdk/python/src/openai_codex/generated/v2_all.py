@@ -274,7 +274,6 @@ class Granular(BaseModel):
     request_permissions: bool | None = False
     rules: bool
     sandbox_approval: bool
-    skill_approval: bool | None = False
 
 
 class GranularAskForApproval(BaseModel):
@@ -298,19 +297,6 @@ class AuthMode(RootModel[Literal["chatgpt"]]):
 class AutoCompactTokenLimitScope(Enum):
     total = "total"
     body_after_prefix = "body_after_prefix"
-
-
-class BugCreateParams(BaseModel):
-    model_config = ConfigDict(
-        extra="forbid",
-        populate_by_name=True,
-    )
-    raw_text: Annotated[str, Field(alias="rawText")]
-    thread_id: Annotated[str, Field(alias="threadId")]
-
-
-class BugCreateStatus(RootModel[Literal["pending"]]):
-    root: Literal["pending"]
 
 
 class ByteRange(BaseModel):
@@ -1165,38 +1151,6 @@ class ExperimentalFeatureStage(Enum):
     stable = "stable"
     deprecated = "deprecated"
     removed = "removed"
-
-
-class FeedbackUploadParams(BaseModel):
-    model_config = ConfigDict(
-        extra="forbid",
-        populate_by_name=True,
-    )
-    classification: str
-    extra_log_files: Annotated[
-        list[str] | None,
-        Field(
-            alias="extraLogFiles",
-            description="Explicit file attachments, considered in order within the server's attachment-count and byte budgets, even when `includeLogs` is false.",
-        ),
-    ] = None
-    include_logs: Annotated[
-        bool | None,
-        Field(
-            alias="includeLogs",
-            description="Include automatically collected logs and diagnostics. Defaults to false. Explicit `extraLogFiles` are considered independently.",
-        ),
-    ] = None
-    reason: str | None = None
-    tags: dict[str, str] | None = None
-    thread_id: Annotated[str | None, Field(alias="threadId")] = None
-
-
-class FeedbackUploadResponse(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    thread_id: Annotated[str, Field(alias="threadId")]
 
 
 class FileSystemAccessMode(Enum):
@@ -3101,27 +3055,6 @@ class PluginShareUpdateDiscoverability(Enum):
     private = "PRIVATE"
 
 
-class PluginSkillReadParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    remote_marketplace_name: Annotated[str, Field(alias="remoteMarketplaceName", min_length=1)]
-    remote_plugin_id: Annotated[str, Field(alias="remotePluginId", min_length=1)]
-    skill_name: Annotated[str, Field(alias="skillName", min_length=1)]
-
-
-class PluginSkillReadResponse(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    contents: Annotated[
-        str | None,
-        Field(
-            description="Complete skill contents when available. This read is not pinned to a release."
-        ),
-    ] = None
-
-
 class LocalPluginSource(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -3909,117 +3842,6 @@ class CustomSessionSource(BaseModel):
     custom: str
 
 
-class SkillErrorInfo(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    message: str
-    path: str
-
-
-class SkillInterface(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    brand_color: Annotated[str | None, Field(alias="brandColor")] = None
-    default_prompt: Annotated[str | None, Field(alias="defaultPrompt")] = None
-    display_name: Annotated[str | None, Field(alias="displayName")] = None
-    icon_large: Annotated[AbsolutePathBuf | None, Field(alias="iconLarge")] = None
-    icon_small: Annotated[AbsolutePathBuf | None, Field(alias="iconSmall")] = None
-    short_description: Annotated[str | None, Field(alias="shortDescription")] = None
-
-
-class SkillScope(Enum):
-    user = "user"
-    repo = "repo"
-    system = "system"
-    admin = "admin"
-
-
-class SkillSummary(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    description: str
-    enabled: bool
-    interface: SkillInterface | None = None
-    name: str
-    path: AbsolutePathBuf | None = None
-    short_description: Annotated[str | None, Field(alias="shortDescription")] = None
-
-
-class SkillToolDependency(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    command: str | None = None
-    description: str | None = None
-    transport: str | None = None
-    type: str
-    url: str | None = None
-    value: str
-
-
-class SkillsChangedNotification(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-
-
-class SkillsConfigWriteParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    enabled: bool
-    name: Annotated[
-        str | None,
-        Field(
-            description="Name-based selector. Must not be blank after trimming; omit or set to null when selecting by path."
-        ),
-    ] = None
-    path: Annotated[
-        AbsolutePathBuf | None,
-        Field(description="Path-based selector. Omit or set to null when selecting by name."),
-    ] = None
-
-
-class SkillsConfigWriteResponse(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    effective_enabled: Annotated[bool, Field(alias="effectiveEnabled")]
-
-
-class SkillsExtraRootsSetParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    extra_roots: Annotated[list[AbsolutePathBuf], Field(alias="extraRoots")]
-
-
-class SkillsExtraRootsSetResponse(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-
-
-class SkillsListParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    cwds: Annotated[
-        list[str] | None,
-        Field(description="When empty, defaults to the current session working directory."),
-    ] = None
-    force_reload: Annotated[
-        bool | None,
-        Field(
-            alias="forceReload",
-            description="When true, bypass the skills cache and re-scan skills from disk.",
-        ),
-    ] = None
-
-
 class SortDirection(Enum):
     asc = "asc"
     desc = "desc"
@@ -4352,71 +4174,6 @@ class ThreadExtra(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
-
-
-class ThreadGoalClearParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    thread_id: Annotated[str, Field(alias="threadId", title="Threadid")]
-
-
-class ThreadGoalClearRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    id: RequestId
-    method: Annotated[Literal["thread/goal/clear"], Field(title="Thread/goal/clearRequestMethod")]
-    params: ThreadGoalClearParams
-
-
-class ThreadGoalClearResponse(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    cleared: Annotated[bool, Field(title="Cleared")]
-
-
-class ThreadGoalClearedNotification(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    thread_id: Annotated[str, Field(alias="threadId", title="Threadid")]
-
-
-class ThreadGoalClearedServerNotification(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    method: Annotated[
-        Literal["thread/goal/cleared"], Field(title="Thread/goal/clearedNotificationMethod")
-    ]
-    params: ThreadGoalClearedNotification
-
-
-class ThreadGoalGetParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    thread_id: Annotated[str, Field(alias="threadId", title="Threadid")]
-
-
-class ThreadGoalGetRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    id: RequestId
-    method: Annotated[Literal["thread/goal/get"], Field(title="Thread/goal/getRequestMethod")]
-    params: ThreadGoalGetParams
-
-
-class ThreadGoalStatus(Enum):
-    active = "active"
-    paused = "paused"
-    blocked = "blocked"
-    usage_limited = "usageLimited"
-    budget_limited = "budgetLimited"
-    complete = "complete"
 
 
 class ThreadId(RootModel[str]):
@@ -6476,15 +6233,6 @@ class LocalPathUserInput(BaseModel):
     type: Annotated[Literal["localPath"], Field(title="LocalPathUserInputType")]
 
 
-class SkillUserInput(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    name: str
-    path: str
-    type: Annotated[Literal["skill"], Field(title="SkillUserInputType")]
-
-
 class MentionUserInput(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -6500,7 +6248,6 @@ class UserInput(
         | ImageUserInput
         | LocalImageUserInput
         | LocalPathUserInput
-        | SkillUserInput
         | MentionUserInput
     ]
 ):
@@ -6509,7 +6256,6 @@ class UserInput(
         | ImageUserInput
         | LocalImageUserInput
         | LocalPathUserInput
-        | SkillUserInput
         | MentionUserInput
     )
 
@@ -6735,19 +6481,6 @@ class AppsReadResponse(BaseModel):
     )
     apps: list[ConnectorMetadata]
     missing_app_ids: Annotated[list[str], Field(alias="missingAppIds")]
-
-
-class BugCreateResponse(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    display_id: Annotated[str, Field(alias="displayId")]
-    durable_save_result: Annotated[bool, Field(alias="durableSaveResult")]
-    id: Annotated[int, Field(ge=-9223372036854775808, le=9223372036854775807)]
-    status: Annotated[
-        BugCreateStatus,
-        Field(description="Always `pending` when returned; persistence has committed already."),
-    ]
 
 
 class CancelLoginAccountResponse(BaseModel):
@@ -7207,38 +6940,6 @@ class ThreadItemsListRequest(BaseModel):
     params: ThreadItemsListParams
 
 
-class SkillsListRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    trace: Annotated[
-        W3cTraceContext | None,
-        Field(
-            description="Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
-        ),
-    ] = None
-    id: RequestId
-    method: Annotated[Literal["skills/list"], Field(title="Skills/listRequestMethod")]
-    params: SkillsListParams
-
-
-class SkillsExtraRootsSetRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    trace: Annotated[
-        W3cTraceContext | None,
-        Field(
-            description="Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
-        ),
-    ] = None
-    id: RequestId
-    method: Annotated[
-        Literal["skills/extraRoots/set"], Field(title="Skills/extraRoots/setRequestMethod")
-    ]
-    params: SkillsExtraRootsSetParams
-
-
 class HooksListRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -7344,21 +7045,6 @@ class PluginReadRequest(BaseModel):
     id: RequestId
     method: Annotated[Literal["plugin/read"], Field(title="Plugin/readRequestMethod")]
     params: PluginReadParams
-
-
-class PluginSkillReadRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    trace: Annotated[
-        W3cTraceContext | None,
-        Field(
-            description="Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
-        ),
-    ] = None
-    id: RequestId
-    method: Annotated[Literal["plugin/skill/read"], Field(title="Plugin/skill/readRequestMethod")]
-    params: PluginSkillReadParams
 
 
 class PluginShareListRequest(BaseModel):
@@ -7590,23 +7276,6 @@ class FsUnwatchRequest(BaseModel):
     params: FsUnwatchParams
 
 
-class SkillsConfigWriteRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    trace: Annotated[
-        W3cTraceContext | None,
-        Field(
-            description="Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
-        ),
-    ] = None
-    id: RequestId
-    method: Annotated[
-        Literal["skills/config/write"], Field(title="Skills/config/writeRequestMethod")
-    ]
-    params: SkillsConfigWriteParams
-
-
 class PluginInstallRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -7665,21 +7334,6 @@ class TurnInterruptRequest(BaseModel):
     id: RequestId
     method: Annotated[Literal["turn/interrupt"], Field(title="Turn/interruptRequestMethod")]
     params: TurnInterruptParams
-
-
-class BugCreateRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    trace: Annotated[
-        W3cTraceContext | None,
-        Field(
-            description="Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
-        ),
-    ] = None
-    id: RequestId
-    method: Annotated[Literal["bug/create"], Field(title="Bug/createRequestMethod")]
-    params: BugCreateParams
 
 
 class ModelListRequest(BaseModel):
@@ -7916,21 +7570,6 @@ class AccountSendAddCreditsNudgeEmailRequest(BaseModel):
         Field(title="Account/sendAddCreditsNudgeEmailRequestMethod"),
     ]
     params: SendAddCreditsNudgeEmailParams
-
-
-class FeedbackUploadRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    trace: Annotated[
-        W3cTraceContext | None,
-        Field(
-            description="Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
-        ),
-    ] = None
-    id: RequestId
-    method: Annotated[Literal["feedback/upload"], Field(title="Feedback/uploadRequestMethod")]
-    params: FeedbackUploadParams
 
 
 class CommandExecWriteRequest(BaseModel):
@@ -9783,14 +9422,6 @@ class ThreadClosedServerNotification(BaseModel):
     params: ThreadClosedNotification
 
 
-class SkillsChangedServerNotification(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    method: Annotated[Literal["skills/changed"], Field(title="Skills/changedNotificationMethod")]
-    params: SkillsChangedNotification
-
-
 class ThreadNameUpdatedServerNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -9957,49 +9588,6 @@ class FuzzyFileSearchSessionCompletedServerNotification(BaseModel):
     params: FuzzyFileSearchSessionCompletedNotification
 
 
-class SkillDependencies(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    tools: list[SkillToolDependency]
-
-
-class SkillMetadata(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    dependencies: SkillDependencies | None = None
-    description: str
-    enabled: bool
-    interface: SkillInterface | None = None
-    name: str
-    path: AbsolutePathBuf
-    scope: SkillScope
-    short_description: Annotated[
-        str | None,
-        Field(
-            alias="shortDescription",
-            description="Legacy short_description from SKILL.md. Prefer interface.short_description in agents/openai.yaml.",
-        ),
-    ] = None
-
-
-class SkillsListEntry(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    cwd: str
-    errors: list[SkillErrorInfo]
-    skills: list[SkillMetadata]
-
-
-class SkillsListResponse(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    data: list[SkillsListEntry]
-
-
 class ThreadSpawn(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -10113,79 +9701,6 @@ class ThreadForkParams(BaseModel):
             description="Optional client-supplied analytics source classification for this forked thread.",
         ),
     ] = None
-
-
-class ThreadGoal(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    created_at: Annotated[int, Field(alias="createdAt", title="Createdat")]
-    objective: Annotated[str, Field(title="Objective")]
-    status: ThreadGoalStatus
-    thread_id: Annotated[str, Field(alias="threadId", title="Threadid")]
-    time_used_seconds: Annotated[int, Field(alias="timeUsedSeconds", title="Timeusedseconds")]
-    token_budget: Annotated[int | None, Field(alias="tokenBudget", title="Tokenbudget")] = None
-    tokens_used: Annotated[int, Field(alias="tokensUsed", title="Tokensused")]
-    updated_at: Annotated[int, Field(alias="updatedAt", title="Updatedat")]
-
-
-class ThreadGoalGetResponse(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    goal: ThreadGoal | None = None
-
-
-class ThreadGoalSetParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    objective: Annotated[str | None, Field(title="Objective")] = None
-    replace: Annotated[
-        bool | None,
-        Field(
-            description="Replace the goal atomically, resetting usage and its identity. Requires an objective.",
-            title="Replace",
-        ),
-    ] = None
-    status: ThreadGoalStatus | None = None
-    thread_id: Annotated[str, Field(alias="threadId", title="Threadid")]
-    token_budget: Annotated[int | None, Field(alias="tokenBudget", title="Tokenbudget")] = None
-
-
-class ThreadGoalSetRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    id: RequestId
-    method: Annotated[Literal["thread/goal/set"], Field(title="Thread/goal/setRequestMethod")]
-    params: ThreadGoalSetParams
-
-
-class ThreadGoalSetResponse(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    goal: ThreadGoal
-
-
-class ThreadGoalUpdatedNotification(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    goal: ThreadGoal
-    thread_id: Annotated[str, Field(alias="threadId", title="Threadid")]
-    turn_id: Annotated[str | None, Field(alias="turnId", title="Turnid")] = None
-
-
-class ThreadGoalUpdatedServerNotification(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    method: Annotated[
-        Literal["thread/goal/updated"], Field(title="Thread/goal/updatedNotificationMethod")
-    ]
-    params: ThreadGoalUpdatedNotification
 
 
 class UserMessageThreadItem(BaseModel):
@@ -10454,7 +9969,7 @@ class ThreadQueueAddParams(BaseModel):
     input: Annotated[
         list[UserInput],
         Field(
-            description="Must contain usable input. Text and inline local-path content share a 1,048,576-character limit. The durable queue is limited to 100 entries and 16 MiB of serialized state, including any sealed local image data.",
+            description="Must contain usable input. Instructions are limited to 1,048,576 characters. Local-path attachments allow up to 32 MiB total, subject to locator and transport limits. The durable queue holds at most 100 entries and 16 MiB of serialized state, including sealed local images.",
             min_length=1,
         ),
     ]
@@ -11550,7 +11065,6 @@ class TurnTimingRequestTokenCategories(_WireDefaultModel):
     repository_context: Annotated[
         int | None, Field(alias="repositoryContext", ge=0, le=18446744073709551615)
     ] = 0
-    skills: Annotated[int | None, Field(ge=0, le=18446744073709551615)] = 0
     tool_output_serialized_bytes: Annotated[
         int | None,
         Field(
@@ -13284,7 +12798,6 @@ class PluginDetail(BaseModel):
     marketplace_path: Annotated[AbsolutePathBuf | None, Field(alias="marketplacePath")] = None
     mcp_servers: Annotated[list[str], Field(alias="mcpServers")]
     share_url: Annotated[str | None, Field(alias="shareUrl")] = None
-    skills: list[SkillSummary]
     summary: PluginSummary
 
 
@@ -13650,8 +13163,6 @@ class ClientRequest(
         | ThreadTurnsListRequest
         | ThreadItemsListRequest
         | ThreadInjectItemsRequest
-        | SkillsListRequest
-        | SkillsExtraRootsSetRequest
         | HooksListRequest
         | MarketplaceAddRequest
         | MarketplaceRemoveRequest
@@ -13659,7 +13170,6 @@ class ClientRequest(
         | PluginListRequest
         | PluginInstalledRequest
         | PluginReadRequest
-        | PluginSkillReadRequest
         | PluginShareSaveRequest
         | PluginShareUpdateTargetsRequest
         | PluginShareListRequest
@@ -13677,14 +13187,12 @@ class ClientRequest(
         | FsCopyRequest
         | FsWatchRequest
         | FsUnwatchRequest
-        | SkillsConfigWriteRequest
         | PluginInstallRequest
         | PluginUninstallRequest
         | TurnStartRequest
         | TurnStartCancelRequest
         | TurnSteerRequest
         | TurnInterruptRequest
-        | BugCreateRequest
         | ModelListRequest
         | ExperimentalFeatureListRequest
         | PermissionProfileListRequest
@@ -13701,7 +13209,6 @@ class ClientRequest(
         | AccountUsageReadRequest
         | AccountWorkspaceMessagesReadRequest
         | AccountSendAddCreditsNudgeEmailRequest
-        | FeedbackUploadRequest
         | CommandExecRequest
         | CommandExecWriteRequest
         | CommandExecTerminateRequest
@@ -13759,8 +13266,6 @@ class ClientRequest(
         | ThreadTurnsListRequest
         | ThreadItemsListRequest
         | ThreadInjectItemsRequest
-        | SkillsListRequest
-        | SkillsExtraRootsSetRequest
         | HooksListRequest
         | MarketplaceAddRequest
         | MarketplaceRemoveRequest
@@ -13768,7 +13273,6 @@ class ClientRequest(
         | PluginListRequest
         | PluginInstalledRequest
         | PluginReadRequest
-        | PluginSkillReadRequest
         | PluginShareSaveRequest
         | PluginShareUpdateTargetsRequest
         | PluginShareListRequest
@@ -13786,14 +13290,12 @@ class ClientRequest(
         | FsCopyRequest
         | FsWatchRequest
         | FsUnwatchRequest
-        | SkillsConfigWriteRequest
         | PluginInstallRequest
         | PluginUninstallRequest
         | TurnStartRequest
         | TurnStartCancelRequest
         | TurnSteerRequest
         | TurnInterruptRequest
-        | BugCreateRequest
         | ModelListRequest
         | ExperimentalFeatureListRequest
         | PermissionProfileListRequest
@@ -13810,7 +13312,6 @@ class ClientRequest(
         | AccountUsageReadRequest
         | AccountWorkspaceMessagesReadRequest
         | AccountSendAddCreditsNudgeEmailRequest
-        | FeedbackUploadRequest
         | CommandExecRequest
         | CommandExecWriteRequest
         | CommandExecTerminateRequest
@@ -14383,7 +13884,6 @@ class ServerNotification(
         | ThreadDeletedServerNotification
         | ThreadUnarchivedServerNotification
         | ThreadClosedServerNotification
-        | SkillsChangedServerNotification
         | ThreadNameUpdatedServerNotification
         | ProjectChangedServerNotification
         | ThreadProjectUpdatedServerNotification
@@ -14438,7 +13938,6 @@ class ServerNotification(
         | ThreadDeletedServerNotification
         | ThreadUnarchivedServerNotification
         | ThreadClosedServerNotification
-        | SkillsChangedServerNotification
         | ThreadNameUpdatedServerNotification
         | ProjectChangedServerNotification
         | ThreadProjectUpdatedServerNotification

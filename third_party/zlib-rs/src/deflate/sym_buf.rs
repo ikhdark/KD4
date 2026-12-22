@@ -73,6 +73,7 @@ impl<'a> SymBuf<'a> {
         }
     }
 
+    #[cfg(feature = "__internal-api")]
     pub(crate) unsafe fn clone_to(&self, ptr: *mut u8) -> Self {
         unsafe { ptr.copy_from_nonoverlapping(self.buf.as_ptr(), self.buf.len()) };
         Self {

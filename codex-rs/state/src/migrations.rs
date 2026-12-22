@@ -14,7 +14,6 @@ use sqlx::migrate::Migrator;
 
 pub(crate) static STATE_MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 pub(crate) static LOGS_MIGRATOR: Migrator = sqlx::migrate!("./logs_migrations");
-pub(crate) static BUGS_MIGRATOR: Migrator = sqlx::migrate!("./bugs_migrations");
 
 /// Allow an older Codex binary to open a database that has already been
 /// migrated by a newer binary running in parallel.
@@ -146,10 +145,6 @@ pub(crate) fn runtime_logs_migrator() -> Migrator {
     runtime_migrator(&LOGS_MIGRATOR)
 }
 
-pub(crate) fn runtime_bugs_migrator() -> Migrator {
-    runtime_migrator(&BUGS_MIGRATOR)
-}
-
 /// SQLx takes no migration lock on SQLite, so concurrent initializers can both try to apply the
 /// same pending migration and the later one fails replaying it. Retry while the ledger shows that
 /// a writer made progress; a failure without ledger progress is returned unchanged.
@@ -219,7 +214,7 @@ type EmbeddedChecksumIndex = BTreeMap<i64, Vec<EmbeddedChecksumEntry>>;
 
 static EMBEDDED_CHECKSUMS: LazyLock<EmbeddedChecksumIndex> = LazyLock::new(|| {
     let mut index = EmbeddedChecksumIndex::new();
-    for migrator in [&STATE_MIGRATOR, &LOGS_MIGRATOR, &BUGS_MIGRATOR] {
+    for migrator in [&STATE_MIGRATOR, &LOGS_MIGRATOR] {
         for migration in migrator.migrations.iter() {
             index.entry(migration.version).or_default().push(EmbeddedChecksumEntry {
                 sql: migration.sql.as_str(),

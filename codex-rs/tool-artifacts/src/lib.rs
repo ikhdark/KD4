@@ -37,6 +37,12 @@ mod retention;
 mod rollout_durability;
 mod selector;
 mod snapshot;
+mod status;
+
+pub use status::{
+    ArtifactAccess, ArtifactAccessReason, HistoricalAuthenticity, RetentionLimitReason,
+    RetentionObservation, RetrievalAvailability, SelectionStatus,
+};
 
 pub use canonical::attach::attach_canonical_output_artifact;
 pub use canonical::create::{
@@ -242,6 +248,16 @@ struct LogicalArtifactMetadata {
 }
 
 impl LogicalArtifactMetadata {
+    // The loader validates the logical format version. Version zero is the
+    // legacy raw observation with no producer-time authentication.
+    fn authenticity(&self) -> HistoricalAuthenticity {
+        if self.version == 0 {
+            HistoricalAuthenticity::Unverified
+        } else {
+            HistoricalAuthenticity::Authenticated
+        }
+    }
+
     // Coverage alone does not authenticate a snapshot or bind a caller's expected length.
     fn coverage_complete(&self) -> bool {
         self.capture_complete && self.complete && self.unavailable_ranges.is_empty()

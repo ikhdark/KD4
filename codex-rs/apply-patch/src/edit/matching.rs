@@ -275,11 +275,7 @@ impl<'a> ChunkMatcher<'a, '_> {
         let located = match self.locate(chunk_index, cursor, pass != Pass::InOrder) {
             Ok(located) => located,
             Err(_) if pass != Pass::Primary => return Err(trial_miss()),
-            Err(Missing::Context) => return Err(self.context_not_found(chunk_index)),
-            Err(Missing::AfterAnchor(position)) => {
-                return Err(self.not_following_anchor(chunk_index, position));
-            }
-            Err(Missing::Lines) => return Err(self.lines_not_found(chunk_index)),
+            Err(missing) => return Err(self.missing_error(chunk_index, missing)),
         };
         match located {
             Located::Site(site) => self.place(chunk_index, site, cursor, /*relocated*/ false)?,
@@ -475,11 +471,27 @@ impl<'a> ChunkMatcher<'a, '_> {
         Some(start)
     }
 
-    fn context_not_found(&self, chunk_index: usize) -> ApplyPatchError {
+    fn missing_error(&self, chunk_index: usize, missing: Missing) -> ApplyPatchError {
         let chunk = &self.chunks[chunk_index];
         let path = self.path;
-        let region =
-            bounded_patch_mismatch_region(self.original_lines, chunk, chunk.change_context.as_slice());
+        let (kind, expected, subject, suffix) = match missing {
+            Missing::Context => (
+                PatchContextMismatchKind::ContextNotFound,
+                chunk.change_context.as_slice(),
+                "context",
+                "",
+            ),
+            Missing::Lines => (
+                PatchContextMismatchKind::ExpectedLinesNotFound,
+                chunk.old_lines.as_slice(),
+                "expected lines",
+                ".",
+            ),
+            Missing::AfterAnchor(position) => {
+                return self.not_following_anchor(chunk_index, position);
+            }
+        };
+        let region = bounded_patch_mismatch_region(self.original_lines, chunk, expected);
         let note = region
             .as_ref()
             .map(|(_, closeness)| closeness.note())
@@ -487,8 +499,8 @@ impl<'a> ChunkMatcher<'a, '_> {
         located_patch_mismatch(
             self.source(),
             chunk_index + 1,
-            PatchContextMismatchKind::ContextNotFound,
-            format!("Failed to find context in {path}{note}"),
+            kind,
+            format!("Failed to find {subject} in {path}{note}{suffix}"),
             region.map(|(excerpt, _)| excerpt),
         )
     }
@@ -524,24 +536,6 @@ impl<'a> ChunkMatcher<'a, '_> {
                     .saturating_add(chunk.old_lines.len())
                     .min(lines.len()),
             ),
-        )
-    }
-
-    /// The expected lines match nowhere in the file at any tier.
-    fn lines_not_found(&self, chunk_index: usize) -> ApplyPatchError {
-        let chunk = &self.chunks[chunk_index];
-        let path = self.path;
-        let region = bounded_patch_mismatch_region(self.original_lines, chunk, &chunk.old_lines);
-        let note = region
-            .as_ref()
-            .map(|(_, closeness)| closeness.note())
-            .unwrap_or_default();
-        located_patch_mismatch(
-            self.source(),
-            chunk_index + 1,
-            PatchContextMismatchKind::ExpectedLinesNotFound,
-            format!("Failed to find expected lines in {path}{note}."),
-            region.map(|(excerpt, _)| excerpt),
         )
     }
 }

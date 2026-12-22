@@ -290,19 +290,14 @@ fn call_tool_result_from_content(content: &str, success: Option<bool>) -> CallTo
     }
 }
 
-async fn emit_tool_call_begin(
-    session: &Arc<Session>,
-    turn: &TurnContext,
-    call_id: &str,
-    invocation: McpInvocation,
-) {
+fn resource_call_item(id: String, invocation: McpInvocation) -> McpToolCallItem {
     let McpInvocation {
         server,
         tool,
         arguments,
     } = invocation;
-    let item = TurnItem::McpToolCall(McpToolCallItem {
-        id: call_id.to_string(),
+    McpToolCallItem {
+        id,
         server,
         tool,
         arguments: arguments.unwrap_or(Value::Null),
@@ -317,18 +312,14 @@ async fn emit_tool_call_begin(
         result: None,
         error: None,
         duration: None,
-    });
-    session.emit_turn_item_started(turn, &item).await;
+    }
 }
 
-async fn emit_tool_call_end(
-    session: &Arc<Session>,
-    turn: &TurnContext,
-    call_id: &str,
-    invocation: McpInvocation,
+fn completed_resource_call(
+    item: McpToolCallItem,
     duration: Duration,
     result: Result<CallToolResult, String>,
-) {
+) -> TurnItem {
     let (status, result, error) = match result {
         Ok(result) if result.is_error.unwrap_or(false) => {
             (McpToolCallStatus::Failed, Some(result), None)
@@ -340,29 +331,13 @@ async fn emit_tool_call_end(
             Some(McpToolCallError { message }),
         ),
     };
-    let McpInvocation {
-        server,
-        tool,
-        arguments,
-    } = invocation;
-    let item = TurnItem::McpToolCall(McpToolCallItem {
-        id: call_id.to_string(),
-        server,
-        tool,
-        arguments: arguments.unwrap_or(Value::Null),
-        connector_id: None,
-        mcp_app_resource_uri: None,
-        link_id: None,
-        app_name: None,
-        template_id: None,
-        action_name: None,
-        plugin_id: None,
+    TurnItem::McpToolCall(McpToolCallItem {
         status,
         result,
         error,
         duration: Some(duration),
-    });
-    session.emit_turn_item_completed(turn, item).await;
+        ..item
+    })
 }
 
 async fn execute_resource_call<F>(
@@ -384,28 +359,18 @@ where
     let event_call_id = call_id.to_owned();
     let start = Instant::now();
     session.terminal_tasks.spawn(async move {
-        emit_tool_call_begin(
-            &event_session,
-            &event_turn,
-            &event_call_id,
-            invocation.clone(),
-        )
-        .await;
+        let item = resource_call_item(event_call_id, invocation);
+        event_session
+            .emit_turn_item_started(&event_turn, &TurnItem::McpToolCall(item.clone()))
+            .await;
         let (duration, result) = completion.await.unwrap_or_else(|_| {
             (
                 start.elapsed(),
                 Err(MCP_RESOURCE_CALL_CANCELLED_MESSAGE.to_string()),
             )
         });
-        emit_tool_call_end(
-            &event_session,
-            &event_turn,
-            &event_call_id,
-            invocation,
-            duration,
-            result,
-        )
-        .await;
+        let completed = completed_resource_call(item, duration, result);
+        event_session.emit_turn_item_completed(&event_turn, completed).await;
     });
 
     tokio::pin!(operation);

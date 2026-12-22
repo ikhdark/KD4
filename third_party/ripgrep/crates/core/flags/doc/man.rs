@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, fmt::Write};
 
 use crate::flags::{Flag, defs::FLAGS, doc::version};
 
-const TEMPLATE: &'static str = include_str!("template.rg.1");
+const TEMPLATE: &str = include_str!("template.rg.1");
 
 /// Wraps `std::write!` and asserts there is no failure.
 ///

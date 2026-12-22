@@ -123,10 +123,9 @@ pub fn repository_runners(cwd: &std::path::Path) -> Runners {
     }) {
         let script = root.join("scripts/build/rust_build_status.py").to_string_lossy().into_owned();
         let invocation = [script, "run-lane".into(), "--".into(), "cargo".into(), "clippy".into()];
-        if runners.iter().any(|runner| runner.admission_runner.as_deref() == Some("rust_build_status")
-            && runner.passthrough_after.as_deref() == Some("--") && runner.matches("python", &invocation))
+        if runners.iter().any(|runner| runner.matches_rust_run_lane("python", &invocation))
             && let Some(mut alias) = runners.iter().find(|runner|
-                runner.admission_runner.as_deref() == Some("rust_build_status")
+                runner.is_rust_build_status()
                     && runner.operations.contains(&ValidationOperation::Lint)
                     && runner.matches("just", &["clippy-lane".into()])).cloned()
         {

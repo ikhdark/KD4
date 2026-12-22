@@ -1,5 +1,8 @@
 {
 const monotonic_now = __codex_monotonic_now;
+const ReductionStatus = Object.freeze({
+    Incomplete: "incomplete", NotReproduced: "not_reproduced", OneMinimal: "one_minimal",
+});
 
 function schema_fixture(root, {string = ""} = {}) {
     if (typeof string !== "string" || string.length > 4096)
@@ -87,8 +90,8 @@ async function minimize_diagnostic(groups, probe, {max_runs = 64, seconds = 30} 
     };
     const outcome = status => ({status, groups:matched ? ids.map(i => values[i]) : null, runs});
     const first = await probeOnce(ids);
-    if (first === null) return outcome("incomplete");
-    if (!first) return outcome("not_reproduced");
+    if (first === null) return outcome(ReductionStatus.Incomplete);
+    if (!first) return outcome(ReductionStatus.NotReproduced);
     matched = true;
     while (ids.length) {
         const width = Math.ceil(ids.length / n);
@@ -96,7 +99,7 @@ async function minimize_diagnostic(groups, probe, {max_runs = 64, seconds = 30} 
         for (let i = 0; i < ids.length; i += width) {
             const rest = ids.slice(0,i).concat(ids.slice(i+width));
             const match = await probeOnce(rest);
-            if (match === null) return outcome("incomplete");
+            if (match === null) return outcome(ReductionStatus.Incomplete);
             if (match) {
                 ids = rest;
                 n = Math.max(2, n-1);
@@ -109,7 +112,7 @@ async function minimize_diagnostic(groups, probe, {max_runs = 64, seconds = 30} 
             n = Math.min(ids.length, 2*n);
         }
     }
-    return outcome("one_minimal");
+    return outcome(ReductionStatus.OneMinimal);
 }
 
 Object.assign(globalThis, {schema_fixture, minimize_diagnostic});

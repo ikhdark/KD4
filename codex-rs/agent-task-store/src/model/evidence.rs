@@ -47,10 +47,11 @@ pub(crate) type NativeInputFingerprints = std::collections::BTreeMap<
 >;
 
 impl NativeCommandResult {
+    pub const KIND: &'static str = "native_command_execution_v1";
     pub const REVISION_MISMATCH: &'static str = "source or binary revision no longer matches the retained receipt";
 
     pub fn is_success(&self, call_id: &str) -> bool {
-        self.kind == "native_command_execution_v1"
+        self.kind == Self::KIND
             && self.call_id == call_id
             && !call_id.trim().is_empty()
             && self.status.is_success()
@@ -259,15 +260,16 @@ pub struct ValidationEvidence {
     pub lease_expires_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CriterionEvidenceKind {
-    /// A successful recorded execution; does not imply a test or runtime boundary passed.
-    ValidationExecution,
-    /// The native file reader delivered a complete, hash-bound source snapshot
-    /// without establishing semantic inspection, correctness, or freshness.
-    /// The persisted variant name is retained for compatibility.
-    SourceInspection,
+task_wire_enum! {
+    #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub enum CriterionEvidenceKind {
+        /// A successful recorded execution; does not imply a test or runtime boundary passed.
+        ValidationExecution => "validation_execution",
+        /// The native file reader delivered a complete, hash-bound source snapshot
+        /// without establishing semantic inspection, correctness, or freshness.
+        /// The persisted variant name is retained for compatibility.
+        SourceInspection => "source_inspection",
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

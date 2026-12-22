@@ -157,10 +157,6 @@ impl TurnMetadataState {
             .cloned()
     }
 
-    pub(crate) fn git_metadata_source(&self) -> Option<GitWorkspaceMetadataSource> {
-        self.git_metadata_source.clone()
-    }
-
     fn responses_metadata_template(&self) -> CodexResponsesMetadata {
         CodexResponsesMetadata {
             turn_id: Some(self.turn_id.clone()),

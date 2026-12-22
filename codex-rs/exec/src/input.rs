@@ -88,9 +88,6 @@ pub(super) async fn prepare_initial_operation(
             }
             prompt => resolve_root_prompt(prompt),
         },
-        Some(ExecCommand::Review(_)) => {
-            anyhow::bail!("review requests are not available through the app-server protocol")
-        }
     };
     anyhow::ensure!(
         !prompt_text.trim().is_empty() || !images.is_empty(),

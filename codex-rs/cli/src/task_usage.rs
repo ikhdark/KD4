@@ -128,6 +128,13 @@ struct TaskUsageRequest {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TaskUsageOutcome {
+    Response,
+    Error,
+}
+
+#[derive(Serialize)]
 struct TaskUsageReceipt {
     schema_version: u8,
     account_scope: String,
@@ -139,7 +146,7 @@ struct TaskUsageReceipt {
     request: Option<TaskUsageRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
     account_probe: Option<AccountProbeRequest>,
-    outcome: &'static str,
+    outcome: TaskUsageOutcome,
     http_status: Option<u16>,
     response: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -246,23 +253,20 @@ pub(super) async fn run(
         .with_user_agent(get_codex_user_agent())
         .with_auth_provider(auth_provider_from_auth_manager(auth_manager, &auth));
         let mut weekly_windows = None;
-        let (status, response, diagnostics) = if let Some(request) = &request {
+        let capture = if let Some(request) = &request {
             let mode = match diagnostic {
                 None => UsageCaptureMode::TaskStream,
                 Some(UsageDiagnostic::JsonTransport) => UsageCaptureMode::TaskJson,
                 Some(UsageDiagnostic::ThreadUsageControl) => UsageCaptureMode::ThreadUsageControl,
             };
-            let (status, body, diagnostics) = client.capture_task_usage(&request.threads, mode).await
-                .map_err(|_| anyhow::anyhow!("Could not prepare the requested task usage read. Check the request and active backend."))?;
-            (status.map(|status| status.as_u16()), body, Some(diagnostics))
+            Some(client.capture_task_usage(&request.threads, mode).await
+                .map_err(|_| anyhow::anyhow!("Could not prepare the requested task usage read. Check the request and active backend."))?)
         } else if plan_limit_history {
-            let (status, body, diagnostics) = client.capture_plan_limit_history().await
-                .map_err(|_| anyhow::anyhow!("Could not prepare the allowance history read."))?;
-            (status.map(|status| status.as_u16()), body, Some(diagnostics))
+            Some(client.capture_plan_limit_history().await
+                .map_err(|_| anyhow::anyhow!("Could not prepare the allowance history read."))?)
         } else if let Some(probe) = &account_probe {
-            let (status, body, diagnostics) = client.capture_account_usage(probe.capture()).await
-                .map_err(|_| anyhow::anyhow!("Could not prepare the account usage probe. Check the dates, IDs, and active backend."))?;
-            (status.map(|status| status.as_u16()), body, Some(diagnostics))
+            Some(client.capture_account_usage(probe.capture()).await
+                .map_err(|_| anyhow::anyhow!("Could not prepare the account usage probe. Check the dates, IDs, and active backend."))?)
         } else {
             let snapshot = client.get_rate_limits_with_reset_credits().await
                 .map_err(|_| anyhow::anyhow!("Unable to read the current account window."))?;
@@ -288,7 +292,13 @@ pub(super) async fn run(
                 }
             }
             weekly_windows = Some(windows);
-            (None, None, None)
+            None
+        };
+        let (status, response, diagnostics) = match capture {
+            Some((status, body, diagnostics)) => {
+                (status.map(|status| status.as_u16()), body, Some(diagnostics))
+            }
+            None => (None, None, None),
         };
 
         Ok::<_, anyhow::Error>((scope, plan_type, request, status, response, diagnostics, weekly_windows))
@@ -309,9 +319,9 @@ pub(super) async fn run(
         request,
         account_probe,
         outcome: if response.is_some() || weekly_windows.is_some() {
-            "response"
+            TaskUsageOutcome::Response
         } else {
-            "error"
+            TaskUsageOutcome::Error
         },
         http_status: status,
         response,

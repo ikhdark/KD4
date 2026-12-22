@@ -65,12 +65,13 @@ impl PluginRequestProcessor {
             marketplace_path,
             remote_marketplace_name,
             plugin_name,
+            install_attempt_id,
         } = params;
         let marketplace_path = match (marketplace_path, remote_marketplace_name) {
             (Some(marketplace_path), None) => marketplace_path,
             (None, Some(remote_marketplace_name)) => {
                 return self
-                    .remote_plugin_install_response(remote_marketplace_name, plugin_name)
+                    .remote_plugin_install_response(remote_marketplace_name, plugin_name, install_attempt_id)
                     .await;
             }
             (Some(_), Some(_)) | (None, None) => {
@@ -159,6 +160,7 @@ impl PluginRequestProcessor {
         &self,
         remote_marketplace_name: String,
         remote_plugin_id: String,
+        install_attempt_id: Option<String>,
     ) -> Result<PluginInstallResponse, JSONRPCErrorError> {
         let auth_epoch = self.auth_manager.with_policy_identity(|identity| identity.current_epoch)
             .map_err(|error| internal_error(error.to_string()))?;
@@ -268,6 +270,7 @@ impl PluginRequestProcessor {
             auth.as_ref(),
             &actual_remote_marketplace_name,
             &remote_plugin_id,
+            install_attempt_id.as_deref(),
         )
         .await
         .map_err(|err| {

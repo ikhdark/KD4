@@ -1,4 +1,4 @@
-mod skills_and_hooks;
+mod hooks;
 
 use super::config_errors::ConfigLoadResultExt;
 use super::AbsolutePathBuf;
@@ -17,14 +17,12 @@ use super::ExperimentalFeatureListResponse;
 use super::JSONRPCErrorError;
 use super::ModelListParams;
 use super::ModelListResponse;
-use super::OutgoingMessageSender;
 use super::Path;
 use super::PathBuf;
 use super::PermissionProfileListParams;
 use super::PermissionProfileListResponse;
 use super::PermissionProfileSummary;
 use super::Result;
-use super::SkillsWatcher;
 use super::Stage;
 use super::ThreadManager;
 use super::internal_error;
@@ -44,8 +42,6 @@ fn catalog_page_size(limit: Option<u32>) -> usize {
 
 #[derive(Clone)]
 pub(crate) struct CatalogRequestProcessor {
-    pub(super) outgoing: Arc<OutgoingMessageSender>,
-    pub(super) skills_watcher: Arc<SkillsWatcher>,
     pub(super) auth_manager: Arc<AuthManager>,
     pub(super) thread_manager: Arc<ThreadManager>,
     pub(super) models_manager: SharedModelsManager,
@@ -164,8 +160,6 @@ impl ModelPaginationState {
 
 impl CatalogRequestProcessor {
     pub(crate) fn new(
-        outgoing: Arc<OutgoingMessageSender>,
-        skills_watcher: Arc<SkillsWatcher>,
         auth_manager: Arc<AuthManager>,
         thread_manager: Arc<ThreadManager>,
         config: Arc<Config>,
@@ -174,8 +168,6 @@ impl CatalogRequestProcessor {
     ) -> Self {
         let models_manager = thread_manager.get_models_manager();
         Self {
-            outgoing,
-            skills_watcher,
             auth_manager,
             thread_manager,
             models_manager,

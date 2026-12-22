@@ -10,6 +10,9 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::{MAX_REASONS, Operations, Span, length, merged, ratio, reasons, span, status, unavailable};
+use super::MetricStatus;
+use codex_protocol::timing::ModelAttemptOutcome;
+use crate::turn_timing::ToolDispatchOutcome;
 
 const MAX_PATH_ROWS: usize = 8;
 
@@ -59,7 +62,7 @@ pub(super) fn analyze_graph<'a>(
             .iter()
             .take(MAX_REASONS)
             .collect::<Vec<_>>();
-        return Err(json!({"status": "unavailable", "reason": "dependency_graph_incomplete",
+        return Err(json!({"status": MetricStatus::Unavailable, "reason": "dependency_graph_incomplete",
             "graphReasons": graph_reasons}));
     }
     let index: HashMap<&str, &Node> = graph
@@ -211,7 +214,7 @@ pub(super) fn critical_path_duration(path: &Result<PathAnalysis<'_>, Value>) -> 
         .map(|(duration, node, label)| json!({"id": node.id, "kind": label, "durationNs": duration}))
         .collect::<Vec<_>>();
     json!({
-        "status": "available",
+        "status": MetricStatus::Available,
         "valueNs": analysis.elapsed,
         "executionNs": analysis.execution(),
         "composition": {
@@ -234,17 +237,17 @@ pub(super) fn critical_share(path: &Result<PathAnalysis<'_>, Value>, duration: u
         Ok(analysis) => analysis,
         Err(reason) => return (reason.clone(), reason.clone(), reason.clone()),
     };
-    let utilization = json!({"status": "available",
+    let utilization = json!({"status": MetricStatus::Available,
         "ratio": ratio(analysis.execution(), analysis.elapsed),
         "numeratorNs": analysis.execution(), "denominatorNs": analysis.elapsed});
-    let work_span = json!({"status": "available",
+    let work_span = json!({"status": MetricStatus::Available,
         "ratio": ratio(analysis.execution_work, analysis.execution_span),
         "workNs": analysis.execution_work, "spanNs": analysis.execution_span});
-    let amplification = json!({"status": "available",
+    let amplification = json!({"status": MetricStatus::Available,
         "factor": ratio(duration, analysis.execution()),
         "turnDurationNs": duration, "baselineNs": analysis.execution(),
         "baseline": "execution_time_on_elapsed_critical_path",
-        "crossRunBaseline": {"status": "requires_matched_comparison"}});
+        "crossRunBaseline": {"status": MetricStatus::RequiresMatchedComparison}});
     (utilization, work_span, amplification)
 }
 
@@ -268,7 +271,7 @@ pub(super) fn regression_components(timing: &TurnTiming, path: &Result<PathAnaly
         "waitNs": analysis.wait, "handoffNs": analysis.handoff, "retryHandoffNs": analysis.retry_handoff,
     }));
     json!({
-        "status": "requires_matched_comparison",
+        "status": MetricStatus::RequiresMatchedComparison,
         "components": {
             "exclusive": parts.iter().map(|(name, value)| (name.to_string(), json!(value))).collect::<serde_json::Map<_, _>>(),
             "exclusiveSumNs": sum,
@@ -295,12 +298,13 @@ pub(super) fn recovery_amplification(ops: &Operations<'_>, timing: &TurnTiming, 
                 // An owner-exit span can close local work without establishing
                 // whether the transport failed. Do not report complete recovery
                 // coverage just because every dispatch was retained.
-                if !matches!(attempt["outcome"].as_str(), Some("success" | "failed" | "cancelled")) {
+                let outcome = attempt["outcome"].as_str().and_then(ModelAttemptOutcome::from_wire);
+                if outcome.is_none() {
                     gaps.insert("model_attempt_outcome_missing");
                 }
                 // A cancelled attempt (for example a user interrupt) is not a
                 // failure; a retry it triggered is still recovery-induced.
-                let failed = attempt["outcome"] == "failed";
+                let failed = outcome == Some(ModelAttemptOutcome::Failed);
                 if !failed && attempt["recovery_induced"] != true {
                     continue;
                 }
@@ -331,7 +335,10 @@ pub(super) fn recovery_amplification(ops: &Operations<'_>, timing: &TurnTiming, 
     }
     let mut owners = BTreeSet::new();
     for operation in &ops.tools {
-        if matches!(operation.call.outcome.as_deref(), Some("failed" | "failure" | "error")) {
+        if matches!(
+            operation.call.outcome.as_deref().and_then(ToolDispatchOutcome::from_wire),
+            Some(ToolDispatchOutcome::Failed | ToolDispatchOutcome::Failure | ToolDispatchOutcome::Error)
+        ) {
             owners.insert(operation.call.execution_id.0.clone());
             failures.extend(operation.envelope);
         }
@@ -340,7 +347,7 @@ pub(super) fn recovery_amplification(ops: &Operations<'_>, timing: &TurnTiming, 
         if matches!(request.generation_purpose,
             Some(TurnTimingGenerationPurpose::FailureDiagnosis | TurnTimingGenerationPurpose::Repair))
         {
-            owners.insert(format!("generation-{}", request.generation_index));
+            owners.insert(crate::turn_timing::generation_id(request.generation_index));
             recovery.push(*envelope);
         }
     }

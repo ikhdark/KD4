@@ -790,10 +790,11 @@ where
     W: for<'writer> MakeWriter<'writer> + 'static,
 {
     fn new_fields(&self) -> FormattedFields<N> {
-        let mut fields = FormattedFields::default();
-        fields.was_ansi = self.is_ansi;
-        fields.was_ansi_sanitized = self.ansi_sanitization;
-        fields
+        FormattedFields {
+            was_ansi: self.is_ansi,
+            was_ansi_sanitized: self.ansi_sanitization,
+            ..FormattedFields::default()
+        }
     }
 
     fn report_span_error(&self, span: &SpanRef<'_, S>) {
@@ -1418,9 +1419,14 @@ struct LayerInstance {
 impl LayerInstance {
     fn new() -> Self {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-        let id = NEXT_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .expect("tracing-subscriber fmt layer IDs exhausted");
+        let mut id = NEXT_ID.load(Ordering::Relaxed);
+        loop {
+            let next = id.checked_add(1).expect("tracing-subscriber fmt layer IDs exhausted");
+            match NEXT_ID.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(observed) => id = observed,
+            }
+        }
         Self {
             id,
             has_timed_spans: AtomicBool::new(false),

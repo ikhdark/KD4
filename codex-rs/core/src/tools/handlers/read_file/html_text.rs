@@ -470,9 +470,7 @@ impl Output {
 
     fn paragraph(&mut self) {
         self.line();
-        if !self.text.is_empty() && !self.text.ends_with("\n\n") {
-            self.text.push('\n');
-        }
+        self.line_break();
     }
 
     fn line_break(&mut self) {

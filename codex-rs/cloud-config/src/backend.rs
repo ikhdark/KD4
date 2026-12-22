@@ -2,6 +2,7 @@ use codex_api::SharedAuthProvider;
 use codex_backend_client::Client as BackendClient;
 use codex_backend_client::ConfigBundleResponse;
 use codex_backend_client::DeliveredTomlFragment;
+use codex_backend_client::StatusCode;
 use codex_config::CloudConfigBundle;
 use codex_config::CloudConfigBundleLoadError;
 use codex_config::CloudConfigBundleLoadErrorCode;
@@ -72,7 +73,8 @@ impl BackendBundleClient {
                 tracing::warn!(error = %err, "Failed to fetch cloud config bundle");
             })
             .map_err(|err| {
-                let status_code = err.status().map(|status| status.as_u16());
+                let status = err.status();
+                let status_code = status.map(|status| status.as_u16());
                 if err.is_unauthorized() {
                     BundleRequestError::Unauthorized {
                         status_code,
@@ -100,8 +102,9 @@ impl BackendBundleClient {
                     BundleRequestError::Retryable(RetryableFailureKind::Request {
                         status_code: None,
                     })
-                } else if status_code.is_none_or(|status| {
-                    status == 408 || status == 429 || (500..600).contains(&status)
+                } else if status.is_none_or(|status| {
+                    matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS)
+                        || status.is_server_error()
                 }) {
                     BundleRequestError::Retryable(match err.retry_after() {
                         Some(retry_after) => RetryableFailureKind::RequestWithAdvice {

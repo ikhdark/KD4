@@ -19,10 +19,42 @@ use output::wait_output_schema_v2;
 
 const SPAWN_AGENT_SERVICE_TIER_OVERRIDE_DESCRIPTION: &str =
     "Optional worker service tier: omit for Standard on read-only workers or to inherit the root's live tier on writable workers when supported. `default` selects Standard; `priority` selects Fast. Set only when requested; an explicit override remains local to this worker.";
-// JSON Schema patterns use ECMAScript syntax; these are the Unicode White_Space
-// characters removed by Rust's str::trim (not ECMAScript's different \s set).
-const TRIM_WHITESPACE: &str =
-    r"\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionMode {
+    #[default]
+    Any,
+    Ready,
+    All,
+}
+
+impl CompletionMode {
+    const ALL: [Self; 3] = [Self::Any, Self::Ready, Self::All];
+}
+
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletedAgentStatus {
+    Completed,
+    CompletedWithSurface,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildCompletionReason {
+    Completed,
+    Cancelled,
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAcceptance {
+    NotEvaluated,
+    UnverifiedUntilEvidenceAssessed,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SpawnAgentToolOptions {
     pub hide_agent_metadata: bool,
@@ -306,13 +338,13 @@ fn task_name_alias_schema() -> JsonSchema {
 fn nonblank_text_schema() -> JsonSchema {
     JsonSchema {
         min_length: Some(1),
-        pattern: Some(format!("[^{TRIM_WHITESPACE}]")),
+        pattern: Some(codex_protocol::validation::nonblank_text_schema_pattern()),
         ..JsonSchema::string(None)
     }
 }
 
 // Keep tool/assignment mechanics here; audit policy belongs to the base instructions,
-// and assignment guidance belongs to runtime-config/src/config/agent_execution_guidance.rs.
+// and assignment guidance belongs to protocol/src/agent_execution_guidance.rs.
 fn spawn_agent_tool_description_v2(
     usage_hint_text: Option<String>,
 ) -> String {
@@ -323,12 +355,10 @@ Every new worker receives a durable task binding and a typed task capsule as its
 Complete accepted worker call; replace the values and add optional fields only when needed: {"operation":"spawn","arguments":{"task_name":"fix_parser","assignment":{"objective":"<outcome>","read_scope":[{"path":"src/parser.rs","recursive":false}],"write_scope":[{"path":"src/parser.rs","recursive":false}],"acceptance_criteria":[{"id":"edit","text":"<observable result>","evidence_policy":{"kind":"source_inspection","required_evidence":"inspect:src/parser.rs"}}],"required_evidence":["inspect:src/parser.rs"],"stop_condition":"<when to stop>"}}}
 Complete accepted read-only call: {"operation":"spawn","arguments":{"task_name":"inspect_parser","assignment":{"objective":"Identify which parser path consumes the input","read_scope":[{"path":"src/parser.rs","recursive":false}],"write_scope":[],"acceptance_criteria":[{"id":"path","text":"Report the consumer and its source location","evidence_policy":{"kind":"report_only"}}],"required_evidence":[],"stop_condition":"Stop when the caller-to-consumer path is identified"}}}
 Workers inherit the root turn's active model and reasoning effort at spawn. Do not specify a role, model or effort.
-Delegate only a concrete, independently owned outcome under the delegation policy. Task complexity is not a qualification.
-Apply the base instructions for audit/review scope, verification, validation, and completion, and applicable assignment restrictions.
-Fit assignments to actual worker context, reserving reasoning/evidence/reporting space; partition by cohesive subsystems and execution paths, not just file size.
+Follow the delegation policy and the applicable assignment restrictions.
 Every task requires a typed `assignment`. Include the task type, scope, exclusions, detection criteria, user restrictions, evidence, and stop condition in the contract. For a general read-only task, use a nonempty `read_scope` and `write_scope: []`; use criterion-specific evidence policies, including `report_only` for narrative findings. Writable work requires explicit write scopes and owned source-inspection evidence policies. Never infer write authority from natural-language instructions. Assign permitted worker-run builds, benchmarks and verification as additional `report_only` criteria when not covered by native input-bound evidence; ask for raw evidence and exact inputs. Native source acquisition is not semantic acceptance; root owns integration and acceptance.
-Launch authorized independent assignments in the same batch, not a serial spawn loop. Use direct agent_control calls, never Code Mode; retain every success and failure; failed siblings do not justify respawning successes.
-Sequence only real dependencies or shared-resource conflicts. Integrate completions with the next substantive step/final, not an acknowledgment-only model round.
+Use direct agent_control calls, never Code Mode; retain every success and failure; failed siblings do not justify respawning successes.
+Integrate completions with the next substantive step/final, not an acknowledgment-only model round.
 Workers may message peers but cannot spawn children or message ancestors. The host delivers terminal outcomes to root. Completed reports can include final prose; for other typed outcomes rely on the receipt summary, blockers and next_action.
 Supply `task_name` and a valid typed `assignment`; invalid contracts are rejected before execution. Workers can run commands and manage their own processes under inherited permissions, approval and validation policy. Commands are not OS-confined to assignment scopes. Keep read-only assignments free of writes, including indirect ones; route checks that write to an authorized owner. Writable workers use the scope-checked patch owner, submit native assignment-specific evidence and an exact scoped change declaration; root independently reviews acceptance. The returned assignment_id and attempt_id identify the initial attempt; overlap warnings are advisory, never redundancy or completion proof."#;
 
@@ -383,7 +413,7 @@ fn wait_agent_tool_parameters_v2(options: WaitAgentTimeoutOptions) -> JsonSchema
         ),
         (
             "completion_mode".to_string(),
-            JsonSchema::string_enum(vec![json!("any"), json!("ready"), json!("all")], Some("Requires targets. Default any returns one terminal producer; ready returns terminal producers found in the first productive scan; all waits for every selected producer. No mode accepts deliverables.".into())),
+            JsonSchema::string_enum(CompletionMode::ALL.map(|mode| json!(mode)).into(), Some("Requires targets. Default any returns one terminal producer; ready returns terminal producers found in the first productive scan; all waits for every selected producer. No mode accepts deliverables.".into())),
         ),
         (
             "mailbox_only".to_string(),

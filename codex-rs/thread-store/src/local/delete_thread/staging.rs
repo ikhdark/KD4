@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
+use codex_rollout::DeleteStageKind;
 use codex_rollout::RECOVERABLE_DELETE_PREFIX;
 
 use super::AUXILIARY_RETIREMENT_PENDING;
@@ -11,8 +12,6 @@ use super::DeleteRecovery;
 use super::LocalThreadStore;
 use super::MAX_RECOVERY_ENTRIES;
 use super::RollbackStagingRetry;
-use super::SQLITE_BACKED_STAGING;
-use super::SQLITE_LESS_STAGING;
 use super::StagedRolloutFile;
 use super::StagedRolloutFiles;
 use super::StagedThreadDelete;
@@ -190,12 +189,12 @@ async fn stage_thread_deletes_prepared<'a>(
         .map_err(delete_recovery_error)??;
     }
     let staging_kind = if store.state_db.is_some() {
-        SQLITE_BACKED_STAGING
+        DeleteStageKind::SqliteBacked
     } else {
         // No handle may mean that initialization failed, not that this home
         // has no SQLite owner. Never stage a filesystem-only deletion then.
         require_sqlite_absent(store).await?;
-        SQLITE_LESS_STAGING
+        DeleteStageKind::SqliteLess
     };
     let mut found_thread_ids = Vec::new();
     let mut candidates = Vec::new();
@@ -241,7 +240,7 @@ async fn stage_thread_deletes_prepared<'a>(
                 staged_files: Vec::new(),
                 staging_dir: None,
                 owner_lock: None,
-                committed: false,
+                decision: super::DeleteDecision::Restore,
                 _writer_leases: owners.writers.writer_leases,
                 _publication_orders: owners.writers.publication_orders,
                 recorder_pauses: owners.writers.recorder_pauses,
@@ -269,15 +268,9 @@ async fn stage_thread_deletes_prepared<'a>(
                 std::fs::canonicalize(&codex_home).map_err(delete_recovery_error)?;
             for (thread_id, rollout_path) in candidates {
                 let plain_path = codex_rollout::plain_rollout_path(&rollout_path);
-                for path in [plain_path.clone(), plain_path.with_extension("jsonl.zst")] {
-                    if !path.try_exists().map_err(|err| ThreadStoreError::Internal {
-                        message: format!(
-                            "failed to inspect rollout file `{}` before staging deletion: {err}",
-                            path.display()
-                        ),
-                    })? {
-                        continue;
-                    }
+                for path in codex_rollout::rollout_files_for_deletion(&plain_path)
+                    .map_err(delete_recovery_error)?
+                {
                     let checked_path = checked_rollout_path(&codex_home, &path, thread_id)?;
                     if seen_paths.insert(checked_path.clone()) {
                         original_paths.push((thread_id, checked_path));
@@ -309,7 +302,7 @@ async fn stage_thread_deletes_prepared<'a>(
                         .truncate(false)
                         .read(true)
                         .write(true)
-                        .open(directory.path().join(".owner"))?;
+                        .open(directory.path().join(DeleteStageKind::OWNER_FILE))?;
                     lock.lock()?;
                     Ok::<_, std::io::Error>(lock)
                 })
@@ -321,7 +314,7 @@ async fn stage_thread_deletes_prepared<'a>(
                 for id in auxiliary_threads {
                     let pending = directory
                         .path()
-                        .join(staging_kind)
+                        .join(staging_kind.directory_name())
                         .join(id.to_string())
                         .join(AUXILIARY_RETIREMENT_PENDING);
                     std::fs::create_dir_all(
@@ -358,7 +351,7 @@ async fn stage_thread_deletes_prepared<'a>(
                         message: "thread deletion staging directory is missing".to_string(),
                     })?
                     .path()
-                    .join(staging_kind)
+                    .join(staging_kind.directory_name())
                     .join(thread_id.to_string())
                     .join(relative);
                 let staged_parent = staged_path.parent().ok_or_else(|| {
@@ -544,9 +537,8 @@ async fn expire_archive_batch(
                 staged.rollback().await;
                 continue;
             }
-            match db.delete_expired_archive(id, cutoff, &indexed).await {
+            match staged.database_decision(db.delete_expired_archive(id, cutoff, &indexed)).await {
                 Ok(_) => {
-                    staged.record_database_commit();
                     committed.push(staged);
                 }
                 Err(err) => {

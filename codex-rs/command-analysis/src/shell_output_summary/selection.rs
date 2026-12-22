@@ -24,6 +24,12 @@ pub(super) struct LineClassification {
     pub(super) status: bool,
 }
 
+impl LineClassification {
+    pub(super) fn is_diagnostic(self) -> bool {
+        self.critical || self.advisory || self.status
+    }
+}
+
 pub fn is_critical_output_line(line: &str) -> bool {
     let visible = diagnostic_text(line);
     critical_line(&visible, visible.trim_start())
@@ -279,11 +285,8 @@ pub(super) fn progress_line_key(line: &str) -> Option<String> {
     {
         return None;
     }
-    let kind = classify_line(line);
     // Never normalize diagnostic identities, file inventories, or JSON records.
-    if kind.critical
-        || kind.advisory
-        || kind.status
+    if classify_line(line).is_diagnostic()
         || (line.trim_start().starts_with(['{', '['])
             && serde_json::from_str::<serde_json::Value>(line).is_ok())
     {

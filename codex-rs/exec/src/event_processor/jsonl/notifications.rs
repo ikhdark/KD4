@@ -10,6 +10,8 @@ use crate::event_processor::CodexStatus;
 use crate::event_processor::authoritative_final_message;
 use crate::event_processor::bounded_progress_text;
 use crate::event_processor::final_message_candidate;
+use crate::exec_events::ItemProgress;
+use crate::exec_events::ItemProgressEvent;
 use crate::exec_events::ItemStartedEvent;
 use crate::exec_events::ItemUpdatedEvent;
 use crate::exec_events::ThreadErrorEvent;
@@ -34,6 +36,21 @@ impl EventProcessorWithJsonOutput {
             message: message_with_details(error.message, error.additional_details),
             ..Default::default()
         }
+    }
+
+    fn progress_event(
+        &self,
+        call_id: String,
+        text: String,
+        progress: impl FnOnce(String, bool) -> ItemProgress,
+    ) -> Option<ThreadEvent> {
+        let item_id = self.raw_to_exec_item_id.get(&call_id)?.clone();
+        let (text, truncated) = bounded_progress_text(text);
+        Some(ThreadEvent::ItemProgress(ItemProgressEvent {
+            item_id,
+            call_id,
+            progress: progress(text, truncated),
+        }))
     }
 
     pub(super) fn visit_thread_events(
@@ -96,55 +113,31 @@ impl EventProcessorWithJsonOutput {
                 CodexStatus::Running
             }
             ServerNotification::AgentMessageDelta(notification) => {
-                if let Some(item_id) = self.raw_to_exec_item_id.get(&notification.item_id) {
-                    let (delta, truncated) = bounded_progress_text(notification.delta);
-                    events.push(ThreadEvent::ItemProgress(
-                        crate::exec_events::ItemProgressEvent {
-                            item_id: item_id.clone(),
-                            call_id: notification.item_id,
-                            progress: crate::exec_events::ItemProgress::AgentMessage {
-                                delta,
-                                truncated,
-                            },
-                        },
-                    ));
-                }
+                events.extend(self.progress_event(notification.item_id, notification.delta, |delta, truncated| {
+                    ItemProgress::AgentMessage { delta, truncated }
+                }));
                 CodexStatus::Running
             }
             ServerNotification::CommandExecutionOutputDelta(notification) => {
-                if let Some(item_id) = self.raw_to_exec_item_id.get(&notification.item_id) {
-                    let (delta, truncated) = bounded_progress_text(notification.delta);
-                    events.push(ThreadEvent::ItemProgress(
-                        crate::exec_events::ItemProgressEvent {
-                            item_id: item_id.clone(),
-                            call_id: notification.item_id,
-                            progress: crate::exec_events::ItemProgress::CommandOutput {
-                                delta,
-                                stream: notification.stream,
-                                decoding_lossy: notification.decoding_lossy,
-                                truncated,
-                            },
-                        },
-                    ));
-                }
+                events.extend(self.progress_event(notification.item_id, notification.delta, |delta, truncated| {
+                    ItemProgress::CommandOutput {
+                        delta,
+                        stream: notification.stream,
+                        decoding_lossy: notification.decoding_lossy,
+                        truncated,
+                    }
+                }));
                 CodexStatus::Running
             }
             ServerNotification::McpToolCallProgress(notification) => {
-                if let Some(item_id) = self.raw_to_exec_item_id.get(&notification.item_id) {
-                    let (message, truncated) = bounded_progress_text(notification.message);
-                    events.push(ThreadEvent::ItemProgress(
-                        crate::exec_events::ItemProgressEvent {
-                            item_id: item_id.clone(),
-                            call_id: notification.item_id,
-                            progress: crate::exec_events::ItemProgress::Mcp {
-                                message,
-                                progress: notification.progress,
-                                total: notification.total,
-                                truncated,
-                            },
-                        },
-                    ));
-                }
+                events.extend(self.progress_event(notification.item_id, notification.message, |message, truncated| {
+                    ItemProgress::Mcp {
+                        message,
+                        progress: notification.progress,
+                        total: notification.total,
+                        truncated,
+                    }
+                }));
                 CodexStatus::Running
             }
             ServerNotification::ModelRerouted(notification) => {

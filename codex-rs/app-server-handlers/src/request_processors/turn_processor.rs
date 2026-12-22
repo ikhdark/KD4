@@ -1,14 +1,14 @@
-mod bug_dispatch;
 mod input;
 mod settings;
 mod start;
 
-pub(super) use self::start::QueuedTurnStartError;
+pub(super) use self::start::{QueuedTurnStartError, uncertain_submission};
+
+use super::outcome::{PhaseOutcome, finish_phase};
 
 use self::input::map_additional_context;
 use self::input::validate_user_input_image_urls;
 
-use self::bug_dispatch::BugDispatch;
 use super::AbsolutePathBuf;
 use super::AnalyticsEventsClient;
 use super::AnalyticsJsonRpcError;
@@ -17,7 +17,6 @@ use super::CancellationToken;
 use super::ClientResponsePayload;
 use super::CodexErrorInfo;
 use super::CodexThread;
-use super::Config;
 use super::ConfigManager;
 use super::ConnectionRequestId;
 use super::CoreInputItem;
@@ -100,11 +99,8 @@ pub(crate) struct TurnRequestProcessor {
     thread_manager: Arc<ThreadManager>,
     outgoing: Arc<OutgoingMessageSender>,
     analytics_events_client: AnalyticsEventsClient,
-    config: Arc<Config>,
     config_manager: ConfigManager,
     thread_state_manager: ThreadStateManager,
-    bug_worker_shutdown: CancellationToken,
-    bug_dispatch: Arc<BugDispatch>,
     background_tasks: TaskTracker,
 }
 
@@ -217,26 +213,20 @@ impl TurnRequestProcessor {
         Ok(self.thread_state_manager.turn_start_cancellation(thread_id).await)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         thread_manager: Arc<ThreadManager>,
         outgoing: Arc<OutgoingMessageSender>,
         analytics_events_client: AnalyticsEventsClient,
-        config: Arc<Config>,
         config_manager: ConfigManager,
         thread_state_manager: ThreadStateManager,
-        bug_worker_shutdown: CancellationToken,
         background_tasks: TaskTracker,
     ) -> Self {
         Self {
             thread_manager,
             outgoing,
             analytics_events_client,
-            config,
             config_manager,
             thread_state_manager,
-            bug_worker_shutdown,
-            bug_dispatch: Arc::new(BugDispatch::new()),
             background_tasks,
         }
     }
@@ -286,6 +276,13 @@ impl TurnRequestProcessor {
         Ok((thread_id, thread))
     }
 
+    pub(super) fn steer_receipt_fingerprint(params: &TurnSteerParams) -> Result<String, JSONRPCErrorError> {
+        let items: Vec<_> = params.input.iter().cloned().map(V2UserInput::into_core).collect();
+        let context = map_additional_context(params.additional_context.clone())?;
+        CodexThread::steer_input_fingerprint(&items, &context, &params.responsesapi_client_metadata)
+            .map_err(|error| internal_error(error.to_string()))
+    }
+
     async fn turn_steer_inner(
         &self,
         request_id: &ConnectionRequestId,
@@ -319,20 +316,27 @@ impl TurnRequestProcessor {
             .into_iter()
             .map(V2UserInput::into_core)
             .collect();
-        let turn_id = thread
-            .steer_input(
+        let result = match (params.queued_submission_id, params.client_user_message_id) {
+            (Some(submission_id), None) => thread.steer_unkeyed_queue_input(
+                mapped_items,
+                additional_context,
+                &params.expected_turn_id,
+                &submission_id,
+                params.responsesapi_client_metadata,
+            ).await,
+            (_, client_id) => thread.steer_input(
                 mapped_items,
                 additional_context,
                 Some(&params.expected_turn_id),
-                params.client_user_message_id,
+                client_id,
                 params.responsesapi_client_metadata,
-            )
-            .await
-            .map_err(|err| {
-                let (error, error_type) = steer_input_error(err);
-                self.track_error_response(request_id, error_type);
-                error
-            })?;
+            ).await,
+        };
+        let turn_id = result.map_err(|err| {
+            let (error, error_type) = steer_input_error(err);
+            self.track_error_response(request_id, error_type);
+            error
+        })?;
         Ok(TurnSteerResponse { turn_id })
     }
 
@@ -423,7 +427,7 @@ impl TurnRequestProcessor {
                             thread.interrupt_agents_left_running_by_failed_turn(None).await;
                         }
                         queue.pause_with_result(thread_uuid).await?;
-                        observation.finish("fenced_and_queue_paused", serde_json::Value::Null);
+                        finish_phase(Some(observation), PhaseOutcome::FencedAndQueuePaused);
                         Ok(Some(TurnInterruptResponse {}))
                     }
                     .in_current_span(),
@@ -494,8 +498,10 @@ impl TurnRequestProcessor {
                 };
             }
         };
-        observation.finish(if interrupted { "interrupt_claimed" } else { "target_no_longer_active" },
-            serde_json::Value::Null);
+        finish_phase(
+            Some(observation),
+            if interrupted { PhaseOutcome::InterruptClaimed } else { PhaseOutcome::TargetNoLongerActive },
+        );
         if interrupted {
             // Let the listener acknowledge after terminal side effects (including
             // pausing queued prompts) have been persisted.

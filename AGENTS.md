@@ -19,6 +19,14 @@
 - Keep KD4 prompt prefixes stable. Avoid dynamic rewrites that invalidate caches.
 - New gates in `run_turn` require measured benefit and preservation on representative recorded cases.
 
+## Avoid unnecessary file churn
+
+- Do not replace an existing implementation solely to resolve the current issue.
+- Understand its purpose and the problems it already solves.
+- Evaluate whether to extend the existing implementation, introduce a focused module, or replace the implementation.
+- Prefer the smallest complete solution that preserves valid behavior and previous fixes.
+- Replace existing logic only when there is a demonstrated reason to do so.
+
 ## Rollout and session audits
 
 Use KDR for every audit involving a rollout or session, including audits within implementation, verification or benchmarking tasks.
@@ -45,3 +53,52 @@ Analyze the execution itself, not just messages, findings or benchmark totals.
 - Measure the affected operation directly. Benchmark wallclock means model time only. Report tool, I/O and other non-model time separately, and total elapsed time when needed.
 - Compare calibrated subscription consumption per successfully completed task, including retries and worker usage. Raw token counts are not a substitute. Do not reduce reasoning budgets or sacrifice correctness, intelligence, reasoning depth, reliability, verification or execution quality for savings.
 - Removing duplicate work alone does not establish net gains. Missing or unauthorized measurements leave the comparison open; they cannot support a gain claim or adoption of an unverified optimization.
+
+REASONING AND DECISION CRITERIA
+
+For every potential change, reason about:
+
+- What problem each existing implementation actually solves.
+- Why the current architecture and separation exist.
+- Whether those original reasons remain valid.
+- Whether the apparent duplication represents genuinely equivalent responsibilities.
+- Whether an existing system already possesses the required information or capability.
+- Which implementation has the strongest correctness guarantees and most appropriate ownership.
+- Whether either implementation should survive or both should be replaced.
+- Whether the responsibility needs to exist at all.
+- Whether the change removes complexity or merely relocates it.
+- Whether the model is being asked to reason about something the harness can determine reliably.
+- Whether deterministic enforcement could eliminate behavioral instructions.
+- Whether consolidation reduces unnecessary model choices and opportunities for incorrect assumptions.
+- Whether the change introduces additional reasoning, context, execution or maintenance costs elsewhere.
+- Whether shared implementation would create undesirable coupling or failure propagation.
+- Whether distinct policies can operate on shared authoritative facts.
+- Whether existing consumers depend on differences that must be preserved.
+- Whether a smaller upstream correction eliminates a larger downstream implementation.
+- Whether the proposed implementation creates new duplication, optionality or competing authority.
+- Whether the expected benefits justify the implementation complexity and regression risk.
+- Whether the change improves first-attempt correctness, task completion and model effectiveness.
+- Whether the change improves prompt-cache stability, context preservation and weighted subscription efficiency.
+- What observable evidence would establish that the implementation achieved its intended purpose.
+- What evidence would disprove the assumptions behind the change.
+- Whether the final implementation is the simplest complete solution that preserves required capabilities.
+
+EXECUTION REQUIREMENTS
+
+- This is an implementation task, not a recommendations exercise.
+- Do not stop after auditing, planning or identifying improvements.
+- Do not impose arbitrary finding, implementation or subsystem limits.
+- Do not manufacture changes to satisfy an artificial consolidation target.
+- Do not overengineer solutions.
+- Do not weaken correctness, verification or existing capabilities to achieve simplification.
+- Do not introduce additional documentation or reporting infrastructure unless functionally necessary.
+- Do not defer independently actionable improvements.
+- Do not repeatedly reconsider established conclusions without new evidence.
+- Complete all authorized work autonomously.
+- Keep progress updates and final reporting concise.
+- Report implemented changes, material remaining limitations and actual verification results.
+- Distinguish unperformed verification from successful verification.
+
+Use centralized logic, type-safe status values instead of hardcoded strings.  
+
+Completion requires repository-wide inspection and implementation of all justified improvements within scope.

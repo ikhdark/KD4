@@ -83,36 +83,15 @@ impl AnalyticsReducer {
         thread_originator: Option<String>,
         out: &mut DispatchEvents,
     ) {
-        match response {
+        let (thread, model, mode) = match response {
             ClientResponse::ThreadStart { response, .. } => {
-                self.emit_thread_initialized(
-                    connection_id,
-                    response.thread,
-                    response.model,
-                    ThreadInitializationMode::New,
-                    thread_originator,
-                    out,
-                );
+                (response.thread, response.model, ThreadInitializationMode::New)
             }
             ClientResponse::ThreadResume { response, .. } => {
-                self.emit_thread_initialized(
-                    connection_id,
-                    response.thread,
-                    response.model,
-                    ThreadInitializationMode::Resumed,
-                    thread_originator,
-                    out,
-                );
+                (response.thread, response.model, ThreadInitializationMode::Resumed)
             }
             ClientResponse::ThreadFork { response, .. } => {
-                self.emit_thread_initialized(
-                    connection_id,
-                    response.thread,
-                    response.model,
-                    ThreadInitializationMode::Forked,
-                    thread_originator,
-                    out,
-                );
+                (response.thread, response.model, ThreadInitializationMode::Forked)
             }
             ClientResponse::TurnStart {
                 request_id,
@@ -130,15 +109,18 @@ impl AnalyticsReducer {
                 turn_state.connection_id = Some(connection_id);
                 turn_state.thread_id = Some(pending_request.thread_id);
                 turn_state.num_input_images = Some(pending_request.num_input_images);
+                return;
             }
             ClientResponse::TurnSteer {
                 request_id,
                 response,
             } => {
                 self.ingest_turn_steer_response(connection_id, request_id, response, out);
+                return;
             }
-            _ => {}
-        }
+            _ => return,
+        };
+        self.emit_thread_initialized(connection_id, thread, model, mode, thread_originator, out);
     }
 
     pub(super) fn ingest_error_response(

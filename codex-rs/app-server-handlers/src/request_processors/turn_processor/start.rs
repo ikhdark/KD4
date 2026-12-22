@@ -45,11 +45,21 @@ const TURN_START_FINALIZATION_WAIT_TIMEOUT: std::time::Duration = std::time::Dur
 // Bound a re-sent start's wait for the start it repeats to reach core.
 const TURN_START_RESEND_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum TurnStartReason {
+    ActiveTurnInProgress,
+    IdenticalTaskInFlight,
+    TurnStartCancelled,
+    SubmissionOutcomeUnknown,
+    TurnFinalizationPending,
+}
+
 fn active_turn_in_progress_error(turn_id: Option<&str>) -> JSONRPCErrorError {
     let mut error = invalid_request(
         "thread already has an active turn; use turn/steer to add input to that turn",
     );
-    let mut data = serde_json::json!({ "reason": "activeTurnInProgress" });
+    let mut data = serde_json::json!({ "reason": TurnStartReason::ActiveTurnInProgress });
     if let (Some(turn_id), Value::Object(data)) = (turn_id, &mut data) {
         data.insert("turnId".to_string(), Value::String(turn_id.to_string()));
     }
@@ -71,7 +81,7 @@ fn identical_task_in_flight_error(
         "an identical task is already running; attach to the existing task or wait for it to finish",
     );
     error.data = Some(serde_json::json!({
-        "reason": "identicalTaskInFlight",
+        "reason": TurnStartReason::IdenticalTaskInFlight,
         "threadId": existing.thread_id.to_string(),
         "turnId": existing.turn_id,
     }));
@@ -172,7 +182,7 @@ where
 
 fn direct_turn_start_cancelled_error() -> JSONRPCErrorError {
     let mut error = invalid_request("turn start was cancelled before dispatch");
-    error.data = Some(serde_json::json!({"reason": "turnStartCancelled"}));
+    error.data = Some(serde_json::json!({"reason": TurnStartReason::TurnStartCancelled}));
     error
 }
 
@@ -190,16 +200,20 @@ impl QueuedTurnStartError {
     }
 }
 
-fn uncertain_submission(mut error: JSONRPCErrorError, turn_id: Option<&str>) -> JSONRPCErrorError {
+pub(in crate::request_processors) fn uncertain_submission(
+    mut error: JSONRPCErrorError,
+    turn_id: Option<&str>,
+) -> JSONRPCErrorError {
     let data = error.data.get_or_insert_with(|| serde_json::json!({}));
     if !data.is_object() {
         *data = serde_json::json!({"cause": data.take()});
     }
-    if data["reason"] != "submissionOutcomeUnknown" {
+    let unknown = serde_json::json!(TurnStartReason::SubmissionOutcomeUnknown);
+    if data["reason"] != unknown {
         if let Some(reason) = data.get("reason").cloned() {
             data["causeReason"] = reason;
         }
-        data["reason"] = "submissionOutcomeUnknown".into();
+        data["reason"] = unknown;
     }
     if let Some(id) = turn_id && data.get("turnId").is_none() {
         data["turnId"] = id.into();
@@ -384,11 +398,7 @@ impl TurnRequestProcessor {
                 turn.timing = event.timing.map(|timing| *timing);
             }
             _ if active.is_some() || thread.active_turn_id().await.as_deref() == Some(turn_id) => {}
-            _ => {
-                let mut error = invalid_request("the original submission outcome is uncertain; it was not executed again");
-                error.data = Some(serde_json::json!({"reason": "submissionOutcomeUnknown", "turnId": turn_id}));
-                return Err(error);
-            }
+            _ => return Err(invalid_request("the original submission outcome is uncertain; it was not executed again")),
         }
         Ok(turn)
     }
@@ -496,7 +506,7 @@ impl TurnRequestProcessor {
                 pending.turn_id,
             ));
             error.data = Some(serde_json::json!({
-                "reason": "turnFinalizationPending",
+                "reason": TurnStartReason::TurnFinalizationPending,
                 "turnId": pending.turn_id,
             }));
             error
@@ -750,11 +760,8 @@ impl TurnRequestProcessor {
                 // Preparation-only claims have an owned drop cleanup. Once
                 // submission begins, a lost acknowledgement is not proof that
                 // core rejected input; preserve its admission fence and identity.
-                let mut rpc = internal_error(format!("turn submission task failed; execution outcome may be unknown: {error}"));
-                rpc.data = Some(serde_json::json!({
-                    "reason": "submissionOutcomeUnknown", "turnId": requested_turn_id,
-                }));
-                QueuedTurnStartError::OutcomeUnknown(rpc)
+                let rpc = internal_error(format!("turn submission task failed; execution outcome may be unknown: {error}"));
+                QueuedTurnStartError::OutcomeUnknown(uncertain_submission(rpc, Some(&requested_turn_id)))
             })??;
 
         if turn_id != requested_turn_id {

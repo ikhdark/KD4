@@ -27,18 +27,40 @@ pub struct SearchRoot {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectedEnvironmentStatus {
+    Unset,
+    Redacted,
+    Captured,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SelectedEnvironmentValue {
     pub value: Option<String>,
-    pub status: &'static str,
+    pub status: SelectedEnvironmentStatus,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutableResolution {
+    CreatedProcessImage,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutableKind {
+    ShellLauncher,
+    Unknown,
 }
 
 /// Identity of the created image only. A shell or executable shim does not
 /// establish the identity of the program it eventually invokes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExecutableIdentity {
-    pub resolution: &'static str,
-    pub kind: &'static str,
+    pub resolution: ExecutableResolution,
+    pub kind: ExecutableKind,
     pub shim: &'static str,
     pub underlying_program: Option<String>,
 }
@@ -46,13 +68,17 @@ pub struct ExecutableIdentity {
 impl ExecutableIdentity {
     pub(crate) fn observed(image: Option<&str>, environment: Option<&LaunchEnvironment>) -> Self {
         Self {
-            resolution: if image.is_some() { "created_process_image" } else { "unknown" },
+            resolution: if image.is_some() {
+                ExecutableResolution::CreatedProcessImage
+            } else {
+                ExecutableResolution::Unknown
+            },
             // Only the launch owner can establish shell provenance. Neither a
             // filename nor the command payload proves program/shim identity.
             kind: if image.is_some() && environment.is_some_and(|env| env.shell.is_some()) {
-                "shell_launcher"
+                ExecutableKind::ShellLauncher
             } else {
-                "unknown"
+                ExecutableKind::Unknown
             },
             shim: "unknown",
             underlying_program: None,
@@ -108,17 +134,17 @@ impl LaunchEnvironment {
                     let entry = match value {
                         None => SelectedEnvironmentValue {
                             value: None,
-                            status: "unset",
+                            status: SelectedEnvironmentStatus::Unset,
                         },
                         Some(value) if sensitive_name || sensitive_value(&value) => {
                             SelectedEnvironmentValue {
                                 value: None,
-                                status: "redacted",
+                                status: SelectedEnvironmentStatus::Redacted,
                             }
                         }
                         Some(value) => SelectedEnvironmentValue {
                             value: Some(value),
-                            status: "captured",
+                            status: SelectedEnvironmentStatus::Captured,
                         },
                     };
                     (name, entry)

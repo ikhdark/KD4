@@ -1538,13 +1538,13 @@ impl<'de> Visitor<'de> for KeyClassifier {
     where
         D: de::Deserializer<'de>,
     {
-        match <&str>::deserialize(deserializer)? {
+        <&str>::deserialize(deserializer).and_then(|key| match key {
             #[cfg(feature = "arbitrary_precision")]
             crate::number::TOKEN => Ok(KeyClass::Number),
             #[cfg(feature = "raw_value")]
             crate::raw::TOKEN => Ok(KeyClass::RawValue),
             _ => Err(de::Error::custom("unexpected private JSON map key")),
-        }
+        })
     }
 }
 

@@ -143,10 +143,8 @@ impl Codex {
             self.remove_pending_start(&turn_id).await;
             return Err(error);
         }
-        // A loop resolves every admission it receives before it terminates. Input
-        // lost on the way (a delegate proxy drops it once the child loop is gone)
-        // or a loop that ended abnormally would leave this sender parked in the
-        // session, so stop waiting once intake is closed and the loop has ended.
+        // An abnormal exit can leave an admission unresolved. Stop waiting once
+        // intake is closed and the loop has ended.
         let loop_gone = async {
             self.tx_sub.closed().await;
             let _ = self.session_loop_termination.clone().await;

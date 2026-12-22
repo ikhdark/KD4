@@ -2,8 +2,6 @@
 //! Prepare catalog turns in wire order before spawning concurrent requests.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -14,11 +12,14 @@ use anyhow::Result;
 use codex_code_mode_protocol::ExecuteRequest;
 use codex_code_mode_protocol::host::HostRequest;
 use codex_code_mode_protocol::host::HostResponse;
+use codex_code_mode_protocol::host::LifecycleStage;
 use codex_code_mode_protocol::host::MAX_CONTROL_REQUESTS;
 use codex_code_mode_protocol::host::MAX_IN_FLIGHT_REQUESTS;
 use codex_code_mode_protocol::host::MAX_OPEN_SESSIONS;
 use codex_code_mode_protocol::host::REQUEST_CAPACITY;
+use codex_code_mode_protocol::host::RecentIds;
 use codex_code_mode_protocol::host::RequestId;
+use codex_code_mode_protocol::host::RequestKind;
 use codex_code_mode_protocol::host::SESSION_OPEN_CAPACITY;
 use codex_code_mode_protocol::host::SessionId;
 use codex_code_mode_protocol::host::WireExecuteRequest;
@@ -37,8 +38,6 @@ use super::delegate::RemoteDelegate;
 use super::peer::HostPeer;
 
 const HOST_SHUTTING_DOWN: &str = "code-mode host is shutting down";
-const MAX_RECENT_REQUEST_IDS: usize = 4096;
-const MAX_RECENT_SESSION_IDS: usize = 4096;
 
 struct PreparedExecute {
     session: Arc<InProcessCodeModeSession>,
@@ -50,7 +49,7 @@ struct PreparedExecute {
 pub(super) struct HostState {
     catalogs: Mutex<CatalogState>,
     sessions: Mutex<HashMap<SessionId, Arc<InProcessCodeModeSession>>>,
-    seen_session_ids: Mutex<SeenSessionIds>,
+    seen_session_ids: Mutex<RecentIds<SessionId>>,
     requests: Mutex<RequestRegistry>,
     request_tasks: TaskTracker,
     request_permits: Arc<Semaphore>,
@@ -65,7 +64,7 @@ impl HostState {
         Self {
             catalogs: Mutex::new(CatalogState::default()),
             sessions: Mutex::new(HashMap::new()),
-            seen_session_ids: Mutex::new(SeenSessionIds::default()),
+            seen_session_ids: Mutex::new(RecentIds::default()),
             requests: Mutex::new(RequestRegistry::default()),
             request_tasks: TaskTracker::new(),
             request_permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
@@ -168,6 +167,14 @@ impl HostState {
         })
     }
 
+    fn reject_if_closing(&self, request_id: RequestId) -> bool {
+        if !self.closing.load(Ordering::Acquire) {
+            return false;
+        }
+        self.respond(request_id, Err(HOST_SHUTTING_DOWN.to_string()));
+        true
+    }
+
     async fn execute(
         &self,
         request_id: RequestId,
@@ -180,11 +187,7 @@ impl HostState {
             mut request,
             catalog,
         } = execute;
-        if self.closing.load(Ordering::Acquire) {
-            self.respond(
-                request_id,
-                Err(HOST_SHUTTING_DOWN.to_string()),
-            );
+        if self.reject_if_closing(request_id) {
             return;
         }
         let registration = if let Some((catalog, turn)) = catalog {
@@ -259,21 +262,17 @@ impl HostState {
         request: HostRequest,
         cancellation: CancellationToken,
     ) {
-        if self.closing.load(Ordering::Acquire) {
-            self.respond(
-                request_id,
-                Err(HOST_SHUTTING_DOWN.to_string()),
-            );
+        if self.reject_if_closing(request_id) {
             return;
         }
         match request {
             HostRequest::OpenSession { session_id } => {
-                tracing::info!(target: super::TRACE_TARGET, ?request_id, ?session_id, stage = "open_received",
+                tracing::info!(target: super::TRACE_TARGET, ?request_id, ?session_id, stage = LifecycleStage::OpenReceived.as_str(),
                     "code-mode host lifecycle");
                 let result = self
                     .open_session(session_id.clone())
                     .map(|()| HostResponse::SessionReady { session_id });
-                tracing::info!(target: super::TRACE_TARGET, ?request_id, ready = result.is_ok(), stage = "open_initialized",
+                tracing::info!(target: super::TRACE_TARGET, ?request_id, ready = result.is_ok(), stage = LifecycleStage::OpenInitialized.as_str(),
                     "code-mode host lifecycle");
                 self.respond(request_id, result);
             }
@@ -456,35 +455,6 @@ impl HostState {
     }
 }
 
-#[derive(Clone, Copy)]
-enum RequestKind {
-    OpenSession,
-    Execute,
-    Wait,
-    Terminate,
-    ShutdownSession,
-}
-
-impl RequestKind {
-    fn from(request: &HostRequest) -> Self {
-        match request {
-            HostRequest::OpenSession { .. } => Self::OpenSession,
-            HostRequest::Execute { .. } => Self::Execute,
-            HostRequest::Wait { .. } => Self::Wait,
-            HostRequest::Terminate { .. } => Self::Terminate,
-            HostRequest::ShutdownSession { .. } => Self::ShutdownSession,
-        }
-    }
-
-    fn is_control(self) -> bool {
-        matches!(self, Self::Terminate | Self::ShutdownSession)
-    }
-
-    fn is_cancellable(self) -> bool {
-        matches!(self, Self::Execute | Self::Wait)
-    }
-}
-
 struct ActiveRequest {
     kind: RequestKind,
     cancellation: CancellationToken,
@@ -495,8 +465,7 @@ struct RequestRegistry {
     active: HashMap<RequestId, ActiveRequest>,
     // Recent duplicate detection only; clients allocate fresh IDs for the
     // connection lifetime even after entries leave this bounded history.
-    recent: HashSet<RequestId>,
-    recent_order: VecDeque<RequestId>,
+    recent: RecentIds<RequestId>,
 }
 
 impl RequestRegistry {
@@ -521,7 +490,7 @@ impl RequestRegistry {
 
     fn cancel(&self, request_id: RequestId) {
         if let Some(request) = self.active.get(&request_id)
-            && request.kind.is_cancellable()
+            && request.kind.is_host_cancellable()
         {
             request.cancellation.cancel();
         }
@@ -531,40 +500,12 @@ impl RequestRegistry {
         if self.active.remove(&request_id).is_none() {
             return;
         }
-        self.recent.insert(request_id);
-        self.recent_order.push_back(request_id);
-        while self.recent_order.len() > MAX_RECENT_REQUEST_IDS {
-            if let Some(expired) = self.recent_order.pop_front() {
-                self.recent.remove(&expired);
-            }
-        }
+        self.recent.remember(request_id);
     }
 
     fn cancel_all(&self) {
         for request in self.active.values() {
             request.cancellation.cancel();
         }
-    }
-}
-
-#[derive(Default)]
-struct SeenSessionIds {
-    // As with request IDs, this is bounded duplicate detection, not an ID allocator.
-    ids: HashSet<SessionId>,
-    order: VecDeque<SessionId>,
-}
-
-impl SeenSessionIds {
-    fn remember(&mut self, session_id: SessionId) -> bool {
-        if !self.ids.insert(session_id.clone()) {
-            return false;
-        }
-        self.order.push_back(session_id);
-        while self.order.len() > MAX_RECENT_SESSION_IDS {
-            if let Some(expired) = self.order.pop_front() {
-                self.ids.remove(&expired);
-            }
-        }
-        true
     }
 }

@@ -1,7 +1,9 @@
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
 
-use core::ffi::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void};
+#[cfg(feature = "__internal-api")]
+use core::ffi::c_uchar;
+use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 
 use crate::allocate::Allocator;
 
@@ -9,12 +11,17 @@ pub type alloc_func = unsafe extern "C" fn(voidpf, uInt, uInt) -> voidpf;
 pub type free_func = unsafe extern "C" fn(voidpf, voidpf);
 
 pub type Bytef = u8;
+#[cfg(feature = "__internal-api")]
 pub type in_func = unsafe extern "C" fn(*mut c_void, *mut *const c_uchar) -> c_uint;
+#[cfg(feature = "__internal-api")]
 pub type out_func = unsafe extern "C" fn(*mut c_void, *mut c_uchar, c_uint) -> c_int;
 pub type uInt = c_uint;
 pub type uLong = c_ulong;
+#[cfg(feature = "__internal-api")]
 pub type uLongf = c_ulong;
+#[cfg(feature = "__internal-api")]
 pub type voidp = *mut c_void;
+#[cfg(feature = "__internal-api")]
 pub type voidpc = *const c_void;
 pub type voidpf = *mut c_void;
 
@@ -33,14 +40,14 @@ pub type voidpf = *mut c_void;
 /// }
 /// ```
 ///
-/// When these fields are `None` (or `NULL` in C), the initialization functions use a default allocator,
-/// based on feature flags:
+/// When either callback is missing (`None` in Rust or `NULL` in C), initialization
+/// replaces both callbacks with the default allocator selected by feature flags:
 ///
 /// - `"rust-allocator"` uses the rust global allocator
 /// - `"c-allocator"` uses an allocator based on `malloc` and `free`
 ///
-/// When both are configured, the `"rust-allocator"` is preferred. When no default allocator is configured,
-/// and custom `zalloc` and `zfree` are provided, the initialization functions will return a [`Z_STREAM_ERROR`].
+/// When both are configured, `rust-allocator` is preferred. Without a default
+/// allocator, a missing callback causes initialization to return `Z_STREAM_ERROR`.
 ///
 /// When custom `zalloc` and `zfree` functions are given, they must adhere to the following contract
 /// to be safe:
@@ -69,6 +76,7 @@ pub struct z_stream {
     pub adler: z_checksum,
     pub reserved: uLong,
 }
+#[cfg(feature = "__internal-api")]
 pub type z_streamp = *mut z_stream;
 
 impl Default for z_stream {
@@ -129,43 +137,51 @@ pub(crate) type z_checksum = c_ulong;
 // opaque to the user
 pub enum internal_state {}
 
-pub const Z_NO_FLUSH: c_int = 0;
-pub const Z_PARTIAL_FLUSH: c_int = 1;
-pub const Z_SYNC_FLUSH: c_int = 2;
-pub const Z_FULL_FLUSH: c_int = 3;
-pub const Z_FINISH: c_int = 4;
-pub const Z_BLOCK: c_int = 5;
-pub const Z_TREES: c_int = 6;
-
-pub const Z_OK: c_int = 0;
-pub const Z_STREAM_END: c_int = 1;
-pub const Z_NEED_DICT: c_int = 2;
-pub const Z_ERRNO: c_int = -1;
-pub const Z_STREAM_ERROR: c_int = -2;
-pub const Z_DATA_ERROR: c_int = -3;
-pub const Z_MEM_ERROR: c_int = -4;
-pub const Z_BUF_ERROR: c_int = -5;
-pub const Z_VERSION_ERROR: c_int = -6;
-
-pub const Z_NO_COMPRESSION: c_int = 0;
 pub const Z_BEST_SPEED: c_int = 1;
 pub const Z_BEST_COMPRESSION: c_int = 9;
 pub const Z_DEFAULT_COMPRESSION: c_int = -1;
-
 pub const Z_DEFLATED: c_int = 8;
-
-pub const Z_BINARY: c_int = 0;
-pub const Z_TEXT: c_int = 1;
-pub const Z_ASCII: c_int = Z_TEXT; /* for compatibility with 1.2.2 and earlier */
 pub const Z_UNKNOWN: c_int = 2;
 
-pub const Z_FILTERED: c_int = 1;
-pub const Z_HUFFMAN_ONLY: c_int = 2;
-pub const Z_RLE: c_int = 3;
-pub const Z_FIXED: c_int = 4;
-pub const Z_DEFAULT_STRATEGY: c_int = 0;
+#[cfg(feature = "__internal-api")]
+pub use self::bindings::*;
 
-pub type gz_headerp = *mut gz_header;
+#[cfg(feature = "__internal-api")]
+mod bindings {
+    use super::{c_int, gz_header};
+
+    pub const Z_NO_FLUSH: c_int = 0;
+    pub const Z_PARTIAL_FLUSH: c_int = 1;
+    pub const Z_SYNC_FLUSH: c_int = 2;
+    pub const Z_FULL_FLUSH: c_int = 3;
+    pub const Z_FINISH: c_int = 4;
+    pub const Z_BLOCK: c_int = 5;
+    pub const Z_TREES: c_int = 6;
+
+    pub const Z_OK: c_int = 0;
+    pub const Z_STREAM_END: c_int = 1;
+    pub const Z_NEED_DICT: c_int = 2;
+    pub const Z_ERRNO: c_int = -1;
+    pub const Z_STREAM_ERROR: c_int = -2;
+    pub const Z_DATA_ERROR: c_int = -3;
+    pub const Z_MEM_ERROR: c_int = -4;
+    pub const Z_BUF_ERROR: c_int = -5;
+    pub const Z_VERSION_ERROR: c_int = -6;
+
+    pub const Z_NO_COMPRESSION: c_int = 0;
+
+    pub const Z_BINARY: c_int = 0;
+    pub const Z_TEXT: c_int = 1;
+    pub const Z_ASCII: c_int = Z_TEXT; /* for compatibility with 1.2.2 and earlier */
+
+    pub const Z_FILTERED: c_int = 1;
+    pub const Z_HUFFMAN_ONLY: c_int = 2;
+    pub const Z_RLE: c_int = 3;
+    pub const Z_FIXED: c_int = 4;
+    pub const Z_DEFAULT_STRATEGY: c_int = 0;
+
+    pub type gz_headerp = *mut gz_header;
+}
 
 /// gzip header information passed to and from zlib routines.
 /// See RFC 1952 for more details on the meanings of these fields.

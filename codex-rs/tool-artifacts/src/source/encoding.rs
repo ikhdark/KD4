@@ -52,7 +52,7 @@ fn decode_source(
     // code units, not binary evidence.
     if matches!(source_encoding, Some("utf-32le" | "utf-32be")) {
         return DecodedFile::Unsupported(Classification::unsupported(
-            decoding_error("read_file does not decode UTF-32; use encoding:hex or encoding:base64 for original bytes", &bytes).to_string(),
+            decoding_error("read_file does not decode UTF-32", &bytes).to_string(),
             source_encoding,
         ), None);
     }
@@ -73,7 +73,7 @@ fn decode_source(
                         )
                         .to_string(),
                     );
-                    let snapshot = (classification.kind == "likely_binary"
+                    let snapshot = (classification.kind == ClassificationKind::LikelyBinary
                         && error.as_bytes().len() <= SMALL_BINARY_SNAPSHOT_BYTES)
                         .then(|| error.into_bytes());
                     DecodedFile::Unsupported(classification, snapshot)
@@ -116,7 +116,7 @@ fn decode_utf16(
             .map_err(|_| decoding_error("read_file found an unpaired UTF-16 surrogate", bytes))?;
         if text.len().saturating_add(character.len_utf8()) > max_bytes {
             return Err(error(
-                "decoded UTF-16 text exceeds the 8 MiB snapshot limit; use encoding:hex or encoding:base64 for original byte pages",
+                "decoded UTF-16 text exceeds the 8 MiB snapshot limit",
             ));
         }
         text.push(character);
@@ -144,20 +144,41 @@ fn decoding_error(message: &str, bytes: &[u8]) -> FunctionCallError {
     ))
 }
 
+pub use codex_protocol::artifact::ClassificationKind;
+
+crate::status::artifact_status!(SelectorCoordinateSpace {
+    DecodedUtf8 => "decoded_utf8",
+    SourceBytes => "source_bytes",
+});
+
+crate::status::artifact_status!(ClassificationConfidence {
+    Low => "low",
+    Medium => "medium",
+    High => "high",
+});
+
 #[derive(serde::Serialize)]
 pub struct Classification {
-    kind: &'static str,
-    confidence: &'static str,
+    kind: ClassificationKind,
+    confidence: ClassificationConfidence,
     reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     encoding: Option<&'static str>,
 }
 
 impl Classification {
+    pub fn is_likely_binary_utf8(&self) -> bool {
+        self.kind == ClassificationKind::LikelyBinary && self.encoding == Some("utf-8")
+    }
+
     pub fn unsupported(reason: String, encoding: Option<&'static str>) -> Self {
         Self {
-            kind: "unsupported_text",
-            confidence: if encoding.is_some() { "high" } else { "low" },
+            kind: ClassificationKind::UnsupportedText,
+            confidence: if encoding.is_some() {
+                ClassificationConfidence::High
+            } else {
+                ClassificationConfidence::Low
+            },
             reason,
             encoding,
         }
@@ -199,8 +220,8 @@ fn decoded_text(
 fn control_classification(bytes: &[u8]) -> Option<Classification> {
     bytes.iter().any(|byte| matches!(byte, 0..=8 | 11 | 14..=31 | 127))
         .then(|| Classification {
-            kind: "likely_binary",
-            confidence: "medium",
+            kind: ClassificationKind::LikelyBinary,
+            confidence: ClassificationConfidence::Medium,
             reason: "non-display control bytes; binary content is likely, not proven".into(),
             encoding: None,
         })
@@ -259,7 +280,7 @@ pub fn annotate(output: &mut serde_json::Value, source: Option<&DecodedSource>) 
     };
     output["source_encoding"] = serde_json::json!(source.encoding);
     output["selector_encoding"] = serde_json::json!("utf-8");
-    output["selector_coordinate_space"] = serde_json::json!("decoded_utf8");
+    output["selector_coordinate_space"] = serde_json::json!(SelectorCoordinateSpace::DecodedUtf8);
     output["source_sha256"] = serde_json::json!(source.sha256);
     output["source_bytes"] = serde_json::json!(source.bytes);
 }

@@ -11,8 +11,10 @@ use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolExecutor;
 use crate::unified_exec::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
 use crate::unified_exec::WriteStdinRequest;
+use crate::unified_exec::process_inventory::ObservationStatus;
 use crate::unified_exec::process_inventory::observation_error;
 use codex_async_utils::OrCancelExt;
+use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::TerminalInteractionEvent;
 use codex_protocol::tool_failure::ToolFailure;
@@ -31,7 +33,7 @@ mod outcome;
 
 use outcome::completed_process_output;
 use outcome::durable_evidence_note;
-use outcome::publish_failure_interaction;
+use outcome::publish_interaction;
 use outcome::stdin_failure;
 use outcome::unconfirmed_interaction_publication;
 
@@ -73,6 +75,16 @@ impl WriteStdinArgs {
         self.wait_for_output.unwrap_or_else(|| {
             self.chars.is_empty() && self.yield_time_ms.is_none() && !self.terminate && !self.close_stdin
         })
+    }
+
+    fn has_interaction_options(&self) -> bool {
+        !self.chars.is_empty()
+            || self.terminate
+            || self.close_stdin
+            || self.acknowledge_only
+            || self.wait_for_output.is_some()
+            || self.yield_time_ms.is_some()
+            || self.max_output_tokens.is_some()
     }
 }
 
@@ -169,10 +181,7 @@ impl WriteStdinHandler {
                 return Err(argument_refusal("build wait acknowledgement is internal to Code Mode"));
             }
             let Some(incarnation) = args.incarnation.filter(|_| {
-                args.status_only && args.chars.is_empty() && !args.terminate
-                    && !args.close_stdin && !args.acknowledge_only && args.event_filter.is_none()
-                    && args.yield_time_ms.is_none() && args.wait_for_output.is_none()
-                    && args.max_output_tokens.is_none()
+                args.status_only && !args.has_interaction_options() && args.event_filter.is_none()
             }) else {
                 return Err(argument_refusal("build wait acknowledgement requires only an owned handle"));
             };
@@ -202,14 +211,7 @@ impl WriteStdinHandler {
             ));
         }
         if args.status_only {
-            if !args.chars.is_empty()
-                || args.terminate
-                || args.close_stdin
-                || args.wait_for_output.is_some()
-                || args.yield_time_ms.is_some()
-                || args.max_output_tokens.is_some()
-                || args.event_filter.is_some()
-            {
+            if args.has_interaction_options() || args.event_filter.is_some() {
                 return Err(argument_refusal(
                     "status_only is observation-only; omit chars, terminate, close_stdin, wait_for_output, yield_time_ms, max_output_tokens and event_filter",
                 ));
@@ -223,13 +225,17 @@ impl WriteStdinHandler {
             let observed = session.services.unified_exec_manager
                 .process_status(args.session_id, incarnation)
                 .await;
-            let observed = if observed.as_ref().map_or(true, |value| value["status"] == "unavailable") {
+            let needs_history = observed.as_ref().map_or(true, |(status, _)| {
+                *status == ObservationStatus::Unavailable
+            });
+            let observed = observed.map(|(_, value)| value);
+            let observed = if needs_history {
                 match session.retained_process_result(args.session_id, incarnation).await {
                     Ok(Some(receipt)) => {
                         let facts = codex_code_mode::command_outcome::CommandOutcome::from_receipt(&receipt);
                         Ok(serde_json::json!({
                             "status_only": true, "session_id": args.session_id, "incarnation": incarnation,
-                            "status": if facts.exited && !facts.shutdown_pending() { "exited" } else { "uncertain" },
+                            "status": ObservationStatus::retained(facts.exited, facts.shutdown),
                             "shutdown": facts.shutdown, "exit_code": receipt["exit_code"],
                             "error": receipt["error"].as_str().map(observation_error),
                             "completion_provenance": receipt["completion_provenance"],
@@ -258,9 +264,7 @@ impl WriteStdinHandler {
         let turn_handoff = matches!(source, ToolCallSource::CodeMode { .. })
             .then(|| turn.tool_call_acceptance.process_handoff());
         if let Some(filter) = &args.event_filter {
-            if !args.chars.is_empty() || args.terminate || args.close_stdin || args.wait_for_output.is_some()
-                || args.yield_time_ms.is_some() || args.max_output_tokens.is_some()
-            {
+            if args.has_interaction_options() {
                 return Err(argument_refusal(
                     "event_filter is observation-only; omit chars, terminate, close_stdin, wait_for_output, yield_time_ms and max_output_tokens",
                 ));
@@ -294,8 +298,8 @@ impl WriteStdinHandler {
                 )
                 .or_cancel(&cancellation_token).await
                 ;
-            let result = match result {
-                Ok(result) => result,
+            let mut result = match result {
+                Ok(result) => result.map(|(_, value)| value),
                 Err(_) => return Err(stdin_failure(
                     &session, ToolFailureCode::Cancelled,
                     "process event subscription cancelled and closed; process and normal output are unchanged".into(),
@@ -306,13 +310,20 @@ impl WriteStdinHandler {
                     Some(cause) => format!("{message}; {}", durable_evidence_note(cause)),
                     None => message,
                 }))?;
+            if let Some(cause) = durable_error {
+                result["durable_evidence_error"] = cause.into();
+            }
             return Ok(boxed_tool_output(codex_tools::JsonToolOutput::with_success(result, Some(true))));
         }
-        let live_incarnation = session
+        // Capture the launch turn with the handle, before this interaction
+        // can retire the process. A finished receipt cannot dispatch input.
+        let identity = session
             .services
             .unified_exec_manager
-            .process_incarnation(args.session_id)
+            .process_identity(args.session_id)
             .await;
+        let live_incarnation = identity.as_ref().map(|(incarnation, _)| *incarnation);
+        let launch_turn_id = identity.and_then(|(_, turn_id)| turn_id);
         let mut durable_error = None;
         if live_incarnation.is_none()
             && args.chars.is_empty()
@@ -368,7 +379,7 @@ impl WriteStdinHandler {
             .await
             .ok()
             .and_then(Result::ok);
-            let detail = status.as_ref().and_then(|status| status["shutdown_error"].as_str())
+            let detail = status.as_ref().and_then(|(_, status)| status["shutdown_error"].as_str())
                 .unwrap_or("process owner did not provide confirmation");
             return Err(stdin_failure(
                 &session,
@@ -446,12 +457,16 @@ impl WriteStdinHandler {
         // Attempted input stays visible even on exit, but a recovery-only
         // receipt must not echo an interaction that was never dispatched.
         let interaction = |call_id: &str, live_id: Option<u32>| {
+            let turn_id = launch_turn_id.as_ref()?;
             ((!input_operation || input_dispatched)
                 && (!args.chars.is_empty() || live_id.is_some()))
-            .then(|| TerminalInteractionEvent {
-                call_id: call_id.to_owned(),
-                process_id: live_id.unwrap_or(args.session_id).to_string(),
-                stdin: args.chars.clone(),
+            .then(|| Event {
+                id: turn_id.clone(),
+                msg: EventMsg::TerminalInteraction(TerminalInteractionEvent {
+                    call_id: call_id.to_owned(),
+                    process_id: live_id.unwrap_or(args.session_id).to_string(),
+                    stdin: args.chars.clone(),
+                }),
             })
         };
         let quiet_on_success = args.quiet_on_success && args.chars.is_empty() && !args.terminate;
@@ -484,33 +499,30 @@ impl WriteStdinHandler {
                 }
                 super::retain_nested_failure_output(&mut output, &session, &turn, &call_id, false);
                 if let Some(event) = interaction(&output.event_call_id, output.process_id)
-                    && !publish_failure_interaction(&session, &turn, bound, event).await
+                    && !publish_interaction(&session, failure_bound, event).await
                 {
                     super::append_notice(&mut output.repair_notice, "\n", unconfirmed_interaction_publication());
                 }
                 return Ok(boxed_tool_output(*output));
             }
-            (Some(bound), Err(UnifiedExecError::ToolHistoryPersistence {
+            (bound, Err(UnifiedExecError::ToolHistoryPersistence {
                 mut message, output, event_call_id, ..
             })) => {
                 if let Some(event) = event_call_id.as_deref().and_then(|id| interaction(id, None))
-                    && !publish_failure_interaction(&session, &turn, bound, event).await
+                    && !publish_interaction(&session, bound, event).await
                 {
                     message.push('\n');
                     message.push_str(unconfirmed_interaction_publication());
                 }
                 return Err(FunctionCallError::Fatal(
-                    super::preserve_durability_failure_output(message, output, &session, &turn, Some(&call_id))
-                        .await,
+                    super::preserve_durability_failure_output(
+                        message, output, &session, &turn, bound.map(|_| call_id.as_str()),
+                    )
+                    .await,
                 ));
             }
             (_, response) => response,
         };
-        if let Err(UnifiedExecError::ToolHistoryPersistence { event_call_id: Some(id), .. }) = &response
-            && let Some(event) = interaction(id, None)
-        {
-            session.send_event(turn.as_ref(), EventMsg::TerminalInteraction(event)).await;
-        }
         let mut unreadable_history = None;
         let response = match response {
             Err(crate::unified_exec::UnifiedExecError::UnknownProcessId { process_id })
@@ -534,22 +546,6 @@ impl WriteStdinHandler {
         };
         let mut response = match response {
             Ok(response) => response,
-            Err(crate::unified_exec::UnifiedExecError::ToolHistoryPersistence {
-                message,
-                output,
-                ..
-            }) => {
-                return Err(FunctionCallError::Fatal(
-                    super::preserve_durability_failure_output(
-                        message,
-                        output,
-                        &session,
-                        &turn,
-                        None,
-                    )
-                    .await,
-                ));
-            }
             Err(err @ (UnifiedExecError::StdinClosed
                 | UnifiedExecError::StdinInputTooLarge { .. }
                 | UnifiedExecError::StdinProcessExited { .. }
@@ -639,8 +635,10 @@ impl WriteStdinHandler {
             }
         }
 
-        if let Some(event) = interaction(&response.event_call_id, response.process_id) {
-            session.send_event(turn.as_ref(), EventMsg::TerminalInteraction(event)).await;
+        if let Some(event) = interaction(&response.event_call_id, response.process_id)
+            && !publish_interaction(&session, failure_bound, event).await
+        {
+            super::append_notice(&mut response.repair_notice, "\n", unconfirmed_interaction_publication());
         }
 
         // Presentation is per receipt, not a change to the process or its streams.

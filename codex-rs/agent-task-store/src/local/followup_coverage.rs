@@ -220,6 +220,7 @@ impl LocalAgentTaskStore {
     ) -> StoreResult<Vec<FollowupSettlement>> {
         let mut tx = self.pool.begin().await?;
         const PAGE_SIZE: usize = 64;
+        let [review, verification] = GateKind::ATTEMPT_SCOPED;
         let mut results = Vec::new();
         let mut seals = HashMap::new();
         let mut after: Option<String> = None;
@@ -254,8 +255,8 @@ impl LocalAgentTaskStore {
             .bind(encode(&AttemptState::Completed)?)
             .bind(encode(&GateStatus::Passed)?)
             .bind(encode(&GateStatus::Waived)?)
-            .bind(encode(&GateKind::Review)?)
-            .bind(encode(&GateKind::Verification)?)
+            .bind(encode(&review)?)
+            .bind(encode(&verification)?)
             .bind(PAGE_SIZE as i64)
             .fetch_all(&mut *tx)
             .await?;
@@ -288,8 +289,8 @@ impl LocalAgentTaskStore {
                     evidence,
                 });
             }
-            // Skip fully deferred pages so they cannot starve later messages.
-            if !full_page || !results.is_empty() {
+            // Complete the sender snapshot even when earlier pages produced work.
+            if !full_page {
                 break;
             }
         }
@@ -304,6 +305,8 @@ impl LocalAgentTaskStore {
         sender_thread_id: &str,
         ids: &[&str],
     ) -> StoreResult<BTreeMap<String, FollowupStatus>> {
+        let [review, verification] = GateKind::ATTEMPT_SCOPED;
+        let [failed, changes_requested, violated] = GateStatus::REJECTED;
         let rows = sqlx::query(
             "SELECT f.coverage_id, f.assignment_id, f.attempt_id, f.message_id,
                     f.consumed_turn_id, f.reviewed, a.state,
@@ -314,11 +317,11 @@ impl LocalAgentTaskStore {
                                   AND v.assignment_id = g.assignment_id AND v.kind = g.kind
                                   AND v.body_json = g.body_json))) AS sealed_gate_rejected,
                     (SELECT json_group_array(json(g.kind)) FROM gates g
-                     WHERE g.assignment_id = a.assignment_id AND g.kind IN (?, ?)
-                       AND (g.status = ? OR NOT EXISTS (
+                     WHERE g.assignment_id = a.assignment_id
+                       AND ((g.kind IN (?, ?) AND NOT EXISTS (
                            SELECT 1 FROM gate_verdicts v WHERE v.attempt_id = a.attempt_id
                               AND v.assignment_id = g.assignment_id AND v.kind = g.kind
-                              AND v.body_json = g.body_json))) AS pending_gates,
+                              AND v.body_json = g.body_json)) OR g.status = ?)) AS pending_gates,
                     EXISTS (SELECT 1 FROM attempts newer WHERE newer.assignment_id = a.assignment_id
                             AND newer.ordinal > a.ordinal) AS superseded
              FROM followup_coverage f
@@ -330,13 +333,13 @@ impl LocalAgentTaskStore {
              WHERE f.root_session_id = ? AND f.sender_thread_id = ?
                AND f.coverage_id IN (SELECT value FROM json_each(?))",
         )
-        .bind(encode(&GateStatus::Failed)?)
-        .bind(encode(&GateStatus::ChangesRequested)?)
-        .bind(encode(&GateStatus::Violated)?)
-        .bind(encode(&GateKind::Review)?)
-        .bind(encode(&GateKind::Verification)?)
-        .bind(encode(&GateKind::Review)?)
-        .bind(encode(&GateKind::Verification)?)
+        .bind(encode(&failed)?)
+        .bind(encode(&changes_requested)?)
+        .bind(encode(&violated)?)
+        .bind(encode(&review)?)
+        .bind(encode(&verification)?)
+        .bind(encode(&review)?)
+        .bind(encode(&verification)?)
         .bind(encode(&GateStatus::Pending)?)
         .bind(ASSIGNMENT_RECORD_VERSION)
         .bind(root_session_id)

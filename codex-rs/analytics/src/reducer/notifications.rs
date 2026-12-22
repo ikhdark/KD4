@@ -149,16 +149,7 @@ impl AnalyticsReducer {
                 thread_id, turn_id, status, error, started_at, completed_at, duration_ms,
                 timing, timing_completed_at_ms,
             } => {
-                let abandoned_tool_status = match &status {
-                    codex_app_server_protocol::TurnStatus::Interrupted => {
-                        Some(ToolItemTerminalStatus::Interrupted)
-                    }
-                    codex_app_server_protocol::TurnStatus::Failed => {
-                        Some(ToolItemTerminalStatus::Failed)
-                    }
-                    codex_app_server_protocol::TurnStatus::Completed
-                    | codex_app_server_protocol::TurnStatus::InProgress => None,
-                };
+                let (status, abandoned_tool_status) = analytics_turn_status(status);
                 let timing_completed_at_ms = option_i64_to_u64(timing_completed_at_ms);
                 let completed_at = option_i64_to_u64(completed_at)
                     .or_else(|| timing_completed_at_ms.map(|ms| ms / 1000));
@@ -183,7 +174,7 @@ impl AnalyticsReducer {
                 turn_state.completed = Some(CompletedTurnState {
                     finalize_after,
                     abandoned_tools: abandoned_tool_status.zip(completed_at_ms),
-                    status: analytics_turn_status(status),
+                    status,
                     turn_error: error,
                     completed_at,
                     duration_ms: option_i64_to_u64(duration_ms),
@@ -260,11 +251,18 @@ impl AnalyticsReducer {
     }
 }
 
-fn analytics_turn_status(status: codex_app_server_protocol::TurnStatus) -> Option<TurnStatus> {
+fn analytics_turn_status(
+    status: codex_app_server_protocol::TurnStatus,
+) -> (Option<TurnStatus>, Option<ToolItemTerminalStatus>) {
+    use codex_app_server_protocol::TurnStatus as ProtocolStatus;
+
     match status {
-        codex_app_server_protocol::TurnStatus::Completed => Some(TurnStatus::Completed),
-        codex_app_server_protocol::TurnStatus::Failed => Some(TurnStatus::Failed),
-        codex_app_server_protocol::TurnStatus::Interrupted => Some(TurnStatus::Interrupted),
-        codex_app_server_protocol::TurnStatus::InProgress => None,
+        ProtocolStatus::Completed => (Some(TurnStatus::Completed), None),
+        ProtocolStatus::Failed => (Some(TurnStatus::Failed), Some(ToolItemTerminalStatus::Failed)),
+        ProtocolStatus::Interrupted => (
+            Some(TurnStatus::Interrupted),
+            Some(ToolItemTerminalStatus::Interrupted),
+        ),
+        ProtocolStatus::InProgress => (None, None),
     }
 }

@@ -35,8 +35,6 @@ pub enum PromptContextCategory {
     DiscoveredToolSchemas,
     Repository,
     AgentRole,
-    Skills,
-    SkillCatalog,
     Plugins,
     PluginCatalog,
     AppDesktop,
@@ -50,14 +48,12 @@ pub enum PromptContextCategory {
 }
 
 impl PromptContextCategory {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 13] = [
         Self::BaseSystem,
         Self::ToolSchemas,
         Self::DiscoveredToolSchemas,
         Self::Repository,
         Self::AgentRole,
-        Self::Skills,
-        Self::SkillCatalog,
         Self::Plugins,
         Self::PluginCatalog,
         Self::AppDesktop,
@@ -68,13 +64,11 @@ impl PromptContextCategory {
         Self::OtherInjected,
     ];
 
-    pub const FIXED_PREFIX: [Self; 11] = [
+    pub const FIXED_PREFIX: [Self; 9] = [
         Self::BaseSystem,
         Self::ToolSchemas,
         Self::Repository,
         Self::AgentRole,
-        Self::Skills,
-        Self::SkillCatalog,
         Self::Plugins,
         Self::PluginCatalog,
         Self::AppDesktop,
@@ -89,8 +83,6 @@ impl PromptContextCategory {
             Self::DiscoveredToolSchemas => "discovered_tool_schemas",
             Self::Repository => "repository",
             Self::AgentRole => "agent_role",
-            Self::Skills => "skills",
-            Self::SkillCatalog => "skill_catalog",
             Self::Plugins => "plugins",
             Self::PluginCatalog => "plugin_catalog",
             Self::AppDesktop => "app_desktop",
@@ -113,7 +105,6 @@ impl PromptContextCategory {
             Self::BaseSystem
                 | Self::Repository
                 | Self::AgentRole
-                | Self::Skills
                 | Self::Plugins
                 | Self::AppDesktop
                 | Self::EnvironmentPermissions
@@ -800,10 +791,6 @@ fn category_for_stable_kind(kind: StableContextKind) -> PromptContextCategory {
         StableContextKind::Repository | StableContextKind::RepositoryObservation => {
             PromptContextCategory::Repository
         }
-        StableContextKind::SkillUsage | StableContextKind::SelectedSkill => {
-            PromptContextCategory::Skills
-        }
-        StableContextKind::SkillCatalog => PromptContextCategory::SkillCatalog,
         StableContextKind::DesktopApp | StableContextKind::AppContext => {
             PromptContextCategory::AppDesktop
         }

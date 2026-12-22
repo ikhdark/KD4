@@ -64,7 +64,7 @@ pub(crate) async fn run(
         turn_id: turn_id.clone(),
         transcript_path: NullableString::from_path(transcript_path),
         cwd: cwd.display().to_string(),
-        hook_event_name: "Interrupt".to_string(),
+        hook_event_name: HookEventName::Interrupt.into(),
         model,
         permission_mode,
     }) {

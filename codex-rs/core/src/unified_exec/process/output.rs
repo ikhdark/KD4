@@ -333,7 +333,7 @@ impl UnifiedExecProcess {
         let artifact = self.raw_output_artifact.as_ref().and_then(|artifact| artifact.try_lock().ok());
         let mut reference = RawOutputArtifact::output_reference(artifact.as_deref());
         if artifact.is_none() {
-            reference["retrieval_availability"] = "unknown".into();
+            reference["retrieval_availability"] = codex_tool_artifacts::RetrievalAvailability::Unknown.as_str().into();
         }
         reference
     }

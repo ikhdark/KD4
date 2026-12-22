@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use codex_code_mode::CellId;
+use codex_code_mode::CellState;
 use codex_code_mode::RuntimeResponse;
 use codex_protocol::items::DynamicToolCallItem;
 use codex_protocol::items::DynamicToolCallStatus;
@@ -24,78 +25,38 @@ pub(in crate::tools::code_mode) fn observation_error_response(cell_id: &CellId, 
     }
 }
 
-pub(in crate::tools::code_mode) fn runtime_response_is_terminal(response: &RuntimeResponse) -> bool {
-    matches!(
-        response,
-        RuntimeResponse::Terminated { .. } | RuntimeResponse::Result { .. }
-    )
-}
-
 pub(in crate::tools::code_mode) fn failed_code_mode_cell_item(
     call_id: &str,
     response: &RuntimeResponse,
     observation_failed: bool,
     duration: Duration,
 ) -> Option<DynamicToolCallItem> {
-    let (cell_id, state, status, error) = match response {
-        RuntimeResponse::Result {
-            cell_id,
-            error_text: Some(error),
-            ..
-        } if observation_failed => (
-            cell_id.as_str(),
-            "in_progress",
-            DynamicToolCallStatus::InProgress,
-            Some(bounded_failed_cell_error(error)),
-        ),
-        RuntimeResponse::Result {
-            cell_id,
-            error_text: Some(error),
-            ..
-        } => (
-            cell_id.as_str(),
-            "failed",
-            DynamicToolCallStatus::Failed,
-            Some(failed_cell_diagnostic(call_id, error)),
-        ),
-        RuntimeResponse::Terminated { cell_id, .. } => (
-            cell_id.as_str(),
-            "terminated",
-            DynamicToolCallStatus::Failed,
-            Some("code-mode cell terminated before completion".to_string()),
-        ),
-        RuntimeResponse::Yielded { cell_id, .. } => (
-            cell_id.as_str(),
-            "in_progress",
-            DynamicToolCallStatus::InProgress,
-            None,
-        ),
-        RuntimeResponse::ExplicitYield { cell_id, .. } => (
-            cell_id.as_str(),
-            "yielded",
-            DynamicToolCallStatus::InProgress,
-            None,
-        ),
-        RuntimeResponse::Result {
-            cell_id,
-            error_text: None,
-            ..
-        } => (
-            cell_id.as_str(),
-            "completed",
-            DynamicToolCallStatus::Completed,
-            None,
-        ),
+    let cell_id = response.cell_id().as_str();
+    let mut state = response.state();
+    let error = match response {
+        RuntimeResponse::Result { error_text: Some(error), .. } if observation_failed => {
+            state = CellState::InProgress;
+            Some(bounded_failed_cell_error(error))
+        }
+        RuntimeResponse::Result { error_text: Some(error), .. } => {
+            Some(failed_cell_diagnostic(call_id, error))
+        }
+        RuntimeResponse::Terminated { .. } => Some("code-mode cell terminated before completion".to_string()),
+        RuntimeResponse::Result { error_text: None, .. }
+        | RuntimeResponse::Yielded { .. }
+        | RuntimeResponse::ExplicitYield { .. } => None,
+    };
+    let (status, success) = match state {
+        CellState::InProgress | CellState::Yielded => (DynamicToolCallStatus::InProgress, None),
+        CellState::Failed | CellState::Terminated => (DynamicToolCallStatus::Failed, Some(false)),
+        CellState::Completed => (DynamicToolCallStatus::Completed, Some(true)),
     };
 
     // A terminal cell has a known empty content list: its payload is carried by
     // the tool response, not this lifecycle item. Match the persisted response
     // event's Vec so live and replayed full history serialize identically.
     // In-progress cells still have unknown content.
-    let content_items = match status {
-        DynamicToolCallStatus::InProgress | DynamicToolCallStatus::Cancelled | DynamicToolCallStatus::Unknown => None,
-        DynamicToolCallStatus::Completed | DynamicToolCallStatus::Failed => Some(Vec::new()),
-    };
+    let content_items = success.map(|_| Vec::new());
     Some(DynamicToolCallItem {
         id: format!("code-mode-cell:{cell_id}"),
         namespace: Some(FAILED_CELL_ITEM_NAMESPACE.to_string()),
@@ -105,11 +66,7 @@ pub(in crate::tools::code_mode) fn failed_code_mode_cell_item(
             "cell_id": cell_id,
             "state": state,
         }),
-        success: match status {
-            DynamicToolCallStatus::InProgress | DynamicToolCallStatus::Cancelled | DynamicToolCallStatus::Unknown => None,
-            DynamicToolCallStatus::Completed => Some(true),
-            DynamicToolCallStatus::Failed => Some(false),
-        },
+        success,
         status,
         content_items,
         error,

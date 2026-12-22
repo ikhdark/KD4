@@ -219,7 +219,7 @@ impl CompletedSnapshotEvent {
         self.replay_bytes.saturating_add(self.serialized.get().len())
     }
 
-    pub(super) fn completion(&self) -> Option<bool> {
+    pub(super) fn completion(&self) -> super::TerminalState {
         super::terminal::terminal_completion(&self.event)
     }
 

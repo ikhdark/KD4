@@ -139,6 +139,15 @@ pub(super) fn map_additional_context(
 }
 
 impl TurnRequestProcessor {
+    pub(in crate::request_processors) fn validate_queue_context(
+        context: &Option<IndexMap<String, AdditionalContextEntry>>,
+    ) -> Result<(), JSONRPCErrorError> {
+        if context.is_some() {
+            map_additional_context(context.clone())?;
+        }
+        Ok(())
+    }
+
     pub(in crate::request_processors) fn validate_queue_input(input: &[V2UserInput]) -> Result<(), JSONRPCErrorError> {
         if input.is_empty() {
             return Err(invalid_params("queued input must not be empty"));
@@ -162,7 +171,29 @@ impl TurnRequestProcessor {
     pub(super) fn validate_v2_input_limit(items: &[V2UserInput]) -> Result<(), JSONRPCErrorError> {
         let actual_chars: usize = items.iter().map(V2UserInput::text_char_count).sum();
         if actual_chars > MAX_USER_INPUT_TEXT_CHARS {
-            return Err(Self::input_too_large_error(actual_chars));
+            // Never infer an attachment from unstructured user directions.
+            let mut directions = 0;
+            let mut bytes = 0usize;
+            for item in items {
+                if let V2UserInput::LocalPath { content, .. } = item {
+                    bytes = bytes.saturating_add(content.len());
+                } else {
+                    directions += item.text_char_count();
+                }
+            }
+            if directions > MAX_USER_INPUT_TEXT_CHARS
+                || bytes > codex_protocol::user_input::MAX_USER_ATTACHMENT_BYTES
+            {
+                let mut error = Self::input_too_large_error(actual_chars);
+                error.message.push_str(" Keep instructions inline and submit documents as localPath attachments (32 MiB total before transport and queue limits).");
+                return Err(error);
+            }
+            if !codex_protocol::models::attachment_locators_fit(items.iter().filter_map(|item| match item {
+                V2UserInput::LocalPath { path, content } => Some((path.as_path(), content.len())),
+                _ => None,
+            })) {
+                return Err(invalid_params("Attachment locators exceed context budget; split the document set"));
+            }
         }
         Ok(())
     }

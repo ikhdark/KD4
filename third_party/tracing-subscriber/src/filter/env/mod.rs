@@ -203,7 +203,7 @@ pub struct EnvFilter {
     has_dynamics: bool,
     by_id: RwLock<HashMap<span::Id, Arc<directive::SpanMatcher>>>,
     by_cs: RwLock<HashMap<callsite::Identifier, directive::CallsiteMatcher>>,
-    scope: ThreadLocal<RefCell<Vec<(span::Id, Arc<directive::SpanMatcher>)>>>,
+    scope: ThreadLocal<RefCell<SpanScope>>,
     regex: bool,
 }
 
@@ -225,6 +225,7 @@ impl Clone for EnvFilter {
     }
 }
 
+type SpanScope = Vec<(span::Id, Arc<directive::SpanMatcher>)>;
 type FieldMap<T> = HashMap<Field, T>;
 
 /// Indicates that an error occurred while parsing a `EnvFilter` from an

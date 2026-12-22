@@ -1,6 +1,10 @@
 //! Compression, materialization and cleanup measurements shared by the worker and append path.
 
 use std::time::Duration;
+use std::time::Instant;
+
+use super::worker::CompressionOutcome;
+use crate::persistence_metrics::saturating_i64;
 
 const FILE_COMPRESSED_BYTES_HISTOGRAM: &str = "codex.rollout_compression.file.compressed_bytes";
 const FILE_COUNTER: &str = "codex.rollout_compression.file";
@@ -14,61 +18,91 @@ const RUN_DURATION_HISTOGRAM: &str = "codex.rollout_compression.run.duration_ms"
 const RATIO_BASIS_POINTS: u128 = 10_000;
 const TEMP_CLEANUP_COUNTER: &str = "codex.rollout_compression.temp_cleanup";
 
-pub(super) fn file(outcome: &'static str) {
-    counter(FILE_COUNTER, &[("outcome", outcome)]);
+pub(super) enum FileEvent {
+    Scanned,
+    Measured(CompressionOutcome, Duration, Option<u64>, Option<u64>),
+    Failed(Option<Duration>),
 }
 
-pub(super) fn file_duration(outcome: &'static str, duration: Duration) {
-    duration_histogram(FILE_DURATION_HISTOGRAM, duration, &[("outcome", outcome)]);
-}
-
-pub(super) fn source_bytes(outcome: &'static str, bytes: u64) {
-    histogram(
-        FILE_SOURCE_BYTES_HISTOGRAM,
-        saturating_i64(bytes),
-        &[("outcome", outcome)],
-    );
-}
-
-pub(super) fn compressed_bytes(outcome: &'static str, bytes: u64) {
-    histogram(
-        FILE_COMPRESSED_BYTES_HISTOGRAM,
-        saturating_i64(bytes),
-        &[("outcome", outcome)],
-    );
-}
-
-pub(super) fn compression_ratio(
-    outcome: &'static str,
-    source_bytes: u64,
-    compressed_bytes: u64,
-) {
-    if source_bytes == 0 {
-        return;
+pub(super) fn file(event: FileEvent) {
+    let (tag, duration, source_bytes, compressed_bytes) = match event {
+        FileEvent::Scanned => ("scanned", None, None, None),
+        FileEvent::Failed(duration) => ("failed", duration, None, None),
+        FileEvent::Measured(outcome, elapsed, source, compressed) => {
+            (outcome.tag(), Some(elapsed), source, compressed)
+        }
+    };
+    let tags = [("outcome", tag)];
+    counter(FILE_COUNTER, &tags);
+    if let Some(duration) = duration {
+        duration_histogram(FILE_DURATION_HISTOGRAM, duration, &tags);
     }
-    // Keep the ratio histogram integer-valued while preserving sub-percent precision.
-    let ratio = (u128::from(compressed_bytes) * RATIO_BASIS_POINTS) / u128::from(source_bytes);
-    histogram(
-        FILE_COMPRESSION_RATIO_HISTOGRAM,
-        saturating_i64(ratio),
-        &[("outcome", outcome)],
-    );
+    if let Some(source) = source_bytes {
+        histogram(FILE_SOURCE_BYTES_HISTOGRAM, saturating_i64(source), &tags);
+    }
+    if let Some(compressed) = compressed_bytes {
+        histogram(FILE_COMPRESSED_BYTES_HISTOGRAM, saturating_i64(compressed), &tags);
+        if let Some(source) = source_bytes.filter(|bytes| *bytes != 0) {
+            // Keep the ratio histogram integer-valued while preserving sub-percent precision.
+            let ratio = (u128::from(compressed) * RATIO_BASIS_POINTS) / u128::from(source);
+            histogram(FILE_COMPRESSION_RATIO_HISTOGRAM, saturating_i64(ratio), &tags);
+        }
+    }
 }
 
-pub(super) fn materialize(outcome: &'static str) {
-    counter(MATERIALIZE_COUNTER, &[("outcome", outcome)]);
+pub(super) enum Materialization {
+    PlainExists,
+    Missing,
+    MaterializedConcurrently,
+    Failed,
+    Decompressed,
 }
 
-pub(super) fn run(status: &'static str) {
-    counter(RUN_COUNTER, &[("status", status)]);
+pub(super) fn materialize(outcome: Materialization) {
+    let tag = match outcome {
+        Materialization::PlainExists => "plain_exists",
+        Materialization::Missing => "missing",
+        Materialization::MaterializedConcurrently => "materialized_concurrently",
+        Materialization::Failed => "failed",
+        Materialization::Decompressed => "decompressed",
+    };
+    counter(MATERIALIZE_COUNTER, &[("outcome", tag)]);
 }
 
-pub(super) fn run_duration(status: &'static str, duration: Duration) {
-    duration_histogram(RUN_DURATION_HISTOGRAM, duration, &[("status", status)]);
+pub(super) enum RunStatus {
+    SkippedAlreadyRunning,
+    Started,
+    Failed(Option<Instant>),
+    Stopped(Instant),
+    Completed(Instant),
 }
 
-pub(super) fn temp_cleanup(outcome: &'static str) {
-    counter(TEMP_CLEANUP_COUNTER, &[("outcome", outcome)]);
+pub(super) fn run(status: RunStatus) {
+    let (status, started) = match status {
+        RunStatus::SkippedAlreadyRunning => ("skipped_already_running", None),
+        RunStatus::Started => ("started", None),
+        RunStatus::Failed(started) => ("failed", started),
+        RunStatus::Stopped(started) => ("stopped", Some(started)),
+        RunStatus::Completed(started) => ("completed", Some(started)),
+    };
+    let tags = [("status", status)];
+    counter(RUN_COUNTER, &tags);
+    if let Some(started) = started {
+        duration_histogram(RUN_DURATION_HISTOGRAM, started.elapsed(), &tags);
+    }
+}
+
+pub(super) enum TempCleanup {
+    Removed,
+    Failed,
+}
+
+pub(super) fn temp_cleanup(outcome: TempCleanup) {
+    let tag = match outcome {
+        TempCleanup::Removed => "removed",
+        TempCleanup::Failed => "failed",
+    };
+    counter(TEMP_CLEANUP_COUNTER, &[("outcome", tag)]);
 }
 
 fn counter(name: &str, tags: &[(&str, &str)]) {
@@ -90,8 +124,4 @@ fn duration_histogram(name: &str, duration: Duration, tags: &[(&str, &str)]) {
         return;
     };
     let _ = metrics.record_duration(name, duration, tags);
-}
-
-fn saturating_i64(value: impl TryInto<i64>) -> i64 {
-    value.try_into().unwrap_or(i64::MAX)
 }

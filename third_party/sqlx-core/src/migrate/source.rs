@@ -285,12 +285,3 @@ fn checksum_with(sql: &str, ignored_chars: &BTreeSet<char>) -> Vec<u8> {
 
     migration::checksum_fragments(sql.split(|c| ignored_chars.contains(&c)))
 }
-
-const INVALID_NAMES: &[&str] = &[
-    "schema.sql",
-    "schema_dump.sql",
-    "_name.sql",
-    "9223372036854775808_name.sql",
-    "-1_name.sql",
-    "0_name.sql",
-];

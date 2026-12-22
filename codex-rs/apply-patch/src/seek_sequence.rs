@@ -100,12 +100,31 @@ pub(crate) fn candidate_starts_at_any_tier(
 /// Matching tiers in decreasing strictness: exact match, then ignoring trailing
 /// whitespace, then ignoring leading and trailing whitespace, then normalizing
 /// Unicode punctuation and whitespace.
-const TIERS: [&str; 4] = [
-    "exact",
-    "trailing-whitespace",
-    "whitespace",
-    "Unicode-normalized",
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MatchTier {
+    Exact,
+    TrailingWhitespace,
+    Whitespace,
+    UnicodeNormalized,
+}
+
+const TIERS: [MatchTier; 4] = [
+    MatchTier::Exact,
+    MatchTier::TrailingWhitespace,
+    MatchTier::Whitespace,
+    MatchTier::UnicodeNormalized,
 ];
+
+impl std::fmt::Display for MatchTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Exact => "exact",
+            Self::TrailingWhitespace => "trailing-whitespace",
+            Self::Whitespace => "whitespace",
+            Self::UnicodeNormalized => "Unicode-normalized",
+        })
+    }
+}
 
 // ------------------------------------------------------------------
 // Final, most permissive pass – attempt to match after *normalising*
@@ -137,23 +156,23 @@ fn tier_matches(
     pattern: &[String],
     search_start: usize,
     last_start: usize,
-    strictness: &str,
+    strictness: MatchTier,
     limit: usize,
 ) -> Vec<usize> {
     match strictness {
-        "trailing-whitespace" => {
+        MatchTier::TrailingWhitespace => {
             let pattern = pattern.iter().map(|line| line.trim_end()).collect::<Vec<_>>();
             bounded_matches(lines, &pattern, search_start, last_start, limit, |line, expected| {
                 line.trim_end() == *expected
             })
         }
-        "whitespace" => {
+        MatchTier::Whitespace => {
             let pattern = pattern.iter().map(|line| line.trim()).collect::<Vec<_>>();
             bounded_matches(lines, &pattern, search_start, last_start, limit, |line, expected| {
                 line.trim() == *expected
             })
         }
-        "Unicode-normalized" => {
+        MatchTier::UnicodeNormalized => {
             let pattern = pattern
                 .iter()
                 .map(|line| normalise(line).collect::<String>())
@@ -162,7 +181,7 @@ fn tier_matches(
                 normalise(line).eq(expected.chars())
             })
         }
-        _ => bounded_matches(lines, pattern, search_start, last_start, limit, |line, expected| {
+        MatchTier::Exact => bounded_matches(lines, pattern, search_start, last_start, limit, |line, expected| {
             line == expected.as_str()
         }),
     }
@@ -247,5 +266,5 @@ fn bounded_matches<P: Eq>(
 pub(crate) struct AmbiguousMatch {
     pub(crate) first_line: usize,
     pub(crate) second_line: usize,
-    pub(crate) strictness: &'static str,
+    pub(crate) strictness: MatchTier,
 }

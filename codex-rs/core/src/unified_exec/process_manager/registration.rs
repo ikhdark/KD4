@@ -299,6 +299,7 @@ impl UnifiedExecProcessManager {
             command_execution_id,
             parent_tool_execution_id: parent_tool_execution_id.clone(),
             call_id: context.call_id.clone(),
+            launch_turn_id: context.turn.sub_id.clone(),
             process_id,
             cwd: cwd.clone(),
             initial_exec_command_active,

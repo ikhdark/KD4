@@ -265,7 +265,6 @@ impl Session {
         mut initial_history: InitialHistory,
         fork_origins: DiagnosticOrigins,
         initial_service_tier_warning: Option<String>,
-        skills_service: Arc<SkillsService>,
         plugins_manager: Arc<PluginsManager>,
         mcp_manager: Arc<McpManager>,
         code_mode_session_provider: Arc<dyn codex_code_mode::CodeModeSessionProvider>,
@@ -537,7 +536,7 @@ impl Session {
         let session_result: anyhow::Result<Arc<Self>> = async {
             // Already settled by the join above. A rejected config lock fails
             // the start here, through the same rollback as any later error,
-            // instead of after coordination, Git, instruction and skill work.
+            // instead of after coordination, Git, instruction and hook work.
             config_validation?;
             agent_control
                 .task_coordinator()
@@ -624,24 +623,8 @@ impl Session {
             let agents_md_manager = Arc::new(
                 AgentsMdManager::new(user_instructions).with_thread_id(thread_id.to_string()),
             );
-            // Warm under the repository-skill authority the first turn will use.
-            let plugin_skill_warmup = async {
-                load_skills_snapshot(&config, &plugins_manager, &skills_service, &resolved_environments)
-                    .await
-                    .outcome()
-                    .errors
-                    .clone()
-            }
-            .instrument(info_span!(
-                "session_init.plugin_skill_warmup",
-                otel.name = "session_init.plugin_skill_warmup",
-            ));
-            // Git discovery, instructions, skill warmup and hook discovery each
-            // read only the resolved environment and the configuration, so they
-            // overlap. Plugin loading is shared per configuration, so the two
-            // branches that need it wait on one load. Hook discovery only
-            // starts here: its outcome is taken where it was built before.
-            let (initial_git_workspace, (), plugin_skill_errors, hooks_result) = tokio::join!(
+        // Join independent startup work on the resolved environment.
+            let (initial_git_workspace, (), hooks_result) = tokio::join!(
                 phases.observe_branch(
                     "git_workspace",
                     git_workspace.snapshot_with_project_discovery(
@@ -653,7 +636,6 @@ impl Session {
                     "agents_md",
                     agents_md_manager.refresh(&config, &resolved_environments),
                 ),
-                phases.observe_branch("plugin_skill_warmup", plugin_skill_warmup),
                 phases.observe_branch(
                     "hooks",
                     build_hooks_for_config(
@@ -676,14 +658,7 @@ impl Session {
                     },
                 )],
             );
-            for err in &plugin_skill_errors {
-                if err.is_warning {
-                    warn!("skill metadata warning {}: {}", err.path.display(), err.message);
-                } else {
-                    error!("failed to load skill {}: {}", err.path.display(), err.message);
-                }
-            }
-            phases.mark("git_agents_md_skills_hooks");
+        phases.mark("git_agents_md_hooks");
             session_configuration.thread_name = thread_name.clone();
             export_config_lock_if_configured(&session_configuration, thread_id).await?;
             let mut state = SessionState::new_with_auto_compact_window_ids(
@@ -820,7 +795,6 @@ impl Session {
                 models_manager: Arc::clone(&models_manager),
                 tool_approvals: Mutex::new(ApprovalStore::default()),
 
-                skills_service,
                 agents_md_manager,
                 plugins_manager: Arc::clone(&plugins_manager),
                 mcp_manager: Arc::clone(&mcp_manager),
@@ -837,7 +811,6 @@ impl Session {
                 state_db: state_db_ctx.clone(),
                 live_thread: live_thread_init.thread().clone(),
                 thread_store: Arc::clone(&thread_store),
-                attestation_provider: attestation_provider.clone(),
                 model_client: ModelClient::new(
                     Some(Arc::clone(&auth_manager)),
                     thread_id,

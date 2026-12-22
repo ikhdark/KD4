@@ -1,5 +1,6 @@
 use super::*;
 use crate::agent::control::{AgentReportIdentity, AgentReportSnapshot, ListedAgent};
+use codex_tools::builtin_specs::CompletedAgentStatus;
 use codex_tools::builtin_specs::create_list_agents_tool;
 use codex_tools::ToolSpec;
 use serde_json::json;
@@ -50,10 +51,7 @@ impl Handler {
         args.path_prefix = args
             .path_prefix
             .map(|prefix| prefix.trim_end_matches('/').to_string());
-        session
-            .services
-            .agent_control
-            .register_session_root(session.thread_id, turn.parent_thread_id);
+        target::register_session_root(&session, &turn);
         let (agents, mut task_snapshots) = session
             .services
             .agent_control
@@ -99,40 +97,36 @@ impl Handler {
                     Some(task) => Ok(task),
                     None => coordinator.get_agent_task(binding.assignment_id, Some(0)).await,
                 };
+                let mut row = json!({
+                    "assignment_id": binding.assignment_id, "attempt_id": binding.attempt_id,
+                    "agent_path": binding.agent_path, "task_name": binding.task_name,
+                });
                 let task = match loaded {
                     Ok(task) if task.current_attempt.attempt_id == binding.attempt_id => task,
                     Ok(_) => {
-                        typed_tasks.push(json!({
-                            "assignment_id": binding.assignment_id, "attempt_id": binding.attempt_id,
-                            "agent_path": binding.agent_path, "task_name": binding.task_name,
-                            "health": "binding_changed", "obligation_resolved": false,
-                        }));
+                        row["health"] = json!(TaskHealth::BindingChanged);
+                        row["obligation_resolved"] = false.into();
+                        typed_tasks.push(row);
                         continue;
                     }
                     Err(error) if assignment_local_failure(&error) => {
-                        typed_tasks.push(json!({
-                            "assignment_id": binding.assignment_id, "attempt_id": binding.attempt_id,
-                            "agent_path": binding.agent_path, "task_name": binding.task_name,
-                            "health": "unavailable", "obligation_resolved": false,
-                            "error": task_store_error_detail("list_agents", error),
-                        }));
+                        row["health"] = json!(TaskHealth::Unavailable);
+                        row["obligation_resolved"] = false.into();
+                        row["error"] = task_store_error_detail("list_agents", error).into();
+                        typed_tasks.push(row);
                         continue;
                     }
                     Err(error) => return Err(FunctionCallError::RespondToModel(task_store_error_detail("list_agents", error))),
                 };
-                typed_tasks.push(json!({
-                    "assignment_id": binding.assignment_id,
-                    "attempt_id": binding.attempt_id,
-                    "agent_path": binding.agent_path,
-                    "task_name": binding.task_name,
-                    "workspace_id": task.assignment.workspace_id,
-                    "last_progress_at": task.workspace_status.last_progress_at,
-                    "lease_state": task.workspace_status.lease_state,
-                    "pending_gates": task.workspace_status.pending_gates,
-                    "stale_reason": task.workspace_status.stale_reason,
-                    "next_required_action": task.workspace_status.next_required_action,
-                    "nudge_sent_at": task.workspace_status.nudge_sent_at,
-                }));
+                let status = &task.workspace_status;
+                row["workspace_id"] = json!(task.assignment.workspace_id);
+                row["last_progress_at"] = json!(status.last_progress_at);
+                row["lease_state"] = json!(status.lease_state);
+                row["pending_gates"] = json!(status.pending_gates);
+                row["stale_reason"] = json!(status.stale_reason);
+                row["next_required_action"] = json!(status.next_required_action);
+                row["nudge_sent_at"] = json!(status.nudge_sent_at);
+                typed_tasks.push(row);
             }
         }
 
@@ -237,13 +231,6 @@ impl ListedAgentStatus {
     }
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum CompletedAgentStatus {
-    Completed,
-    CompletedWithSurface,
-}
-
 #[derive(Debug, Serialize)]
 pub(crate) struct ListAgentsResult {
     agents: Vec<ListedAgentView>,
@@ -292,7 +279,7 @@ impl ListAgentsResult {
         self.agents.iter().any(|agent| {
             let status = &agent.agent_status;
             (status.has_failure_report() || (!omit_completed && status.has_completed_report()))
-                && serde_json::to_writer(&mut budget, status).is_err()
+                && !budget.charge(status)
         })
     }
 

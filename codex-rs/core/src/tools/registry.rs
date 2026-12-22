@@ -86,9 +86,36 @@ pub(crate) use schema_diagnostics::argument_schema_diagnostic;
 pub(crate) use schema_diagnostics::bounded_preflight_diagnostic;
 use schema_diagnostics::is_validator_indeterminate;
 
-fn record_lifecycle_phase(invocation: &ToolInvocation, phase: &'static str, started: Instant) {
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ToolUnavailableReason {
+    ToolNotRegistered,
+    NetworkPolicyAmendment,
+}
+
+#[derive(Clone, Copy)]
+enum LifecyclePhase {
+    NotifyStart,
+    PreHooks,
+    Handler,
+    PostHooks,
+    AdditionalContext,
+    Projection,
+    NotifyFinish,
+}
+
+fn record_lifecycle_phase(invocation: &ToolInvocation, phase: LifecyclePhase, started: Instant) {
     let tool_name = flat_tool_name(&invocation.tool_name);
     let elapsed = started.elapsed();
+    let label = match phase {
+        LifecyclePhase::NotifyStart => "notify_start",
+        LifecyclePhase::PreHooks => "pre_hooks",
+        LifecyclePhase::Handler => "handler",
+        LifecyclePhase::PostHooks => "post_hooks",
+        LifecyclePhase::AdditionalContext => "additional_context",
+        LifecyclePhase::Projection => "projection",
+        LifecyclePhase::NotifyFinish => "notify_finish",
+    };
     invocation
         .step_context
         .turn
@@ -96,13 +123,16 @@ fn record_lifecycle_phase(invocation: &ToolInvocation, phase: &'static str, star
         .record_duration(
             TOOL_LIFECYCLE_PHASE_DURATION_METRIC,
             elapsed,
-            &[("phase", phase), ("tool", tool_name.as_ref())],
+            &[("phase", label), ("tool", tool_name.as_ref())],
         );
     match phase {
-        "pre_hooks" => record_pre_tool_hook(elapsed),
-        "post_hooks" => record_post_tool_hook(elapsed),
-        "projection" => record_output_projection(elapsed),
-        _ => {}
+        LifecyclePhase::PreHooks => record_pre_tool_hook(elapsed),
+        LifecyclePhase::PostHooks => record_post_tool_hook(elapsed),
+        LifecyclePhase::Projection => record_output_projection(elapsed),
+        LifecyclePhase::NotifyStart
+        | LifecyclePhase::Handler
+        | LifecyclePhase::AdditionalContext
+        | LifecyclePhase::NotifyFinish => {}
     }
 }
 
@@ -246,6 +276,19 @@ impl ToolRegistry {
                 turn_state.tool_calls = turn_state.tool_calls.saturating_add(1);
             }
         }
+        let log_rejection = |message: &str, tags: &[(&str, &str)], fields: &[(&str, &str)]| {
+            let log_payload = invocation.payload.log_payload();
+            otel.tool_result_with_tags(
+                tool_name_flat.as_ref(),
+                &call_id_owned,
+                log_payload.as_ref(),
+                Duration::ZERO,
+                /*success*/ false,
+                message,
+                tags,
+                fields,
+            );
+        };
         let (tool, tool_spec, input_schema, code_mode_argument_preflight, external_tool) =
             match self.tools.get(&tool_name) {
                 Some(registered) => (
@@ -257,17 +300,7 @@ impl ToolRegistry {
                 ),
                 None => {
                     let message = unsupported_tool_call_message(&invocation.payload, &tool_name, &self.tools);
-                    let log_payload = invocation.payload.log_payload();
-                    otel.tool_result_with_tags(
-                        tool_name_flat.as_ref(),
-                        &call_id_owned,
-                        log_payload.as_ref(),
-                        Duration::ZERO,
-                        /*success*/ false,
-                        &message,
-                        &base_tool_result_tags,
-                        /*extra_trace_fields*/ &[],
-                    );
+                    log_rejection(&message, &base_tool_result_tags, &[]);
                     let err = tool_not_registered_failure(
                         message,
                         codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
@@ -305,17 +338,7 @@ impl ToolRegistry {
             let message = format!(
                 "tool {tool_name} invoked with incompatible payload; expected {expected}. The tool was not run; retry with the declared format."
             );
-            let log_payload = invocation.payload.log_payload();
-            otel.tool_result_with_tags(
-                tool_name_flat.as_ref(),
-                &call_id_owned,
-                log_payload.as_ref(),
-                Duration::ZERO,
-                /*success*/ false,
-                &message,
-                &tool_result_tags,
-                &extra_trace_fields,
-            );
+            log_rejection(&message, &tool_result_tags, &extra_trace_fields);
             let err = FunctionCallError::structured(
                 codex_protocol::tool_failure::ToolFailure::no_effects(
                     codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
@@ -355,17 +378,7 @@ impl ToolRegistry {
                 );
             }
             let message = failure.to_string();
-            let log_payload = invocation.payload.log_payload();
-            otel.tool_result_with_tags(
-                tool_name_flat.as_ref(),
-                &call_id_owned,
-                log_payload.as_ref(),
-                Duration::ZERO,
-                /*success*/ false,
-                &message,
-                &tool_result_tags,
-                &extra_trace_fields,
-            );
+            log_rejection(&message, &tool_result_tags, &extra_trace_fields);
             let err = FunctionCallError::structured(failure);
             dispatch_state.try_complete();
             return Err(err);
@@ -373,7 +386,7 @@ impl ToolRegistry {
 
         let phase_started = Instant::now();
         let start_result = notify_tool_start(&invocation).await;
-        record_lifecycle_phase(&invocation, "notify_start", phase_started);
+        record_lifecycle_phase(&invocation, LifecyclePhase::NotifyStart, phase_started);
         if let Err(error) = start_result {
             notify_tool_finish_if_unclaimed(
                 &invocation,
@@ -569,7 +582,7 @@ impl ToolRegistry {
                 },
             )
             .await;
-        record_lifecycle_phase(&invocation, "handler", phase_started);
+        record_lifecycle_phase(&invocation, LifecyclePhase::Handler, phase_started);
         if !external_tool
             && tool_name == ToolName::plain("write_stdin")
             && tool.semantic_tool_name() == ToolName::plain("write_stdin")
@@ -651,7 +664,7 @@ impl ToolRegistry {
                     additional_contexts: Vec::new(),
                     feedback_message: Some(format!("PostToolUse could not finish: {error}")),
                 }, true));
-                record_lifecycle_phase(&invocation, "post_hooks", phase_started);
+                record_lifecycle_phase(&invocation, LifecyclePhase::PostHooks, phase_started);
                 (Some(outcome), workspace_mutated)
             } else {
                 (None, false)
@@ -701,7 +714,7 @@ impl ToolRegistry {
                     accounting_error: None,
                 });
             }
-            record_lifecycle_phase(&invocation, "additional_context", phase_started);
+            record_lifecycle_phase(&invocation, LifecyclePhase::AdditionalContext, phase_started);
         }
 
         // A cooperative runtime can finish teardown after cancellation has
@@ -783,7 +796,7 @@ impl ToolRegistry {
                 {
                     candidate.source_dependencies_current = false;
                 }
-                record_lifecycle_phase(&invocation, "projection", phase_started);
+                record_lifecycle_phase(&invocation, LifecyclePhase::Projection, phase_started);
                 if (canonical_artifact_required || admission_tracking_required)
                     && model_projection.is_none()
                 {
@@ -802,22 +815,7 @@ impl ToolRegistry {
                     });
                 }
                 if let Some(projection) = &model_projection {
-                    invocation
-                        .step_context
-                        .turn
-                        .turn_timing_state
-                        .record_tool_output_projection_facts_async(
-                            projection.canonical_bytes,
-                            projection.canonical_tokens,
-                            projection.model_bytes,
-                            projection.projected_tokens,
-                            projection.artifact_created,
-                            projection.artifact_reused,
-                            projection.projection_truncated,
-                            projection.omitted_sections,
-                            provider_visible,
-                        )
-                        .await;
+                    projection.record_facts(&invocation, provider_visible).await;
                     if admission_tracking_enabled && let Some(candidate) = &projection.candidate {
                         let phase_started = Instant::now();
                         invocation
@@ -873,16 +871,8 @@ impl ToolRegistry {
                     // either way, keep the handler's typed result in custody.
                     return Ok(result);
                 }
-                if dispatch_state.try_complete() {
-                    // The projected result and required commits are settled. A
-                    // delayed observer must not turn these effects into an abort.
-                    let phase_started = Instant::now();
-                    notify_tool_finish(&invocation, lifecycle_outcome).await;
-                    record_lifecycle_phase(&invocation, "notify_finish", phase_started);
-                    Ok(result)
-                } else {
-                    Ok(result)
-                }
+                finish_projected_tool(&invocation, &dispatch_state, lifecycle_outcome).await;
+                Ok(result)
             }
             Err(err) => {
                 if let Err(accounting) = crate::tools::lifecycle::notify_required_tool_finish(
@@ -899,12 +889,9 @@ impl ToolRegistry {
                     }
                     return Err(err);
                 }
-                if dispatch_state.try_complete() {
-                        let phase_started = Instant::now();
-                    notify_tool_finish(&invocation, lifecycle_outcome).await;
-                    record_lifecycle_phase(&invocation, "notify_finish", phase_started);
-                    Err(err)
-                } else if dispatch_state.is_aborted() {
+                if finish_projected_tool(&invocation, &dispatch_state, lifecycle_outcome).await
+                    || dispatch_state.is_aborted()
+                {
                     // The cancellation owner retains every handler's recovery information
                     // and owns the single aborted lifecycle notification.
                     Err(err)
@@ -916,6 +903,22 @@ impl ToolRegistry {
             }
         }
     }
+}
+
+async fn finish_projected_tool(
+    invocation: &ToolInvocation,
+    dispatch_state: &ToolDispatchState,
+    outcome: ToolCallOutcome,
+) -> bool {
+    // Required commits have settled. Claim completion before an observer
+    // can yield to cancellation; only the winner notifies and records timing.
+    if !dispatch_state.try_complete() {
+        return false;
+    }
+    let phase_started = Instant::now();
+    notify_tool_finish(invocation, outcome).await;
+    record_lifecycle_phase(invocation, LifecyclePhase::NotifyFinish, phase_started);
+    true
 }
 
 async fn notify_tool_finish_if_unclaimed(
@@ -1007,19 +1010,7 @@ async fn handle_any_tool(
     drop(tool_execution_timing_guard);
     // Early argument failures must also settle capture before post-tool hooks.
     crate::tools::parallel::wait_for_workspace_baseline().await;
-    let output = output?;
-    let result = AnyToolResult {
-        call_id: invocation.call_id,
-        payload: invocation.payload,
-        result: output,
-        model_projection: None,
-        source_dependencies: None,
-        code_mode_feedback: Vec::new(),
-        operation_history: None,
-        workspace_source_invalidated: false,
-        provider_read_offer_eligible: false,
-    };
-    Ok(result)
+    Ok(AnyToolResult::new(invocation.call_id, invocation.payload, output?))
 }
 
 pub(crate) fn authorized_tool_invocation_sha256(

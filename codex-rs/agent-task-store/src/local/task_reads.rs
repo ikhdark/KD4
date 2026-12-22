@@ -28,7 +28,7 @@ impl LocalAgentTaskStore {
         // Sealed verdicts authorize exactly the attempt recorded in history.
         // This also fails closed for corrections persisted by older runtimes.
         for gate in &mut gates {
-            if matches!(gate.kind, GateKind::Review | GateKind::Verification)
+            if GateKind::ATTEMPT_SCOPED.contains(&gate.kind)
                 && gate.status.is_sealed() {
                 let verdict = sqlx::query_scalar::<_, String>(
                     "SELECT body_json FROM gate_verdicts WHERE attempt_id = ? AND kind = ?",
@@ -69,29 +69,31 @@ impl LocalAgentTaskStore {
         // Terminal diagnostics are a status projection, not an optional general
         // history tail. Read the latest origin and its delivery recovery in the
         // same snapshot as the attempt/receipt, including when limit is zero.
+        let [delivery_suffix, retention_suffix] = crate::model::DELIVERY_RECOVERY_SUFFIXES;
         let terminal = sqlx::query_scalar::<_, String>(
             "SELECT body_json FROM observations WHERE attempt_id = ? AND kind = ?
-             AND json_extract(body_json, '$.call_id') NOT LIKE '%:parent-delivery'
+             AND json_extract(body_json, '$.call_id') NOT GLOB ('*' || ?)
+             AND json_extract(body_json, '$.call_id') NOT GLOB ('*' || ?)
              ORDER BY sequence DESC LIMIT 1",
         )
         .bind(current_attempt.attempt_id.to_string())
         .bind(encode(&ObservationKind::HostCompletion)?)
+        .bind(delivery_suffix)
+        .bind(retention_suffix)
         .fetch_optional(&mut *transaction)
         .await?
         .map(|body| decode::<RuntimeObservation>(&body))
         .transpose()?;
         if let Some(terminal) = terminal {
-            let delivery_origin = format!(
-                "{}:parent-delivery",
-                terminal.call_id.as_deref().unwrap_or_default()
-            );
+            let turn = terminal.call_id.as_deref().unwrap_or_default();
             let delivery = sqlx::query_scalar::<_, String>(
                 "SELECT body_json FROM observations WHERE attempt_id = ? AND kind = ?
-                 AND json_extract(body_json, '$.call_id') = ? ORDER BY sequence DESC LIMIT 1",
+                 AND json_extract(body_json, '$.call_id') IN (?, ?) ORDER BY sequence DESC LIMIT 1",
             )
             .bind(current_attempt.attempt_id.to_string())
             .bind(encode(&ObservationKind::HostCompletion)?)
-            .bind(delivery_origin)
+            .bind(crate::parent_delivery_origin(turn))
+            .bind(format!("{turn}{retention_suffix}"))
             .fetch_optional(&mut *transaction)
             .await?
             .map(|body| decode::<RuntimeObservation>(&body))
@@ -341,7 +343,7 @@ fn workspace_actor_lease_state(
     lease_expires_at: Option<chrono::DateTime<Utc>>,
     now: chrono::DateTime<Utc>,
 ) -> Option<crate::LeaseState> {
-    if state != "active" {
+    if state != WorkspaceActorState::Active.as_str() {
         return Some(crate::LeaseState::Released);
     }
     Some(match lease_expires_at {

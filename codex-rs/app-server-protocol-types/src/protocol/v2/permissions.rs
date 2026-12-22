@@ -91,35 +91,22 @@ impl From<CoreFileSystemPermissions<AbsolutePathBuf>> for AdditionalFileSystemPe
             let mut entries = Vec::with_capacity(
                 read.as_ref().map_or(0, Vec::len) + write.as_ref().map_or(0, Vec::len),
             );
-            if let Some(paths) = read.as_ref() {
-                entries.extend(paths.iter().map(|path| FileSystemSandboxEntry {
-                    path: FileSystemPath::Path {
-                        path: LegacyAppPathString::from_abs_path(path),
-                    },
-                    access: FileSystemAccessMode::Read,
-                }));
-            }
-            if let Some(paths) = write.as_ref() {
-                entries.extend(paths.iter().map(|path| FileSystemSandboxEntry {
-                    path: FileSystemPath::Path {
-                        path: LegacyAppPathString::from_abs_path(path),
-                    },
-                    access: FileSystemAccessMode::Write,
-                }));
-            }
+            // Legacy absolute-path entries are grouped by access, read before write.
+            let mut project = |paths: Option<Vec<AbsolutePathBuf>>, access: FileSystemAccessMode| {
+                paths.map(|paths| {
+                    paths.iter().map(|path| {
+                        let path = LegacyAppPathString::from_abs_path(path);
+                        entries.push(FileSystemSandboxEntry {
+                            path: FileSystemPath::Path { path: path.clone() },
+                            access,
+                        });
+                        path
+                    }).collect()
+                })
+            };
             Self {
-                read: read.map(|paths| {
-                    paths
-                        .iter()
-                        .map(LegacyAppPathString::from_abs_path)
-                        .collect()
-                }),
-                write: write.map(|paths| {
-                    paths
-                        .iter()
-                        .map(LegacyAppPathString::from_abs_path)
-                        .collect()
-                }),
+                read: project(read, FileSystemAccessMode::Read),
+                write: project(write, FileSystemAccessMode::Write),
                 glob_scan_max_depth: None,
                 entries: Some(entries),
             }
@@ -142,68 +129,44 @@ impl From<CoreFileSystemPermissions<AbsolutePathBuf>> for AdditionalFileSystemPe
 
 impl From<CoreFileSystemPermissions<PathUri>> for AdditionalFileSystemPermissions {
     fn from(value: CoreFileSystemPermissions<PathUri>) -> Self {
-        if let Some((read, write)) = value.legacy_read_write_roots() {
-            Self {
-                read: read.map(|paths| paths.into_iter().map(Into::into).collect()),
-                write: write.map(|paths| paths.into_iter().map(Into::into).collect()),
-                glob_scan_max_depth: None,
-                entries: Some(
-                    value
-                        .entries
-                        .into_iter()
-                        .map(FileSystemSandboxEntry::from)
-                        .collect(),
-                ),
-            }
-        } else {
-            Self {
-                read: None,
-                write: None,
-                glob_scan_max_depth: value.glob_scan_max_depth,
-                entries: Some(
-                    value
-                        .entries
-                        .into_iter()
-                        .map(FileSystemSandboxEntry::from)
-                        .collect(),
-                ),
-            }
+        let (read, write) = value.legacy_read_write_roots().unwrap_or_default();
+        Self {
+            read: read.map(|paths| paths.into_iter().map(Into::into).collect()),
+            write: write.map(|paths| paths.into_iter().map(Into::into).collect()),
+            glob_scan_max_depth: value.glob_scan_max_depth,
+            entries: Some(value.entries.into_iter().map(FileSystemSandboxEntry::from).collect()),
         }
     }
 }
 
 impl AdditionalFileSystemPermissions {
     fn into_core_uri(self, cwd: &PathUri) -> io::Result<CoreFileSystemPermissions<PathUri>> {
-        let mut permissions = if let Some(entries) = self.entries {
-            CoreFileSystemPermissions {
-                entries: entries
-                    .into_iter()
-                    .map(|entry| entry.into_core_uri(cwd))
-                    .collect::<io::Result<_>>()?,
-                glob_scan_max_depth: None,
-            }
-        } else {
-            let resolve = |path: LegacyAppPathString| resolve_api_path_uri(path, cwd);
-            let read = self
-                .read
-                .map(|paths| {
-                    paths
-                        .into_iter()
-                        .map(resolve)
-                        .collect::<io::Result<Vec<_>>>()
-                })
-                .transpose()?;
-            let write = self
-                .write
-                .map(|paths| {
-                    paths
-                        .into_iter()
-                        .map(resolve)
-                        .collect::<io::Result<Vec<_>>>()
-                })
-                .transpose()?;
-            CoreFileSystemPermissions::from_read_write_roots(read, write)
+        self.into_core(
+            |entry| entry.into_core_uri(cwd),
+            |path| resolve_api_path_uri(path, cwd),
+        )
+    }
+
+    fn into_core<P>(
+        self,
+        convert_entry: impl Fn(FileSystemSandboxEntry) -> io::Result<CoreFileSystemSandboxEntry<P>>,
+        resolve: impl Fn(LegacyAppPathString) -> io::Result<P>,
+    ) -> io::Result<CoreFileSystemPermissions<P>> {
+        // Explicit entries, even an empty list, supersede the legacy path lists.
+        if let Some(entries) = self.entries {
+            return Ok(CoreFileSystemPermissions {
+                entries: entries.into_iter().map(convert_entry).collect::<io::Result<_>>()?,
+                glob_scan_max_depth: self.glob_scan_max_depth,
+            });
+        }
+        let roots = |paths: Option<Vec<LegacyAppPathString>>| {
+            paths.map(|paths| paths.into_iter().map(&resolve).collect::<io::Result<Vec<_>>>())
+                .transpose()
         };
+        let mut permissions = CoreFileSystemPermissions::from_read_write_roots(
+            roots(self.read)?,
+            roots(self.write)?,
+        );
         permissions.glob_scan_max_depth = self.glob_scan_max_depth;
         Ok(permissions)
     }
@@ -219,50 +182,18 @@ fn resolve_api_path_uri(path: LegacyAppPathString, cwd: &PathUri) -> io::Result<
         })
 }
 
+fn resolve_native_path(path: LegacyAppPathString) -> io::Result<AbsolutePathBuf> {
+    path.to_path_uri(PathConvention::native())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
+        .to_abs_path()
+}
+
 // TODO(anp): Remove this conversion once core permission paths use PathUri.
 impl TryFrom<AdditionalFileSystemPermissions> for CoreFileSystemPermissions<AbsolutePathBuf> {
     type Error = io::Error;
 
     fn try_from(value: AdditionalFileSystemPermissions) -> Result<Self, Self::Error> {
-        let mut permissions = if let Some(entries) = value.entries {
-            Self {
-                entries: entries
-                    .into_iter()
-                    .map(CoreFileSystemSandboxEntry::<AbsolutePathBuf>::try_from)
-                    .collect::<io::Result<_>>()?,
-                glob_scan_max_depth: None,
-            }
-        } else {
-            let read = value
-                .read
-                .map(|paths| {
-                    paths
-                        .into_iter()
-                        .map(|path| {
-                            path.to_path_uri(PathConvention::native())
-                                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
-                                .to_abs_path()
-                        })
-                        .collect::<io::Result<Vec<_>>>()
-                })
-                .transpose()?;
-            let write = value
-                .write
-                .map(|paths| {
-                    paths
-                        .into_iter()
-                        .map(|path| {
-                            path.to_path_uri(PathConvention::native())
-                                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
-                                .to_abs_path()
-                        })
-                        .collect::<io::Result<Vec<_>>>()
-                })
-                .transpose()?;
-            CoreFileSystemPermissions::from_read_write_roots(read, write)
-        };
-        permissions.glob_scan_max_depth = value.glob_scan_max_depth;
-        Ok(permissions)
+        value.into_core(CoreFileSystemSandboxEntry::<AbsolutePathBuf>::try_from, resolve_native_path)
     }
 }
 
@@ -506,10 +437,7 @@ impl TryFrom<FileSystemPath> for CoreFileSystemPath<AbsolutePathBuf> {
     fn try_from(value: FileSystemPath) -> Result<Self, Self::Error> {
         Ok(match value {
             FileSystemPath::Path { path } => Self::Path {
-                path: path
-                    .to_path_uri(PathConvention::native())
-                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
-                    .to_abs_path()?,
+                path: resolve_native_path(path)?,
             },
             FileSystemPath::GlobPattern { pattern } => Self::GlobPattern { pattern },
             FileSystemPath::Special { value } => Self::Special {
@@ -698,12 +626,9 @@ impl TryFrom<GrantedPermissionProfile> for CoreAdditionalPermissionProfile {
     type Error = io::Error;
 
     fn try_from(value: GrantedPermissionProfile) -> Result<Self, Self::Error> {
-        Ok(Self {
-            network: value.network.map(CoreNetworkPermissions::from),
-            file_system: value
-                .file_system
-                .map(CoreFileSystemPermissions::<AbsolutePathBuf>::try_from)
-                .transpose()?,
+        Self::try_from(AdditionalPermissionProfile {
+            network: value.network,
+            file_system: value.file_system,
         })
     }
 }

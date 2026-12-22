@@ -431,13 +431,15 @@ impl AccountRequestProcessor {
 
         let first_limit_id = response.rate_limits[0].limit_id.clone().unwrap_or_else(|| "codex".to_string());
         let mut rate_limits_by_limit_id = HashMap::new();
+        let mut explicit_default_seen = false;
         for mut snapshot in response.rate_limits {
             let explicit_default = snapshot.limit_id.as_deref() == Some("codex");
             let limit_id = snapshot.limit_id.clone().unwrap_or_else(|| "codex".to_string());
             snapshot.limit_id = Some(limit_id.clone());
-            // Explicit default snapshots take precedence over legacy aliases.
-            // Both wire fields are derived from this one canonical selection.
-            if explicit_default {
+            // The first explicit default supersedes a legacy alias, but an
+            // additional metered feature can share its ID and must not replace it.
+            if explicit_default && !explicit_default_seen {
+                explicit_default_seen = true;
                 rate_limits_by_limit_id.insert(limit_id, snapshot);
             } else {
                 rate_limits_by_limit_id.entry(limit_id).or_insert(snapshot);
@@ -531,6 +533,9 @@ impl AccountRequestProcessor {
     fn account_token_usage_response(
         profile: TokenUsageProfile,
     ) -> Result<GetAccountTokenUsageResponse, JSONRPCErrorError> {
+        if profile.metadata.as_ref().is_some_and(|metadata| metadata.has_stats_error()) {
+            return Err(internal_error("token usage profile statistics are unavailable"));
+        }
         let stats = profile.stats;
         let nonnegative = |value: Option<i64>| value.filter(|value| *value >= 0);
         let daily_usage_buckets = stats

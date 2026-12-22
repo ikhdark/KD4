@@ -1,6 +1,9 @@
 //! Canonical source snapshot assembly and recovery recipes.
 use crate::exact_reuse::ExactResultCache;
-use crate::{ReadToolOutputResult, ReadToolOutputError, ToolOutputSelector, raw_json_pointer_index};
+use crate::{
+    ReadToolOutputResult, ReadToolOutputError, ToolOutputSelector, ToolOutputSelectorResult,
+    ToolOutputSelectorStatus as Status, raw_json_pointer_index,
+};
 use codex_tools::{CanonicalJsonIndex, CanonicalJsonPointer, CanonicalToolResult};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -147,7 +150,8 @@ fn visit_recovery_selectors(output: &Value, mut visit: impl FnMut(&Value)) {
         .filter(|result| result["complete"] == false)
     {
         let children = result["child_selectors"].as_array();
-        let is_search = result["selector"]["kind"] == "search" && result["status"] == "ok";
+        let status = ToolOutputSelectorResult::row_status(result);
+        let is_search = result["selector"]["kind"] == "search" && status == Some(Status::Ok);
         let missing = result["value"]["missing_context"].as_array();
         if is_search {
             missing.into_iter().flatten().for_each(&mut visit);
@@ -158,11 +162,11 @@ fn visit_recovery_selectors(output: &Value, mut visit: impl FnMut(&Value)) {
         let missing_context = is_search
             && result["value"]["hydrated_ranges"].as_array().is_some_and(Vec::is_empty)
             && children.is_some_and(|children| missing.is_none_or(|map| map.len() != children.len()));
-        if missing_context || result["status"] != "ok" {
+        if missing_context || status != Some(Status::Ok) {
             // Exact overflow children can include navigation outside the
             // selection (notably a tail's earlier prefix). A recovery recipe
             // must carry the original extent, not unrelated directory entries.
-            if matches!(result["status"].as_str(), Some("selector_too_large" | "aggregate_omitted"))
+            if matches!(status, Some(Status::SelectorTooLarge | Status::AggregateOmitted))
                 && let (Some(mut start), Some(end)) = (
                     result["canonical_range"]["start"].as_u64(),
                     result["canonical_range"]["end"].as_u64(),

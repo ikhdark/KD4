@@ -635,6 +635,33 @@ impl RolloutLine {
                 "unsupported rollout format version {version}; this build supports version {CURRENT_ROLLOUT_FORMAT_VERSION}"
             )));
         }
+        // Older request totals include a separate skills bucket. Preserve
+        // its contribution without changing totals or emitting the retired key.
+        if fields.get("type").and_then(Value::as_str) == Some("event_msg")
+            && let Some(requests) = fields.get_mut("payload")
+                .filter(|event| matches!(event.get("type").and_then(Value::as_str), Some("task_complete" | "turn_aborted")))
+                .and_then(|event| event.pointer_mut("/timing/modelRequests"))
+                .and_then(Value::as_array_mut)
+        {
+            for request in requests {
+                if let Some(categories) = request.get_mut("requestTokenCategories").and_then(Value::as_object_mut)
+                    && let Some(skills) = categories.remove("skills").and_then(|value| value.as_u64())
+                    && skills != 0
+                {
+                    let other = categories.entry("otherInjectedContext").or_insert(Value::from(0));
+                    *other = other.as_u64().and_then(|count| count.checked_add(skills))
+                        .ok_or_else(|| E::custom("invalid legacy injected context token count"))?.into();
+                }
+            }
+        }
+        if let Some(item) = fields
+            .get_mut("payload")
+            .filter(|event| matches!(event.get("type").and_then(Value::as_str), Some("item_started" | "item_completed")))
+            .and_then(|event| event.get_mut("item"))
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("UserMessage"))
+        {
+            crate::user_input::discard_retired_selections(item.get_mut("content"));
+        }
 
         if let Some(item) = fields
             .get_mut("payload")

@@ -19,7 +19,7 @@ function installSourceLines({fail, capability, isLineWindow, arrayPush, arrayMap
   Object.defineProperty(globalThis, "bindSourceLines", {
     value: function bindSourceLines(read, index = 0) {
       const row = read?.results?.[index];
-      if (read?.complete !== true || row?.complete !== true || row.status !== "ok" ||
+      if (read?.complete !== true || row?.complete !== true || row.status !== SelectorStatus.Ok ||
           typeof read.path !== "string" || !read.path ||
           typeof read.environment_id !== "string" || !read.environment_id ||
           typeof read.source_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(read.source_sha256))
@@ -51,9 +51,9 @@ function installSourceLines({fail, capability, isLineWindow, arrayPush, arrayMap
       const read = await capability("read_file")({ path, selectors: [{ kind: "lines", start, end }] });
       const row = read?.results?.[0];
       if (read?.complete !== true || read.results?.length !== 1 ||
-          row?.complete !== true || row.status !== "ok" ||
+          row?.complete !== true || row.status !== SelectorStatus.Ok ||
           row.selector?.start !== start || row.selector?.end !== end || !exactLineSpan(row))
-        fail("exact line selection unavailable", read);
+        fail(fileReadFailure(read, "exact line selection unavailable"), read);
       return row.text;
     },
   });
@@ -102,7 +102,7 @@ function installEditEvidence({fail, capability, isLineWindow}, restoreLineWindow
         return { artifact_id, sha256, bytes, ...selected.line_windows[0] };
       }
       if (typeof pathOrSnapshot !== "string" || !pathOrSnapshot.trim() ||
-          /^(?:context|skill):/.test(pathOrSnapshot))
+          /^context:/.test(pathOrSnapshot))
         throw new TypeError("read_edit_evidence requires a source path or snapshot locator");
       const receipt = await capability("read_file")({ path: pathOrSnapshot, selectors });
       const reject = message => fail("read_edit_evidence: " + message, receipt);
@@ -114,9 +114,9 @@ function installEditEvidence({fail, capability, isLineWindow}, restoreLineWindow
           typeof artifact_id !== "string" || !artifact_id ||
           typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256) ||
           !Number.isSafeInteger(bytes) || bytes < 1 ||
-          receipt.results?.length !== 1 || row?.status !== "ok" || row.complete !== true ||
+          receipt.results?.length !== 1 || row == null || !selectorComplete(row) ||
           row.selector?.kind !== "lines" || row.selector.start !== start || row.selector.end !== end)
-        reject("complete selection and retained source snapshot required");
+        reject(fileReadFailure(receipt, "complete selection and retained source snapshot required"));
       return { artifact_id, sha256, bytes, ...restoreLineWindows(selectors, [row], reject)[0] };
     },
   });

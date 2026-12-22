@@ -683,8 +683,7 @@ pub fn runtime_db_paths(codex_home: &Path) -> Vec<RuntimeDbPath> {
         .collect()
 }
 
-/// Run SQLite's built-in integrity check against an existing database file.
-pub async fn sqlite_integrity_check(path: &Path) -> anyhow::Result<Vec<String>> {
+pub(crate) async fn open_read_only_state_pool(path: &Path) -> anyhow::Result<SqlitePool> {
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(false)
@@ -694,6 +693,12 @@ pub async fn sqlite_integrity_check(path: &Path) -> anyhow::Result<Vec<String>> 
         .max_connections(1)
         .connect_with(options)
         .await?;
+    Ok(pool)
+}
+
+/// Run SQLite's built-in integrity check against an existing database file.
+pub async fn sqlite_integrity_check(path: &Path) -> anyhow::Result<Vec<String>> {
+    let pool = open_read_only_state_pool(path).await?;
     let rows = sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
         .fetch_all(&pool)
         .await?;

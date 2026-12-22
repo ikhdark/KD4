@@ -20,7 +20,7 @@ use super::ToolCallRuntime;
 use super::ToolCallWorkspaceEvidenceContext;
 use super::WorkspaceEvidenceBaselineSlot;
 use super::timing::ToolCallTimingGuard;
-use super::timing::tool_dispatch_outcome_label;
+use super::timing::tool_dispatch_outcome;
 
 impl ToolCallRuntime {
     pub(crate) fn with_code_mode_user_intent(mut self, cell_id: &str, epoch: u64) -> Self {
@@ -115,6 +115,7 @@ impl ToolCallRuntime {
             let _tool_call_timing_guard = tool_call_timing_guard;
             let result = self
                 .handle_tool_call_with_source_and_timing(
+                    &call.call_id,
                     resolved,
                     source,
                     cancellation_token,
@@ -127,7 +128,7 @@ impl ToolCallRuntime {
                     },
                 )
                 .await;
-            timing.record_outcome(tool_dispatch_outcome_label(&result));
+            timing.record_outcome(tool_dispatch_outcome(&result).as_str());
             // Own the returned-result boundary here. Inner dispatch marks the
             // ordinary handler path, but cancellation and future early-return
             // paths must record collection before this lifecycle guard drops.

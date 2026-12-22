@@ -22,7 +22,7 @@ use codex_extension_api::empty_extension_registry;
 ///
 /// This is a standalone preview, not a production request capture: it omits
 /// base instructions and tool schemas, uses an empty extension registry, and
-/// bypasses `run_turn` preparation (including task-selected skills and guidance
+/// bypasses `run_turn` preparation (including guidance
 /// injection). Do not use its output size as the total request size. For a
 /// persisted production turn, inspect the `context_replay` capture for the
 /// corresponding sampling request and physical attempt instead.

@@ -18,11 +18,10 @@ from typing import BinaryIO, Callable, Iterator, TypeVar
 
 from pydantic import BaseModel
 
-from ._goal import _GoalOperationState
 from ._message_router import MessageRouter, ResponseQueueItem
 from ._run import _raise_for_failed_turn
 from ._version import __version__ as SDK_VERSION
-from .errors import CodexError, InvalidRequestError, MethodNotFoundError, TransportClosedError
+from .errors import CodexError, TransportClosedError
 from .generated.notification_registry import NOTIFICATION_MODELS
 from .generated.v2_all import (
     AccountLoginCompletedNotification,
@@ -32,7 +31,6 @@ from .generated.v2_all import (
     ChatgptLoginAccountResponse,
     GetAccountParams as V2GetAccountParams,
     GetAccountResponse,
-    IdleThreadStatus,
     LoginAccountParams as V2LoginAccountParams,
     LoginAccountResponse,
     LogoutAccountResponse,
@@ -41,9 +39,6 @@ from .generated.v2_all import (
     ThreadCompactStartResponse,
     ThreadForkParams as V2ThreadForkParams,
     ThreadForkResponse,
-    ThreadGoalClearResponse,
-    ThreadGoalSetResponse,
-    ThreadGoalStatus,
     ThreadListParams as V2ThreadListParams,
     ThreadListResponse,
     ThreadReadResponse,
@@ -72,7 +67,6 @@ from .retry import retry_on_overload
 ModelT = TypeVar("ModelT", bound=BaseModel)
 ApprovalHandler = Callable[[str, JsonObject | None], JsonObject]
 RUNTIME_PKG_NAME = "openai-codex-cli-bin"
-_GOAL_START_TIMEOUT_S = 30.0
 _LATE_TURN_ACK_GRACE_S = 30.0
 _STDERR_TAIL_MAX_BYTES = 64 * 1024
 _PIPE_READ_BYTES = 8 * 1024
@@ -84,12 +78,7 @@ _CONTROL_METHODS = frozenset({"turn/interrupt", "turn/steer"})
 
 
 def _is_control_request(method: str, params: JsonObject | None) -> bool:
-    return method in _CONTROL_METHODS or (
-        method == "thread/goal/set"
-        and params is not None
-        and params.get("status") == ThreadGoalStatus.paused.value
-        and "objective" not in params
-    )
+    return method in _CONTROL_METHODS
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -796,12 +785,7 @@ class CodexClient:
         *,
         response_model: type[ModelT],
     ) -> ModelT:
-        try:
-            result = self._request_raw(method, params)
-        except MethodNotFoundError as exc:
-            if method.startswith("thread/goal/"):
-                raise MethodNotFoundError(exc.code, "This runtime has retired thread goals. Use thread/turn operations; historical goal methods require an older compatible runtime.", exc.data) from exc
-            raise
+        result = self._request_raw(method, params)
         if not isinstance(result, dict):
             raise CodexError(f"{method} response must be a JSON object")
         return response_model.model_validate(result)
@@ -915,29 +899,6 @@ class CodexClient:
     def next_turn_notification(self, turn_id: str, timeout_s: float | None = None) -> Notification:
         """Return the next routed notification for the requested turn id."""
         return self._router.next_turn_notification(turn_id, timeout_s)
-
-    def register_goal_operation(self, thread_id: str) -> _GoalOperationState:
-        """Register a private thread-scoped route for a logical goal turn."""
-        operation = getattr(self._operation_local, "current", None)
-        router = operation.router if operation is not None else self._router
-        return router.register_goal(thread_id, deadline=operation.deadline if operation else None)
-
-    def reserve_goal_operation(self, thread_id: str) -> _GoalOperationState:
-        """Reserve a private thread route before replacing its stored goal."""
-        operation = getattr(self._operation_local, "current", None)
-        router = operation.router if operation is not None else self._router
-        return router.reserve_goal(thread_id, deadline=operation.deadline if operation else None)
-
-    def unregister_goal_operation(self, state: _GoalOperationState) -> None:
-        """Release routing state for one logical goal turn."""
-        operation = getattr(self._operation_local, "current", None)
-        (operation.router if operation is not None else self._router).unregister_goal(state)
-
-    def next_goal_notification(
-        self, state: _GoalOperationState, timeout_s: float | None = None
-    ) -> Notification:
-        """Wait for the next notification in a logical goal turn."""
-        return state.next_notification(timeout_s)
 
     def account_login_start(
         self,
@@ -1099,156 +1060,6 @@ class CodexClient:
             return False
         return True
 
-    def thread_goal_clear(self, thread_id: str) -> ThreadGoalClearResponse:
-        """Clear the persisted goal for a thread before replacing it."""
-        return self.request(
-            "thread/goal/clear",
-            {"threadId": thread_id},
-            response_model=ThreadGoalClearResponse,
-        )
-
-    def thread_goal_set(
-        self,
-        thread_id: str,
-        *,
-        objective: str | None = None,
-        status: ThreadGoalStatus | None = None,
-    ) -> ThreadGoalSetResponse:
-        """Create or update the persisted goal for a thread."""
-        payload: JsonObject = {"threadId": thread_id}
-        if objective is not None:
-            payload["objective"] = objective
-        if status is not None:
-            payload["status"] = status.value
-        return self.request(
-            "thread/goal/set",
-            payload,
-            response_model=ThreadGoalSetResponse,
-        )
-
-    def pause_goal(self, thread_id: str) -> ThreadGoalSetResponse:
-        """Pause the active goal used by a logical goal turn."""
-        return self.thread_goal_set(thread_id, status=ThreadGoalStatus.paused)
-
-    def cancel_goal_operation(self, state: _GoalOperationState) -> None:
-        """Best-effort cleanup after a logical goal operation is cancelled."""
-        with self._operation(rpc_control=True) as operation:
-            with self._thread_start_lock_inner(state.thread_id, operation):
-                router = operation.router
-                if not router.owns_goal(state) or state.is_finished():
-                    return
-                try:
-                    self._bind_start_transport(operation)
-                except TransportClosedError:
-                    return  # The transport retired while waiting for ownership.
-                try:
-                    self.pause_goal(state.thread_id)
-                except Exception as exc:
-                    _LOGGER.warning("Could not confirm goal pause (%s)", type(exc).__name__)
-                if router.owns_goal(state) and not state.is_finished():
-                    self._interrupt_goal_operation(state, router)
-
-    def _interrupt_goal_operation(self, state: _GoalOperationState, router: MessageRouter) -> None:
-        turn_id = state.turn_for_interrupt()
-        if turn_id is None:
-            return
-        try:
-            self.turn_interrupt(state.thread_id, turn_id)
-        except InvalidRequestError as exc:
-            # An error string can name a turn belonging to someone else.
-            # Use the current physical turn only when our own route observed it.
-            next_turn_id = state.current_turn() if exc.message.startswith(
-                "expected active turn id"
-            ) else None
-            if (
-                not router.owns_goal(state)
-                or state.is_finished()
-                or next_turn_id is None
-                or next_turn_id == turn_id
-            ):
-                _LOGGER.warning("Could not confirm goal turn interrupt (%s)", type(exc).__name__)
-                return
-            try:
-                self.turn_interrupt(state.thread_id, next_turn_id)
-            except Exception as retry_error:
-                _LOGGER.warning(
-                    "Could not confirm goal turn interrupt (%s)", type(retry_error).__name__
-                )
-        except Exception as exc:
-            _LOGGER.warning("Could not confirm goal turn interrupt (%s)", type(exc).__name__)
-
-    def start_goal_operation(
-        self,
-        thread_id: str,
-        objective: str,
-    ) -> tuple[_GoalOperationState, str]:
-        """Start a logical goal and wait for its runtime-generated first turn."""
-        with self._thread_start_lock(thread_id):
-            return self._start_goal_operation(thread_id, objective)
-
-    def _start_goal_operation(
-        self,
-        thread_id: str,
-        objective: str,
-    ) -> tuple[_GoalOperationState, str]:
-        operation = self._operation_local.current
-        self._bind_start_transport(operation)
-        thread = self.thread_read(thread_id).thread
-        if not isinstance(thread.status.root, IdleThreadStatus):
-            raise InvalidRequestError(
-                -32600,
-                f"thread must be idle before starting a goal: {thread_id}",
-            )
-        if thread.path is None:
-            raise InvalidRequestError(
-                -32600,
-                f"thread must be persisted before starting a goal: {thread_id}",
-            )
-
-        state = self.reserve_goal_operation(thread_id)
-        activation_attempted = activated = False
-        try:
-            self.thread_goal_clear(thread_id)
-            state.activate_turn_routing()
-            activation_attempted = True
-            self.thread_goal_set(
-                thread_id,
-                objective=objective,
-                status=ThreadGoalStatus.active,
-            )
-            activated = True
-            deadline = time.monotonic() + _GOAL_START_TIMEOUT_S
-            turn_id = None
-            while turn_id is None and time.monotonic() < deadline:
-                timeout = min(self._check_operation(operation), deadline - time.monotonic())
-                turn_id = state.wait_for_start(max(0.0, timeout))
-            if turn_id is None:
-                raise TimeoutError(
-                    "timed out waiting for goal turn to start after "
-                    f"{int(_GOAL_START_TIMEOUT_S)} seconds"
-                )
-            self._check_operation(operation)
-            return state, turn_id
-        except BaseException as exc:
-            try:
-                if activation_attempted and (
-                    activated or not isinstance(exc, (InvalidRequestError, MethodNotFoundError))
-                ):
-                    with self._cleanup_operation(operation):
-                        cleanup = self._operation_local.current
-                        remaining = max(0.0, cleanup.deadline - time.monotonic())
-                        if self._control_slots.acquire(timeout=remaining):
-                            try:
-                                self.cancel_goal_operation(state)
-                            finally:
-                                self._control_slots.release()
-                        else:
-                            _LOGGER.warning("Could not cancel goal: control admission timed out")
-            finally:
-                state.finish()
-                operation.router.unregister_goal(state)
-            raise
-
     def turn_start(
         self,
         thread_id: str,
@@ -1277,11 +1088,6 @@ class CodexClient:
         with self._thread_start_lock(thread_id):
             operation = self._operation_local.current
             router = self._bind_start_transport(operation)
-            if router.has_goal(thread_id):
-                raise InvalidRequestError(
-                    -32600,
-                    f"thread has an active goal operation: {thread_id}",
-                )
             payload = {
                 **_params_dict(params, exclude_fields={"input", "thread_id"}),
                 "threadId": thread_id,

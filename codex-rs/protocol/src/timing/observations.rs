@@ -61,6 +61,19 @@ struct Lane {
     previous_segment_last_id: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum GapReason {
+    RowTooLarge,
+    ByteLimit,
+    RowExceedsSegmentCapacity,
+    SegmentLimit,
+    RowSerializationFailed,
+    RolloverCreateFailed,
+    RuntimeAsyncHandoffLoss,
+    TerminalHandoffLoss,
+}
+
 struct LaneTarget<'a> {
     directory: &'a Path,
     name: &'static str,
@@ -462,16 +475,16 @@ impl Lane {
     ) -> Option<()> {
         self.finish_row(&mut row, target, sequence, receipt)?;
         let reason = if row.buffer.too_large {
-            Some("row_too_large")
+            Some(GapReason::RowTooLarge)
         } else if self.fits(row.buffer.bytes.len(), OVERFLOW_RESERVE, target.limit) {
             None
         } else if !target.rollover {
-            Some("byte_limit")
+            Some(GapReason::ByteLimit)
         } else if self.sequence == 0 {
             // An oversized first row cannot link a successor to an empty file.
-            Some("row_exceeds_segment_capacity")
+            Some(GapReason::RowExceedsSegmentCapacity)
         } else if self.segment + 1 >= MAX_SEGMENTS {
-            Some("segment_limit")
+            Some(GapReason::SegmentLimit)
         } else {
             self.try_rollover(&mut row, target, sequence, receipt).err()
         };
@@ -525,7 +538,7 @@ impl Lane {
         target: &LaneTarget<'_>,
         sequence: u64,
         receipt: &Receipt,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), GapReason> {
         let next = self.segment + 1;
         row.finish(
             target,
@@ -537,14 +550,14 @@ impl Lane {
                 previous_segment_last_id: self.last_id.as_deref(),
             },
         )
-        .ok_or("row_serialization_failed")?;
+        .ok_or(GapReason::RowSerializationFailed)?;
         // Check the fully linked next-segment encoding before creating a
         // file. A rejected row leaves its gap in the last retained segment.
         if row.buffer.too_large {
-            return Err("row_too_large");
+            return Err(GapReason::RowTooLarge);
         }
         if row.buffer.bytes.len() + OVERFLOW_RESERVE > target.limit {
-            return Err("row_exceeds_segment_capacity");
+            return Err(GapReason::RowExceedsSegmentCapacity);
         }
         let path = target.directory.join(format!(
             "runtime-{}-{}{}-part{next:06}.jsonl",
@@ -554,7 +567,7 @@ impl Lane {
             .write(true)
             .create_new(true)
             .open(path)
-            .map_err(|_| "rollover_create_failed")?;
+            .map_err(|_| GapReason::RolloverCreateFailed)?;
         self.file = file;
         self.segment = next;
         self.bytes = 0;
@@ -604,10 +617,27 @@ impl Lane {
         self.append(row.buffer.bytes, receipt, target.limit)
     }
 
+    // A failed start must stop the lane before its finish. A gap or I/O failure
+    // already stops the writer; only an encoding failure still needs a gap.
+    fn write_async_row(
+        &mut self,
+        facts: &EventFacts<'_>,
+        sequence: u64,
+        receipt: &Receipt,
+        target: &LaneTarget<'_>,
+    ) -> Option<()> {
+        let written = PreparedRow::new(facts)
+            .and_then(|row| self.write(row, sequence, receipt, target, &[]));
+        if written.is_none() && !self.stopped {
+            let _ = self.write_handoff_gap(receipt.at_ns, GapReason::RowSerializationFailed, target);
+        }
+        written
+    }
+
     fn write_handoff_gap(
         &mut self,
         first_dropped_at_ns: u64,
-        reason: &str,
+        reason: GapReason,
         target: &LaneTarget<'_>,
     ) -> Option<()> {
         let data = json!({"reason":reason, "first_dropped_at_ns":first_dropped_at_ns,

@@ -1,3 +1,5 @@
+use super::process_inventory::ObservationStatus;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ProcessState {
     pub(crate) has_exited: bool,
@@ -13,13 +15,11 @@ impl ProcessState {
         self.shutdown.is_some_and(crate::tools::context::ExecShutdownStatus::is_pending)
     }
 
-    pub(super) fn observation_status(&self) -> &'static str {
-        if self.shutdown_is_pending() || !self.has_exited && self.failure_message.is_some() {
-            "uncertain"
-        } else if self.has_exited {
-            "exited"
+    pub(super) fn observation_status(&self) -> ObservationStatus {
+        if !self.has_exited && self.failure_message.is_none() && !self.shutdown_is_pending() {
+            ObservationStatus::Running
         } else {
-            "running"
+            ObservationStatus::retained(self.has_exited, self.shutdown)
         }
     }
 

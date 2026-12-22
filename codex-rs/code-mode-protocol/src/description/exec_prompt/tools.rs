@@ -2,6 +2,7 @@
 
 pub(super) const DISCOVERY: &str = concat!(
     r#"- Deferred tools: ALL_TOOL_NAMES/ALL_TOOLS or resolve_tool("tool_search"); resolve_tool(name) returns a callable or `undefined` if unavailable; check before use. "#,
+    r#"For several exact names, resolve_tools(names) returns callables or unavailable diagnostics in order; check each before use. "#,
     r#"On a callable, `.description` is its core contract and `.section(name)` returns a listed detail section. "#,
     r#"For a declared section, `resolve_tool(name,{expect_section:{name:section,text:expected}})` returns a callable only on exact match, otherwise a diagnostic. "#,
     r#"Use the eager contracts below for ordinary calls; do not rediscover or print already-declared contracts. "#,

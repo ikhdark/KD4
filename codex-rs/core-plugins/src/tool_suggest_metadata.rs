@@ -6,7 +6,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use codex_core_skills::config_rules::SkillConfigRules;
 use codex_plugin::AppDeclaration;
 use codex_plugin::PluginCapabilitySummary;
 use codex_plugin::PluginId;
@@ -15,16 +14,13 @@ use codex_plugin::app_connector_ids_from_declarations;
 use codex_plugin::find_plugin_manifest_path;
 use codex_plugin::prompt_safe_plugin_description;
 use codex_protocol::auth::AuthMode;
-use codex_protocol::protocol::Product;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use tokio::sync::Semaphore;
 use tokio::sync::watch;
 
-use crate::app_mcp_routing::apply_app_mcp_routing_policy;
-use crate::loader::PluginSkillInventory;
+use crate::app_mcp_routing::projected_mcp_server_names;
 use crate::loader::load_plugin_apps_from_manifest;
 use crate::loader::load_plugin_mcp_servers_from_manifest;
-use crate::loader::load_plugin_skill_inventory;
 use crate::manager::ConfiguredMarketplacePlugin;
 use crate::manager::CuratedToolSuggestSnapshot;
 use crate::manager::remote_plugin_install_required_description;
@@ -57,9 +53,7 @@ impl From<ToolSuggestMetadataError> for MarketplaceError {
 
 /// Source-derived plugin metadata cached for tool suggestions.
 ///
-/// `PluginsManager` clears these entries alongside its loaded-plugin cache. Current skill config
-/// and auth routing are projected after each lookup and are not part of this cache.
-/// Each manager owns one cache and supplies its immutable restriction product on every load.
+/// `PluginsManager` clears these entries alongside its loaded-plugin cache. Auth routing is projected per lookup.
 pub(crate) struct ToolSuggestMetadataCache {
     state: Arc<RwLock<ToolSuggestMetadataCacheState>>,
     non_curated_load_semaphore: Arc<Semaphore>,
@@ -154,36 +148,21 @@ pub(crate) struct ToolSuggestMetadataFragment {
     description: Option<String>,
     mcp_servers: HashMap<String, ()>,
     app_declarations: Vec<AppDeclaration>,
-    skill_inventory: Option<PluginSkillInventory>,
 }
 
 impl ToolSuggestMetadataFragment {
     pub(crate) fn project(
         &self,
-        skill_config_rules: &SkillConfigRules,
         auth_mode: Option<AuthMode>,
     ) -> PluginCapabilitySummary {
         let mut app_declarations = self.app_declarations.clone();
-        let mut mcp_servers = self.mcp_servers.clone();
-        if auth_mode.is_some() {
-            apply_app_mcp_routing_policy(
-                &mut app_declarations,
-                &mut mcp_servers,
-                auth_mode,
-                /*plugin_active*/ true,
-            );
-        }
-        let mut mcp_server_names = mcp_servers.into_keys().collect::<Vec<_>>();
-        mcp_server_names.sort_unstable();
+        let mcp_server_names =
+            projected_mcp_server_names(&mut app_declarations, self.mcp_servers.clone(), auth_mode);
 
         PluginCapabilitySummary {
             config_name: self.config_name.clone(),
             display_name: self.display_name.clone(),
             description: self.description.clone(),
-            has_skills: self
-                .skill_inventory
-                .as_ref()
-                .is_some_and(|inventory| inventory.has_enabled_skills(skill_config_rules)),
             mcp_server_names,
             app_connector_ids: app_connector_ids_from_declarations(&app_declarations),
         }
@@ -226,7 +205,6 @@ impl ToolSuggestMetadataCache {
         &self,
         marketplace_name: &str,
         plugin: &ConfiguredMarketplacePlugin,
-        restriction_product: Option<Product>,
         curated_snapshot: Option<&Arc<CuratedToolSuggestSnapshot>>,
     ) -> Result<Arc<ToolSuggestMetadataFragment>, MarketplaceError> {
         let artifact = PluginArtifactIdentity {
@@ -322,7 +300,6 @@ impl ToolSuggestMetadataCache {
                         &marketplace_name,
                         &plugin,
                         &plugin_root,
-                        restriction_product,
                     )
                     .await;
                     load.publish(entry, curated_snapshot);
@@ -403,7 +380,6 @@ fn source_only_metadata(
         )),
         mcp_servers: HashMap::new(),
         app_declarations: Vec::new(),
-        skill_inventory: None,
     }))
 }
 
@@ -448,9 +424,8 @@ async fn load_local_plugin_metadata(
     marketplace_name: &str,
     plugin: &ConfiguredMarketplacePlugin,
     plugin_root: &AbsolutePathBuf,
-    restriction_product: Option<Product>,
 ) -> ToolSuggestMetadataEntry {
-    let plugin_id = validated_plugin_id(marketplace_name, plugin)?;
+    validated_plugin_id(marketplace_name, plugin)?;
     let root_for_manifest = plugin_root.clone();
     let manifest = tokio::task::spawn_blocking(move || read_local_manifest(&root_for_manifest))
         .await
@@ -459,14 +434,7 @@ async fn load_local_plugin_metadata(
         })??;
     // Auth routing is projected per lookup, so load the declared capabilities from the
     // manifest already parsed above.
-    let (skill_inventory, mcp_servers, app_declarations) = tokio::join!(
-        load_plugin_skill_inventory(
-            plugin_root,
-            &plugin_id,
-            &manifest,
-            restriction_product,
-            /*plugin_skill_snapshots*/ None,
-        ),
+    let (mcp_servers, app_declarations) = tokio::join!(
         load_plugin_mcp_servers_from_manifest(
             plugin_root.as_path(),
             &manifest.paths,
@@ -482,6 +450,5 @@ async fn load_local_plugin_metadata(
         description: prompt_safe_plugin_description(manifest.description.as_deref()),
         mcp_servers,
         app_declarations,
-        skill_inventory: Some(skill_inventory),
     }))
 }

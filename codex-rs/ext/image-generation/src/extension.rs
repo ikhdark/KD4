@@ -37,7 +37,6 @@ type SaveRootResolver = dyn Fn(&Config) -> Option<AbsolutePathBuf> + Send + Sync
 
 #[derive(Clone, PartialEq)]
 struct ImageGenerationSettings {
-    workflow_assets: Option<std::path::PathBuf>,
     save_root: Option<AbsolutePathBuf>,
     http_client_factory: HttpClientFactory,
 }
@@ -45,7 +44,6 @@ struct ImageGenerationSettings {
 impl ImageGenerationSettings {
     fn from_config(config: &Config, resolve_save_root: &SaveRootResolver) -> Self {
         Self {
-            workflow_assets: config.image_workflow_assets(),
             save_root: resolve_save_root(config),
             http_client_factory: config.http_client_factory(),
         }
@@ -53,7 +51,6 @@ impl ImageGenerationSettings {
 
     fn matches(&self, config: &Config, resolve_save_root: &SaveRootResolver) -> bool {
         self.http_client_factory == config.http_client_factory()
-            && self.workflow_assets == config.image_workflow_assets()
             && self.save_root == resolve_save_root(config)
     }
 }
@@ -203,10 +200,7 @@ impl ContextContributor for ImageGenerationExtension {
         thread_store: &'a ExtensionData,
     ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
         Box::pin(async move {
-            let Some(config) = ImageGenerationThreadState::snapshot(thread_store) else {
-                return Vec::new();
-            };
-            if config.settings.workflow_assets.is_none() {
+            if ImageGenerationThreadState::snapshot(thread_store).is_none() {
                 return Vec::new();
             }
             // The CLI route must be discoverable even when the native tool is not exposed.

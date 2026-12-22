@@ -2,6 +2,9 @@
 //! duplicate protocol envelopes or synthesized semantic verdicts.
 use codex_protocol::protocol::TurnTiming;
 use codex_protocol::protocol::TurnTimingToolCallSource;
+use codex_turn_timing::CausalAgentKind;
+use codex_turn_timing::NativeOperationOutcome;
+use codex_turn_timing::ToolDispatchOutcome;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -74,7 +77,7 @@ fn retrieval(inventory: &Value) -> Option<Value> {
     }
     Some(json!({
         "complete":inventory["complete"], "attempts":inventory["actualCount"],
-        "failedRows":reads.iter().filter(|r| r["outcome"] == "failed").count(),
+        "failedRows":reads.iter().filter(|r| r["outcome"] == NativeOperationOutcome::Failed.as_str()).count(),
         "nonemptyRangeRows":exact, "distinctResources":resources.len(),
         "repeatRangeRows":exact - deliveries.len(),
         "basis":"same resource, content and ordered ranges; not relevance or avoidability"
@@ -183,7 +186,7 @@ pub(super) fn snapshot(timing: &TurnTiming, outcome: &str, turn: &str) -> Value 
     let children = rows(agents).map(|rows| {
         let sessions: BTreeSet<_> = rows
             .iter()
-            .filter(|r| r["kind"] == "spawn")
+            .filter(|r| r["kind"] == CausalAgentKind::Spawn.as_str())
             .filter_map(|r| r["childSession"].as_str())
             .collect();
         json!({
@@ -223,7 +226,7 @@ pub(super) fn snapshot(timing: &TurnTiming, outcome: &str, turn: &str) -> Value 
             "patchCalls":patches.len(), "firstPatchGeneration":first,
             "firstGenerationCalls":first.map(|g| patches.iter().filter(|c| c.generation_index == Some(g)).count()),
             "firstGenerationSuccessfulCalls":first.map(|g| patches.iter()
-                .filter(|c| c.generation_index == Some(g) && c.outcome.as_deref() == Some("success")).count()),
+                .filter(|c| c.generation_index == Some(g) && c.outcome.as_deref() == Some(ToolDispatchOutcome::Success.as_str())).count()),
             "repairGenerations":counters.generations_by_purpose.repair,
             "basis":"toolCalls by generation; semantic first-attempt correctness requires grading"
         },

@@ -99,6 +99,7 @@ pub(crate) fn running_summary(handler: &ConfiguredHandler) -> HookRunSummary {
 fn run_summary(handler: &ConfiguredHandler, started_at: i64) -> HookRunSummary {
     HookRunSummary {
         id: handler.run_id(),
+        client_user_message_id: None,
         event_name: handler.event_name,
         handler_type: if handler.mcp_tool.is_some() { HookHandlerType::McpTool } else { HookHandlerType::Command },
         execution_mode: HookExecutionMode::Sync,

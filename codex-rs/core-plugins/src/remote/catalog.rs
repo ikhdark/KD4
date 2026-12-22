@@ -31,7 +31,7 @@ use super::catalog_cache;
 use super::is_valid_remote_plugin_id;
 use super::non_empty_string;
 use super::remote_installed_plugin_to_cache_entry;
-use super::remote_plugin_canonical_marketplace_name;
+use super::remote_plugin_config_id;
 use super::sort_remote_plugin_summaries_by_display_name;
 use super::transport::authenticated_request;
 use super::transport::ensure_chatgpt_auth;
@@ -711,6 +711,7 @@ pub fn group_remote_installed_plugins_by_marketplaces(
             enabled: plugin.enabled,
             install_policy: plugin.install_policy,
             install_policy_source: plugin.install_policy_source,
+            must_show_installation_interstitial: plugin.must_show_installation_interstitial,
             auth_policy: plugin.auth_policy,
             availability: plugin.availability,
             interface: plugin.interface.clone(),
@@ -739,14 +740,7 @@ pub fn group_remote_installed_plugins_by_marketplaces(
 fn remote_discoverable_plugin_from_directory_item(
     plugin: &RemotePluginDirectoryItem,
 ) -> Result<RemoteDiscoverablePlugin, RemotePluginCatalogError> {
-    let marketplace_name = remote_plugin_canonical_marketplace_name(plugin)?;
-    let plugin_id =
-        PluginId::new(plugin.name.clone(), marketplace_name.to_string()).map_err(|err| {
-            RemotePluginCatalogError::UnexpectedResponse(format!(
-                "invalid remote plugin config id for `{}` in `{marketplace_name}`: {err}",
-                plugin.name
-            ))
-        })?;
+    let plugin_id = remote_plugin_config_id(plugin)?;
     let display_name =
         non_empty_string(Some(&plugin.release.display_name)).unwrap_or_else(|| plugin.name.clone());
     let description = non_empty_string(plugin.release.interface.short_description.as_deref())
@@ -757,7 +751,6 @@ fn remote_discoverable_plugin_from_directory_item(
         remote_plugin_id: plugin.id.clone(),
         name: display_name,
         description,
-        has_skills: !plugin.release.skills.is_empty(),
         app_ids: plugin.release.app_ids.clone(),
         install_policy: plugin.installation_policy,
         availability: plugin.availability.into_protocol(),

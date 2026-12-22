@@ -1,6 +1,9 @@
 use codex_core::config::Config;
 use codex_features::FEATURES;
+use codex_protocol::permissions::FileSystemSandboxKind;
+use codex_protocol::permissions::NetworkSandboxPolicy;
 
+use super::CheckHighlight;
 use super::CheckStatus;
 use super::DoctorCheck;
 
@@ -37,7 +40,6 @@ pub(super) fn config_check(config: &Config) -> DoctorCheck {
 fn push_startup_warning_counts(details: &mut Vec<String>, warnings: &[String]) {
     details.push(format!("startup warnings: {}", warnings.len()));
     for (label, needle) in [
-        ("startup warning skills", "skill"),
         ("startup warning hooks", "hook"),
         ("startup warning plugins", "plugin"),
         ("startup warning MCP", "mcp"),
@@ -109,15 +111,19 @@ pub(super) fn sandbox_check(config: &Config) -> DoctorCheck {
     ));
     let file_system_sandbox = config.permissions.file_system_sandbox_policy();
     details.push(format!("filesystem sandbox: {}", file_system_sandbox.kind));
-    details.push(format!(
-        "network sandbox: {}",
-        config.permissions.network_sandbox_policy()
-    ));
-    DoctorCheck::new(
+    let network_sandbox = config.permissions.network_sandbox_policy();
+    details.push(format!("network sandbox: {network_sandbox}"));
+    let mut check = DoctorCheck::new(
         "sandbox.helpers",
         "sandbox",
         CheckStatus::Ok,
         "KD4 runs with full access; native sandbox helpers are not used",
     )
-    .details(details)
+    .details(details);
+    if file_system_sandbox.kind != FileSystemSandboxKind::Restricted
+        || network_sandbox != NetworkSandboxPolicy::Restricted
+    {
+        check.highlight = Some(CheckHighlight::SandboxAccess);
+    }
+    check
 }

@@ -5,6 +5,8 @@ use super::RequestError;
 use http::Method;
 use serde::Deserialize;
 
+pub(super) const PLAN_LIMIT_HISTORY_ROUTE: &str = "usage/plan_limit_history";
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct PlanLimitHistory {
     pub data_as_of: Option<String>,
@@ -29,7 +31,7 @@ pub struct PlanLimitPeriod {
     pub breakdowns: Option<Vec<PlanLimitBreakdown>>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanLimitDimension {
     ThreadSource,
@@ -65,7 +67,7 @@ impl Client {
         let request = self.request(Method::GET, url).headers(self.headers()?);
         let (body, _) = match self.exec_request_detailed(request, "GET", url).await {
             Ok(response) => response,
-            Err(error) if error.status().is_some_and(|status| status.as_u16() == 404) => {
+            Err(error) if error.status() == Some(http::StatusCode::NOT_FOUND) => {
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -74,7 +76,7 @@ impl Client {
     }
 
     pub(super) fn plan_limit_history_url(&self) -> anyhow::Result<url::Url> {
-        let mut url = self.route_url("usage/plan_limit_history")?;
+        let mut url = self.route_url(PLAN_LIMIT_HISTORY_ROUTE)?;
         url.query_pairs_mut().append_pair("days", "7");
         Ok(url)
     }

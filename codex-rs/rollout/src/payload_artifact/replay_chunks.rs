@@ -105,6 +105,11 @@ pub(super) fn store(
         .map(Some);
     }
     sink.emit()?;
+    let plain = root(path).join(format!("{sha}.json"));
+    if plain_payload_present(&plain)? {
+        verify_object(&plain, bytes, &sha)?;
+        enroll_payload_path_for_sync(path, plain);
+    }
     let mut line = serde_json::to_vec(&serde_json::json!({
         "timestamp": timestamp, "format_version": format, "type": KIND,
         "payload": {"item_type":kind, "bytes":bytes, "sha256":sha,

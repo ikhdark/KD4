@@ -434,11 +434,7 @@ impl ModelClient {
         if strip_configuration_updates
             && input.iter().any(|item| matches!(item, ResponseItem::ConfigurationUpdate { .. }))
         {
-            input = input.iter()
-                .filter(|item| !matches!(item, ResponseItem::ConfigurationUpdate { .. }))
-                .cloned()
-                .collect::<Vec<_>>()
-                .into();
+            input = input.without_configuration_updates();
         }
         let verbosity = if model_info.support_verbosity {
             self.state.model_verbosity.or(model_info.default_verbosity)

@@ -153,7 +153,7 @@ impl ApplyPatchRuntime {
     fn check_assignment_endpoints(
         authorization: &AgentTaskAuthorization,
         endpoints: Vec<AssignmentEndpointCheck>,
-    ) -> Result<Vec<String>, AssignmentEndpointError> {
+    ) -> Result<std::collections::HashMap<PathUri, String>, AssignmentEndpointError> {
         use SourceWriteOperation as Op;
 
         let assignment = &authorization.assignment;
@@ -179,14 +179,14 @@ impl ApplyPatchRuntime {
                 })
         };
 
-        let mut admitted = Vec::new();
+        let mut admitted = std::collections::HashMap::new();
         for AssignmentEndpointCheck { path, operation, move_path } in endpoints {
             let absolute = path.to_abs_path()
                 .map_err(|error| AssignmentEndpointError::Rejected(error.to_string()))?;
             let relative = normalize(&absolute)?;
             authorize(&relative, operation)?;
-            if let Some(destination) = move_path {
-                let absolute = destination.to_abs_path()
+            if let Some(target) = move_path {
+                let absolute = target.to_abs_path()
                     .map_err(|error| AssignmentEndpointError::Rejected(error.to_string()))?;
                 let destination = normalize(&absolute)?;
                 let destination_operation = if absolute.exists() { Op::Update } else { Op::Create };
@@ -195,9 +195,9 @@ impl ApplyPatchRuntime {
                 {
                     authorize(path, operation)?;
                 }
-                admitted.push(destination);
+                admitted.insert(target, destination);
             }
-            admitted.push(relative);
+            admitted.insert(path, relative);
         }
         Ok(admitted)
     }

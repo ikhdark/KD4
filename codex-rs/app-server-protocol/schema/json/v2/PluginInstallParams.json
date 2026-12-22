@@ -32,6 +32,12 @@
     ]
   },
   "properties": {
+    "installAttemptId": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "marketplacePath": {
       "allOf": [
         {

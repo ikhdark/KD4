@@ -29,7 +29,11 @@ import type { PatchApplyStatus } from "./PatchApplyStatus";
 import type { SubAgentActivityKind } from "./SubAgentActivityKind";
 import type { UserInput } from "./UserInput";
 
-export type ThreadItem = { "type": "userMessage", id: string, clientId: string | null, content: Array<UserInput>, } | { "type": "hookPrompt", id: string, fragments: Array<HookPromptFragment>, } | { "type": "agentMessage", id: string, text: string, phase: MessagePhase | null, interruption?: string, } | { "type": "omittedTool", id: string, } | { "type": "reasoning", id: string, summary: Array<string>, content: Array<string>, } | { "type": "commandExecution", id: string, outputMetadata?: CommandExecutionOutputMetadata, stdout?: string, stderr?: string,
+export type ThreadItem = { "type": "userMessage", id: string, clientId: string | null,
+/**
+ * True for a receipted turn start, false for a steer, absent for legacy input.
+ */
+isTurnStart?: boolean, content: Array<UserInput>, } | { "type": "hookPrompt", id: string, fragments: Array<HookPromptFragment>, } | { "type": "agentMessage", id: string, text: string, phase: MessagePhase | null, interruption?: string, } | { "type": "omittedTool", id: string, } | { "type": "reasoning", id: string, summary: Array<string>, content: Array<string>, } | { "type": "commandExecution", id: string, outputMetadata?: CommandExecutionOutputMetadata, stdout?: string, stderr?: string,
 /**
  * The command to be executed.
  */

@@ -338,6 +338,17 @@ pub(crate) enum PowershellInvocation<'a> {
     Invalid,
 }
 
+impl<'a> PowershellInvocation<'a> {
+    fn inline(script: &'a str, no_profile: bool) -> Self {
+        // A lone dash reads source from stdin; it is not inline script text.
+        if script == "-" {
+            Self::Opaque
+        } else {
+            Self::InlineCommand { script, no_profile }
+        }
+    }
+}
+
 /// Parse the PowerShell host argument envelope once for every command-safety consumer.
 ///
 /// Only `-Command` exposes source that can be inspected. File, encoded, bare, and unknown forms
@@ -360,11 +371,7 @@ pub(crate) fn parse_powershell_invocation(args: &[String]) -> PowershellInvocati
                 if idx + 2 != args.len() {
                     return PowershellInvocation::Invalid;
                 }
-                // A lone dash reads source from stdin; it is not inline script text.
-                if script == "-" {
-                    return PowershellInvocation::Opaque;
-                }
-                return PowershellInvocation::InlineCommand { script, no_profile };
+                return PowershellInvocation::inline(script, no_profile);
             }
             _ if lower.starts_with("-command:") || lower.starts_with("/command:") => {
                 if idx + 1 != args.len() {
@@ -373,10 +380,7 @@ pub(crate) fn parse_powershell_invocation(args: &[String]) -> PowershellInvocati
                 let Some((_, script)) = arg.split_once(':') else {
                     return PowershellInvocation::Invalid;
                 };
-                if script == "-" {
-                    return PowershellInvocation::Opaque;
-                }
-                return PowershellInvocation::InlineCommand { script, no_profile };
+                return PowershellInvocation::inline(script, no_profile);
             }
             "-noprofile" => {
                 no_profile = true;
@@ -608,12 +612,7 @@ pub(crate) fn try_parse_powershell_ast_commands(
     executable: &str,
     script: &str,
 ) -> Option<Vec<Vec<String>>> {
-    match parse_with_powershell_ast(executable, script) {
-        PowershellParseOutcome::Analysis(analysis) => Some(analysis.commands),
-        PowershellParseOutcome::Unsupported(_)
-        | PowershellParseOutcome::Failed
-        | PowershellParseOutcome::SyntaxError(_) => None,
-    }
+    try_parse_powershell_ast_analysis(executable, script).map(|analysis| analysis.commands)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

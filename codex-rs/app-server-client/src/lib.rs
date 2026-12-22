@@ -19,6 +19,7 @@
 //! release its request ID/capacity; the response or transport shutdown does that.
 
 mod command;
+mod event_delivery;
 mod in_process;
 mod initialize;
 mod path;

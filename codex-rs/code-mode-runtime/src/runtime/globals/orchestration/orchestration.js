@@ -74,6 +74,7 @@ function capability(name) {
   // A checked final status attests completion of the checklist's own input.
   // Explicit resolutions and the native revision and evidence gates take precedence.
   let checked = false;
+  const stepStatuses = Object.freeze(Object.values(StepStatus));
   Object.defineProperty(globalThis, "set_plan_status", {
     value: async function set_plan_status(prior, updates, resolve = [], { compact = true } = {}) {
       if (typeof prior?.revision !== "string" || !/^[a-f0-9]{64}$/.test(prior.revision) ||
@@ -81,11 +82,11 @@ function capability(name) {
         throw new TypeError("expected a prior plan receipt and status pairs or explicit resolution IDs");
       const set = updates.map(pair => {
         if (!Array.isArray(pair) || pair.length !== 2 || !Number.isSafeInteger(pair[0]) ||
-            pair[0] < 0 || !["pending","in_progress","completed"].includes(pair[1]))
+            pair[0] < 0 || !stepStatuses.includes(pair[1]))
           throw new TypeError("expected [index,status] pairs");
         return {index: pair[0], status: pair[1]};
       });
-      const closing = checked && arguments.length < 3 && set.every(row => row.status === "completed");
+      const closing = checked && arguments.length < 3 && set.every(row => row.status === StepStatus.Completed);
       checked = false;
       return capability("update_plan")({expected_revision: prior.revision,
         ...(set.length && {set}),
@@ -99,7 +100,7 @@ function capability(name) {
   Object.defineProperty(globalThis, "advance_plan_step", {
     value: async function advance_plan_step(prior, completed, next) {
       if (completed === next) throw new TypeError("expected distinct outgoing and incoming step indexes");
-      return globalThis.set_plan_status(prior, [[completed, "completed"], [next, "in_progress"]]);
+      return globalThis.set_plan_status(prior, [[completed, StepStatus.Completed], [next, StepStatus.InProgress]]);
     },
   });
 

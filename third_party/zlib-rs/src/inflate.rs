@@ -1,12 +1,15 @@
 #![allow(non_snake_case)] // TODO ultimately remove this
 #![allow(clippy::missing_safety_doc)] // obviously needs to be fixed long-term
 
-use core::ffi::{c_char, c_int, c_long, c_ulong};
+use core::ffi::{c_char, c_int};
+#[cfg(feature = "__internal-api")]
+use core::ffi::{c_long, c_ulong};
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ops::ControlFlow;
 
 mod bitreader;
+#[cfg(feature = "__internal-api")]
 mod infback;
 mod inffixed_tbl;
 mod inftrees;
@@ -25,6 +28,7 @@ use crate::{
 
 use crate::crc32::{crc32, Crc32Fold};
 
+#[cfg(feature = "__internal-api")]
 pub use self::infback::{back, back_end, back_init};
 pub use self::window::Window;
 use self::{
@@ -90,6 +94,7 @@ impl<'a> InflateStream<'a> {
     ///
     /// [`pointer::as_ref`]: https://doc.rust-lang.org/core/primitive.pointer.html#method.as_ref
     #[inline(always)]
+    #[cfg(feature = "__internal-api")]
     pub unsafe fn from_stream_ref(strm: *const z_stream) -> Option<&'a Self> {
         {
             // Safety: ptr points to a valid value of type z_stream (if non-null)
@@ -294,9 +299,11 @@ pub enum Mode {
     Name,
     Comment,
     HCrc,
+    #[cfg(any(feature = "__internal-api", feature = "__internal-test"))]
     Sync,
+    #[cfg(feature = "__internal-api")]
     Mem,
-    Length,
+    Length = 11, // Keep discriminants stable without the internal modes.
     Type,
     TypeDo,
     Stored,
@@ -1803,9 +1810,11 @@ impl State<'_> {
 
                         break 'label ReturnCode::DataError;
                     }
+                    #[cfg(feature = "__internal-api")]
                     Mode::Mem => {
                         break 'label ReturnCode::MemError;
                     }
+                    #[cfg(any(feature = "__internal-api", feature = "__internal-test"))]
                     Mode::Sync => {
                         break 'label ReturnCode::StreamError;
                     }
@@ -2153,6 +2162,7 @@ unsafe fn inflate_fast_help_impl<const FEATURES: usize>(state: &mut State, _star
     }
 }
 
+#[cfg(feature = "__internal-api")]
 pub fn prime(stream: &mut InflateStream, bits: i32, value: i32) -> ReturnCode {
     if bits == 0 {
         /* fall through */
@@ -2371,6 +2381,7 @@ pub fn reset_keep(stream: &mut InflateStream) -> ReturnCode {
     ReturnCode::Ok
 }
 
+#[cfg(feature = "__internal-api")]
 pub fn codes_used(stream: &InflateStream) -> usize {
     stream.state.next
 }
@@ -2417,18 +2428,19 @@ pub unsafe fn inflate(stream: &mut InflateStream, flush: InflateFlush) -> Return
 
     stream.adler = state.checksum as z_checksum;
 
-    let valid_mode = |mode| !matches!(mode, Mode::Bad | Mode::Mem | Mode::Sync);
-    let not_done = |mode| {
-        !matches!(
-            mode,
-            Mode::Check | Mode::Length | Mode::Bad | Mode::Mem | Mode::Sync
-        )
+    let valid_mode = match state.mode {
+        Mode::Bad => false,
+        #[cfg(feature = "__internal-api")]
+        Mode::Mem => false,
+        #[cfg(any(feature = "__internal-api", feature = "__internal-test"))]
+        Mode::Sync => false,
+        _ => true,
     };
-
     let must_update_window = state.window.size() != 0
         || (out_written != 0
-            && valid_mode(state.mode)
-            && (not_done(state.mode) || !matches!(state.flush, InflateFlush::Finish)));
+            && valid_mode
+            && (!matches!(state.mode, Mode::Check | Mode::Length)
+                || !matches!(state.flush, InflateFlush::Finish)));
 
     let update_checksum = state.wrap & 4 != 0;
 
@@ -2458,6 +2470,7 @@ pub unsafe fn inflate(stream: &mut InflateStream, flush: InflateFlush) -> Return
     }
 }
 
+#[cfg(feature = "__internal-api")]
 fn syncsearch(mut got: usize, buf: &[u8]) -> (usize, usize) {
     let len = buf.len();
     let mut next = 0;
@@ -2476,6 +2489,7 @@ fn syncsearch(mut got: usize, buf: &[u8]) -> (usize, usize) {
     (got, next)
 }
 
+#[cfg(feature = "__internal-api")]
 pub fn sync(stream: &mut InflateStream) -> ReturnCode {
     let state = &mut stream.state;
 
@@ -2540,6 +2554,7 @@ pub fn sync_point(stream: &mut InflateStream) -> bool {
     matches!(stream.state.mode, Mode::Stored) && stream.state.bit_reader.bits_in_buffer() == 0
 }
 
+#[cfg(feature = "__internal-api")]
 pub unsafe fn copy<'a>(
     dest: &mut MaybeUninit<InflateStream<'a>>,
     source: &InflateStream<'a>,
@@ -2587,6 +2602,7 @@ pub unsafe fn copy<'a>(
     ReturnCode::Ok
 }
 
+#[cfg(feature = "__internal-api")]
 pub fn undermine(stream: &mut InflateStream, subvert: i32) -> ReturnCode {
     stream.state.flags.update(Flags::SANE, (!subvert) != 0);
 
@@ -2594,6 +2610,7 @@ pub fn undermine(stream: &mut InflateStream, subvert: i32) -> ReturnCode {
 }
 
 /// Configures whether the checksum is calculated and checked.
+#[cfg(feature = "__internal-api")]
 pub fn validate(stream: &mut InflateStream, check: bool) -> ReturnCode {
     if check && stream.state.wrap != 0 {
         stream.state.wrap |= 0b100;
@@ -2604,6 +2621,7 @@ pub fn validate(stream: &mut InflateStream, check: bool) -> ReturnCode {
     ReturnCode::Ok
 }
 
+#[cfg(feature = "__internal-api")]
 pub fn mark(stream: &InflateStream) -> c_long {
     if stream.next_out.is_null() || (stream.next_in.is_null() && stream.avail_in != 0) {
         return c_long::MIN;
@@ -2671,6 +2689,7 @@ pub fn end<'a>(stream: &'a mut InflateStream<'_>) -> &'a mut z_stream {
 ///     - If `head.extra` is not NULL, it must be writable for at least `head.extra_max` bytes
 ///     - if `head.name` is not NULL, it must be writable for at least `head.name_max` bytes
 ///     - if `head.comment` is not NULL, it must be writable for at least `head.comm_max` bytes
+#[cfg(feature = "__internal-api")]
 pub unsafe fn get_header<'a>(
     stream: &mut InflateStream<'a>,
     head: Option<&'a mut gz_header>,
@@ -2689,6 +2708,7 @@ pub unsafe fn get_header<'a>(
 /// # Safety
 ///
 /// The `dictionary` must have enough space for the dictionary.
+#[cfg(feature = "__internal-api")]
 pub unsafe fn get_dictionary(stream: &InflateStream<'_>, dictionary: *mut u8) -> usize {
     let whave = stream.state.window.have();
     let wnext = stream.state.window.next();

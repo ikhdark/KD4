@@ -5,13 +5,13 @@ use crate::command_safety::is_safe_command::is_valid_sed_n_arg;
 use codex_protocol::parse_command::ParsedCommand;
 use std::path::PathBuf;
 
-fn sed_read_path(tokens: &[String]) -> Option<String> {
+fn sed_read_path(tokens: &[String]) -> Option<&str> {
     let (path, formatter) = tokens.split_last()?;
     let formatter = formatter
         .strip_suffix(&["--".to_string()])
         .unwrap_or(formatter);
     (formatter.len() >= 3 && !path.starts_with('-') && is_small_sed_formatter(formatter))
-        .then(|| path.clone())
+        .then_some(path.as_str())
 }
 
 /// Shorten a path to the last component, excluding `build`/`dist`/`node_modules`/`src`.
@@ -91,20 +91,40 @@ fn unknown_command(main_cmd: &[String]) -> ParsedCommand {
     }
 }
 
-fn first_non_flag_operand(args: &[String], flags_with_vals: &[&str]) -> Option<String> {
-    positional_operands(args, flags_with_vals)
-        .into_iter()
-        .next()
-        .cloned()
+fn list_files_command(main_cmd: &[String], args: &[String], flags_with_vals: &[&str]) -> ParsedCommand {
+    let path = positional_operands(args, flags_with_vals)
+        .first()
+        .map(|path| short_display_path(path));
+    ParsedCommand::ListFiles { cmd: shlex_join(main_cmd), path }
 }
 
-fn single_non_flag_operand(args: &[String], flags_with_vals: &[&str]) -> Option<String> {
+fn search_or_list(main_cmd: &[String], query: Option<String>, path: Option<String>) -> ParsedCommand {
+    let cmd = shlex_join(main_cmd);
+    if query.is_some() {
+        ParsedCommand::Search { cmd, query, path }
+    } else {
+        ParsedCommand::ListFiles { cmd, path }
+    }
+}
+
+fn read_command(main_cmd: &[String], path: Option<&str>) -> ParsedCommand {
+    let Some(path) = path else {
+        return unknown_command(main_cmd);
+    };
+    ParsedCommand::Read {
+        cmd: shlex_join(main_cmd),
+        name: short_display_path(path),
+        path: PathBuf::from(path),
+    }
+}
+
+fn single_non_flag_operand<'a>(args: &'a [String], flags_with_vals: &[&str]) -> Option<&'a str> {
     let mut operands = positional_operands(args, flags_with_vals).into_iter();
     let first = operands.next()?;
     if operands.next().is_some() {
         return None;
     }
-    Some(first.clone())
+    Some(first.as_str())
 }
 
 fn positional_operands<'a>(args: &'a [String], flags_with_vals: &[&str]) -> Vec<&'a String> {
@@ -236,9 +256,9 @@ fn parse_grep_like(main_cmd: &[String], args: &[String], tool: GrepTool) -> Pars
     }
 }
 
-fn awk_data_file_operand(tokens: &[String]) -> Option<String> {
+fn awk_data_file_operand(tokens: &[String]) -> Option<&str> {
     let (path, formatter) = tokens.split_last()?;
-    (!path.starts_with('-') && is_small_awk_formatter(formatter)).then(|| path.clone())
+    (!path.starts_with('-') && is_small_awk_formatter(formatter)).then_some(path.as_str())
 }
 
 fn parse_fd_query_and_path(tail: &[String]) -> Option<(Option<String>, Option<String>)> {
@@ -526,9 +546,7 @@ pub(super) fn summarize_main_tokens(main_cmd: &[String]) -> ParsedCommand {
             || (matches!(head.as_str(), "rg" | "rga" | "ripgrep-all")
                 && !crate::command_safety::is_safe_command::is_safe_ripgrep(main_cmd)))
     {
-        return ParsedCommand::Unknown {
-            cmd: shlex_join(main_cmd),
-        };
+        return unknown_command(main_cmd);
     }
     match main_cmd.split_first() {
         Some((head, tail)) if head == "ls" => {
@@ -561,32 +579,22 @@ pub(super) fn summarize_main_tokens(main_cmd: &[String]) -> ParsedCommand {
             }
         }
         Some((head, tail)) if matches!(head.as_str(), "eza" | "exa") => {
-            let path = first_non_flag_operand(
+            list_files_command(
+                main_cmd,
                 tail,
                 &["-I", "--ignore-glob", "--color", "--sort", "--time-style", "--time"],
             )
-            .map(|p| short_display_path(&p));
-            ParsedCommand::ListFiles {
-                cmd: shlex_join(main_cmd),
-                path,
-            }
         }
         Some((head, tail)) if head == "tree" => {
-            if has_effectful_option(tail, 'o', &[], &["-L", "-P", "-I", "--charset", "--filelimit", "--sort"]) {
-                return ParsedCommand::Unknown { cmd: shlex_join(main_cmd) };
+            let values = &["-L", "-P", "-I", "--charset", "--filelimit", "--sort"];
+            if has_effectful_option(tail, 'o', &[], values) {
+                return unknown_command(main_cmd);
             }
-            let path = first_non_flag_operand(
-                tail,
-                &["-L", "-P", "-I", "--charset", "--filelimit", "--sort"],
-            )
-            .map(|p| short_display_path(&p));
-            ParsedCommand::ListFiles {
-                cmd: shlex_join(main_cmd),
-                path,
-            }
+            list_files_command(main_cmd, tail, values)
         }
         Some((head, tail)) if head == "du" => {
-            let path = first_non_flag_operand(
+            list_files_command(
+                main_cmd,
                 tail,
                 &[
                     "-d",
@@ -597,11 +605,6 @@ pub(super) fn summarize_main_tokens(main_cmd: &[String]) -> ParsedCommand {
                     "--time-style",
                 ],
             )
-            .map(|p| short_display_path(&p));
-            ParsedCommand::ListFiles {
-                cmd: shlex_join(main_cmd),
-                path,
-            }
         }
         Some((head, tail)) if matches!(head.as_str(), "rg" | "rga" | "ripgrep-all") => {
             parse_grep_like(main_cmd, tail, GrepTool::Ripgrep)
@@ -609,25 +612,19 @@ pub(super) fn summarize_main_tokens(main_cmd: &[String]) -> ParsedCommand {
         Some((head, tail)) if head == "git" => match tail.split_first() {
             Some((subcmd, sub_tail)) if subcmd == "grep" => {
                 if has_effectful_option(sub_tail, 'O', &["--open-files-in-pager"], &["-e", "--regexp", "-f", "--file", "-A", "-B", "-C", "-m", "--max-count", "--after-context", "--before-context", "--context", "--threads", "--max-depth"]) {
-                    ParsedCommand::Unknown { cmd: shlex_join(main_cmd) }
+                    unknown_command(main_cmd)
                 } else {
                     parse_grep_like(main_cmd, sub_tail, GrepTool::GitGrep)
                 }
             },
             Some((subcmd, sub_tail)) if subcmd == "ls-files" => {
-                let path = first_non_flag_operand(
+                list_files_command(
+                    main_cmd,
                     sub_tail,
                     &["--exclude", "--exclude-from", "--pathspec-from-file"],
                 )
-                .map(|p| short_display_path(&p));
-                ParsedCommand::ListFiles {
-                    cmd: shlex_join(main_cmd),
-                    path,
-                }
             }
-            _ => ParsedCommand::Unknown {
-                cmd: shlex_join(main_cmd),
-            },
+            _ => unknown_command(main_cmd),
         },
         Some((head, tail)) if head == "fd" => {
             if tail
@@ -642,41 +639,17 @@ pub(super) fn summarize_main_tokens(main_cmd: &[String]) -> ParsedCommand {
                             && (arg.contains('x') || arg.contains('X')))
                 })
             {
-                return ParsedCommand::Unknown {
-                    cmd: shlex_join(main_cmd),
-                };
+                return unknown_command(main_cmd);
             }
             let Some((query, path)) = parse_fd_query_and_path(tail) else {
                 return unknown_command(main_cmd);
             };
-            if query.is_some() {
-                ParsedCommand::Search {
-                    cmd: shlex_join(main_cmd),
-                    query,
-                    path,
-                }
-            } else {
-                ParsedCommand::ListFiles {
-                    cmd: shlex_join(main_cmd),
-                    path,
-                }
-            }
+            search_or_list(main_cmd, query, path)
         }
         Some((head, tail)) if head == "find" => {
             // Basic find support: capture path and common name filter
             let (query, path) = parse_find_query_and_path(tail);
-            if query.is_some() {
-                ParsedCommand::Search {
-                    cmd: shlex_join(main_cmd),
-                    query,
-                    path,
-                }
-            } else {
-                ParsedCommand::ListFiles {
-                    cmd: shlex_join(main_cmd),
-                    path,
-                }
-            }
+            search_or_list(main_cmd, query, path)
         }
         Some((head, tail)) if matches!(head.as_str(), "grep" | "egrep" | "fgrep") => {
             parse_grep_like(main_cmd, tail, GrepTool::Grep)
@@ -701,22 +674,11 @@ pub(super) fn summarize_main_tokens(main_cmd: &[String]) -> ParsedCommand {
                 path,
             }
         }
-        Some((head, tail)) if head == "cat" => {
-            if let Some(path) = single_non_flag_operand(tail, &[]) {
-                let name = short_display_path(&path);
-                ParsedCommand::Read {
-                    cmd: shlex_join(main_cmd),
-                    name,
-                    path: PathBuf::from(path),
-                }
-            } else {
-                ParsedCommand::Unknown {
-                    cmd: shlex_join(main_cmd),
-                }
-            }
+        Some((head, tail)) if matches!(head.as_str(), "cat" | "more") => {
+            read_command(main_cmd, single_non_flag_operand(tail, &[]))
         }
         Some((head, tail)) if matches!(head.as_str(), "bat" | "batcat") => {
-            if let Some(path) = single_non_flag_operand(
+            let path = single_non_flag_operand(
                 tail,
                 &[
                     "--theme",
@@ -727,21 +689,11 @@ pub(super) fn summarize_main_tokens(main_cmd: &[String]) -> ParsedCommand {
                     "--line-range",
                     "--map-syntax",
                 ],
-            ) {
-                let name = short_display_path(&path);
-                ParsedCommand::Read {
-                    cmd: shlex_join(main_cmd),
-                    name,
-                    path: PathBuf::from(path),
-                }
-            } else {
-                ParsedCommand::Unknown {
-                    cmd: shlex_join(main_cmd),
-                }
-            }
+            );
+            read_command(main_cmd, path)
         }
         Some((head, tail)) if head == "less" => {
-            if let Some(path) = single_non_flag_operand(
+            let path = single_non_flag_operand(
                 tail,
                 &[
                     "-p",
@@ -756,61 +708,20 @@ pub(super) fn summarize_main_tokens(main_cmd: &[String]) -> ParsedCommand {
                     "--shift",
                     "--jump-target",
                 ],
-            ) {
-                let name = short_display_path(&path);
-                ParsedCommand::Read {
-                    cmd: shlex_join(main_cmd),
-                    name,
-                    path: PathBuf::from(path),
-                }
-            } else {
-                ParsedCommand::Unknown {
-                    cmd: shlex_join(main_cmd),
-                }
-            }
-        }
-        Some((head, tail)) if head == "more" => {
-            if let Some(path) = single_non_flag_operand(tail, &[]) {
-                let name = short_display_path(&path);
-                ParsedCommand::Read {
-                    cmd: shlex_join(main_cmd),
-                    name,
-                    path: PathBuf::from(path),
-                }
-            } else {
-                ParsedCommand::Unknown {
-                    cmd: shlex_join(main_cmd),
-                }
-            }
+            );
+            read_command(main_cmd, path)
         }
         Some((head, tail)) if matches!(head.as_str(), "head" | "tail") => {
             if let Some((operands, _)) = head_tail_operands(head, tail)
                 && let [path] = operands.as_slice()
                 && *path != "-"
             {
-                ParsedCommand::Read {
-                    cmd: shlex_join(main_cmd),
-                    name: short_display_path(path),
-                    path: PathBuf::from(*path),
-                }
+                read_command(main_cmd, Some(*path))
             } else {
                 unknown_command(main_cmd)
             }
         }
-        Some((head, _)) if head == "awk" => {
-            if let Some(path) = awk_data_file_operand(main_cmd) {
-                let name = short_display_path(&path);
-                ParsedCommand::Read {
-                    cmd: shlex_join(main_cmd),
-                    name,
-                    path: PathBuf::from(path),
-                }
-            } else {
-                ParsedCommand::Unknown {
-                    cmd: shlex_join(main_cmd),
-                }
-            }
-        }
+        Some((head, _)) if head == "awk" => read_command(main_cmd, awk_data_file_operand(main_cmd)),
         Some((head, tail)) if head == "nl" => {
             let Some(args) = utility_args(
                 tail,
@@ -835,31 +746,11 @@ pub(super) fn summarize_main_tokens(main_cmd: &[String]) -> ParsedCommand {
                 _ => None,
             });
             match (operands.next(), operands.next()) {
-                (Some(path), None) if path != "-" => ParsedCommand::Read {
-                    cmd: shlex_join(main_cmd),
-                    name: short_display_path(path),
-                    path: PathBuf::from(path),
-                },
+                (Some(path), None) if path != "-" => read_command(main_cmd, Some(path)),
                 _ => unknown_command(main_cmd),
             }
         }
-        Some((head, _)) if head == "sed" => {
-            if let Some(path) = sed_read_path(main_cmd) {
-                let name = short_display_path(&path);
-                ParsedCommand::Read {
-                    cmd: shlex_join(main_cmd),
-                    name,
-                    path: PathBuf::from(path),
-                }
-            } else {
-                ParsedCommand::Unknown {
-                    cmd: shlex_join(main_cmd),
-                }
-            }
-        }
-        // Other commands
-        _ => ParsedCommand::Unknown {
-            cmd: shlex_join(main_cmd),
-        },
+        Some((head, _)) if head == "sed" => read_command(main_cmd, sed_read_path(main_cmd)),
+        _ => unknown_command(main_cmd),
     }
 }

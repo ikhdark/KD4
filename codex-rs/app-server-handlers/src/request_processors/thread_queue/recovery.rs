@@ -2,6 +2,7 @@ use super::AcceptedSubmission;
 use super::MAX_ACCEPTED_SUBMISSIONS;
 use super::Queue;
 use super::QueueAttemptError;
+use super::QueueKickTarget;
 use super::QueuePauseSnapshot;
 use super::ThreadQueueRequestProcessor;
 use super::queue_error;
@@ -26,38 +27,44 @@ enum PendingInputOutcome {
 impl ThreadQueueRequestProcessor {
     // The queue lock is still held. The previous holder either settled its
     // owned steer or exited; only a durable core steer receipt transfers custody.
-    pub(super) async fn recover_steer(&self, id: ThreadId, queue: &mut Queue) -> Result<(), QueueAttemptError> {
+    pub(super) async fn recover_steer(&self, id: ThreadId, queue: &mut Queue) -> Result<bool, QueueAttemptError> {
         let Some(pending) = &queue.pending_steer else {
-            return Ok(());
+            return Ok(false);
         };
-        let accepted = self
+        let owner = self
             .db()?
-            .input_receipt(id, "steer", &pending.turn_id, &pending.client_user_message_id)
+            .input_receipt(id, "steer", &pending.receipt_scope, &pending.client_user_message_id)
             .await
             .map_err(QueueAttemptError::database)?
-            .is_some();
-        self.settle_steer(id, queue, accepted).await
+            .filter(|receipt| pending.fingerprint.as_ref().is_none_or(|hash| hash == &receipt.fingerprint))
+            .map(|receipt| receipt.turn_id);
+        let accepted = owner.is_some();
+        self.settle_steer(id, queue, owner).await?;
+        Ok(accepted)
     }
 
     pub(super) async fn settle_steer(
         &self,
         id: ThreadId,
         queue: &mut Queue,
-        accepted: bool,
+        owner: Option<String>,
     ) -> Result<(), QueueAttemptError> {
         let Some(pending) = queue.pending_steer.take() else {
             return Ok(());
         };
-        if accepted
+        let accepted = owner.is_some();
+        if let Some(turn_id) = owner
             && let Some(index) = queue
                 .submissions
                 .iter()
                 .position(|item| item.id == pending.submission_id)
         {
-            queue.accepted.push(
-                AcceptedSubmission::from_submission(&queue.submissions.remove(index), pending.turn_id, true)
-                    .map_err(queue_error)?,
-            );
+            let mut receipt =
+                AcceptedSubmission::from_submission(&queue.submissions.remove(index), turn_id, true)
+                    .map_err(queue_error)?;
+            receipt.0.steered_revision = pending.expected_revision;
+            receipt.0.steer_metadata_sha256 = pending.metadata_sha256;
+            queue.accepted.push(receipt);
             if queue.accepted.len() > MAX_ACCEPTED_SUBMISSIONS {
                 queue.accepted.remove(0);
             }
@@ -208,25 +215,25 @@ impl ThreadQueueRequestProcessor {
         &self,
         id: ThreadId,
         admission: QueueAdmission,
-        mutation: impl FnOnce(&mut Queue) -> Result<(R, bool), JSONRPCErrorError>,
-    ) -> Result<(R, Option<u64>), JSONRPCErrorError> {
-        self.mutate_locked_with_pause_snapshot(id, admission, None, mutation)
-            .await
-    }
-
-    pub(super) async fn mutate_locked_with_pause_snapshot<R>(
-        &self,
-        id: ThreadId,
-        admission: QueueAdmission,
         snapshot: Option<QueuePauseSnapshot>,
+        wake_next: bool,
         mutation: impl FnOnce(&mut Queue) -> Result<(R, bool), JSONRPCErrorError>,
     ) -> Result<(R, Option<u64>), JSONRPCErrorError> {
         let (guard, publication) = admission;
         let mut queue = self.load_with_pause_snapshot(id, snapshot).await?;
         self.recover(id, &mut queue).await?;
+        let previous = queue.submissions.first().cloned();
         let (result, changed) = mutation(&mut queue)?;
         if changed {
             self.save(id, &mut queue).await?;
+            // Register before releasing admission so delayed publication cannot
+            // reorder wakes. The worker takes fresh admission before any claim.
+            if wake_next && !queue.paused && queue.pending_start.is_none()
+                && let (Some(previous), Some(head)) = (previous, queue.submissions.first())
+                && previous.id != head.id
+            {
+                self.kick_target(id, QueueKickTarget::Exposed(head.id.clone()));
+            }
         }
         drop(guard);
         if changed {

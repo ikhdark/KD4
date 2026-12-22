@@ -95,7 +95,7 @@ impl FsRequestProcessor {
         let mut observation = fs_observation(diagnostic_operation, "fs/readFile");
         let max_bytes = params.max_bytes.unwrap_or(FsReadFileParams::DEFAULT_BYTES);
         if max_bytes > FsReadFileParams::MAX_BYTES {
-            finish_fs_observation(&mut observation, "invalid_size_limit", || {
+            finish_fs_observation(&mut observation, FsOutcome::InvalidSizeLimit, || {
                 serde_json::json!({"max_bytes":FsReadFileParams::MAX_BYTES})
             });
             return Err(invalid_request(format!(
@@ -111,7 +111,7 @@ impl FsRequestProcessor {
             .inspect_err(|error| observe_fs_error(&mut observation, error))
             .map_err(map_fs_error)?
             .ok_or_else(|| {
-                finish_fs_observation(&mut observation, "size_limit_or_changed_during_read", || {
+                finish_fs_observation(&mut observation, FsOutcome::SizeLimitOrChangedDuringRead, || {
                     serde_json::json!({"max_bytes":max_bytes})
                 });
                 let mut error = invalid_request(format!(
@@ -123,7 +123,7 @@ impl FsRequestProcessor {
                 }));
                 error
             })?;
-        finish_fs_observation(&mut observation, "read", || serde_json::json!({"bytes":bytes.len()}));
+        finish_fs_observation(&mut observation, FsOutcome::Read, || serde_json::json!({"bytes":bytes.len()}));
         Ok(FsReadFileResponse {
             data_base64: STANDARD.encode(bytes),
         })
@@ -137,7 +137,7 @@ impl FsRequestProcessor {
         let mut observation = fs_observation(diagnostic_operation, "fs/readFileRange");
         let max_bytes = codex_file_system::FILE_RANGE_MAX_BYTES;
         if params.len > max_bytes {
-            finish_fs_observation(&mut observation, "range_limit", || serde_json::json!({"max_bytes":max_bytes}));
+            finish_fs_observation(&mut observation, FsOutcome::RangeLimit, || serde_json::json!({"max_bytes":max_bytes}));
             return Err(invalid_request(format!(
                 "fs/readFileRange len exceeds maximum of {max_bytes} bytes"
             )));
@@ -155,7 +155,7 @@ impl FsRequestProcessor {
             .await
             .inspect_err(|error| observe_fs_error(&mut observation, error))
             .map_err(map_fs_error)?;
-        finish_fs_observation(&mut observation, "read", || serde_json::json!({
+        finish_fs_observation(&mut observation, FsOutcome::Read, || serde_json::json!({
             "bytes":read.bytes.len(), "file_bytes":read.file_bytes,
             "start":params.start, "requested_bytes":params.len,
             "expected_revision_supplied":params.expected_revision.is_some()}));
@@ -219,12 +219,8 @@ impl FsRequestProcessor {
             .get_metadata(&path, /*sandbox*/ None)
             .await
             .inspect_err(|error| observe_fs_error(&mut observation, error))
-            .map_err(|error| {
-                let kind = metadata_error_kind(error.kind());
-                let os_error_code = error.raw_os_error();
-                with_metadata_error_data(map_fs_error(error), kind, os_error_code)
-            })?;
-        finish_fs_observation(&mut observation, "metadata_read", || serde_json::json!({
+            .map_err(map_metadata_error)?;
+        finish_fs_observation(&mut observation, FsOutcome::MetadataRead, || serde_json::json!({
             "file_bytes":metadata.size, "is_file":metadata.is_file,
             "is_directory":metadata.is_directory, "is_symlink":metadata.is_symlink}));
         Ok(FsGetMetadataResponse {
@@ -264,7 +260,7 @@ impl FsRequestProcessor {
                 .await
                 .inspect_err(|error| observe_fs_error(&mut observation, error))
                 .map_err(map_fs_error)?;
-            finish_fs_observation(&mut observation, "directory_page_read", || {
+            finish_fs_observation(&mut observation, FsOutcome::DirectoryPageRead, || {
                 serde_json::json!({
                     "entry_count": page.entries.len(),
                     "has_more": page.next_cursor.is_some()
@@ -290,13 +286,13 @@ impl FsRequestProcessor {
             || entries.iter().try_fold(0usize, |bytes, entry| bytes.checked_add(entry.file_name.len()))
                 .is_none_or(|bytes| bytes > MAX_READ_DIRECTORY_NAME_BYTES)
         {
-            finish_fs_observation(&mut observation, "response_budget_exceeded", || serde_json::json!({
+            finish_fs_observation(&mut observation, FsOutcome::ResponseBudgetExceeded, || serde_json::json!({
                 "entry_count":entries.len(), "entry_limit_reached":batch.limit_reached}));
             return Err(invalid_request(
                 "fs/readDirectory exceeds the directory response budget; set pagination to read a page",
             ));
         }
-        finish_fs_observation(&mut observation, "directory_read", || {
+        finish_fs_observation(&mut observation, FsOutcome::DirectoryRead, || {
             let git_entry = entries.iter().find(|entry| entry.file_name == ".git");
             serde_json::json!({"entry_count":entries.len(),
                 "git_entry_present":git_entry.is_some(),
@@ -427,18 +423,47 @@ fn fs_observation(operation: Option<&str>, method: &str) -> Option<codex_protoco
         "", "", operation, serde_json::json!({"method":method})))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FsOutcome {
+    InvalidSizeLimit,
+    SizeLimitOrChangedDuringRead,
+    Read,
+    RangeLimit,
+    MetadataRead,
+    DirectoryPageRead,
+    ResponseBudgetExceeded,
+    DirectoryRead,
+    IoError,
+}
+
+impl FsOutcome {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidSizeLimit => "invalid_size_limit",
+            Self::SizeLimitOrChangedDuringRead => "size_limit_or_changed_during_read",
+            Self::Read => "read",
+            Self::RangeLimit => "range_limit",
+            Self::MetadataRead => "metadata_read",
+            Self::DirectoryPageRead => "directory_page_read",
+            Self::ResponseBudgetExceeded => "response_budget_exceeded",
+            Self::DirectoryRead => "directory_read",
+            Self::IoError => "io_error",
+        }
+    }
+}
+
 fn finish_fs_observation(
     observation: &mut Option<codex_protocol::timing::observations::Span>,
-    outcome: &str,
+    outcome: FsOutcome,
     facts: impl FnOnce() -> serde_json::Value,
 ) {
     if let Some(observation) = observation.take() {
-        observation.finish(outcome, facts());
+        observation.finish(outcome.as_str(), facts());
     }
 }
 
 fn observe_fs_error(observation: &mut Option<codex_protocol::timing::observations::Span>, error: &io::Error) {
-    finish_fs_observation(observation, "io_error", || serde_json::json!({
+    finish_fs_observation(observation, FsOutcome::IoError, || serde_json::json!({
         "io_error_kind":format!("{:?}", error.kind()), "os_error_code":error.raw_os_error()}));
 }
 
@@ -457,11 +482,10 @@ fn metadata_error_kind(kind: io::ErrorKind) -> &'static str {
     }
 }
 
-fn with_metadata_error_data(
-    mut error: JSONRPCErrorError,
-    kind: &'static str,
-    os_error_code: Option<i32>,
-) -> JSONRPCErrorError {
+fn map_metadata_error(source: io::Error) -> JSONRPCErrorError {
+    let kind = metadata_error_kind(source.kind());
+    let os_error_code = source.raw_os_error();
+    let mut error = map_fs_error(source);
     let data = error.data.get_or_insert_with(|| serde_json::json!({}));
     if let Some(data) = data.as_object_mut() {
         data.insert("kdrFs".to_owned(), serde_json::json!({

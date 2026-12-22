@@ -1,5 +1,4 @@
 use crate::config::OtelExporter;
-use crate::config::OtelHttpProtocol;
 use crate::metrics::MetricsError;
 use crate::metrics::Result;
 use crate::metrics::config::MetricsConfig;
@@ -20,7 +19,6 @@ use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_METRICS_ENDPOINT;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_METRICS_INSECURE;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_METRICS_TIMEOUT;
-use opentelemetry_otlp::Protocol;
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_otlp::WithHttpConfig;
 use opentelemetry_otlp::WithTonicConfig;
@@ -103,6 +101,29 @@ struct InstrumentKey<'a> {
 }
 
 impl InstrumentKey<'_> {
+    fn get_or_create<T: Clone>(
+        self,
+        cache: &Mutex<HashMap<InstrumentKey<'static>, T>>,
+        build: impl FnOnce() -> T,
+    ) -> T {
+        let cached = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&self)
+            .cloned();
+        cached.unwrap_or_else(|| {
+            // SDK resolution can call configured views. Build outside the cache
+            // lock, then use the winner if another caller published first.
+            let created = build();
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(self.into_owned())
+                .or_insert(created)
+                .clone()
+        })
+    }
+
     fn into_owned(self) -> InstrumentKey<'static> {
         InstrumentKey {
             name: Cow::Owned(self.name.into_owned()),
@@ -212,26 +233,12 @@ impl MetricsClientInner {
             unit: None,
             description: description.map(Cow::Borrowed),
         };
-        let cached = self
-            .counters
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned();
-        let counter = cached.unwrap_or_else(|| {
-            // SDK instrument resolution can call configured views. Keep that work
-            // outside the shared cache so existing counters remain independent.
+        let counter = key.get_or_create(&self.counters, || {
             let builder = self.meter.u64_counter(name.to_string());
-            let created = match description {
+            match description {
                 Some(description) => builder.with_description(description.to_string()).build(),
                 None => builder.build(),
-            };
-            self.counters
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(key.into_owned())
-                .or_insert(created)
-                .clone()
+            }
         });
         counter.add(inc as u64, attributes);
     }
@@ -296,24 +303,12 @@ impl MetricsClientInner {
             unit: None,
             description: description.map(Cow::Borrowed),
         };
-        let cached = self
-            .gauges
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned();
-        let gauge = cached.unwrap_or_else(|| {
+        let gauge = key.get_or_create(&self.gauges, || {
             let builder = self.meter.i64_gauge(name.to_string());
-            let created = match description {
+            match description {
                 Some(description) => builder.with_description(description.to_string()).build(),
                 None => builder.build(),
-            };
-            self.gauges
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(key.into_owned())
-                .or_insert(created)
-                .clone()
+            }
         });
         gauge.record(value, &attributes);
         Ok(())
@@ -367,26 +362,14 @@ impl MetricsClientInner {
             unit: Some(unit),
             description: Some(Cow::Borrowed(description)),
         };
-        let cached = self
-            .duration_histograms
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned();
-        let histogram = cached.unwrap_or_else(|| {
-            let created = self
+        let histogram = key.get_or_create(&self.duration_histograms, || {
+            self
                 .meter
                 .f64_histogram(name.to_string())
                 .with_unit(unit)
                 .with_description(description.to_string())
                 .with_boundaries(boundaries.to_vec())
-                .build();
-            self.duration_histograms
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(key.into_owned())
-                .or_insert(created)
-                .clone()
+                .build()
         });
         histogram.record(value, attributes);
     }
@@ -808,16 +791,11 @@ fn build_otlp_metric_exporter(
                 message: err.to_string(),
             })?;
 
-            let protocol = match protocol {
-                OtelHttpProtocol::Binary => Protocol::HttpBinary,
-                OtelHttpProtocol::Json => Protocol::HttpJson,
-            };
-
             let mut exporter_builder = opentelemetry_otlp::MetricExporter::builder()
                 .with_http()
                 .with_endpoint(endpoint)
                 .with_temporality(temporality)
-                .with_protocol(protocol)
+                .with_protocol(crate::otlp::http_protocol(protocol))
                 .with_headers(headers);
 
             let client = crate::otlp::build_http_client(

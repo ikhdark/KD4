@@ -72,7 +72,7 @@ where
     #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
     fn set_default(self) -> dispatcher::DefaultGuard {
         #[cfg(feature = "tracing-log")]
-        let _ = init_log_bridge(|| log::LevelFilter::max());
+        let _ = init_log_bridge(log::LevelFilter::max);
 
         dispatcher::set_default(&self.into())
     }

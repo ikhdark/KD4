@@ -113,12 +113,14 @@ pub struct DoctorCommand {
     ascii: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum CheckStatus {
-    Ok,
-    Warning,
-    Fail,
+use codex_protocol::doctor::CheckStatus;
+
+/// Typed observations for the human report; never infer a status from redacted text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CheckHighlight {
+    UpdateAvailable,
+    DatabasesHealthy,
+    SandboxAccess,
 }
 
 /// Machine-readable doctor output shared by human and JSON renderers.
@@ -146,6 +148,8 @@ struct DoctorCheck {
     id: String,
     category: String,
     status: CheckStatus,
+    #[serde(skip)]
+    highlight: Option<CheckHighlight>,
     summary: String,
     details: Vec<String>,
     issues: Vec<DoctorIssue>,
@@ -213,6 +217,7 @@ impl DoctorCheck {
             id: id.into(),
             category: category.into(),
             status,
+            highlight: None,
             summary: summary.into(),
             details: Vec::new(),
             issues: Vec::new(),

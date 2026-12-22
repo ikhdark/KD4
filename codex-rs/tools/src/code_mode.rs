@@ -21,7 +21,7 @@ impl CodeModeToolSearchStatus {
         }
     }
 
-    pub const EXECUTION: &'static str = "client";
+    pub const EXECUTION: &'static str = codex_protocol::models::CLIENT_TOOL_EXECUTION;
 
     pub fn response_item(
         self,

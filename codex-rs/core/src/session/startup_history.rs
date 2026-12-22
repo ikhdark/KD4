@@ -27,7 +27,7 @@ impl StartupRolloutFacts {
         if let InitialHistory::Forked(items) = history {
             for item in items {
                 if let RolloutItem::EventMsg(EventMsg::TokenCount(event)) = item {
-                    event.usage_source = Some("inherited".to_owned());
+                    event.usage_source = Some(model_usage::UsageSource::Inherited.as_str().to_owned());
                     if let Some(info) = event.info.as_mut() {
                         *info = info.for_fork();
                     }
@@ -413,6 +413,8 @@ impl Session {
         {
             let mut state = self.state.lock().await;
             state.additional_context = additional_context;
+            super::rollout_persistence::checkpoint_coverage::restore(self, &history, rollout_items);
+            super::input_receipts::restore_interrupted_steer_artifacts(&mut state, rollout_items);
             state.replace_history(history, reference_context_item);
             for (generation, usage) in reasoning_generations {
                 state.history.restore_reasoning_generation(generation, usage.as_ref());

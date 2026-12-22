@@ -49,7 +49,7 @@ pub(in crate::tools::code_mode) fn prepare_packet(
     }
     // Neither registry history nor JS-relative indexes are evidence of a
     // different producer result. Bind only the final, response-local rows.
-    let mut slices = if matches!(native_name, Some("read_file" | "read_tool_output")) {
+    let mut slices = if native_name.is_some_and(codex_code_mode::is_read_name) {
         search_slices::mappings(&result_value)
     } else {
         Vec::new()
@@ -64,7 +64,7 @@ pub(in crate::tools::code_mode) fn prepare_packet(
     {
         fields.entry("operation_history").or_insert(history);
     }
-    if matches!(native_name, Some("exec_command" | "cargo_workspace" | "write_stdin"))
+    if native_name.is_some_and(codex_code_mode::is_command_name)
         && result_value.get("output_reduced") == Some(&JsonValue::Bool(true))
     {
         timing.record_nested_tool_output_reduction();
@@ -101,11 +101,7 @@ pub(in crate::tools::code_mode) fn prepare_packet(
     let (retained_output, output_truncated) = if result_value.get("mcp_resource_preview").is_some()
         && let Some(preview) = codex_code_mode::model_visible_tool_result(tool_name, &result_value)
     {
-        let (output, _, _) = if nested_failed {
-            bounded_failed_nested_json(&preview)
-        } else {
-            bounded_serialized_json(&preview)
-        };
+        let (output, _, _) = bounded_result(&preview);
         // A preview is not exact recovery even when it fits in the excerpt.
         (output, true)
     } else {
@@ -129,12 +125,8 @@ pub(in crate::tools::code_mode) fn deliver_result(
     result_value: &JsonValue,
     script_result: JsonValue,
 ) -> Result<JsonValue, FunctionCallError> {
-    if failure_is_error
-        && matches!(
-            outcome,
-            ToolOutputOutcome::Failure | ToolOutputOutcome::TimedOut
-        )
-    {
+    let failed = matches!(outcome, ToolOutputOutcome::Failure | ToolOutputOutcome::TimedOut);
+    if failed && failure_is_error {
         let failure = result_value.get("tool_failure").and_then(|value| {
             use serde::Deserialize;
             if oversized {
@@ -173,11 +165,7 @@ pub(in crate::tools::code_mode) fn deliver_result(
     // owner's verdict to JS (including run_graph) without changing the
     // canonical payload, its retention, or the model projection.
     let mut script_result = script_result;
-    if !failure_is_error
-        && matches!(
-            outcome,
-            ToolOutputOutcome::Failure | ToolOutputOutcome::TimedOut
-        )
+    if failed
         && let Some(fields) = script_result.as_object_mut()
     {
         fields.insert("success".into(), JsonValue::Bool(false));

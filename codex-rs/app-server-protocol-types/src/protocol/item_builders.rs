@@ -197,6 +197,7 @@ impl From<CoreTurnItem> for ThreadItem {
             CoreTurnItem::UserMessage(user) => ThreadItem::UserMessage {
                 id: user.id,
                 client_id: user.client_id,
+                is_turn_start: None,
                 content: user
                     .content
                     .into_iter()

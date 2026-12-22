@@ -280,7 +280,15 @@ fn build_code_mode_executors(
     // not installation layout, PATH or a sibling inspect_files operation.
     eager_nested_tool_descriptions.push(if has_nested_file_search {
         concat!(
-            r#"- `await search_files(pattern, {path?, glob?, fixed?, ignore_case?, lines?, max_per_file?, count_only?, hydrate?, enclosing?, context_lines?, preferred_paths?, page_size?, cursor?, hidden?, no_ignore?})`: uses the admitted `inspect_files/search` operation (trusted bundled ripgrep). Returns `{files:[{path,count,lines?,source?,hydration?}],match_count,complete,errors?,hint?}`. `match_count` counts matching lines, not occurrences. With `count_only:true`, read `match_count` and `file_count` instead of `files`; do not request lines, hydration or pagination. A string pattern is a regex unless `fixed:true`; an array of 1–64 literals shares one scan. Preferred result paths request hydration unless explicitly disabled or counting only. "#,
+            r#"- `await search_files(pattern, {path?, glob?, fixed?, ignore_case?, lines?, max_per_file?, count_only?, hydrate?, enclosing?, context_lines?, preferred_paths?, page_size?, cursor?, hidden?, no_ignore?})`: uses the admitted `inspect_files/search` operation (trusted bundled ripgrep). "#,
+            r#"Returns `{files:[{path,count,lines?,source?,hydration?}],match_count,complete,errors?,hint?}`. "#,
+            "By default `files[].lines` is absent. ",
+            "Request `lines:true` for `{line,text}` previews (unpaged `max_per_file` defaults to 10); ",
+            "hydration, enclosing and pagination imply lines. ",
+            "`match_count` counts matching lines, not occurrences. ",
+            "With `count_only:true`, read `match_count` and `file_count` instead of `files`; do not request lines, hydration or pagination. ",
+            "A string pattern is a regex unless `fixed:true`; an array of 1–64 literals shares one scan. ",
+            "Preferred result paths request hydration unless explicitly disabled or counting only. ",
             "Pagination requires at most 128 eligible files before pattern matching. For broad or unknown scopes, omit page_size and cursor for discovery or narrow path/glob first. ",
             r#"For paged results, choose page_size: 1–1000 once; pass the returned continuation as cursor with the same pattern and filters. Counts are page-local; use `pagination.totals` for search totals when available. Check complete and coverage before treating a miss as absence. Line previews can still be truncated; check delivery and recover needed source spans. With enclosing, `files[].enclosures` groups resolved byte spans by hit lines; `context_only_lines` marks verified module-level misses with line context. Native selector errors remain visible."#,
         ).to_owned()

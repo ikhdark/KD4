@@ -4,7 +4,7 @@ Provides completions for ripgrep's CLI for the bash shell.
 
 use crate::flags::{CompletionType, defs::FLAGS};
 
-const TEMPLATE_FULL: &'static str = r#"
+const TEMPLATE_FULL: &str = r#"
 # Read literal words through the cursor. COMP_WORDS alone cannot distinguish
 # --flag=value from --flag = value when '=' is a Readline word break.
 _rg_completion_words() {

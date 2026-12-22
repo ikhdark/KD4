@@ -1,11 +1,16 @@
-use codex_code_mode::command_outcome::{CommandResult, ExecShutdownStatus, ExecutionState};
+use codex_code_mode::command_outcome::{CommandResult, ExecShutdownStatus, ExecutionState, RecoveryScope};
 use codex_tools::JsonSchema;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
 
+use crate::tools::context::ExecObservationReason;
+use crate::tools::parallel::WORKSPACE_GATE_TIMEOUT_KIND;
 use crate::unified_exec::ProcessEventFilter;
-use crate::unified_exec::process_inventory::MAX_OBSERVATION_ERROR_CHARS;
+use crate::unified_exec::process_inventory::{
+    EventExitStatus, MAX_OBSERVATION_ERROR_CHARS, ObservationStatus, ObservedStream, OutputGapReason,
+    ProcessEventKind, SubscriptionEnd,
+};
 
 use super::bounded_integer;
 
@@ -75,7 +80,7 @@ pub(super) fn process_status_output_schema() -> Value {
             "status_only":{"const":true},
             "session_id":{"type":"integer"},
             "incarnation":{"type":"string"},
-            "status":{"enum":["running","exited","uncertain","unavailable"]},
+            "status":{"enum":ObservationStatus::ALL},
             "exit_code":{"type":["integer","null"]},
             "error":{"type":["string","null"],"maxLength":MAX_OBSERVATION_ERROR_CHARS},
             "tool_failure":{"type":"object","additionalProperties":true},
@@ -108,19 +113,20 @@ pub(super) fn process_event_output_schema() -> Value {
         ),
         "properties":{
             "session_id":{"type":"integer"}, "incarnation":{"type":"string"},
-            "exit_status":{"enum":["exited","timed_out","unavailable","not_observed"], "description":"Confirmed process exit, subscription timeout, unavailable lifecycle ownership/evidence, or a literal event without confirmed exit. Exit does not certify command success or output delivery."},
+            "exit_status":{"enum":EventExitStatus::ALL, "description":"Confirmed process exit, subscription timeout, unavailable lifecycle ownership/evidence, or no exit observed before an event or turn handoff. Exit does not certify command success or output delivery."},
             "subscription_closed":{"const":true},
-            "subscription_end":{"enum":["events","timeout"]},
+            "subscription_end":{"enum":SubscriptionEnd::ALL},
             "history_complete":{"type":"boolean"},
+            "durable_evidence_error":{"type":"string"},
             "completion_provenance":{"type":"object","additionalProperties":true},
             "output_drained":{"type":["boolean","null"]},
             "output_reference":{"type":"object","additionalProperties":true},
             "output_cursor":process_output_cursor_schema(),
             "events":{"type":"array","maxItems":ProcessEventFilter::MAX_EVENTS,"items":{
                 "type":"object","properties":{
-                    "kind":{"enum":["output_match","output_gap","exited","failed"]},
-                    "stream":{"enum":["stdout","stderr","unknown"]},
-                    "reason":{"enum":["output_unavailable","history_expired","history_unavailable"]},
+                    "kind":{"enum":ProcessEventKind::ALL},
+                    "stream":{"enum":ObservedStream::ALL},
+                    "reason":{"enum":OutputGapReason::ALL},
                     "contains":{"type":"string"}, "exit_code":{"type":["integer","null"]},
                     "message":{"type":"string"}, "message_truncated":{"type":"boolean"}
                 },"required":["kind"],"additionalProperties":false
@@ -155,7 +161,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "kind": {"enum": ["workspace_gate_timeout"]},
+            "kind": {"enum": [WORKSPACE_GATE_TIMEOUT_KIND]},
             "did_run": {
                 "type": "boolean",
                 "description": "False on a workspace admission refusal: the command was never started."
@@ -208,7 +214,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
                         "type": "object",
                         "properties": {
                             "silent_for_ms": {"type": "integer", "minimum": 0},
-                            "reason": {"enum": ["no_output_observed"]},
+                            "reason": {"enum": [ExecObservationReason::NoOutputObserved]},
                             "process_exited": {"type": "boolean"},
                             "termination_requested": {"type": "boolean"}
                         },
@@ -263,13 +269,13 @@ pub(super) fn unified_exec_output_schema() -> Value {
             "produced_stdout_bytes": { "type": "integer", "minimum": 0, "description": "Total stdout bytes for the invocation when terminal separate pipes were captured exactly. Not a poll delta." },
             "original_token_count_is_approximate": { "type": "boolean" },
             "raw_output_artifact_retention_limit_hit": { "type": ["boolean", "null"], "description": "Null when a historical receipt does not establish capture-retention limits." },
-            "raw_output_artifact_retention_limit_reason": { "type": "string" },
+            "raw_output_artifact_retention_limit_reason": { "enum": nullable_enum(codex_tool_artifacts::RetentionLimitReason::ALL) },
             "output_decoding_notice": { "type": "string" },
             "validation": {
                 "type": "object",
                 "properties": {
                     "covered_paths": { "type": "array", "items": { "type": "string" } },
-                    "coverage_status": { "const": "unverified" }
+                    "coverage_status": { "const": codex_protocol::validation::ValidationTerminalStatus::Unverified }
                 },
                 "required": ["covered_paths", "coverage_status"],
                 "additionalProperties": false
@@ -332,7 +338,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
                     "retained_bytes": {"type":["integer","null"],"minimum":0},
                     "missing_bytes": {"type":["integer","null"],"minimum":0},
                     "missing_bytes_reason": {"type":"string"},
-                    "retrieval_availability": {"enum":["available","pending","unavailable","unknown"]},
+                    "retrieval_availability": {"enum":codex_tool_artifacts::RetrievalAvailability::ALL},
                     "recovery": recovery_schema(None)
                 },
                 "required":["owner_thread_id","artifact_id","capture_complete","retained_bytes","missing_bytes","retrieval_availability"],
@@ -360,6 +366,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
             )),
             "recovery_scope": {
                 "type": "string",
+                "enum": RecoveryScope::ALL,
                 "description": "retained_command_log means recovery selects the whole retained producer log because excerpt coordinates cannot be mapped exactly. It may include already displayed bytes; follow bounded recovery continuations. Capture completeness remains separate."
             },
             "completion_recovered": {"type":"boolean"},
@@ -370,8 +377,8 @@ pub(super) fn unified_exec_output_schema() -> Value {
             "validation_receipt_id": {"type":"string", "description":"Optional durable evidence ID minted by the original native owner for an eligible successful validation with exact drained output. The terminal launch or ordinary final collection can return it; live/partial, status-only, event, cancellation and compilation reuse receipts do not. Not a tool call ID."},
             "criterion_evidence": {"type":"object", "description":"Optional separate evidence reference for one matched agent-task attempt.", "additionalProperties":true},
             "compilation_evidence_reused": {"type":"boolean", "description":"Retained reuse result, not a new process or passing execution receipt. original_evidence describes the earlier execution."},
-            "status": {"const":"reused"},
-            "dependency_coverage": {"const":"complete"},
+            "status": {"const":crate::validation_task::ValidationReceiptStatus::Reused.as_str()},
+            "dependency_coverage": {"const":crate::validation_task::COMPLETE_DEPENDENCY_COVERAGE},
             "original_evidence": {"type":"object", "description":"Original successful command call_id, exact command context and output_reference, unchanged by reuse.", "additionalProperties":true},
             "success": {
                 "type": ["boolean", "null"],
@@ -426,7 +433,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
             {
                 "type": "object",
                 "properties": {
-                    "kind": {"const": "workspace_gate_timeout"},
+                    "kind": {"const": WORKSPACE_GATE_TIMEOUT_KIND},
                     "did_run": {"const": false},
                     "execution_state": {"const": ExecutionState::NotStarted},
                     "process_exited": {"const": false},

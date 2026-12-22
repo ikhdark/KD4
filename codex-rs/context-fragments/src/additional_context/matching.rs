@@ -1,4 +1,5 @@
 use super::MAX_ADDITIONAL_CONTEXT_SOURCE_LABEL_BYTES;
+use super::escaping::Escaping;
 
 const LEGACY_ADDITIONAL_CONTEXT_END_MARKER_SUFFIX: &str = ">";
 const LEGACY_ADDITIONAL_CONTEXT_START_MARKER_PREFIX: &str = "<external_";
@@ -22,7 +23,7 @@ pub(super) fn matches_explicit_context(
         return false;
     };
     let source = &after_prefix[..source_end];
-    if !matches_rendered_attr_value(source) {
+    if !Escaping::Attribute.matches_rendered(source) {
         return false;
     }
 
@@ -35,58 +36,8 @@ pub(super) fn matches_explicit_context(
         .strip_suffix(closing_tag)
         .is_some_and(|body| {
             max_body_bytes.is_none_or(|limit| body.len() <= limit)
-                && matches_rendered_text_value(body)
+                && Escaping::Text.matches_rendered(body)
         })
-}
-
-fn matches_rendered_attr_value(mut value: &str) -> bool {
-    if value.len() > MAX_ADDITIONAL_CONTEXT_SOURCE_LABEL_BYTES {
-        return false;
-    }
-
-    while !value.is_empty() {
-        if let Some(rest) = value
-            .strip_prefix("&amp;")
-            .or_else(|| value.strip_prefix("&lt;"))
-            .or_else(|| value.strip_prefix("&gt;"))
-            .or_else(|| value.strip_prefix("&quot;"))
-            .or_else(|| value.strip_prefix("&#39;"))
-        {
-            value = rest;
-            continue;
-        }
-
-        let Some(ch) = value.chars().next() else {
-            return false;
-        };
-        if matches!(ch, '&' | '<' | '>' | '"' | '\'') {
-            return false;
-        }
-        value = &value[ch.len_utf8()..];
-    }
-    true
-}
-
-fn matches_rendered_text_value(mut value: &str) -> bool {
-    while !value.is_empty() {
-        if let Some(rest) = value
-            .strip_prefix("&amp;")
-            .or_else(|| value.strip_prefix("&lt;"))
-            .or_else(|| value.strip_prefix("&gt;"))
-        {
-            value = rest;
-            continue;
-        }
-
-        let Some(ch) = value.chars().next() else {
-            return false;
-        };
-        if matches!(ch, '&' | '<' | '>') {
-            return false;
-        }
-        value = &value[ch.len_utf8()..];
-    }
-    true
 }
 
 pub(super) fn matches_legacy_external_context(trimmed: &str) -> bool {

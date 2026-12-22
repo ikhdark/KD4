@@ -2,34 +2,19 @@
 //! A semantic result is neither proof of output custody nor a passing check.
 use serde_json::Value;
 
-// Declare each wire spelling once for runtime serialization, recovery and schemas.
-// Older or unrecognized observations do not acquire an affirmative classification.
-macro_rules! wire_status {
-    ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-        pub enum $name {
-            $(#[serde(rename = $value)] $variant),+
-        }
-
-        impl $name {
-            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
-
-            pub const fn as_str(self) -> &'static str {
-                match self { $(Self::$variant => $value),+ }
-            }
-
-            pub fn from_wire(value: &str) -> Option<Self> {
-                match value { $($value => Some(Self::$variant),)+ _ => None }
-            }
-        }
-    };
-}
+use crate::status::wire_status;
 
 wire_status!(CommandResult {
     NoMatch => "no_match",
     Differences => "differences_found",
     FormatDifferences => "format_differences",
     PartialPaths => "partial_paths",
+});
+
+wire_status!(RecoveryScope {
+    RetainedCommandLog => "retained_command_log",
+    RetainedArtifactMayOverlapDisplay => "retained_artifact_may_overlap_display",
+    CollectorScopeMayOverlapDisplay => "collector_scope_may_overlap_display",
 });
 
 pub use codex_protocol::items::ExecShutdownStatus;

@@ -1,4 +1,5 @@
 use super::AskForApproval;
+use super::shared::v2_enum_from_core;
 use super::Turn;
 use crate::RequestId;
 use codex_experimental_api_macros::ExperimentalApi;
@@ -173,6 +174,18 @@ pub struct TurnSteerParams {
     /// without an identity are not deduplicated.
     #[ts(optional = nullable)]
     pub client_user_message_id: Option<String>,
+    /// Select a queued entry instead of directly steering. Requires the
+    /// matching expectedRevision and a peer advertising supportsQueuedSteer.
+    /// The stored input and additionalContext are authoritative. Supply the
+    /// entry's clientUserMessageId (null for an unkeyed entry); success
+    /// consumes the entry without a separate delete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub queued_submission_id: Option<String>,
+    /// Revision of the selected queued submission. Not valid for direct steering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable, type = "number | null")]
+    pub expected_revision: Option<u64>,
     /// New steering requires nonempty input.
     #[schemars(length(min = 1))]
     #[ts(as = "Vec<SubmittedUserInput>")]
@@ -384,10 +397,6 @@ pub enum UserInput {
         path: PathBuf,
         content: String,
     },
-    Skill {
-        name: String,
-        path: PathBuf,
-    },
     Mention {
         name: String,
         path: String,
@@ -446,7 +455,6 @@ impl UserInput {
             },
             UserInput::LocalImage { path, detail } => CoreUserInput::LocalImage { path, detail },
             UserInput::LocalPath { path, content } => CoreUserInput::LocalPath { path, content },
-            UserInput::Skill { name, path } => CoreUserInput::Skill { name, path },
             UserInput::Mention { name, path } => CoreUserInput::Mention { name, path },
         }
     }
@@ -468,7 +476,6 @@ impl From<CoreUserInput> for UserInput {
             },
             CoreUserInput::LocalImage { path, detail } => UserInput::LocalImage { path, detail },
             CoreUserInput::LocalPath { path, content } => UserInput::LocalPath { path, content },
-            CoreUserInput::Skill { name, path } => UserInput::Skill { name, path },
             CoreUserInput::Mention { name, path } => UserInput::Mention { name, path },
             _ => unreachable!("unsupported user input variant"),
         }
@@ -482,7 +489,6 @@ impl UserInput {
             UserInput::LocalPath { content, .. } => content.chars().count(),
             UserInput::Image { .. }
             | UserInput::LocalImage { .. }
-            | UserInput::Skill { .. }
             | UserInput::Mention { .. } => 0,
         }
     }
@@ -525,7 +531,7 @@ fn completed_turn_schema(
 ) -> schemars::schema::Schema {
     crate::protocol::serde_helpers::schema_excluding_fields::<Turn>(
         generator,
-        &[("status", "inProgress")],
+        [("status", serde_json::json!(TurnStatus::InProgress))],
     )
 }
 
@@ -558,14 +564,17 @@ pub struct TurnPlanStep {
     pub status: TurnPlanStepStatus,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub enum TurnPlanStepStatus {
-    #[default]
-    Pending,
-    InProgress,
-    Completed,
+v2_enum_from_core! {
+    project;
+    #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema, TS)]
+    #[serde(rename_all = "camelCase")]
+    #[ts(export_to = "v2/")]
+    pub enum TurnPlanStepStatus from CorePlanStepStatus {
+        #[default]
+        Pending,
+        InProgress,
+        Completed,
+    }
 }
 
 impl From<CorePlanItemArg> for TurnPlanStep {
@@ -573,16 +582,6 @@ impl From<CorePlanItemArg> for TurnPlanStep {
         Self {
             step: value.step,
             status: value.status.into(),
-        }
-    }
-}
-
-impl From<CorePlanStepStatus> for TurnPlanStepStatus {
-    fn from(value: CorePlanStepStatus) -> Self {
-        match value {
-            CorePlanStepStatus::Pending => Self::Pending,
-            CorePlanStepStatus::InProgress => Self::InProgress,
-            CorePlanStepStatus::Completed => Self::Completed,
         }
     }
 }

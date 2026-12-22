@@ -1,6 +1,5 @@
 use crate::protocol::v2::AppSummary;
 use crate::protocol::v2::HookEventName;
-use crate::protocol::v2::SkillInterface;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -186,6 +185,9 @@ pub struct PluginSummary {
     pub enabled: bool,
     pub install_policy: PluginInstallPolicy,
     pub install_policy_source: Option<PluginInstallPolicySource>,
+    /// Only an explicit false permits skipping the installation interstitial.
+    #[serde(default)]
+    pub must_show_installation_interstitial: Option<bool>,
     pub auth_policy: PluginAuthPolicy,
     /// Availability state for installing and using the plugin.
     #[serde(default)]
@@ -257,7 +259,6 @@ pub struct PluginDetail {
     pub summary: PluginSummary,
     pub share_url: Option<String>,
     pub description: Option<String>,
-    pub skills: Vec<SkillSummary>,
     pub hooks: Vec<PluginHookSummary>,
     pub apps: Vec<AppSummary>,
     pub app_templates: Vec<AppTemplateSummary>,
@@ -293,18 +294,6 @@ pub struct AppTemplateSummary {
 pub struct PluginHookSummary {
     pub key: String,
     pub event_name: HookEventName,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct SkillSummary {
-    pub name: String,
-    pub description: String,
-    pub short_description: Option<String>,
-    pub interface: Option<SkillInterface>,
-    pub path: Option<AbsolutePathBuf>,
-    pub enabled: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

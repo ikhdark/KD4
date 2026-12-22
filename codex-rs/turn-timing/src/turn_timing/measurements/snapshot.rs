@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{Capture, REQUEST_ANNOTATION_FIELDS, text};
+use super::{AttemptRetention, ModelAttemptOutcome, RecoveryOutcome};
+use crate::turn_timing::labels::RetryPhase;
 
 fn digest(value: &impl serde::Serialize) -> Option<String> {
     serde_json::to_vec(value).ok().map(|bytes| hex::encode(Sha256::digest(bytes)))
@@ -114,15 +116,16 @@ impl Capture {
                 });
                 // Operational recovery success: a completed retry produced
                 // actionable output. This is not reviewed task correctness.
-                if attempt["outcome"] == "success" {
-                    if attempt["native_actionable_output_observed"] == true {
-                        event["outcome"] = json!("progress_restored");
+                match attempt["outcome"].as_str().and_then(ModelAttemptOutcome::from_wire) {
+                    Some(ModelAttemptOutcome::Success) if attempt["native_actionable_output_observed"] == true => {
+                        event["outcome"] = json!(RecoveryOutcome::ProgressRestored.as_str());
                         event["progress_evidence_ref"] = json!(format!("native:actionable_output:{}", attempt["attempt_id"].as_str().unwrap_or_default()));
-                    } else {
-                        event["outcome"] = json!("no_progress");
                     }
-                } else if attempt["outcome"] == "failed" || attempt["outcome"] == "cancelled" {
-                    event["outcome"] = json!("failed");
+                    Some(ModelAttemptOutcome::Success) => event["outcome"] = json!(RecoveryOutcome::NoProgress),
+                    Some(ModelAttemptOutcome::Failed | ModelAttemptOutcome::Cancelled) => {
+                        event["outcome"] = json!(RecoveryOutcome::Failed);
+                    }
+                    None => {}
                 }
                 if let Some(attempt_id) = attempt["attempt_id"].as_str() {
                     physical_retry_events.entry(attempt_id.to_owned())
@@ -156,7 +159,8 @@ impl Capture {
                         "event_id":format!("retry-decision:{}", decision["decision_id"]),
                         "mechanism":"retry", "recovery_reason":decision["trigger"],
                         "start_time":decision["start_time"], "end_time":decision["end_time"],
-                        "outcome":if decision["phase"] == "not_executed" { Some("no_progress") } else { None },
+                        "outcome":(decision["phase"].as_str().and_then(RetryPhase::from_wire) == Some(RetryPhase::NotExecuted))
+                            .then_some(RecoveryOutcome::NoProgress),
                         "evidence_ref":format!("native:retry-decision:{}", decision["decision_id"]),
                         "backoff_ns":backoff_ns
                     }));
@@ -227,7 +231,7 @@ impl Capture {
         let attribution_complete = attempt_inventory_complete
             && self.actual_attempts != 0
             && recovery["attempts"].as_array().is_some_and(|rows| rows.iter().all(|row| {
-                row["retention_status"] == "complete" && row["model_time_attribution"]["complete"] == true
+                row["retention_status"] == AttemptRetention::Complete.as_str() && row["model_time_attribution"]["complete"] == true
             }));
         if attribution_complete && recovery["model_time_attribution_complete"] != false {
             recovery["model_time_attribution_complete"] = json!(true);
@@ -238,27 +242,22 @@ impl Capture {
                 }
             }
         }
+        let with_parent = |row: &Value| {
+            let mut row = row.clone();
+            if let Some(parent) = row["cellId"].as_str().and_then(|id| self.nested_cell_parents.get(id)) {
+                row["parentExecutionId"] = json!(parent.0);
+            }
+            row
+        };
         (Some(json!({
             "schemaVersion":1,
             "dependencyNodes":self.dependency_annotations.values().collect::<Vec<_>>(),
             "nestedDependencies":{"complete":self.dropped_causal_records == 0,
-                "rows":self.nested_dependencies.values().map(|row| {
-                    let mut row = row.clone();
-                    if let Some(parent) = row["cellId"].as_str().and_then(|id| self.nested_cell_parents.get(id)) {
-                        row["parentExecutionId"] = json!(parent.0);
-                    }
-                    row
-                }).collect::<Vec<_>>()},
+                "rows":self.nested_dependencies.values().map(with_parent).collect::<Vec<_>>()},
             "nestedParentJoins":{"schemaVersion":1,
                 "complete":self.nested_parent_joins.len() as u64 == self.actual_nested_parent_joins,
                 "actualCount":self.actual_nested_parent_joins,
-                "rows":self.nested_parent_joins.values().map(|row| {
-                    let mut row = row.clone();
-                    if let Some(parent) = row["cellId"].as_str().and_then(|id| self.nested_cell_parents.get(id)) {
-                        row["parentExecutionId"] = json!(parent.0);
-                    }
-                    row
-                }).collect::<Vec<_>>()},
+                "rows":self.nested_parent_joins.values().map(with_parent).collect::<Vec<_>>()},
             "steeringNotices":{"byKind":self.steering_notices,
                 "nextToolContinuation":self.steering_outcomes.iter().map(|(kind, [changed, unchanged])| {
                     (*kind, json!({"changed":changed, "unchanged":unchanged}))

@@ -147,44 +147,30 @@ impl Service<RoleClient> for ElicitationClientService {
         request: ServerRequest,
         context: RequestContext<RoleClient>,
     ) -> Result<ClientResult, rmcp::ErrorData> {
-        match request {
-            ServerRequest::ElicitRequest(request) => {
-                let response = self
-                    .create_elicitation(Elicitation::Mcp(request.params), context)
-                    .await?;
-                let result = elicitation_response_result(response)?;
-                Ok(ClientResult::CustomResult(result))
-            }
+        let elicitation = match request {
+            ServerRequest::ElicitRequest(request) => Elicitation::Mcp(request.params),
             // RMCP decodes an `elicitation/create` it cannot type as a custom request.
             ServerRequest::CustomRequest(request)
                 if request.method == MCP_ELICITATION_CREATE_METHOD =>
             {
-                let response = self
-                    .create_elicitation(custom_mcp_elicitation(request)?, context)
-                    .await?;
-                Ok(ClientResult::CustomResult(elicitation_response_result(
-                    response,
-                )?))
+                custom_mcp_elicitation(request)?
             }
             ServerRequest::CustomRequest(request)
                 if request.method == OPENAI_FORM_METHOD && self.supports_openai_form =>
             {
-                let response = self
-                    .create_elicitation(openai_form_elicitation(request)?, context)
-                    .await?;
-                Ok(ClientResult::CustomResult(elicitation_response_result(
-                    response,
-                )?))
+                openai_form_elicitation(request)?
             }
             request => {
-                <LoggingClientHandler as Service<RoleClient>>::handle_request(
+                return <LoggingClientHandler as Service<RoleClient>>::handle_request(
                     &self.handler,
                     request,
                     context,
                 )
-                .await
+                .await;
             }
-        }
+        };
+        let response = self.create_elicitation(elicitation, context).await?;
+        Ok(ClientResult::CustomResult(elicitation_response_result(response)?))
     }
 
     async fn handle_notification(

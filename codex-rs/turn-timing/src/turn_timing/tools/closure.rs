@@ -213,19 +213,11 @@ impl ToolClosureLedger {
         }
     }
 
-    fn record_persisted(&mut self, identity: TurnTimingToolCallIdentity) {
-        let execution_id = identity.execution_id.clone();
-        let (entry, accepted) = if let Some(entry) = self.entries.get_mut(&execution_id) {
-            (entry, true)
-        } else {
-            (
-                self.orphan_calls
-                    .entry(execution_id)
-                    .or_insert_with(|| ToolClosureEntry::new(Arc::new(identity))),
-                false,
-            )
-        };
-        let previous = accepted.then(|| ToolClosurePending::for_entry(entry));
+    // Only accepted entries can be persisted: direct executions are checked
+    // below and projection children were bound from the accepted nested index.
+    fn record_persisted(&mut self, execution_id: &ToolExecutionId) {
+        let Some(entry) = self.entries.get_mut(execution_id) else { return; };
+        let previous = ToolClosurePending::for_entry(entry);
         if entry.persisted {
             self.duplicate_persistence_count = self.duplicate_persistence_count.saturating_add(1);
         } else {
@@ -234,38 +226,8 @@ impl ToolClosureLedger {
         // A durably persisted direct result is a terminal outcome even when a
         // failed task join prevented its dispatch guard from recording one.
         entry.terminal = true;
-        if let Some(previous) = previous {
-            self.pending.update(previous, entry);
-            Self::update_checkpoint_unresolved(&mut self.checkpoint_unresolved, entry);
-        }
-    }
-
-    fn record_nested_projection_persisted(&mut self, projection: &TurnTimingToolCallIdentity) {
-        let Some(children) = self.nested_by_projection.remove(&projection.execution_id) else {
-            return;
-        };
-        for id in children {
-            let Some(entry) = self.entries.get_mut(&id) else {
-                continue;
-            };
-            let previous = ToolClosurePending::for_entry(entry);
-            if entry.persisted {
-                self.duplicate_persistence_count =
-                    self.duplicate_persistence_count.saturating_add(1);
-            } else {
-                entry.persisted = true;
-            }
-            // Nested CodeMode results are carried inside their owning direct
-            // call's canonical projection, or inside the later `wait`
-            // projection that delivered them. Once that projection is
-            // persisted, every child represented by it has a terminal
-            // model-visible outcome even if cancellation dropped the child
-            // future before its timing guard could attach an explicit outcome
-            // label.
-            entry.terminal = true;
-            self.pending.update(previous, entry);
-            Self::update_checkpoint_unresolved(&mut self.checkpoint_unresolved, entry);
-        }
+        self.pending.update(previous, entry);
+        Self::update_checkpoint_unresolved(&mut self.checkpoint_unresolved, entry);
     }
 
     /// Packet formation, not generation membership or acknowledgment time,
@@ -295,18 +257,24 @@ impl ToolClosureLedger {
     }
 
     fn record_persisted_execution(&mut self, execution_id: &ToolExecutionId) {
-        let Some(identity) = self
-            .entries
-            .get(execution_id)
-            .filter(|entry| {
-                entry.identity.source == TurnTimingToolCallSource::Direct && !entry.persisted
-            })
-            .map(|entry| entry.identity.as_ref().clone())
-        else {
+        if !self.entries.get(execution_id).is_some_and(|entry| {
+            entry.identity.source == TurnTimingToolCallSource::Direct && !entry.persisted
+        }) {
             return;
-        };
-        self.record_nested_projection_persisted(&identity);
-        self.record_persisted(identity);
+        }
+        if let Some(children) = self.nested_by_projection.remove(execution_id) {
+            // Nested CodeMode results are carried inside their owning direct
+            // call's canonical projection, or inside the later `wait`
+            // projection that delivered them. Once that projection is
+            // persisted, every child represented by it has a terminal
+            // model-visible outcome even if cancellation dropped the child
+            // future before its timing guard could attach an explicit outcome
+            // label.
+            for id in children {
+                self.record_persisted(&id);
+            }
+        }
+        self.record_persisted(execution_id);
     }
 
     fn repair_persisted_terminal_entries_missing_timing(&mut self) -> u32 {
@@ -426,12 +394,7 @@ impl TurnTimingState {
             state.invalid_transition();
             return false;
         }
-        let sampling_generation_id = SamplingGenerationId(
-            state
-                .current_generation_index
-                .map(|index| format!("generation-{index}"))
-                .unwrap_or_else(|| "generation-pending".to_string()),
-        );
+        let sampling_generation_id = state.current_generation_id();
         let observation_generation = codex_protocol::timing::observations::enabled()
             .then(|| sampling_generation_id.0.clone());
         let is_new = !state.tool_closure.entries.contains_key(execution_id);
@@ -465,12 +428,7 @@ impl TurnTimingState {
                 }
             }
             state.counters.tool_call_count = state.counters.tool_call_count.saturating_add(1);
-            if let Some(generation_index) = state.current_generation_index
-                && let Some(request) = state.model_requests.iter_mut().find(|request| {
-                    request.generation_index == generation_index
-                        && request.generation_owner
-                })
-            {
+            if let Some(request) = state.current_generation_owner_mut() {
                 request.tool_call_count = request.tool_call_count.saturating_add(1);
             }
         }
@@ -493,12 +451,7 @@ impl TurnTimingState {
         source: TurnTimingToolCallSource,
     ) -> bool {
         let mut state = self.state();
-        let sampling_generation_id = SamplingGenerationId(
-            state
-                .current_generation_index
-                .map(|index| format!("generation-{index}"))
-                .unwrap_or_else(|| "generation-pending".to_string()),
-        );
+        let sampling_generation_id = state.current_generation_id();
         let duplicate =
             state
                 .tool_closure
@@ -589,9 +542,7 @@ impl TurnTimingState {
         let model_visible_at_ms = state
             .elapsed_since_start(sample.time.monotonic_ns)
             .map(u128_to_u64_ms);
-        let generation = SamplingGenerationId(state.current_generation_index
-            .map(|index| format!("generation-{index}"))
-            .unwrap_or_else(|| "generation-pending".into()));
+        let generation = state.current_generation_id();
         let execution_id = if let Some(known_id) = known_id {
             if !state.tool_closure.entries.get(known_id)
                 .is_some_and(|entry| entry.identity.source == TurnTimingToolCallSource::Direct)
@@ -628,9 +579,7 @@ impl TurnTimingState {
     /// yielding to persistence. A later generation may reuse the same wire ID.
     pub fn tool_result_execution_id(&self, call_id: &str) -> Option<ToolExecutionId> {
         let state = self.state();
-        let generation = SamplingGenerationId(state.current_generation_index
-            .map(|index| format!("generation-{index}"))
-            .unwrap_or_else(|| "generation-pending".into()));
+        let generation = state.current_generation_id();
         state.tool_closure.accepted_call(call_id, &generation, TurnTimingToolCallSource::Direct)
             .map(|identity| identity.execution_id.clone())
     }

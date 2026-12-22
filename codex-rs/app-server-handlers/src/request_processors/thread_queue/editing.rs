@@ -11,6 +11,7 @@ use super::queue_input_sha256;
 use super::replacement_operation_revision;
 use super::require_queue_revision;
 use super::storage::QueueAdmission;
+use super::storage::QueueWrite;
 use super::validate_queue_submission_content;
 use super::validate_queue_submission_id;
 use super::validate_queue_text_spans;
@@ -46,6 +47,7 @@ impl ThreadQueueRequestProcessor {
         origin: QueueOrigin,
     ) -> Result<(), JSONRPCErrorError> {
         TurnRequestProcessor::validate_queue_input(&params.input)?;
+        TurnRequestProcessor::validate_queue_context(&params.additional_context)?;
         let id = parse_thread_id_for_request(&params.thread_id)?;
         let mut admission = self.lock_for_queue(id).await?;
         let mut sealed = None;
@@ -86,7 +88,7 @@ impl ThreadQueueRequestProcessor {
                 processor.add_owned(params, origin, id, admission, sealed, prepared_queue).await
             })
             .await
-            .map_err(queue_error)?
+            .map_err(|error| crate::request_processors::turn_processor::uncertain_submission(queue_error(error), None))?
     }
 
     async fn add_owned(
@@ -115,7 +117,13 @@ impl ThreadQueueRequestProcessor {
             }))?
         } else { (queued_submission, added) };
         if added {
-            self.save(id, &mut queue).await?;
+            // A lock-free list may see the commit immediately. Publish the
+            // origin first; no kick can claim it before admission is released.
+            self.insert_origin(id, queued_submission.id.clone(), origin.clone()).await;
+            if let Err(error) = self.save_payload(id, &mut queue, QueueWrite::Input).await {
+                self.remove_origin(id, &queued_submission.id);
+                return Err(error.into());
+            }
         }
         if let Some(observation) = queue.task_observations.get(&queued_submission.id) {
             crate::request_processors::turn_processor::observe_task_boundary(
@@ -126,11 +134,6 @@ impl ThreadQueueRequestProcessor {
                 observation.accepted_at_unix_ms,
                 None,
             );
-        }
-        if added {
-            // Publish under the queue lock: whole-thread retirement joins this
-            // owner before clearing its in-memory connection capabilities.
-            self.insert_origin(id, queued_submission.id.clone(), origin.clone()).await;
         }
         // The client must see acceptance before a fast automatic start removes the entry.
         // Retain per-thread queue admission through response enqueue: unrelated
@@ -182,7 +185,7 @@ impl ThreadQueueRequestProcessor {
             Some(ReplacementOperation {
                 id,
                 expected_revision,
-                input_sha256: queue_input_sha256(&params.input).map_err(queue_error)?,
+                input_sha256: queue_input_sha256(&params.input, None).map_err(queue_error)?,
             })
         } else {
             None
@@ -286,16 +289,19 @@ impl ThreadQueueRequestProcessor {
                 }
                 processor.recover(id, &mut queue).await?;
                 let target = Self::update_target(&queue, &params, expected_revision)?;
-                let (submission, changed) =
+                let (mut submission, changed) =
                     Self::apply_update(&mut queue, params, target, execution_input?);
                 if let Some(operation) = operation {
                     let operation_id = operation.id.clone();
                     queue.record_replacement(operation, &submission, changed)?;
+                    // Only acknowledge what the bound request can replay after
+                    // removal. The queue's own copy keeps its inherited context.
+                    submission.additional_context = None;
                     processor
-                        .save_payload(id, &mut queue, changed, Some(&operation_id))
+                        .save_payload(id, &mut queue, QueueWrite::Replacement { changed, operation_id })
                         .await?;
                 } else if changed {
-                    processor.save(id, &mut queue).await?;
+                    processor.save_payload(id, &mut queue, QueueWrite::Input).await?;
                 }
                 drop(guard);
                 if changed {
@@ -371,6 +377,7 @@ impl ThreadQueueRequestProcessor {
         let item = QueuedSubmission {
             id: previous.id.clone(),
             client_user_message_id: previous.client_user_message_id.clone(),
+            additional_context: previous.additional_context.clone(),
             input: params.input,
         };
         if let Some(input) = execution_input {
@@ -404,9 +411,22 @@ impl ThreadQueueRequestProcessor {
         id: ThreadId,
         admission: QueueAdmission,
     ) -> Result<ThreadQueueDeleteResponse, JSONRPCErrorError> {
+        let wake_next = params.wake_next == Some(true) && params.expected_revision.is_some();
         let (deleted, revision) = self
-            .mutate_locked(id, admission, |queue| {
+            .mutate_locked(id, admission, None, wake_next, |queue| {
                 require_queue_revision(queue, params.expected_revision)?;
+                // Only an unguarded legacy steer needs idempotent cleanup.
+                // A guarded delete must actually remove the input before an
+                // editor or transfer can take ownership of it.
+                if params.expected_revision.is_none()
+                    && queue.accepted.iter().any(|receipt| {
+                        receipt.0.steered
+                            && receipt.0.steered_revision.is_none()
+                            && receipt.0.queued_submission_id == params.queued_submission_id
+                    })
+                {
+                    return Ok((true, false));
+                }
                 if queue
                     .pending_start
                     .as_ref()
@@ -421,13 +441,10 @@ impl ThreadQueueRequestProcessor {
                     .submissions
                     .retain(|item| item.id != params.queued_submission_id);
                 let deleted = before != queue.submissions.len();
-                let already_steered = queue.accepted.iter().any(|receipt| {
-                    receipt.0.steered && receipt.0.queued_submission_id == params.queued_submission_id
-                });
-                Ok((deleted || already_steered, deleted))
+                Ok((deleted, deleted))
             })
             .await?;
-        if deleted {
+        if revision.is_some() {
             self.remove_origin(id, &params.queued_submission_id);
         }
         Ok(ThreadQueueDeleteResponse { deleted, revision })
@@ -456,7 +473,7 @@ impl ThreadQueueRequestProcessor {
         admission: QueueAdmission,
     ) -> Result<ThreadQueueReorderResponse, JSONRPCErrorError> {
         let (_, revision) = self
-            .mutate_locked(id, admission, |queue| {
+            .mutate_locked(id, admission, None, /*wake_next*/ true, |queue| {
                 require_queue_revision(queue, params.expected_revision)?;
                 queue
                     .reorder(&params.queued_submission_ids)

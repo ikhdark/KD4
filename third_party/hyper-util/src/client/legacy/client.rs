@@ -74,6 +74,7 @@ enum ErrorKind {
     UserAbsoluteUriRequired,
     UserUriContainsUserinfo,
     UserConnectPortRequired,
+    #[cfg(not(all(feature = "http1", feature = "http2")))]
     UnsupportedProtocol,
     SendRequest,
 }
@@ -107,14 +108,15 @@ enum TrySendError<B> {
     Nope(Error),
 }
 
+type PendingResponse =
+    Pin<Box<dyn Future<Output = Result<Response<hyper::body::Incoming>, Error>> + Send>>;
+
 /// A `Future` that will resolve to an HTTP Response.
 ///
 /// This is returned by `Client::request` (and `Client::get`).
 #[must_use = "futures do nothing unless polled"]
 pub struct ResponseFuture {
-    inner: SyncWrapper<
-        Pin<Box<dyn Future<Output = Result<Response<hyper::body::Incoming>, Error>> + Send>>,
-    >,
+    inner: SyncWrapper<PendingResponse>,
 }
 
 // ===== impl Client =====
@@ -278,6 +280,7 @@ where
         }
     }
 
+    #[expect(clippy::result_large_err, reason = "Return the original request for retry without allocating a second container")]
     async fn try_send_request(
         &self,
         mut req: Request<B>,
@@ -831,6 +834,7 @@ impl<B> PoolClient<B> {
 }
 
 impl<B: Body + 'static> PoolClient<B> {
+    #[expect(clippy::result_large_err, reason = "Return the original request for retry without allocating a second container")]
     fn try_send_request(
         &mut self,
         req: Request<B>,

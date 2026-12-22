@@ -104,6 +104,8 @@ impl Session {
         // updates that require neither durable persistence nor environment changes.
         let notify_config_contributors = !self.services.extensions.config_contributors().is_empty();
         let _refresh_guard = if notify_config_contributors || serialize_turn
+            || updates.model.is_some()
+            || updates.reasoning_effort.is_some()
             || updates.permission_profile.is_some()
             || updates.cwd.is_some()
             || updates.workspace_roots.is_some()
@@ -115,9 +117,16 @@ impl Session {
         } else {
             None
         };
+        // Model and effort updates are serialized above. Release the state lock
+        // for catalog I/O and apply to the latest state, not the lookup snapshot.
+        let mut projected = updates.clone();
+        if updates.model.is_some() && updates.reasoning_effort.is_none() {
+            let current = self.state.lock().await.session_configuration.clone();
+            current.resolve_model_switch(&self.services.models_manager, &mut projected).await?;
+        }
         let (previous_config, new_config, updated) = {
             let mut state = self.state.lock().await;
-            let updated = match state.session_configuration.apply_async(updates).await {
+            let updated = match state.session_configuration.apply_async(projected).await {
                 Ok(updated) => updated,
                 Err(err) => {
                     warn!(target: "codex_core::session", "rejected session settings update: {err}");
@@ -177,8 +186,12 @@ impl Session {
         updates: &SessionSettingsUpdate,
     ) -> ConstraintResult<ThreadConfigSnapshot> {
         let configuration = { self.state.lock().await.session_configuration.clone() };
+        let mut projected = updates.clone();
         configuration
-            .apply_async(updates)
+            .resolve_model_switch(&self.services.models_manager, &mut projected)
+            .await?;
+        configuration
+            .apply_async(projected)
             .await
             .map(|configuration| configuration.thread_config_snapshot())
     }
@@ -199,18 +212,6 @@ impl Session {
         let mut config = configuration.original_config_do_not_use.as_ref().clone();
         config.cwd = configuration.cwd().clone();
         std::sync::Arc::new(config)
-    }
-
-    pub(crate) async fn snapshot_with_runtime_config(
-        &self,
-    ) -> (ThreadConfigSnapshot, Arc<Config>, Arc<AuthManager>) {
-        let state = self.state.lock().await;
-        let config = &state.session_configuration;
-        (
-            config.thread_config_snapshot(),
-            Arc::clone(&config.original_config_do_not_use),
-            Arc::clone(&self.services.auth_manager),
-        )
     }
 
     pub(crate) async fn thread_config_snapshot(&self) -> ThreadConfigSnapshot {
@@ -297,7 +298,6 @@ impl Session {
             Arc::new(config)
         };
         if invalidate_discovery {
-            self.services.skills_service.clear_cache();
             self.services.plugins_manager.clear_cache();
         }
         let environments = self.services.turn_environments.snapshot().await;
@@ -408,7 +408,7 @@ impl Session {
 
     pub(crate) async fn reload_user_config_layer(&self) {
         // Refresh layer-backed runtime state for an existing session, including enabled plugin,
-        // skill, and hook state. Derived config fields such as feature gates and legacy notify
+        // and hook state. Derived config fields such as feature gates and legacy notify
         // settings remain session-static.
         //
         // Prefer `refresh_runtime_config()` when the host can already provide a materialized

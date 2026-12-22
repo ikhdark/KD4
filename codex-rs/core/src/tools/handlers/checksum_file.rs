@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
-use codex_protocol::tool_failure::ToolFieldError;
 use codex_tools::JsonSchema;
 use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiTool;
@@ -83,13 +82,13 @@ impl ToolExecutor<ToolInvocation> for ChecksumFileHandler {
                 .if_sha256
                 .map(|hash| {
                     if !is_sha256_hex(&hash) {
-                        return Err(checksum_input_failure(
+                        return Err(FunctionCallError::structured(ToolFailure::invalid_field_refusal(
+                            "if_sha256 must be a 64-character hexadecimal SHA-256",
                             "invalid_expected_digest",
                             "/if_sha256",
                             "a 64-character hexadecimal SHA-256",
                             "Supply a complete hexadecimal digest or omit if_sha256.",
-                            "if_sha256 must be a 64-character hexadecimal SHA-256",
-                        ));
+                        )));
                     }
                     Ok(hash.to_ascii_lowercase())
                 })
@@ -123,42 +122,42 @@ pub(super) struct FileChecksum {
 }
 
 pub(super) struct ChecksumFailure {
-    pub(super) reason: &'static str,
+    pub(super) reason: ChecksumFailureReason,
     pub(super) message: String,
 }
 
-fn checksum_input_failure(
-    reason: &str,
-    path: &str,
-    expected: &str,
-    correction: &str,
-    message: impl Into<String>,
-) -> FunctionCallError {
-    let mut failure = ToolFailure::handler_refusal(ToolFailureCode::InvalidInput, message, reason);
-    failure.field_errors.push(ToolFieldError {
-        path: path.into(),
-        expected: expected.into(),
-        correction: correction.into(),
-    });
-    FunctionCallError::structured(failure)
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ChecksumFailureReason {
+    EnvironmentUnavailable,
+    InvalidPath,
+    SourceUnavailable,
+    Cancelled,
+    AccessDenied,
+    UnsupportedBackend,
+    IoFailure,
+    SourceChangedDuringCheck,
 }
 
 impl ChecksumFailure {
     fn into_tool_error(self) -> FunctionCallError {
-        if self.reason == "invalid_path" {
-            return checksum_input_failure(
-                self.reason,
-                "/path",
-                "a regular file path resolvable in the selected execution environment",
-                "Supply an absolute or resolvable cwd-relative file path.",
-                self.message,
-            );
-        }
         let code = match self.reason {
-            "access_denied" => ToolFailureCode::PermissionDenied,
-            "cancelled" => ToolFailureCode::Cancelled,
-            "source_changed_during_check" => ToolFailureCode::StaleInput,
-            _ => ToolFailureCode::Failed,
+            ChecksumFailureReason::InvalidPath => {
+                return FunctionCallError::structured(ToolFailure::invalid_field_refusal(
+                    self.message,
+                    "invalid_path",
+                    "/path",
+                    "a regular file path resolvable in the selected execution environment",
+                    "Supply an absolute or resolvable cwd-relative file path.",
+                ));
+            }
+            ChecksumFailureReason::AccessDenied => ToolFailureCode::PermissionDenied,
+            ChecksumFailureReason::Cancelled => ToolFailureCode::Cancelled,
+            ChecksumFailureReason::SourceChangedDuringCheck => ToolFailureCode::StaleInput,
+            ChecksumFailureReason::EnvironmentUnavailable
+            | ChecksumFailureReason::SourceUnavailable
+            | ChecksumFailureReason::UnsupportedBackend
+            | ChecksumFailureReason::IoFailure => ToolFailureCode::Failed,
         };
         let mut failure = ToolFailure::no_effects(code, self.message).with_completed_execution();
         failure.details = Some(json!({"checksum_failure_reason": self.reason}));
@@ -184,23 +183,23 @@ pub(super) async fn stream_source(
     let environment = wait_for_tool_environment(environments, &invocation.cancellation_token)
         .await
         .map_err(|failure| ChecksumFailure {
-            reason: "environment_unavailable",
+            reason: ChecksumFailureReason::EnvironmentUnavailable,
             message: failure.to_string(),
         })?
         .ok_or_else(|| ChecksumFailure {
-            reason: "environment_unavailable",
+            reason: ChecksumFailureReason::EnvironmentUnavailable,
             message: "checksum_file requires a selected execution environment".into(),
         })?;
     let path = environment.cwd().join(path).map_err(|error| {
         // The resolver can reject the selected cwd as well as the supplied path.
         if matches!(&error, PathUriParseError::InvalidFileUriPath { path: rejected } if rejected == path) {
             ChecksumFailure {
-                reason: "invalid_path",
+                reason: ChecksumFailureReason::InvalidPath,
                 message: "path cannot be resolved in the selected execution environment".into(),
             }
         } else {
             ChecksumFailure {
-                reason: "source_unavailable",
+                reason: ChecksumFailureReason::SourceUnavailable,
                 message: error.to_string(),
             }
         }
@@ -208,7 +207,7 @@ pub(super) async fn stream_source(
     let sandbox = codex_file_system::FileSystemSandboxContext::default();
     let filesystem = environment.environment.get_filesystem();
     let cancelled = || ChecksumFailure {
-        reason: "cancelled",
+        reason: ChecksumFailureReason::Cancelled,
         message: "checksum_file cancelled; no digest returned".into(),
     };
     // One backend operation streams one opened object; a sandboxed or remote
@@ -220,13 +219,13 @@ pub(super) async fn stream_source(
     }
     .map_err(|err| ChecksumFailure {
         reason: match err.kind() {
-            std::io::ErrorKind::PermissionDenied => "access_denied",
+            std::io::ErrorKind::PermissionDenied => ChecksumFailureReason::AccessDenied,
             // Windows sharing/lock violations deny this read even
             // though std::io does not classify them PermissionDenied.
-            _ if sharing_violation(&err) => "access_denied",
-            std::io::ErrorKind::NotFound => "source_unavailable",
-            std::io::ErrorKind::Unsupported => "unsupported_backend",
-            _ => "io_failure",
+            _ if sharing_violation(&err) => ChecksumFailureReason::AccessDenied,
+            std::io::ErrorKind::NotFound => ChecksumFailureReason::SourceUnavailable,
+            std::io::ErrorKind::Unsupported => ChecksumFailureReason::UnsupportedBackend,
+            _ => ChecksumFailureReason::IoFailure,
         },
         message: format!(
             "unable to checksum {}: {err}; no digest returned",
@@ -235,7 +234,7 @@ pub(super) async fn stream_source(
     })?
     // The backend reports a change or replacement as a typed absence.
     .ok_or_else(|| ChecksumFailure {
-        reason: "source_changed_during_check",
+        reason: ChecksumFailureReason::SourceChangedDuringCheck,
         message: "file revision changed during checksum acquisition; no digest returned".into(),
     })?;
     if invocation.cancellation_token.is_cancelled() {

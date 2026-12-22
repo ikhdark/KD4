@@ -9,6 +9,8 @@ use http::header::HeaderValue;
 use serde::Deserialize;
 use serde::Serialize;
 
+pub(super) const THREAD_USAGE_ROUTE: &str = "usage/thread_usage/query";
+
 /// Backend usage grouped by model, reasoning effort, and response speed.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ThreadUsageBreakdownGroup {
@@ -71,7 +73,7 @@ impl Client {
                 "expected 1–100 distinct thread IDs"
             )));
         }
-        let url = self.route_url("usage/thread_usage/query")?;
+        let url = self.route_url(THREAD_USAGE_ROUTE)?;
         let url = url.as_str();
         let request = self
             .request(Method::POST, url)

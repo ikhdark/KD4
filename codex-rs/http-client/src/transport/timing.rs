@@ -25,6 +25,14 @@ pub struct TransportIntervalObservation {
     pub outcome: &'static str,
 }
 
+impl TransportIntervalObservation {
+    pub const WARM_WEBSOCKET_ACQUISITION: &'static str = "websocket_warm_transport_acquire";
+
+    pub fn is_warm_websocket_acquisition(&self) -> bool {
+        self.phase == Self::WARM_WEBSOCKET_ACQUISITION
+    }
+}
+
 pub type TransportIntervalObserver = std::sync::Arc<
     dyn Fn(TransportIntervalObservation) + Send + Sync,
 >;
@@ -143,6 +151,24 @@ fn add_duration(total: &mut Option<Duration>, duration: Duration) {
     *total = Some(total.unwrap_or_default().saturating_add(duration));
 }
 
+/// A local interval can be dropped before its future returns. Each observer
+/// keeps its own established labels for these outcomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportIntervalOutcome {
+    Unfinished,
+    Success,
+    Failure,
+}
+
+impl<T, E> From<&Result<T, E>> for TransportIntervalOutcome {
+    fn from(result: &Result<T, E>) -> Self {
+        match result {
+            Ok(_) => Self::Success,
+            Err(_) => Self::Failure,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum TransportPreparationPhase {
     ProxyResolution,
@@ -157,7 +183,7 @@ impl TransportPreparationPhase {
         TransportPreparationGuard {
             phase: self,
             active,
-            outcome: "cancelled",
+            outcome: TransportIntervalOutcome::Unfinished,
         }
     }
 }
@@ -167,7 +193,7 @@ impl TransportPreparationPhase {
 pub(crate) struct TransportPreparationGuard {
     phase: TransportPreparationPhase,
     active: Option<(PreparationTimings, Instant)>,
-    outcome: &'static str,
+    outcome: TransportIntervalOutcome,
 }
 
 impl TransportPreparationGuard {
@@ -176,7 +202,7 @@ impl TransportPreparationGuard {
         future: impl std::future::Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
         let result = future.await;
-        self.outcome = if result.is_ok() { "success" } else { "error" };
+        self.outcome = TransportIntervalOutcome::from(&result);
         result
     }
 }
@@ -203,7 +229,11 @@ impl Drop for TransportPreparationGuard {
             event.name = "codex.http.route_preparation",
             phase,
             duration_us = elapsed.as_micros() as u64,
-            outcome = self.outcome,
+            outcome = match self.outcome {
+                TransportIntervalOutcome::Unfinished => "cancelled",
+                TransportIntervalOutcome::Success => "success",
+                TransportIntervalOutcome::Failure => "error",
+            },
         );
     }
 }

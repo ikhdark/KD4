@@ -71,6 +71,24 @@ const LOGIN_ACCOUNT_PARAMS: &str = "LoginAccountParams";
 const LOGIN_ACCOUNT_TAG: &str = "type";
 const EXPERIMENTAL_LOGIN_ACCOUNT_TAGS: &[&str] = &[];
 
+// normalize_desktop_params consumes these legacy no-ops before decoding the
+// request. KD4 has no sandbox: it ignores every sandbox value, and full access
+// is the only one that describes execution. Only user review is accepted.
+fn legacy_permission_fields(name: &str) -> Option<[(&'static str, Value); 3]> {
+    use serde_json::json;
+
+    if !matches!(name, "ThreadStartParams" | "ThreadResumeParams" | "ThreadForkParams"
+        | "ThreadSettingsUpdateParams" | "TurnStartParams")
+    {
+        return None;
+    }
+    Some([
+        ("sandbox", json!(types::SandboxMode::DangerFullAccess)),
+        ("sandboxPolicy", json!(types::LegacySandboxPolicy::DangerFullAccess)),
+        ("approvalsReviewer", json!(types::ApprovalsReviewer::User)),
+    ])
+}
+
 #[derive(Clone)]
 pub(crate) struct GeneratedSchema {
     namespace: Option<String>,

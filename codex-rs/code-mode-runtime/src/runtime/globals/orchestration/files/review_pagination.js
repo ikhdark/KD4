@@ -30,8 +30,9 @@ function installReviewPagination(reviewBudget) {
   // Page the verified sections, not the preview. Keep hunks together
   // where possible; never abbreviate a long line or normalize endings.
   Object.defineProperty(review_patch, "pages", {
-    value: function pages(file) {
-      const sections = review_patch.sections(file);
+    value: function pages(file, {preferred = false} = {}) {
+      const context = preferred && file.preferred_view === "context" && file.complete;
+      const sections = context ? file.sections : review_patch.sections(file);
       const pages = [];
       let page = "", budget = reviewBudget();
       const flush = () => {
@@ -62,7 +63,7 @@ function installReviewPagination(reviewBudget) {
         budget.sections--;
       }
       flush();
-      return {view:file.changed?.complete || file.changed?.remaining ? "changes" : "context", pages};
+      return {view:!context && (file.changed?.complete || file.changed?.remaining) ? "changes" : "context", pages};
     },
   });
 }

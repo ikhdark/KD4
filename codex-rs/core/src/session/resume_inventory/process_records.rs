@@ -1,4 +1,55 @@
 use super::*;
+use codex_code_mode::command_outcome::ExecutionState;
+
+#[derive(Clone, Copy)]
+pub(super) enum DurableOrigin {
+    ProcessCheckpoint,
+    Command,
+}
+
+impl DurableOrigin {
+    pub(super) fn kind(self) -> &'static str {
+        match self {
+            Self::ProcessCheckpoint => "durable_process_checkpoint",
+            Self::Command => "durable_command",
+        }
+    }
+
+    fn receipt_source(self) -> &'static str {
+        match self {
+            Self::ProcessCheckpoint => self.kind(),
+            Self::Command => "durable_command_lifecycle",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum OwnerVerification {
+    Matched,
+    StaleIncarnationRejected,
+    RecordedIncarnationUnavailable,
+    OwnerUnavailable,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OperationOutcome {
+    DurableTerminalReceipt,
+    OwnerObservedExit,
+    VerifiedLive,
+    Unresolved,
+}
+
+impl OperationOutcome {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::DurableTerminalReceipt => "durable_terminal_receipt",
+            Self::OwnerObservedExit => "owner_observed_exit",
+            Self::VerifiedLive => "verified_live",
+            Self::Unresolved => "unresolved",
+        }
+    }
+}
 
 fn is_requested_process(
     handles: &ProcessHandles,
@@ -23,7 +74,8 @@ fn checkpoint_records(
         let Some(id) = entry["session_id"].as_u64() else {
             continue;
         };
-        if entry["status"] != "exited" {
+        let exited = entry["status"] == ObservationStatus::Exited.as_str();
+        if !exited {
             corrections.observe_state(
                 terminal_handles, u32::try_from(id).ok(), entry["incarnation"].as_str(),
                 entry["shutdown"].as_str().and_then(codex_protocol::items::ExecShutdownStatus::from_wire),
@@ -31,7 +83,7 @@ fn checkpoint_records(
             );
         }
         if let Some(handles) = terminal_handles
-            && (entry["status"] != "exited"
+            && (!exited
                 || !is_requested_process(
                     handles, u32::try_from(id).ok(), entry["incarnation"].as_str(),
                 ))
@@ -40,18 +92,18 @@ fn checkpoint_records(
         }
         let incarnation = entry["incarnation"].as_str().unwrap_or("unknown");
         let key = format!("checkpoint:{id}:{incarnation}");
-        if entry["status"] != "exited"
+        if !exited
             && records.get(&key).is_some_and(|record| record["terminal_receipt"].is_object())
         {
             continue;
         }
         let record = json!({
-            "kind": "durable_process_checkpoint", "rollout_item_index": index,
+            "kind": DurableOrigin::ProcessCheckpoint.kind(), "rollout_item_index": index,
             "session_id": id, "incarnation": entry["incarnation"], "call_id": entry["call_id"],
             "recorded_status": entry["status"],
-            "terminal_receipt": (entry["status"] == "exited").then(|| json!({
-                "source": "durable_process_checkpoint", "exit_code": entry["exit_code"],
-                "execution_state": "exited", "process_exited": true,
+            "terminal_receipt": exited.then(|| json!({
+                "source": DurableOrigin::ProcessCheckpoint.receipt_source(), "exit_code": entry["exit_code"],
+                "execution_state": ExecutionState::Exited, "process_exited": true,
                 "shutdown": entry["shutdown"],
                 "raw_output_artifact_id": entry["raw_output_artifact_id"], "output_drained": null,
             })),
@@ -127,7 +179,7 @@ pub(super) fn observe_command_record(
             return;
         }
         let record = json!({
-            "kind": "durable_command", "call_id": command.id,
+            "kind": DurableOrigin::Command.kind(), "call_id": command.id,
             "rollout_item_index": index, "execution_id": command.execution_id,
             "parent_call_id": command.parent_call_id, "parent_cell_id": command.parent_cell_id,
             "environment": command.environment,
@@ -135,8 +187,8 @@ pub(super) fn observe_command_record(
             "incarnation": metadata.and_then(|metadata| metadata.incarnation.as_deref()),
             "recorded_status": command.status,
             "terminal_receipt": metadata.filter(|metadata| metadata.process_exited).map(|metadata|
-                json!({"source": "durable_command_lifecycle", "exit_code": command.exit_code,
-                    "execution_state": "exited", "process_exited": true,
+                json!({"source": DurableOrigin::Command.receipt_source(), "exit_code": command.exit_code,
+                    "execution_state": ExecutionState::Exited, "process_exited": true,
                     "output_drained": metadata.output_drained,
                     "shutdown": metadata.shutdown,
                     "search_no_match": metadata.search_no_match,
@@ -163,29 +215,31 @@ pub(super) fn reconcile(record: &mut Value, owners: &[Value]) {
         .and_then(|owner| owner["incarnation"].as_str())
         .and_then(|id| uuid::Uuid::parse_str(id).ok());
     let verification = match (expected, observed) {
-        (Some(expected), Some(observed)) if expected == observed => "matched",
-        (Some(_), Some(_)) => "stale_incarnation_rejected",
-        (None, _) => "recorded_incarnation_unavailable",
-        _ => "owner_unavailable",
+        (Some(expected), Some(observed)) if expected == observed => OwnerVerification::Matched,
+        (Some(_), Some(_)) => OwnerVerification::StaleIncarnationRejected,
+        (None, _) => OwnerVerification::RecordedIncarnationUnavailable,
+        (Some(_), None) => OwnerVerification::OwnerUnavailable,
     };
-    record["owner_verification"] = verification.into();
-    record["current_status"] = if verification == "matched" {
+    record["owner_verification"] = json!(verification);
+    record["current_status"] = if verification == OwnerVerification::Matched {
         owner
             .map(|owner| owner["status"].clone())
             .unwrap_or(Value::Null)
     } else {
         Value::Null
     };
-    record["outcome"] = if record["terminal_receipt"].is_object() {
-        "durable_terminal_receipt"
-    } else if record["current_status"] == "exited" {
-        "owner_observed_exit"
-    } else if record["current_status"] == "running" {
-        "verified_live"
+    let outcome = if record["terminal_receipt"].is_object() {
+        OperationOutcome::DurableTerminalReceipt
     } else {
-        "unresolved"
-    }
-    .into();
+        match record["current_status"].as_str().and_then(ObservationStatus::from_wire) {
+            Some(ObservationStatus::Exited) => OperationOutcome::OwnerObservedExit,
+            Some(ObservationStatus::Running) => OperationOutcome::VerifiedLive,
+            Some(ObservationStatus::Uncertain | ObservationStatus::Unavailable) | None => {
+                OperationOutcome::Unresolved
+            }
+        }
+    };
+    record["outcome"] = outcome.as_str().into();
 }
 
 pub(super) fn durable_process_key(record: &Value) -> Option<(u32, uuid::Uuid)> {
@@ -204,7 +258,7 @@ pub(super) fn process_key(record: &Value) -> Option<(u32, uuid::Uuid)> {
 
 fn durable_process_order(record: &Value) -> (bool, Option<u64>) {
     (
-        record["terminal_receipt"]["source"] == "durable_command_lifecycle",
+        record["terminal_receipt"]["source"] == DurableOrigin::Command.receipt_source(),
         record["rollout_item_index"].as_u64(),
     )
 }
@@ -410,7 +464,7 @@ impl Session {
     ) -> Option<Value> {
         let record = records.get(&(process_id, incarnation))?;
         let receipt = &record["terminal_receipt"];
-        let detailed = receipt["source"] == "durable_command_lifecycle";
+        let detailed = receipt["source"] == DurableOrigin::Command.receipt_source();
         let sandbox_denied = receipt["sandbox_denied"] == true;
         let mut facts = codex_code_mode::command_outcome::CommandOutcome::from_receipt(receipt);
         facts.exit = codex_code_mode::command_outcome::CommandExit::classify(
@@ -429,7 +483,7 @@ impl Session {
                 "call_id": record["call_id"], "execution_id": record["execution_id"],
                 "parent_call_id": record["parent_call_id"], "parent_cell_id": record["parent_cell_id"],
             },
-            "execution_state": "exited", "process_exited": true,
+            "execution_state": ExecutionState::Exited, "process_exited": true,
             "exit_code": receipt["exit_code"], "output_drained": receipt["output_drained"],
             "shutdown": facts.shutdown,
             "success": success, "search_no_match": success == Some(true) && receipt["search_no_match"] == true,
@@ -441,7 +495,7 @@ impl Session {
             "output_reference": {
                 "owner_thread_id": null, "artifact_id": artifact_id,
                 "capture_complete": false, "missing_bytes": null, "retained_bytes": null,
-                "retrieval_availability": "unknown",
+                "retrieval_availability": codex_tool_artifacts::RetrievalAvailability::Unknown,
                 "missing_bytes_reason": "Historical exit/output-drain evidence does not establish complete retained capture or current artifact availability.",
             },
             "notice": "Durable terminal evidence reused; no live handle was queried. Recover output through the original artifact owner; exit does not prove complete capture or delivery.",

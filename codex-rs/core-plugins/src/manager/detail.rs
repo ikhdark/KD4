@@ -6,12 +6,11 @@ use super::PluginReadOutcome;
 use super::PluginReadRequest;
 use super::PluginsConfigInput;
 use super::PluginsManager;
-use crate::app_mcp_routing::apply_app_mcp_routing_policy;
+use crate::app_mcp_routing::projected_mcp_server_names;
 use crate::is_openai_curated_marketplace_name;
 use crate::loader::load_plugin_apps_from_manifest;
 use crate::loader::load_plugin_hooks;
 use crate::loader::load_plugin_mcp_servers_from_manifest;
-use crate::loader::load_plugin_skills;
 use crate::loader::materialize_marketplace_plugin_source;
 use crate::manifest::load_plugin_manifest_at_path;
 use crate::marketplace::MarketplaceError;
@@ -225,8 +224,6 @@ impl PluginsManager {
                 keywords: plugin.keywords,
                 installed: plugin.installed,
                 enabled: plugin.enabled,
-                skills: Vec::new(),
-                disabled_skill_paths: HashSet::new(),
                 hooks: Vec::new(),
                 apps: Vec::new(),
                 app_category_by_id: HashMap::new(),
@@ -316,14 +313,10 @@ impl PluginsManager {
             marketplace_category,
         );
         let plugin_data_root = self.store.plugin_data_root(&plugin_id);
-        let restriction_product = self.restriction_product;
-        let skill_rules = codex_core_skills::config_rules::skill_config_rules_from_stack(
-            &config.config_layer_stack,
-        );
         let manifest_paths = manifest.paths.clone();
         // The read task owns the leases, including when the caller is cancelled
         // while its blocking hook read is still running.
-        let ((resolved_skills, hook_result, mut app_declarations, mut mcp_servers), manifest) =
+        let ((hook_result, mut app_declarations, mcp_servers), manifest) =
             tokio::spawn(async move {
                 let source_path_for_hooks = source_path.clone();
                 let plugin_id_for_hooks = plugin_id.clone();
@@ -337,14 +330,6 @@ impl PluginsManager {
                     )
                 });
                 let result = tokio::join!(
-                    load_plugin_skills(
-                        &source_path,
-                        &plugin_id,
-                        &manifest,
-                        restriction_product,
-                        &skill_rules,
-                        /*plugin_skill_snapshots*/ None,
-                    ),
                     hooks_task,
                     load_plugin_apps_from_manifest(source_path.as_path(), &manifest_paths),
                     load_plugin_mcp_servers_from_manifest(
@@ -367,15 +352,8 @@ impl PluginsManager {
                 event_name: hook.event_name,
             })
             .collect();
-        let auth_mode = self.auth_mode();
-        if auth_mode.is_some() {
-            apply_app_mcp_routing_policy(
-                &mut app_declarations,
-                &mut mcp_servers,
-                auth_mode,
-                /*plugin_active*/ true,
-            );
-        }
+        let mcp_server_names =
+            projected_mcp_server_names(&mut app_declarations, mcp_servers, self.auth_mode());
         let apps = app_connector_ids_from_declarations(&app_declarations);
         let mut seen_app_connector_ids = HashSet::new();
         let mut app_category_by_id = HashMap::new();
@@ -386,9 +364,6 @@ impl PluginsManager {
                 app_category_by_id.insert(app.connector_id.0.clone(), category.clone());
             }
         }
-        let mut mcp_server_names = mcp_servers.into_keys().collect::<Vec<_>>();
-        mcp_server_names.sort_unstable();
-        mcp_server_names.dedup();
 
         Ok(PluginDetail {
             id: plugin.id,
@@ -401,8 +376,6 @@ impl PluginsManager {
             keywords: manifest.keywords,
             installed: plugin.installed,
             enabled: plugin.enabled,
-            skills: resolved_skills.skills,
-            disabled_skill_paths: resolved_skills.disabled_skill_paths,
             hooks,
             apps,
             app_category_by_id,

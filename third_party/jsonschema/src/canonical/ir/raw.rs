@@ -152,7 +152,7 @@ fn compare_objects(left: &Map<String, Value>, right: &Map<String, Value>) -> Ord
     for (map, scratch) in [(left, &mut left_sorted), (right, &mut right_sorted)] {
         if !map.keys().is_sorted() {
             let mut entries = Vec::from_iter(map);
-            entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            entries.sort_unstable_by_key(|(a, _)| *a);
             *scratch = Some(entries);
         }
     }

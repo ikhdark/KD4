@@ -32,6 +32,7 @@ use tokio::time;
 use tokio::time::Instant;
 
 use super::OperationRequestTracker;
+use super::ServiceOperation;
 use super::prepare_tracked_input_round;
 use super::send_tracked_request;
 use super::send_tracked_request_observed;
@@ -63,6 +64,20 @@ fn supports_input_rounds(service: &RunningClientService) -> bool {
         .is_some_and(|info| info.protocol_version >= ProtocolVersion::V_2026_07_28)
 }
 
+fn tool_object(
+    value: Option<Value>,
+    field: &str,
+) -> Result<Option<serde_json::Map<String, Value>>> {
+    match value {
+        Some(Value::Object(map)) => Ok(Some(map)),
+        Some(other) => Err(anyhow!(
+            "MCP tool {field} must be a JSON object, got {}",
+            json_type(&other),
+        )),
+        None => Ok(None),
+    }
+}
+
 impl RmcpClient {
     // Keep page dispatch under the same tracking, timeout and response
     // validation boundary. The request variant determines the timeout label.
@@ -73,7 +88,7 @@ impl RmcpClient {
         request: fn(RequestOptionalParam<M, PaginatedRequestParams>) -> ClientRequest,
         page: fn(ServerResult) -> Option<Page>,
     ) -> Result<(Page, Duration)> {
-        self.run_service_operation_with_timing(M::VALUE, timeout, move |service, tracker| {
+        self.run_service_operation_with_timing(ServiceOperation::ListPage(M::VALUE), timeout, move |service, tracker| {
             let request = request(RequestOptionalParam {
                 method: M::default(),
                 params: params.clone(),
@@ -153,7 +168,7 @@ impl RmcpClient {
         params: ReadResourceRequestParams,
         timeout: Option<Duration>,
     ) -> Result<ReadResourceResult> {
-        self.run_service_operation("resources/read", timeout, move |service, tracker| {
+        self.run_service_operation(ServiceOperation::ReadResource, timeout, move |service, tracker| {
             let mut params = params.clone();
             async move {
                 let mut state_only_rounds = 0;
@@ -214,26 +229,8 @@ impl RmcpClient {
         observation: ToolCallObservation<'_>,
     ) -> Result<CallToolResult> {
         let setup_started = Instant::now();
-        let arguments = match arguments {
-            Some(Value::Object(map)) => Some(map),
-            Some(other) => {
-                return Err(anyhow!(
-                    "MCP tool arguments must be a JSON object, got {}",
-                    json_type(&other),
-                ));
-            }
-            None => None,
-        };
-        let meta = match meta {
-            Some(Value::Object(map)) => Some(RequestMetaObject::from(map)),
-            Some(other) => {
-                return Err(anyhow!(
-                    "MCP tool request _meta must be a JSON object, got {}",
-                    json_type(&other),
-                ));
-            }
-            None => None,
-        };
+        let arguments = tool_object(arguments, "arguments")?;
+        let meta = tool_object(meta, "request _meta")?.map(RequestMetaObject::from);
         // The public timeout covers noninteractive setup and the shared
         // liveness probe. Only elicitation during the request pauses it.
         let setup = self.confirm_liveness_after_timeout(timeout);
@@ -257,7 +254,7 @@ impl RmcpClient {
         let in_continuation = &preparing_continuation;
         let result = self
             .run_service_operation_with_timing(
-                "tools/call",
+                ServiceOperation::CallTool,
                 active_timeout,
                 move |service, tracker| {
                     let mut rmcp_params = rmcp_params.clone();
@@ -346,7 +343,7 @@ impl RmcpClient {
         params: Option<serde_json::Value>,
     ) -> Result<()> {
         self.run_service_operation(
-            "notifications/custom",
+            ServiceOperation::CustomNotification,
             /*timeout*/ None,
             move |service, _tracker| {
                 let params = params.clone();
@@ -373,7 +370,7 @@ impl RmcpClient {
         params: Option<serde_json::Value>,
     ) -> Result<ServerResult> {
         self.run_service_operation(
-            "requests/custom",
+            ServiceOperation::CustomRequest,
             /*timeout*/ None,
             move |service, tracker| {
                 let params = params.clone();

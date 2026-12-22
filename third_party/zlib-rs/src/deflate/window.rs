@@ -17,6 +17,7 @@ impl<'a> Window<'a> {
         Self { buf, window_bits }
     }
 
+    #[cfg(feature = "__internal-api")]
     pub fn as_ptr(&self) -> *const u8 {
         self.buf.as_ptr()
     }

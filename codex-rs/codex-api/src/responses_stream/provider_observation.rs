@@ -1,5 +1,6 @@
 //! Bounded provider diagnostics and token receipt accounting.
 
+use super::FrameKind;
 use super::ResponseEnvelope;
 use super::ResponsesStreamEvent;
 use super::ScopedTokenReceiptLimit;
@@ -16,23 +17,71 @@ pub(super) struct ScopedTokenReceipt {
     response_id: String,
     evidence_ref: String,
     sequence: u64,
-    scope: TokenScope,
+    scope: ScopedTokenScope,
     token_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     scope_counts: Option<[u64; 3]>,
 }
 
-#[derive(Clone, Copy, Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-enum TokenScope {
-    Text,
-    Reasoning,
-    Tool,
-    Complete,
+// Wire labels cross the public string/JSON telemetry boundary. Keep decoding,
+// serialization, and the bounded set admitted into per-attempt evidence together.
+macro_rules! observation_labels {
+    ($name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+        pub enum $name {
+            $(#[serde(rename = $label)] $variant,)+
+        }
+
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $label,)+ }
+            }
+
+            pub fn from_wire(value: &str) -> Option<Self> {
+                match value { $($label => Some(Self::$variant),)+ _ => None }
+            }
+        }
+    };
 }
 
-impl TokenScope {
-    fn index(self) -> Option<usize> {
+observation_labels!(ProviderPhase {
+    Created => "created",
+    Queued => "queued",
+    InProgress => "in_progress",
+    Completed => "completed",
+    CompletedRejected => "completed_rejected",
+    Failed => "failed",
+    Incomplete => "incomplete",
+    ReasoningStarted => "reasoning_started",
+    ReasoningFinished => "reasoning_finished",
+    SafetyBuffering => "safety_buffering",
+    ScopedOutputTokens => "scoped_output_tokens",
+    OutputTokens => "output_tokens",
+    ServerTiming => "server_timing",
+});
+
+observation_labels!(ReasoningInputStatus {
+    Reported => "reported",
+    Truncated => "truncated",
+    Malformed => "malformed",
+    Unavailable => "unavailable",
+});
+
+observation_labels!(ScopedTokenScope {
+    Text => "text",
+    Reasoning => "reasoning",
+    Tool => "tool",
+    Complete => "complete",
+});
+
+pub fn is_service_tier_label(tier: &str) -> bool {
+    !tier.is_empty()
+        && tier.len() <= 64
+        && tier.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+impl ScopedTokenScope {
+    pub fn index(self) -> Option<usize> {
         match self {
             Self::Text => Some(0),
             Self::Reasoning => Some(1),
@@ -98,7 +147,7 @@ pub(super) struct TokenObservation {
 impl TokenObservation {
     pub(super) fn stage(&mut self, event: &ResponsesStreamEvent<'_>) -> Option<u64> {
         let receipts = event.output_token_receipts();
-        if event.kind == "response.output_text.delta"
+        if event.kind == FrameKind::OutputTextDelta
             && let Some(delta) = event.delta.as_ref()
             && !delta.is_empty()
         {
@@ -106,10 +155,10 @@ impl TokenObservation {
             self.text_delta_bytes = self.text_delta_bytes.saturating_add(delta.len() as u64);
         }
         self.text_complete &= self.text_delta_bytes != u64::MAX;
-        if event.kind.ends_with(".delta") && event.delta.as_ref().is_some_and(|s| !s.is_empty()) {
+        if event.kind.as_str().ends_with(".delta") && event.delta.as_ref().is_some_and(|s| !s.is_empty()) {
             self.complete &= receipts.is_some();
         }
-        if event.kind == "response.output_item.added" {
+        if event.kind == FrameKind::ItemAdded {
             self.complete &= event.item.as_ref().and_then(|v| v.get("type"))
                 .and_then(Value::as_str) == Some("message");
         }
@@ -147,15 +196,15 @@ fn reasoning_input_observation(response: &ResponseEnvelope) -> Value {
         })
     };
     let context = match response.reasoning.as_ref() {
-        Some(reasoning) if !reasoning.is_object() => serde_json::json!({"status":"malformed"}),
+        Some(reasoning) if !reasoning.is_object() => serde_json::json!({"status":ReasoningInputStatus::Malformed}),
         Some(reasoning) if reasoning.get("context").is_some_and(|value| label(value, 64)) =>
-            serde_json::json!({"status":"reported","value":reasoning["context"]}),
+            serde_json::json!({"status":ReasoningInputStatus::Reported,"value":reasoning["context"]}),
         Some(reasoning) if reasoning.get("context").is_some_and(|value| !value.is_null()) =>
-            serde_json::json!({"status":"malformed"}),
-        _ => serde_json::json!({"status":"unavailable"}),
+            serde_json::json!({"status":ReasoningInputStatus::Malformed}),
+        _ => serde_json::json!({"status":ReasoningInputStatus::Unavailable}),
     };
     let transformations = match response.input_transformations.as_ref() {
-        None => serde_json::json!({"status":"unavailable"}),
+        None => serde_json::json!({"status":ReasoningInputStatus::Unavailable}),
         Some(Value::Array(rows)) => {
             let mut observations = Vec::new();
             for row in rows.iter().take(MAX_TRANSFORMATIONS) {
@@ -163,17 +212,21 @@ fn reasoning_input_observation(response: &ResponseEnvelope) -> Value {
                     || !label(&row["reason"], 64) || !label(&row["type"], 64)
                 {
                     return serde_json::json!({
-                        "effective_context":context,"transformations":{"status":"malformed"}
+                        "effective_context":context,"transformations":{"status":ReasoningInputStatus::Malformed}
                     });
                 }
                 observations.push(serde_json::json!({
                     "id":row["id"],"action":row["action"],"reason":row["reason"],"type":row["type"]
                 }));
             }
-            let status = if rows.len() > MAX_TRANSFORMATIONS { "truncated" } else { "reported" };
+            let status = if rows.len() > MAX_TRANSFORMATIONS {
+                ReasoningInputStatus::Truncated
+            } else {
+                ReasoningInputStatus::Reported
+            };
             serde_json::json!({"status":status,"items":observations})
         }
-        Some(_) => serde_json::json!({"status":"malformed"}),
+        Some(_) => serde_json::json!({"status":ReasoningInputStatus::Malformed}),
     };
     serde_json::json!({"effective_context":context,"transformations":transformations})
 }
@@ -250,7 +303,7 @@ fn parse_prompt_cache_diagnostics(value: &Value) -> Option<Value> {
 
 impl ResponsesStreamEvent<'_> {
     fn output_token_receipts(&self) -> Option<u64> {
-        if self.kind != "response.output_text.delta" {
+        if self.kind != FrameKind::OutputTextDelta {
             return None;
         }
         #[derive(Deserialize)]
@@ -320,28 +373,27 @@ impl ResponsesStreamEvent<'_> {
     ) -> Option<crate::telemetry::ProviderObservation> {
         // Default streams keep control-only callbacks. Token metadata opts into
         // one content-free receipt callback per admitted batch, before queues.
-        let phase = match self.kind.as_ref() {
-            "response.in_progress" if self.token_receipt.is_some() => "scoped_output_tokens",
-            "response.output_text.delta" if token_receipts.is_some() => "output_tokens",
-            "response.created" => "created",
-            "response.queued" => "queued",
-            "response.in_progress" => "in_progress",
-            "response.completed" => "completed",
-            "response.failed" => "failed",
-            "response.incomplete" => "incomplete",
-            "response.output_item.added" if self.item.as_ref().and_then(|v| v.get("type"))
-                .and_then(Value::as_str) == Some("reasoning") => "reasoning_started",
-            "response.output_item.done" if self.item.as_ref().and_then(|v| v.get("type"))
-                .and_then(Value::as_str) == Some("reasoning") => "reasoning_finished",
-            "responsesapi.websocket_timing" => "server_timing",
-            _ if safety_buffering => "safety_buffering",
+        let is_reasoning = || self.item.as_ref().and_then(|item| item.get("type"))
+            .and_then(Value::as_str) == Some("reasoning");
+        let phase = match self.kind {
+            FrameKind::InProgress if self.token_receipt.is_some() => ProviderPhase::ScopedOutputTokens,
+            FrameKind::OutputTextDelta if token_receipts.is_some() => ProviderPhase::OutputTokens,
+            FrameKind::Created => ProviderPhase::Created,
+            FrameKind::Queued => ProviderPhase::Queued,
+            FrameKind::InProgress => ProviderPhase::InProgress,
+            FrameKind::Completed => ProviderPhase::Completed,
+            FrameKind::Failed => ProviderPhase::Failed,
+            FrameKind::Incomplete => ProviderPhase::Incomplete,
+            FrameKind::ItemAdded if is_reasoning() => ProviderPhase::ReasoningStarted,
+            FrameKind::ItemDone if is_reasoning() => ProviderPhase::ReasoningFinished,
+            FrameKind::ServerTiming => ProviderPhase::ServerTiming,
+            _ if safety_buffering => ProviderPhase::SafetyBuffering,
             _ => return None,
         };
         let response = self.response.as_ref();
         let raw_id = response.and_then(|v| v.id.as_ref()).and_then(Value::as_str)
             .or(self.response_id.as_deref());
-        let response_id = raw_id.filter(|id| !id.is_empty() && id.len() <= 256
-            && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')));
+        let response_id = raw_id.filter(|id| valid_receipt_identity(id));
         let timestamp = |value: Option<&Value>| value.and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v >= 0.0 && *v < 9_007_199_254_740_992.0);
         let created = response.and_then(|v| v.created_at.as_ref());
@@ -351,33 +403,28 @@ impl ResponsesStreamEvent<'_> {
         let raw_tier = response
             .and_then(|response| response.service_tier.as_ref())
             .filter(|tier| !tier.is_null());
-        let response_service_tier = raw_tier.and_then(Value::as_str).filter(|tier| {
-            !tier.is_empty()
-                && tier.len() <= 64
-                && tier.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
-                })
-        });
-        let raw_diagnostics = response.filter(|_| phase == "completed")
+        let response_service_tier = raw_tier.and_then(Value::as_str)
+            .filter(|tier| is_service_tier_label(tier));
+        let raw_diagnostics = response.filter(|_| phase == ProviderPhase::Completed)
             .and_then(|response| response.prompt_cache_diagnostics.as_ref())
             .filter(|value| !value.is_null());
         let prompt_cache_diagnostics = raw_diagnostics.and_then(parse_prompt_cache_diagnostics);
         let mut incomplete = false;
         let server_timing = self.timing_metrics.as_ref()
-            .filter(|_| phase == "server_timing")
+            .filter(|_| phase == ProviderPhase::ServerTiming)
             .and_then(|value| parse_server_timing_metrics(value, &mut incomplete));
         Some(crate::telemetry::ProviderObservation {
             // A timing frame without usable metrics stays explicit rather than absent.
-            server_timing_invalid: phase == "server_timing" && (incomplete || server_timing.is_none()),
+            server_timing_invalid: phase == ProviderPhase::ServerTiming && (incomplete || server_timing.is_none()),
             server_timing,
-            phase, response_id: response_id.map(str::to_owned), created_at, completed_at,
+            phase: phase.as_str(), response_id: response_id.map(str::to_owned), created_at, completed_at,
             response_service_tier: response_service_tier.map(str::to_owned),
             response_service_tier_invalid: raw_tier.is_some() && response_service_tier.is_none(),
             prompt_cache_diagnostics_invalid: raw_diagnostics.is_some()
                 && prompt_cache_diagnostics.is_none(),
             prompt_cache_diagnostics,
             reasoning_input: response
-                .filter(|_| phase == "completed" && response_id.is_some())
+                .filter(|_| phase == ProviderPhase::Completed && response_id.is_some())
                 .map(reasoning_input_observation),
             safety_buffering,
             output_token_receipts: token_receipts,

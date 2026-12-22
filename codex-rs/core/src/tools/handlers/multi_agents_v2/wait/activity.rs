@@ -98,13 +98,7 @@ pub(super) async fn read_wake_events(
         }
         _ => Ok(WakeRead {
             status: WakeReadStatus::NoStream,
-            reason: None,
-            updated_agents: Vec::new(),
-            latest_event_id: cursor,
-            lost_to_retention_count: 0,
-            remaining_count: 0,
-            truncated_count: 0,
-            timed_out: false,
+            ..input_only_read(cursor)
         }),
     }
 }

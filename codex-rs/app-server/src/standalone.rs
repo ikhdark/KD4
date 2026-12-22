@@ -37,6 +37,27 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing::warn;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcessorExit {
+    ShutdownRequested,
+    OutboundDeliveryFailed,
+    TransportChannelClosed,
+    OutboundRouterClosed,
+    LastConnectionClosed,
+}
+
+impl ProcessorExit {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ShutdownRequested => "shutdown_requested",
+            Self::OutboundDeliveryFailed => "outbound_delivery_failed",
+            Self::TransportChannelClosed => "transport_channel_closed",
+            Self::OutboundRouterClosed => "outbound_router_closed",
+            Self::LastConnectionClosed => "last_connection_closed",
+        }
+    }
+}
+
 pub(super) struct ProcessorTask<'a> {
     pub(super) processor: Arc<MessageProcessor>,
     pub(super) initialize_notification_sender: Arc<OutgoingMessageSender>,
@@ -176,11 +197,11 @@ impl ProcessorTask<'_> {
                     shutdown_state.update(running_turn_count, connections.len()),
                     ShutdownAction::Finish
                 ) {
-                    break "shutdown_requested";
+                    break ProcessorExit::ShutdownRequested;
                 }
 
                 tokio::select! {
-                    _ = transport_shutdown_token.cancelled() => break "outbound_delivery_failed",
+                    _ = transport_shutdown_token.cancelled() => break ProcessorExit::OutboundDeliveryFailed,
                     _ = caller_cancelled.cancelled(), if !shutdown_state.requested() => {
                         shutdown_state.on_signal(
                             ShutdownSignal::Forceable, connections.len(), running_turn_count,
@@ -213,7 +234,7 @@ impl ProcessorTask<'_> {
                     }
                     event = transport_event_rx.recv() => {
                         let Some(event) = event else {
-                            break "transport_channel_closed";
+                            break ProcessorExit::TransportChannelClosed;
                         };
                         match event {
                             TransportEvent::ConnectionOpened {
@@ -267,7 +288,7 @@ impl ProcessorTask<'_> {
                                         connection.disconnect.cancel();
                                         continue;
                                     }
-                                    Err(mpsc::error::TrySendError::Closed(_)) => break "outbound_router_closed",
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break ProcessorExit::OutboundRouterClosed,
                                 }
                                 let (ingress, mut requests) = transport::ConnectionRequestIngress::channel();
                                 connection.request_ingress = Some(ingress);
@@ -334,10 +355,10 @@ impl ProcessorTask<'_> {
                                     &mut connection_cleanup_tasks,
                                     cleanup_complete,
                                 ).await {
-                                    break "outbound_router_closed";
+                                    break ProcessorExit::OutboundRouterClosed;
                                 }
                                 if is_last_connection {
-                                    break "last_connection_closed";
+                                    break ProcessorExit::LastConnectionClosed;
                                 }
                             }
                             TransportEvent::RequestRejected { connection_id, request_id, error } => {
@@ -455,7 +476,7 @@ impl ProcessorTask<'_> {
             init_watchdog_shutdown.cancel();
             let drain_output = shutdown_state.requested();
             let receive_cleanup_replies =
-                exit_reason == "shutdown_requested" && !shutdown_state.forced();
+                exit_reason == ProcessorExit::ShutdownRequested && !shutdown_state.forced();
             let prepare_cleanup = async {
                 processor.clear_runtime_references().await;
                 thread_attachment_tasks.shutdown().await;
@@ -591,7 +612,7 @@ impl ProcessorTask<'_> {
             }
             info!(
                 target: APP_SERVER_LOG_TARGET,
-                exit_reason,
+                exit_reason = exit_reason.as_str(),
                 remaining_connection_count = connections.len(),
                 shutdown_forced = shutdown_state.forced(),
                 "processor task exited"
@@ -599,7 +620,7 @@ impl ProcessorTask<'_> {
             let normal_drain = if shutdown_state.forced() {
                 None
             } else if single_client_mode
-                && exit_reason == "last_connection_closed"
+                && exit_reason == ProcessorExit::LastConnectionClosed
                 && stdio_producers_drained
             {
                 // ConnectionCleanupTasks logs child errors. The particular
@@ -610,7 +631,7 @@ impl ProcessorTask<'_> {
                         .ok()
                         .map(|()| NormalDrain::Stdio(connection_id))
                 })
-            } else if !single_client_mode && exit_reason == "shutdown_requested" {
+            } else if !single_client_mode && exit_reason == ProcessorExit::ShutdownRequested {
                 Some(NormalDrain::Restart)
             } else {
                 None

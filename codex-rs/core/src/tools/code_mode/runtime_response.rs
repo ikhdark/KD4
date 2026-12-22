@@ -7,6 +7,7 @@ use codex_tools::can_request_original_image_detail;
 use serde_json::Value as JsonValue;
 
 use crate::tools::context::FunctionToolOutput;
+use crate::tools::context::HandlerDisposition;
 
 use super::ExecContext;
 use super::MAX_LISTED_UNSETTLED_NESTED_CALLS;
@@ -14,7 +15,6 @@ use super::VISIBLE_OUTPUT_TRUNCATED_KEY;
 use codex_code_mode::command_outcome::{CommandOutcome, ExecutionState};
 use super::command_control::refresh_ready_command_states;
 use super::delivery::ValidatedDelivery;
-use super::response_adapter::runtime_response_cell_id;
 use super::nested_results::bounded_serialized_json;
 use super::nested_results::compact_emitted_native_read;
 use super::nested_results::compact_emitted_packet_recovery;
@@ -34,10 +34,9 @@ pub(super) use lifecycle::emit_failed_code_mode_cell_item;
 pub(super) use lifecycle::failed_code_mode_cell_item;
 pub(super) use lifecycle::observation_error_response;
 pub(super) use lifecycle::publish_code_mode_cell_item;
-pub(super) use lifecycle::runtime_response_is_terminal;
 
 /// Packaged exec output, the nested call ids it delivered, and the delivery
-/// decision consumed by `attach_delivery_decision`.
+/// decision consumed by `attach_delivery`.
 pub(super) type RuntimeResponseOutput = (
     FunctionToolOutput,
     Vec<String>,
@@ -115,20 +114,21 @@ pub(super) async fn handle_runtime_response(
     // Nested tool results have already crossed their owning tool boundary. Keep
     // one coherent, model-safe exec packet here instead of applying the much
     // smaller generic per-tool diagnostic budget a second time.
-    let hard_limit = exec
-        .turn
-        .config
-        .tool_output_token_limit
-        .unwrap_or(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
-        .min(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
-        .min(context_token_limit);
+    let hard_limit = exec.packet_output_limit().min(context_token_limit);
     let original_image_detail_supported = can_request_original_image_detail(&exec.turn.model_info);
 
-    let cell_id = runtime_response_cell_id(&response).as_str();
+    let cell_id = response.cell_id().as_str();
+    let terminal = response.is_terminal();
     let mut packet = exec.session.services.code_mode_service.finish_packet(
         cell_id,
-        observation_failed || !runtime_response_is_terminal(&response),
+        observation_failed || !terminal,
     );
+    // Retention can replace the inline result with an artifact descriptor.
+    // Dispatch still owns the terminal outcome for both representations.
+    let aborted_call_ids = packet.nested_call_transitions.iter()
+        .filter(|entry| crate::tools::context::ToolDispatchState::observation_is_aborted(&entry["execution"]))
+        .filter_map(|entry| entry["call_id"].as_str().map(str::to_owned))
+        .collect::<std::collections::HashSet<_>>();
     // Recovery contains every settled result, including results omitted from
     // bounded inline diagnostics. Pending retention descriptors can also be
     // present, so exclude the packet's exact unsettled-call snapshot.
@@ -146,21 +146,13 @@ pub(super) async fn handle_runtime_response(
             // A cancelled callback can be dropped before it creates a result.
             // The packet still carries the dispatch owner's terminal abort
             // receipt. Persist that cancellation, not a fabricated tool result.
-            .chain(packet.nested_call_transitions.iter().filter_map(|entry| {
-                (entry["execution"]["state"] == "terminal"
-                    && matches!(
-                        entry["execution"]["terminal_outcome"].as_str(),
-                        Some("aborted_before_admission" | "aborted_after_admission")
-                    ))
-                .then(|| entry["call_id"].as_str())
-                .flatten()
-            }))
             .map(str::to_owned)
+            .chain(aborted_call_ids.iter().cloned())
             .collect()
     };
     // Ready-only settlement acknowledges output and retires the handle. A
     // yielded or unobserved script may still collect those bytes itself.
-    if !observation_failed && runtime_response_is_terminal(&response) {
+    if !observation_failed && terminal {
         refresh_ready_command_states(exec, &mut packet);
     }
     // Ready-only settlement stays outside the packet-admission lock. Eligibility
@@ -179,9 +171,10 @@ pub(super) async fn handle_runtime_response(
         omitted_nested_result_count = packet.omitted_nested_result_count,
         "code-mode packet admission receipt"
     );
-    let quiet_code_mode_result = matches!(&response, RuntimeResponse::Result {
-        content_items, error_text: None, output_loss: None, ..
-    } if content_items.is_empty())
+    let completed_cleanly = matches!(&response, RuntimeResponse::Result {
+        error_text: None, output_loss: None, ..
+    });
+    let quiet_code_mode_result = completed_cleanly && response.content_items().is_empty()
         && packet.post_tool_use_feedback.is_empty()
         && packet.unsettled_nested_calls.is_empty()
         && packet.command_states.is_empty();
@@ -195,8 +188,8 @@ pub(super) async fn handle_runtime_response(
     if !packet.nested_call_transitions.is_empty() {
         let notice = if observation_failed {
             "Cell state is unknown. Inspect the existing cell and operation handles; do not replay the cell."
-        } else if runtime_response_is_terminal(&response)
-            && packet.nested_call_transitions.iter().all(|entry| entry["effects"] == "none")
+        } else if terminal
+            && packet.nested_call_transitions.iter().all(super::no_effects)
         {
             "These invocations had no external effects. Reuse retained results and address only work still needed."
         } else {
@@ -205,13 +198,10 @@ pub(super) async fn handle_runtime_response(
                     concat!("Invocation state from the dispatch owner; terminal does not prove child-process exit or rollback. ", $action)
                 };
             }
-            match &response {
-                RuntimeResponse::Yielded { .. } | RuntimeResponse::ExplicitYield { .. } => {
-                    dispatch_notice!("Resume this cell through its existing handle; do not relaunch its work.")
-                }
-                RuntimeResponse::Result { .. } | RuntimeResponse::Terminated { .. } => {
-                    dispatch_notice!("The cell has ended. Inspect retained results and independently issued live handles; do not resume or replay the cell.")
-                }
+            if terminal {
+                dispatch_notice!("The cell has ended. Inspect retained results and independently issued live handles; do not resume or replay the cell.")
+            } else {
+                dispatch_notice!("Resume this cell through its existing handle; do not relaunch its work.")
             }
         };
         post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
@@ -219,41 +209,59 @@ pub(super) async fn handle_runtime_response(
                 "notice": notice}).to_string(),
         });
     }
-    let pending_effects_possible = packet.unsettled_nested_calls.iter().any(|entry| entry["effects"] != "none");
+    let pending_effects_possible = !packet.unsettled_nested_calls.iter().all(super::no_effects);
     let cancelled_nested_calls = matches!(&response, RuntimeResponse::Terminated { .. }).then(|| {
+        let mut pending = packet.unsettled_nested_calls.iter()
+            .filter_map(|call| Some((call["call_id"].as_str()?, call)))
+            .collect::<std::collections::BTreeMap<_, _>>();
         let mut calls = packet.nested_recovery.values().map(|entry| {
             // Reuse the existing exact-artifact index instead of placing a
             // second full successful read into non-spillable native metadata.
             let mut entry = entry.clone();
             let _ = compact_emitted_packet_recovery(&mut entry, "");
+            // Recovery can precede callback completion. Preserve the evidence
+            // but do not report a second, settled disposition for a pending call.
+            if let Some(call) = entry["call_id"].as_str().and_then(|id| pending.remove(id)) {
+                if let (Some(row), Some(identity)) = (entry.as_object_mut(), call.as_object()) {
+                    for (key, value) in identity {
+                        row.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                }
+                entry["disposition"] = serde_json::json!(HandlerDisposition::Unresolved);
+                return entry;
+            }
             let failed = entry["failed"].as_bool().or_else(|| packet.nested_results.iter()
                 .find(|result| Some(result.call_id.as_str()) == entry["call_id"].as_str())
                 .map(|result| result.failed));
-            let aborted = entry.pointer("/outcome/result/status").and_then(JsonValue::as_str) == Some("aborted");
-            entry["disposition"] = match failed.filter(|_| !aborted) {
-                Some(false) => "settled_success", Some(true) => "settled_failure", None => "unresolved",
-            }.into();
+            let aborted = entry["dispatch_aborted"] == true
+                || entry["call_id"].as_str().is_some_and(|id| aborted_call_ids.contains(id))
+                || entry.pointer("/outcome/result/status").and_then(JsonValue::as_str)
+                    == Some(crate::tools::context::AbortedToolOutput::STATUS);
+            entry["disposition"] = serde_json::json!(match failed.filter(|_| !aborted) {
+                Some(false) => HandlerDisposition::SettledSuccess,
+                Some(true) => HandlerDisposition::SettledFailure,
+                None => HandlerDisposition::Unresolved,
+            });
             entry
         }).collect::<Vec<_>>();
-        calls.extend(packet.unsettled_nested_calls.iter().map(|entry| {
+        calls.extend(packet.unsettled_nested_calls.iter().filter(|entry| {
+            entry["call_id"].as_str().is_none_or(|id| pending.contains_key(id))
+        }).map(|entry| {
             let mut entry = entry.clone();
-            entry["disposition"] = "unresolved".into();
+            entry["disposition"] = serde_json::json!(HandlerDisposition::Unresolved);
             entry
         }));
         serde_json::json!({"calls":calls,"retry_safe":false})
     });
-    let needs_retained_results = response_needs_retained_nested_results(&response);
+    // Progress and synthetic activity are not acknowledgment of nested
+    // effects. Hand their receipts to the model before draining the packet.
+    let needs_retained_results = !completed_cleanly || response.content_items().is_empty();
     let mut nested_presentations = std::collections::BTreeMap::new();
     let mut nested_recovery_preview = None;
     let mut covered_commands = Vec::new();
     let mut preserve_emitted_prefix_offsets = false;
     let nested_results = if needs_retained_results {
-        let content_items = match &response {
-            RuntimeResponse::Result { content_items, .. }
-            | RuntimeResponse::Terminated { content_items, .. }
-            | RuntimeResponse::Yielded { content_items, .. }
-            | RuntimeResponse::ExplicitYield { content_items, .. } => content_items,
-        };
+        let content_items = response.content_items();
         let script_error = match &response {
             RuntimeResponse::Result { error_text, .. } => error_text.as_deref(),
             _ => None,
@@ -290,9 +298,7 @@ pub(super) async fn handle_runtime_response(
         // A clean, silent plan cell needs a status receipt, not a failed-cell
         // recovery dump of the request and checklist. Keep the original packet
         // for every error, interruption, inventory and non-inline result.
-        if matches!(&response, RuntimeResponse::Result { error_text: None, output_loss: None, .. })
-            && !observation_failed && packet.omitted_nested_result_count == 0
-        {
+        if completed_cleanly && !observation_failed && packet.omitted_nested_result_count == 0 {
             for result in &packet.nested_results {
                 if result.failed || !result.output_truncated || result.tool_name != "update_plan" {
                     continue;
@@ -380,7 +386,7 @@ pub(super) async fn handle_runtime_response(
                     // instead of clipping a second copy of the command streams.
                     // Never spill a live handle or an unsettled transition.
                     let settled_command = entry["failed"] == false
-                        && matches!(entry["tool_name"].as_str(), Some("exec_command" | "cargo_workspace" | "write_stdin"))
+                        && entry["tool_name"].as_str().is_some_and(codex_code_mode::is_command_name)
                         && entry["call_id"].as_str().is_some_and(|id| {
                             !packet.unsettled_nested_calls.iter().any(|call| call["call_id"] == id)
                         });
@@ -435,7 +441,7 @@ pub(super) async fn handle_runtime_response(
                     && (preview.output_truncated
                         || (script_failed && preview.tool_name == "read_file"
                             && full["read_mode"] == "byte_ranges"))
-                    && (!matches!(preview.tool_name.as_str(), "read_file" | "read_tool_output")
+                    && (!codex_code_mode::is_read_name(&preview.tool_name)
                         || full["complete"] == true)
                     && !nested_presentations.contains_key(&ordinal)
                     && bounded_serialized_json(full).0 == preview.output
@@ -463,7 +469,7 @@ pub(super) async fn handle_runtime_response(
                     // The launch and every observation can carry the same
                     // empty retry advisory. Compact only this display copy;
                     // the canonical directory above retains each exact result.
-                    if matches!(entry["tool_name"].as_str(), Some("exec_command" | "cargo_workspace" | "write_stdin"))
+                    if entry["tool_name"].as_str().is_some_and(codex_code_mode::is_command_name)
                         && let Some(id) = entry["call_id"].as_str()
                         && entry.pointer("/outcome/result/operation_history/instance/call_id")
                             .and_then(serde_json::Value::as_str) == Some(id)
@@ -479,7 +485,7 @@ pub(super) async fn handle_runtime_response(
                         && let Some(failure) = entry.pointer("/outcome/result/tool_failure")
                         && failure.pointer("/details/operation_history/parameters_and_original_result/call_id")
                             .and_then(JsonValue::as_str) == Some(call_id)
-                        && failure["effects"] == "none"
+                        && super::no_effects(failure)
                         && failure["live_operations"].as_array().is_some_and(Vec::is_empty)
                         && (reported.as_ref().and_then(|v| v.get("tool_failure")) == Some(failure)
                             || projected_call == Some(call_id))
@@ -522,11 +528,7 @@ pub(super) async fn handle_runtime_response(
     }
     // A finished script is not the outcome of nested calls it stopped waiting
     // for. Name them so the model inspects their effects instead of replaying.
-    if !matches!(
-        &response,
-        RuntimeResponse::Yielded { .. } | RuntimeResponse::ExplicitYield { .. }
-    ) && !packet.unsettled_nested_calls.is_empty()
-    {
+    if terminal && !packet.unsettled_nested_calls.is_empty() {
         post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
             text: serde_json::json!({"unsettled_nested_calls": {
                 "count": packet.unsettled_nested_calls.len(),
@@ -558,14 +560,6 @@ pub(super) async fn handle_runtime_response(
             observations.extend(prior);
         }
     }
-    let completed_cleanly = matches!(
-        &response,
-        RuntimeResponse::Result {
-            error_text: None,
-            output_loss: None,
-            ..
-        }
-    );
     // A failed helper can return plain text or an envelope, and the local
     // store can decline a draft. Neither error shape proves draft custody.
     // Retain only the bounded historical input, never executable retry state.
@@ -609,12 +603,15 @@ pub(super) async fn handle_runtime_response(
                 "exit_code": state["exit_code"],
                 "execution_state": state["execution_state"],
             });
+            if let Some(outcome) = facts.result {
+                failure["outcome"] = outcome.as_str().into();
+            }
             // The owner can reject a command independently of its exit status.
             if state["success"] == false && state["exit_code"] == 0 {
                 failure["success"] = false.into();
             }
             // Never abbreviate an unknown or contradictory lifecycle fact.
-            if state["execution_state"] != "exited" || state["process_exited"] != true {
+            if !facts.exited {
                 failure["process_exited"] = state["process_exited"].clone();
             }
             if let Some(error) = state.get("error").filter(|error| !error.is_null()) {
@@ -738,7 +735,8 @@ pub(super) fn attach_pending_retention(output: &mut FunctionToolOutput, cell_id:
         signal.remove(super::INTERRUPTION_CHECKPOINT_SIGNAL);
     }
     let receipt = serde_json::json!({"canonical_retention": {
-        "status": "pending", "cell_id": cell_id.as_str(), "observation_call_id": call_id,
+        "status": super::nested_results::CanonicalRetention::Pending,
+        "cell_id": cell_id.as_str(), "observation_call_id": call_id,
         "retry_safe": false,
         "notice": "The terminal response is captured, but accepted canonical storage has not settled. Its existing writer still owns the evidence; do not replay external effects."
     }});
@@ -752,20 +750,5 @@ pub(super) fn attach_pending_retention(output: &mut FunctionToolOutput, cell_id:
     output.body.push(item.clone());
     if let Some(canonical) = &mut output.canonical_body {
         canonical.push(item);
-    }
-}
-
-fn response_needs_retained_nested_results(response: &RuntimeResponse) -> bool {
-    match response {
-        // Progress and synthetic activity are not acknowledgment of nested
-        // effects. Hand their receipts to the model before draining the packet.
-        RuntimeResponse::Yielded { .. } | RuntimeResponse::ExplicitYield { .. } => true,
-        RuntimeResponse::Terminated { .. } => true,
-        RuntimeResponse::Result {
-            content_items,
-            error_text,
-            output_loss,
-            ..
-        } => error_text.is_some() || output_loss.is_some() || content_items.is_empty(),
     }
 }

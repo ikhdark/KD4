@@ -14,13 +14,18 @@ use super::super::UnifiedExecProcessManager;
 use super::super::head_tail_buffer::RetainedStream;
 use super::UnifiedExecProcess;
 
+use crate::unified_exec::process_inventory::EventLifecycle;
 use crate::unified_exec::process_inventory::MAX_OBSERVATION_ERROR_CHARS;
+use crate::unified_exec::process_inventory::ObservedStream;
+use crate::unified_exec::process_inventory::OutputGapReason;
+use crate::unified_exec::process_inventory::ProcessEventKind;
+use crate::unified_exec::process_inventory::SubscriptionEnd;
 use crate::unified_exec::process_inventory::observation_error;
 
 const STALE_PROCESS: &str = "stale process incarnation; no subscription created";
 const CURSOR_BEYOND_OUTPUT: &str = "event_filter.after exceeds the output this process incarnation produced; reuse output_cursor from the same session and incarnation. No subscription was created.";
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum CursorKind {
     Observed,
@@ -129,7 +134,7 @@ impl ProcessEventFilter {
         }
         let mut matcher = Matcher::new(self);
         if !self.contains.is_empty() {
-            matcher.gap("unknown", "history_unavailable");
+            matcher.gap(ObservedStream::Unknown, OutputGapReason::HistoryUnavailable);
         }
         let exited = receipt["process_exited"] == true;
         matcher.end(
@@ -138,18 +143,18 @@ impl ProcessEventFilter {
             receipt["error"].as_str().or_else(|| (!exited).then_some("retained process outcome is unresolved")),
             receipt["output_drained"].as_bool(),
         );
-        let mut result = matcher.finish(process_id, incarnation);
+        let (_, mut result) = matcher.finish(process_id, incarnation);
         result["completion_provenance"] = receipt["completion_provenance"].clone();
         result["output_reference"] = receipt["output_reference"].clone();
         Ok(result)
     }
 
-    fn selects(&self, stream: &str) -> bool {
-        matches!(self.stream, EventStream::Any)
-            || matches!(
-                (self.stream, stream),
-                (EventStream::Stdout, "stdout") | (EventStream::Stderr, "stderr")
-            )
+    fn selects(&self, stream: ObservedStream) -> bool {
+        match self.stream {
+            EventStream::Any => true,
+            EventStream::Stdout => stream == ObservedStream::Stdout,
+            EventStream::Stderr => stream == ObservedStream::Stderr,
+        }
     }
 }
 
@@ -158,6 +163,8 @@ struct Matcher {
     matched: Vec<bool>,
     overlap: usize,
     events: Vec<Value>,
+    lifecycle: EventLifecycle,
+    empty_end: SubscriptionEnd,
     history_complete: bool,
     output_drained: Option<bool>,
     cursors: [usize; 2],
@@ -180,6 +187,8 @@ impl Matcher {
                 .unwrap_or(0),
             literals,
             events: Vec::new(),
+            lifecycle: EventLifecycle::default(),
+            empty_end: SubscriptionEnd::Timeout,
             history_complete: true,
             output_drained: None,
             cursors: filter
@@ -188,19 +197,19 @@ impl Matcher {
         }
     }
 
-    fn gap(&mut self, stream: &str, reason: &str) {
+    fn gap(&mut self, stream: ObservedStream, reason: OutputGapReason) {
         self.history_complete = false;
-        if !self
-            .events
-            .iter()
-            .any(|event| event["kind"] == "output_gap" && event["stream"] == stream)
-        {
-            self.events
-                .push(json!({"kind":"output_gap", "stream":stream, "reason":reason}));
+        let gap = json!({"kind": ProcessEventKind::OutputGap, "stream": stream, "reason": reason});
+        if self.events.iter().any(|event| {
+            event["kind"] == gap["kind"] && event["stream"] == gap["stream"]
+        }) {
+            return;
         }
+        self.lifecycle.history_expired |= reason == OutputGapReason::HistoryExpired;
+        self.events.push(gap);
     }
 
-    fn feed(&mut self, stream: &str, tail: &mut Vec<u8>, bytes: &[u8]) {
+    fn feed(&mut self, stream: ObservedStream, tail: &mut Vec<u8>, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
@@ -218,7 +227,7 @@ impl Matcher {
             {
                 *matched = true;
                 self.events
-                    .push(json!({"kind":"output_match", "stream":stream, "contains":literal}));
+                    .push(json!({"kind":ProcessEventKind::OutputMatch, "stream":stream, "contains":literal}));
             }
         }
         if bytes.len() >= self.overlap {
@@ -233,7 +242,7 @@ impl Matcher {
 
     fn feed_since(
         &mut self,
-        stream: &str,
+        stream: ObservedStream,
         tail: &mut Vec<u8>,
         start: usize,
         bytes: &[u8],
@@ -246,7 +255,7 @@ impl Matcher {
         self.feed(stream, tail, &bytes[prefix..]);
     }
 
-    fn scan(&mut self, stream: &str, index: usize, retained: &RetainedStream<'_>, closed: bool) {
+    fn scan(&mut self, stream: ObservedStream, index: usize, retained: &RetainedStream<'_>, closed: bool) {
         let after = self.cursors[index];
         let from = after.saturating_sub(self.overlap);
         // A new literal may begin before `after`. Losing that lookbehind is
@@ -254,7 +263,7 @@ impl Matcher {
         if retained.lost_since(after, closed)
             || (retained.total() > after && retained.lost_since(from, false))
         {
-            self.gap(stream, "output_unavailable");
+            self.gap(stream, OutputGapReason::OutputUnavailable);
         }
         // Missing producer bytes have no count; never manufacture a match
         // across an omission or lag, including in the lookbehind.
@@ -285,45 +294,42 @@ impl Matcher {
         {
             self.history_complete = false;
         }
+        self.lifecycle.exited = exited;
+        self.lifecycle.exit_code = exit_code;
+        self.lifecycle.failure = failure.map(observation_error);
         if let Some(message) = failure {
             self.events.push(json!({
-                "kind": "failed",
-                "message": observation_error(message),
+                "kind": ProcessEventKind::Failed,
+                "message": self.lifecycle.failure,
                 "message_truncated": message.chars().count() > MAX_OBSERVATION_ERROR_CHARS
             }));
         }
         if exited {
             self.events
-                .push(json!({"kind":"exited", "exit_code":exit_code}));
+                .push(json!({"kind":ProcessEventKind::Exited, "exit_code":exit_code}));
         }
     }
 
-    fn finish(self, process_id: u32, incarnation: uuid::Uuid) -> Value {
-        let exit_status = if self.events.iter().any(|event| event["kind"] == "exited") {
-            "exited"
-        } else if self.events.iter().any(|event| {
-            event["kind"] == "failed"
-                || (event["kind"] == "output_gap" && event["reason"] == "history_expired")
-        }) {
-            "unavailable"
-        } else if self.events.is_empty() {
-            "timed_out"
+    fn finish(self, process_id: u32, incarnation: uuid::Uuid) -> (EventLifecycle, Value) {
+        let end = if self.events.is_empty() {
+            self.empty_end
         } else {
-            "not_observed"
+            SubscriptionEnd::Events
         };
-        json!({
+        let value = json!({
             "session_id":process_id, "incarnation":incarnation,
-            "exit_status":exit_status,
+            "exit_status":self.lifecycle.exit_status(end),
             "subscription_closed":true,
-            "subscription_end":if self.events.is_empty() { "timeout" } else { "events" },
+            "subscription_end":end,
             "history_complete":self.history_complete, "events":self.events,
             "output_drained":self.output_drained,
             "output_cursor":{
-                "kind":"observed", "session_id":process_id, "incarnation":incarnation,
-                "stdout":{"stream":"stdout", "observed_bytes":self.cursors[0]},
-                "stderr":{"stream":"stderr", "observed_bytes":self.cursors[1]},
+                "kind":CursorKind::Observed, "session_id":process_id, "incarnation":incarnation,
+                "stdout":{"stream":ObservedStream::Stdout, "observed_bytes":self.cursors[0]},
+                "stderr":{"stream":ObservedStream::Stderr, "observed_bytes":self.cursors[1]},
             },
-        })
+        });
+        (self.lifecycle, value)
     }
 }
 
@@ -363,8 +369,8 @@ impl UnifiedExecProcess {
             // scan proves that the scan covered every captured byte.
             let drained = self.output_closed.load(Ordering::Acquire);
             for (index, (stream, buffer)) in [
-                ("stdout", &self.stdout_buffer),
-                ("stderr", &self.stderr_buffer),
+                (ObservedStream::Stdout, &self.stdout_buffer),
+                (ObservedStream::Stderr, &self.stderr_buffer),
             ]
             .into_iter()
             .enumerate()
@@ -382,12 +388,17 @@ impl UnifiedExecProcess {
             // otherwise later bytes (including inherited pipes) may still match.
             let exit_ends_wait =
                 current.has_exited && (drained || filter.contains.is_empty());
+            let handed_off = turn_handoff.is_some_and(CancellationToken::is_cancelled);
+            let timed_out = Instant::now() >= deadline;
             if !matcher.events.is_empty()
                 || current.failure_message.is_some()
                 || exit_ends_wait
-                || turn_handoff.is_some_and(CancellationToken::is_cancelled)
-                || Instant::now() >= deadline
+                || handed_off
+                || timed_out
             {
+                if handed_off && !timed_out {
+                    matcher.empty_end = SubscriptionEnd::TurnHandoff;
+                }
                 matcher.end(
                     !filter.contains.is_empty(),
                     current.has_exited,
@@ -439,7 +450,7 @@ impl UnifiedExecProcessManager {
         filter: &ProcessEventFilter,
         bound: Option<Instant>,
         turn_handoff: Option<&CancellationToken>,
-    ) -> Result<Value, String> {
+    ) -> Result<(EventLifecycle, Value), String> {
         filter.validate(self.max_write_stdin_yield_time_ms)?;
         if let Some(after) = filter.after {
             after.validate_owner(process_id, incarnation)?;
@@ -462,7 +473,7 @@ impl UnifiedExecProcessManager {
                     // or exit evidence. Preserve the cursor and expose the gap.
                     drop(store);
                     let mut matcher = Matcher::new(filter);
-                    matcher.gap("unknown", "history_expired");
+                    matcher.gap(ObservedStream::Unknown, OutputGapReason::HistoryExpired);
                     return Ok(matcher.finish(process_id, incarnation));
                 };
                 let literal = !filter.contains.is_empty();
@@ -485,17 +496,17 @@ impl UnifiedExecProcessManager {
                 // The frozen streams rescan exactly as the live owner did.
                 if let Some(snapshot) = &snapshot {
                     let streams = [
-                        ("stdout", RetainedStream::frozen(&snapshot.stdout, &snapshot.stdout_layout)),
-                        ("stderr", RetainedStream::frozen(&snapshot.stderr, &snapshot.stderr_layout)),
+                        (ObservedStream::Stdout, RetainedStream::frozen(&snapshot.stdout, &snapshot.stdout_layout)),
+                        (ObservedStream::Stderr, RetainedStream::frozen(&snapshot.stderr, &snapshot.stderr_layout)),
                     ];
                     for (index, (stream, retained)) in streams.iter().enumerate() {
                         // As on the live path, an exit-only wait keeps `after`.
-                        if literal && filter.selects(stream) {
-                            matcher.scan(stream, index, retained, snapshot.output_closed);
+                        if literal && filter.selects(*stream) {
+                            matcher.scan(*stream, index, retained, snapshot.output_closed);
                         }
                     }
                 } else if literal {
-                    matcher.gap("unknown", "history_unavailable");
+                    matcher.gap(ObservedStream::Unknown, OutputGapReason::HistoryUnavailable);
                 }
                 let failure = failure.as_deref().or_else(|| {
                     (!literal && !exited).then_some("retired process owner has no confirmed exit observation")

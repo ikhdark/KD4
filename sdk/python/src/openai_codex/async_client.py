@@ -12,7 +12,6 @@ from typing import AsyncIterator, Callable, ParamSpec, TypeVar
 
 from pydantic import BaseModel
 
-from ._goal import _GoalOperationState
 from ._run import _raise_for_failed_turn
 from .client import ApprovalHandler, CodexClient, CodexConfig, _is_control_request, _Operation
 from .errors import CodexError, InvalidRequestError, TransportClosedError
@@ -32,9 +31,6 @@ from .generated.v2_all import (
     ThreadCompactStartResponse,
     ThreadForkParams as V2ThreadForkParams,
     ThreadForkResponse,
-    ThreadGoalClearResponse,
-    ThreadGoalSetResponse,
-    ThreadGoalStatus,
     ThreadListParams as V2ThreadListParams,
     ThreadListResponse,
     ThreadReadResponse,
@@ -296,14 +292,6 @@ class AsyncCodexClient:
         """Unregister a turn notification queue on the wrapped sync client."""
         self._sync.unregister_turn_notifications(turn_id)
 
-    def register_goal_operation(self, thread_id: str) -> _GoalOperationState:
-        """Register a logical goal route on the wrapped sync client."""
-        return self._sync.register_goal_operation(thread_id)
-
-    def unregister_goal_operation(self, state: _GoalOperationState) -> None:
-        """Release one logical goal route."""
-        self._sync.unregister_goal_operation(state)
-
     async def request(
         self,
         method: str,
@@ -395,55 +383,6 @@ class AsyncCodexClient:
 
     async def _thread_compact_unobserved(self, thread_id: str) -> ThreadCompactStartResponse:
         return await self._call_sync(self._sync._thread_compact_unobserved, thread_id)
-
-    async def thread_goal_clear(self, thread_id: str) -> ThreadGoalClearResponse:
-        """Clear the persisted goal through the wrapped sync client."""
-        return await self._call_sync(self._sync.thread_goal_clear, thread_id)
-
-    async def thread_goal_set(
-        self,
-        thread_id: str,
-        *,
-        objective: str | None = None,
-        status: ThreadGoalStatus | None = None,
-    ) -> ThreadGoalSetResponse:
-        """Create or update a persisted goal through the wrapped sync client."""
-        if objective is None and status is ThreadGoalStatus.paused:
-            return await self.pause_goal(thread_id)
-        return await self._call_sync(
-            self._sync.thread_goal_set,
-            thread_id,
-            objective=objective,
-            status=status,
-        )
-
-    async def pause_goal(self, thread_id: str) -> ThreadGoalSetResponse:
-        """Pause the active goal through the wrapped sync client."""
-        return await self._run_sync(lambda: self._sync.pause_goal(thread_id), control=True)
-
-    async def cancel_goal_operation(self, state: _GoalOperationState) -> None:
-        """Stop continuation work after a logical goal operation is cancelled."""
-        await self._run_sync(lambda: self._sync.cancel_goal_operation(state), control=True)
-
-    async def start_goal_operation(
-        self,
-        thread_id: str,
-        objective: str,
-    ) -> tuple[_GoalOperationState, str]:
-        """Start a logical goal through the wrapped sync client."""
-
-        def cleanup(result: tuple[_GoalOperationState, str]) -> None:
-            state, _ = result
-            try:
-                self._sync.cancel_goal_operation(state)
-            finally:
-                state.finish()
-                self._sync.unregister_goal_operation(state)
-
-        return await self._run_sync(
-            lambda: self._sync.start_goal_operation(thread_id, objective),
-            cleanup,
-        )
 
     async def turn_start(
         self,
@@ -561,10 +500,6 @@ class AsyncCodexClient:
         """Wait for the next notification routed to one turn."""
         with self._sync._router.consume_turn(turn_id, register=False) as notifications:
             return await notifications.get_async()
-
-    async def next_goal_notification(self, state: _GoalOperationState) -> Notification:
-        """Wait for the next notification in a logical goal turn."""
-        return await state._notifications.get_async()
 
     async def wait_for_login_completed(
         self,

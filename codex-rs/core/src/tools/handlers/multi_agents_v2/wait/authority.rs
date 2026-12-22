@@ -3,6 +3,8 @@ use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::time::Duration;
 
+use crate::session::turn_execution::AuthoritativeWaitDisposition;
+use crate::session::turn_execution::WaitOwnerAdapter;
 use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AttemptState;
@@ -84,13 +86,28 @@ pub(super) async fn hydrate_wait_owner_assignments(
     hydrate_assignments(coordinator, &assignment_ids).await
 }
 
+fn settled_disposition(
+    states: impl Iterator<Item = (AttemptState, bool)>,
+) -> Option<AuthoritativeWaitDisposition> {
+    let mut disposition = None;
+    for (state, has_pending_gates) in states {
+        match state {
+            AttemptState::Active => return None,
+            AttemptState::Completed if has_pending_gates => return None,
+            AttemptState::NeedsMain => disposition = Some(AuthoritativeWaitDisposition::Blocked),
+            AttemptState::Completed | AttemptState::Violated | AttemptState::Abandoned => {
+                disposition.get_or_insert(AuthoritativeWaitDisposition::Terminal);
+            }
+        }
+    }
+    disposition
+}
+
 pub(super) fn wait_owner_is_settled(assignments: &HydratedAssignments) -> bool {
-    assignments.failures.is_empty() && !assignments.tasks.is_empty()
-        && assignments.tasks.values().all(|task| {
-            task.current_attempt.state.is_terminal()
-                && (task.current_attempt.state != AttemptState::Completed
-                    || !has_pending_required_gates(task))
-        })
+    assignments.failures.is_empty()
+        && settled_disposition(assignments.tasks.values().map(|task| {
+            (task.current_attempt.state, has_pending_required_gates(task))
+        })).is_some()
 }
 
 fn has_pending_required_gates(task: &AgentTask) -> bool {
@@ -243,36 +260,9 @@ pub(super) fn authoritative_wait_signal(
     states: &[AuthoritativeWaitState],
     surfaceable_message: Option<&str>,
 ) -> Option<JsonValue> {
-    if states.is_empty()
-        || states
-            .iter()
-            .any(|state| state.state == AttemptState::Completed && state.has_pending_gates)
-    {
-        return None;
-    }
-    let disposition = if states
-        .iter()
-        .any(|state| state.state == AttemptState::NeedsMain)
-        && states.iter().all(|state| {
-            matches!(
-                state.state,
-                AttemptState::Completed
-                    | AttemptState::Violated
-                    | AttemptState::Abandoned
-                    | AttemptState::NeedsMain
-            )
-        }) {
-        "blocked"
-    } else if states.iter().all(|state| {
-        matches!(
-            state.state,
-            AttemptState::Completed | AttemptState::Violated | AttemptState::Abandoned
-        )
-    }) {
-        "terminal"
-    } else {
-        return None;
-    };
+    let disposition = settled_disposition(
+        states.iter().map(|state| (state.state, state.has_pending_gates)),
+    )?;
     let snapshot = authoritative_wait_snapshot(root_session_id, consuming_agent_path, states)?;
     let receipt_identity = sha256_text(
         &serde_json::to_string(
@@ -290,14 +280,14 @@ pub(super) fn authoritative_wait_signal(
         .ok()?,
     );
     let mut proof = json!({
-        "adapter": "multi_agent_v2",
-        "disposition": disposition,
+        "adapter": WaitOwnerAdapter::MultiAgentV2.as_str(),
+        "disposition": disposition.as_str(),
         "owner": snapshot.owner,
         "state_revision": snapshot.state_revision,
         "receipt_identity": receipt_identity,
         "assignment_ids": states.iter().map(|state| &state.assignment_id).collect::<Vec<_>>(),
     });
-    if disposition == "terminal"
+    if disposition == AuthoritativeWaitDisposition::Terminal
         && let Some(message) = surfaceable_message.filter(|message| !message.trim().is_empty())
     {
         proof["surfaceable_message"] = JsonValue::String(message.to_string());

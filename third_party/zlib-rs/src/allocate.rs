@@ -1,6 +1,6 @@
 #![allow(unpredictable_function_pointer_comparisons)]
 
-#[cfg(unix)]
+#[cfg(all(feature = "c-allocator", unix))]
 use core::ffi::c_int;
 use core::{
     alloc::Layout,
@@ -11,6 +11,7 @@ use core::{
 };
 
 #[allow(non_camel_case_types)]
+#[cfg(feature = "c-allocator")]
 type size_t = usize;
 
 const ALIGN: u8 = 64;
@@ -21,7 +22,7 @@ const _: () = assert!(ALIGN as usize % mem::size_of::<*mut c_void>() == 0);
 /// # Safety
 ///
 /// This function is safe, but must have this type signature to be used elsewhere in the library
-#[cfg(unix)]
+#[cfg(all(feature = "c-allocator", unix))]
 unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) -> *mut c_void {
     let _ = opaque;
 
@@ -46,7 +47,7 @@ unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) 
 /// # Safety
 ///
 /// This function is safe, but must have this type signature to be used elsewhere in the library
-#[cfg(not(unix))]
+#[cfg(all(feature = "c-allocator", not(unix)))]
 unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) -> *mut c_void {
     let _ = opaque;
 
@@ -68,6 +69,7 @@ unsafe extern "C" fn zalloc_c(opaque: *mut c_void, items: c_uint, size: c_uint) 
 /// # Safety
 ///
 /// This function is safe, but must have this type signature to be used elsewhere in the library
+#[cfg(all(feature = "c-allocator", feature = "__internal-api"))]
 unsafe extern "C" fn zalloc_c_calloc(
     opaque: *mut c_void,
     items: c_uint,
@@ -93,6 +95,7 @@ unsafe extern "C" fn zalloc_c_calloc(
 /// # Safety
 ///
 /// The `ptr` must be allocated with the allocator that is used internally by `zcfree`
+#[cfg(feature = "c-allocator")]
 unsafe extern "C" fn zfree_c(opaque: *mut c_void, ptr: *mut c_void) {
     let _ = opaque;
 
@@ -129,6 +132,7 @@ unsafe extern "C" fn zalloc_rust(_opaque: *mut c_void, count: c_uint, size: c_ui
 ///
 /// This function is safe to call.
 #[cfg(feature = "rust-allocator")]
+#[cfg(feature = "__internal-api")]
 unsafe extern "C" fn zalloc_rust_calloc(
     _opaque: *mut c_void,
     count: c_uint,
@@ -302,6 +306,7 @@ impl Allocator<'_> {
         ptr
     }
 
+    #[cfg(feature = "__internal-api")]
     fn allocate_layout_zeroed(&self, layout: Layout) -> *mut c_void {
         assert!(layout.align() <= ALIGN.into());
 
@@ -337,6 +342,7 @@ impl Allocator<'_> {
         ptr
     }
 
+    #[cfg(feature = "__internal-api")]
     pub fn allocate_raw<T>(&self) -> Option<NonNull<T>> {
         NonNull::new(self.allocate_layout(Layout::new::<T>()).cast())
     }
@@ -345,10 +351,12 @@ impl Allocator<'_> {
         NonNull::new(self.allocate_layout(Layout::array::<T>(len).ok()?).cast())
     }
 
+    #[cfg(feature = "__internal-api")]
     pub fn allocate_zeroed_raw<T>(&self) -> Option<NonNull<T>> {
         NonNull::new(self.allocate_layout_zeroed(Layout::new::<T>()).cast())
     }
 
+    #[cfg(feature = "__internal-api")]
     pub fn allocate_zeroed_buffer(&self, len: usize) -> Option<NonNull<u8>> {
         let layout = Layout::array::<u8>(len).ok()?;
         NonNull::new(self.allocate_layout_zeroed(layout).cast())

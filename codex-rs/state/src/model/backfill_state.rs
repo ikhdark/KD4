@@ -65,7 +65,7 @@ impl BackfillState {
 }
 
 /// Backfill lifecycle status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray)]
 pub enum BackfillStatus {
     Pending,
     Running,
@@ -82,12 +82,11 @@ impl BackfillStatus {
     }
 
     pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "pending" => Ok(Self::Pending),
-            "running" => Ok(Self::Running),
-            "complete" => Ok(Self::Complete),
-            _ => Err(anyhow::anyhow!("invalid backfill status: {value}")),
-        }
+        <Self as strum::VariantArray>::VARIANTS
+            .iter()
+            .copied()
+            .find(|status| status.as_str() == value)
+            .ok_or_else(|| anyhow::anyhow!("invalid backfill status: {value}"))
     }
 }
 

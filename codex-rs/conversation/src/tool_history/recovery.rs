@@ -5,12 +5,24 @@ use std::collections::BTreeMap;
 use codex_protocol::models::ResponseItem;
 
 use super::ArtifactOrigin;
+use super::EvidenceAttribution;
 use super::RecoveredArtifactCoverage;
 use super::SourceInspectionOrigin;
 use super::ToolHistoryState;
 use super::canonical_textual_output_identity;
 use super::checkpoint_pins::FailureResolutionIndex;
 use super::phase_checkpoint_ids;
+use super::read_evidence::FORGOTTEN_COVERAGE;
+use super::read_evidence::recovered_byte_range;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReportRetrieval {
+    Complete,
+    Unknown,
+    NotRecorded,
+    Partial,
+}
 
 impl ToolHistoryState {
     pub fn artifact_references(&self) -> BTreeMap<String, (u64, String)> {
@@ -61,7 +73,7 @@ impl ToolHistoryState {
             .collect::<Vec<_>>();
         serde_json::json!({
             "artifact_id":id,
-            "reference_status":if identity.is_some() {"recorded"} else {"unknown"},
+            "reference_status":EvidenceAttribution::from_recorded(identity.is_some()).as_str(),
             "origin_call_id":call,
             "canonical_bytes":identity.map(|identity| identity.0),
             "canonical_sha256":identity.map(|identity| identity.1),
@@ -107,14 +119,19 @@ impl ToolHistoryState {
             let path = parts.next()?;
             let selectors = self.recovered_artifact_selectors(id).unwrap_or_default();
             let complete = selectors.iter().any(|selector| {
-                (selector["kind"] == "bytes" && selector["start"].as_u64() == Some(0)
-                    && selector["end"].as_u64() == Some(origin.1))
+                recovered_byte_range(selector) == Some((0, origin.1))
                     || (selector["kind"] == "json_pointer" && selector["pointer"] == ""
                         && selector["semantic_value"] == true)
             });
-            let retrieval = if complete { "complete" }
-                else if selectors.iter().any(|selector| selector["kind"] == "forgotten_coverage") { "unknown" }
-                else if selectors.is_empty() { "not_recorded" } else { "partial" };
+            let retrieval = if complete {
+                ReportRetrieval::Complete
+            } else if selectors.iter().any(|selector| selector["kind"] == FORGOTTEN_COVERAGE) {
+                ReportRetrieval::Unknown
+            } else if selectors.is_empty() {
+                ReportRetrieval::NotRecorded
+            } else {
+                ReportRetrieval::Partial
+            };
             Some(serde_json::json!({
                 "agent_path": path, "source_thread_id": thread,
                 "handoff": handoff, "full_report_retrieval": retrieval,
@@ -170,14 +187,10 @@ impl ToolHistoryState {
             return None;
         }
         let exact_ranges = |coverage: &RecoveredArtifactCoverage| {
-            coverage.source_inspection_selectors.iter().filter_map(|selector| {
-                if selector["kind"] != "bytes" {
-                    return None;
-                }
-                let start = selector["start"].as_u64()?;
-                let end = selector["end"].as_u64()?;
-                (start <= end && end <= bytes).then_some((start, end))
-            }).collect::<Vec<_>>()
+            coverage.source_inspection_selectors.iter()
+                .filter_map(recovered_byte_range)
+                .filter(|&(_, end)| end <= bytes)
+                .collect::<Vec<_>>()
         };
         let mut ranges = exact_ranges(coverage);
         if ranges.is_empty() {

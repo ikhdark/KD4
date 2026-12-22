@@ -282,10 +282,7 @@ impl TurnTimingState {
             return;
         };
         let mut terminal_interpretation = false;
-        if let Some(index) = state.model_requests.iter().position(|request| {
-            request.generation_index == generation_index
-                && request.generation_owner
-        }) {
+        if let Some(index) = state.model_requests.iter().position(|request| request.owns_generation(generation_index)) {
             let (previous, current) = state.model_requests.split_at_mut(index);
             let request = &mut current[0];
             if request.is_continuation
@@ -360,13 +357,7 @@ impl TurnTimingState {
     /// even though the generation itself emitted no final-answer message.
     pub fn record_surfaced_final_answer(&self) {
         let mut state = self.state();
-        let Some(generation_index) = state.current_generation_index else {
-            return;
-        };
-        if let Some(request) = state.model_requests.iter_mut().find(|request| {
-            request.generation_index == generation_index
-                && request.generation_owner
-        }) {
+        if let Some(request) = state.current_generation_owner_mut() {
             request.final_answer_emitted = true;
             request.unchanged_relevant_state = false;
         }

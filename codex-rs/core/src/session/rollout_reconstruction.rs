@@ -1,6 +1,6 @@
 use super::*;
 use crate::context::world_state::WorldStateSnapshot;
-use crate::rollout::truncation::is_recorded_user_message;
+use crate::rollout::truncation::InstructionTurnTracker;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::ContentItem;
 use codex_conversation::plan_store::RestoredPlanLineage;
@@ -80,7 +80,6 @@ enum TurnReferenceContextItem {
 struct ActiveReplaySegment<'a> {
     turn_id: Option<String>,
     plan: Option<UpdatePlanArgs>,
-    counts_as_user_turn: bool,
     previous_turn_settings: Option<PreviousTurnSettings>,
     reference_context_item: TurnReferenceContextItem,
     world_state_replay: Vec<&'a RolloutItem>,
@@ -131,6 +130,7 @@ fn is_validation_checkpoint(accepted: &TurnContextItem, checkpoint: &TurnContext
 
 fn finalize_active_segment<'a>(
     active_segment: ActiveReplaySegment<'a>,
+    is_instruction_turn: bool,
     state: &mut FinalizedReplayState<'a>,
 ) {
     let FinalizedReplayState {
@@ -147,7 +147,7 @@ fn finalize_active_segment<'a>(
     // segments, including steering and records owned by turns being removed.
     if *pending_rollback_turns > 0 {
         discarded_history_effect_indexes.extend(active_segment.history_effect_indexes);
-        if active_segment.counts_as_user_turn {
+        if is_instruction_turn {
             *pending_rollback_turns -= 1;
         }
         return;
@@ -155,7 +155,7 @@ fn finalize_active_segment<'a>(
     // A full snapshot after the latest compaction still establishes context when
     // a fork filters out the agent/mail input that originally started this turn.
     // It must not create an extra user-turn boundary for rollback.
-    let has_context_baseline = active_segment.counts_as_user_turn
+    let has_context_baseline = is_instruction_turn
         || active_segment
             .world_state_replay
             .iter()
@@ -250,10 +250,8 @@ impl Session {
             matches!(item, RolloutItem::ResponseItem(response)
                 if crate::plan_store::PlanHistoryReplay::is_record(response))
         });
-        let mut started_turn = None;
-        let mut owned_user_item_indexes = HashSet::new();
-        let mut implicit_user_boundaries = HashSet::new();
-        let mut pending_implicit_inputs = HashMap::new();
+        let mut instruction_turn = InstructionTurnTracker::default();
+        let mut instruction_starts = HashSet::new();
         let mut in_review = false;
         let mut saw_review_entry = false;
         let mut review_marker_gap = false;
@@ -317,42 +315,10 @@ impl Session {
                 }
                 _ => {}
             }
-            match item {
-                RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => {
-                    pending_implicit_inputs.clear();
-                    started_turn = Some(event.turn_id.as_str());
-                }
-                RolloutItem::EventMsg(EventMsg::TurnComplete(event) | EventMsg::ImportedTurnClosed(event))
-                    if started_turn == Some(event.turn_id.as_str()) =>
-                {
-                    started_turn = None;
-                }
-                RolloutItem::EventMsg(EventMsg::TurnAborted(event))
-                    if event.turn_id.as_deref().is_none_or(|id| started_turn == Some(id)) =>
-                {
-                    started_turn = None;
-                }
-                RolloutItem::ResponseItem(response) if started_turn.is_none() => {
-                    if is_recorded_user_message(response) && let Some(id) = response.id() {
-                        pending_implicit_inputs.insert(id.as_str(), index);
-                    }
-                }
-                RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => {
-                    if let TurnItem::UserMessage(user) = &event.item
-                        && crate::event_mapping::is_user_input_item_id(&user.id)
-                    {
-                        if started_turn.is_none() {
-                            // Raw input precedes the completed item. Include both
-                            // when a canonical input has no explicit start.
-                            let boundary = pending_implicit_inputs.remove(user.id.as_str()).unwrap_or(index);
-                            implicit_user_boundaries.insert(boundary);
-                        }
-                        if started_turn.is_none_or(|id| id == event.turn_id.as_str()) {
-                            owned_user_item_indexes.insert(index);
-                        }
-                    }
-                }
-                _ => {}
+            // Keep all starts, even those later removed: reverse replay consumes
+            // rollback markers in order, using the same boundaries as the guard.
+            if let Some(start) = instruction_turn.observe(rollout_items, index, item) {
+                instruction_starts.insert(start);
             }
         }
         review_marker_gap |= in_review;
@@ -420,13 +386,6 @@ impl Session {
                         usize::try_from(rollback.num_turns).unwrap_or(usize::MAX),
                     );
                 }
-                RolloutItem::EventMsg(EventMsg::ItemCompleted(_))
-                    if owned_user_item_indexes.contains(&index) =>
-                {
-                    active_segment
-                        .get_or_insert_with(ActiveReplaySegment::default)
-                        .counts_as_user_turn = true;
-                }
                 RolloutItem::TurnContext(ctx) => {
                     let active_segment =
                         active_segment.get_or_insert_with(ActiveReplaySegment::default);
@@ -476,29 +435,8 @@ impl Session {
                         active_segment.get_or_insert_with(ActiveReplaySegment::default);
                     active_segment.world_state_replay.push(item);
                 }
-                RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => {
-                    // `TurnStarted` is the oldest boundary of the active reverse segment.
-                    if active_segment.as_ref().is_some_and(|active_segment| {
-                        turn_ids_are_compatible(
-                            active_segment.turn_id.as_deref(),
-                            Some(event.turn_id.as_str()),
-                        )
-                    }) && let Some(active_segment) = active_segment.take()
-                    {
-                        finalize_active_segment(active_segment, &mut replay);
-                    }
-                }
-                RolloutItem::ResponseItem(response_item) => {
-                    let active_segment =
-                        active_segment.get_or_insert_with(ActiveReplaySegment::default);
-                    active_segment.history_effect_indexes.push(index);
-                    // The raw input can survive interruption between its append
-                    // and publication of the corresponding item completion.
-                    active_segment.counts_as_user_turn |=
-                        is_recorded_user_message(response_item)
-                            || matches!(response_item, ResponseItem::AgentMessage { .. });
-                }
-                RolloutItem::ReasoningGeneration(_) => {
+                RolloutItem::ResponseItem(_) if instruction_turn.is_retained_user_record(item) => {}
+                RolloutItem::ResponseItem(_) | RolloutItem::ReasoningGeneration(_) => {
                     active_segment
                         .get_or_insert_with(ActiveReplaySegment::default)
                         .history_effect_indexes
@@ -517,11 +455,21 @@ impl Session {
                 | RolloutItem::InterAgentCommunicationMetadata { .. } => {}
             }
 
-            // An implicit turn has an accepted native input but no explicit start.
-            if implicit_user_boundaries.contains(&index)
-                && let Some(active_segment) = active_segment.take()
+            // Even a completion-only instruction consumes a rollback count.
+            // A context-only segment can close at a matching explicit start
+            // but must never count toward that total.
+            let is_instruction_turn = instruction_starts.contains(&index);
+            if is_instruction_turn
+                || matches!(item, RolloutItem::EventMsg(EventMsg::TurnStarted(event))
+                    if active_segment.as_ref().is_some_and(|segment| {
+                        turn_ids_are_compatible(segment.turn_id.as_deref(), Some(&event.turn_id))
+                    }))
             {
-                finalize_active_segment(active_segment, &mut replay);
+                finalize_active_segment(
+                    active_segment.take().unwrap_or_default(),
+                    is_instruction_turn,
+                    &mut replay,
+                );
             }
 
             if !has_plan_history
@@ -536,7 +484,7 @@ impl Session {
         }
 
         if let Some(active_segment) = active_segment.take() {
-            finalize_active_segment(active_segment, &mut replay);
+            finalize_active_segment(active_segment, /*is_instruction_turn*/ false, &mut replay);
         }
 
         let FinalizedReplayState {
@@ -555,8 +503,13 @@ impl Session {
             .as_ref()
             .map_or(rollout_items, |checkpoint| checkpoint.suffix);
         let mut history = ContextManager::new();
+        let replay_checkpoint = |items: &[ResponseItem]| {
+            items.iter().map(|item| {
+                crate::stable_context::replayed_system_item(item).into_owned()
+            }).collect()
+        };
         if let Some(checkpoint) = &base_replacement_history {
-            history.replace(checkpoint.history.to_vec());
+            history.replace(replay_checkpoint(checkpoint.history));
         }
         // Materialize exact history semantics from the replay-derived suffix. The eventual lazy
         // design should keep this same replay shape, but drive it from a resumable reverse source
@@ -574,9 +527,16 @@ impl Session {
                 reasoning.end_turn();
                 continue;
             }
+            // Recovery can also write the visible item first. A late raw
+            // partner is not part of any segment discarded by reverse replay.
+            if instruction_turn.is_late_projection(index, item) {
+                continue;
+            }
             // Missing records can hide an intervening attempt or rollback.
             if reconstruction_notice.is_none() {
-                if implicit_user_boundaries.contains(&index) {
+                if instruction_starts.contains(&index)
+                    && !matches!(item, RolloutItem::EventMsg(EventMsg::TurnStarted(_)))
+                {
                     reasoning.end_turn();
                 }
                 reasoning.observe(item, history.raw_items().len());
@@ -610,12 +570,13 @@ impl Session {
                     // message or a second tool result.
                     if !crate::plan_store::PlanHistoryReplay::is_record(response_item)
                     {
-                        history.record_items(std::iter::once(response_item), truncation_policy);
+                        let item = crate::stable_context::replayed_system_item(response_item);
+                        history.record_items(std::iter::once(item), truncation_policy);
                     }
                 }
                 RolloutItem::InterAgentCommunicationMetadata { .. } => {}
                 RolloutItem::Compacted(compacted) => {
-                    history.replace(compacted.replacement_history.clone());
+                    history.replace(replay_checkpoint(&compacted.replacement_history));
                 }
                 RolloutItem::EventMsg(_)
                 | RolloutItem::TurnContext(_)
@@ -703,6 +664,10 @@ impl Session {
             .collect();
         let mut history = history.into_raw_items();
         history.retain(|item| !codex_rollout::is_rollout_reconstruction_notice(item));
+        // Both old checkpoints and later appended generations use these positions.
+        for item in &mut history {
+            crate::stable_context::retire_replayed_instructions(item);
+        }
         let recovery_history_index = history.len();
         if let Some(notice) = reconstruction_notice {
             history.push(notice.clone());

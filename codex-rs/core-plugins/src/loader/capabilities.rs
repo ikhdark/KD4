@@ -1,6 +1,5 @@
 use crate::app_mcp_routing::apply_app_mcp_routing_policy;
 use crate::app_mcp_routing::apps_route_available;
-use crate::manifest::PluginManifest;
 use crate::manifest::PluginManifestHooks;
 use crate::manifest::PluginManifestMcpServers;
 use crate::manifest::PluginManifestPaths;
@@ -10,22 +9,14 @@ use codex_config::types::McpServerConfig;
 use codex_config::types::PluginMcpServerConfig;
 use codex_connectors::parse_plugin_app_config;
 use codex_connectors::parse_plugin_app_config_value;
-use codex_core_skills::PluginSkillSnapshots;
-use codex_core_skills::SkillMetadata;
-use codex_core_skills::config_rules::SkillConfigRules;
-use codex_core_skills::config_rules::resolve_disabled_skill_paths;
-use codex_core_skills::loader::SkillRoot;
-use codex_core_skills::loader::load_skills_from_roots;
 use codex_mcp::parse_plugin_mcp_config;
 use codex_plugin::AppDeclaration;
 use codex_plugin::PluginCapabilitySummary;
 use codex_plugin::PluginHookSource;
 use codex_plugin::PluginId;
-use codex_plugin::PluginSkillRoot;
 use codex_plugin::app_connector_ids_from_declarations;
 use codex_plugin::find_plugin_manifest_path;
 use codex_protocol::auth::AuthMode;
-use codex_protocol::protocol::Product;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -35,7 +26,6 @@ use std::io;
 use std::path::Path;
 use tracing::warn;
 
-const DEFAULT_SKILLS_DIR_NAME: &str = "skills";
 const DEFAULT_HOOKS_CONFIG_FILE: &str = "hooks/hooks.json";
 const DEFAULT_MCP_CONFIG_FILE: &str = ".mcp.json";
 const DEFAULT_APP_CONFIG_FILE: &str = ".app.json";
@@ -56,162 +46,6 @@ fn apply_plugin_mcp_server_policy(config: &mut McpServerConfig, policy: &PluginM
         if let Some(approval_mode) = tool_policy.approval_mode {
             tool_config.approval_mode = Some(approval_mode);
         }
-    }
-}
-
-pub(crate) struct PluginSkillInventory {
-    skills: Vec<SkillMetadata>,
-    had_errors: bool,
-    pub(super) retryable_failure: bool,
-}
-
-impl PluginSkillInventory {
-    pub(crate) fn has_enabled_skills(&self, skill_config_rules: &SkillConfigRules) -> bool {
-        contains_enabled_skill(
-            &self.skills,
-            &resolve_disabled_skill_paths(&self.skills, skill_config_rules),
-        )
-    }
-
-    pub(super) fn resolve(mut self, skill_config_rules: &SkillConfigRules) -> ResolvedPluginSkills {
-        let disabled_skill_paths = skill_config_rules.apply_to(&mut self.skills);
-        ResolvedPluginSkills {
-            skills: self.skills,
-            disabled_skill_paths,
-            had_errors: self.had_errors,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ResolvedPluginSkills {
-    pub skills: Vec<SkillMetadata>,
-    pub disabled_skill_paths: HashSet<AbsolutePathBuf>,
-    pub had_errors: bool,
-}
-
-impl ResolvedPluginSkills {
-    pub fn has_enabled_skills(&self) -> bool {
-        self.had_errors || contains_enabled_skill(&self.skills, &self.disabled_skill_paths)
-    }
-}
-
-fn contains_enabled_skill(
-    skills: &[SkillMetadata],
-    disabled_skill_paths: &HashSet<AbsolutePathBuf>,
-) -> bool {
-    skills
-        .iter()
-        .any(|skill| !disabled_skill_paths.contains(&skill.path_to_skills_md))
-}
-
-pub async fn load_plugin_skills(
-    plugin_root: &AbsolutePathBuf,
-    plugin_id: &PluginId,
-    manifest: &PluginManifest,
-    restriction_product: Option<Product>,
-    skill_config_rules: &SkillConfigRules,
-    plugin_skill_snapshots: Option<&PluginSkillSnapshots>,
-) -> ResolvedPluginSkills {
-    load_plugin_skill_inventory(
-        plugin_root,
-        plugin_id,
-        manifest,
-        restriction_product,
-        plugin_skill_snapshots,
-    )
-    .await
-    .resolve(skill_config_rules)
-}
-
-pub(crate) async fn load_plugin_skill_inventory(
-    plugin_root: &AbsolutePathBuf,
-    plugin_id: &PluginId,
-    manifest: &PluginManifest,
-    restriction_product: Option<Product>,
-    plugin_skill_snapshots: Option<&PluginSkillSnapshots>,
-) -> PluginSkillInventory {
-    let root_for_discovery = plugin_root.clone();
-    let manifest_paths = manifest.paths.clone();
-    let roots = match tokio::task::spawn_blocking(move || {
-        plugin_skill_roots(&root_for_discovery, &manifest_paths)
-    })
-    .await
-    {
-        Ok(roots) => roots,
-        Err(err) => {
-            warn!(
-                target: "codex_core_plugins::loader",
-                "failed to discover plugin skill roots: {err}"
-            );
-            return PluginSkillInventory {
-                skills: Vec::new(),
-                had_errors: true,
-                retryable_failure: true,
-            };
-        }
-    };
-    load_plugin_skill_inventory_from_roots(
-        plugin_root,
-        plugin_id,
-        manifest,
-        roots,
-        restriction_product,
-        plugin_skill_snapshots,
-    )
-    .await
-}
-
-pub(super) async fn load_plugin_skill_inventory_from_roots(
-    plugin_root: &AbsolutePathBuf,
-    plugin_id: &PluginId,
-    manifest: &PluginManifest,
-    roots: Vec<AbsolutePathBuf>,
-    restriction_product: Option<Product>,
-    plugin_skill_snapshots: Option<&PluginSkillSnapshots>,
-) -> PluginSkillInventory {
-    let roots = roots
-        .into_iter()
-        .map(|path| PluginSkillRoot {
-            path,
-            plugin_id: plugin_id.as_key(),
-            plugin_namespace: manifest.name.clone(),
-            plugin_root: plugin_root.clone(),
-        })
-        .map(SkillRoot::from)
-        .collect::<Vec<_>>();
-    let outcome = load_skills_from_roots(roots, plugin_skill_snapshots).await;
-    let had_errors = !outcome.errors.is_empty();
-    let retryable_failure = outcome.has_retryable_read_failures();
-    let skills = outcome
-        .skills
-        .into_iter()
-        .filter(|skill| skill.matches_product_restriction_for_product(restriction_product))
-        .collect::<Vec<_>>();
-
-    PluginSkillInventory { skills, had_errors, retryable_failure }
-}
-
-pub(super) fn plugin_skill_roots(
-    plugin_root: &AbsolutePathBuf,
-    manifest_paths: &PluginManifestPaths,
-) -> Vec<AbsolutePathBuf> {
-    let mut paths = if manifest_paths.skills.is_empty() {
-        default_skill_roots(plugin_root)
-    } else {
-        manifest_paths.skills.clone()
-    };
-    paths.sort_unstable();
-    paths.dedup();
-    paths
-}
-
-fn default_skill_roots(plugin_root: &AbsolutePathBuf) -> Vec<AbsolutePathBuf> {
-    let skills_dir = plugin_root.join(DEFAULT_SKILLS_DIR_NAME);
-    if skills_dir.is_dir() {
-        vec![skills_dir]
-    } else {
-        Vec::new()
     }
 }
 
@@ -512,10 +346,9 @@ pub async fn plugin_capability_summary_from_root(
     plugin_root: &AbsolutePathBuf,
 ) -> Option<PluginCapabilitySummary> {
     let root = plugin_root.clone();
-    let (manifest, has_skills) = tokio::task::spawn_blocking(move || {
+    let manifest = tokio::task::spawn_blocking(move || {
         let manifest = load_plugin_manifest(root.as_path())?;
-        let has_skills = !plugin_skill_roots(&root, &manifest.paths).is_empty();
-        Some((manifest, has_skills))
+        Some(manifest)
     })
     .await
     .unwrap_or_else(|err| {
@@ -544,7 +377,6 @@ pub async fn plugin_capability_summary_from_root(
         config_name: plugin_id.as_key(),
         display_name: plugin_id.plugin_name().to_string(),
         description: None,
-        has_skills,
         mcp_server_names,
         app_connector_ids,
     })

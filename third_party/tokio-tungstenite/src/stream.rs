@@ -13,6 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// A stream that might be protected with TLS.
 #[non_exhaustive]
 #[derive(Debug)]
+#[expect(clippy::large_enum_variant, reason = "Boxing the Rustls variant would change the public stream type")]
 pub enum MaybeTlsStream<S> {
     /// Unencrypted socket stream.
     Plain(S),

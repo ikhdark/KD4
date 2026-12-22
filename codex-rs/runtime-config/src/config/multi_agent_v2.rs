@@ -6,20 +6,10 @@ use codex_features::MULTI_AGENT_MAX_WAIT_TIMEOUT_MS;
 use codex_features::MULTI_AGENT_MIN_WAIT_TIMEOUT_MS;
 use codex_features::MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION;
 use codex_features::MULTI_AGENT_V2_MIN_CONCURRENT_THREADS_PER_SESSION;
+use codex_protocol::agent_execution_guidance;
 use serde::Serialize;
 
-// Agent execution guidance is composed here. Shared base policy is owned by
-// codex_protocol::models::BASE_INSTRUCTIONS_DEFAULT; tool contracts live in
-// codex-rs/tools/src/builtin_specs/multi_agents_spec.rs, and dispatch,
-// authorization and delivery in core's multi_agents_v2 handlers.
-use super::agent_execution_guidance::ROOT as DEFAULT_MULTI_AGENT_V2_ROOT_AGENT_USAGE_HINT_TEXT;
-use super::agent_execution_guidance::SHARED as DEFAULT_MULTI_AGENT_V2_SHARED_USAGE_HINT_TEXT;
-use super::agent_execution_guidance::WORKER as DEFAULT_MULTI_AGENT_V2_SUBAGENT_USAGE_HINT_TEXT;
-
 const DEFAULT_MULTI_AGENT_V2_TOOL_NAMESPACE: &str = "agents";
-fn default_multi_agent_v2_usage_hint_text(usage_hint_text: &str) -> String {
-    format!("{usage_hint_text}\n{DEFAULT_MULTI_AGENT_V2_SHARED_USAGE_HINT_TEXT}")
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MultiAgentV2Config {
@@ -98,12 +88,8 @@ impl Default for MultiAgentV2Config {
             max_wait_timeout_ms: MULTI_AGENT_MAX_WAIT_TIMEOUT_MS,
             default_wait_timeout_ms: MULTI_AGENT_DEFAULT_WAIT_TIMEOUT_MS,
             usage_hint_text: None,
-            root_agent_usage_hint_text: Some(default_multi_agent_v2_usage_hint_text(
-                DEFAULT_MULTI_AGENT_V2_ROOT_AGENT_USAGE_HINT_TEXT,
-            )),
-            subagent_usage_hint_text: Some(default_multi_agent_v2_usage_hint_text(
-                DEFAULT_MULTI_AGENT_V2_SUBAGENT_USAGE_HINT_TEXT,
-            )),
+            root_agent_usage_hint_text: Some(agent_execution_guidance::default_root_hint()),
+            subagent_usage_hint_text: Some(agent_execution_guidance::default_worker_hint()),
             tool_namespace: Some(DEFAULT_MULTI_AGENT_V2_TOOL_NAMESPACE.to_string()),
             hide_spawn_agent_metadata: true,
         }

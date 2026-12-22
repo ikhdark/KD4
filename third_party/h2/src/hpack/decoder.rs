@@ -293,9 +293,7 @@ impl Decoder {
         let new_size = decode_int(buf, 5)?;
 
         if new_size > self.last_max_update
-            || self
-                .required_size_update
-                .is_some_and(|maximum| new_size > maximum)
+            || matches!(self.required_size_update, Some(maximum) if new_size > maximum)
         {
             return Err(DecoderError::InvalidMaxDynamicSize);
         }

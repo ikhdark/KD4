@@ -11,11 +11,27 @@ use codex_utils_output_truncation::truncate_text;
 use sha2::Digest;
 use sha2::Sha256;
 
+use crate::agent::control::completion::AgentAttemptResult;
 use crate::agent::status::AgentHandoff;
 use crate::context::InterAgentCompletionMessage;
+use crate::session::turn_execution::WaitOwnerAdapter;
 
 const COMPLETION_MESSAGE_MAX_TOKENS: usize = 4_000;
 pub(crate) const NO_AUTHORED_REPORT: &str = "No authored report was delivered.";
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportCoverage {
+    FullInline,
+    SummaryOnly,
+}
+
+impl ReportCoverage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::FullInline => "full_inline",
+            Self::SummaryOnly => "summary_only",
+        }
+    }
+}
 
 pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     (control, codex_home): (&crate::agent::AgentControl, &std::path::Path),
@@ -23,7 +39,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     (sender, sender_thread_id): (AgentPath, ThreadId),
     status: &AgentStatus,
     handoff: Option<AgentHandoff>,
-    (binding, inline_attempt): (Option<&AgentTaskBinding>, Option<&str>),
+    (binding, inline_attempt): (Option<&AgentTaskBinding>, Option<&AgentAttemptResult>),
     protected_host_summary: Option<&str>,
 ) -> Result<Option<InterAgentCommunication>, String> {
     if !crate::agent::status::is_final(status) {
@@ -46,6 +62,15 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     if let Some(handoff) = handoff {
         retained["handoff_kind"] = serde_json::json!(handoff);
     }
+    let displaced = inline_attempt.and_then(|snapshot| {
+        snapshot.projected_from.as_ref().filter(|observed| {
+            *observed != status && !matches!(observed, AgentStatus::Completed(None))
+                && !snapshot.is_generated_report(observed)
+        })
+    });
+    if let Some(observed) = displaced {
+        retained["observed_status"] = serde_json::json!(observed);
+    }
     let canonical = codex_tools::CanonicalToolResult::json(retained);
     let artifact = crate::tools::command_output_artifact::create_tool_history_output_artifact(
         codex_home, &parent_thread_id.to_string(), &canonical,
@@ -63,6 +88,9 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         recovery["receipt_locator_only"] = "/receipt".into();
     }
     let recovery = format!("{}\nFull result recovery: {recovery}", receipt.unwrap_or_default());
+    let recovery = if displaced.is_some() {
+        format!("{recovery}\nIndependent terminal event: recover /observed_status before integration. It does not override the sealed disposition.")
+    } else { recovery };
     // A terminal tool may return a value independent of its display text, or
     // no display text at all. Never synthesize prose from that value. A pure
     // message carrier already delivers the entire answer in the payload.
@@ -75,13 +103,15 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
                 && (surfaced_result.value.as_object().is_some_and(|value| {
                     value.len() == 1
                         && value.get("message").and_then(serde_json::Value::as_str) == Some(message)
-                }) || (surfaced_result.adapter == "artifact_handoff"
+                }) || (surfaced_result.adapter == WaitOwnerAdapter::ArtifactHandoff.as_str()
                     && serde_json::to_string(&surfaced_result.value)
                         .is_ok_and(|value| value == message)))
         }),
         _ => false,
     };
-    let report = if surface_omitted {
+    let report = if displaced.is_some() {
+        "Projected status below; original terminal event retained separately."
+    } else if surface_omitted {
         "Typed result not inline. Recover /status/completed_with_surface/surfaced_result from Full result recovery before integrating."
     } else {
         "Complete report below."
@@ -91,7 +121,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     } else {
         ""
     };
-    let render = |receipt: &str| format_inter_agent_completion_message_with_diagnostics(
+    let render = |receipt: &str, status: &AgentStatus| format_inter_agent_completion_message_with_diagnostics(
         task_name.clone(),
         sender.clone(),
         status,
@@ -101,24 +131,45 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     ).ok_or_else(|| "terminal result has no completion envelope".to_string());
     // Never displace report text or protected diagnostics to fit a receipt.
     // The retained locator remains valid even when the inline snapshot fits.
-    let inline = if let Some(attempt) = inline_attempt {
+    let inline = if let (Some(binding), Some(snapshot)) = (binding, inline_attempt)
+        && let Some(attempt) = snapshot.inline(binding)
+    {
+        // Only the exact host rendering is recoverable from the inline receipt.
+        // Independent prose, typed surfaces and protected diagnostics stay intact.
+        let generated = !surface_omitted && (snapshot.projected_from.is_some() || snapshot.is_generated_report(status));
+        let report = if generated { "Report in sealed receipt." } else { report };
         let candidate = format!(
             "{recovery}\nComplete sealed attempt (agent_task/get snapshot; not acceptance). Reuse without refetching:\n{attempt}\n{report}"
         );
-        let (message, full) = render(&candidate)?;
-        (full && approx_token_count(&message) < COMPLETION_MESSAGE_MAX_TOKENS).then_some(message)
+        let (message, coverage) = if generated {
+            let brief = match status {
+                AgentStatus::Errored(_) => AgentStatus::Errored("See sealed receipt.".into()),
+                AgentStatus::Stopped { stop_cause, .. } => AgentStatus::Stopped {
+                    last_agent_message: Some("See sealed receipt.".into()), stop_cause: *stop_cause,
+                },
+                _ => AgentStatus::Completed(Some(String::new())),
+            };
+            render(&candidate, &brief)?
+        } else {
+            render(&candidate, status)?
+        };
+        (coverage == ReportCoverage::FullInline
+            && approx_token_count(&message) < COMPLETION_MESSAGE_MAX_TOKENS)
+            .then_some(message)
     } else {
         None
     };
-    let (message, full_text) = match inline {
-        Some(message) => (message, true),
-        None => render(&format!("{recovery}\n{report}{receipt_note}"))?,
+    let (message, text_coverage) = match inline {
+        Some(message) => (message, ReportCoverage::FullInline),
+        None => render(&format!("{recovery}\n{report}{receipt_note}"), status)?,
     };
-    let full_inline = full_text && !surface_omitted;
-    let message = if full_text {
-        message
-    } else {
-        render(&format!("{recovery}\nSummary only: findings, errors, diagnostics or unresolved work may be omitted. Retrieve the complete result before accepting or integrating it.{receipt_note}"))?.0
+    let (message, coverage) = match text_coverage {
+        ReportCoverage::FullInline if displaced.is_some() || surface_omitted => (message, ReportCoverage::SummaryOnly),
+        ReportCoverage::FullInline => (message, ReportCoverage::FullInline),
+        ReportCoverage::SummaryOnly => (
+            render(&format!("{recovery}\nSummary only: findings, errors, diagnostics or unresolved work may be omitted. Retrieve the complete result before accepting or integrating it.{receipt_note}"), status)?.0,
+            ReportCoverage::SummaryOnly,
+        ),
     };
     if approx_token_count(&message) >= COMPLETION_MESSAGE_MAX_TOKENS {
         return Err("Completion envelope exceeds its budget; full result retained but not delivered".into());
@@ -127,8 +178,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     // this, the existing recovery ledger silently ignores subsequent reads.
     control.register_child_report_artifact(
         parent_thread_id, artifact_id.to_string(),
-        format!("context:child_report:{sender}:{sender_thread_id}:{}",
-            if full_inline { "full_inline" } else { "summary_only" }),
+        format!("context:child_report:{sender}:{sender_thread_id}:{}", coverage.as_str()),
         canonical.exact_bytes, canonical.sha256.clone(),
     ).await.map_err(|error| format!("Full child report tracking failed: {error}"))?;
     let mut communication =
@@ -170,7 +220,7 @@ fn format_inter_agent_completion_message_with_diagnostics(
     handoff: Option<AgentHandoff>,
     receipt: Option<&str>,
     protected_host_summary: Option<&str>,
-) -> Option<(String, bool)> {
+) -> Option<(String, ReportCoverage)> {
     let with_heading = |mut heading: String| {
         if let Some(summary) = protected_host_summary.filter(|summary| !summary.is_empty()) {
             heading.push_str("\n\n");
@@ -246,7 +296,7 @@ fn format_bounded_inter_agent_completion_message(
     is_error: bool,
     receipt: Option<&str>,
     protected_host_summary: Option<&str>,
-) -> (String, bool) {
+) -> (String, ReportCoverage) {
     // Only host-owned input gets protected space. Matching authored text in an
     // omitted middle section cannot suppress or replace these facts.
     let mut protected = protected_host_summary.unwrap_or_default().to_string();
@@ -266,7 +316,7 @@ fn format_bounded_inter_agent_completion_message(
     if approx_tokens_from_byte_count(body_bytes) < COMPLETION_MESSAGE_MAX_TOKENS as u64 {
         let unabridged = render(payload, &protected);
         if approx_token_count(&unabridged) < COMPLETION_MESSAGE_MAX_TOKENS {
-            return (unabridged, true);
+            return (unabridged, ReportCoverage::FullInline);
         }
     }
 
@@ -287,5 +337,5 @@ fn format_bounded_inter_agent_completion_message(
     }
     // Mandatory full recovery would deliver any authored excerpt twice. Keep
     // only host diagnostics, outcome and the exact existing recovery identity.
-    (render(recovery_notice, &protected), false)
+    (render(recovery_notice, &protected), ReportCoverage::SummaryOnly)
 }

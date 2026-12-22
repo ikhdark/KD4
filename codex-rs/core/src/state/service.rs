@@ -5,10 +5,8 @@ use std::sync::atomic::Ordering;
 
 use super::SessionState;
 use super::lock_recovering_poison;
-use crate::SkillsService;
 use crate::agent::AgentControl;
 use crate::agents_md_manager::AgentsMdManager;
-use crate::attestation::AttestationProvider;
 use crate::client::ModelClient;
 use crate::elicitation::ElicitationService;
 use crate::environment_selection::ThreadEnvironments;
@@ -73,7 +71,6 @@ pub(crate) struct SessionServices {
     pub(crate) session_telemetry: SessionTelemetry,
     pub(crate) tool_approvals: Mutex<ApprovalStore>,
 
-    pub(crate) skills_service: Arc<SkillsService>,
     pub(crate) agents_md_manager: Arc<AgentsMdManager>,
     pub(crate) plugins_manager: Arc<PluginsManager>,
     pub(crate) mcp_manager: Arc<McpManager>,
@@ -89,7 +86,6 @@ pub(crate) struct SessionServices {
     pub(crate) state_db: Option<StateDbHandle>,
     pub(crate) live_thread: LiveThread,
     pub(crate) thread_store: Arc<LocalThreadStore>,
-    pub(crate) attestation_provider: Option<Arc<dyn AttestationProvider>>,
     /// Session-scoped model client shared across turns.
     pub(crate) model_client: ModelClient,
     pub(crate) code_mode_service: CodeModeService,

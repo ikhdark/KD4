@@ -1,7 +1,6 @@
 use anyhow::Context;
 use codex_app_server_protocol::PluginAvailability;
 use codex_app_server_protocol::PluginInstallPolicy;
-use codex_core_skills::config_rules::skill_config_rules_from_stack;
 use codex_login::CodexAuth;
 use codex_plugin::PluginId;
 use std::collections::HashSet;
@@ -64,7 +63,6 @@ pub struct ToolSuggestDiscoverablePlugin {
     pub remote_plugin_id: Option<String>,
     pub name: String,
     pub description: Option<String>,
-    pub has_skills: bool,
     pub mcp_server_names: Vec<String>,
     pub app_connector_ids: Vec<String>,
 }
@@ -83,7 +81,6 @@ impl PluginsManager {
             )
             .await
             .context("failed to list plugin marketplaces for tool suggestions")?;
-        let skill_config_rules = skill_config_rules_from_stack(&input.plugins.config_layer_stack);
 
         let mut curated = Vec::new();
         let mut other = Vec::new();
@@ -127,7 +124,6 @@ impl PluginsManager {
                         .tool_suggest_metadata_for_marketplace_plugin(
                             marketplace_name,
                             plugin,
-                            &skill_config_rules,
                             snapshot.as_ref(),
                         )
                         .await;
@@ -152,7 +148,6 @@ impl PluginsManager {
                             remote_plugin_id: None,
                             name: plugin.display_name,
                             description: plugin.description,
-                            has_skills: plugin.has_skills,
                             mcp_server_names: plugin.mcp_server_names,
                             app_connector_ids: plugin
                                 .app_connector_ids
@@ -227,7 +222,6 @@ impl PluginsManager {
                     remote_plugin_id: Some(plugin.remote_plugin_id),
                     name: plugin.name,
                     description: plugin.description,
-                    has_skills: plugin.has_skills,
                     mcp_server_names: Vec::new(),
                     app_connector_ids: plugin.app_ids,
                 });

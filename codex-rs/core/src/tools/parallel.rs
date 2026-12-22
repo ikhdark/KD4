@@ -8,6 +8,7 @@ pub(crate) use completion::required_tool_error_terminal_cause;
 pub(crate) use completion::required_tool_terminal_cause;
 pub(crate) use completion::ToolCallCompletion;
 use workspace_hooks::admit_code_mode_user_intent;
+pub(in crate::tools) use workspace_hooks::input_change_refusal;
 pub(crate) use workspace_hooks::run_workspace_hook_with_receipt;
 pub(crate) use workspace_hooks::run_workspace_hook;
 use workspace_hooks::TOOL_HOOK_CLOSED;
@@ -77,6 +78,7 @@ use workspace_gate::acquire_non_cohort_workspace_gate;
 use workspace_gate::acquire_workspace_gate_for_call;
 use workspace_gate::workspace_admission_plan;
 use workspace_gate::workspace_resource_key_for_admission;
+pub(in crate::tools) use workspace_gate::WORKSPACE_GATE_TIMEOUT_KIND;
 use workspace_gate::WorkspaceAdmissionPlan;
 use workspace_gate::WorkspaceGateGuard;
 use workspace_gate::WorkspaceGlobalHolders;
@@ -241,6 +243,7 @@ impl ToolCallRuntime {
     /// the caller signals the supervisor instead of abandoning cleanup.
     fn handle_tool_call_with_source_and_timing(
         self,
+        accepted_call_id: &str,
         call: Result<crate::tools::router::ResolvedToolCall, FunctionCallError>,
         source: ToolCallSource,
         cancellation_token: CancellationToken,
@@ -255,17 +258,22 @@ impl ToolCallRuntime {
             admitted_revision,
             dispatch_state,
         } = workspace_evidence;
+        let reject = |error| {
+            let result = Err(error);
+            self.measure_undispatched_result(accepted_call_id, &timing, &result);
+            Either::Left(std::future::ready(result))
+        };
         if let Err(error) = self.ensure_execution_allowed() {
-            return Either::Left(std::future::ready(Err(error)));
+            return reject(error);
         }
         let Some(router) = self.step_context.tool_router() else {
-            return Either::Left(std::future::ready(Err(FunctionCallError::Fatal(
+            return reject(FunctionCallError::Fatal(
                 "step tool router was not finalized before tool execution".to_string(),
-            ))));
+            ));
         };
         let (call, deferred_name) = match call {
             Ok(call) => call.into_parts(),
-            Err(error) => return Either::Left(std::future::ready(Err(error))),
+            Err(error) => return reject(error),
         };
         let supports_parallel = router.tool_supports_parallel(&call);
         let cleanup_policy = CancelledDispatchCleanupPolicy::for_call(router, &call);
@@ -873,7 +881,8 @@ impl ToolCallRuntime {
                         abort_dispatch_span.record("aborted", true);
                         if cancelled_before_admission {
                             cancellation_recovery = Some(serde_json::json!({
-                                "kind":"cancellation_recovery", "effects_state":"none",
+                                "kind": "cancellation_recovery",
+                                "effects_state": codex_protocol::tool_failure::ToolEffectsState::None,
                                 "retry_safe":false,
                                 "required_action":"This call did not reach admission; preserve effects of earlier calls and retry only if still authorized.",
                             }));
@@ -967,7 +976,7 @@ impl ToolCallRuntime {
                         // Only the abort owner, not a failed tool result or a
                         // late enclosing turn terminal, can mark this outcome.
                         if interrupted {
-                            cancellation_timing.record_outcome("interrupted");
+                            cancellation_timing.record_outcome(codex_turn_timing::ToolDispatchOutcome::Interrupted.as_str());
                         }
                         Ok(response)
                     }

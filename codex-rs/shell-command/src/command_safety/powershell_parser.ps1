@@ -39,6 +39,22 @@ $stdout = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), $utf8)
 $stdout.NewLine = "`n"
 $stdout.AutoFlush = $true
 
+function New-ParseFailureResponse {
+    param($RequestId)
+    return @{ id = $RequestId; status = 'parse_failed' }
+}
+
+# A lookup key does not authorize a write: Test-OrdinaryLocalBinding also
+# excludes automatic and preference variables across the entire input AST.
+function Get-LocalVariableKey {
+    param($variable)
+    if ($variable -isnot [System.Management.Automation.Language.VariableExpressionAst] -or
+        $variable.Splatted -or -not $variable.VariablePath.IsUnscopedVariable) { return $null }
+    $name = $variable.VariablePath.UserPath
+    if ([string]::IsNullOrEmpty($name) -or $name.Contains(':')) { return $null }
+    return $name.ToLowerInvariant()
+}
+
 function Test-OrdinaryLocalBinding {
     param($variable)
     if ($variable -isnot [System.Management.Automation.Language.VariableExpressionAst] -or
@@ -64,7 +80,7 @@ function Invoke-ParseRequest {
             [ref]$errors
         )
     } catch {
-        return @{ id = $RequestId; status = 'parse_failed' }
+        return (New-ParseFailureResponse $RequestId)
     }
 
     if ($errors.Count -gt 0) {
@@ -456,11 +472,11 @@ function Write-Response {
         if ($remaining -lt 0) { break }
     }
     if ($remaining -lt 0) {
-        $Response = @{ id = $Response.id; status = 'parse_failed' }
+        $Response = New-ParseFailureResponse $Response.id
     }
     $json = $Response | ConvertTo-Json -Compress -Depth 3
     if ($utf8.GetByteCount($json) -gt $maxFrameBytes) {
-        $json = @{ id = $Response.id; status = 'parse_failed' } | ConvertTo-Json -Compress
+        $json = New-ParseFailureResponse $Response.id | ConvertTo-Json -Compress
     }
     $stdout.WriteLine($json)
 }
@@ -566,18 +582,8 @@ function Convert-ScalarConstantExpression {
 function Add-LocalScalarConstant {
     param($assignment, $localConstants)
 
-    if (
-        -not ($assignment.Left -is [System.Management.Automation.Language.VariableExpressionAst]) -or
-        $assignment.Left.Splatted -or
-        -not $assignment.Left.VariablePath.IsUnscopedVariable
-    ) {
-        return $false
-    }
-
-    $name = $assignment.Left.VariablePath.UserPath
-    if ([string]::IsNullOrEmpty($name) -or $name.Contains(':')) {
-        return $false
-    }
+    $key = Get-LocalVariableKey $assignment.Left
+    if ($null -eq $key) { return $false }
 
     $commandExpression = $assignment.Right
     if (-not ($commandExpression -is [System.Management.Automation.Language.CommandExpressionAst])) {
@@ -591,31 +597,20 @@ function Add-LocalScalarConstant {
         return $false
     }
 
-    $localConstants[$name.ToLowerInvariant()] = $value[0]
+    $localConstants[$key] = $value[0]
     return $true
 }
 
 function Add-CommandOutputAssignment {
     param($assignment, $commands, $localConstants, $commandOutputVariables)
 
-    if (
-        -not ($assignment.Left -is [System.Management.Automation.Language.VariableExpressionAst]) -or
-        $assignment.Left.Splatted -or
-        -not $assignment.Left.VariablePath.IsUnscopedVariable
-    ) {
-        return $false
-    }
-
-    $name = $assignment.Left.VariablePath.UserPath
-    if ([string]::IsNullOrEmpty($name) -or $name.Contains(':')) {
-        return $false
-    }
+    $key = Get-LocalVariableKey $assignment.Left
+    if ($null -eq $key) { return $false }
 
     if (-not (Add-CommandsFromPipelineBase $assignment.Right $commands $localConstants)) {
         return $false
     }
 
-    $key = $name.ToLowerInvariant()
     $null = $localConstants.Remove($key)
     $commandOutputVariables[$key] = $true
     return $true
@@ -634,20 +629,13 @@ function Test-IsBareCommandOutputRead {
     $element = $statement.PipelineElements[0]
     if (
         -not ($element -is [System.Management.Automation.Language.CommandExpressionAst]) -or
-        $element.Redirections.Count -gt 0 -or
-        -not ($element.Expression -is [System.Management.Automation.Language.VariableExpressionAst]) -or
-        $element.Expression.Splatted -or
-        -not $element.Expression.VariablePath.IsUnscopedVariable
+        $element.Redirections.Count -gt 0
     ) {
         return $false
     }
 
-    $name = $element.Expression.VariablePath.UserPath
-    if ([string]::IsNullOrEmpty($name) -or $name.Contains(':')) {
-        return $false
-    }
-
-    return $commandOutputVariables.ContainsKey($name.ToLowerInvariant())
+    $key = Get-LocalVariableKey $element.Expression
+    return $null -ne $key -and $commandOutputVariables.ContainsKey($key)
 }
 
 function Convert-CommandElement {
@@ -695,14 +683,8 @@ function Convert-CommandElement {
     }
 
     if ($element -is [System.Management.Automation.Language.VariableExpressionAst]) {
-        if ($element.Splatted -or -not $element.VariablePath.IsUnscopedVariable) {
-            return $null
-        }
-        $name = $element.VariablePath.UserPath
-        if ([string]::IsNullOrEmpty($name) -or $name.Contains(':')) {
-            return $null
-        }
-        $key = $name.ToLowerInvariant()
+        $key = Get-LocalVariableKey $element
+        if ($null -eq $key) { return $null }
         if (-not $localConstants.ContainsKey($key)) {
             return $null
         }
@@ -1007,7 +989,7 @@ while (($requestLine = $stdin.ReadLine()) -ne $null) {
         if ($utf8.GetByteCount($requestLine) -gt $maxFrameBytes) { break }
         $request = $requestLine | ConvertFrom-Json
     } catch {
-        Write-Response @{ id = $null; status = 'parse_failed' }
+        Write-Response (New-ParseFailureResponse $null)
         continue
     }
 
@@ -1020,7 +1002,7 @@ while (($requestLine = $stdin.ReadLine()) -ne $null) {
     }
     $payload = $request.payload
     if ($request.operation -cne 'syntax' -or [string]::IsNullOrEmpty($payload)) {
-        Write-Response @{ id = $requestId; status = 'parse_failed' }
+        Write-Response (New-ParseFailureResponse $requestId)
         continue
     }
 
@@ -1030,7 +1012,7 @@ while (($requestLine = $stdin.ReadLine()) -ne $null) {
                 [System.Convert]::FromBase64String($payload)
             )
     } catch {
-        Write-Response @{ id = $requestId; status = 'parse_failed' }
+        Write-Response (New-ParseFailureResponse $requestId)
         continue
     }
 

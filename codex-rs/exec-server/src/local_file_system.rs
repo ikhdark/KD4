@@ -244,6 +244,15 @@ impl ExecutorFileSystem for LocalFileSystem {
         self.direct().read_file_bounded_with_source(path, max_bytes, None)
     }
 
+    fn read_file_bounded_no_follow<'a>(
+        &'a self,
+        path: &'a PathUri,
+        max_bytes: usize,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<PathBuf>)>> {
+        self.direct().read_file_bounded_no_follow(path, max_bytes, None)
+    }
+
     fn read_file_bounded_confined<'a>(
         &'a self,
         path: &'a PathUri,

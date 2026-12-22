@@ -1,11 +1,13 @@
 use std::time::Duration;
 
 use codex_code_mode_protocol::StartedCell;
+use codex_code_mode_protocol::WaitOutcome;
 use codex_code_mode_protocol::host::ClientToHost;
 use codex_code_mode_protocol::host::EncodedFrame;
 use codex_code_mode_protocol::host::HostRequest;
 use codex_code_mode_protocol::host::HostResponse;
 use codex_code_mode_protocol::host::HostToClient;
+use codex_code_mode_protocol::host::LifecycleStage;
 use codex_code_mode_protocol::host::REQUEST_CAPACITY;
 use codex_code_mode_protocol::host::RequestId;
 use codex_code_mode_protocol::host::WireCellId;
@@ -22,24 +24,38 @@ use super::messages::InitialResponse;
 use super::messages::PendingRequest;
 use super::messages::RemoteSession;
 use super::messages::UnclaimedExecute;
+use super::messages::observer_gone;
 use super::request_tracker::AbandonedControl;
 use super::request_tracker::CancellationAction;
 use super::session_registry::CellAdmissionError;
 
-const INVALID_CELL_RESPONSE: &str = "code-mode host returned an invalid cell response";
-
-fn mismatched_cell_response(actual: &WireCellId, expected: &WireCellId) -> String {
-    format!(
-        "code-mode host returned cell {} for request targeting {}",
-        actual.as_str(),
-        expected.as_str()
-    )
+// Both wait and terminate acknowledge the requested wire cell. Validate
+// identity before remapping the generation or accepting a recovered receipt.
+fn checked_cell_response(response: HostResponse, expected: &WireCellId) -> Result<WaitOutcome, String> {
+    let HostResponse::WaitCompleted { outcome } = response else {
+        return Err("code-mode host returned an invalid cell response".to_string());
+    };
+    let actual = wait_outcome_cell_id(&outcome);
+    if actual != expected {
+        return Err(format!(
+            "code-mode host returned cell {} for request targeting {}",
+            actual.as_str(),
+            expected.as_str()
+        ));
+    }
+    Ok(outcome.into())
 }
 
 impl ConnectionDriver {
+    fn fail_response<T>(&mut self, tx: oneshot::Sender<Result<T, String>>, reason: String) -> bool {
+        let _ = tx.send(Err(reason.clone()));
+        self.fail(reason);
+        false
+    }
+
     fn resume_deferred_waits(&mut self, session: &RemoteSession, cell_id: &WireCellId) -> bool {
         while let Some(wait) = self.requests.pop_ready_deferred_wait(session, cell_id) {
-            if wait.caller_cancellation.is_cancelled() || wait.response_tx.is_closed() {
+            if observer_gone(&wait.caller_cancellation, &wait.response_tx) {
                 let _ = wait.response_tx.send(Err(super::REQUEST_CANCELLED.to_string()));
                 continue;
             }
@@ -124,9 +140,9 @@ impl ConnectionDriver {
                 response_tx,
             } => match result {
                 Ok(HostResponse::SessionReady { session_id }) if session_id == session.id => {
-                    tracing::debug!(request_id = ?id, ?session_id, stage = "open_acknowledged",
+                    tracing::debug!(request_id = ?id, ?session_id, stage = LifecycleStage::OpenAcknowledged.as_str(),
                         "code-mode host lifecycle");
-                    let abandoned = cancellation.is_cancelled() || response_tx.is_closed();
+                    let abandoned = cancellation.observer_gone(&response_tx);
                     self.sessions
                         .insert_ready(session.clone(), delegate, cleanup);
                     if abandoned || response_tx.send(Ok(())).is_err() {
@@ -136,9 +152,7 @@ impl ConnectionDriver {
                 Ok(_) => {
                     let reason =
                         "code-mode host returned an invalid open-session response".to_string();
-                    let _ = response_tx.send(Err(reason.clone()));
-                    self.fail(reason);
-                    return false;
+                    return self.fail_response(response_tx, reason);
                 }
                 Err(err) => {
                     let _ = response_tx.send(Err(err));
@@ -175,9 +189,7 @@ impl ConnectionDriver {
                                 remote_cell_id.as_str(),
                                 session.id
                             );
-                            let _ = response_tx.send(Err(reason.clone()));
-                            self.fail(reason);
-                            return false;
+                            return self.fail_response(response_tx, reason);
                         }
                     };
                     self.requests.insert_initial_response(
@@ -193,8 +205,7 @@ impl ConnectionDriver {
                         request_id: id,
                         started,
                     };
-                    if cancellation.is_cancelled()
-                        || response_tx.is_closed()
+                    if cancellation.observer_gone(&response_tx)
                         || response_tx.send(Ok(delivered)).is_err()
                     {
                         // The token can fire before its watcher event arrives.
@@ -218,9 +229,7 @@ impl ConnectionDriver {
                 Ok(_) => {
                     let reason = "code-mode host returned an invalid execute response".to_string();
                     on_possible_execution();
-                    let _ = response_tx.send(Err(reason.clone()));
-                    self.fail(reason);
-                    return false;
+                    return self.fail_response(response_tx, reason);
                 }
                 Err(err) => {
                     // Execute errors are pre-start refusals. A missing/invalid
@@ -236,34 +245,20 @@ impl ConnectionDriver {
                 response_tx,
             } => {
                 let result = match result {
-                    Ok(HostResponse::WaitCompleted { outcome }) => {
-                        if wait_outcome_cell_id(&outcome) != &cell_id {
-                            let reason = mismatched_cell_response(wait_outcome_cell_id(&outcome), &cell_id);
-                            let _ = response_tx.send(Err(reason.clone()));
-                            self.fail(reason);
-                            return false;
-                        }
-                        let outcome: codex_code_mode_protocol::WaitOutcome = outcome.into();
+                    Ok(response) => {
+                        let outcome = match checked_cell_response(response, &cell_id) {
+                            Ok(outcome) => outcome,
+                            Err(reason) => return self.fail_response(response_tx, reason),
+                        };
                         if terminal_only {
-                            if matches!(&outcome, codex_code_mode_protocol::WaitOutcome::LiveCell(
-                                codex_code_mode_protocol::RuntimeResponse::Yielded { .. }
-                                | codex_code_mode_protocol::RuntimeResponse::ExplicitYield { .. }
-                            )) {
+                            if matches!(&outcome, WaitOutcome::LiveCell(response) if !response.is_terminal()) {
                                 let reason = "receipt recovery returned a live cell across the generation fence".to_string();
-                                let _ = response_tx.send(Err(reason.clone()));
-                                self.fail(reason);
-                                return false;
+                                return self.fail_response(response_tx, reason);
                             }
                             Ok(outcome)
                         } else {
                             Ok(public_wait_outcome(session.generation, outcome))
                         }
-                    }
-                    Ok(_) => {
-                        let reason = INVALID_CELL_RESPONSE.to_string();
-                        let _ = response_tx.send(Err(reason.clone()));
-                        self.fail(reason);
-                        return false;
                     }
                     Err(err) => Err(err),
                 };
@@ -277,21 +272,10 @@ impl ConnectionDriver {
                 response_tx,
             } => {
                 let result = match result {
-                    Ok(HostResponse::WaitCompleted { outcome }) => {
-                        if wait_outcome_cell_id(&outcome) != &cell_id {
-                            let reason = mismatched_cell_response(wait_outcome_cell_id(&outcome), &cell_id);
-                            let _ = response_tx.send(Err(reason.clone()));
-                            self.fail(reason);
-                            return false;
-                        }
-                        public_wait_outcome(session.generation, outcome.into())
-                    }
-                    Ok(_) => {
-                        let reason = INVALID_CELL_RESPONSE.to_string();
-                        let _ = response_tx.send(Err(reason.clone()));
-                        self.fail(reason);
-                        return false;
-                    }
+                    Ok(response) => match checked_cell_response(response, &cell_id) {
+                        Ok(outcome) => public_wait_outcome(session.generation, outcome),
+                        Err(reason) => return self.fail_response(response_tx, reason),
+                    },
                     Err(err) => {
                         let _ = response_tx.send(Err(err.clone()));
                         if automatic {
@@ -335,14 +319,10 @@ impl ConnectionDriver {
                     }
                     Ok(_) => {
                         let err = "code-mode host returned an invalid shutdown response".to_string();
-                        let _ = response_tx.send(Err(err.clone()));
-                        self.fail(err);
-                        return false;
+                        return self.fail_response(response_tx, err);
                     }
                     Err(err) => {
-                        let _ = response_tx.send(Err(err.clone()));
-                        self.fail(err);
-                        return false;
+                        return self.fail_response(response_tx, err);
                     }
                 }
             }
@@ -522,9 +502,7 @@ impl ConnectionDriver {
                     runtime_response_cell_id(&response).as_str(),
                     initial.cell_id.as_str()
                 );
-                let _ = initial.response_tx.send(Err(reason.clone()));
-                self.fail(reason);
-                return false;
+                return self.fail_response(initial.response_tx, reason);
             }
             Err(err) => Err(err),
         };

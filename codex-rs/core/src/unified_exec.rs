@@ -557,6 +557,7 @@ struct ProcessEntry {
     command_execution_id: crate::tools::command_execution::CommandExecutionId,
     parent_tool_execution_id: codex_protocol::protocol::ToolExecutionId,
     call_id: String,
+    launch_turn_id: String,
     process_id: u32,
     cwd: PathUri,
     initial_exec_command_active: Arc<std::sync::atomic::AtomicBool>,

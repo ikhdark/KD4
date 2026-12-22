@@ -54,7 +54,7 @@ pub use tool_events::{
     HookStartedEvent, HookTrustStatus, McpInvocation, McpStartupCompleteEvent, McpStartupFailure,
     McpStartupStatus, McpStartupUpdateEvent, McpToolCallProgressEvent, PatchApplyStatus,
     PatchApplyUpdatedEvent, ReviewCodeLocation, ReviewDecision, ReviewFinding, ReviewLineRange,
-    ReviewOutputEvent, ReviewRequest, ReviewTarget, TerminalInteractionEvent, TurnDiffEvent,
+    ReviewOutputEvent, ReviewTarget, TerminalInteractionEvent, TurnDiffEvent,
     new_mcp_startup_attempt_id,
 };
 pub use turn::{
@@ -152,12 +152,6 @@ pub const ENVIRONMENT_CONTEXT_OPEN_TAG: &str = "<environment_context>";
 pub const ENVIRONMENT_CONTEXT_CLOSE_TAG: &str = "</environment_context>";
 pub const APPS_INSTRUCTIONS_OPEN_TAG: &str = "<apps_instructions>";
 pub const APPS_INSTRUCTIONS_CLOSE_TAG: &str = "</apps_instructions>";
-pub const SKILLS_INSTRUCTIONS_OPEN_TAG: &str = "<skills_instructions>";
-pub const SKILLS_INSTRUCTIONS_CLOSE_TAG: &str = "</skills_instructions>";
-pub const EXTENSION_SKILLS_INSTRUCTIONS_OPEN_TAG: &str = "<extension_skills_instructions>";
-pub const EXTENSION_SKILLS_INSTRUCTIONS_CLOSE_TAG: &str = "</extension_skills_instructions>";
-pub const ENVIRONMENT_SKILLS_INSTRUCTIONS_OPEN_TAG: &str = "<environment_skills_instructions>";
-pub const ENVIRONMENT_SKILLS_INSTRUCTIONS_CLOSE_TAG: &str = "</environment_skills_instructions>";
 pub const PLUGINS_INSTRUCTIONS_OPEN_TAG: &str = "<plugins_instructions>";
 pub const PLUGINS_INSTRUCTIONS_CLOSE_TAG: &str = "</plugins_instructions>";
 pub const MULTI_AGENT_MODE_OPEN_TAG: &str = "<multi_agent_mode>";
@@ -381,7 +375,7 @@ pub enum CodexErrorInfo {
         http_status_code: Option<u16>,
     },
     /// Returned when `turn/start` or `turn/steer` is submitted while the current active turn
-    /// cannot accept same-turn steering, for example `/review` or manual `/compact`.
+    /// cannot accept same-turn steering, for example manual `/compact`.
     ActiveTurnNotSteerable {
         turn_kind: NonSteerableTurnKind,
     },
@@ -588,70 +582,6 @@ impl Product {
         products.is_empty() || products.contains(self)
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case")]
-pub enum SkillScope {
-    User,
-    Repo,
-    System,
-    Admin,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct SkillMetadata {
-    pub name: String,
-    pub description: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    /// Legacy short_description from SKILL.md. Prefer interface.short_description in agents/openai.yaml.
-    pub short_description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub interface: Option<SkillInterface>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub dependencies: Option<SkillDependencies>,
-    pub path: AbsolutePathBuf,
-    pub scope: SkillScope,
-    pub enabled: bool,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS, PartialEq, Eq)]
-pub struct SkillInterface {
-    pub display_name: Option<String>,
-    pub short_description: Option<String>,
-    pub icon_small: Option<AbsolutePathBuf>,
-    pub icon_large: Option<AbsolutePathBuf>,
-    pub brand_color: Option<String>,
-    pub default_prompt: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS, PartialEq, Eq)]
-pub struct SkillDependencies {
-    pub tools: Vec<SkillToolDependency>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS, PartialEq, Eq)]
-pub struct SkillToolDependency {
-    #[serde(rename = "type")]
-    #[ts(rename = "type")]
-    pub r#type: String,
-    pub value: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub transport: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub command: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub url: Option<String>,
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 pub struct CollabAgentRef {
     /// Thread ID of the receiver/new agent.

@@ -12,6 +12,8 @@ use codex_protocol::models::ResponseInputItem;
 use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
 use codex_tools::CanonicalToolResult;
 use codex_tools::ToolOutputOutcome;
+use codex_turn_timing::NativeOperationKind;
+use serde::Deserialize;
 use serde_json::Value;
 use sha2::Sha256;
 use std::sync::Arc;
@@ -67,7 +69,7 @@ fn exact_read_offer(output: &ResponseInputItem, receipt: &Value) -> Option<(Stri
     }
     let rows = packet["results"].as_array()?;
     if rows.is_empty() || rows.iter().any(|row| {
-        row["selector"]["kind"] != "bytes" || row["complete"] != true || row["status"] != "ok"
+        row["selector"]["kind"] != "bytes" || !codex_tool_artifacts::ToolOutputSelectorResult::is_complete_row(row)
         || !row["text"].is_string()
         || row.as_object().is_none_or(|row| row.keys().any(|key| !matches!(
             key.as_str(), "selector" | "status" | "complete" | "canonical_range" | "text" | "selector_index"
@@ -91,7 +93,7 @@ fn exact_read_offer(output: &ResponseInputItem, receipt: &Value) -> Option<(Stri
     packet["complete"] = Value::Bool(false);
     packet["file_complete"] = Value::Bool(false);
     packet["delivered_selection_complete"] = Value::Bool(false);
-    packet["selection_status"] = serde_json::json!("partial");
+    packet["selection_status"] = serde_json::json!(codex_tool_artifacts::SelectionStatus::Partial);
     packet["results"] = serde_json::json!([]);
     packet["recovery"] = recovery;
     packet["delivery_note"] = serde_json::json!(
@@ -111,7 +113,12 @@ pub(crate) fn record_tool_result_measurement(
 ) {
     use sha2::Digest;
     let timing = &turn.turn_timing_state;
-    if let Some(name @ ("read_file" | "read_tool_output" | "exec_command")) = native_name {
+    let native_kind = match native_name {
+        Some("read_file" | "read_tool_output") => Some(NativeOperationKind::Read),
+        Some("exec_command") => Some(NativeOperationKind::Command),
+        _ => None,
+    };
+    if let Some(kind) = native_kind {
         let signal = result.as_ref().ok().and_then(|result| result.result.sampling_request_signal());
         // Success often has no model-facing advisory. Use owner settlement;
         // a synthetic cancellation can instead carry its own current history.
@@ -121,7 +128,7 @@ pub(crate) fn record_tool_result_measurement(
             })
         }).cloned();
         let receipt = signal.as_ref().and_then(|signal| signal.get("native_read"));
-        let staged = name == "read_file"
+        let staged = native_name == Some("read_file")
             && turn.extension_data.get::<crate::session::turn::ProviderReadOffers>()
                 .zip(result.as_ref().ok())
                 .zip(receipt)
@@ -141,7 +148,7 @@ pub(crate) fn record_tool_result_measurement(
                             staged
                         })
                 });
-        if name == "read_file"
+        if native_name == Some("read_file")
             && let Ok(result) = result
             && result.provider_read_offer_eligible
             && !result.workspace_source_invalidated
@@ -152,9 +159,7 @@ pub(crate) fn record_tool_result_measurement(
                 .stage(&result.response());
         }
         if !staged {
-            timing.record_native_operation(execution_id, call_id,
-                if matches!(name, "read_file" | "read_tool_output") { "read" } else { "command" },
-                receipt.cloned(), history);
+            timing.record_native_operation(execution_id, call_id, kind.as_str(), receipt.cloned(), history);
         }
     }
     #[derive(Default)]
@@ -229,8 +234,10 @@ pub(crate) fn record_tool_result_measurement(
         {
             facts["permission_denial"] = serde_json::json!({"source": source, "scope": scope});
         }
-        if let Some(kind @ ("tool_not_registered" | "network_policy_amendment")) =
-            failure.details.as_ref().and_then(|details| details["unavailable"].as_str())
+        if let Some(kind) = failure.details.as_ref()
+            .and_then(|details| details.get("unavailable"))
+            .filter(|tag| tag.is_string())
+            .and_then(|tag| super::ToolUnavailableReason::deserialize(tag).ok())
         {
             facts["unavailable"] = serde_json::json!(kind);
         }
@@ -256,7 +263,42 @@ pub(crate) fn record_tool_result_measurement(
     timing.record_tool_output_measurement(call_id, execution_id, measurement);
 }
 
+impl ModelToolProjection {
+    pub(super) async fn record_facts(&self, invocation: &ToolInvocation, provider_visible: bool) {
+        invocation
+            .step_context
+            .turn
+            .turn_timing_state
+            .record_tool_output_projection_facts_async(
+                self.canonical_bytes,
+                self.canonical_tokens,
+                self.model_bytes,
+                self.projected_tokens,
+                self.artifact_created,
+                self.artifact_reused,
+                self.projection_truncated,
+                self.omitted_sections,
+                provider_visible,
+            )
+            .await;
+    }
+}
+
 impl AnyToolResult {
+    pub(crate) fn new(call_id: String, payload: ToolPayload, result: Box<dyn codex_tools::ToolOutput>) -> Self {
+        Self {
+            call_id,
+            payload,
+            result,
+            model_projection: None,
+            source_dependencies: None,
+            code_mode_feedback: Vec::new(),
+            operation_history: None,
+            workspace_source_invalidated: false,
+            provider_read_offer_eligible: false,
+        }
+    }
+
     pub(super) fn install_model_projection(
         &mut self,
         model_projection: Option<ModelToolProjection>,
@@ -646,24 +688,9 @@ pub(crate) async fn install_synthetic_terminal_projection(
         Some(input) => project_model_output(input).await,
         None => None,
     };
-    record_lifecycle_phase(invocation, "projection", phase_started);
+    record_lifecycle_phase(invocation, super::LifecyclePhase::Projection, phase_started);
     if let Some(projection) = &model_projection {
-        invocation
-            .step_context
-            .turn
-            .turn_timing_state
-            .record_tool_output_projection_facts_async(
-                projection.canonical_bytes,
-                projection.canonical_tokens,
-                projection.model_bytes,
-                projection.projected_tokens,
-                projection.artifact_created,
-                projection.artifact_reused,
-                projection.projection_truncated,
-                projection.omitted_sections,
-                provider_visible,
-            )
-            .await;
+        projection.record_facts(invocation, provider_visible).await;
     }
     result.install_model_projection(model_projection, /*source_dependencies_override*/ None);
 }

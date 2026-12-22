@@ -1,6 +1,7 @@
 // based on event types from codex-rs/exec/src/exec_events.rs
 
 import type { ThreadItem } from "./items";
+import type { commandStreams, finalMessageOrigins, turnFailureDispositions } from "./itemStatuses";
 
 /** First event for a newly started or resumed thread. */
 export type ThreadStartedEvent = {
@@ -64,7 +65,7 @@ export type SurfacedToolResult = {
 export type AcceptedFinalMessage = {
   itemId: string;
   text: string;
-  origin: "assistant_final" | "legacy_unphased" | "plan";
+  origin: (typeof finalMessageOrigins)[number];
   completionAttemptId: string;
 };
 
@@ -88,7 +89,7 @@ export type TurnCompletedEvent = {
 export type TurnFailedEvent = {
   type: "turn.failed";
   error: ThreadError;
-  disposition?: "failed" | "interrupted" | "transport_lost";
+  disposition?: (typeof turnFailureDispositions)[number];
   usage?: Usage | null;
   timing?: TurnTiming | null;
 };
@@ -97,7 +98,7 @@ export type TurnFailedEvent = {
 export type CommandOutputProgress = {
   kind: "command_output";
   delta: string;
-  stream: "stdout" | "stderr" | null;
+  stream: (typeof commandStreams)[number] | null;
   decoding_lossy: boolean | null;
   truncated: boolean;
 };

@@ -29,6 +29,7 @@ pub(crate) use self::contract::ObserveMode;
 pub(crate) use self::contract::OutputItem;
 pub(crate) use self::contract::SessionRuntimeDelegate;
 pub(crate) use self::contract::ToolKind;
+pub(crate) use self::contract::TerminalState;
 pub(crate) use self::contract::ToolName;
 pub(crate) use self::contract::unavailable_result;
 use self::terminal::CachedCellEvent;

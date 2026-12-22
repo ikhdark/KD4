@@ -927,7 +927,7 @@ impl<'a, K: Ord> CoverIndex<'a, K> {
         max_end[base..base + windows.len()].copy_from_slice(&by_minimum);
         for node in (1..base).rev() {
             let (left, right) = (max_end[node * 2], max_end[node * 2 + 1]);
-            max_end[node] = if end_cmp(&windows[left].1, &windows[right].1).is_lt() {
+            max_end[node] = if end_cmp(windows[left].1.as_ref(), windows[right].1.as_ref()).is_lt() {
                 right
             } else {
                 left
@@ -952,7 +952,7 @@ impl<'a, K: Ord> CoverIndex<'a, K> {
             return false;
         };
         if self.windows[first].0 > target.0
-            || end_cmp(&self.windows[self.max_end[node]].1, &target.1).is_lt()
+            || end_cmp(self.windows[self.max_end[node]].1.as_ref(), target.1.as_ref()).is_lt()
         {
             return false;
         }
@@ -966,7 +966,7 @@ impl<'a, K: Ord> CoverIndex<'a, K> {
 }
 
 /// Unlike a missing minimum, a missing maximum sorts beyond every finite endpoint.
-fn end_cmp<K: Ord>(left: &Option<K>, right: &Option<K>) -> Ordering {
+fn end_cmp<K: Ord>(left: Option<&K>, right: Option<&K>) -> Ordering {
     match (left, right) {
         (Some(left), Some(right)) => left.cmp(right),
         (Some(_), None) => Ordering::Less,

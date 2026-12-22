@@ -69,9 +69,19 @@ struct DeliveryCounters {
     pending_intervals: AtomicU32,
 }
 
+fn update_counter(counter: &AtomicU32, update: impl Fn(u32) -> Option<u32>) {
+    let mut current = counter.load(Ordering::Relaxed);
+    while let Some(next) = update(current) {
+        match counter.compare_exchange_weak(current, next, Ordering::Release, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 fn count(counter: &AtomicU32) {
     // Do not wrap into apparent complete coverage.
-    let _ = counter.fetch_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_add(1));
+    update_counter(counter, |n| n.checked_add(1));
 }
 
 impl DeliveryCounters {
@@ -82,11 +92,9 @@ impl DeliveryCounters {
     fn settle_interval(&self) {
         // Keep a saturated gauge visibly unknown rather than reducing it
         // by an unknown number of increments.
-        let _ = self.pending_intervals.fetch_update(
-            Ordering::Release,
-            Ordering::Relaxed,
-            |n| if n == u32::MAX { None } else { n.checked_sub(1) },
-        );
+        update_counter(&self.pending_intervals, |n| {
+            if n == u32::MAX { None } else { n.checked_sub(1) }
+        });
     }
 
     fn snapshot(&self) -> DeliveryCounts {

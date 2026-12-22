@@ -278,10 +278,7 @@ impl CodexThread {
     ///
     /// This is the required entry point for extensions that want to launch
     /// model-visible work from `ThreadLifecycleContributor::on_thread_idle`.
-    /// Admission requires that no user/client-triggered turn is queued, no
-    /// task is currently active. Active Review tasks are rejected by the
-    /// active-task check because Review turns
-    /// are not steerable.
+    /// Admission requires no queued user/client turn and no active task.
     ///
     /// On rejection, the returned error includes a stable reason and carries
     /// the original `items` unchanged so the caller can decide whether to drop

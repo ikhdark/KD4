@@ -1,19 +1,22 @@
 //! Explicit cutover: only cooperating publishers and home-local recovery sources.
 use std::cell::Cell;
-use std::collections::HashSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-// Per-pass bounds, not a removal quota. If a complete inventory does not fit,
-// defer collection rather than treating an unvisited reference as absent.
+mod inventory;
+mod records;
+
+use inventory::{Inventory, Key, Keys};
+
+// Limit source traversal separately from the partitioned content-addressed pool.
+// If either inventory is incomplete, leave all payloads untouched.
 const MAX_INVENTORY_ENTRIES: usize = 1_000_000;
 const MAX_MARK_DEPTH: usize = 64;
-const MAX_RETAINED_HASHES: usize = 1_000_000;
 const MAX_MARK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_COMPRESSED_MARK_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
@@ -23,8 +26,6 @@ const MAX_CONFIG_REDIRECT_PROBE_BYTES: u64 = 1024 * 1024;
 const FIRST_CAPACITY_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_CAPACITY_RETRY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_DEFERRED_HOMES: usize = 16;
-
-type PayloadHash = [u8; 64];
 
 static CAPACITY_DEFERRALS: Mutex<Vec<CapacityDeferral>> = Mutex::new(Vec::new());
 
@@ -37,7 +38,7 @@ pub fn home_retention_enabled(home: &Path) -> bool {
 
 pub async fn collect_home_payloads(home: &Path) -> io::Result<usize> {
     let home = home.to_path_buf();
-    let Some(home) = tokio::task::spawn_blocking(move || {
+    let Some((home, dir, owner, signal)) = tokio::task::spawn_blocking(move || {
         if !home_retention_enabled(&home) {
             return Ok::<_, io::Error>(None);
         }
@@ -48,7 +49,37 @@ pub async fn collect_home_payloads(home: &Path) -> io::Result<usize> {
         {
             return Ok(None);
         }
-        Ok(Some(home))
+        let dir = home.join(super::PAYLOAD_DIRECTORY);
+        if !dir.try_exists()? {
+            return Ok(None);
+        }
+        direct(&dir)?;
+        let owner = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(".retention.lock"))?;
+        // Reset only while no sweep can be active and before we hold moves:
+        // every signal raised against this pass must reach its first poll.
+        match owner.try_lock_shared() {
+            Ok(()) => (),
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+        let signal = dir.join(super::YIELD_SIGNAL);
+        match fs::remove_file(&signal) {
+            Ok(()) => (),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err),
+        }
+        owner.unlock()?;
+        match owner.try_lock() {
+            Ok(()) => (),
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+        Ok(Some((home, dir, owner, signal)))
     })
     .await
     .map_err(io::Error::other)??
@@ -63,34 +94,15 @@ pub async fn collect_home_payloads(home: &Path) -> io::Result<usize> {
     }
     tokio::task::spawn_blocking(move || {
         let _moves = moves;
-        let dir = home.join(super::PAYLOAD_DIRECTORY);
-        if !dir.try_exists()? {
-            return Ok(0);
-        }
+        let _owner = owner;
         direct(&dir)?;
         // Another pass may have recorded a deferral before we took the owner.
         let previous = capacity_deferral(&home);
         if previous.as_ref().is_some_and(|deferred| Instant::now() < deferred.retry_at) {
             return Ok(0);
         }
-        let owner = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(".retention.lock"))?;
-        let signal = dir.join(".retention-yield");
-        match fs::remove_file(&signal) {
-            Ok(()) => (),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
-            Err(err) => return Err(err),
-        }
-        match owner.try_lock() {
-            Ok(()) => (),
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(0),
-            Err(err) => return Err(err.into()),
-        }
         let mut budget = InventoryBudget::new(signal);
+        budget.check_signal()?;
         let garbage = match inventory_garbage(&home, &dir, &mut budget) {
             Ok(garbage) => {
                 clear_capacity_deferral(&home);
@@ -111,12 +123,7 @@ pub async fn collect_home_payloads(home: &Path) -> io::Result<usize> {
         if !home_retention_enabled(&home) {
             return Ok(0);
         }
-        let mut count = 0;
-        for name in garbage {
-            budget.yield_if_busy()?;
-            fs::remove_file(dir.join(name))?;
-            count += 1;
-        }
+        let count = garbage.sweep(&dir, &budget)?;
         tracing::info!(removed = count, "home payload collection finished");
         Ok(count)
     })
@@ -128,35 +135,10 @@ fn inventory_garbage(
     home: &Path,
     dir: &Path,
     budget: &mut InventoryBudget,
-) -> io::Result<Vec<OsString>> {
-    let retained = mark_home(home, dir, budget)?;
-    let mut garbage = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        budget.visit_entry(dir)?;
-        let name = entry.file_name();
-        let Some((hash, chunk)) = name.to_str().and_then(|s| {
-            s.strip_suffix(".json")
-                .map(|h| (h, false))
-                .or_else(|| s.strip_suffix(".replay-zst").map(|h| (h, true)))
-        }) else {
-            continue;
-        };
-        let Ok(hash) = <&PayloadHash>::try_from(hash.as_bytes()) else {
-            continue;
-        };
-        if hash
-            .iter()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-            && !retained.contains(&(*hash, chunk))
-            && entry.file_type()?.is_file()
-        {
-            direct(&entry.path())?;
-            // Keep just the bounded filename, not a full path per candidate.
-            garbage.push(name);
-        }
-    }
-    Ok(garbage)
+) -> io::Result<Keys> {
+    let mut inventory = Inventory::scan(dir, budget)?;
+    mark_home(home, dir, &mut inventory, budget)?;
+    inventory.finish(dir, budget)
 }
 
 fn direct(path: &Path) -> io::Result<()> {
@@ -169,9 +151,9 @@ fn direct(path: &Path) -> io::Result<()> {
 fn mark_home(
     home: &Path,
     payload_directory: &Path,
+    retained: &mut Inventory,
     budget: &mut InventoryBudget,
-) -> io::Result<HashSet<(PayloadHash, bool)>> {
-    let mut retained = HashSet::new();
+) -> io::Result<()> {
     let sessions = home.join(crate::SESSIONS_SUBDIR);
     let archives = home.join(crate::ARCHIVED_SESSIONS_SUBDIR);
     // Authoritative sources: sessions, archives, loose legacy files (with
@@ -187,17 +169,14 @@ fn mark_home(
         }
         budget.visit_entry(home)?;
         direct(&path)?;
-        if kind.is_file()
-            && (entry.metadata()?.len() >= 64 || is_zstd(&path))
-            && !is_home_database_file(&path, &name)?
-        {
-            mark_file(&path, &mut retained, false, budget)?;
+        if kind.is_file() && !is_home_database_file(&path, &name)? {
+            mark_file(&path, retained, false, budget)?;
         } else if kind.is_dir() && path != payload_directory && path != sessions && path != archives {
             mark_tree(
                 &path,
                 MarkTree::Exports(payload_directory),
                 0,
-                &mut retained,
+                retained,
                 budget,
             )?;
         }
@@ -207,12 +186,12 @@ fn mark_home(
     // not the same as an absent history root.
     for path in [sessions, archives] {
         match fs::symlink_metadata(&path) {
-            Ok(_) => mark_tree(&path, MarkTree::History, 0, &mut retained, budget)?,
+            Ok(_) => mark_tree(&path, MarkTree::History, 0, retained, budget)?,
             Err(err) if err.kind() == io::ErrorKind::NotFound => (),
             Err(err) => return Err(err),
         }
     }
-    Ok(retained)
+    Ok(())
 }
 
 fn is_home_bookkeeping(
@@ -268,13 +247,9 @@ fn is_non_reference_config_redirect(path: &Path, budget: &InventoryBudget) -> io
     .take(MAX_CONFIG_REDIRECT_PROBE_BYTES + 1)
     .read_to_end(&mut bytes)?;
 
-    // Every valid legacy reference recognized by mark_file contains this
-    // literal marker. Do not follow a potential reference or accept a partial
-    // classification of what may be a recovery source.
+    // Redirects are only exempt when neither reader can resolve a reference.
     Ok((bytes.len() as u64) <= MAX_CONFIG_REDIRECT_PROBE_BYTES
-        && !bytes
-            .windows(super::KIND_BYTES.len())
-            .any(|window| window == super::KIND_BYTES))
+        && !bytes.split(|b| *b == b'\n').any(records::possible_reference))
 }
 
 enum HomeDatabase {
@@ -285,8 +260,8 @@ enum HomeDatabase {
 }
 
 fn home_database_kind(name: &str) -> Option<HomeDatabase> {
-    // Versioned state, log and bug-report databases and their SQLite sidecars
-    // are Codex-owned. No generic extension is reserved for loose rollouts.
+    // Only named Codex databases and their SQLite sidecars are reserved.
+    // Generic .sqlite files can still be loose rollouts.
     let (name, kind) = if let Some(name) = name.strip_suffix("-wal") {
         (name, HomeDatabase::Wal)
     } else if let Some(name) = name.strip_suffix("-shm") {
@@ -297,6 +272,9 @@ fn home_database_kind(name: &str) -> Option<HomeDatabase> {
         (name, HomeDatabase::Main)
     };
     let stem = name.strip_suffix(".sqlite")?;
+    if stem == "workspace-ledger-v1" {
+        return Some(kind);
+    }
     ["state_", "logs_", "bugs_"]
         .into_iter()
         .any(|prefix| {
@@ -313,22 +291,47 @@ fn is_home_database_file(path: &Path, name: &OsStr) -> io::Result<bool> {
     };
     // A loose legacy rollout can have an unconventional name, even a database
     // name. Skip regular files only with positive evidence of the binary format.
-    let mut header = [0; 16];
-    let (mut file, _) = codex_file_system::open_regular_file_for_read(path)?;
+    let mut header = [0; 32];
+    let (mut file, metadata) = codex_file_system::open_regular_file_for_read(path)?;
+    let size = metadata.len();
     match file.read_exact(&mut header) {
         Ok(()) => (),
         Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
         Err(err) => return Err(err),
     }
+    // Magic alone can also be a damaged first line preceding intact history.
+    // Ambiguous regular files stay in the scan; redirects fail closed.
+    let page_size = |n: u32| (512..=65536).contains(&n) && n.is_power_of_two();
     Ok(match kind {
-        HomeDatabase::Main => &header == b"SQLite format 3\0",
-        HomeDatabase::Wal => {
-            header.starts_with(&[0x37, 0x7f, 0x06, 0x82])
-                || header.starts_with(&[0x37, 0x7f, 0x06, 0x83])
+        HomeDatabase::Main => {
+            let page = match u16::from_be_bytes([header[16], header[17]]) {
+                1 => 65536,
+                n => u32::from(n),
+            };
+            header.starts_with(b"SQLite format 3\0")
+                && page_size(page)
+                && size.is_multiple_of(u64::from(page))
+                && matches!(header[18], 1 | 2)
+                && matches!(header[19], 1 | 2)
+                && header[21..24] == [64, 32, 32]
         }
-        HomeDatabase::SharedMemory => header.starts_with(&3_007_000_u32.to_ne_bytes()),
+        HomeDatabase::Wal => {
+            let page = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+            (header.starts_with(&[0x37, 0x7f, 0x06, 0x82])
+                || header.starts_with(&[0x37, 0x7f, 0x06, 0x83]))
+                && header[4..8] == 3_007_000_u32.to_be_bytes()
+                && page_size(page)
+        }
+        HomeDatabase::SharedMemory => {
+            header.starts_with(&3_007_000_u32.to_ne_bytes())
+                && size.is_multiple_of(32768)
+                && header[12] == 1
+                && header[13] <= 1
+        }
         HomeDatabase::Journal => {
             header.starts_with(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7])
+                && page_size(u32::from_be_bytes([header[24], header[25], header[26], header[27]]))
+                && size >= 512
         }
     })
 }
@@ -343,7 +346,7 @@ fn mark_tree(
     parent: &Path,
     tree: MarkTree<'_>,
     depth: usize,
-    retained: &mut HashSet<(PayloadHash, bool)>,
+    retained: &mut Inventory,
     budget: &mut InventoryBudget,
 ) -> io::Result<()> {
     if depth >= MAX_MARK_DEPTH {
@@ -364,7 +367,7 @@ fn mark_tree(
                 let m = fs::symlink_metadata(&p)?;
                 if m.is_dir() {
                     mark_tree(&p, tree, depth + 1, retained, budget)?;
-                } else if m.is_file() && (m.len() >= 64 || is_zstd(&p)) {
+                } else if m.is_file() {
                     mark_file(&p, retained, true, budget)?;
                 }
             }
@@ -398,9 +401,10 @@ fn mark_tree(
 enum CapacityLimit {
     Depth,
     Entries,
-    RetainedHashes,
+    PartitionKeys,
     DecodedBytes,
     CompressedBytes,
+    RecordBytes,
 }
 
 #[derive(Debug)]
@@ -414,9 +418,10 @@ impl fmt::Display for InventoryCapacity {
         let reason = match self.limit {
             CapacityLimit::Depth => "mark directory depth limit",
             CapacityLimit::Entries => "directory entry limit",
-            CapacityLimit::RetainedHashes => "retained hash limit",
+            CapacityLimit::PartitionKeys => "payload partition key limit",
             CapacityLimit::DecodedBytes => "decoded mark byte limit",
             CapacityLimit::CompressedBytes => "compressed mark byte limit",
+            CapacityLimit::RecordBytes => "rollout record byte limit",
         };
         write!(
             f,
@@ -502,18 +507,24 @@ impl InventoryBudget {
         }
     }
 
-    fn yield_if_busy(&self) -> io::Result<()> {
-        if self.last_poll.get().elapsed() >= Duration::from_millis(50) {
-            self.last_poll.set(Instant::now());
-            if self.yield_signal.try_exists()? {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "foreground payload publication waiting",
-                ));
-            }
+    fn check_signal(&self) -> io::Result<()> {
+        if self.yield_signal.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "foreground rollout operation waiting",
+            ));
         }
         Ok(())
     }
+
+    fn yield_if_busy(&self) -> io::Result<()> {
+        if self.last_poll.get().elapsed() >= Duration::from_millis(50) {
+            self.last_poll.set(Instant::now());
+            self.check_signal()?;
+        }
+        Ok(())
+    }
+
 
     fn visit_entry(&mut self, parent: &Path) -> io::Result<()> {
         self.yield_if_busy()?;
@@ -557,12 +568,17 @@ fn is_zstd(path: &Path) -> bool {
 
 fn mark_file(
     path: &Path,
-    retained: &mut HashSet<(PayloadHash, bool)>,
+    retained: &mut Inventory,
     history: bool,
     budget: &InventoryBudget,
 ) -> io::Result<()> {
-    let (file, _) = codex_file_system::open_regular_file_for_read(path)?;
-    let input: Box<dyn Read> = if is_zstd(path) {
+    let (mut file, metadata) = codex_file_system::open_regular_file_for_read(path)?;
+    let compressed = is_zstd(path);
+    // NTFS directory enumeration can lag a write through another hard link.
+    if !compressed && metadata.len() < 64 {
+        return Ok(());
+    }
+    let input: Box<dyn Read> = if compressed && !records::plain_alternate(path, &mut file, budget)? {
         // Limit encoded input too: a decoder can consume many bytes without
         // producing output (for example when it skips frames).
         Box::new(zstd::stream::read::Decoder::new(MarkReader {
@@ -575,7 +591,7 @@ fn mark_file(
     } else {
         Box::new(file)
     };
-    let mut reader = BufReader::with_capacity(
+    let reader = BufReader::with_capacity(
         128 * 1024,
         MarkReader {
             inner: input,
@@ -585,63 +601,5 @@ fn mark_file(
             path,
         },
     );
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let n = (&mut reader)
-            .take(super::INLINE_BYTES as u64 + 2)
-            .read_until(b'\n', &mut line)?;
-        if n == 0 {
-            break;
-        }
-        if n >= super::INLINE_BYTES + 2 {
-            if line.last() != Some(&b'\n') {
-                reader.skip_until(b'\n')?;
-            }
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&line) else {
-            continue;
-        };
-        let text = text.trim_end_matches(['\r', '\n']);
-        if !super::may_be_reference(text) {
-            continue;
-        }
-        // A non-JSON line mentioning the tag is not a readable reference.
-        let Ok(record) = serde_json::from_str::<serde_json::Value>(text) else {
-            if history || path.extension().is_some_and(|s| s == "jsonl" || s == "zst") {
-                return Err(io::Error::other(
-                    "ambiguous payload reference; sweep skipped",
-                ));
-            }
-            // Other root siblings can still be non-rollout files. Only
-            // independently decodable records can be loose rollout references.
-            continue;
-        };
-        if record["type"] == super::KIND {
-            let mut hash = record["payload"]["sha256"]
-                .as_str()
-                .and_then(|s| PayloadHash::try_from(s.as_bytes()).ok())
-                .filter(|hash| hash.iter().all(u8::is_ascii_hexdigit))
-                .ok_or_else(|| io::Error::other("invalid payload reference; sweep skipped"))?;
-            hash.make_ascii_lowercase();
-            if retained.len() >= MAX_RETAINED_HASHES && !retained.contains(&(hash, false)) {
-                return Err(capacity_error(CapacityLimit::RetainedHashes, path));
-            }
-            retained.insert((hash, false));
-            if let Some(blocks) = super::replay_chunks::manifest(&record["payload"])? {
-                for (digest, _, _) in blocks {
-                    let key = (
-                        PayloadHash::try_from(digest.as_bytes()).map_err(io::Error::other)?,
-                        true,
-                    );
-                    if retained.len() >= MAX_RETAINED_HASHES && !retained.contains(&key) {
-                        return Err(capacity_error(CapacityLimit::RetainedHashes, path));
-                    }
-                    retained.insert(key);
-                }
-            }
-        }
-    }
-    Ok(())
+    records::mark(reader, path, retained, history)
 }

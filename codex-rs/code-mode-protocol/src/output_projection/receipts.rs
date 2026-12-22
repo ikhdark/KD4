@@ -152,10 +152,9 @@ pub(super) fn delegation_inventory(projected: &mut Map<String, Value>) {
 /// A complete merged display does not by itself identify its nonempty pipes.
 /// Name them without implying any particular ordering of interleaved bytes.
 pub(super) fn pipe_origin(raw: &Value, printed: &mut Map<String, Value>) {
-    if raw["execution_state"] == "exited"
+    if super::commands::exited_without_handle(raw)
         && raw["exit_code"].is_number()
         && raw["process_exited"] == true
-        && raw["session_id"].is_null()
         && raw["output_drained"] == true
         && raw["output_complete"] == true
         && raw["output_reduced"] == false

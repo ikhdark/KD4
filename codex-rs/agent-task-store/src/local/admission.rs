@@ -188,7 +188,7 @@ impl LocalAgentTaskStore {
             "INSERT INTO workspace_actors (
                 workspace_id, actor_id, root_session_id, kind, assignment_id, attempt_id,
                 state, last_progress_at, lease_expires_at
-             ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&repository.workspace_id)
         .bind(format!("attempt:{}", attempt.attempt_id))
@@ -196,6 +196,7 @@ impl LocalAgentTaskStore {
         .bind(encode(&crate::WorkspaceActorKind::Typed)?)
         .bind(assignment.assignment_id.to_string())
         .bind(attempt.attempt_id.to_string())
+        .bind(WorkspaceActorState::Active.as_str())
         .bind(encode(&attempt.created_at)?)
         .bind(encode(
             &(attempt.created_at

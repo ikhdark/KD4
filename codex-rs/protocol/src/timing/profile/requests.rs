@@ -53,8 +53,6 @@ pub struct TurnTimingRequestTokenCategories {
     #[serde(default)]
     pub repository_context: u64,
     #[serde(default)]
-    pub skills: u64,
-    #[serde(default)]
     pub other_injected_context: u64,
     /// Sum of the mutually exclusive category estimates above.
     #[serde(default)]
@@ -104,7 +102,8 @@ pub struct TurnTimingRequestTokenCategories {
     pub history_first_divergent_index: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS, strum_macros::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
 #[ts(rename_all = "snake_case", export_to = "v2/")]
 pub enum TurnTimingRequestDiagnosticsStatus {
@@ -112,6 +111,12 @@ pub enum TurnTimingRequestDiagnosticsStatus {
     Pending,
     Complete,
     Unavailable,
+}
+
+impl TurnTimingRequestDiagnosticsStatus {
+    pub fn as_str(self) -> &'static str {
+        self.into()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]

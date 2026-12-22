@@ -85,8 +85,7 @@ pub(super) async fn finish_opened_remote_project(
     .await
     .ok_or_else(|| CodexErr::Fatal("Could not display the opened project".into()))?;
     sess.record_conversation_items(turn_context, &[message]).await?;
-    sess.emit_turn_item_started(turn_context, &item).await;
-    crate::stream_events_utils::emit_finalized_assistant_text_replay(sess, turn_context, &item).await;
+    crate::stream_events_utils::emit_synthetic_item_start(sess, turn_context, &item).await;
     sess.emit_turn_item_completed(turn_context, item).await;
     Ok(TurnTaskResult {
         last_agent_message: Some(text),

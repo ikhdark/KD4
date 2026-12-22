@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 const MAX_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
 const INLINE_RECEIPT_INTEGRITY: &str = "receipt_sha256";
 const INLINE_RECEIPT_SEAL_BYTES: usize = 1 + 2 + INLINE_RECEIPT_INTEGRITY.len() + 1 + 2 + 64;
+const TERMINAL_INTEGRITY: &str = "sha256-v1";
+const NATIVE_RECEIPT_BOUNDARY: &str = "native_patch_settlement";
 const RECEIPT_STORAGE: &str = "owned-sha256-v1";
 // Disjoint from the process-scoped "<approval UUID>:<runtime>" owner IDs.
 const LOCAL_RECEIPT_OWNER: &str = "local-filesystem-v1";
@@ -72,7 +74,7 @@ impl NativeCheckpoint {
             receipt = receipt.with_failure(failure);
         }
         let mut receipt = receipt.structured_result();
-        receipt["receipt_boundary"] = json!("native_patch_settlement");
+        receipt["receipt_boundary"] = json!(NATIVE_RECEIPT_BOUNDARY);
         let this = self.clone();
         tokio::task::spawn_blocking(move || this.store(&receipt)).await
             .map_err(|error| unknown(format!("Native patch checkpoint owner failed: {error}")))?
@@ -188,7 +190,7 @@ pub(in crate::tools::handlers) fn begin(
             let checkpoint_seal_key = native_receipt_key(&key, &digest);
             let reservation = json!({
                 "version":3, "operation_id":id, "binding_sha256":digest,
-                "terminal_integrity":"sha256-v1",
+                "terminal_integrity":TERMINAL_INTEGRITY,
             });
             let mut bytes = serde_json::to_vec(&reservation).map_err(|e| unknown(e.to_string()))?;
             bytes.push(b'\n');
@@ -248,7 +250,7 @@ pub(in crate::tools::handlers) fn begin(
         .as_object_mut()
         .and_then(|value| value.remove("terminal_integrity"))
         .as_ref()
-        != Some(&json!("sha256-v1"))
+        != Some(&json!(TERMINAL_INTEGRITY))
     {
         return Err(receipt_identity_error());
     }
@@ -278,7 +280,7 @@ pub(in crate::tools::handlers) fn begin(
                 verify_inline_receipt(&mut receipt, &bytes, &native_receipt_key(&key, digest))?;
                 if receipt["operation_id"] != id
                     || !receipt["success"].is_boolean()
-                    || receipt["receipt_boundary"] != "native_patch_settlement"
+                    || receipt["receipt_boundary"] != NATIVE_RECEIPT_BOUNDARY
                 {
                     return Err(receipt_identity_error());
                 }

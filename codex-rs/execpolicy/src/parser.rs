@@ -3,7 +3,6 @@ mod examples;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use multimap::MultiMap;
 use starlark::any::ProvidesStaticType;
-use starlark::codemap::FileSpan;
 use starlark::environment::Globals;
 use starlark::environment::GlobalsBuilder;
 use starlark::environment::Module;
@@ -29,8 +28,6 @@ use crate::decision::Decision;
 use crate::error::Error;
 use crate::error::ErrorLocation;
 use crate::error::Result;
-use crate::error::TextPosition;
-use crate::error::TextRange;
 use crate::executable_name::executable_lookup_key;
 use crate::executable_name::executable_path_lookup_key;
 use crate::rule::NetworkRule;
@@ -331,23 +328,6 @@ fn parse_network_rule_decision(raw: &str) -> Result<Decision> {
     }
 }
 
-fn error_location_from_file_span(span: FileSpan) -> ErrorLocation {
-    let resolved = span.resolve_span();
-    ErrorLocation {
-        path: span.filename().to_string(),
-        range: TextRange {
-            start: TextPosition {
-                line: resolved.begin.line + 1,
-                column: resolved.begin.column + 1,
-            },
-            end: TextPosition {
-                line: resolved.end.line + 1,
-                column: resolved.end.column + 1,
-            },
-        },
-    }
-}
-
 fn attach_validation_location(error: Error, location: Option<ErrorLocation>) -> Error {
     match location {
         Some(location) => error.with_location(location),
@@ -402,7 +382,7 @@ fn policy_builtins(builder: &mut GlobalsBuilder) {
         let has_examples = !matches.is_empty() || !not_matches.is_empty();
         let location = if has_examples {
             eval.call_stack_top_location()
-                .map(error_location_from_file_span)
+                .map(|span| ErrorLocation::from_file_span(&span))
         } else {
             None
         };
@@ -480,13 +460,7 @@ fn policy_builtins(builder: &mut GlobalsBuilder) {
                 ))
             })?;
             let path = parse_literal_absolute_path(raw)?;
-            let Some(path_name) = executable_path_lookup_key(path.as_path()) else {
-                return Err(Error::InvalidRule(format!(
-                    "host_executable path `{raw}` must have basename `{name}`"
-                ))
-                .into());
-            };
-            if path_name != name_key {
+            if executable_path_lookup_key(path.as_path()).as_ref() != Some(&name_key) {
                 return Err(Error::InvalidRule(format!(
                     "host_executable path `{raw}` must have basename `{name}`"
                 ))

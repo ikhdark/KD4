@@ -13,6 +13,7 @@ use super::SamplingRequestSignalCollector;
 use super::SamplingToolOutcomeKind;
 use super::StructuredActionClass;
 use super::TurnExecutionControl;
+use super::tool_outcomes::CoverageSource;
 use super::value_evidence_identity;
 
 mod repeated_cycle;
@@ -556,10 +557,7 @@ impl TurnExecutionControl {
         artifact_id: Option<&str>,
         _mutation_revision: u64,
     ) -> Option<SourceDelivery> {
-        let source = evidence["source"].as_str()?;
-        if !matches!(source, "read_file" | "artifact") {
-            return None;
-        }
+        let source = CoverageSource::from_evidence(evidence)?;
         let identity = evidence.get("identity")?;
         let sha256 = identity["sha256"].as_str()?;
         let scope = evidence.get("scope")?;
@@ -577,7 +575,7 @@ impl TurnExecutionControl {
             })
             .collect::<Option<Vec<_>>>()?;
         let values = identity["values"].as_array()?;
-        let key = value_evidence_identity(&serde_json::json!([source, scope, sha256]))?;
+        let key = value_evidence_identity(&serde_json::json!([source.as_str(), scope, sha256]))?;
         let mut delivered = DeliveredSourceCoverage {
             query_proofs: values.iter().filter_map(value_evidence_identity).collect(),
             ..DeliveredSourceCoverage::default()
@@ -590,7 +588,7 @@ impl TurnExecutionControl {
         let mut current = previous.unwrap_or_default();
         let before_generation = current.generation;
         let mut fingerprint_changed = false;
-        if source == "artifact"
+        if source == CoverageSource::Artifact
             && let Some(sources) = self.artifact_source_coverage.get_mut(&key)
         {
             for (source, imported) in sources {
@@ -609,11 +607,11 @@ impl TurnExecutionControl {
         let novel = current.merge(&delivered);
         current_changed |= novel;
         fingerprint_changed |= current_changed && !self.artifact_source_coverage.contains_key(&key);
-        if source == "read_file"
+        if source == CoverageSource::ReadFile
             && let Some(id) = artifact_id
         {
             let artifact_key =
-                value_evidence_identity(&serde_json::json!(["artifact", id, sha256]))?;
+                value_evidence_identity(&serde_json::json!([CoverageSource::Artifact.as_str(), id, sha256]))?;
             // An existing standalone artifact ceases to be fingerprinted when
             // it becomes an alias for the first time.
             fingerprint_changed |= self.delivered_coverage.contains_key(&artifact_key)

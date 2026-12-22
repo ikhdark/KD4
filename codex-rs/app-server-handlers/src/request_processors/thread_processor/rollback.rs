@@ -55,6 +55,7 @@ impl ThreadRequestProcessor {
         let ThreadRollbackParams {
             thread_id,
             num_turns,
+            expected_turn_id,
         } = params;
 
         if num_turns == 0 {
@@ -80,7 +81,10 @@ impl ThreadRequestProcessor {
             &self.outgoing,
             request_id,
             thread.as_ref(),
-            Op::ThreadRollback { num_turns },
+            Op::ThreadRollback {
+                num_turns,
+                expected_turn_id,
+            },
         )
         .await
         .map_err(|err| internal_error(format!("failed to start rollback: {err}")))?;

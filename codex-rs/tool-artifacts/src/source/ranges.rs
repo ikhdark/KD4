@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::structure::FileSelector;
-use crate::ToolOutputSelector;
+use crate::{ToolOutputSelector, ToolOutputSelectorStatus};
 use codex_tools::FunctionCallError;
 use tokio_util::sync::CancellationToken;
 
@@ -31,13 +31,17 @@ pub enum ByteEncoding {
     Base64,
 }
 
+impl ByteEncoding {
+    pub const ALL: [Self; 2] = [Self::Hex, Self::Base64];
+}
+
 pub fn binary_recovery(
     path: &PathUri,
     start: u64,
     end: u64,
     revision: Option<&str>,
 ) -> serde_json::Value {
-    json!(["hex", "base64"].map(|encoding| {
+    json!(ByteEncoding::ALL.map(|encoding| {
         let mut arguments = json!({
             "path":path.inferred_native_path_string(),
             "encoding":encoding,
@@ -172,8 +176,8 @@ pub async fn read_ranges(
     let revision = reader.revision;
     let mut output = json!({
         "path":path.inferred_native_path_string(), "canonical_uri":path.to_string(),
-        "environment_id":environment_id, "read_mode":"byte_ranges",
-        "selector_coordinate_space":"source_bytes",
+        "environment_id":environment_id, "read_mode":super::ReadMode::ByteRanges,
+        "selector_coordinate_space":super::encoding::SelectorCoordinateSpace::SourceBytes,
         "file_revision":revision, "file_bytes":file_bytes,
         "retained_bytes":0, "retained_artifact_complete":false,
         "results":results,
@@ -264,7 +268,7 @@ fn range_row(
     let mut row = json!({
         "selector":{"kind":"bytes", "start":start, "end":end},
         "selector_index":selector_index,
-        "status":"ok",
+        "status":ToolOutputSelectorStatus::Ok,
     });
     let mut len = bytes.len();
     match encoding {
@@ -329,7 +333,7 @@ fn update_range_coverage(
     let complete = pending.is_empty();
     output["complete"] = json!(complete);
     output["delivered_selection_complete"] = json!(complete);
-    output["selection_status"] = json!(if complete { "complete" } else { "partial" });
+    output["selection_status"] = json!(crate::selector::selection_status_from_outcomes(complete, true, complete));
     output["file_complete"] = json!(file_complete);
     if !complete {
         let mut arguments = json!({

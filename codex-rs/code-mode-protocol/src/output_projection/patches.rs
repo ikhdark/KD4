@@ -2,13 +2,12 @@ use serde_json::Value;
 
 use super::compact_failed_action_echoes;
 use super::omit_first_attempt_history;
+use crate::PatchChangeKind;
 
 const VERIFICATION_PREFIX: &str = "apply_patch verification failed: ";
 
 fn refused_without_effects(raw: &Value) -> bool {
-    raw["success"] == false
-        && raw["tool_failure"]["execution_state"] == "not_started"
-        && raw["tool_failure"]["effects"] == "none"
+    raw["success"] == false && super::failure_without_effects(raw)
 }
 
 /// No-op refusals can repeat the complete before image for each unapplied
@@ -167,16 +166,16 @@ fn generic_patch_summary(text: &str, changes: &[Value]) -> bool {
     };
     lines.len() == changes.len()
         && lines.iter().zip(changes).all(|(line, change)| {
-            let (prefix, Some(path)) = (
-                match change["kind"].as_str() {
-                    Some("add") => "A ",
-                    Some("delete") => "D ",
-                    Some("update") => "M ",
-                    _ => return false,
-                },
+            let (Some(kind), Some(path)) = (
+                change["kind"].as_str().and_then(PatchChangeKind::from_wire),
                 change["path"].as_str(),
             ) else {
                 return false;
+            };
+            let prefix = match kind {
+                PatchChangeKind::Add => "A ",
+                PatchChangeKind::Delete => "D ",
+                PatchChangeKind::Update => "M ",
             };
             let Some(written) = line.strip_prefix(prefix) else {
                 return false;
@@ -184,7 +183,7 @@ fn generic_patch_summary(text: &str, changes: &[Value]) -> bool {
             match change.get("move_path").filter(|v| !v.is_null()) {
                 None => names_resolved_path(written, path),
                 Some(destination) => {
-                    prefix == "M "
+                    kind == PatchChangeKind::Update
                         && destination.as_str().is_some_and(|destination| {
                             written.split_once(" -> ").is_some_and(|(from, to)| {
                                 names_resolved_path(from, path)

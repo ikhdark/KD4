@@ -110,6 +110,7 @@ enum HttpVersionPref {
     All,
 }
 
+#[cfg_attr(not(any(feature = "gzip", feature = "brotli", feature = "zstd", feature = "deflate")), derive(Default))]
 #[derive(Clone, Copy, Debug)]
 struct Accepts {
     #[cfg(feature = "gzip")]
@@ -122,6 +123,7 @@ struct Accepts {
     deflate: bool,
 }
 
+#[cfg(any(feature = "gzip", feature = "brotli", feature = "zstd", feature = "deflate"))]
 impl Default for Accepts {
     fn default() -> Accepts {
         Accepts {
@@ -937,8 +939,7 @@ impl ClientBuilder {
 
                     // Allow user to have installed a runtime default.
                     // If not, we ship with _our_ recommended default.
-                    let provider = rustls::crypto::CryptoProvider::get_default()
-                        .map(|arc| arc.clone())
+                    let provider = rustls::crypto::CryptoProvider::get_default().cloned()
                         .unwrap_or_else(default_rustls_crypto_provider);
 
                     // Build TLS config
@@ -1251,7 +1252,7 @@ impl ClientBuilder {
         let redirect_policy_desc = if config.redirect_policy.is_default() {
             None
         } else {
-            Some(format!("{:?}", &config.redirect_policy))
+            Some(format!("{:?}", config.redirect_policy))
         };
 
         let hyper_client = builder.build(connector_builder.build(config.connector_layers));
@@ -3110,7 +3111,7 @@ impl Config {
 
         #[cfg(feature = "cookies")]
         {
-            if let Some(_) = self.cookie_store {
+            if self.cookie_store.is_some() {
                 f.field("cookie_store", &true);
             }
         }
@@ -3298,7 +3299,7 @@ impl ClientRef {
 
         #[cfg(feature = "cookies")]
         {
-            if let Some(_) = self.cookie_store {
+            if self.cookie_store.is_some() {
                 f.field("cookie_store", &true);
             }
         }

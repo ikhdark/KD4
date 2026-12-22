@@ -229,7 +229,7 @@ fn normalized_source_path(path: &Path) -> String {
 /// Overlap-comparison key for an affected path. Windows file systems are
 /// case-insensitive by default, so keys fold case there even though the
 /// persisted locator preserves it.
-fn source_path_key(path: &Path) -> String {
+pub fn source_path_key(path: &Path) -> String {
     normalized_source_path_with_case_sensitivity(path, cfg!(not(windows)))
 }
 

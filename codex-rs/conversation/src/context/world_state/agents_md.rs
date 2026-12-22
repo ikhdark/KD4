@@ -1,6 +1,7 @@
 mod updates;
 
 use updates::DIFF_DEADLINE;
+use updates::FallbackReason;
 use updates::FullBodyFallback;
 use updates::UPDATE_OPEN;
 use updates::parse_update;
@@ -403,10 +404,10 @@ impl AgentsMdState {
                         Err(fallback) => Some(fallback),
                     }
                 }
-                None => Some(FullBodyFallback::before_diff("retained_context_unavailable")),
+                None => Some(FullBodyFallback::before_diff(FallbackReason::RetainedContextUnavailable)),
             },
             // No accepted snapshot, or retained history could not certify it.
-            PreviousSectionState::Unknown => Some(FullBodyFallback::before_diff("previous_unknown")),
+            PreviousSectionState::Unknown => Some(FullBodyFallback::before_diff(FallbackReason::PreviousUnknown)),
             PreviousSectionState::Absent => None,
         };
 
@@ -420,7 +421,7 @@ impl AgentsMdState {
                 if let Some(fallback) = full_body_fallback {
                     tracing::debug!(target: "codex_core::context::world_state",
                         section_id = <Self as WorldStateSection>::ID,
-                        reason = fallback.reason,
+                        reason = fallback.reason.as_str(),
                         diff_computed = fallback.diff_elapsed.is_some(),
                         diff_elapsed_ms = fallback.diff_elapsed.map_or(0, |elapsed| {
                             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)

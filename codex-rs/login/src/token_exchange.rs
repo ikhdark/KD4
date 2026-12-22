@@ -8,6 +8,8 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
+use crate::auth::error::nested_error_code;
+use crate::auth::error::oauth_error_category;
 use crate::auth_body::OAUTH_ERROR_BODY_LIMIT;
 use crate::auth_body::OAUTH_TOKEN_BODY_LIMIT;
 use crate::auth_body::bounded_auth_response;
@@ -255,23 +257,6 @@ async fn exchange_code_for_tokens_unbounded(
     Ok(tokens)
 }
 
-pub(crate) fn oauth_error_category(code: Option<&str>) -> &'static str {
-    match code {
-        None => "missing",
-        Some("access_denied") => "access_denied",
-        Some("invalid_client") => "invalid_client",
-        Some("invalid_grant") => "invalid_grant",
-        Some("invalid_request") => "invalid_request",
-        Some("invalid_scope") => "invalid_scope",
-        Some("server_error") => "server_error",
-        Some("temporarily_unavailable") => "temporarily_unavailable",
-        Some("unauthorized_client") => "unauthorized_client",
-        Some("unsupported_grant_type") => "unsupported_grant_type",
-        Some("unsupported_response_type") => "unsupported_response_type",
-        Some(_) => "other",
-    }
-}
-
 /// Extracts caller-visible detail. Never log these server-supplied strings verbatim.
 fn parse_token_endpoint_error(body: &str) -> TokenEndpointErrorDetail {
     let trimmed = body.trim();
@@ -285,19 +270,9 @@ fn parse_token_endpoint_error(body: &str) -> TokenEndpointErrorDetail {
 
     let parsed = serde_json::from_str::<JsonValue>(trimmed).ok();
     if let Some(json) = parsed {
-        let error_code = json
-            .get("error")
-            .and_then(JsonValue::as_str)
-            .filter(|error_code| !error_code.trim().is_empty())
-            .map(ToString::to_string)
-            .or_else(|| {
-                json.get("error")
-                    .and_then(JsonValue::as_object)
-                    .and_then(|error_obj| error_obj.get("code"))
-                    .and_then(JsonValue::as_str)
-                    .filter(|code| !code.trim().is_empty())
-                    .map(ToString::to_string)
-            });
+        let error_code = nested_error_code(&json)
+            .filter(|code| !code.trim().is_empty())
+            .map(str::to_owned);
         if let Some(description) = json.get("error_description").and_then(JsonValue::as_str)
             && !description.trim().is_empty()
         {

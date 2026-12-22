@@ -90,6 +90,23 @@ pub struct Cli {
 }
 
 impl Cli {
+    /// Don't silently send a retired command as a paid prompt. An explicit
+    /// delimiter still lets callers use the word as ordinary prompt text.
+    pub fn validate_command(
+        matches: &clap::ArgMatches,
+        args: &[std::ffi::OsString],
+    ) -> Result<(), clap::Error> {
+        let literal_prompt = matches.subcommand().is_none()
+            && args.windows(2).any(|pair| pair[0] == "--" && pair[1] == "review");
+        if !literal_prompt && matches.get_one::<String>("prompt").is_some_and(|s| s == "review") {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::InvalidSubcommand,
+                "The review command was removed. Use `-- review` to send it as a prompt.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Normalize this command level before merging any ancestor image options.
     pub fn apply_cli_image_order(&mut self, matches: &clap::ArgMatches) {
         SharedCliOptions::merge_image_paths_in_arg_order(
@@ -185,10 +202,6 @@ pub enum Command {
         #[arg(value_name = "PROMPT", value_hint = clap::ValueHint::Other)]
         prompt: Option<String>,
     },
-
-    /// Unavailable: review is not supported by the exec app-server protocol.
-    #[command(hide = true)]
-    Review(ReviewArgs),
 }
 
 #[derive(Args, Debug)]
@@ -290,41 +303,6 @@ impl FromArgMatches for ResumeArgs {
         *self = Self::from_arg_matches(matches)?;
         Ok(())
     }
-}
-
-#[derive(Args, Debug)]
-pub struct ReviewArgs {
-    /// Review staged, unstaged, and untracked changes.
-    #[arg(
-        long = "uncommitted",
-        default_value_t = false,
-        conflicts_with_all = ["base", "commit", "prompt"]
-    )]
-    pub uncommitted: bool,
-
-    /// Review changes against the given base branch.
-    #[arg(
-        long = "base",
-        value_name = "BRANCH",
-        conflicts_with_all = ["uncommitted", "commit", "prompt"]
-    )]
-    pub base: Option<String>,
-
-    /// Review the changes introduced by a commit.
-    #[arg(
-        long = "commit",
-        value_name = "SHA",
-        conflicts_with_all = ["uncommitted", "base", "prompt"]
-    )]
-    pub commit: Option<String>,
-
-    /// Optional commit title to display in the review summary.
-    #[arg(long = "title", value_name = "TITLE", requires = "commit")]
-    pub commit_title: Option<String>,
-
-    /// Custom review instructions. If `-` is used, read from stdin.
-    #[arg(value_name = "PROMPT", value_hint = clap::ValueHint::Other)]
-    pub prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]

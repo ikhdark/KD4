@@ -3,13 +3,10 @@ use codex_protocol::protocol::EventMsg;
 
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::AgentTask;
+use codex_agent_task_store::delivery_recovery_turn;
+pub(crate) use codex_agent_task_store::parent_delivery_origin;
 
 pub(crate) const NO_COMPLETION_DIAGNOSTICS: &str = "Host terminal boundary: no completion diagnostics recorded; this is not verification evidence.";
-
-/// Delivery failures are not a newer execution terminal, including old retention keys.
-fn is_delivery_recovery_origin(origin: &str) -> bool {
-    origin.ends_with(":parent-delivery") || origin.ends_with(":result-retention")
-}
 
 /// Derive the next agent status from a single emitted event.
 /// Returns `None` when the event does not affect status tracking.
@@ -141,18 +138,14 @@ pub(crate) fn completion_diagnostics_from_task(task: &AgentTask) -> Option<Strin
             )
         });
     };
-    let delivery_origin = format!("{}:parent-delivery", terminal.call_id.as_deref()?);
-    let legacy_retention_origin = format!("{}:result-retention", terminal.call_id.as_deref()?);
+    let turn_id = terminal.call_id.as_deref()?;
     let mut summaries = Vec::new();
     if terminal.summary != NO_COMPLETION_DIAGNOSTICS {
         summaries.push(terminal.summary.as_str());
     }
     if let Some(delivery) = current_host_completions(task)
         .rev()
-        .find(|observation| {
-            observation.call_id.as_deref() == Some(delivery_origin.as_str())
-                || observation.call_id.as_deref() == Some(legacy_retention_origin.as_str())
-        })
+        .find(|observation| observation.call_id.as_deref().and_then(delivery_recovery_turn) == Some(turn_id))
     {
         summaries.push(&delivery.summary);
     }
@@ -206,7 +199,7 @@ fn terminal_host_observation(task: &AgentTask) -> Option<&codex_agent_task_store
         observation
             .call_id
             .as_deref()
-            .is_some_and(|origin| !is_delivery_recovery_origin(origin))
+            .is_some_and(|origin| delivery_recovery_turn(origin).is_none())
     })
 }
 
@@ -240,40 +233,23 @@ fn agent_status_from_task_inner(
     // Keep the already-produced report instead of making the parent wake a sealed
     // worker to reconstruct it. The attempt check above still excludes stale text,
     // and neither this prose nor a pending gate is promoted into verification.
-    let reported_message = match (receipt.status, observed_status) {
-        (
-            AgentStatusClaim::Completed,
-            Some(
-                AgentStatus::Completed(Some(message))
-                | AgentStatus::CompletedWithSurface {
-                    last_agent_message: Some(message),
-                    ..
-                },
-            ),
-        ) => without_host_observation(message, host_observation),
-        _ => receipt_summary,
-    };
     match receipt.status {
-        AgentStatusClaim::Completed
-            if matches!(
-                observed_status,
-                Some(AgentStatus::CompletedWithSurface { .. })
-            ) =>
-        {
-            let mut status = observed_status.cloned();
-            if let Some(AgentStatus::CompletedWithSurface {
-                last_agent_message: Some(message),
-                ..
-            }) = status.as_mut()
-            {
-                *message = without_host_observation(message.as_str(), host_observation).to_string();
-            }
-            status.map(|status| (status, None))
+        AgentStatusClaim::Completed => {
+            let status = match observed_status {
+                Some(AgentStatus::CompletedWithSurface { last_agent_message, surfaced_result }) => {
+                    AgentStatus::CompletedWithSurface {
+                        last_agent_message: last_agent_message.as_deref()
+                            .map(|message| without_host_observation(message, host_observation).to_string()),
+                        surfaced_result: surfaced_result.clone(),
+                    }
+                }
+                Some(AgentStatus::Completed(Some(message))) => AgentStatus::Completed(Some(
+                    without_host_observation(message, host_observation).to_string(),
+                )),
+                _ => AgentStatus::Completed(Some(receipt_summary.to_string())),
+            };
+            Some((status, None))
         }
-        AgentStatusClaim::Completed => Some((
-            AgentStatus::Completed(Some(reported_message.to_string())),
-            None,
-        )),
         AgentStatusClaim::NeedsMain => Some((
             receipt_error_status(receipt, receipt_summary),
             Some(AgentHandoff::NeedsMain),
@@ -288,32 +264,38 @@ fn agent_status_from_task_inner(
     }
 }
 
+pub(super) fn append_receipt_list<'a>(
+    text: &mut String,
+    heading: &str,
+    items: impl ExactSizeIterator<Item = &'a str>,
+) {
+    const DISPLAYED: usize = 8;
+    let count = items.len();
+    if count == 0 {
+        return;
+    }
+    text.push_str(heading);
+    text.push_str(&items.take(DISPLAYED).collect::<Vec<_>>().join("; "));
+    if count > DISPLAYED {
+        text.push_str(&format!("; and {} more", count - DISPLAYED));
+    }
+}
+
+pub(super) fn append_receipt_next_action(text: &mut String, next: Option<&str>) {
+    if let Some(next) = next.map(str::trim).filter(|next| !next.is_empty()) {
+        text.push_str("\nNext action: ");
+        text.push_str(next);
+    }
+}
+
 fn receipt_error_status(
     receipt: &codex_agent_task_store::AgentReceipt,
     summary: &str,
 ) -> AgentStatus {
-    let status = match receipt.status {
-        AgentStatusClaim::Completed => "completed",
-        AgentStatusClaim::NeedsMain => "needs_main",
-        AgentStatusClaim::Blocked => "blocked",
-        AgentStatusClaim::Failed => "failed",
-        AgentStatusClaim::Violated => "violated",
-        AgentStatusClaim::Abandoned => "abandoned",
-    };
+    let status = receipt.status.as_str();
     let mut message = format!("durable typed receipt status: {status}: {summary}");
-    if !receipt.blockers.is_empty() {
-        const DISPLAYED_BLOCKERS: usize = 8;
-        message.push_str("\nBlockers: ");
-        message.push_str(&receipt.blockers.iter().take(DISPLAYED_BLOCKERS).map(String::as_str)
-            .collect::<Vec<_>>().join("; "));
-        if receipt.blockers.len() > DISPLAYED_BLOCKERS {
-            message.push_str(&format!("; and {} more", receipt.blockers.len() - DISPLAYED_BLOCKERS));
-        }
-    }
-    if let Some(next_action) = receipt.next_action.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
-        message.push_str("\nNext action: ");
-        message.push_str(next_action);
-    }
+    append_receipt_list(&mut message, "\nBlockers: ", receipt.blockers.iter().map(String::as_str));
+    append_receipt_next_action(&mut message, receipt.next_action.as_deref());
     AgentStatus::Errored(message)
 }
 

@@ -421,7 +421,10 @@ impl WorldState {
     }
 
     pub fn add_section<S: WorldStateSection>(&mut self, section: S) {
-        let id = S::ID;
+        self.add_unique_section(S::ID, section);
+    }
+
+    fn add_unique_section(&mut self, id: &'static str, section: impl ErasedWorldStateSection + 'static) {
         assert!(
             !self.sections.contains_key(id),
             "duplicate world-state section ID: {id}"
@@ -725,7 +728,7 @@ fn resolve_previous<'a, T>(
         SectionHistory::Retained { snapshot, items } => (snapshot, items),
     };
     let Some(snapshot) = snapshot else {
-        let previous = if has_legacy_fragment(items, section) {
+        let previous = if message_texts(items).any(|(role, text)| section.matches_legacy_fragment(role, text)) {
             PreviousSectionState::Unknown
         } else {
             PreviousSectionState::Absent
@@ -735,16 +738,8 @@ fn resolve_previous<'a, T>(
 
     if section.records_delivery() {
         let expected = snapshot.get("_retained_delivery");
-        let latest = items.iter().rev().find_map(|item| {
-            let ResponseItem::Message { role, content, .. } = item else {
-                return None;
-            };
-            content.iter().rev().find_map(|part| match part {
-                ContentItem::InputText { text } if section.matches_legacy_fragment(role, text) => {
-                    Some(text)
-                }
-                _ => None,
-            })
+        let latest = message_texts(items).rev().find_map(|(role, text)| {
+            section.matches_legacy_fragment(role, text).then_some(text)
         });
         if expected.is_none() && latest.is_none() {
             // Empty sections can advance without ever delivering a fragment.
@@ -762,47 +757,23 @@ fn resolve_previous<'a, T>(
     let Some(restored) = restore(snapshot, items) else {
         return (PreviousSectionState::Unknown, None);
     };
-    if section.has_retained_fragment_matcher() && !has_retained_fragment(items, section) {
+    if section.has_retained_fragment_matcher()
+        && !message_texts(items).any(|(role, text)| section.matches_retained_fragment(role, text))
+    {
         return (PreviousSectionState::Absent, None);
     }
     (PreviousSectionState::Known(snapshot), Some(restored))
 }
 
-fn has_retained_fragment(
-    items: &[ResponseItem],
-    section: &(impl ErasedWorldStateSection + ?Sized),
-) -> bool {
-    items.iter().any(|item| {
-        matches!(
-            item,
-            ResponseItem::Message { role, content, .. }
-                if content.iter().any(|content| {
-                    matches!(
-                        content,
-                        ContentItem::InputText { text }
-                            if section.matches_retained_fragment(role, text)
-                    )
-                })
-        )
-    })
-}
-
-fn has_legacy_fragment(
-    items: &[ResponseItem],
-    section: &(impl ErasedWorldStateSection + ?Sized),
-) -> bool {
-    items.iter().any(|item| {
-        matches!(
-            item,
-            ResponseItem::Message { role, content, .. }
-                if content.iter().any(|content| {
-                    matches!(
-                        content,
-                        ContentItem::InputText { text }
-                            if section.matches_legacy_fragment(role, text)
-                    )
-                })
-        )
+fn message_texts(items: &[ResponseItem]) -> impl DoubleEndedIterator<Item = (&str, &str)> {
+    items.iter().filter_map(|item| match item {
+        ResponseItem::Message { role, content, .. } => Some((role.as_str(), content)),
+        _ => None,
+    }).flat_map(|(role, content)| {
+        content.iter().filter_map(move |part| match part {
+            ContentItem::InputText { text } => Some((role, text.as_str())),
+            _ => None,
+        })
     })
 }
 

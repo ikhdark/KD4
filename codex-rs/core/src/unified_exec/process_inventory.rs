@@ -11,6 +11,13 @@ use codex_protocol::tool_failure::ToolFailureCode;
 use codex_protocol::tool_failure::ToolOperationHandle;
 use serde_json::Value;
 
+mod observation;
+
+pub(crate) use observation::{
+    EventExitStatus, EventLifecycle, ObservationStatus, ObservedStream, OutputGapReason,
+    ProcessEventKind, ProcessWaitStatus, SubscriptionEnd,
+};
+
 const INVENTORY_ID: &str = "msg_sctx_process_inventory";
 pub(crate) const MAX_OBSERVATION_ERROR_CHARS: usize = 1024;
 
@@ -81,20 +88,26 @@ impl UnifiedExecProcessManager {
             .collect()
     }
 
+    // Historical receipt identity only; this is not a live control lookup.
+    pub(crate) async fn receipt_incarnation(&self, process_id: u32) -> Option<uuid::Uuid> {
+        self.process_store.lock().await.issued_process_incarnation(process_id)
+    }
+
     pub(crate) async fn process_incarnation(&self, process_id: u32) -> Option<uuid::Uuid> {
+        self.process_identity(process_id).await.map(|(incarnation, _)| incarnation)
+    }
+
+    pub(crate) async fn process_identity(&self, process_id: u32) -> Option<(uuid::Uuid, Option<String>)> {
         let store = self.process_store.lock().await;
-        store
-            .processes
-            .get(&process_id)
-            .map(|entry| entry.process.session_capabilities(entry.tty).incarnation)
-            .or_else(|| {
-                store
-                    .finished
-                    .iter()
-                    .any(|(id, _, _)| *id == process_id)
-                    .then(|| store.issued_process_incarnation(process_id))
-                    .flatten()
-            })
+        if let Some(entry) = store.processes.get(&process_id) {
+            return Some((
+                entry.process.session_capabilities(entry.tty).incarnation,
+                Some(entry.launch_turn_id.clone()),
+            ));
+        }
+        store.finished.iter().any(|(id, _, _)| *id == process_id)
+            .then(|| store.issued_process_incarnation(process_id).map(|id| (id, None)))
+            .flatten()
     }
 
     /// Arm only a handle issued to this request by its thread's process
@@ -215,7 +228,7 @@ impl UnifiedExecProcessManager {
         &self,
         process_id: u32,
         incarnation: uuid::Uuid,
-    ) -> Result<Value, String> {
+    ) -> Result<(ObservationStatus, Value), String> {
         let store = self.process_store.lock().await;
         let (status, exit_code, error, output_drained, sandbox_denied, shutdown, shutdown_error) =
             if let Some(entry) = store.processes.get(&process_id) {
@@ -237,19 +250,20 @@ impl UnifiedExecProcessManager {
                     return Err("process handle is unavailable or its incarnation is stale; no status observed".into());
                 }
                 match store.finished.iter().find(|(id, _, _)| *id == process_id) {
-                    Some((_, output, _)) => (
-                        if output.process_exited && !output.session_capabilities
-                            .and_then(|caps| caps.shutdown).is_some_and(crate::tools::context::ExecShutdownStatus::is_pending)
-                        { "exited" } else { "uncertain" },
-                        output.process_exited.then_some(output.exit_code).flatten(),
-                        output.error.clone(),
-                        output.output_drained(),
-                        output.sandbox_denied,
-                        output.session_capabilities.and_then(|caps| caps.shutdown),
-                        None,
-                    ),
+                    Some((_, output, _)) => {
+                        let shutdown = output.session_capabilities.and_then(|caps| caps.shutdown);
+                        (
+                            ObservationStatus::retained(output.process_exited, shutdown),
+                            output.process_exited.then_some(output.exit_code).flatten(),
+                            output.error.clone(),
+                            output.output_drained(),
+                            output.sandbox_denied,
+                            shutdown,
+                            None,
+                        )
+                    }
                     // An issued ID alone is not evidence that a process exited.
-                    None => ("unavailable", None, None, None, false, None, None),
+                    None => (ObservationStatus::Unavailable, None, None, None, false, None, None),
                 }
             };
         let mut result = serde_json::json!({
@@ -267,7 +281,7 @@ impl UnifiedExecProcessManager {
             result["tool_failure"] =
                 serde_json::json!(crate::tools::context::executor_sandbox_denial_failure());
         }
-        Ok(result)
+        Ok((status, result))
     }
 
     /// Observe, but never poll, drain, terminate, reserve, or transfer a process.
@@ -314,12 +328,13 @@ impl UnifiedExecProcessManager {
                 .and_then(|artifact| artifact.model_projection().0);
             // Some failed cleanups retire their handle without an observed exit.
             // A retained result alone is not proof the root process exited.
+            let shutdown = output.session_capabilities.and_then(|caps| caps.shutdown);
             entries.push(serde_json::json!({
                 "session_id": id,
                 "incarnation": store.issued_process_incarnation(*id),
                 "call_id": output.event_call_id,
-                "status": if output.process_exited { "exited" } else { "uncertain" },
-                "shutdown": output.session_capabilities.and_then(|capabilities| capabilities.shutdown),
+                "status": ObservationStatus::retained(output.process_exited, shutdown),
+                "shutdown": shutdown,
                 "exit_code": output.exit_code,
                 "raw_output_artifact_id": artifact_id.map(|id| id.to_string()),
                 "recovery": "retained terminal receipt; use existing output recovery",
@@ -328,7 +343,7 @@ impl UnifiedExecProcessManager {
         for id in &store.reserved_process_ids {
             if !store.processes.contains_key(id) {
                 entries.push(serde_json::json!({
-                    "session_id": id, "status": "uncertain",
+                    "session_id": id, "status": ObservationStatus::Uncertain,
                     "reason": "launch reserved; execution and result publication not established",
                 }));
             }

@@ -1,6 +1,28 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "AdditionalContextEntry": {
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/AdditionalContextKind"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "value"
+      ],
+      "type": "object"
+    },
+    "AdditionalContextKind": {
+      "enum": [
+        "untrusted",
+        "application"
+      ],
+      "type": "string"
+    },
     "ByteRange": {
       "properties": {
         "end": {
@@ -36,6 +58,16 @@
     "QueuedSubmission": {
       "description": "A durable follow-up, in queue order. Starting it uses the current thread settings.",
       "properties": {
+        "additionalContext": {
+          "additionalProperties": {
+            "$ref": "#/definitions/AdditionalContextEntry"
+          },
+          "description": "Stored with the input; input-only edits preserve these fragments.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "clientUserMessageId": {
           "type": [
             "string",
@@ -134,6 +166,16 @@
           },
           "type": "array"
         },
+        "manualOnlySubmissionIds": {
+          "description": "Entries without a subscribed automatic starter on this server. This can change without a revision change; it does not grant start authority.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "paused": {
           "type": "boolean"
         },
@@ -153,8 +195,22 @@
           "minimum": 0,
           "type": "integer"
         },
+        "supportsAdditionalContext": {
+          "description": "True when add stores additionalContext for both start and guarded steer.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "supportsExpectedRevision": {
           "description": "True when update, delete, reorder, and start enforce `expectedRevision`. Do not send guarded operations to a peer that did not advertise support.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "supportsQueuedSteer": {
+          "description": "Only send turn/steer with queuedSubmissionId and expectedRevision to supporting peers.",
           "type": [
             "boolean",
             "null"
@@ -282,30 +338,6 @@
             "type"
           ],
           "title": "LocalPathUserInput",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "name": {
-              "type": "string"
-            },
-            "path": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "skill"
-              ],
-              "title": "SkillUserInputType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "name",
-            "path",
-            "type"
-          ],
-          "title": "SkillUserInput",
           "type": "object"
         },
         {

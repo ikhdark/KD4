@@ -15,7 +15,11 @@ import type { HookSource } from "./HookSource";
  * A terminal report can be synthetic (for example, when an abort closes a
  * started lifecycle without observing the hook outcome).
  */
-export type HookCompletedRunSummary = { id: string, eventName: HookEventName,
+export type HookCompletedRunSummary = { id: string,
+/**
+ * Submission inspected by a UserPromptSubmit hook, when keyed.
+ */
+clientUserMessageId?: string, eventName: HookEventName,
 /**
  * Command and MCP tool handlers are currently executable. Prompt and agent
  * are reserved values; they do not designate a model request in this report.

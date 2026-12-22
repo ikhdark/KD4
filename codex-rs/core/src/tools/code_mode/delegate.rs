@@ -30,8 +30,17 @@ const DISPATCH_TRACE_TARGET: &str = module_path!();
 pub(super) const MAX_PENDING_CONTINUATIONS_PER_CELL: usize = 64;
 const MAX_QUEUED_DISPATCHES: usize = 128;
 
+/// Serialize only the capacity check through the first poll, not execution.
+/// A single head waiter rechecks packet custody, so coalesced wakes are safe.
+#[derive(Default)]
+struct LaunchQueue {
+    head: tokio::sync::Mutex<()>,
+    changed: tokio::sync::Notify,
+}
+
 struct CellDispatchState {
     ready: watch::Sender<bool>,
+    launches: Arc<LaunchQueue>,
     user_intent_epoch: u64,
     /// Plan fence of the authoring step; unset until the cell is bound.
     plan_sampling: Option<crate::plan_store::PlanSamplingRevision>,
@@ -132,6 +141,9 @@ impl CodeModeDispatchBroker {
                 .any(|pending| pending.receipt.runtime_identity().as_ref() == Some(&identity))
         {
             cell.pending_continuations.push(continuation);
+            if cell.pending_continuations.len() == MAX_PENDING_CONTINUATIONS_PER_CELL {
+                cell.launches.changed.notify_one();
+            }
         }
     }
 
@@ -182,6 +194,7 @@ impl CodeModeDispatchBroker {
                     .runtime_identity()
                     .is_none_or(|identity| !identities.contains(&identity))
             });
+            cell.launches.changed.notify_one();
             cell.terminal && cell.pending_continuations.is_empty()
         });
         if remove {
@@ -198,6 +211,7 @@ fn dispatch_state<'a>(
         .entry(cell_id.clone())
         .or_insert_with(|| CellDispatchState {
             ready: watch::channel(false).0,
+            launches: Arc::default(),
             user_intent_epoch: 0,
             plan_sampling: None,
             parent_timing: None,
@@ -231,14 +245,14 @@ fn nested_tool_failure(
     code: ToolFailureCode,
     message: &str,
     admitted: bool,
-) -> String {
+) -> ToolFailure {
     let mut failure = if admitted {
         ToolFailure::new(code, message)
     } else {
         ToolFailure::no_effects(code, message)
     };
     failure.details = Some(serde_json::json!({"cell_id": cell_id.as_str()}));
-    failure.model_message()
+    failure
 }
 
 fn nested_tool_cancelled(cell_id: &CellId, admitted: bool) -> String {
@@ -247,7 +261,7 @@ fn nested_tool_cancelled(cell_id: &CellId, admitted: bool) -> String {
         ToolFailureCode::Cancelled,
         "code mode nested tool call cancelled",
         admitted,
-    )
+    ).model_message()
 }
 
 const NOTIFICATION_CANCELLED: &str = "code mode notification cancelled";
@@ -262,7 +276,7 @@ impl CodeModeSessionDelegate for CodeModeDispatchBroker {
             let cell_id = invocation.cell_id.clone();
             let runtime_call_id = invocation.runtime_tool_call_id.clone();
             let failure = |code, message: &str, admitted: bool| {
-                nested_tool_failure(&cell_id, code, message, admitted)
+                nested_tool_failure(&cell_id, code, message, admitted).model_message()
             };
             if cancellation.is_cancelled() {
                 return Err(nested_tool_cancelled(&cell_id, /*admitted*/ false));

@@ -2,9 +2,21 @@
 
 import type { ContentBlock as McpContentBlock } from "@modelcontextprotocol/sdk/types.js";
 import type { SurfacedToolResult } from "./events";
+import type {
+  agentStatuses,
+  agentStopCause,
+  cellStatuses,
+  collabTools,
+  declinableStatuses,
+  dynamicToolStatuses,
+  messagePhases,
+  patchChangeKinds,
+  toolStatuses,
+  wireToolStatuses,
+} from "./itemStatuses";
 
 /** The status of a command execution. */
-export type CommandExecutionStatus = "in_progress" | "completed" | "failed" | "declined";
+export type CommandExecutionStatus = (typeof declinableStatuses)[number];
 
 /** A command executed by the agent. */
 export type CommandExecutionItem = {
@@ -50,7 +62,7 @@ export type CodeModeCellItem = {
   type: "code_mode_cell";
   call_id: string;
   cell_id: string;
-  status: "in_progress" | "yielded" | "completed" | "failed" | "terminated" | "cancelled" | "unknown";
+  status: (typeof cellStatuses)[number];
   error: string;
 };
 
@@ -63,7 +75,7 @@ export type CodeModeToolCallItem = {
   parent_cell_id: string;
   runtime_tool_call_id: string;
   tool: string;
-  status: "in_progress" | "completed" | "failed" | "cancelled" | "unknown";
+  status: (typeof dynamicToolStatuses)[number];
   /** Executed payload and native result, or a canonical reference/explicit gap. */
   content_items:
     ({ type: "inputText"; text: string } | { type: "inputImage"; imageUrl: string })[] | null;
@@ -73,7 +85,7 @@ export type CodeModeToolCallItem = {
 };
 
 /** Indicates the type of the file change. */
-export type PatchChangeKind = "add" | "delete" | "update";
+export type PatchChangeKind = (typeof patchChangeKinds)[number];
 
 /** A set of file changes by the agent. */
 export type FileUpdateChange = {
@@ -82,7 +94,7 @@ export type FileUpdateChange = {
 };
 
 /** The status of a file change. */
-export type PatchApplyStatus = "in_progress" | "completed" | "failed" | "declined";
+export type PatchApplyStatus = (typeof declinableStatuses)[number];
 
 /** A committed executor-qualified endpoint, not an intended review change. */
 export type FileChangeEffect = {
@@ -111,7 +123,7 @@ export type FileChangeItem = {
 };
 
 /** The status of an MCP tool call. */
-export type McpToolCallStatus = "in_progress" | "completed" | "failed";
+export type McpToolCallStatus = (typeof toolStatuses)[number];
 
 /**
  * Represents a call to an MCP tool. The item starts when the invocation is dispatched
@@ -141,19 +153,18 @@ export type McpToolCallItem = {
 };
 
 /** The status of a collaboration tool call. */
-export type CollabToolCallStatus = "in_progress" | "completed" | "failed";
+export type CollabToolCallStatus = (typeof toolStatuses)[number];
 
 /** Supported collaboration tools. */
-export type CollabTool = "spawn_agent" | "send_input" | "resume_agent" | "wait" | "close_agent";
+export type CollabTool = (typeof collabTools)[number];
 
 /** The status of a collaboration agent. */
-export type CollabAgentStatus =
-  "pending_init" | "running" | "interrupted" | "completed" | "errored" | "shutdown" | "not_found";
+export type CollabAgentStatus = (typeof agentStatuses)[number];
 
 /** Last known state of a collaboration agent. */
 export type CollabAgentState = {
   /** Present when the agent was stopped instead of finishing on its own. */
-  stop_cause?: "subagent_context_budget";
+  stop_cause?: typeof agentStopCause;
   status: CollabAgentStatus;
   message: string | null;
   surfaced_result?: SurfacedToolResult;
@@ -179,7 +190,7 @@ export type AgentMessageItem = {
   /** Either natural-language text or JSON when structured output is requested. */
   text: string;
   /** Absent on legacy producers. Commentary and partial answers are not terminal. */
-  phase?: "commentary" | "partial_answer" | "final_answer";
+  phase?: (typeof messagePhases)[number];
   /** Present when the provider never finalized this streamed prefix; not a completed answer. */
   interruption?: string;
 };
@@ -202,7 +213,7 @@ export type ReasoningItem = {
 export type ContextCompactionItem = {
   id: string;
   type: "context_compaction";
-  status: "inProgress" | "completed" | "failed" | "cancelled" | "unknown";
+  status: (typeof wireToolStatuses)[number];
 };
 
 /** Action performed by a web search item. */

@@ -238,7 +238,7 @@ function installSearchFiles({fail, integer, bytes, capability}) {
       } else {
         const commandOutput = result.stdout;
         let openPath;
-        if (!commandOutput.endsWith("\n")) unparsed = true;
+        if (result.regex_rejected !== true && !commandOutput.endsWith("\n")) unparsed = true;
         const recordAt = (offset) => {
           const end = commandOutput.indexOf("\n", offset);
           return end < 0 ? commandOutput.slice(offset) : commandOutput.slice(offset, end);
@@ -486,6 +486,7 @@ function installSearchFiles({fail, integer, bytes, capability}) {
         hydration_truncated: hydration?.truncated === true };
       return {
         pattern,
+        ...(result.regex_rejected === true ? {regex_rejected:true, exit_code:code, stderr:result.stderr} : {}),
         ...(count_only ? {} : { files: sorted }),
         file_count: sorted.length,
         match_count: sorted.reduce((sum, entry) => sum + entry.count, 0),

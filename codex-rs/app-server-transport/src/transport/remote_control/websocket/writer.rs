@@ -4,6 +4,7 @@ use super::RemoteControlWebsocket;
 use super::WebsocketState;
 use super::journal_ns;
 use super::observe_socket;
+use super::socket_failure_facts;
 use super::websocket_error_class;
 use super::replay::BufferedServerEnvelope;
 use super::replay::RemoteWriteCompletion;
@@ -145,6 +146,13 @@ impl ServerEventReceiver {
         true
     }
 }
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EncodeOutcome {
+    Ok,
+    EncodeError,
+}
+
 
 pub(super) struct PendingServerEncoding {
     message_observation_id: Option<uuid::Uuid>,
@@ -214,7 +222,7 @@ impl PendingServerEncoding {
                         "encoding_attempt_id": encoding_attempt_id,
                         "socket_generation": socket_generation,
                         "encode_returned_ns": journal_ns(returned_at),
-                        "outcome": if result.is_ok() { "ok" } else { "encode_error" },
+                        "outcome": if result.is_ok() { EncodeOutcome::Ok } else { EncodeOutcome::EncodeError },
                     }));
                 }
                 let terminal = result.and_then(|()| final_frame.ok_or_else(Self::closed_error));
@@ -382,6 +390,16 @@ struct FedFrameObservation {
     feed_done: std::time::Instant,
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum IncompleteFlush {
+    SinkError,
+    TimedOut,
+    CancelledDuringFlush,
+    CancelledBeforeFlushPoll,
+    WriterFutureDropped,
+}
+
 // One attempt per existing non-empty observed batch, not an extra queue.
 // A scope drop without a classified result is not proof of a successful flush
 // or a particular cancellation cause.
@@ -418,17 +436,17 @@ impl FlushAttemptObservation<'_> {
                 }
             }
             (_, Some((returned_at, error_class))) => {
-                self.record_not_flushed("sink_error", returned_at, error_class);
+                self.record_not_flushed(IncompleteFlush::SinkError, returned_at, error_class);
             }
             (_, None) => {
                 // writer_operation returns Ok without polling to completion on
                 // cancellation; the other way to end without a sink result is timeout.
                 let outcome = if result.is_err() {
-                    "timed_out"
+                    IncompleteFlush::TimedOut
                 } else if self.started_at.is_some() {
-                    "cancelled_during_flush"
+                    IncompleteFlush::CancelledDuringFlush
                 } else {
-                    "cancelled_before_flush_poll"
+                    IncompleteFlush::CancelledBeforeFlushPoll
                 };
                 self.record_not_flushed(outcome, std::time::Instant::now(), None);
             }
@@ -437,7 +455,7 @@ impl FlushAttemptObservation<'_> {
 
     fn record_not_flushed(
         &self,
-        outcome: &'static str,
+        outcome: IncompleteFlush,
         ended_at: std::time::Instant,
         error_class: Option<&'static str>,
     ) {
@@ -459,7 +477,7 @@ impl FlushAttemptObservation<'_> {
 impl Drop for FlushAttemptObservation<'_> {
     fn drop(&mut self) {
         if !self.reported {
-            self.record_not_flushed("writer_future_dropped", std::time::Instant::now(), None);
+            self.record_not_flushed(IncompleteFlush::WriterFutureDropped, std::time::Instant::now(), None);
         }
     }
 }
@@ -488,9 +506,7 @@ impl RemoteControlWebsocket {
         )
         .await;
         if let Err(err) = result {
-            observe_socket(socket_generation, "mobile_socket_writer_failed",
-                serde_json::json!({"io_error_kind":format!("{:?}", err.kind()),
-                    "websocket_error_class":err.get_ref().and_then(|e| e.downcast_ref::<tungstenite::Error>()).map(websocket_error_class)}));
+            observe_socket(socket_generation, "mobile_socket_writer_failed", socket_failure_facts(&err));
             warn!(target: LOG_TARGET, io_error_kind = ?err.kind(), "remote control websocket writer disconnected, err: {err}");
         } else {
             warn!(target: LOG_TARGET, "remote control websocket writer was stopped");

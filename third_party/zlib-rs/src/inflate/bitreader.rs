@@ -148,6 +148,7 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline(always)]
+    #[cfg(feature = "__internal-api")]
     pub fn start_sync_search(&mut self) -> ([u8; 4], usize) {
         let mut buf = [0u8; 4];
 
@@ -172,6 +173,7 @@ impl<'a> BitReader<'a> {
     }
 
     #[inline(always)]
+    #[cfg(feature = "__internal-api")]
     pub fn prime(&mut self, bits: u8, value: u64) {
         let value = value & ((1 << bits) - 1);
         self.bit_buffer += value << self.bits_used;

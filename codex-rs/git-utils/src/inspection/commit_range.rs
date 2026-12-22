@@ -22,6 +22,10 @@ pub enum RangeTraversal {
     FirstParent,
 }
 
+impl RangeTraversal {
+    pub const ALL: [Self; 2] = [Self::AllParents, Self::FirstParent];
+}
+
 #[derive(Serialize)]
 pub struct RangeCommit {
     pub commit_oid: String,

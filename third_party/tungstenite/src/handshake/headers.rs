@@ -14,10 +14,10 @@ pub(crate) fn invalid_header(name: HeaderName) -> ProtocolError {
     ProtocolError::InvalidHeader(name.into())
 }
 
-pub(crate) fn singleton<'a>(
-    headers: &'a HeaderMap,
+pub(crate) fn singleton(
+    headers: &HeaderMap,
     name: HeaderName,
-) -> Result<Option<&'a HeaderValue>> {
+) -> Result<Option<&HeaderValue>> {
     let all = headers.get_all(&name);
     let mut values = all.iter();
     let value = values.next();

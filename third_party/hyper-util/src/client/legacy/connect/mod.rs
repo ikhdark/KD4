@@ -234,6 +234,12 @@ impl Connected {
     }
 }
 
+impl Default for Connected {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ===== impl Extra =====
 
 impl Extra {

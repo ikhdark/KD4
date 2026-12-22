@@ -2,6 +2,8 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use clap::Parser;
+use codex_app_server_protocol::PluginAuthPolicy;
+use codex_app_server_protocol::PluginInstallPolicy;
 use codex_core::config::Config;
 use codex_core::config::find_codex_home_async;
 use codex_core_plugins::ConfiguredMarketplace;
@@ -10,8 +12,6 @@ use codex_core_plugins::PluginInstallRequest;
 use codex_core_plugins::PluginsConfigInput;
 use codex_core_plugins::PluginsManager;
 use codex_core_plugins::marketplace::MarketplaceListError;
-use codex_core_plugins::marketplace::MarketplacePluginAuthPolicy;
-use codex_core_plugins::marketplace::MarketplacePluginInstallPolicy;
 use codex_core_plugins::marketplace::MarketplacePluginSource;
 use codex_plugin::PluginId;
 use codex_utils_cli::CliConfigOverrides;
@@ -177,7 +177,7 @@ struct JsonPluginAddOutput {
     marketplace_name: String,
     version: String,
     installed_path: String,
-    auth_policy: &'static str,
+    auth_policy: PluginAuthPolicy,
 }
 
 impl JsonPluginAddOutput {
@@ -188,7 +188,7 @@ impl JsonPluginAddOutput {
             marketplace_name: outcome.plugin_id.marketplace_name().to_string(),
             version: outcome.plugin_version,
             installed_path: outcome.installed_path.as_path().display().to_string(),
-            auth_policy: auth_policy_label(outcome.auth_policy),
+            auth_policy: outcome.auth_policy.into(),
         }
     }
 }
@@ -424,8 +424,8 @@ struct JsonPluginListEntry {
     source: JsonPluginSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     marketplace_source: Option<JsonMarketplaceSource>,
-    install_policy: &'static str,
-    auth_policy: &'static str,
+    install_policy: PluginInstallPolicy,
+    auth_policy: PluginAuthPolicy,
 }
 
 impl JsonPluginListEntry {
@@ -444,8 +444,8 @@ impl JsonPluginListEntry {
             enabled: plugin.enabled,
             source: JsonPluginSource::from_marketplace_source(plugin.source),
             marketplace_source,
-            install_policy: install_policy_label(plugin.policy.installation),
-            auth_policy: auth_policy_label(plugin.policy.authentication),
+            install_policy: plugin.policy.installation.into(),
+            auth_policy: plugin.policy.authentication.into(),
         }
     }
 }
@@ -513,22 +513,6 @@ impl JsonPluginSource {
                 registry,
             },
         }
-    }
-}
-
-
-fn install_policy_label(policy: MarketplacePluginInstallPolicy) -> &'static str {
-    match policy {
-        MarketplacePluginInstallPolicy::NotAvailable => "NOT_AVAILABLE",
-        MarketplacePluginInstallPolicy::Available => "AVAILABLE",
-        MarketplacePluginInstallPolicy::InstalledByDefault => "INSTALLED_BY_DEFAULT",
-    }
-}
-
-fn auth_policy_label(policy: MarketplacePluginAuthPolicy) -> &'static str {
-    match policy {
-        MarketplacePluginAuthPolicy::OnInstall => "ON_INSTALL",
-        MarketplacePluginAuthPolicy::OnUse => "ON_USE",
     }
 }
 

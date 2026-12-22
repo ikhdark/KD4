@@ -12,7 +12,7 @@ static OUTPUT_PROJECTIONS: BootstrapScript =
 pub(super) fn output_projections_callback(
     scope: &mut v8::PinScope<'_, '_>,
     _key: v8::Local<v8::Name>,
-    _args: v8::PropertyCallbackArguments,
+    args: v8::PropertyCallbackArguments,
     mut retval: v8::ReturnValue<v8::Value>,
 ) {
     let value = (|| {
@@ -22,7 +22,7 @@ pub(super) fn output_projections_callback(
         let pack = v8::Function::new(scope, pack_evidence_sequence_callback)?;
         let resolve_native = v8::Function::new(scope, super::tool_bindings::resolve_native_tool_callback)?;
         let receiver = v8::undefined(scope);
-        factory.call(scope, receiver.into(), &[count.into(), pack.into(), resolve_native.into()])
+        factory.call(scope, receiver.into(), &[count.into(), pack.into(), resolve_native.into(), args.data()])
     })();
     match value {
         Some(value) => retval.set(value),

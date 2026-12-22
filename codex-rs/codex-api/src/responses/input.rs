@@ -67,6 +67,29 @@ impl ResponsesInput {
         )
     }
 
+    /// Filter before attaching the request envelope. Keep the source of each
+    /// retained override at its new position instead of baking it into history.
+    pub fn without_configuration_updates(&self) -> Self {
+        let mut history = Vec::with_capacity(self.shared.len());
+        let mut overrides = BTreeMap::new();
+        for (index, source) in self.shared.iter().enumerate() {
+            if matches!(self.history_item(index), ResponseItem::ConfigurationUpdate { .. }) {
+                continue;
+            }
+            if let Some(projected) = self.history_overrides.get(&index) {
+                overrides.insert(history.len(), Arc::clone(projected));
+            }
+            history.push(source.clone());
+        }
+        Self::from(history).with_history_overrides(Arc::new(overrides))
+    }
+
+    /// Bind each projected history occurrence to its input before model-specific
+    /// rewrites. Excludes the request-builder envelope, including when hoisted.
+    pub fn history_sources(&self) -> impl Iterator<Item = &ResponseItem> {
+        self.shared.iter()
+    }
+
     pub fn history_iter(&self) -> impl DoubleEndedIterator<Item = &ResponseItem> {
         self.shared.iter().enumerate().map(|(index, item)| {
             self.history_overrides.get(&index).map_or(item, Arc::as_ref)

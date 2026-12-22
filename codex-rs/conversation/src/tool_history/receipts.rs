@@ -13,7 +13,11 @@ use sha2::Sha256;
 use super::ToolHistoryCandidate;
 use super::ToolHistoryCandidateDerived;
 use super::ToolHistoryState;
-use super::compact_read_evidence;
+use super::read_evidence::ReadEvidenceView;
+use super::read_evidence::insert_selector_evidence;
+use super::read_evidence::read_evidence_fields;
+use super::read_evidence::selected_parts;
+use super::read_evidence::selector_succeeded;
 use super::default_true;
 use super::is_sha256_hex;
 use super::response_item_output_success;
@@ -167,7 +171,8 @@ impl ToolSearchReceiptV1 {
                     None => count <= self.result_count,
                 })
             && (!self.complete
-                || (status == "completed" && self.omitted_result_count.unwrap_or(0) == 0))
+                || (status == codex_tools::CodeModeToolSearchStatus::Completed.as_str()
+                    && self.omitted_result_count.unwrap_or(0) == 0))
     }
 }
 
@@ -343,14 +348,12 @@ impl ToolHistoryCandidate {
             return None;
         }
         let value = value?;
-        let mut fields = if matches!(
+        let is_read = matches!(
             self.tool_identity.rsplit('.').next(),
             Some("read_file" | "read_tool_output")
-        ) {
-            match compact_read_evidence(value) {
-                serde_json::Value::Object(fields) => fields,
-                _ => serde_json::Map::new(),
-            }
+        );
+        let mut fields = if is_read {
+            read_evidence_fields(value, ReadEvidenceView::Receipt)
         } else {
             serde_json::Map::new()
         };
@@ -390,31 +393,8 @@ impl ToolHistoryCandidate {
                 fields.insert(key.into(), detail.clone());
             }
         }
-        if let Some(results) = value["results"].as_array() {
-            fields.insert(
-                "results".into(),
-                results
-                    .iter()
-                    .map(|result| {
-                        let mut selected = serde_json::Map::new();
-                        for key in [
-                            "selector",
-                            "status",
-                            "complete",
-                            "canonical_range",
-                            "message",
-                            "continuation",
-                            "child_selectors",
-                        ] {
-                            if let Some(detail) = result.get(key) {
-                                selected.insert(key.into(), detail.clone());
-                            }
-                        }
-                        serde_json::Value::Object(selected)
-                    })
-                    .collect::<Vec<_>>()
-                    .into(),
-            );
+        if !is_read {
+            insert_selector_evidence(&mut fields, value, ReadEvidenceView::Receipt);
         }
         if !self.source_dependencies.is_empty() {
             fields.insert(
@@ -453,7 +433,7 @@ impl ToolHistoryCandidate {
                 }
             }
             for result in value["results"].as_array().into_iter().flatten() {
-                if result.get("status").is_some_and(|status| status != "ok") {
+                if result.get("status").is_some() && !selector_succeeded(result) {
                     facts.push(
                         serde_json::json!({"selector":result["selector"],
                         "status":result["status"], "message":result["message"]})
@@ -466,19 +446,7 @@ impl ToolHistoryCandidate {
                     self.tool_identity.rsplit('.').next(),
                     Some("read_file" | "read_tool_output")
                 )
-                && let Some(text) = value["results"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|result| result["status"] == "ok")
-                    .flat_map(|result| {
-                        std::iter::once(result).chain(
-                            result["value"]["hydrated_ranges"]
-                                .as_array()
-                                .into_iter()
-                                .flatten(),
-                        )
-                    })
+                && let Some(text) = selected_parts(value)
                     .filter_map(|result| result["text"].as_str())
                     .find(|text| !text.is_empty())
             {

@@ -1,11 +1,26 @@
 //! Output identity, lineage and normalized failure evidence for sampling and repair.
 use serde_json::Value as JsonValue;
 
+pub(super) fn semantic_sampling_signal(
+    semantic_evidence: impl serde::Serialize,
+    failure_signature: Option<String>,
+) -> JsonValue {
+    match failure_signature {
+        Some(signature) => serde_json::json!({
+            "kind": "semantic_evidence",
+            "outcome": crate::session::turn_execution::SamplingToolOutcomeKind::Failure.as_str(),
+            "failure_signature": signature,
+            "semantic_evidence": semantic_evidence,
+        }),
+        None => serde_json::json!({
+            "kind": "semantic_evidence",
+            "semantic_evidence": semantic_evidence,
+        }),
+    }
+}
+
 pub(crate) fn semantic_evidence_sampling_signal(semantic_evidence: JsonValue) -> JsonValue {
-    serde_json::json!({
-        "kind": "semantic_evidence",
-        "semantic_evidence": semantic_evidence,
-    })
+    semantic_sampling_signal(semantic_evidence, None)
 }
 
 pub(crate) fn semantic_failure_sampling_signal(semantic_evidence: JsonValue) -> JsonValue {
@@ -17,12 +32,7 @@ pub(crate) fn semantic_failure_sampling_signal(semantic_evidence: JsonValue) -> 
                 .as_slice(),
         )
     );
-    serde_json::json!({
-        "kind": "semantic_evidence",
-        "outcome": "failure",
-        "failure_signature": failure_signature,
-        "semantic_evidence": semantic_evidence,
-    })
+    semantic_sampling_signal(semantic_evidence, Some(failure_signature))
 }
 
 fn canonical_output_evidence(raw_output: &[u8]) -> Vec<String> {
@@ -402,7 +412,7 @@ pub(crate) fn declared_validation_metadata(
 ) -> JsonValue {
     serde_json::json!({
         "covered_paths": validation.covered_paths,
-        "coverage_status": "unverified",
+        "coverage_status": codex_protocol::validation::ValidationTerminalStatus::Unverified,
     })
 }
 

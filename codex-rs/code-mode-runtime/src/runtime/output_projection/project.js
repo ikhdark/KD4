@@ -383,7 +383,7 @@ function project(value, original, projected, sourceFragments) {
             !isArray(evidence.value) && !get(evidence.value)
             ? descriptor(evidence.value, 'initial') : undefined;
           const receipt = initial?.enumerable && initial.value != null ? get(initial.value) : undefined;
-          if (receipt?.projected?.read_mode === 'not_found' &&
+          if (receipt?.projected?.read_mode === ReadMode.NotFound &&
               receipt.projected.results?.[0]?.text === item.message &&
               same(initial.value, receipt.original)) {
             const {message, ...shown} = item;

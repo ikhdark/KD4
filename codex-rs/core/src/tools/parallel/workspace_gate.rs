@@ -309,24 +309,24 @@ impl Drop for WorkspaceGlobalHolder {
     }
 }
 
+pub(in crate::tools) const WORKSPACE_GATE_TIMEOUT_KIND: &str = "workspace_gate_timeout";
+
 #[derive(Debug)]
 pub(super) struct WorkspaceGateTimeout(pub(super) String);
 
 impl WorkspaceGateTimeout {
     pub(super) fn into_tool_result(self, call_id: String, payload: ToolPayload) -> AnyToolResult {
-        AnyToolResult {
-            workspace_source_invalidated: false,
+        AnyToolResult::new(
             call_id,
             payload,
-            operation_history: None,
             // Return failure as data, never a rejected JS
             // promise that could cancel sibling calls.
-            result: crate::tools::context::boxed_tool_output(
+            crate::tools::context::boxed_tool_output(
                 codex_tools::JsonToolOutput::with_success(
                     serde_json::json!({
-                        "kind": "workspace_gate_timeout",
+                        "kind": WORKSPACE_GATE_TIMEOUT_KIND,
                         "did_run": false,
-                        "execution_state": "not_started",
+                        "execution_state": codex_code_mode::command_outcome::ExecutionState::NotStarted,
                         "process_exited": false,
                         "exit_code": null,
                         "output_complete": false,
@@ -338,29 +338,33 @@ impl WorkspaceGateTimeout {
                 )
                 .with_code_mode_failure_as_data(),
             ),
-            model_projection: None,
-            source_dependencies: None,
-            code_mode_feedback: Vec::new(),
-            provider_read_offer_eligible: false,
-        }
+        )
     }
 }
 
-// Admission is not execution. A long observation budget must not hide minutes
-// of waiting before a handler runs, and admission must leave the admitted call
-// time to run, so a nested call waits at most half of its remaining budget,
-// within these bounds. A sibling's exclusive hold usually ends with its yield
-// window; a fixed one-second grace refused calls a moment before admission.
-// This only bounds nested gate acquisition; the admitted operation and
-// explicit process ownership are unchanged.
+// Admission is not execution. Leave half the remaining budget for the handler
+// within these bounds; do not hide minutes of waiting behind a long poll.
 const NESTED_WORKSPACE_GATE_MIN_GRACE: Duration = Duration::from_secs(1);
 const NESTED_WORKSPACE_GATE_MAX_GRACE: Duration = Duration::from_secs(30);
 
-fn nested_workspace_gate_grace(started: TokioInstant, return_bound: TokioInstant) -> Duration {
-    (return_bound.saturating_duration_since(started) / 2).clamp(
+fn nested_workspace_gate_grace(
+    started: TokioInstant,
+    return_bound: TokioInstant,
+    shared_file_read: bool,
+) -> Duration {
+    let remaining = return_bound.saturating_duration_since(started);
+    let grace = (remaining / 2).clamp(
         NESTED_WORKSPACE_GATE_MIN_GRACE,
         NESTED_WORKSPACE_GATE_MAX_GRACE,
-    )
+    );
+    if !shared_file_read {
+        return grace;
+    }
+    // A batch of interruptible file reads can otherwise fail just before a
+    // sibling command releases its lease. Allow one extra dispatch window,
+    // only from time left after reserving a full window for the read itself.
+    let window = Duration::from_millis(codex_code_mode::NESTED_TOOL_TIMEOUT_GRACE_MS);
+    remaining.saturating_sub(window).clamp(grace, grace + window)
 }
 
 pub(super) async fn acquire_non_cohort_workspace_gate<T>(
@@ -424,6 +428,9 @@ pub(super) async fn acquire_workspace_gate_for_call(
     source: &ToolCallSource,
 ) -> Result<WorkspaceGateGuard, WorkspaceGateTimeout> {
     let started = TokioInstant::now();
+    let shared_file_read = admission.shared_resource
+        && call.tool_name.namespace.is_none()
+        && matches!(call.tool_name.name.as_str(), "read_file" | "list_files");
     let mut waiting_resource = None;
     let owner = WorkspaceGateCall {
         tool_name: call.tool_name.to_string(),
@@ -443,12 +450,26 @@ pub(super) async fn acquire_workspace_gate_for_call(
     let reason = if let Some(return_bound) =
         crate::unified_exec::nested_poll_bound(source.nested_deadline())
     {
-        let grace = nested_workspace_gate_grace(started, return_bound);
+        let grace = nested_workspace_gate_grace(started, return_bound, shared_file_read);
         let admission_bound = started + grace;
         let bound = return_bound.min(admission_bound);
-        // Drop the entire acquisition on expiry, including any partial resource
-        // lease and queued native-addition claim, before taking the snapshot.
-        if let Ok(guard) = tokio::time::timeout_at(bound, acquire).await {
+        // Tokio polls the acquisition before its timer. Drop a racing late
+        // grant (and all partial claims) before taking the holder snapshot.
+        let granted = if return_bound <= TokioInstant::now() {
+            // Short explicit budgets can start inside the return margin.
+            // Preserve immediate admission, never wait or cross the hard limit.
+            acquire.now_or_never().filter(|_| {
+                source.nested_deadline().is_some_and(|deadline| {
+                    TokioInstant::now() < TokioInstant::from_std(deadline)
+                })
+            })
+        } else {
+            tokio::time::timeout_at(bound, acquire)
+                .await
+                .ok()
+                .filter(|_| TokioInstant::now() < bound)
+        };
+        if let Some(guard) = granted {
             return Ok(guard);
         }
         if admission_bound < return_bound {

@@ -16,6 +16,7 @@ pub use history::plan_snapshot_from_item;
 use history::LineageDigest;
 use history::PlanLineageDelta;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::plan_tool::InventoryStatus;
 use codex_protocol::plan_tool::PlanItemArg;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
@@ -146,16 +147,6 @@ struct InventoryItem {
     validation_argv: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worker_evidence: Option<WorkerEvidenceRequirement>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum InventoryStatus {
-    Verified,
-    NoDefect,
-    NotApplicable,
-    Blocked,
-    Unverified,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

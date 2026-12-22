@@ -26,8 +26,41 @@ pub(super) const DIFF_DEADLINE: std::time::Duration = std::time::Duration::from_
 /// Why a changed body is delivered complete instead of as a line diff.
 /// Attribution for diagnostics only; it never takes part in the choice.
 #[derive(Clone, Copy)]
+pub(super) enum FallbackReason {
+    RetainedContextUnavailable,
+    PreviousUnknown,
+    Freshness,
+    RetainedContributions,
+    ScopeChanged,
+    BodyAddedOrRemoved,
+    CumulativeAllowance,
+    HalfBody,
+    MaxUpdateBytes,
+    LineTerminators,
+    EmptyDiff,
+}
+
+impl FallbackReason {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::RetainedContextUnavailable => "retained_context_unavailable",
+            Self::PreviousUnknown => "previous_unknown",
+            Self::Freshness => "freshness",
+            Self::RetainedContributions => "retained_contributions",
+            Self::ScopeChanged => "scope_changed",
+            Self::BodyAddedOrRemoved => "body_added_or_removed",
+            Self::CumulativeAllowance => "cumulative_allowance",
+            Self::HalfBody => "half_body",
+            Self::MaxUpdateBytes => "max_update_bytes",
+            Self::LineTerminators => "line_terminators",
+            Self::EmptyDiff => "empty_diff",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct FullBodyFallback {
-    pub(super) reason: &'static str,
+    pub(super) reason: FallbackReason,
     /// How long the diff ran, when one was computed. The diff library does not
     /// report a coarsened result, so reaching `DIFF_DEADLINE` here is the only
     /// evidence that the deadline shaped a diff refused for its size.
@@ -35,7 +68,7 @@ pub(super) struct FullBodyFallback {
 }
 
 impl FullBodyFallback {
-    pub(super) const fn before_diff(reason: &'static str) -> Self {
+    pub(super) const fn before_diff(reason: FallbackReason) -> Self {
         Self {
             reason,
             diff_elapsed: None,
@@ -66,31 +99,31 @@ impl AgentsMdState {
         if previous.freshness != AgentsMdFreshness::Refreshed
             || current.freshness != AgentsMdFreshness::Refreshed
         {
-            return Err(FullBodyFallback::before_diff("freshness"));
+            return Err(FullBodyFallback::before_diff(FallbackReason::Freshness));
         }
         if previous.has_retained_contributions()
             || current.has_retained_contributions()
             || self.instructions_are_recovered_aggregate
         {
-            return Err(FullBodyFallback::before_diff("retained_contributions"));
+            return Err(FullBodyFallback::before_diff(FallbackReason::RetainedContributions));
         }
         if previous.directory != current.directory {
-            return Err(FullBodyFallback::before_diff("scope_changed"));
+            return Err(FullBodyFallback::before_diff(FallbackReason::ScopeChanged));
         }
         let (Some(old), Some(new)) = (instruction_body(previous), instruction_body(current))
         else {
-            return Err(FullBodyFallback::before_diff("body_added_or_removed"));
+            return Err(FullBodyFallback::before_diff(FallbackReason::BodyAddedOrRemoved));
         };
         let half_body = UserInstructions::escaped_text_len(new) / 2;
         let limit = MAX_UPDATE_BYTES.min(half_body).min(remaining_diff_bytes);
         // The bound that produced `limit`, named for a size refusal below.
         let size = FullBodyFallback::before_diff(
             if remaining_diff_bytes < MAX_UPDATE_BYTES.min(half_body) {
-                "cumulative_allowance"
+                FallbackReason::CumulativeAllowance
             } else if half_body < MAX_UPDATE_BYTES {
-                "half_body"
+                FallbackReason::HalfBody
             } else {
-                "max_update_bytes"
+                FallbackReason::MaxUpdateBytes
             },
         );
         if old.len().abs_diff(new.len()) > limit {
@@ -122,8 +155,8 @@ impl AgentsMdState {
             after_diff(
                 match refusal {
                     LineDiffRefusal::Size => size.reason,
-                    LineDiffRefusal::LineTerminators => "line_terminators",
-                    LineDiffRefusal::Empty => "empty_diff",
+                    LineDiffRefusal::LineTerminators => FallbackReason::LineTerminators,
+                    LineDiffRefusal::Empty => FallbackReason::EmptyDiff,
                 },
                 diff_elapsed,
             )

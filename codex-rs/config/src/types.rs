@@ -151,7 +151,6 @@ pub struct AnalyticsConfigToml {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FeedbackConfigToml {
-    /// When `false`, disables the feedback flow across Codex product surfaces.
     pub enabled: Option<bool>,
 }
 
@@ -639,8 +638,6 @@ pub struct Notice {
     pub model_migrations: BTreeMap<String, String>,
 }
 
-pub use crate::skills_config::SkillConfig;
-pub use crate::skills_config::SkillsConfig;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
 #[schemars(deny_unknown_fields)]

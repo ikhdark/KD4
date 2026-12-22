@@ -5,8 +5,77 @@ use ts_rs::TS;
 
 use crate::models::ImageDetail;
 
+pub const USER_INPUT_ITEM_ID_BASE: &str = "msg_user";
+
+// The state store retains arbitrary historical kind values. Only these
+// two identities are issued by live client admission.
+#[derive(Clone, Copy)]
+pub enum InputReceiptKind {
+    Start,
+    Steer,
+}
+
+impl InputReceiptKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Steer => "steer",
+        }
+    }
+}
+
+/// Admission, cold recovery and historical projection must derive the same
+/// item ID without retaining the request payload. The tuple contains only
+/// strings, so no JSON object-key canonicalization is needed.
+pub fn input_receipt_suffix(
+    thread_id: crate::ThreadId,
+    kind: &str,
+    scope: &str,
+    client_id: &str,
+) -> std::io::Result<String> {
+    use sha2::Digest;
+
+    let tuple = (thread_id.to_string(), kind, scope, client_id);
+    let bytes = serde_json::to_vec(&tuple).map_err(std::io::Error::other)?;
+    Ok(hex::encode(sha2::Sha256::digest(bytes)))
+}
+
 /// Conservative cap so one user message cannot monopolize a large context window.
 pub const MAX_USER_INPUT_TEXT_CHARS: usize = 1 << 20;
+
+/// Aggregate UTF-8 attachment custody, independent of the inline instruction cap.
+/// Transport, queue and artifact retention limits still apply.
+pub const MAX_USER_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Compatibility for stored selections only. Never accept these as new wire input.
+pub fn discard_retired_selections(input: Option<&mut serde_json::Value>) -> bool {
+    let Some(items) = input.and_then(serde_json::Value::as_array_mut) else {
+        return false;
+    };
+    let count = items.len();
+    items.retain(|item| {
+        !(item.get("type").and_then(serde_json::Value::as_str) == Some("skill")
+            && item.get("name").is_some_and(serde_json::Value::is_string)
+            && item.get("path").is_some_and(serde_json::Value::is_string))
+    });
+    items.len() != count
+}
+
+/// Decode ordinary payloads directly, without a second JSON tree.
+/// Only a failed decode of a persisted record can enter compatibility handling.
+pub fn decode_stored_input<T: serde::de::DeserializeOwned>(
+    payload: &str,
+    migrate: impl FnOnce(&mut serde_json::Value) -> bool,
+) -> serde_json::Result<T> {
+    serde_json::from_str(payload).or_else(|original| {
+        let mut value = serde_json::from_str(payload)?;
+        if crate::json_members::has_unique_keys(payload, &value) && migrate(&mut value) {
+            serde_json::from_value(value)
+        } else {
+            Err(original)
+        }
+    })
+}
 
 /// User input
 #[non_exhaustive]
@@ -45,11 +114,6 @@ pub enum UserInput {
         content: String,
     },
 
-    /// Skill selected by the user (name + path to SKILL.md).
-    Skill {
-        name: String,
-        path: std::path::PathBuf,
-    },
     /// Explicit structured mention selected by the user.
     ///
     /// `path` identifies the exact mention target, for example

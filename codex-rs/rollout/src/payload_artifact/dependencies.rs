@@ -27,6 +27,22 @@ enum DependencyStamp {
     Unknown,
 }
 
+impl PayloadDependencyVersion {
+    // Keep the first observation, but never hide a changed or uncertain stamp
+    // behind an earlier stable one. Only selectors may certify a healthy absence.
+    pub(crate) fn record(self, paths: &mut BTreeMap<PathBuf, Self>) {
+        paths
+            .entry(self.path.clone())
+            .and_modify(|first| {
+                if first.stamp != self.stamp {
+                    first.stamp = DependencyStamp::Unknown;
+                }
+                first.absent_selector &= self.absent_selector && first.stamp == DependencyStamp::Missing;
+            })
+            .or_insert(self);
+    }
+}
+
 /// A native change stamp for one resolved physical rollout, used only to
 /// reuse an already decoded, version-scoped read projection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,11 +86,11 @@ fn dependency_stamp(path: &Path) -> DependencyStamp {
 fn versions(directory: &Path, p: &serde_json::Value) -> io::Result<Vec<PayloadDependencyVersion>> {
     let selected = objects(directory, p)?;
     let mut out = Vec::new();
-    if selected[0]
+    let selected_blocks = selected[0]
         .0
         .extension()
-        .is_some_and(|e| e == replay_chunks::SUFFIX)
-    {
+        .is_some_and(|e| e == replay_chunks::SUFFIX);
+    if selected_blocks {
         let h = p["sha256"].as_str().ok_or_else(|| io::Error::other("missing payload hash"))?;
         out.push(PayloadDependencyVersion {
             path: directory.join(format!("{h}.json")),
@@ -82,15 +98,20 @@ fn versions(directory: &Path, p: &serde_json::Value) -> io::Result<Vec<PayloadDe
             absent_selector: true,
         });
     }
-    out.extend(
-        selected
-            .into_iter()
-            .map(|(path, _)| PayloadDependencyVersion {
-                stamp: dependency_stamp(&path),
-                path,
-                absent_selector: false,
-            }),
-    );
+    for (path, _) in selected {
+        let mut stamp = dependency_stamp(&path);
+        // If the selected legacy shadow vanished before stamping, hydration
+        // can switch to unobserved blocks. Neither a good nor a degraded page
+        // may be reused from this inconsistent snapshot.
+        if !selected_blocks && p.get(replay_chunks::KEY).is_some() && stamp == DependencyStamp::Missing {
+            stamp = DependencyStamp::Unknown;
+        }
+        out.push(PayloadDependencyVersion {
+            stamp,
+            path,
+            absent_selector: false,
+        });
+    }
     Ok(out)
 }
 
@@ -189,14 +210,7 @@ pub async fn payload_dependency_versions(path: &Path) -> io::Result<Vec<PayloadD
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let (physical, file) = crate::compression::open_rollout_file_with_retry(&path)?;
-        let input: Box<dyn Read> = if physical
-            .extension()
-            .is_some_and(|extension| extension == "zst")
-        {
-            Box::new(zstd::stream::read::Decoder::new(file)?)
-        } else {
-            Box::new(file)
-        };
+        let input = crate::compression::scan_input(&physical, file)?;
         let mut reader = std::io::BufReader::new(input);
         let mut paths = BTreeMap::new();
         let mut line = Vec::new();
@@ -212,7 +226,7 @@ pub async fn payload_dependency_versions(path: &Path) -> io::Result<Vec<PayloadD
                 continue;
             }
             for version in versions(&root(&path), &record["payload"])? {
-                paths.entry(version.path.clone()).or_insert(version);
+                version.record(&mut paths);
             }
         }
         Ok(paths.into_values().collect())
@@ -260,14 +274,7 @@ async fn scan_named_payload_versions(
         }
         let (physical, file) = crate::compression::open_rollout_file_with_retry(&path)?;
         let file = BackfillReader(file, stop);
-        let input: Box<dyn Read + '_> = if physical
-            .extension()
-            .is_some_and(|extension| extension == "zst")
-        {
-            Box::new(zstd::stream::read::Decoder::new(file)?)
-        } else {
-            Box::new(file)
-        };
+        let input = crate::compression::scan_input(&physical, file)?;
         let mut reader = std::io::BufReader::new(BackfillReader(input, stop));
         let mut paths = BTreeMap::new();
         let mut line = Vec::new();
@@ -287,7 +294,7 @@ async fn scan_named_payload_versions(
                 continue;
             }
             for version in versions(&root(&path), &record["payload"]).unwrap_or_default() {
-                paths.entry(version.path.clone()).or_insert(version);
+                version.record(&mut paths);
             }
         }
         Ok(paths.into_values().collect())

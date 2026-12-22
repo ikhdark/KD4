@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use codex_code_mode_protocol::CancellationCause;
 use codex_code_mode_protocol::NestedCancellation;
+use codex_code_mode_protocol::NestedTransportOutcome;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use futures::FutureExt;
@@ -197,10 +198,9 @@ pub(super) fn spawn_tool<H: CellHost>(
         }
         let wrapper_received_at = std::time::Instant::now();
         let outcome = match &callback {
-            Ok(Ok(_)) => "transport_completed",
-            Ok(Err(_)) => "transport_failed",
-            Err(_) => "panicked",
-        };
+            Ok(result) => NestedTransportOutcome::from_result(result),
+            Err(_) => NestedTransportOutcome::Panicked,
+        }.as_str();
         info!(
             event.name = "codex.code_mode_nested_tool.wrapper_receipt",
             runtime_tool_call_id = %id,

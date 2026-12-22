@@ -25,6 +25,7 @@ pub use conditional_mutation::mutate_file_if_matches_observing_displaced_delete_
 pub use conditional_mutation::mutate_file_if_matches_with_retention;
 pub use confined_file::directory_case_sensitive;
 pub use confined_file::open_confined_file;
+pub use confined_file::open_guarded_file_no_follow;
 pub use confined_file::open_guarded_regular_file_for_read;
 pub use confined_file::open_regular_file_for_read;
 pub use confined_file::open_regular_file_no_follow;
@@ -63,6 +64,7 @@ pub use patch_capture::with_guard_memo;
 pub use persist_synced::persist_synced_file;
 pub use text_diagnostics::DecodingError;
 pub use text_diagnostics::DecodingErrorKind;
+pub use text_diagnostics::Encoding as TextEncoding;
 pub use text_diagnostics::EncodingDetection;
 pub use text_diagnostics::FinalNewline;
 pub use text_diagnostics::LineEndings;
@@ -75,6 +77,7 @@ pub use walk::response::WalkEntryKind;
 pub use walk::response::WalkError;
 pub use walk::response::WalkOutcome;
 pub use walk::response::WalkStop;
+pub use walk::response::WalkStopReason;
 pub use walk::response::WalkSummary;
 
 use codex_utils_path_uri::PathUri;

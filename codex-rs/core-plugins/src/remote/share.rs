@@ -439,15 +439,10 @@ async fn fetch_created_workspace_plugins(
         let response =
             get_created_workspace_plugins_page(client, config, auth, page_token.as_deref()).await?;
         plugins.extend(response.plugins);
-        let Some(next_page_token) = response.pagination.next_page_token else {
+        page_token = response.pagination.checked_next_token(&mut seen_page_tokens)?;
+        if page_token.is_none() {
             return Ok(plugins);
-        };
-        if !seen_page_tokens.insert(next_page_token.clone()) {
-            return Err(RemotePluginCatalogError::UnexpectedResponse(
-                "remote plugin catalog returned a repeated pagination token".to_string(),
-            ));
         }
-        page_token = Some(next_page_token);
     }
     Err(RemotePluginCatalogError::UnexpectedResponse(format!(
         "remote created workspace plugin listing exceeded {MAX_REMOTE_PLUGIN_LIST_PAGES} pages"

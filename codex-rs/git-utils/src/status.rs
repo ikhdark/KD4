@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::historical::disabled_filter_config;
 use crate::historical::read_git_command_with;
-use crate::historical::relative_git_path;
+use crate::historical::relative_git_paths;
 use crate::historical::spawn_git_read;
 use crate::inspection::MAX_INSPECTION_ENTRIES;
 use crate::inspection::bounded_warnings;
@@ -116,10 +116,7 @@ async fn capture_status(
     if !(1..=MAX_INSPECTION_ENTRIES).contains(&max_files) || paths.len() > 64 {
         return Err("Git status requires max_files 1..1000 and at most 64 paths".into());
     }
-    let paths = paths
-        .iter()
-        .map(|path| relative_git_path(path))
-        .collect::<Result<Vec<_>, _>>()?;
+    let paths = relative_git_paths(&paths)?;
     spawn_git_read(move |control| {
         let (root, output, filters_suppressed) = read_status(&cwd, &paths, false, control)?;
         let mut result = GitStatus {

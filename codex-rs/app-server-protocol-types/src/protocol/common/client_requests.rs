@@ -91,6 +91,21 @@ fn normalize_desktop_params(
     let Some(Value::Object(fields)) = params else {
         return Ok(());
     };
+    if matches!(
+        method,
+        "thread/start" | "thread/resume" | "thread/fork" | "thread/settings/update" | "turn/start"
+    ) {
+        // KD4 has no sandbox, so legacy sandbox values are meaningless here.
+        // Discard them. Do not turn them into a named profile override: that
+        // can change project trust or replace a managed selection.
+        fields.remove("sandbox");
+        fields.remove("sandboxPolicy");
+        if fields.remove("approvalsReviewer").is_some_and(|reviewer| {
+            !reviewer.is_null() && reviewer != serde_json::json!(v2::ApprovalsReviewer::User)
+        }) {
+            return Err(serde_json::Error::custom("KD4 supports user approval review only"));
+        }
+    }
     if matches!(method, "thread/start" | "thread/settings/update" | "turn/start")
         && let Some(value) = fields.remove("disabledPluginIds")
         && !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
@@ -109,7 +124,7 @@ fn normalize_desktop_params(
     if matches!(method, "turn/start" | "thread/settings/update")
         && let Some(mode) = fields.remove("collaborationMode").filter(|value| !value.is_null())
     {
-        if mode["mode"] != "default" || !mode["settings"].is_object() {
+        if mode["mode"] != serde_json::json!(v2::ModeKind::Default) || !mode["settings"].is_object() {
             return Err(serde_json::Error::custom("KD4 requires default collaboration mode with settings"));
         }
         let settings = &mode["settings"];
@@ -375,16 +390,6 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadInjectItemsResponse,
     },
-    SkillsList => "skills/list" {
-        params: v2::SkillsListParams,
-        serialization: global_shared_read("config"),
-        response: v2::SkillsListResponse,
-    },
-    SkillsExtraRootsSet => "skills/extraRoots/set" {
-        params: v2::SkillsExtraRootsSetParams,
-        serialization: global("config"),
-        response: v2::SkillsExtraRootsSetResponse,
-    },
     HooksList => "hooks/list" {
         params: v2::HooksListParams,
         serialization: global_shared_read("config"),
@@ -419,11 +424,6 @@ client_request_definitions! {
         params: v2::PluginReadParams,
         serialization: None,
         response: v2::PluginReadResponse,
-    },
-    PluginSkillRead => "plugin/skill/read" {
-        params: v2::PluginSkillReadParams,
-        serialization: global_shared_read("config"),
-        response: v2::PluginSkillReadResponse,
     },
     PluginShareSave => "plugin/share/save" {
         params: v2::PluginShareSaveParams,
@@ -512,11 +512,6 @@ client_request_definitions! {
         serialization: fs_watch_id(params.watch_id),
         response: v2::FsUnwatchResponse,
     },
-    SkillsConfigWrite => "skills/config/write" {
-        params: v2::SkillsConfigWriteParams,
-        serialization: global("config"),
-        response: v2::SkillsConfigWriteResponse,
-    },
     PluginInstall => "plugin/install" {
         params: v2::PluginInstallParams,
         serialization: global("config"),
@@ -555,11 +550,6 @@ client_request_definitions! {
         // ordered mutation sequence, so they run in the thread's control lane.
         serialization: thread_control_id(params.thread_id),
         response: v2::TurnInterruptResponse,
-    },
-    BugCreate => "bug/create" {
-        params: v2::BugCreateParams,
-        serialization: None,
-        response: v2::BugCreateResponse,
     },
 
     ModelList => "model/list" {
@@ -706,12 +696,6 @@ client_request_definitions! {
         params: v2::SendAddCreditsNudgeEmailParams,
         serialization: global("account-auth"),
         response: v2::SendAddCreditsNudgeEmailResponse,
-    },
-
-    FeedbackUpload => "feedback/upload" {
-        params: v2::FeedbackUploadParams,
-        serialization: None,
-        response: v2::FeedbackUploadResponse,
     },
 
     /// Execute a standalone command (argv vector) subject to server permission checks, without sandbox isolation.

@@ -256,9 +256,7 @@ SELECT child_thread_id FROM owned WHERE child_thread_id != ? ORDER BY child_thre
         .bind(parent.to_string())
         .fetch_all(self.pool.as_ref())
         .await?;
-        rows.into_iter().map(|row| {
-            ThreadId::try_from(row.try_get::<String, _>("child_thread_id")?).map_err(Into::into)
-        }).collect()
+        child_thread_ids(rows)
     }
 
     pub async fn retain_thread_spawn_instruction_snapshot(
@@ -373,11 +371,7 @@ SELECT child_thread_id FROM owned WHERE child_thread_id != ? ORDER BY child_thre
         builder.push(" ORDER BY child_thread_id");
 
         let rows = builder.build().fetch_all(self.pool.as_ref()).await?;
-        rows.into_iter()
-            .map(|row| {
-                ThreadId::try_from(row.try_get::<String, _>("child_thread_id")?).map_err(Into::into)
-            })
-            .collect()
+        child_thread_ids(rows)
     }
 
     async fn list_thread_spawn_descendants_matching(
@@ -427,11 +421,7 @@ ORDER BY depth ASC, child_thread_id ASC
         );
 
         let rows = builder.build().fetch_all(self.pool.as_ref()).await?;
-        rows.into_iter()
-            .map(|row| {
-                ThreadId::try_from(row.try_get::<String, _>("child_thread_id")?).map_err(Into::into)
-            })
-            .collect()
+        child_thread_ids(rows)
     }
 
     /// Persist an open parent-child edge unless the child already has an incoming edge.
@@ -586,6 +576,14 @@ ON CONFLICT(child_thread_id) DO NOTHING
         .fetch_one(executor)
         .await
     }
+}
+
+fn child_thread_ids(rows: Vec<sqlx::sqlite::SqliteRow>) -> anyhow::Result<Vec<ThreadId>> {
+    rows.into_iter()
+        .map(|row| {
+            ThreadId::try_from(row.try_get::<String, _>("child_thread_id")?).map_err(Into::into)
+        })
+        .collect()
 }
 
 async fn validate_thread_spawn_edge(

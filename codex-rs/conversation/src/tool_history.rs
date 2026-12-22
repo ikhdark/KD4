@@ -13,6 +13,7 @@ mod workspace_calls;
 
 pub use artifact_pins::COMPACTION_ARTIFACT_PIN_TOKEN_BUDGET;
 pub use artifact_pins::PreparedArtifactPins;
+pub use checkpoint_pins::PressureRetirementReason;
 pub use checkpoint_pins::projection::SamplingProjectionAnchor;
 pub use checkpoint_pins::projection::ToolHistoryProjection;
 pub use checkpoint_pins::projection::ToolHistorySubstitution;
@@ -33,6 +34,7 @@ pub use phase_checkpoint::is_pressure_retirement_checkpoint_text;
 pub use phase_checkpoint::phase_checkpoint_ids;
 pub(crate) use phase_checkpoint::pressure_reasoning_receipts;
 pub use phase_checkpoint::pressure_retirement_checkpoint;
+pub use read_evidence::EvidenceAttribution;
 pub use read_evidence::ReadStatusQuery;
 pub use read_evidence::compact_read_evidence;
 pub use receipts::*;
@@ -41,6 +43,7 @@ pub use retention::remint_tool_history_state_for_fork;
 pub use sources::SourceDependencyV1;
 pub(crate) use sources::source_dependency_overlaps;
 pub(crate) use sources::source_locator_key;
+pub use sources::source_path_key;
 pub use workspace_calls::WorkspaceCallClassification;
 pub use workspace_calls::classify_workspace_tool_call;
 pub use workspace_calls::classify_workspace_tool_call_at_admission;
@@ -57,12 +60,14 @@ use std::sync::Arc;
 
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
+use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseItem;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
+use crate::digest_writer::is_sha256_hex;
 use crate::workspace::WorkspaceEvidenceIdentity;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -258,6 +263,10 @@ pub struct ToolHistoryState {
     /// existing history checkpoint/journal rather than a separate ledger.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     artifact_directory_members: BTreeMap<String, BTreeSet<String>>,
+    // Rebuilt from the selected rollout's UI notices, never inherited from
+    // a checkpoint that may cover a longer history than a truncated fork.
+    #[serde(skip)]
+    interrupted_steer_artifacts: BTreeSet<String>,
     #[serde(skip)]
     artifact_call_ids: BTreeMap<String, String>,
 
@@ -476,24 +485,25 @@ pub fn canonical_textual_output_identity(
     canonical_model_visible_output_text(body).map(|text| (call_id, text))
 }
 
-fn textual_output_body(item: &ResponseItem) -> Option<(&str, &FunctionCallOutputBody)> {
+fn textual_output(item: &ResponseItem) -> Option<(&str, &FunctionCallOutputPayload)> {
     match item {
         ResponseItem::FunctionCallOutput {
             call_id, output, ..
         }
         | ResponseItem::CustomToolCallOutput {
             call_id, output, ..
-        } => Some((call_id, &output.body)),
+        } => Some((call_id, output)),
         _ => None,
     }
 }
 
+fn textual_output_body(item: &ResponseItem) -> Option<(&str, &FunctionCallOutputBody)> {
+    let (call_id, output) = textual_output(item)?;
+    Some((call_id, &output.body))
+}
+
 fn response_item_output_success(item: &ResponseItem) -> Option<bool> {
-    match item {
-        ResponseItem::FunctionCallOutput { output, .. }
-        | ResponseItem::CustomToolCallOutput { output, .. } => output.success,
-        _ => None,
-    }
+    textual_output(item)?.1.success
 }
 
 fn textual_output_body_mut(item: &mut ResponseItem) -> Option<(&str, &mut FunctionCallOutputBody)> {
@@ -509,26 +519,25 @@ fn textual_output_body_mut(item: &mut ResponseItem) -> Option<(&str, &mut Functi
 }
 
 fn has_non_text_output(item: &ResponseItem) -> bool {
-    let output = match item {
-        ResponseItem::FunctionCallOutput { output, .. }
-        | ResponseItem::CustomToolCallOutput { output, .. } => output,
-        _ => return false,
-    };
-    let FunctionCallOutputBody::ContentItems(items) = &output.body else {
+    let Some((_, FunctionCallOutputBody::ContentItems(items))) = textual_output_body(item) else {
         return false;
     };
     items.iter().any(|item| !matches!(item, FunctionCallOutputContentItem::InputText { .. }))
+}
+
+fn output_text_parts(items: &[FunctionCallOutputContentItem]) -> impl Iterator<Item = &str> {
+    items.iter().filter_map(|item| match item {
+        FunctionCallOutputContentItem::InputText { text } => Some(text.as_str()),
+        FunctionCallOutputContentItem::InputImage { .. }
+        | FunctionCallOutputContentItem::EncryptedContent { .. } => None,
+    })
 }
 
 fn canonical_model_visible_output_text(body: &FunctionCallOutputBody) -> Option<Cow<'_, str>> {
     match body {
         FunctionCallOutputBody::Text(text) => Some(Cow::Borrowed(text)),
         FunctionCallOutputBody::ContentItems(items) => {
-            let mut text_items = items.iter().filter_map(|item| match item {
-                FunctionCallOutputContentItem::InputText { text } => Some(text.as_str()),
-                FunctionCallOutputContentItem::InputImage { .. }
-                | FunctionCallOutputContentItem::EncryptedContent { .. } => None,
-            });
+            let mut text_items = output_text_parts(items);
             let first = text_items.next()?;
             let Some(second) = text_items.next() else {
                 return Some(Cow::Borrowed(first));
@@ -568,64 +577,28 @@ pub fn replace_model_visible_output_text(body: &mut FunctionCallOutputBody, repl
 }
 
 fn textual_output_identity(item: &ResponseItem) -> Option<(&str, &str)> {
-    match item {
-        ResponseItem::FunctionCallOutput {
-            call_id, output, ..
-        }
-        | ResponseItem::CustomToolCallOutput {
-            call_id, output, ..
-        } => model_visible_output_text(&output.body).map(|text| (call_id.as_str(), text)),
-        _ => None,
-    }
+    let (call_id, body) = textual_output_body(item)?;
+    model_visible_output_text(body).map(|text| (call_id, text))
 }
 
 fn model_visible_output_text(body: &FunctionCallOutputBody) -> Option<&str> {
     match body {
         FunctionCallOutputBody::Text(text) => Some(text),
         FunctionCallOutputBody::ContentItems(items) => {
-            let mut text_items = items.iter().filter_map(|item| match item {
-                FunctionCallOutputContentItem::InputText { text } => Some(text.as_str()),
-                FunctionCallOutputContentItem::InputImage { .. }
-                | FunctionCallOutputContentItem::EncryptedContent { .. } => None,
-            });
+            let mut text_items = output_text_parts(items);
             let text = text_items.next()?;
             text_items.next().is_none().then_some(text)
         }
     }
 }
 
-fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 pub(crate) fn item_call_id(item: &ResponseItem) -> Option<&str> {
-    match item {
-        ResponseItem::FunctionCall { call_id, .. }
-        | ResponseItem::CustomToolCall { call_id, .. }
-        | ResponseItem::FunctionCallOutput { call_id, .. }
-        | ResponseItem::CustomToolCallOutput { call_id, .. } => Some(call_id),
-        ResponseItem::ToolSearchCall {
-            call_id: Some(call_id),
-            ..
-        }
-        | ResponseItem::ToolSearchOutput {
-            call_id: Some(call_id),
-            ..
-        } => Some(call_id),
-        _ => None,
-    }
+    crate::tool_occurrence::history_identity(item).map(|(_, _, id)| id)
 }
 
 fn output_call_id(item: &ResponseItem) -> Option<&str> {
-    match item {
-        ResponseItem::FunctionCallOutput { call_id, .. }
-        | ResponseItem::CustomToolCallOutput { call_id, .. } => Some(call_id),
-        ResponseItem::ToolSearchOutput {
-            call_id: Some(call_id),
-            ..
-        } => Some(call_id),
-        _ => None,
-    }
+    let (_, is_call, id) = crate::tool_occurrence::history_identity(item)?;
+    (!is_call).then_some(id)
 }
 
 pub fn sha256(bytes: &[u8]) -> String {

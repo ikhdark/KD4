@@ -101,6 +101,15 @@ fn parse_cmd_plain_commands(command: &[String]) -> Option<Vec<Vec<String>>> {
 /// proof. Quoted data stays whole; only active separators and subexpressions
 /// introduce possible commands. No shell process is launched.
 pub(super) fn possible_powershell_commands(script: &str) -> Vec<Vec<String>> {
+    fn finish(commands: &mut Vec<Vec<String>>, words: &mut Vec<String>, word: &mut String) {
+        if !word.is_empty() {
+            words.push(std::mem::take(word));
+        }
+        if !words.is_empty() {
+            commands.push(std::mem::take(words));
+        }
+    }
+
     let mut commands = Vec::new();
     let mut words = Vec::new();
     let mut word = String::new();
@@ -130,20 +139,13 @@ pub(super) fn possible_powershell_commands(script: &str) -> Vec<Vec<String>> {
                     break;
                 }
             }
-            if !words.is_empty() {
-                commands.push(std::mem::take(&mut words));
-            }
+            finish(&mut commands, &mut words, &mut word);
             continue;
         }
         if ch == '$' && quote != Some('\'') && chars.peek() == Some(&'(') {
             chars.next();
             subexpressions.push(quote.take());
-            if !word.is_empty() {
-                words.push(std::mem::take(&mut word));
-            }
-            if !words.is_empty() {
-                commands.push(std::mem::take(&mut words));
-            }
+            finish(&mut commands, &mut words, &mut word);
             continue;
         }
         if matches!(ch, '\'' | '"') {
@@ -166,12 +168,7 @@ pub(super) fn possible_powershell_commands(script: &str) -> Vec<Vec<String>> {
             continue;
         }
         if matches!(ch, ';' | '|' | '&' | '(' | ')' | '{' | '}' | '\r' | '\n') {
-            if !word.is_empty() {
-                words.push(std::mem::take(&mut word));
-            }
-            if !words.is_empty() {
-                commands.push(std::mem::take(&mut words));
-            }
+            finish(&mut commands, &mut words, &mut word);
             if ch == ')'
                 && let Some(previous) = subexpressions.pop()
             {
@@ -185,12 +182,7 @@ pub(super) fn possible_powershell_commands(script: &str) -> Vec<Vec<String>> {
             word.push(ch);
         }
     }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    if !words.is_empty() {
-        commands.push(words);
-    }
+    finish(&mut commands, &mut words, &mut word);
     for argv in &mut commands {
         if argv.first().is_some_and(|word| word.starts_with('$')) {
             if let Some(index) = argv.iter().position(|word| word == "=") {

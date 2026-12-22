@@ -17,6 +17,7 @@ struct ContextId {
 #[derive(Debug, Default)]
 pub(crate) struct SpanStack {
     stack: Vec<ContextId>,
+    #[expect(clippy::box_collection, reason = "Keep the rarely needed deep-stack index out of the per-thread hot state")]
     entered: Option<Box<HashSet<u64>>>,
 }
 
@@ -55,7 +56,7 @@ impl SpanStack {
 
     #[inline]
     pub(super) fn pop(&mut self, expected_id: &Id) -> bool {
-        let ContextId { id, duplicate } = if self.stack.last().is_some_and(|e| &e.id == expected_id) {
+        let ContextId { id, duplicate } = if matches!(self.stack.last(), Some(e) if &e.id == expected_id) {
             self.stack.pop().expect("the final entry was checked")
         } else if let Some(index) = self.stack.iter().rposition(|e| &e.id == expected_id) {
             self.stack.remove(index)

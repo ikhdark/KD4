@@ -16,6 +16,7 @@ use crate::responses_metadata::subagent_header_value;
 use crate::session::INITIAL_SUBMIT_ID;
 use crate::session::session::Session;
 use crate::session::turn::built_tools;
+use crate::startup_timing::PrewarmStatus;
 use crate::startup_timing::StartupPhase;
 use crate::startup_timing::StartupTimingState;
 use crate::tools::router::ToolRouter;
@@ -103,14 +104,11 @@ impl StartupPreparedRouterCache {
     }
 
     /// A speculative build started before this turn and costs the same as the turn's own, so
-    /// a second build could only finish later while competing with it. `wait` is false when
-    /// the turn could not use the result anyway.
-    pub(crate) async fn take_for_first_turn(&self, wait: bool) -> Option<PreparedStartupRouter> {
-        if wait {
-            let mut building = self.building.subscribe();
-            let finished = building.wait_for(|building| !*building);
-            let _ = tokio::time::timeout(FIRST_TURN_ROUTER_WAIT, finished).await;
-        }
+    /// a second build could only finish later while competing with it.
+    pub(crate) async fn take_for_first_turn(&self) -> Option<PreparedStartupRouter> {
+        let mut building = self.building.subscribe();
+        let finished = building.wait_for(|building| !*building);
+        let _ = tokio::time::timeout(FIRST_TURN_ROUTER_WAIT, finished).await;
         let mut state = self.state.lock().await;
         match std::mem::replace(&mut *state, StartupPreparedRouterState::Closed) {
             StartupPreparedRouterState::Open(prepared) => prepared,
@@ -123,7 +121,7 @@ pub(crate) enum SessionStartupPrewarmResolution {
     Cancelled,
     Ready(Box<ModelClientSession>),
     Unavailable {
-        status: &'static str,
+        status: PrewarmStatus,
         prewarm_duration: Option<Duration>,
     },
 }
@@ -161,7 +159,7 @@ impl SessionStartupPrewarmHandle {
         let age_at_first_turn = started_at.elapsed();
 
         let resolution = if cancellation_token.is_cancelled() {
-            startup_timing.cutoff_router_prewarm("cancelled");
+            startup_timing.cutoff_router_prewarm(PrewarmStatus::Cancelled);
             abort_and_drain_startup(task).await;
             SessionStartupPrewarmResolution::Cancelled
         } else if task.is_finished() {
@@ -169,51 +167,44 @@ impl SessionStartupPrewarmHandle {
         } else {
             // Closing speculative router preparation must not end observation of the
             // separately owned WebSocket dial, which the ordinary turn can still adopt.
-            startup_timing.cutoff_router_prewarm("not_ready");
+            startup_timing.cutoff_router_prewarm(PrewarmStatus::NotReady);
             task.abort();
             drop(task);
             info!("startup websocket prewarm was not ready at first-turn handoff");
             SessionStartupPrewarmResolution::Unavailable {
-                status: "not_ready",
+                status: PrewarmStatus::NotReady,
                 prewarm_duration: Some(started_at.elapsed()),
             }
         };
-        let record_resolution = |status: &'static str, age_status: &'static str| {
-            startup_timing.record_prewarm_status(status);
-            session_telemetry.record_startup_phase(
-                "startup_prewarm_resolve",
-                resolve_started_at.elapsed(),
-                Some(status),
-            );
-            session_telemetry.record_duration(
-                STARTUP_PREWARM_AGE_AT_FIRST_TURN_METRIC,
-                age_at_first_turn,
-                &[("status", age_status)],
-            );
-        };
-        let duration_metric = match &resolution {
+        let (status, duration_metric) = match &resolution {
             SessionStartupPrewarmResolution::Cancelled => {
-                let status = "cancelled";
-                record_resolution(status, status);
-                Some((status, started_at.elapsed()))
+                (PrewarmStatus::Cancelled, Some(started_at.elapsed()))
             }
-            SessionStartupPrewarmResolution::Ready(_) => {
-                record_resolution("ready", "consumed");
-                None
-            }
-            SessionStartupPrewarmResolution::Unavailable {
-                status,
-                prewarm_duration,
-            } => {
-                record_resolution(status, status);
-                prewarm_duration.map(|duration| (*status, duration))
+            SessionStartupPrewarmResolution::Ready(_) => (PrewarmStatus::Ready, None),
+            SessionStartupPrewarmResolution::Unavailable { status, prewarm_duration } => {
+                (*status, *prewarm_duration)
             }
         };
-        if let Some((status, duration)) = duration_metric {
+        startup_timing.record_prewarm_status(status);
+        session_telemetry.record_startup_phase(
+            "startup_prewarm_resolve",
+            resolve_started_at.elapsed(),
+            Some(status.as_str()),
+        );
+        let age_status = match status {
+            PrewarmStatus::Ready => "consumed",
+            other => other.as_str(),
+        };
+        session_telemetry.record_duration(
+            STARTUP_PREWARM_AGE_AT_FIRST_TURN_METRIC,
+            age_at_first_turn,
+            &[("status", age_status)],
+        );
+        if let Some(duration) = duration_metric {
             session_telemetry.record_duration(
                 STARTUP_PREWARM_DURATION_METRIC,
                 duration,
-                &[("status", status)],
+                &[("status", status.as_str())],
             );
         }
         resolution
@@ -231,20 +222,20 @@ impl SessionStartupPrewarmHandle {
                 SessionStartupPrewarmResolution::Ready(Box::new(prewarmed_session))
             }
             Ok(Ok(None)) => SessionStartupPrewarmResolution::Unavailable {
-                status: "transport_not_prepared",
+                status: PrewarmStatus::TransportNotPrepared,
                 prewarm_duration: None,
             },
             Ok(Err(err)) => {
                 warn!("startup websocket prewarm setup failed: {err:#}");
                 SessionStartupPrewarmResolution::Unavailable {
-                    status: "failed",
+                    status: PrewarmStatus::Failed,
                     prewarm_duration: None,
                 }
             }
             Err(err) => {
                 warn!("startup websocket prewarm setup join failed: {err}");
                 SessionStartupPrewarmResolution::Unavailable {
-                    status: "join_failed",
+                    status: PrewarmStatus::JoinFailed,
                     prewarm_duration: Some(started_at.elapsed()),
                 }
             }
@@ -343,11 +334,11 @@ impl Session {
             };
             match result {
                 Ok(_) => {
-                    startup_timing.record_prewarm_status("transport_ready");
+                    startup_timing.record_prewarm_status(PrewarmStatus::TransportReady);
                     Ok(client_session)
                 }
                 Err(err) => {
-                    startup_timing.record_prewarm_status("transport_failed");
+                    startup_timing.record_prewarm_status(PrewarmStatus::TransportFailed);
                     Err(client_session.startup_websocket_preconnect_failure(err))
                 }
             }
@@ -368,22 +359,22 @@ impl Session {
             let _router_build = router_build;
             let result = tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => Ok("cancelled"),
+                _ = cancellation.cancelled() => Ok(PrewarmStatus::Cancelled),
                 result = schedule_startup_prewarm_inner(startup_prewarm_session) => result,
             };
             let status = match &result {
                 Ok(status) => *status,
-                Err(_) => "failed",
+                Err(_) => PrewarmStatus::Failed,
             };
             session_telemetry.record_startup_phase(
                 "startup_prewarm_total",
                 started_at.elapsed(),
-                Some(status),
+                Some(status.as_str()),
             );
             session_telemetry.record_duration(
                 STARTUP_PREWARM_DURATION_METRIC,
                 started_at.elapsed(),
-                &[("status", status)],
+                &[("status", status.as_str())],
             );
             // The speculative router and the optional model transport have
             // independent owners. Do not claim a prewarmed model session here.
@@ -413,11 +404,11 @@ impl Session {
                 _ = session.startup_cancellation.cancelled() => return,
                 result = session.services.code_mode_service.prewarm() => result,
             };
-            let status = if result.is_ok() { "ready" } else { "failed" };
+            let status = if result.is_ok() { PrewarmStatus::Ready } else { PrewarmStatus::Failed };
             session.services.session_telemetry.record_startup_phase(
                 CODE_MODE_PREWARM_PHASE,
                 started_at.elapsed(),
-                Some(status),
+                Some(status.as_str()),
             );
             if let Err(error) = result {
                 warn!(%error, "code-mode host prewarm failed; the first cell will retry startup");
@@ -429,7 +420,7 @@ impl Session {
 
 async fn schedule_startup_prewarm_inner(
     session: Arc<Session>,
-) -> CodexResult<&'static str> {
+) -> CodexResult<PrewarmStatus> {
     let _preparation = session
         .startup_timing
         .begin_phase(StartupPhase::PrewarmPreparation);
@@ -473,7 +464,6 @@ async fn schedule_startup_prewarm_inner(
     let startup_router = built_tools(
         session.as_ref(),
         &step_context,
-        &[],
         &startup_cancellation_token,
     )
     .await?;
@@ -499,5 +489,5 @@ async fn schedule_startup_prewarm_inner(
     // Startup is handshake-only. An optional generate=false request would
     // hold a ready socket until its response drained and force first-turn
     // handoff to discard it. Never transfer a socket with in-flight output.
-    Ok(if published { "router_prepared" } else { "router_discarded" })
+    Ok(if published { PrewarmStatus::RouterPrepared } else { PrewarmStatus::RouterDiscarded })
 }

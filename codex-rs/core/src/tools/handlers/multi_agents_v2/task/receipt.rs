@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use codex_agent_task_store::AgentReceipt;
+use crate::agent::control::completion::receipt_handoff;
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::CriterionEvidenceKind;
@@ -14,7 +14,6 @@ use codex_agent_task_store::ReceiptDraft;
 use codex_agent_task_store::StoreError;
 use codex_agent_task_store::ValidationCall;
 use serde::Deserialize;
-use serde::Serialize;
 
 use super::FunctionCallError;
 use super::SUBMIT_AGENT_RECEIPT_TOOL;
@@ -60,8 +59,6 @@ pub(super) async fn handle_submit_agent_receipt(
     }
     let store = require_typed_store(coordinator, SUBMIT_AGENT_RECEIPT_TOOL)?;
     let mut draft = args.into_receipt_draft(&task)?;
-    // The change check can only blame this worker for paths it patched itself.
-    draft.host_written_paths = coordinator.attempt_written_paths(binding.attempt_id);
     // Plan publication is session-local and can run outside workspace admission.
     // Order completed admission with that owner through the durable seal; a
     // durable plan update in flight must not be mistaken for an empty plan.
@@ -114,6 +111,9 @@ pub(super) async fn handle_submit_agent_receipt(
         }
         require_resolved_receipt_plan(plan)?;
     }
+    // A patch can finish while we wait for the workspace. Read its ledger
+    // under the same lease that protects the dispatch-to-handoff comparison.
+    draft.host_written_paths = coordinator.attempt_written_paths(binding.attempt_id);
     let receipt = store
         .submit_agent_receipt(binding.attempt_id, draft)
         .await
@@ -131,56 +131,6 @@ pub(super) async fn handle_submit_agent_receipt(
     Ok(boxed_tool_output(SubmitAgentReceiptResult { receipt }))
 }
 
-/// The parent-facing result of a sealed receipt. The receipt is the hand-off:
-/// every audited worker spent one more request only restating it in prose.
-fn receipt_handoff(receipt: &AgentReceipt) -> String {
-    fn label<T: Serialize>(value: &T) -> String {
-        serde_json::to_value(value)
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .unwrap_or_default()
-    }
-    fn listed<'a>(items: impl Iterator<Item = &'a str>) -> String {
-        const LISTED: usize = 8;
-        let items = items.collect::<Vec<_>>();
-        let mut text = items.iter().take(LISTED).copied().collect::<Vec<_>>().join("; ");
-        if items.len() > LISTED {
-            text.push_str(&format!("; and {} more", items.len() - LISTED));
-        }
-        text
-    }
-    let mut text = format!(
-        "Receipt sealed with status {}. {}",
-        label(&receipt.status),
-        receipt.summary.trim()
-    );
-    let open = receipt
-        .criterion_results
-        .iter()
-        .filter(|result| result.status != CriterionStatus::Passed)
-        .map(|result| format!("{} {}", result.criterion_id, label(&result.status)))
-        .collect::<Vec<_>>();
-    if !open.is_empty() {
-        text.push_str(&format!("\nCriteria not passed: {}", listed(open.iter().map(String::as_str))));
-    }
-    if !receipt.declared_changes.is_empty() {
-        text.push_str(&format!(
-            "\nChanged: {}",
-            listed(receipt.declared_changes.iter().map(|change| change.path.as_str()))
-        ));
-    }
-    if !receipt.blockers.is_empty() {
-        text.push_str(&format!("\nBlockers: {}", listed(receipt.blockers.iter().map(String::as_str))));
-    }
-    if !receipt.risks.is_empty() {
-        text.push_str(&format!("\nRisks: {}", listed(receipt.risks.iter().map(String::as_str))));
-    }
-    if let Some(next_action) = receipt.next_action.as_deref().filter(|next| !next.trim().is_empty()) {
-        text.push_str(&format!("\nNext action: {}", next_action.trim()));
-    }
-    text
-}
-
 fn require_resolved_receipt_plan(
     plan: &crate::plan_store::PlanExecutionSnapshot,
 ) -> Result<(), FunctionCallError> {
@@ -196,7 +146,7 @@ fn require_resolved_receipt_plan(
         ),
     );
     failure.safe_next_actions = vec![
-        "Continue any unmet work. For a fulfilled original requirement or pin, complete all mapped steps and pass that exact requirement ID in update_plan resolve with the current expected_revision. Combine resolve with final status changes, or send only resolve and expected_revision for unchanged stored rows, including unmapped fulfilled pins. For an inventory ID, use update_plan inventory.dispositions instead of resolve. Resubmit completed only after the unresolved requirements are cleared. If genuinely blocked, keep the outstanding requirements open and submit a truthful blocked receipt.".into(),
+        "Continue any unmet work. For a fulfilled original requirement or pin, complete all mapped steps and pass that exact requirement ID in update_plan resolve with the current expected_revision. Combine resolve with final status changes, or send only resolve and expected_revision for unchanged stored rows, including unmapped fulfilled pins. For native follow-up inventory follow the owner's indicated next operation; for ordinary agent-owned inventory and parent-owned spawn rows, use update_plan inventory.dispositions instead of resolve. Resubmit completed only after the unresolved requirements are cleared. If genuinely blocked, keep the outstanding requirements open and submit a truthful blocked receipt.".into(),
     ];
     if !plan.stale_validation_ids.is_empty() {
         failure.safe_next_actions.insert(

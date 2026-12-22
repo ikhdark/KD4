@@ -1,5 +1,7 @@
 use super::Turn;
+use crate::protocol::v2::AdditionalContextEntry;
 use crate::protocol::v2::UserInput;
+use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -13,6 +15,10 @@ pub struct QueuedSubmission {
     pub id: String,
     pub client_user_message_id: Option<String>,
     pub input: Vec<UserInput>,
+    /// Stored with the input; input-only edits preserve these fragments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub additional_context: Option<IndexMap<String, AdditionalContextEntry>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -51,6 +57,19 @@ pub struct ThreadQueueSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub supports_expected_revision: Option<bool>,
+    /// Only send turn/steer with queuedSubmissionId and expectedRevision to supporting peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub supports_queued_steer: Option<bool>,
+    /// True when add stores additionalContext for both start and guarded steer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub supports_additional_context: Option<bool>,
+    /// Entries without a subscribed automatic starter on this server. This
+    /// can change without a revision change; it does not grant start authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub manual_only_submission_ids: Option<Vec<String>>,
     pub paused: bool,
     pub pending_start: Option<ThreadQueuePendingStart>,
     /// Bounded recent receipts. An absent ID is unknown/expired, never proof of
@@ -88,12 +107,16 @@ pub struct ThreadQueueAcceptedSubmission {
 pub struct ThreadQueueAddParams {
     #[schemars(length(min = 1))]
     pub thread_id: String,
-    /// Must contain usable input. Text and inline local-path content share a 1,048,576-character
-    /// limit. The durable queue is limited to 100 entries and 16 MiB of serialized state,
-    /// including any sealed local image data.
+    /// Must contain usable input. Instructions are limited to 1,048,576 characters.
+    /// Local-path attachments allow up to 32 MiB total, subject to locator and transport limits.
+    /// The durable queue holds at most 100 entries and 16 MiB of serialized state, including sealed local images.
     #[schemars(length(min = 1))]
     #[ts(as = "Vec<crate::protocol::v2::turn::SubmittedUserInput>")]
     pub input: Vec<UserInput>,
+    /// Same context limits as turn/start. Part of keyed retry identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub additional_context: Option<IndexMap<String, AdditionalContextEntry>>,
     /// Stable identity within this thread. Retrying the same input returns the existing
     /// submission while its entry or bounded receipt is retained; different input conflicts.
     /// Supply an ID for retry recovery. Omission requests an unkeyed add, not a safe retry.
@@ -175,9 +198,10 @@ pub struct ThreadQueueReplaceParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadQueueReplaceResponse {
-    /// The stored submission. If `omitEchoedInput` was requested and supported,
-    /// `input` is empty in this acknowledgement only. Use the queue list for
-    /// the authoritative input.
+    /// Acknowledges the replacement. With `operationId`, both the initial reply
+    /// and retries omit inherited `additionalContext`. With `omitEchoedInput`
+    /// supported and requested, `input` is empty in the reply only. Use the
+    /// queue list for the authoritative pending submission.
     pub queued_submission: QueuedSubmission,
     /// One pending submission superseded if its effective input changed, otherwise zero.
     /// Absent only when reading a response from a legacy server.
@@ -291,6 +315,11 @@ pub struct ThreadQueueDeleteParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable, type = "number | null")]
     pub expected_revision: Option<u64>,
+    /// For a standalone delete with expectedRevision, recheck automatic start
+    /// of the newly exposed head. Omit for clear, edit, and transfer operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub wake_next: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -372,6 +401,7 @@ pub struct ThreadQueueChangedNotification {
     /// Committed revision at publication; this is an invalidation, not a queue
     /// snapshot. Notifications may coalesce; refresh after reconnect or a lost
     /// acknowledgement. A replacement no-op does not advance the revision.
+    /// An invalidation without a revision may signal changed automatic-start capabilities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     #[ts(type = "number")]

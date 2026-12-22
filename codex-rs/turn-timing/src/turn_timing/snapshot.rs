@@ -413,10 +413,7 @@ impl TurnTimingStateInner {
         }
         let mut model_requests = self.model_requests.clone();
         for (origin, (_, elapsed_ns)) in &self.active_tool_origins {
-            if let Some(request) = model_requests.iter_mut().find(|request| {
-                request.generation_index == *origin
-                    && request.generation_owner
-            }) {
+            if let Some(request) = model_requests.iter_mut().find(|request| request.owns_generation(*origin)) {
                 add_saturating(
                     &mut request.tool_active_union_ns,
                     *elapsed_ns,

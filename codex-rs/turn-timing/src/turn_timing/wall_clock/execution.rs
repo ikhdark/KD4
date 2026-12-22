@@ -10,9 +10,10 @@ use serde_json::json;
 
 use super::{
     Inputs, Operations, intersect, length, merged, ns, ratio, reasons, span, status, summary,
-    tool_inventory_complete, unavailable,
+    MetricStatus, unavailable,
 };
 use crate::turn_timing::tools::{ToolActionClass, tool_action_class};
+use crate::turn_timing::{CausalAgentKind, ToolDispatchOutcome};
 
 const MAX_CLASS_ROWS: usize = 32;
 const MAX_DELEGATION_ROWS: usize = 64;
@@ -135,14 +136,14 @@ pub(super) fn initialization_burden(ops: &Operations<'_>, timing: &TurnTiming, d
     })
 }
 
-pub(super) fn material_progress(timing: &TurnTiming, duration: u64) -> (Value, Value, Value) {
+pub(super) fn material_progress(timing: &TurnTiming, duration: u64, complete: bool) -> (Value, Value, Value) {
     let mut events = Vec::new();
     if let Some(at) = ns(timing.milestones.first_successful_domain_action_ms) {
         events.push((at, "successful_domain_tool"));
     }
     for call in &timing.tool_calls {
         if tool_action_class(&call.tool_name) == ToolActionClass::Domain
-            && call.outcome.as_deref() == Some("success")
+            && call.outcome.as_deref() == Some(ToolDispatchOutcome::Success.as_str())
             && let Some(at) = ns(call
                 .handler_exit_at_ms
                 .or(call.output_collected_at_ms)
@@ -164,7 +165,6 @@ pub(super) fn material_progress(timing: &TurnTiming, duration: u64) -> (Value, V
             events.push((at, "accepted_final_full_content"));
         }
     }
-    let complete = tool_inventory_complete(timing);
     let (Some(first), Some(last)) = (
         events.iter().min_by_key(|event| event.0),
         events.iter().max_by_key(|event| event.0),
@@ -180,28 +180,28 @@ pub(super) fn material_progress(timing: &TurnTiming, duration: u64) -> (Value, V
     // not an exact account of when useful work stopped.
     if !complete {
         return (
-            json!({"status": "partial", "valueNs": first.0, "event": first.1,
+            json!({"status": MetricStatus::Partial, "valueNs": first.0, "event": first.1,
                 "upperBound": true, "gaps": ["incomplete_tool_inventory"]}),
-            json!({"status": "partial", "valueNs": last.0, "event": last.1,
+            json!({"status": MetricStatus::Partial, "valueNs": last.0, "event": last.1,
                 "shareOfTurn": ratio(last.0.min(duration), duration),
                 "lowerBound": true, "gaps": ["incomplete_tool_inventory"]}),
-            json!({"status": "partial", "valueNs": duration.saturating_sub(last.0),
+            json!({"status": MetricStatus::Partial, "valueNs": duration.saturating_sub(last.0),
                 "finalizationNs": timing.exclusive.finalization_ns,
                 "upperBound": true, "gaps": ["incomplete_tool_inventory"]}),
         );
     }
     (
-        json!({"status": "available", "valueNs": first.0, "event": first.1}),
-        json!({"status": "available", "valueNs": last.0, "event": last.1,
+        json!({"status": MetricStatus::Available, "valueNs": first.0, "event": first.1}),
+        json!({"status": MetricStatus::Available, "valueNs": last.0, "event": last.1,
             "shareOfTurn": ratio(last.0.min(duration), duration)}),
-        json!({"status": "available", "valueNs": duration.saturating_sub(last.0),
+        json!({"status": MetricStatus::Available, "valueNs": duration.saturating_sub(last.0),
             "finalizationNs": timing.exclusive.finalization_ns}),
     )
 }
 
 pub(super) fn delegation(ops: &Operations<'_>, timing: &TurnTiming, inputs: &Inputs<'_>) -> Value {
     let unavailable = |reason: &str| json!({
-        "status": "unavailable", "children": null, "joined": null,
+        "status": MetricStatus::Unavailable, "children": null, "joined": null,
         "unmatchedJoinObservations": null, "rows": [], "gaps": [reason],
     });
     let Some(agents) = timing.measurement_evidence.as_ref()
@@ -231,12 +231,12 @@ pub(super) fn delegation(ops: &Operations<'_>, timing: &TurnTiming, inputs: &Inp
             gaps.insert("invalid_causal_agent_observation");
             continue;
         };
-        match row["kind"].as_str() {
-            Some("spawn") => {
+        match row["kind"].as_str().and_then(CausalAgentKind::from_wire) {
+            Some(CausalAgentKind::Spawn) => {
                 spawns.entry(child).and_modify(|spawn| *spawn = None).or_insert(Some((execution, at)));
             }
-            Some("join") => joins.entry(child).or_default().push((execution, at)),
-            _ => { gaps.insert("invalid_causal_agent_observation"); }
+            Some(CausalAgentKind::Join) => joins.entry(child).or_default().push((execution, at)),
+            None => { gaps.insert("invalid_causal_agent_observation"); }
         }
     }
     let mut totals = [Some(0u64); 4];
@@ -320,7 +320,7 @@ pub(super) fn delegation(ops: &Operations<'_>, timing: &TurnTiming, inputs: &Inp
         unmatched_join_observations += unmatched.len();
         // This child was observed joining; no native span from spawn to
         // join is available, so do not guess overlap, overhead or savings.
-        rows.push(json!({"childSession": child, "joined": true, "status": "partial",
+        rows.push(json!({"childSession": child, "joined": true, "status": MetricStatus::Partial,
             "gaps": [reason], "joinObservations": unmatched,
             "delegatedSpanNs": null, "spawnOverheadNs": null, "breakEvenLatencyNs": null}));
     }
@@ -350,6 +350,6 @@ pub(super) fn delegation(ops: &Operations<'_>, timing: &TurnTiming, inputs: &Inp
             "spawnOrSelectedJoinEnvelope": length(&merged(spawn_spans)), "lowerBound": !gaps.is_empty()},
         "rows": rows,
         "omittedRows": omitted,
-        "childWorkComparison": {"status": "requires_child_capture"},
+        "childWorkComparison": {"status": MetricStatus::RequiresChildCapture},
     })
 }

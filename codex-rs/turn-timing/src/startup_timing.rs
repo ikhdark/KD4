@@ -4,6 +4,9 @@ use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+mod status;
+pub use status::{ExecutorStatus, PrewarmStatus};
+
 const STARTUP_TIMING_SCHEMA_VERSION: u16 = 3;
 const FIRST_TRANSPORT_BOUNDARY: &str = "first_client_transport_attempt_entry";
 
@@ -322,10 +325,10 @@ struct StartupTimingInner {
     session_initializing: bool,
     active: ActivePhases,
     phases: StartupPhaseTiming,
-    prewarm_status: Option<String>,
+    prewarm_status: Option<PrewarmStatus>,
     prewarm_cancel_requested: bool,
     session_cancellation_observed: bool,
-    executor_status: &'static str,
+    executor_status: ExecutorStatus,
     invalid_transition_count: u32,
     clock_regression_count: u32,
     saturation_count: u32,
@@ -359,7 +362,7 @@ impl StartupTimingState {
                 prewarm_status: None,
                 prewarm_cancel_requested: false,
                 session_cancellation_observed: false,
-                executor_status: "not_observed",
+                executor_status: ExecutorStatus::NotObserved,
                 invalid_transition_count: 0,
                 clock_regression_count: 0,
                 saturation_count: 0,
@@ -392,10 +395,10 @@ impl StartupTimingState {
         }
     }
 
-    pub fn record_prewarm_status(&self, status: impl Into<String>) {
+    pub fn record_prewarm_status(&self, status: PrewarmStatus) {
         let mut inner = self.inner();
         if inner.completed_snapshot.is_none() && !inner.prewarm_cancel_requested {
-            inner.prewarm_status = Some(status.into());
+            inner.prewarm_status = Some(status);
         }
     }
 
@@ -448,16 +451,16 @@ impl StartupTimingState {
 
     /// Close router preparation at handoff without awaiting task cleanup.
     /// The transport dial has a separate owner and can still be in progress.
-    pub fn cutoff_router_prewarm(&self, status: &'static str) {
+    pub fn cutoff_router_prewarm(&self, status: PrewarmStatus) {
         let mut inner = self.inner();
         if inner.completed_snapshot.is_some() || inner.prewarm_cancel_requested {
             return;
         }
         inner.advance(self.clock.sample().monotonic_ns);
         inner.prewarm_cancel_requested = true;
-        inner.prewarm_status = Some(status.to_string());
+        inner.prewarm_status = Some(status);
         inner.active.prewarm_preparation = 0;
-        let event = inner.lifecycle_event(self.clock.sample(), "cancellation_requested", None, None, Some(status), None, None);
+        let event = inner.lifecycle_event(self.clock.sample(), "cancellation_requested", None, None, Some(status.as_str()), None, None);
         drop(inner);
         if let Some(event) = event { event.trace(); }
     }
@@ -484,7 +487,7 @@ impl StartupTimingState {
         if let Some(event) = event { event.trace(); }
     }
 
-    pub fn record_executor_status(&self, status: &'static str) {
+    pub fn record_executor_status(&self, status: ExecutorStatus) {
         let mut inner = self.inner();
         if inner.completed_snapshot.is_none() {
             inner.executor_status = status;
@@ -703,12 +706,12 @@ impl StartupTimingInner {
                 && self.clock_regression_count == 0
                 && self.saturation_count == 0,
             prewarm_status: if speculative_active && !self.prewarm_cancel_requested {
-                Some("in_progress_at_cutoff".to_string())
+                Some(PrewarmStatus::InProgressAtCutoff)
             } else {
-                self.prewarm_status.clone()
-            },
+                self.prewarm_status
+            }.map(|status| status.as_str().to_owned()),
             prewarm_cancel_requested: self.prewarm_cancel_requested,
-            executor_status: self.executor_status,
+            executor_status: self.executor_status.as_str(),
             phases: self.phases.clone(),
             invalid_transition_count: self.invalid_transition_count,
             clock_regression_count: self.clock_regression_count,

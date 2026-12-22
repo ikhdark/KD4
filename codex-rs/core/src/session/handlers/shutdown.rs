@@ -38,6 +38,7 @@ pub(super) struct RuntimeShutdown {
     abort: Result<Option<tokio::task::JoinHandle<()>>, String>,
     services: ShutdownServicesObservation,
     snapshot_pending: bool,
+    terminal_pending: bool,
     tool_history_flush_timed_out: bool,
 }
 
@@ -215,14 +216,23 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) -> RuntimeShut
         abort,
         services,
         snapshot_pending,
+        terminal_pending,
         tool_history_flush_timed_out,
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum PersistenceShutdownError {
+    #[error("{0}")]
+    Pending(&'static str),
+    #[error("{0}")]
+    Failed(String),
 }
 
 pub(super) async fn shutdown_thread_persistence(
     sess: &Arc<Session>,
     runtime: RuntimeShutdown,
-) -> Result<(), String> {
+) -> Result<(), PersistenceShutdownError> {
     let RuntimeShutdown {
         mut observation,
         abort,
@@ -397,17 +407,17 @@ pub(super) async fn shutdown_thread_persistence(
         TOOL_HISTORY_SHUTDOWN_FLUSH_TIMEOUT
     };
     let result = match tokio::time::timeout(timeout, owner).await {
-        Ok(Ok(result)) => result,
+        Ok(Ok(result)) => result.map_err(PersistenceShutdownError::Failed),
         Ok(Err(error)) => {
             let error = format!("thread persistence shutdown owner failed: {error}");
             observation = crate::session::ShutdownObservation::Failed(error.clone());
-            Err(error)
+            Err(PersistenceShutdownError::Failed(error))
         }
         Err(_) => {
             if matches!(observation, crate::session::ShutdownObservation::Complete) {
                 observation = crate::session::ShutdownObservation::Pending(PERSISTENCE_SHUTDOWN_PENDING);
             }
-            Err(PERSISTENCE_SHUTDOWN_PENDING.to_string())
+            Err(PersistenceShutdownError::Pending(PERSISTENCE_SHUTDOWN_PENDING))
         }
     };
     store_observation(observation);
@@ -421,10 +431,18 @@ pub async fn shutdown(sess: &Arc<Session>, sub_id: String) -> bool {
 
 pub(super) async fn finish_shutdown(sess: &Arc<Session>, sub_id: String, mut runtime: RuntimeShutdown) -> bool {
     if let Some(error) = runtime.error.take() {
-        sess.send_event_raw(Event {
-            id: sub_id.clone(),
-            msg: EventMsg::Error(error.to_error_event(/*message_prefix*/ None)),
-        })
+        // A timed-out terminal producer or history checkpoint may still own
+        // the rollout append lock. Do not re-enter it before the handoff.
+        sess.send_event_raw_with_persistence(
+            Event {
+                id: sub_id.clone(),
+                msg: EventMsg::Error(error.to_error_event(/*message_prefix*/ None)),
+            },
+            !runtime.terminal_pending
+                && !runtime.tool_history_flush_timed_out
+                // The final submission drain can register late queued aborts.
+                && sess.terminal_tasks.is_empty(),
+        )
         .await;
     }
     info!(target: "codex_core::session::handlers", "Shutting down Codex instance");
@@ -447,16 +465,21 @@ pub(super) async fn finish_shutdown(sess: &Arc<Session>, sub_id: String, mut run
 
     // Gracefully flush and shutdown thread persistence on session end so later
     // durable-state reads do not race with the background writer.
-    if let Err(e) = shutdown_thread_persistence(sess, runtime).await {
-        warn!(target: "codex_core::session::handlers", "failed to shutdown thread persistence: {e}");
-        let event = Event {
-            id: sub_id.clone(),
-            msg: EventMsg::Error(ErrorEvent {
-                message: format!("Failed to confirm thread persistence shutdown: {e}"),
+    if let Err(outcome) = shutdown_thread_persistence(sess, runtime).await {
+        warn!(target: "codex_core::session::handlers", thread_id = %sess.thread_id, %sub_id, %outcome, "thread persistence shutdown unconfirmed");
+        let msg = match outcome {
+            PersistenceShutdownError::Pending(message) => EventMsg::Warning(WarningEvent {
+                message: message.to_string(),
+            }),
+            PersistenceShutdownError::Failed(error) => EventMsg::Error(ErrorEvent {
+                message: format!("Failed to confirm thread persistence shutdown: {error}"),
                 codex_error_info: Some(CodexErrorInfo::Other),
             }),
         };
-        sess.send_event_raw(event).await;
+        // Like ShutdownComplete, this is a live observation. A diagnostic
+        // append here could block behind the timed-out writer or land after
+        // its final durable checkpoint.
+        sess.deliver_event_raw(Event { id: sub_id.clone(), msg }).await;
     }
 
     let event = Event {

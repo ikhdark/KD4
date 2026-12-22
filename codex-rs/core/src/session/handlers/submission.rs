@@ -1,4 +1,5 @@
 use super::*;
+use super::shutdown::PersistenceShutdownError;
 use super::shutdown::RuntimeShutdown;
 use super::shutdown::finish_shutdown;
 use super::shutdown::shutdown_session_runtime;
@@ -10,12 +11,61 @@ use tracing::info_span;
 use tracing::debug;
 
 fn is_cancellable_preparation(op: &Op) -> bool {
-    matches!(op, Op::UserInput { .. } | Op::Review { .. } | Op::Compact)
+    matches!(op, Op::UserInput { .. } | Op::Compact)
+}
+
+#[derive(Default)]
+struct PreparationAborts {
+    tail: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PreparationAborts {
+    async fn cancel_queued(
+        &mut self,
+        sess: &Arc<Session>,
+        queued: crate::session::QueuedSubmission,
+        reason: TurnAbortReason,
+    ) {
+        let cancellable = is_cancellable_preparation(&queued.submission.op);
+        let id = queued.submission.id.clone();
+        self.cancel(sess, id, cancellable, reason, Some(queued)).await;
+    }
+
+    async fn cancel(
+        &mut self,
+        sess: &Arc<Session>,
+        id: String,
+        cancellable: bool,
+        reason: TurnAbortReason,
+        queued: Option<crate::session::QueuedSubmission>,
+    ) {
+        // Reject admission immediately, even behind a stalled earlier append.
+        let event = cancel_preparation(sess, id, reason).await;
+        if !cancellable {
+            return;
+        }
+        // Keep the queue bounded and its aborts ordered, without making the
+        // control loop wait for the rollout lock. Retirement joins these same
+        // producers, including any accepted during the final buffer drain.
+        let previous = self.tail.take();
+        self.tail = Some(sess.terminal_tasks.spawn({
+            let sess = Arc::clone(sess);
+            async move {
+                // Keep both the admission permit and any manual compact ID
+                // reserved until publication, just as in inline dispatch.
+                let _queued = queued;
+                if let Some(previous) = previous {
+                    let _ = previous.await;
+                }
+                sess.send_event_raw(event).await;
+            }
+            .in_current_span()
+        }));
+    }
 }
 
 pub(in crate::session) async fn submission_loop(
     sess: Arc<Session>,
-    config: Arc<Config>,
     rx_sub: Receiver<crate::session::QueuedSubmission>,
 ) {
     let _execution_permit_thread_cleanup = sess
@@ -30,6 +80,7 @@ pub(in crate::session) async fn submission_loop(
     let mut pending: Option<(String, bool, futures::future::BoxFuture<'static, bool>)> = None;
     let mut shutdown_received = false;
     let mut exec_approval_tail = None;
+    let mut aborts = PreparationAborts::default();
     let mut shutdown_runtime: Option<(
         String,
         futures::future::BoxFuture<'static, RuntimeShutdown>,
@@ -45,8 +96,7 @@ pub(in crate::session) async fn submission_loop(
                     let sub_id = sub_id.clone();
                     rx_sub.close();
                     while let Ok(queued) = rx_sub.try_recv() {
-                        let cancellable = is_cancellable_preparation(&queued.submission.op);
-                        cancel_queued_preparation(&sess, queued.submission.id, cancellable, TurnAbortReason::SessionShutdown).await;
+                        aborts.cancel_queued(&sess, queued, TurnAbortReason::SessionShutdown).await;
                     }
                     finish_shutdown(&sess, sub_id, runtime_shutdown).await;
                     shutdown_received = true;
@@ -59,10 +109,9 @@ pub(in crate::session) async fn submission_loop(
                             | Op::UserInputAnswer { .. } | Op::RequestPermissionsResponse { .. }
                             | Op::DynamicToolResponse { .. } | Op::ResolveElicitation { .. })
                         {
-                            dispatch_submission(Arc::clone(&sess), Arc::clone(&config), queued, Some(&mut exec_approval_tail)).await;
+                            dispatch_submission(Arc::clone(&sess), queued, Some(&mut exec_approval_tail)).await;
                         } else {
-                            let cancellable = is_cancellable_preparation(&queued.submission.op);
-                            cancel_queued_preparation(&sess, queued.submission.id, cancellable, TurnAbortReason::SessionShutdown).await;
+                            aborts.cancel_queued(&sess, queued, TurnAbortReason::SessionShutdown).await;
                         }
                     }
                 }
@@ -75,7 +124,8 @@ pub(in crate::session) async fn submission_loop(
         if sess.tx_event.is_closed() {
             break;
         }
-        if pending.is_none()
+        if aborts.tail.is_none()
+            && pending.is_none()
             && let Some(queued) = ordered.pop_front()
         {
             let queued: crate::session::QueuedSubmission = queued;
@@ -85,13 +135,23 @@ pub(in crate::session) async fn submission_loop(
                 cancellable,
                 Box::pin(dispatch_submission(
                     Arc::clone(&sess),
-                    Arc::clone(&config),
                     queued,
                     None,
                 )),
             ));
         }
-        let queued = if let Some((_, _, preparation)) = pending.as_mut() {
+        let queued = if let Some(tail) = aborts.tail.as_mut() {
+            // Ordinary work cannot overtake an interrupt's queued aborts.
+            tokio::select! {
+                biased;
+                _ = sess.tx_event.closed() => break,
+                _ = tail => {
+                    aborts.tail = None;
+                    continue;
+                }
+                received = rx_sub.recv() => received,
+            }
+        } else if let Some((_, _, preparation)) = pending.as_mut() {
             tokio::select! {
                 biased;
                 _ = sess.tx_event.closed() => break,
@@ -142,19 +202,12 @@ pub(in crate::session) async fn submission_loop(
                 interrupt(&sess).instrument(span).await;
             }
             if let Some((id, cancellable)) = cancelled_preparation {
-                cancel_queued_preparation(&sess, id, cancellable, abort_reason.clone()).await;
+                aborts.cancel(&sess, id, cancellable, abort_reason.clone(), None).await;
             }
             let mut retained = std::collections::VecDeque::new();
             while let Some(deferred) = ordered.pop_front() {
-                let cancellable = is_cancellable_preparation(&deferred.submission.op);
-                if shutting_down || cancellable {
-                    cancel_queued_preparation(
-                        &sess,
-                        deferred.submission.id,
-                        cancellable,
-                        abort_reason.clone(),
-                    )
-                    .await;
+                if shutting_down || is_cancellable_preparation(&deferred.submission.op) {
+                    aborts.cancel_queued(&sess, deferred, abort_reason.clone()).await;
                 } else {
                     retained.push_back(deferred);
                 }
@@ -172,7 +225,7 @@ pub(in crate::session) async fn submission_loop(
             ));
             continue;
         }
-        if dispatch_submission(Arc::clone(&sess), Arc::clone(&config), queued, Some(&mut exec_approval_tail)).await {
+        if dispatch_submission(Arc::clone(&sess), queued, Some(&mut exec_approval_tail)).await {
             shutdown_received = true;
             break;
         }
@@ -188,17 +241,10 @@ pub(in crate::session) async fn submission_loop(
     // loop exits only for teardown, so these cancellations are shutdowns.
     if let Some((id, cancellable, preparation)) = pending.take() {
         drop(preparation);
-        cancel_queued_preparation(&sess, id, cancellable, TurnAbortReason::SessionShutdown).await;
+        aborts.cancel(&sess, id, cancellable, TurnAbortReason::SessionShutdown, None).await;
     }
     for queued in ordered {
-        let cancellable = is_cancellable_preparation(&queued.submission.op);
-        cancel_queued_preparation(
-            &sess,
-            queued.submission.id,
-            cancellable,
-            TurnAbortReason::SessionShutdown,
-        )
-        .await;
+        aborts.cancel_queued(&sess, queued, TurnAbortReason::SessionShutdown).await;
     }
     // If the submission loop exits because the channel closed without an
     // explicit shutdown op, still run session teardown.
@@ -206,12 +252,18 @@ pub(in crate::session) async fn submission_loop(
         let mut runtime = shutdown_session_runtime(&sess).await;
         if let Some(error) = runtime.error.take() {
             warn!(target: "codex_core::session::handlers",
-                "completed-tool history was not durable when the submission channel closed: {error}"
+                "session shutdown after submission channel closed: {error}"
             );
         }
         sess.emit_thread_stop_lifecycle().await;
-        if let Err(err) = shutdown_thread_persistence(&sess, runtime).await {
-            warn!(target: "codex_core::session::handlers", "failed to shutdown thread persistence after submission channel closed: {err}");
+        match shutdown_thread_persistence(&sess, runtime).await {
+            Ok(()) => {}
+            Err(PersistenceShutdownError::Pending(message)) => {
+                warn!(target: "codex_core::session::handlers", "submission channel closed: {message}");
+            }
+            Err(PersistenceShutdownError::Failed(err)) => {
+                warn!(target: "codex_core::session::handlers", "failed to shutdown thread persistence after submission channel closed: {err}");
+            }
         }
     }
     // ShutdownComplete can precede accepted late terminal producers. Close only
@@ -228,7 +280,6 @@ pub(in crate::session) async fn submission_loop(
 
 async fn dispatch_submission(
     sess: Arc<Session>,
-    config: Arc<Config>,
     queued: crate::session::QueuedSubmission,
     exec_approval_tail: Option<&mut ExecApprovalTail>,
 ) -> bool {
@@ -252,7 +303,7 @@ async fn dispatch_submission(
     );
     let dispatch_span = submission_dispatch_span(&sub);
     async {
-        if matches!(&sub.op, Op::UserInput { .. } | Op::Review { .. }) {
+        if matches!(&sub.op, Op::UserInput { .. }) {
             // An interrupt cancels startup for the previous preparation. Only a
             // newly admitted request may reopen it; retries inside cancelled
             // work must continue to observe cancellation. The ordered dispatcher
@@ -341,8 +392,11 @@ async fn dispatch_submission(
                 compact(&sess, sub.id.clone(), &admission).await;
                 false
             }
-            Op::ThreadRollback { num_turns } => {
-                thread_rollback(&sess, sub.id.clone(), num_turns).await;
+            Op::ThreadRollback {
+                num_turns,
+                expected_turn_id,
+            } => {
+                thread_rollback(&sess, sub.id.clone(), num_turns, expected_turn_id.as_deref()).await;
                 false
             }
             Op::RunUserShellCommand { command } => {
@@ -371,10 +425,6 @@ async fn dispatch_submission(
                 false
             }
             Op::Shutdown => shutdown(&sess, sub.id.clone()).await,
-            Op::Review { review_request } => {
-                review(&sess, &config, sub.id.clone(), review_request).await;
-                false
-            }
 
             _ => false, // Ignore unknown ops; enum is non_exhaustive to allow extensions.
         }

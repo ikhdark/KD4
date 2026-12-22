@@ -143,7 +143,13 @@ impl Decoder {
             Length(0)
                 | Chunked {
                     state: ChunkedState::End,
-                    ..
+                    chunk_len: _,
+                    chunk_line_bytes: _,
+                    extensions_cnt: _,
+                    trailers_buf: _,
+                    trailers_cnt: _,
+                    h1_max_headers: _,
+                    h1_max_header_size: _,
                 }
                 | Eof(true)
         )
@@ -726,7 +732,7 @@ fn decode_trailers(buf: &mut BytesMut, count: usize) -> Result<HeaderMap, io::Er
                     }
                 };
 
-                trailers.try_append(name, value).map_err(|_| {
+                trailers.try_append(name, value).map_err(|_err| {
                     io::Error::new(io::ErrorKind::InvalidData, "too many trailer fields")
                 })?;
             }

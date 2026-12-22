@@ -324,8 +324,6 @@ pub struct ModelInfo {
     pub uses_default_base_instructions: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_messages: Option<ModelMessages>,
-    #[serde(default)]
-    pub include_skills_usage_instructions: bool,
     /// Whether the model needs the generic Apps usage block. A catalog that
     /// does not say is assumed to need it.
     #[serde(default = "default_true")]

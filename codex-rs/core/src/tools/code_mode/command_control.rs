@@ -1,6 +1,8 @@
 //! Nested command lifecycle controls and model-visible recovery receipts.
 
+use codex_code_mode::command_outcome::ExecutionState;
 use codex_protocol::models::FunctionCallOutputContentItem;
+use codex_tool_artifacts::RetentionLimitReason;
 use codex_tools::ToolName;
 use serde_json::Value as JsonValue;
 use sha2::Digest;
@@ -102,8 +104,8 @@ pub(super) fn command_control_receipts(
         // actionable until the command owner removes it, even after exit.
         if command_owns_work(state) && !visible.shows_session_handle(state) {
             let has_capabilities = state["session_capabilities"].is_object();
-            let running_receipt = has_capabilities && state["execution_state"] == "running";
-            if !has_capabilities && state["execution_state"] == "running" {
+            let running = state["execution_state"] == ExecutionState::Running.as_str();
+            if !has_capabilities && running {
                 items.push(FunctionCallOutputContentItem::InputText {
                     text: format!("Running command session_id: {}", state["session_id"]),
                 });
@@ -125,7 +127,7 @@ pub(super) fn command_control_receipts(
                 if !has_capabilities {
                     receipt.as_object_mut().unwrap().remove("session_capabilities");
                 }
-                if running_receipt {
+                if has_capabilities && running {
                     // Only non-PTY exits are delivered at the next ordered
                     // tool-result boundary; close_stdin is the non-PTY marker.
                     // The continuation omits yield_time_ms, so it already waits
@@ -134,7 +136,11 @@ pub(super) fn command_control_receipts(
                     if state.pointer("/session_capabilities/close_stdin")
                         == Some(&JsonValue::Bool(true))
                     {
-                        receipt["completion"] = "Exit is attached automatically to a later tool result; polling for status is unnecessary. To wait idle, call continuation unchanged: it returns on output or exit, and an added yield_time_ms only bounds it.".into();
+                        receipt["completion"] = concat!(
+                            "Exit is attached automatically to a later tool result; polling for status is unnecessary. ",
+                            "To wait for output or exit, use await tools.manage_process(r.continuation.arguments). ",
+                            "For a bounded poll, put yield_time_ms inside r.continuation.arguments.arguments.",
+                        ).into();
                     }
                 }
                 items.push(FunctionCallOutputContentItem::InputText { text: receipt.to_string() });
@@ -166,7 +172,7 @@ pub(super) fn command_control_receipts(
             if let Some(artifact_id) = state["raw_output_artifact_id"].as_str() {
                 // A shown route does not show that its log stopped at the ceiling.
                 if visible.shows_command_recovery(state)
-                    && state["raw_output_artifact_retention_limit_reason"] != "per_command_log_ceiling"
+                    && state["raw_output_artifact_retention_limit_reason"] != RetentionLimitReason::PerCommandLogCeiling.as_str()
                 {
                     continue;
                 }
@@ -269,7 +275,7 @@ impl<'a> VisibleCommandControls<'a> {
                     && (state["process_exited"] != true
                         || ["process_exited", "exit_code", "output_drained"].iter()
                             .all(|key| value.get(*key) == state.get(*key)))
-                    && (value["execution_state"] == "running"
+                    && (value["execution_state"] == ExecutionState::Running.as_str()
                         || value.get("continuation").is_some_and(|continuation| {
                             !continuation.is_null()
                                 && Some(continuation) == state.get("continuation")

@@ -7,10 +7,13 @@ use std::time::Instant;
 
 use serde::Serialize;
 
+use super::structural_metrics::{CacheRejection, Limit, Mode};
+
 mod existing_test_changes;
 mod powershell;
 mod projections;
 mod rust_attributes;
+mod rust_includes;
 mod syntax_advisories;
 
 pub(super) use projections::{code_outline_sections, item_sections, outline_sections};
@@ -331,17 +334,18 @@ pub(super) fn parse_with_basis(
     // Includes edit preparation and any discarded incremental attempt, not parser initialization.
     metrics.parse_ns = Some((started.elapsed().as_nanos() as u64).saturating_sub(metrics.init_ns.unwrap_or(0)));
     if tree.is_some() {
-        metrics.mode = Some(if reused { "incremental" } else { "full" }.into());
+        let mode = if reused { Mode::Incremental } else { Mode::Full };
+        metrics.mode = Some(mode.label().into());
     }
     let tree = tree?;
     let mut items = Vec::new();
     let started = Instant::now();
-    let complete = walk_items(path, source, sha256, deadline, &tree, Some(metrics), |item, _, _| {
+    let complete = walk_items(path, source, sha256, deadline, &tree, WalkPurpose::Selection(metrics), |item, _, _| {
         items.push(item);
     });
     metrics.index_ns = Some(started.elapsed().as_nanos() as u64);
     if complete.is_none() {
-        metrics.cache_rejection = Some("index_unavailable".into());
+        metrics.cache_rejection = Some(CacheRejection::IndexUnavailable.label().into());
     }
     Some((items, complete?, tree))
 }
@@ -354,7 +358,13 @@ fn index_tree<'tree>(
     tree: &'tree tree_sitter::Tree,
     emit_item: impl FnMut(CodeItem, tree_sitter::Node<'tree>, Option<tree_sitter::Node<'tree>>),
 ) -> Option<bool> {
-    walk_items(path, source, sha256, deadline, tree, None, emit_item)
+    walk_items(path, source, sha256, deadline, tree, WalkPurpose::Items, emit_item)
+}
+
+enum WalkPurpose<'a> {
+    Items,
+    Selection(&'a mut super::structural_metrics::Observation),
+    Compilation(&'a mut Vec<PathBuf>),
 }
 
 fn walk_items<'tree>(
@@ -363,9 +373,15 @@ fn walk_items<'tree>(
     sha256: &str,
     deadline: Instant,
     tree: &'tree tree_sitter::Tree,
-    metrics: Option<&mut super::structural_metrics::Observation>,
+    purpose: WalkPurpose<'_>,
     mut emit_item: impl FnMut(CodeItem, tree_sitter::Node<'tree>, Option<tree_sitter::Node<'tree>>),
 ) -> Option<bool> {
+    let (metrics, mut embedded) = match purpose {
+        WalkPurpose::Items => (None, None),
+        WalkPurpose::Selection(metrics) => (Some(metrics), None),
+        WalkPurpose::Compilation(paths) => (None, Some(paths)),
+    };
+    let mut test_end = 0;
     let selecting = metrics.is_some();
     let rust = has_extension(path, "rs");
     let typescript = is_typescript(path);
@@ -389,7 +405,7 @@ fn walk_items<'tree>(
     let mut charge = |bytes| {
         remaining_outline_bytes = remaining_outline_bytes.checked_sub(bytes).or_else(|| {
             if let Some(slot) = limit.as_deref_mut() {
-                *slot = Some("outline_bytes".into());
+                *slot = Some(Limit::OutlineBytes.label().into());
             }
             None
         })?;
@@ -422,6 +438,13 @@ fn walk_items<'tree>(
         } else {
             RustPrefix::default()
         };
+        if let Some(paths) = embedded.as_deref_mut() {
+            if prefix.test_cfg || prefix.test_attribute || prefix.parameterized_test {
+                test_end = test_end.max(node.end_byte());
+            } else if node.start_byte() >= test_end && node.kind() == "macro_invocation" {
+                rust_includes::collect(node, source, Path::new(path), deadline, paths, &mut charge)?;
+            }
+        }
         let declaration = if shell {
             powershell::declaration(node, source, deadline)
         } else {
@@ -811,8 +834,11 @@ fn walk_items<'tree>(
 
 /// Module links derived without evaluating cfg or expanding macros. Syntax
 /// recovery and unresolved path attributes are separate knowledge gaps.
+#[derive(Clone)]
 pub struct CompilationModulePaths {
     pub paths: Vec<PathBuf>,
+    /// Named for exact edit matching only; never follow these as Rust modules.
+    pub embedded: Vec<PathBuf>,
     pub syntax_complete: bool,
     pub discovery_complete: bool,
 }
@@ -826,8 +852,14 @@ pub fn compilation_module_paths(
     crate_root: bool,
     deadline: Instant,
 ) -> Option<CompilationModulePaths> {
-    let (items, syntax_complete) =
-        parse_with_completeness(&path.to_string_lossy(), source, "compilation-input", deadline)?;
+    let filename = path.to_string_lossy();
+    let tree = parse_source(&filename, source, deadline)?;
+    let mut items = Vec::new();
+    let mut embedded = Vec::new();
+    let syntax_complete = walk_items(
+        &filename, source, "compilation-input", deadline, &tree,
+        WalkPurpose::Compilation(&mut embedded), |item, _, _| items.push(item),
+    )?;
     let use_first = crate_root || path.file_stem().is_some_and(|stem| stem == "mod");
     let mut paths = Vec::new();
     let mut discovery_complete = true;
@@ -851,6 +883,7 @@ pub fn compilation_module_paths(
     }
     (Instant::now() < deadline).then_some(CompilationModulePaths {
         paths,
+        embedded,
         syntax_complete,
         discovery_complete,
     })

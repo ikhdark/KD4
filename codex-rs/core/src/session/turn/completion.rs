@@ -282,6 +282,7 @@ pub(super) async fn assess_completion_state(
     tracker: &SharedTurnDiffTracker,
     mutation_revision: u64,
     hook_may_have_changed_state: bool,
+    native_delivery_environment: Option<&crate::session::turn_context::TurnEnvironment>,
     cancellation: &CancellationToken,
 ) -> codex_protocol::protocol::TurnCompletionAssessment {
     let (changed_existing, uncertain_contents) = {
@@ -313,6 +314,20 @@ pub(super) async fn assess_completion_state(
         "A Stop/SubagentStop hook may have changed workspace state. Earlier validation does not cover effects outside the re-observed inputs. The hook was not replayed to verify its effects.".to_string()
     });
     let mut assessment = execution.completion_assessment(mutation_revision, hook_gap);
+    // A native final can bypass the next sampling pass and its input notice.
+    if let Some(environment) = native_delivery_environment {
+        let drift = crate::tools::handlers::workspace::compilation::reconcile(
+            sess, turn_context, Some(environment),
+        ).await;
+        if !drift.changes.is_empty() {
+            assessment.advisories.push(
+                "Named compilation inputs changed since admission. The result does not verify the current revision.".into(),
+            );
+        }
+        if drift.incomplete {
+            assessment.advisories.push("Compilation input recheck was incomplete.".into());
+        }
+    }
     if let Some(advisory) = changed_tests_advisory(&changed_tests.changed) {
         assessment.advisories.push(advisory);
     }

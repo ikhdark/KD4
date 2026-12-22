@@ -28,18 +28,26 @@ const MCP_RESULT_TELEMETRY_SERVER_USER_FLOW_SPAN_ATTR: &str =
 const MCP_RESULT_TELEMETRY_TARGET_ID_MAX_CHARS: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct McpCallMetricOutcome {
-    status: &'static str,
-    error_type: Option<&'static str>,
-    error_code: Option<String>,
+pub(super) enum McpCallMetricOutcome {
+    Success,
+    StaleCatalog,
+    RequestFailure,
+    ToolFailure(String),
 }
 
 impl McpCallMetricOutcome {
-    pub(super) fn from_status(status: &'static str) -> Self {
-        Self {
-            status,
-            error_type: None,
-            error_code: None,
+    fn status(&self) -> &'static str {
+        match self {
+            Self::Success => "ok",
+            Self::StaleCatalog | Self::RequestFailure | Self::ToolFailure(_) => "error",
+        }
+    }
+
+    fn error(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::Success | Self::StaleCatalog => None,
+            Self::RequestFailure => Some((MCP_CALL_ERROR_TYPE_MCP_REQUEST, MCP_CALL_ERROR_CODE_UNKNOWN)),
+            Self::ToolFailure(code) => Some((MCP_CALL_ERROR_TYPE_TOOL_RESULT, code)),
         }
     }
 }
@@ -51,50 +59,33 @@ pub(super) fn emit_mcp_call_metrics(
     tool_name: &str,
     duration: Option<Duration>,
 ) {
-    let tags = mcp_call_metric_tags(outcome.status, server_name, tool_name);
-    let tag_refs: Vec<(&str, &str)> = tags
-        .iter()
-        .map(|(key, value)| (*key, value.as_str()))
-        .collect();
+    let server = sanitize_metric_tag_value(server_name);
+    let tool = sanitize_metric_tag_value(tool_name);
+    let mut tags = vec![
+        ("status", outcome.status()),
+        ("server", server.as_str()),
+        ("tool", tool.as_str()),
+    ];
     turn_context
         .session_telemetry
-        .counter(MCP_CALL_COUNT_METRIC, /*inc*/ 1, &tag_refs);
+        .counter(MCP_CALL_COUNT_METRIC, /*inc*/ 1, &tags);
     if let Some(duration) = duration {
         turn_context.session_telemetry.record_duration(
             MCP_CALL_DURATION_METRIC,
             duration,
-            &tag_refs,
+            &tags,
         );
     }
 
-    let (Some(error_type), Some(error_code)) = (outcome.error_type, outcome.error_code.as_deref())
-    else {
+    let Some((error_type, error_code)) = outcome.error() else {
         return;
     };
-    let mut error_tags = tags;
-    error_tags.push(("error_type", sanitize_metric_tag_value(error_type)));
-    error_tags.push(("error_code", error_code.to_string()));
-    let error_tag_refs: Vec<(&str, &str)> = error_tags
-        .iter()
-        .map(|(key, value)| (*key, value.as_str()))
-        .collect();
+    tags.extend([("error_type", error_type), ("error_code", error_code)]);
     turn_context.session_telemetry.counter(
         MCP_CALL_ERROR_COUNT_METRIC,
         /*inc*/ 1,
-        &error_tag_refs,
+        &tags,
     );
-}
-
-fn mcp_call_metric_tags(
-    status: &str,
-    server_name: &str,
-    tool_name: &str,
-) -> Vec<(&'static str, String)> {
-    vec![
-        ("status", sanitize_metric_tag_value(status)),
-        ("server", sanitize_metric_tag_value(server_name)),
-        ("tool", sanitize_metric_tag_value(tool_name)),
-    ]
 }
 
 pub(super) fn mcp_call_metric_outcome(
@@ -114,26 +105,22 @@ pub(super) fn mcp_call_metric_outcome(
                 .chars()
                 .take(MCP_CALL_ERROR_CODE_MAX_CHARS)
                 .collect();
-            McpCallMetricOutcome {
-                status: "error",
-                error_type: Some(MCP_CALL_ERROR_TYPE_TOOL_RESULT),
-                error_code: Some(sanitize_metric_tag_value(&error_code)),
-            }
+            McpCallMetricOutcome::ToolFailure(sanitize_metric_tag_value(&error_code))
         }
-        Ok(_) => McpCallMetricOutcome::from_status("ok"),
-        Err(_) => McpCallMetricOutcome {
-            status: "error",
-            error_type: Some(MCP_CALL_ERROR_TYPE_MCP_REQUEST),
-            error_code: Some(MCP_CALL_ERROR_CODE_UNKNOWN.to_string()),
-        },
+        Ok(_) => McpCallMetricOutcome::Success,
+        Err(_) => McpCallMetricOutcome::RequestFailure,
     }
 }
 
-pub(super) fn record_mcp_result_span_telemetry(span: &Span, result: &Result<CallToolResult, String>) {
-    if span.is_disabled() {
-        return;
+pub(super) fn record_mcp_result_span_telemetry(
+    span: &Span,
+    result: &Result<CallToolResult, String>,
+    outcome: &McpCallMetricOutcome,
+) {
+    if let Some((error_type, error_code)) = outcome.error() {
+        span.record(MCP_CALL_ERROR_TYPE_SPAN_ATTR, error_type);
+        span.record(MCP_CALL_ERROR_CODE_SPAN_ATTR, error_code);
     }
-    record_mcp_call_outcome_span_telemetry(span, result);
 
     let Some(span_telemetry) = result
         .as_ref()
@@ -175,17 +162,5 @@ fn truncate_str_to_char_boundary(value: &str, max_chars: usize) -> &str {
         Some((index, _)) => &value[..index],
         None => value,
     }
-}
-
-fn record_mcp_call_outcome_span_telemetry(
-    span: &Span,
-    result: &Result<CallToolResult, String>,
-) {
-    let outcome = mcp_call_metric_outcome(result);
-    let (Some(error_type), Some(error_code)) = (outcome.error_type, outcome.error_code) else {
-        return;
-    };
-    span.record(MCP_CALL_ERROR_TYPE_SPAN_ATTR, error_type);
-    span.record(MCP_CALL_ERROR_CODE_SPAN_ATTR, error_code);
 }
 

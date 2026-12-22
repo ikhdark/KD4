@@ -86,10 +86,7 @@ fn filter_compaction_startup_envelopes(
                     phase,
                     internal_chat_message_metadata_passthrough,
                 } if role == "user" && trusted => {
-                    content.retain(|part| {
-                        !is_startup_contextual_user_fragment(part)
-                            || is_selected_skill_fragment(part)
-                    });
+                content.retain(|part| !is_startup_contextual_user_fragment(part));
                     (!content.is_empty()).then_some(ResponseItem::Message {
                         id,
                         role,
@@ -102,17 +99,6 @@ fn filter_compaction_startup_envelopes(
             }
         })
         .collect()
-}
-
-fn is_selected_skill_fragment(part: &ContentItem) -> bool {
-    use crate::context::ContextualUserFragment;
-    matches!(part, ContentItem::InputText { text } if crate::context::SkillInjection::matches_text(text))
-}
-
-fn is_selected_skill_item(item: &ResponseItem) -> bool {
-    is_trusted_stable_context_item(item)
-        && matches!(item, ResponseItem::Message { content, .. }
-            if !content.is_empty() && content.iter().all(is_selected_skill_fragment))
 }
 
 pub fn content_items_to_text(content: &[ContentItem]) -> Option<String> {
@@ -154,7 +140,6 @@ fn collect_user_messages(items: &[ResponseItem]) -> Vec<CompactedUserMessage<'_>
                 return None;
             };
             if role != "user"
-                || is_selected_skill_item(item)
                 || is_compaction_text_bookkeeping_item(item)
                 || image_omission_count(item).is_some()
             {
@@ -201,7 +186,6 @@ fn is_verbatim_task_input(item: &ResponseItem) -> bool {
     crate::session::is_unified_exec_resume_invalidation(item)
         || codex_rollout::is_rollout_reconstruction_notice(item)
         || crate::stable_context::is_unsettled_tool_recovery_notice(item)
-        || is_selected_skill_item(item)
         || codex_conversation::user_decision::AcceptedUserDecision::is_native_snapshot(item)
 }
 
@@ -400,7 +384,7 @@ pub(super) fn inherited_image_omission_count(items: &[ResponseItem]) -> usize {
         .fold(0, usize::saturating_add)
 }
 
-/// Generated sidecars are context, not a new user turn that expires selected skills.
+/// Generated sidecars are context, not a new user turn.
 pub(crate) fn compaction_context_message(text: String) -> ResponseItem {
     crate::context_manager::updates::trusted_text_message("user", [text])
 }

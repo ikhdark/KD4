@@ -11,8 +11,10 @@ use std::time::Duration;
 use thiserror::Error;
 
 use super::CLIENT_ID;
+use super::error::OAuthErrorCode;
+use super::error::nested_error_code;
+use super::error::safe_error_message;
 use super::storage::OAuthContext;
-use super::error::try_parse_error_message;
 use crate::auth_body::BoundedAuthBodyError;
 use crate::auth_body::OAUTH_ERROR_BODY_LIMIT;
 use crate::auth_body::OAUTH_TOKEN_BODY_LIMIT;
@@ -110,18 +112,19 @@ pub(super) async fn request_chatgpt_token_refresh(
             Err(BoundedAuthBodyError::Read(_)) => (String::new(), false),
         };
     tracing::error!(target: "codex_login::auth::manager", "Failed to refresh token: {status}");
-    let code = extract_refresh_token_error_code(&body).map(|code| code.to_ascii_lowercase());
-    let reason = match code.as_deref() {
-        Some("refresh_token_expired") => RefreshTokenFailedReason::Expired,
-        Some("refresh_token_reused") => RefreshTokenFailedReason::Exhausted,
-        Some("refresh_token_invalidated") => RefreshTokenFailedReason::Revoked,
+    let json = serde_json::from_str::<Value>(&body).unwrap_or_default();
+    // Only refresh rejection classification accepts a top-level code or mixed case.
+    let code = nested_error_code(&json)
+        .or_else(|| json.get("code")?.as_str())
+        .map(|code| OAuthErrorCode::parse(&code.to_ascii_lowercase()))
+        .unwrap_or(OAuthErrorCode::Other);
+    let reason = match code {
+        OAuthErrorCode::RefreshTokenExpired => RefreshTokenFailedReason::Expired,
+        OAuthErrorCode::RefreshTokenReused => RefreshTokenFailedReason::Exhausted,
+        OAuthErrorCode::RefreshTokenInvalidated => RefreshTokenFailedReason::Revoked,
         _ => RefreshTokenFailedReason::Other,
     };
-    let deterministic_code = match code.as_deref() {
-        Some(code @ ("invalid_request" | "invalid_client" | "invalid_grant"
-            | "unauthorized_client" | "unsupported_grant_type" | "invalid_scope")) => Some(code),
-        _ => None,
-    };
+    let deterministic_code = code.deterministic_code();
     if status == StatusCode::UNAUTHORIZED
         || reason != RefreshTokenFailedReason::Other
         || (status == StatusCode::BAD_REQUEST && deterministic_code.is_some())
@@ -139,44 +142,18 @@ pub(super) async fn request_chatgpt_token_refresh(
         Err(OAuthRefreshRequestError::Rejected {
             failure: RefreshTokenFailedError::new(reason, message),
             predecessor_may_have_rotated: matches!(
-                code.as_deref(),
-                Some("refresh_token_reused" | "invalid_grant")
+                code,
+                OAuthErrorCode::RefreshTokenReused | OAuthErrorCode::InvalidGrant
             ),
         })
     } else {
         let message = if oversized {
             "OAuth endpoint rejected the request (response body exceeded the byte limit)".to_owned()
         } else {
-            try_parse_error_message(&body)
+            safe_error_message(&json).to_owned()
         };
         Err(std::io::Error::other(format!("Failed to refresh token: {status}: {message}")).into())
     }
-}
-
-fn extract_refresh_token_error_code(body: &str) -> Option<String> {
-    if body.trim().is_empty() {
-        return None;
-    }
-
-    let Value::Object(map) = serde_json::from_str::<Value>(body).ok()? else {
-        return None;
-    };
-
-    if let Some(error_value) = map.get("error") {
-        match error_value {
-            Value::Object(obj) => {
-                if let Some(code) = obj.get("code").and_then(Value::as_str) {
-                    return Some(code.to_string());
-                }
-            }
-            Value::String(code) => {
-                return Some(code.to_string());
-            }
-            _ => {}
-        }
-    }
-
-    map.get("code").and_then(Value::as_str).map(str::to_string)
 }
 
 #[derive(Serialize)]

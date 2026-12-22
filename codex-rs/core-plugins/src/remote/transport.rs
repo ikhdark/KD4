@@ -105,15 +105,10 @@ where
                     .into_iter()
                     .filter(|plugin| seen_plugin_ids.insert(plugin.id.clone())),
             );
-            let Some(next_page_token) = response.pagination.next_page_token else {
+            page_token = response.pagination.checked_next_token(&mut seen_page_tokens)?;
+            if page_token.is_none() {
                 return Ok(plugins);
-            };
-            if !seen_page_tokens.insert(next_page_token.clone()) {
-                return Err(RemotePluginCatalogError::UnexpectedResponse(
-                    "remote plugin catalog returned a repeated pagination token".to_string(),
-                ));
             }
-            page_token = Some(next_page_token);
         }
         // Callers cache and merge the aggregate as complete. Never return a partial listing.
         Err(RemotePluginCatalogError::UnexpectedResponse(format!(
@@ -224,15 +219,10 @@ pub(super) async fn scan_installed_plugin_pages<T>(
             if let ControlFlow::Break(found) = visit_page(page) {
                 return Ok(Some(found));
             }
-            let Some(next_page_token) = response.pagination.next_page_token else {
+            page_token = response.pagination.checked_next_token(&mut seen_page_tokens)?;
+            if page_token.is_none() {
                 return Ok(None);
-            };
-            if !seen_page_tokens.insert(next_page_token.clone()) {
-                return Err(RemotePluginCatalogError::UnexpectedResponse(
-                    "remote plugin catalog returned a repeated pagination token".to_string(),
-                ));
             }
-            page_token = Some(next_page_token);
         }
         Err(RemotePluginCatalogError::UnexpectedResponse(format!(
             "remote installed plugin inventory exceeded {MAX_REMOTE_INSTALLED_PLUGIN_INVENTORY_PAGES} pages"

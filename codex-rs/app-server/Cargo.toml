@@ -32,7 +32,6 @@ codex-login = { workspace = true }
 codex-protocol = { workspace = true }
 codex-app-server-protocol-types = { workspace = true }
 codex-app-server-transport = { workspace = true }
-codex-feedback = { workspace = true }
 codex-rollout = { workspace = true }
 codex-state = { workspace = true }
 codex-utils-absolute-path = { workspace = true }

@@ -4174,7 +4174,8 @@ fn draft4_key_constraints_fit(leaf: &ObjectLeaf) -> bool {
         .iter()
         .chain(leaf.violations.iter().filter_map(|violation| match violation {
             ObjectViolation::NameFails(names) => Some(names),
-            _ => None,
+            ObjectViolation::UndeclaredValueFails { .. }
+            | ObjectViolation::PatternValueFails { .. } => None,
         }))
         .all(|names| draft4_key_clause_cost(names, &mut remaining).is_some())
 }
@@ -4222,7 +4223,19 @@ fn draft4_key_clause_cost(names: &Schema, remaining: &mut usize) -> Option<(usiz
             return Some((count, bytes));
         }
         // Other forms are not expressible with the emitter's closed-map representation.
-        _ => return None,
+        SchemaKind::MultiType(_)
+        | SchemaKind::TypedGroup { .. }
+        | SchemaKind::Integer(_)
+        | SchemaKind::Number(_)
+        | SchemaKind::Array(_)
+        | SchemaKind::Object(_)
+        | SchemaKind::Not(_)
+        | SchemaKind::AllOf(_)
+        | SchemaKind::OneOf(_)
+        | SchemaKind::Reference(_)
+        | SchemaKind::True
+        | SchemaKind::False
+        | SchemaKind::Raw(_) => return None,
     };
     charge(remaining, count, bytes)?;
     Some((count, bytes))

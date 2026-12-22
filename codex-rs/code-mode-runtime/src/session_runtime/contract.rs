@@ -186,18 +186,31 @@ pub(crate) trait SessionRuntimeDelegate: Send + Sync + 'static {
     fn cell_closed(&self, cell_id: &CellId);
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TerminalState {
+    Completed,
+    Interrupted,
+    Unknown,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UnavailableStatus {
+    ExpiredResult,
+    UnknownCell,
+}
+
 // Only retained lifecycle evidence can distinguish eviction from an unknown ID.
-pub(crate) fn unavailable_result(cell_id: &str, completed: Option<bool>) -> JsonValue {
-    let (status, terminal_state, message) = match completed {
-        Some(completed) => (
-            "expired_result",
-            if completed { "completed" } else { "interrupted" },
+pub(crate) fn unavailable_result(cell_id: &str, terminal_state: TerminalState) -> JsonValue {
+    let (status, message) = match terminal_state {
+        TerminalState::Completed | TerminalState::Interrupted => (
+            UnavailableStatus::ExpiredResult,
             "The terminal result was evicted. \
              No retained result locator is known; inspect previously retained tool receipts and do not replay effects blindly.",
         ),
-        None => (
-            "unknown_cell",
-            "unknown",
+        TerminalState::Unknown => (
+            UnavailableStatus::UnknownCell,
             "No retained lifecycle evidence is available for this cell. \
              It may be unknown, unstarted, or outside retention; absence does not prove completion or safe replay.",
         ),
@@ -224,7 +237,7 @@ pub(crate) enum Error {
     MissingCell(CellId),
     ExpiredResult {
         cell_id: CellId,
-        completed: bool,
+        terminal_state: TerminalState,
     },
     BusyObserver(CellId),
     AlreadyTerminating(CellId),
@@ -268,8 +281,8 @@ impl fmt::Display for Error {
             }
             Self::DuplicateCell(cell_id) => write!(formatter, "exec cell {cell_id} already exists"),
             Self::MissingCell(cell_id) => write!(formatter, "exec cell {cell_id} not found"),
-            Self::ExpiredResult { cell_id, completed } => {
-                write!(formatter, "{}", unavailable_result(cell_id.as_str(), Some(*completed)))
+            Self::ExpiredResult { cell_id, terminal_state } => {
+                write!(formatter, "{}", unavailable_result(cell_id.as_str(), *terminal_state))
             }
             Self::BusyObserver(cell_id) => {
                 write!(

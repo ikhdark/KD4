@@ -22,7 +22,6 @@ use crate::startup_sync::curated_plugins_repo_path;
 use crate::startup_sync::lock_curated_plugins_catalog;
 use crate::startup_sync::read_curated_plugins_sha;
 use crate::store::PluginStore;
-use codex_core_skills::config_rules::SkillConfigRules;
 use codex_plugin::PluginCapabilitySummary;
 use codex_plugin::PluginId;
 use codex_protocol::protocol::Product;
@@ -376,7 +375,6 @@ impl PluginsManager {
         &self,
         marketplace_name: &str,
         plugin: &ConfiguredMarketplacePlugin,
-        skill_config_rules: &SkillConfigRules,
         curated_snapshot: Option<&Arc<CuratedToolSuggestSnapshot>>,
     ) -> Result<PluginCapabilitySummary, MarketplaceError> {
         let fragment = self
@@ -384,11 +382,10 @@ impl PluginsManager {
             .metadata_for_plugin(
                 marketplace_name,
                 plugin,
-                self.restriction_product,
                 curated_snapshot,
             )
             .await?;
-        Ok(fragment.project(skill_config_rules, self.auth_mode()))
+        Ok(fragment.project(self.auth_mode()))
     }
 
     pub(super) fn list_marketplaces_with_policy(

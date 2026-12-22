@@ -7,10 +7,6 @@ use super::RemotePluginMutationResponse;
 use super::RemotePluginScope;
 use super::RemotePluginServiceConfig;
 use super::RemotePluginShareContext;
-use super::RemotePluginSkill;
-use super::RemotePluginSkillDetail;
-use super::RemotePluginSkillDetailResponse;
-use super::RemotePluginSkillInterfaceResponse;
 use super::RemotePluginUninstallTarget;
 use super::build_remote_plugin_summary;
 use super::non_empty_string;
@@ -21,10 +17,9 @@ use super::transport::ensure_chatgpt_auth;
 use super::transport::remote_plugin_service_url;
 use super::transport::scan_installed_plugin_pages;
 use super::transport::send_and_decode;
-use crate::app_mcp_routing::apply_app_mcp_routing_policy;
+use crate::app_mcp_routing::projected_mcp_server_names;
 use crate::loader::plugin_app_declarations_from_value;
 use crate::store::PluginStore;
-use codex_app_server_protocol::SkillInterface;
 use codex_login::CodexAuth;
 use codex_plugin::AppConnectorId;
 use codex_plugin::AppDeclaration;
@@ -33,7 +28,6 @@ use codex_plugin::PluginId;
 use codex_plugin::app_connector_ids_from_declarations;
 use codex_plugin::prompt_safe_plugin_description;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 
@@ -82,43 +76,6 @@ pub async fn fetch_remote_plugin_detail_with_download_urls(
     .await
 }
 
-pub async fn fetch_remote_plugin_skill_detail(
-    config: &RemotePluginServiceConfig,
-    auth: Option<&CodexAuth>,
-    marketplace_name: &str,
-    plugin_id: &str,
-    skill_name: &str,
-) -> Result<RemotePluginSkillDetail, RemotePluginCatalogError> {
-    let auth = ensure_chatgpt_auth(auth)?;
-    if RemotePluginScope::from_marketplace_name(marketplace_name).is_none() {
-        return Err(RemotePluginCatalogError::UnknownMarketplace {
-            marketplace_name: marketplace_name.to_string(),
-        });
-    }
-
-    let url =
-        remote_plugin_service_url(config, &["ps", "plugins", plugin_id, "skills", skill_name])?;
-    let client = &config.http_clients;
-    let request = authenticated_request(client.get(&url), auth);
-    let response: RemotePluginSkillDetailResponse = send_and_decode(request, &url).await?;
-    if response.plugin_id != plugin_id {
-        return Err(RemotePluginCatalogError::UnexpectedPluginId {
-            expected: plugin_id.to_string(),
-            actual: response.plugin_id,
-        });
-    }
-    if response.name != skill_name {
-        return Err(RemotePluginCatalogError::UnexpectedSkillName {
-            expected: skill_name.to_string(),
-            actual: response.name,
-        });
-    }
-
-    Ok(RemotePluginSkillDetail {
-        contents: response.skill_md_contents,
-    })
-}
-
 async fn fetch_remote_plugin_detail_with_download_url_option(
     config: &RemotePluginServiceConfig,
     auth: Option<&CodexAuth>,
@@ -157,56 +114,19 @@ async fn build_remote_plugin_detail(
         },
     )
     .await?;
-    let disabled_skill_names = installed_plugin
-        .as_ref()
-        .map(|plugin| {
-            plugin
-                .disabled_skill_names
-                .iter()
-                .cloned()
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_default();
-    let skills = plugin
-        .release
-        .skills
-        .iter()
-        .map(|skill| RemotePluginSkill {
-            name: skill.name.clone(),
-            description: skill.description.clone(),
-            short_description: skill
-                .interface
-                .as_ref()
-                .and_then(|interface| interface.short_description.clone()),
-            interface: remote_skill_interface_to_info(skill.interface.clone()),
-            enabled: !disabled_skill_names.contains(&skill.name),
-        })
-        .collect();
-    let mut app_declarations = plugin
-        .release
-        .app_manifest
-        .as_ref()
-        .map(plugin_app_declarations_from_value)
-        .unwrap_or_else(|| app_declarations_from_remote_app_ids(&plugin.release.app_ids));
-    let mut mcp_servers = plugin
+    let mut app_declarations = remote_app_declarations(&plugin);
+    let mcp_servers = plugin
         .release
         .mcp_servers
         .iter()
         .map(|server| (server.key.clone(), ()))
         .collect::<HashMap<_, _>>();
-    apply_app_mcp_routing_policy(
-        &mut app_declarations,
-        &mut mcp_servers,
-        Some(auth.auth_mode()),
-        /*plugin_active*/ true,
-    );
+    let mcp_servers =
+        projected_mcp_server_names(&mut app_declarations, mcp_servers, Some(auth.auth_mode()));
     let app_ids = app_connector_ids_from_declarations(&app_declarations)
         .into_iter()
         .map(|app_id| app_id.0)
         .collect();
-    let mut mcp_servers = mcp_servers.into_keys().collect::<Vec<_>>();
-    mcp_servers.sort_unstable();
-    mcp_servers.dedup();
 
     Ok(RemotePluginDetail {
         marketplace_name,
@@ -217,7 +137,6 @@ async fn build_remote_plugin_detail(
         release_version: plugin.release.version,
         bundle_download_url: plugin.release.bundle_download_url,
         app_manifest: plugin.release.app_manifest,
-        skills,
         app_ids,
         app_templates: plugin
             .release
@@ -239,6 +158,15 @@ async fn build_remote_plugin_detail(
     })
 }
 
+fn remote_app_declarations(plugin: &RemotePluginDirectoryItem) -> Vec<AppDeclaration> {
+    plugin
+        .release
+        .app_manifest
+        .as_ref()
+        .map(plugin_app_declarations_from_value)
+        .unwrap_or_else(|| app_declarations_from_remote_app_ids(&plugin.release.app_ids))
+}
+
 fn app_declarations_from_remote_app_ids(app_ids: &[String]) -> Vec<AppDeclaration> {
     app_ids
         .iter()
@@ -256,6 +184,7 @@ pub async fn install_remote_plugin(
     auth: Option<&CodexAuth>,
     _marketplace_name: &str,
     plugin_id: &str,
+    install_attempt_id: Option<&str>,
 ) -> Result<RemotePluginInstallResult, RemotePluginCatalogError> {
     let auth = ensure_chatgpt_auth(auth)?;
     // Remote plugin IDs uniquely identify remote plugins, so the caller-provided
@@ -269,6 +198,10 @@ pub async fn install_remote_plugin(
             .query(&[("includeAppsNeedingAuth", "true")]),
         auth,
     );
+    let request = match install_attempt_id {
+        Some(id) => request.json(&serde_json::json!({ "install_attempt_id": id })),
+        None => request,
+    };
     let response: RemotePluginMutationResponse = send_and_decode(request, &url).await?;
     if response.id != plugin_id {
         return Err(RemotePluginCatalogError::UnexpectedPluginId {
@@ -309,12 +242,7 @@ pub async fn resolve_remote_plugin_uninstall_target(
             plugin.id
         ))
     })?;
-    let app_declarations = plugin
-        .release
-        .app_manifest
-        .as_ref()
-        .map(plugin_app_declarations_from_value)
-        .unwrap_or_else(|| app_declarations_from_remote_app_ids(&plugin.release.app_ids));
+    let app_declarations = remote_app_declarations(&plugin);
     let mut mcp_server_names = plugin
         .release
         .mcp_servers
@@ -327,7 +255,6 @@ pub async fn resolve_remote_plugin_uninstall_target(
         config_name: plugin_id.as_key(),
         display_name: plugin.release.display_name,
         description: prompt_safe_plugin_description(Some(&plugin.release.description)),
-        has_skills: !plugin.release.skills.is_empty(),
         mcp_server_names,
         app_connector_ids: app_connector_ids_from_declarations(&app_declarations),
     };
@@ -405,26 +332,6 @@ fn remove_remote_plugin_cache(
             "failed to remove remote plugin cache entry {}: {err}",
             plugin_cache_root.display()
         )
-    })
-}
-
-fn remote_skill_interface_to_info(
-    interface: Option<RemotePluginSkillInterfaceResponse>,
-) -> Option<SkillInterface> {
-    interface.and_then(|interface| {
-        let result = SkillInterface {
-            display_name: interface.display_name,
-            short_description: interface.short_description,
-            icon_small: None,
-            icon_large: None,
-            brand_color: interface.brand_color,
-            default_prompt: interface.default_prompt,
-        };
-        let has_fields = result.display_name.is_some()
-            || result.short_description.is_some()
-            || result.brand_color.is_some()
-            || result.default_prompt.is_some();
-        has_fields.then_some(result)
     })
 }
 

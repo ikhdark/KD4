@@ -69,7 +69,7 @@ pub(super) fn estimate_pending_tokens(
             TurnInput::UserInput { content, .. } => {
                 // Estimate local images without doing filesystem/image processing during
                 // admission. Inline images retain their metadata for the shared estimator.
-                let content: Vec<UserInput> = content
+                let mut content: Vec<UserInput> = content
                     .iter()
                     .map(|item| match item {
                         UserInput::LocalImage { detail, .. } => UserInput::Image {
@@ -79,6 +79,7 @@ pub(super) fn estimate_pending_tokens(
                         item => item.clone(),
                     })
                     .collect();
+                Session::estimate_attachment_projection(&mut content);
                 let item =
                     ResponseItem::from(codex_protocol::models::ResponseInputItem::from(content));
                 has_real_user_boundary |= matches!(

@@ -3,7 +3,6 @@
 use codex_protocol::models::ResponseItem;
 use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
 
 use super::AdditionalContextStore;
@@ -200,7 +199,6 @@ pub(crate) struct SessionState {
     pub(crate) prompt_token_calibration: PromptTokenCalibration,
     /// Rent already paid for each selected output in the current sampling prefix.
     pub(crate) proactive_retirement_rent_by_call: HashMap<String, u64>,
-    pub(crate) mcp_dependency_prompted: HashSet<String>,
     pub(crate) additional_context: AdditionalContextStore,
     /// Settings used by the latest regular user turn, used for turn-to-turn
     /// model handling on subsequent regular turns (including full-context
@@ -244,7 +242,6 @@ impl SessionState {
             last_published_rate_limits: None,
             prompt_token_calibration: PromptTokenCalibration::default(),
             proactive_retirement_rent_by_call: HashMap::new(),
-            mcp_dependency_prompted: HashSet::new(),
             additional_context: AdditionalContextStore::default(),
             previous_turn_settings: None,
             auto_compact_window: AutoCompactWindow::new_with_ids(auto_compact_window_ids),
@@ -571,17 +568,6 @@ impl SessionState {
 
     pub(crate) fn set_token_usage_full(&mut self, context_window: i64) {
         self.history.set_token_usage_full(context_window);
-    }
-
-    pub(crate) fn record_mcp_dependency_prompted<I>(&mut self, names: I)
-    where
-        I: IntoIterator<Item = String>,
-    {
-        self.mcp_dependency_prompted.extend(names);
-    }
-
-    pub(crate) fn mcp_dependency_prompted(&self) -> HashSet<String> {
-        self.mcp_dependency_prompted.clone()
     }
 
     pub(crate) fn set_session_startup_prewarm(

@@ -45,13 +45,14 @@ impl LocalAgentTaskStore {
         let updated = sqlx::query(
             "UPDATE workspace_actors
              SET nudge_sent_at = ?
-             WHERE workspace_id = ? AND attempt_id = ? AND state <> 'terminal'
+             WHERE workspace_id = ? AND attempt_id = ? AND state <> ?
                AND julianday(json_extract(last_progress_at, '$')) <= julianday(json_extract(?, '$'))
                AND nudge_sent_at IS NULL",
         )
         .bind(encode(&reserved_at)?)
         .bind(workspace_id)
         .bind(attempt.attempt_id.to_string())
+        .bind(WorkspaceActorState::Terminal.as_str())
         .bind(encode(&no_progress_before)?)
         .execute(&mut *transaction)
         .await?;
@@ -102,13 +103,14 @@ impl LocalAgentTaskStore {
         let idle = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(
                 SELECT 1 FROM workspace_actors
-                WHERE workspace_id = ? AND attempt_id = ? AND state <> 'terminal'
+                WHERE workspace_id = ? AND attempt_id = ? AND state <> ?
                   AND julianday(json_extract(last_progress_at, '$'))
                       <= julianday(json_extract(?, '$'))
              )",
         )
         .bind(&workspace_id)
         .bind(attempt.attempt_id.to_string())
+        .bind(WorkspaceActorState::Terminal.as_str())
         .bind(encode(&no_progress_before)?)
         .fetch_one(&mut *transaction)
         .await?
@@ -379,7 +381,7 @@ impl LocalAgentTaskStore {
                 JOIN workspace_actors w ON w.attempt_id = b.attempt_id
                 WHERE b.assignment_id = ? AND b.attempt_id = ? AND b.thread_id IS ?
                     AND b.root_session_id = ? AND b.agent_path = ? AND t.state = ?
-                    AND w.state <> 'terminal' AND w.nudge_sent_at = ?
+                    AND w.state <> ? AND w.nudge_sent_at = ?
                     AND NOT EXISTS(SELECT 1 FROM pending_terminal_outcomes p WHERE p.attempt_id = b.attempt_id)
             )",
         )
@@ -389,6 +391,7 @@ impl LocalAgentTaskStore {
         .bind(&binding.root_session_id)
         .bind(&binding.agent_path)
         .bind(encode(&AttemptState::Active)?)
+        .bind(WorkspaceActorState::Terminal.as_str())
         .bind(encode(&reserved_at)?)
         .fetch_one(&self.pool)
         .await?

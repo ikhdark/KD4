@@ -385,8 +385,8 @@ async fn handle_abandon_agent_task(
     let expected_attempt_id = args.expected_attempt_id.as_deref().map(AttemptId::parse)
         .transpose().map_err(|error| task_store_error(ABANDON_AGENT_TASK_TOOL, error))?;
     let coordinator = session.services.agent_control.task_coordinator();
-    let store = require_typed_store(coordinator, ABANDON_AGENT_TASK_TOOL)?;
-    let receipt = store
+    require_typed_store(coordinator, ABANDON_AGENT_TASK_TOOL)?;
+    let receipt = coordinator
         .abandon_agent_task_checked(
             coordinator
                 .root_actor()
@@ -458,18 +458,14 @@ fn parse_assignment_id(
     AssignmentId::parse(value).map_err(|error| task_store_error(tool_name, error))
 }
 
-fn invalid_task_input(kind: &str, message: String) -> FunctionCallError {
-    FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::handler_refusal(
-        codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-        message,
-        kind,
-    ))
-}
-
 // Only these operations know InvalidAssignment is a pre-effect refusal.
-fn assignment_refusal(tool_name: &'static str, kind: &str, error: StoreError) -> FunctionCallError {
+pub(super) fn assignment_refusal(
+    tool_name: &'static str,
+    kind: &str,
+    error: StoreError,
+) -> FunctionCallError {
     match error {
-        StoreError::InvalidAssignment(_) => invalid_task_input(kind, format!("{tool_name}: {error}")),
+        StoreError::InvalidAssignment(_) => pre_effect_refusal(kind, format!("{tool_name}: {error}")),
         error => task_store_error(tool_name, error),
     }
 }
@@ -485,7 +481,7 @@ fn task_store_error(tool_name: &'static str, error: StoreError) -> FunctionCallE
     let detail = task_store_error_detail(tool_name, error);
     let message = format!("{tool_name}: {detail}");
     if lookup_rejected {
-        return invalid_task_input("get_agent_task_lookup", message);
+        return pre_effect_refusal("get_agent_task_lookup", message);
     }
     FunctionCallError::RespondToModel(message)
 }

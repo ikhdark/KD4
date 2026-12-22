@@ -1,3 +1,4 @@
+use crate::config::OtelHttpProtocol;
 use crate::config::OtelTlsConfig;
 use codex_http_client::BlockingHttpClient;
 use codex_http_client::BlockingHttpClientBuilder;
@@ -24,6 +25,7 @@ use opentelemetry_otlp::OTEL_EXPORTER_OTLP_ENDPOINT;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_INSECURE;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TIMEOUT;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT;
+use opentelemetry_otlp::Protocol;
 use std::env;
 use std::error::Error;
 use std::fmt;
@@ -313,9 +315,21 @@ pub(crate) struct OtlpBlockingHttpClient(BlockingHttpClient, Duration);
 
 const MAX_OTLP_RESPONSE_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+pub(crate) fn http_protocol(protocol: OtelHttpProtocol) -> Protocol {
+    match protocol {
+        OtelHttpProtocol::Binary => Protocol::HttpBinary,
+        OtelHttpProtocol::Json => Protocol::HttpJson,
+    }
+}
+
+enum IncompleteBody {
+    Read,
+    SizeLimit,
+}
+
 fn incomplete_http_response_body(
     status: StatusCode,
-    reason: &'static str,
+    reason: IncompleteBody,
     error: impl Error + Send + Sync + 'static,
 ) -> OtelHttpError {
     // The exporter only consumes status and headers from a complete response.
@@ -324,10 +338,39 @@ fn incomplete_http_response_body(
         // Keep exporter diagnostics out of the OTLP log and trace layers.
         target: "codex_otlp_transport",
         status_code = status.as_u16(),
-        reason,
+        reason = match reason {
+            IncompleteBody::Read => "read",
+            IncompleteBody::SizeLimit => "size_limit",
+        },
         "OTLP HTTP response body incomplete"
     );
     Box::new(error)
+}
+
+fn append_response_chunk(
+    status: StatusCode,
+    body: &mut Vec<u8>,
+    chunk: &[u8],
+) -> Result<(), OtelHttpError> {
+    if chunk.len() > MAX_OTLP_RESPONSE_BODY_BYTES - body.len() {
+        return Err(incomplete_http_response_body(
+            status,
+            IncompleteBody::SizeLimit,
+            ResponseBodyTooLarge::new(),
+        ));
+    }
+    body.extend_from_slice(chunk);
+    Ok(())
+}
+
+fn complete_http_response(
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+) -> Result<Response<Bytes>, OtelHttpError> {
+    let mut response = Response::builder().status(status).body(Bytes::from(body))?;
+    *response.headers_mut() = headers;
+    Ok(response)
 }
 
 fn scope_http_export_headers(mut headers: HeaderMap) -> HeaderMap {
@@ -372,20 +415,11 @@ impl OtelHttpClient for OtlpAsyncHttpClient {
             while let Some(chunk) = response
                 .chunk()
                 .await
-                .map_err(|error| incomplete_http_response_body(status, "read", error))?
+                .map_err(|error| incomplete_http_response_body(status, IncompleteBody::Read, error))?
             {
-                if chunk.len() > MAX_OTLP_RESPONSE_BODY_BYTES - body.len() {
-                    return Err(incomplete_http_response_body(
-                        status,
-                        "size_limit",
-                        ResponseBodyTooLarge::new(),
-                    ));
-                }
-                body.extend_from_slice(&chunk);
+                append_response_chunk(status, &mut body, &chunk)?;
             }
-            let mut response = Response::builder().status(status).body(Bytes::from(body))?;
-            *response.headers_mut() = headers;
-            Ok(response)
+            complete_http_response(status, headers, body)
         })
     }
 }
@@ -415,22 +449,13 @@ impl OtelHttpClient for OtlpBlockingHttpClient {
             let mut buffer = [0; 8192];
             loop {
                 let count = std::io::Read::read(&mut response, &mut buffer)
-                    .map_err(|error| incomplete_http_response_body(status, "read", error))?;
+                    .map_err(|error| incomplete_http_response_body(status, IncompleteBody::Read, error))?;
                 if count == 0 {
                     break;
                 }
-                if count > MAX_OTLP_RESPONSE_BODY_BYTES - body.len() {
-                    return Err(incomplete_http_response_body(
-                        status,
-                        "size_limit",
-                        ResponseBodyTooLarge::new(),
-                    ));
-                }
-                body.extend_from_slice(&buffer[..count]);
+                append_response_chunk(status, &mut body, &buffer[..count])?;
             }
-            let mut response = Response::builder().status(status).body(Bytes::from(body))?;
-            *response.headers_mut() = headers;
-            Ok(response)
+            complete_http_response(status, headers, body)
         })
     }
 }

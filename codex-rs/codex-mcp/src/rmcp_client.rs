@@ -79,13 +79,30 @@ pub(crate) const MCP_TOOLS_FETCH_UNCACHED_DURATION_METRIC: &str =
 const MCP_TOOLS_FETCH_UNCACHED_ATTEMPT_DURATION_METRIC: &str =
     "codex.mcp.tools.fetch_uncached.attempt.duration_ms";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DurationOutcome {
+    Cancelled,
+    Success,
+    Error,
+}
+
+impl DurationOutcome {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Success => "success",
+            Self::Error => "error",
+        }
+    }
+}
+
 /// An unfinished observer was dropped. Record that separately from terminal
 /// errors; neither should disappear from latency accounting.
 pub(crate) struct McpDuration<const N: usize> {
     metric: &'static str,
     start: Instant,
     tags: [(&'static str, &'static str); N],
-    outcome: &'static str,
+    outcome: DurationOutcome,
 }
 
 impl<const N: usize> McpDuration<N> {
@@ -94,19 +111,19 @@ impl<const N: usize> McpDuration<N> {
             metric,
             start: Instant::now(),
             tags,
-            outcome: "cancelled",
+            outcome: DurationOutcome::Cancelled,
         }
     }
 
     pub(crate) fn finish<T, E>(mut self, result: &Result<T, E>) {
-        self.outcome = if result.is_ok() { "success" } else { "error" };
+        self.outcome = if result.is_ok() { DurationOutcome::Success } else { DurationOutcome::Error };
     }
 }
 
 impl<const N: usize> Drop for McpDuration<N> {
     fn drop(&mut self) {
         let mut tags = self.tags.to_vec();
-        tags.push(("outcome", self.outcome));
+        tags.push(("outcome", self.outcome.as_str()));
         emit_duration(self.metric, self.start.elapsed(), &tags);
     }
 }

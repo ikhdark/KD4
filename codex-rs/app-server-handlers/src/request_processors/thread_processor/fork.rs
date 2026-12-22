@@ -100,6 +100,18 @@ impl ThreadRequestProcessor {
             });
         }
         let history_items = Arc::new(source_history.items);
+        // Fork has no initial page parameter. Use the selected source prefix
+        // before core takes ownership, without rereading the fork's rollout.
+        let inherited_usage = if exclude_turns {
+            let items = Arc::clone(&history_items);
+            tokio::task::spawn_blocking(move || {
+                crate::request_processors::token_usage_replay::snapshot_without_turns(&items)
+            })
+            .await
+            .map_err(|error| internal_error(format!("fork usage projection failed: {error}")))?
+        } else {
+            None
+        };
         let persisted_fallback = if use_head_metadata_fallback {
             persisted_settings_fallback(&source_thread)
         } else {
@@ -387,9 +399,7 @@ impl ThreadRequestProcessor {
         self.outgoing
             .send_response_with_thread_originator(request_id, response, thread_originator)
             .await;
-        // `excludeTurns` is the cheap fork path, so skip restored usage replay
-        // instead of rebuilding history only to attribute a historical update.
-        if let Some(mut token_usage_snapshot) = token_usage_snapshot {
+        if let Some(mut token_usage_snapshot) = token_usage_snapshot.or(inherited_usage) {
             // Preserve the inherited context estimate without charging the
             // source thread's historical usage to the fork.
             token_usage_snapshot.info = token_usage_snapshot.info.for_fork();

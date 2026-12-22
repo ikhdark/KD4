@@ -19,6 +19,23 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BroadcastFailure {
+    Shutdown,
+    Deadline,
+    LaneClosed,
+}
+
+impl BroadcastFailure {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Shutdown => "delivery shutdown",
+            Self::Deadline => "notification admission timed out",
+            Self::LaneClosed => "notification lane closed",
+        }
+    }
+}
+
 /// Settled whole-file bodies carried by a completed file change, when present.
 fn completed_file_change_effects(
     notification: &mut ServerNotification,
@@ -206,18 +223,18 @@ impl OutgoingMessageSender {
         let mut failure_targets = None;
         let failure = tokio::select! {
             biased;
-            _ = self.delivery_shutdown.cancelled() => Some("delivery shutdown"),
-            _ = tokio::time::sleep_until(deadline) => Some("notification admission timed out"),
+            _ = self.delivery_shutdown.cancelled() => Some(BroadcastFailure::Shutdown),
+            _ = tokio::time::sleep_until(deadline) => Some(BroadcastFailure::Deadline),
             failure = async {
                 failure_targets = Some(self.broadcast_failure_targets().await);
                 let Ok(permit) = self.notification_sender().reserve().await else {
-                    return Some("notification lane closed");
+                    return Some(BroadcastFailure::LaneClosed);
                 };
                 if self.delivery_shutdown.is_cancelled() {
-                    return Some("delivery shutdown");
+                    return Some(BroadcastFailure::Shutdown);
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    return Some("notification admission timed out");
+                    return Some(BroadcastFailure::Deadline);
                 }
                 permit.send(OutgoingEnvelope::Broadcast {
                     message: OutgoingMessage::AppServerNotification(notification),
@@ -227,8 +244,8 @@ impl OutgoingMessageSender {
         };
         let outcome = if let Some(reason) = failure {
             let route_snapshot_available = failure_targets.is_some();
-            warn!(target: "codex_app_server_rpc::outgoing_message", reason, route_snapshot_available, "failed to enqueue terminal broadcast");
-            if reason == "delivery shutdown" {
+            warn!(target: "codex_app_server_rpc::outgoing_message", reason = reason.as_str(), route_snapshot_available, "failed to enqueue terminal broadcast");
+            if reason == BroadcastFailure::Shutdown {
                 TerminalBroadcastOutcome::Shutdown
             } else if let Some(targets) = failure_targets {
                 // Do not acquire another lock after the caller's deadline.
@@ -242,12 +259,7 @@ impl OutgoingMessageSender {
         } else {
             TerminalBroadcastOutcome::Enqueued
         };
-        if let Some(observation) = observation {
-            observation.finish(
-                if failure.is_none() { "enqueued" } else { "delivery_failed" },
-                serde_json::json!({"broadcast":true}),
-            );
-        }
+        finish_notification_route(observation, NotificationRoute::Broadcast { enqueued: failure.is_none() });
         outcome
     }
 
@@ -288,12 +300,7 @@ impl OutgoingMessageSender {
                     warn!(target: "codex_app_server_rpc::outgoing_message", "server notification delivery failed or exceeded its budget");
                     self.fail_captured_broadcast(targets).await;
                 }
-                if let Some(observation) = observation {
-                    observation.finish(
-                        if sent { "enqueued" } else { "delivery_failed" },
-                        serde_json::json!({"broadcast":true}),
-                    );
-                }
+                finish_notification_route(observation, NotificationRoute::Broadcast { enqueued: sent });
                 return;
             }
             let mut seen = HashSet::new();
@@ -319,12 +326,7 @@ impl OutgoingMessageSender {
                     delivered += 1;
                 }
             }
-            if let Some(observation) = observation {
-                observation.finish(
-                    if delivered == seen.len() { "enqueued" } else { "delivery_failed" },
-                    serde_json::json!({"enqueued":delivered, "expected":seen.len()}),
-                );
-            }
+            finish_notification_route(observation, NotificationRoute::Targeted { delivered, expected: seen.len() });
         })
     }
 
@@ -381,18 +383,23 @@ impl OutgoingMessageSender {
         receipt: Option<OutgoingWriteReceipt>,
         make_message: impl FnOnce() -> Option<OutgoingMessage>,
     ) -> NotificationEnqueue {
+        let cancellation_outcome = |route_current: bool| {
+            if !route_current {
+                Some(NotificationEnqueue::RouteClosed)
+            } else if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                Some(NotificationEnqueue::Cancelled)
+            } else if self.delivery_shutdown.is_cancelled() {
+                Some(NotificationEnqueue::Shutdown)
+            } else {
+                None
+            }
+        };
         let publish = async {
             let Ok(permit) = self.notification_sender().reserve().await else {
                 return NotificationEnqueue::LaneClosed;
             };
-            if route.failed.is_cancelled() {
-                return NotificationEnqueue::RouteClosed;
-            }
-            if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return NotificationEnqueue::Cancelled;
-            }
-            if self.delivery_shutdown.is_cancelled() {
-                return NotificationEnqueue::Shutdown;
+            if let Some(outcome) = cancellation_outcome(!route.failed.is_cancelled()) {
+                return outcome;
             }
             if tokio::time::Instant::now() >= deadline {
                 return NotificationEnqueue::Deadline;
@@ -404,14 +411,8 @@ impl OutgoingMessageSender {
             // Revalidate the captured route after projection without keeping a
             // reserved slot indefinitely while the active-route fence is busy.
             let active = self.active_connections.lock().await;
-            if !route.is_current(active.get(&connection_id)) {
-                return NotificationEnqueue::RouteClosed;
-            }
-            if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return NotificationEnqueue::Cancelled;
-            }
-            if self.delivery_shutdown.is_cancelled() {
-                return NotificationEnqueue::Shutdown;
+            if let Some(outcome) = cancellation_outcome(route.is_current(active.get(&connection_id))) {
+                return outcome;
             }
             if tokio::time::Instant::now() >= deadline {
                 return NotificationEnqueue::Deadline;
@@ -431,14 +432,8 @@ impl OutgoingMessageSender {
                 // The capacity permit is already released. Cancellation still
                 // outranks retiring the exact route for failed admission.
                 let active = self.active_connections.lock().await;
-                if !route.is_current(active.get(&connection_id)) {
-                    return NotificationEnqueue::RouteClosed;
-                }
-                if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                    return NotificationEnqueue::Cancelled;
-                }
-                if self.delivery_shutdown.is_cancelled() {
-                    return NotificationEnqueue::Shutdown;
+                if let Some(outcome) = cancellation_outcome(route.is_current(active.get(&connection_id))) {
+                    return outcome;
                 }
                 warn!(target: "codex_app_server_rpc::outgoing_message", ?connection_id, ?outcome, "failed to enqueue targeted notification");
                 route.fail();
@@ -457,6 +452,27 @@ impl OutgoingMessageSender {
             _ = self.delivery_shutdown.cancelled() => NotificationEnqueue::Shutdown,
             outcome = delivery => outcome,
         }
+    }
+}
+
+enum NotificationRoute {
+    Broadcast { enqueued: bool },
+    Targeted { delivered: usize, expected: usize },
+}
+
+fn finish_notification_route(
+    observation: Option<codex_protocol::timing::observations::Span>,
+    route: NotificationRoute,
+) {
+    if let Some(observation) = observation {
+        let (enqueued, facts) = match route {
+            NotificationRoute::Broadcast { enqueued } => (enqueued, serde_json::json!({"broadcast":true})),
+            NotificationRoute::Targeted { delivered, expected } => (
+                delivered == expected,
+                serde_json::json!({"enqueued":delivered, "expected":expected}),
+            ),
+        };
+        observation.finish(if enqueued { "enqueued" } else { "delivery_failed" }, facts);
     }
 }
 

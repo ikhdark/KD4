@@ -19,6 +19,7 @@ pub struct Window<'a> {
 }
 
 impl<'a> Window<'a> {
+    #[cfg(feature = "__internal-api")]
     pub fn into_raw_parts(self) -> (*mut u8, usize) {
         self.buf.into_raw_parts()
     }
@@ -31,12 +32,14 @@ impl<'a> Window<'a> {
         }
     }
 
+    #[cfg(feature = "__internal-api")]
     pub fn is_empty(&self) -> bool {
         self.size() == 0
     }
 
     /// The size of the underlying buffer. For inflate, use `size` instead. This function is used
     /// in `inflateBack` which does not consider the padding.
+    #[cfg(feature = "__internal-api")]
     pub fn buffer_size(&self) -> usize {
         assert!(self.buf.len().is_power_of_two());
         self.buf.len()
@@ -53,6 +56,7 @@ impl<'a> Window<'a> {
         self.have
     }
 
+    #[cfg(feature = "__internal-api")]
     pub unsafe fn set_have(&mut self, have: usize) {
         self.have = have;
     }
@@ -83,6 +87,7 @@ impl<'a> Window<'a> {
         self.buf.as_ptr()
     }
 
+    #[cfg(feature = "__internal-api")]
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
         self.buf.as_mut_ptr()
     }
@@ -162,6 +167,7 @@ impl<'a> Window<'a> {
         }
     }
 
+    #[cfg(feature = "__internal-api")]
     pub unsafe fn clone_to(&self, ptr: *mut u8, len: usize) -> Self {
         debug_assert_eq!(self.buf.len(), len);
 

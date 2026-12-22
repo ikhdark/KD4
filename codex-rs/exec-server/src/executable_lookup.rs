@@ -16,8 +16,35 @@ pub const MAX_LOOKUP_NAMES: usize = 32;
 pub const MAX_LOOKUP_NAME_BYTES: usize = 4096;
 pub const MAX_LOOKUP_PROBES: usize = 16_384;
 
+fn has_executable_leaf(name: &str) -> bool {
+    use std::path::Prefix;
+
+    let path = Path::new(name);
+    if path.file_name().is_none() || matches!(name.rsplit(['/', '\\']).next(), Some("" | "." | "..")) {
+        return false;
+    }
+    // Unlike VerbatimUNC, DeviceNS("UNC") leaves both server and share
+    // in the component stream. Neither is a candidate for PATHEXT.
+    let mut parts = path.components();
+    if let Some(Component::Prefix(prefix)) = parts.next()
+        && let Prefix::DeviceNS(device) = prefix.kind()
+        && device.eq_ignore_ascii_case("UNC")
+    {
+        return matches!(parts.next(), Some(Component::RootDir))
+            && matches!(parts.next(), Some(Component::Normal(_)))
+            && matches!(parts.next(), Some(Component::Normal(_)))
+            && parts.next().is_some();
+    }
+    true
+}
+
 pub fn executable_lookup_name_error(name: &str) -> Option<String> {
-    (name.is_empty() || name.len() > MAX_LOOKUP_NAME_BYTES || name.contains(['\0', '*', '?', '"']))
+    (name.is_empty()
+        || name.len() > MAX_LOOKUP_NAME_BYTES
+        || name.contains(['\0', '"'])
+        || codex_utils_absolute_path::has_path_wildcards(name)
+        // Appending PATHEXT to a directory or share root changes the target.
+        || !has_executable_leaf(name))
         .then(|| format!("name must be a literal executable name or path, 1-{MAX_LOOKUP_NAME_BYTES} UTF-8 bytes"))
 }
 

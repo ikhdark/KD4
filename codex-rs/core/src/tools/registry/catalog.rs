@@ -24,7 +24,7 @@ pub(super) fn tool_not_registered_failure(
     // Preserve the calling path's correction category without presenting a
     // missing registration as a schema error or as an authorization decision.
     let mut failure = codex_protocol::tool_failure::ToolFailure::no_effects(code, message);
-    failure.details = Some(serde_json::json!({"unavailable": "tool_not_registered"}));
+    failure.details = Some(serde_json::json!({"unavailable": super::ToolUnavailableReason::ToolNotRegistered}));
     FunctionCallError::structured(failure)
 }
 

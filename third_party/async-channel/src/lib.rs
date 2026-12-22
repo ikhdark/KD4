@@ -970,6 +970,19 @@ impl<T> futures_core::stream::FusedStream for Receiver<T> {
         self.channel.queue.is_closed() && self.channel.queue.is_empty()
     }
 }
+// A weak upgrade must not revive the side whose last endpoint was dropped.
+fn upgrade_count(counter: &AtomicUsize) -> Option<()> {
+    let mut count = counter.load(Ordering::Relaxed);
+    while count != 0 {
+        let next = count.checked_add(1).unwrap_or_else(|| abort());
+        match counter.compare_exchange_weak(count, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) if count > usize::MAX / 2 => abort(),
+            Ok(_) => return Some(()),
+            Err(observed) => count = observed,
+        }
+    }
+    None
+}
 
 /// A non-owning reference to the sending side of a channel.
 ///
@@ -989,24 +1002,8 @@ impl<T> WeakSender<T> {
             return None;
         }
 
-        // The channel allocation can still be live after this side's final endpoint drops.
-        // Increment only a nonzero endpoint count to avoid reviving that side.
-        match channel
-            .sender_count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                if count == 0 {
-                    None
-                } else {
-                    Some(count + 1)
-                }
-            }) {
-            Err(_) => None,
-            Ok(count) if count > usize::MAX / 2 => {
-                // Make sure the count never overflows, even if lots of sender clones are leaked.
-                abort();
-            }
-            Ok(_) => Some(Sender { channel }),
-        }
+        upgrade_count(&channel.sender_count)?;
+        Some(Sender { channel })
     }
 }
 
@@ -1042,28 +1039,12 @@ impl<T> WeakReceiver<T> {
             return None;
         }
 
-        // The channel allocation can still be live after this side's final endpoint drops.
-        // Increment only a nonzero endpoint count to avoid reviving that side.
-        match channel
-            .receiver_count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                if count == 0 {
-                    None
-                } else {
-                    Some(count + 1)
-                }
-            }) {
-            Err(_) => None,
-            Ok(count) if count > usize::MAX / 2 => {
-                // Make sure the count never overflows, even if lots of receiver clones are leaked.
-                abort();
-            }
-            Ok(_) => Some(Receiver {
-                channel,
-                listener: None,
-                _pin: PhantomPinned,
-            }),
-        }
+        upgrade_count(&channel.receiver_count)?;
+        Some(Receiver {
+            channel,
+            listener: None,
+            _pin: PhantomPinned,
+        })
     }
 }
 

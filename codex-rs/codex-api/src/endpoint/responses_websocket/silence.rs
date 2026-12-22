@@ -59,6 +59,47 @@ pub struct ResponseSilence {
     pub tcp: Option<SilenceTcpState>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SilenceState {
+    Ongoing,
+    Recovered,
+    EndedResponse,
+}
+
+impl SilenceState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ongoing => "ongoing",
+            Self::Recovered => "recovered",
+            Self::EndedResponse => "ended_response",
+        }
+    }
+}
+
+impl ResponseSilence {
+    pub fn ended_response(&self) -> bool {
+        self.state == SilenceState::EndedResponse.as_str()
+    }
+}
+
+enum Attribution {
+    Client,
+    Provider,
+    Network,
+    Undetermined,
+}
+
+impl Attribution {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Provider => "provider",
+            Self::Network => "network",
+            Self::Undetermined => "undetermined",
+        }
+    }
+}
+
 /// TCP state since the last answered Ping, or since the first Ping of the silence.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct SilenceTcpState {
@@ -337,7 +378,7 @@ impl SilenceMonitor {
             return None;
         }
         self.next_probe_at = now + self.probe_interval;
-        Some(self.evidence("ongoing", now, None))
+        Some(self.evidence(SilenceState::Ongoing, now, None))
     }
 
     /// Ends the current silence and returns evidence if it was long enough to probe.
@@ -349,7 +390,7 @@ impl SilenceMonitor {
             if !self.probing {
                 self.link.begin_silence();
             }
-            self.evidence("recovered", received_at, None)
+            self.evidence(SilenceState::Recovered, received_at, None)
         });
         self.probing = false;
         self.timer_lag = Duration::ZERO;
@@ -360,18 +401,17 @@ impl SilenceMonitor {
     }
 
     /// Keep a fixed protocol event label, never an arbitrary provider string.
-    pub(super) fn retain_frame_type(&mut self, kind: Option<&str>) {
+    pub(super) fn retain_frame_type(&mut self, kind: Option<&crate::responses_stream::FrameKind<'_>>) {
         self.last_frame_type.clear();
-        if let Some(name) = kind {
-            self.last_frame_type
-                .push_str(crate::responses_stream::diagnostic_event_kind(name));
+        if let Some(kind) = kind {
+            self.last_frame_type.push_str(kind.diagnostic_name());
         }
     }
 
     /// The response ended without completing. Returns evidence only if the silence was probed.
     pub(super) fn response_ended(&self, end: Option<ConnectionEnd>) -> Option<ResponseSilence> {
         self.probing
-            .then(|| self.evidence("ended_response", Instant::now(), end))
+            .then(|| self.evidence(SilenceState::EndedResponse, Instant::now(), end))
     }
 
     /// The response ran out of time waiting for progress.
@@ -379,12 +419,12 @@ impl SilenceMonitor {
         if !self.probing {
             self.link.begin_silence();
         }
-        self.evidence("ended_response", Instant::now(), None)
+        self.evidence(SilenceState::EndedResponse, Instant::now(), None)
     }
 
     fn evidence(
         &self,
-        state: &'static str,
+        state: SilenceState,
         now: Instant,
         end: Option<ConnectionEnd>,
     ) -> ResponseSilence {
@@ -407,22 +447,22 @@ impl SilenceMonitor {
             observation.socket_task_lag + link.waiting_since.map_or(Duration::ZERO, age);
         let explains_silence = |lag: Duration| lag >= CLIENT_STALL && lag * 2 >= silence;
         let (attribution, reason) = if explains_silence(self.timer_lag) {
-            ("client", "client_timers_stalled")
+            (Attribution::Client, "client_timers_stalled")
         } else if explains_silence(socket_task_lag) {
-            ("client", "socket_task_unresponsive")
+            (Attribution::Client, "socket_task_unresponsive")
         } else if let Some(end) = end {
             attribute_end(end, observation)
-        } else if state == "ended_response" && silence < self.probe_after {
+        } else if state == SilenceState::EndedResponse && silence < self.probe_after {
             // Only a timeout ends an unprobed silence, so progress stopped that long ago.
             silence = link.idle_timeout;
-            ("undetermined", "frames_without_model_progress")
+            (Attribution::Undetermined, "frames_without_model_progress")
         } else {
             attribute_link(observation, tcp, now)
         };
         ResponseSilence {
             version: 1,
-            state,
-            attribution,
+            state: state.as_str(),
+            attribution: attribution.as_str(),
             reason,
             silence_us: micros(silence),
             data_frames: self.data_frames,
@@ -445,16 +485,16 @@ impl SilenceMonitor {
 fn attribute_end(
     end: ConnectionEnd,
     observation: &LinkObservation,
-) -> (&'static str, &'static str) {
+) -> (Attribution, &'static str) {
     match end {
-        ConnectionEnd::Closed => ("provider", "connection_closed"),
+        ConnectionEnd::Closed => (Attribution::Provider, "connection_closed"),
         // A proxy can end the stream for reasons of its own.
         ConnectionEnd::Eof if observation.tcp_before.is_some_and(|tcp| !tcp.proxied) => {
-            ("provider", "connection_closed")
+            (Attribution::Provider, "connection_closed")
         }
-        ConnectionEnd::Eof => ("undetermined", "connection_closed"),
-        ConnectionEnd::Reset => ("undetermined", "connection_reset"),
-        ConnectionEnd::Lost => ("network", "connection_lost"),
+        ConnectionEnd::Eof => (Attribution::Undetermined, "connection_closed"),
+        ConnectionEnd::Reset => (Attribution::Undetermined, "connection_reset"),
+        ConnectionEnd::Lost => (Attribution::Network, "connection_lost"),
     }
 }
 
@@ -462,9 +502,9 @@ fn attribute_link(
     observation: &LinkObservation,
     tcp: Option<SilenceTcpState>,
     now: Instant,
-) -> (&'static str, &'static str) {
+) -> (Attribution, &'static str) {
     if observation.pings_sent == 0 {
-        return ("undetermined", "not_probed");
+        return (Attribution::Undetermined, "not_probed");
     }
     if let Some(ping) = observation.outstanding.front()
         && now.saturating_duration_since(ping.sent_at) >= ANSWER_GRACE
@@ -480,24 +520,24 @@ fn attribute_link(
             .delivered_at
             .is_some_and(|at| now.saturating_duration_since(at) >= ANSWER_GRACE);
         return match tcp {
-            Some(tcp) if tcp.unacknowledged => ("network", "ping_not_acknowledged"),
-            _ if !ping.written => ("undetermined", "ping_write_blocked"),
-            Some(tcp) if tcp.received_bytes => ("undetermined", "bytes_received_without_frame"),
-            Some(tcp) if tcp.proxied => ("undetermined", "proxy_acknowledged_unanswered_ping"),
+            Some(tcp) if tcp.unacknowledged => (Attribution::Network, "ping_not_acknowledged"),
+            _ if !ping.written => (Attribution::Undetermined, "ping_write_blocked"),
+            Some(tcp) if tcp.received_bytes => (Attribution::Undetermined, "bytes_received_without_frame"),
+            Some(tcp) if tcp.proxied => (Attribution::Undetermined, "proxy_acknowledged_unanswered_ping"),
             Some(tcp) if !tcp.retransmitted || had_time_to_answer => {
-                ("provider", "acknowledged_ping_unanswered")
+                (Attribution::Provider, "acknowledged_ping_unanswered")
             }
-            _ => ("undetermined", "ping_unanswered"),
+            _ => (Attribution::Undetermined, "ping_unanswered"),
         };
     }
     // Later quick answers prove the path recovered, so only the last one decides.
     match observation.last_rtt {
-        None => ("undetermined", "ping_answer_pending"),
-        Some(rtt) if rtt < ANSWER_GRACE => ("provider", "ping_answered"),
+        None => (Attribution::Undetermined, "ping_answer_pending"),
+        Some(rtt) if rtt < ANSWER_GRACE => (Attribution::Provider, "ping_answered"),
         Some(_) if observation.late_after_retransmission => {
-            ("network", "ping_answered_after_retransmission")
+            (Attribution::Network, "ping_answered_after_retransmission")
         }
-        Some(_) => ("undetermined", "ping_answered_late"),
+        Some(_) => (Attribution::Undetermined, "ping_answered_late"),
     }
 }
 

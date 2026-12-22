@@ -6,6 +6,7 @@ mod policy;
 mod runner;
 mod shell;
 mod static_checks;
+mod typescript;
 
 use arguments::NodeExecChild;
 pub use arguments::cargo_option;
@@ -41,6 +42,9 @@ use shell::split_deterministic_script;
 use shell::split_script;
 pub use shell::standalone_argv;
 pub use shell::standalone_powershell_argv;
+pub use static_checks::node_typescript_args;
+pub use typescript::TypeScriptArgument;
+pub use typescript::typescript_arguments;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -96,6 +100,15 @@ pub enum ValidationClassification {
     Opaque,
 }
 
+impl ValidationClassification {
+    fn without_exit_authority(mut self) -> Self {
+        if let Self::Validation { exit_code_is_authoritative, .. } = &mut self {
+            *exit_code_is_authoritative = false;
+        }
+        self
+    }
+}
+
 pub fn classify_powershell_script(script: &str) -> ValidationClassification {
     classify_powershell_script_with_runners(script, &[])
 }
@@ -137,7 +150,7 @@ pub fn classify_powershell_script_with_runners(
     if analysis.commands.is_empty() {
         return simple;
     }
-    let mut combined =
+    let combined =
         combine_validation_classifications(analysis.commands.into_iter().filter_map(|argv| {
             let mut arguments = argv.into_iter();
             let program = arguments.next()?;
@@ -149,14 +162,7 @@ pub fn classify_powershell_script_with_runners(
         }));
     // The flattened fallback discards exit guards and control-flow lineage.
     // Without the singleton proof it recovers intent, not exit authority.
-    if let ValidationClassification::Validation {
-        exit_code_is_authoritative,
-        ..
-    } = &mut combined
-    {
-        *exit_code_is_authoritative = false;
-    }
-    combined
+    combined.without_exit_authority()
 }
 
 pub fn combine_validation_classifications(
@@ -262,15 +268,8 @@ fn classify_simple_script(
                 // Not POSIX at all: session scripts keep that shell's syntax
                 // (PowerShell guards on Windows). Recover intent literally,
                 // never exit authority.
-                let mut recovered = classify_literal_script(script, depth, runners, false);
-                if let ValidationClassification::Validation {
-                    exit_code_is_authoritative,
-                    ..
-                } = &mut recovered
-                {
-                    *exit_code_is_authoritative = false;
-                }
-                return recovered;
+                return classify_literal_script(script, depth, runners, false)
+                    .without_exit_authority();
             }
             // A whole-script brace group or subshell runs its body and returns
             // its status. Other valid POSIX outside the word-only subset
@@ -342,7 +341,7 @@ fn classify_literal_script(
             {
                 // Non-POSIX session syntax (the only non-PowerShell caller)
                 // stays literal; its parts are not bash either.
-                let mut classification = combine_validation_classifications(parts.into_iter().map(
+                let classification = combine_validation_classifications(parts.into_iter().map(
                     |part| {
                         if powershell {
                             classify_simple_script(part, depth + 1, runners, powershell)
@@ -350,10 +349,11 @@ fn classify_literal_script(
                             classify_literal_script(part, depth + 1, runners, powershell)
                         }
                     }));
-                if powershell && let ValidationClassification::Validation { exit_code_is_authoritative, .. } = &mut classification {
-                    *exit_code_is_authoritative = false;
-                }
-                return Some(classification);
+                return Some(if powershell {
+                    classification.without_exit_authority()
+                } else {
+                    classification
+                });
             }
             let Some(words) = shlex::split(command) else {
                 return Some(ValidationClassification::Opaque);
@@ -440,18 +440,8 @@ fn classify_argv_at_depth(
     }
     if let Some(runner) = runners.iter().find(|runner| runner.matches(program, args)) {
         let Some(args) = runner.normalized_args(program, args) else { return ValidationClassification::Opaque; };
-        if let Some(skip) = runner.passthrough_args {
-            let Some((program, arguments)) = args.get(skip..).and_then(|args| args.split_first()) else {
-                return ValidationClassification::Opaque;
-            };
-            return classify_argv_at_depth(program, arguments, depth + 1, runners);
-        }
-        if let Some(separator) = &runner.passthrough_after {
-            let nested = args
-                .iter()
-                .position(|arg| arg == separator)
-                .and_then(|index| args[index + 1..].split_first());
-            let Some((program, arguments)) = nested else {
+        if let Some(child) = runner.forwarded_args(args) {
+            let Some((program, arguments)) = child.split_first() else {
                 return ValidationClassification::Opaque;
             };
             return classify_argv_at_depth(program, arguments, depth + 1, runners);

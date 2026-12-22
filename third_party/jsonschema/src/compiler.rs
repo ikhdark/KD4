@@ -1582,7 +1582,7 @@ pub(crate) fn compile_coverage_branch<'a, F: Json>(
         ctx.reach_unsettled();
         return Ok(Box::new(existing));
     }
-    Ok(Box::new(compile_pending_coverage(&ctx, resource, key)?))
+    Ok(Box::new(compile_pending_coverage(&ctx, resource, &key)?))
 }
 
 /// The node a back edge to `key` refers to, if `key` is being compiled.
@@ -1600,14 +1600,14 @@ fn pending_coverage_target<F: Json>(
 fn compile_pending_coverage<'a, F: Json>(
     ctx: &Context<F>,
     resource: ResourceRef<'a>,
-    key: PendingCoverageKey,
+    key: &PendingCoverageKey,
 ) -> Result<SchemaNode<F>, ValidationError<'a>> {
     ctx.shared
         .pending_coverage
         .borrow_mut()
         .insert(key.clone(), None);
     let node = compile_with_internal(ctx, resource, None);
-    let back_edges = ctx.shared.pending_coverage.borrow_mut().remove(&key).flatten();
+    let back_edges = ctx.shared.pending_coverage.borrow_mut().remove(key).flatten();
     let node = node?.into_node();
     if let Some(back_edges) = back_edges {
         back_edges.initialize(&node);
@@ -1632,7 +1632,7 @@ pub(crate) fn compile_coverage_node<'a, F: Json>(
         let validators = vec![(BuiltinKeyword::Ref.into(), back_edge)];
         return Ok(SchemaNode::from_keywords(&ctx, validators, None, None));
     }
-    compile_pending_coverage(&ctx, resource, key)
+    compile_pending_coverage(&ctx, resource, &key)
 }
 
 /// Compile the target of `alias`, or reuse the compiled one.
@@ -1780,8 +1780,8 @@ fn compile_without_cache<'a, F: Json>(
                     .and_then(|(keyword, f)| f(ctx, schema, value).map(|v| (keyword, v)))
                 {
                     validators.push((keyword, validator.map_err(ValidationError::to_owned)?));
-                } else if !ctx.is_known_keyword(keyword)
-                    && !(ctx.draft() >= Draft::Draft7 && keyword == "$comment")
+                } else if !(ctx.is_known_keyword(keyword)
+                    || ctx.draft() >= Draft::Draft7 && keyword == "$comment")
                 {
                     // Treat all non-validation keywords as annotations
                     annotations.insert(keyword.clone(), value.clone());

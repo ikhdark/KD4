@@ -97,14 +97,29 @@ impl StoreError {
     }
 }
 
-pub(crate) fn sqlite_contention(error: &sqlx::Error) -> Option<(&'static str, i32)> {
+#[derive(Clone, Copy)]
+pub(crate) enum SqliteContention {
+    Busy,
+    Locked,
+}
+
+impl SqliteContention {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::Locked => "locked",
+        }
+    }
+}
+
+pub(crate) fn sqlite_contention(error: &sqlx::Error) -> Option<(SqliteContention, i32)> {
     let sqlx::Error::Database(error) = error else {
         return None;
     };
     let extended = error.code()?.parse::<i32>().ok()?;
     let family = match extended & 0xff {
-        5 => "busy",
-        6 => "locked",
+        5 => SqliteContention::Busy,
+        6 => SqliteContention::Locked,
         _ => return None,
     };
     Some((family, extended))

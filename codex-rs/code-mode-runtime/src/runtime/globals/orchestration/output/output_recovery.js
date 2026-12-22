@@ -11,7 +11,8 @@ function retainedPageAuthority(page, owner, authenticity) {
 
 // Cancelled or still-writing owners can be resumable, but never automatically.
 function resumableBudgetStop(stop) {
-  return stop?.resumable === true && (stop.reason === "budget" || stop.reason === "page_limit");
+  return stop?.resumable === true &&
+    (stop.reason === ContinuationStopReason.Budget || stop.reason === ContinuationStopReason.PageLimit);
 }
 
 function installOutputRecovery({fail, integer, capped, bytes, capability, nativeStringify}) {
@@ -47,7 +48,7 @@ function installOutputRecovery({fail, integer, capped, bytes, capability, native
       };
       let retained = 0;
       const consume = (packet, scope) => {
-        if (!sameSnapshotPage(packet, id, hash, size) || !retainedPageAuthority(packet, owner, "authenticated") ||
+        if (!sameSnapshotPage(packet, id, hash, size) || !retainedPageAuthority(packet, owner, Authenticity.Authenticated) ||
             !Array.isArray(packet.results) || !packet.results.length)
           reject("snapshot identity, authority or retention is incomplete");
         retained += bytes(nativeStringify(packet));
@@ -58,7 +59,7 @@ function installOutputRecovery({fail, integer, capped, bytes, capability, native
           const selected = range(part.selector);
           // Native oversized/omitted owners carry no source; their successful
           // fragments and exact remaining selectors are checked separately.
-          if (["selector_too_large", "aggregate_omitted"].includes(part.status) &&
+          if (selectorOmitted(part.status) &&
               part.complete === false && part.text === undefined && part.data_base64 === undefined) continue;
           const r = range(part.canonical_range);
           const hasText = typeof part.text === "string";
@@ -69,7 +70,7 @@ function installOutputRecovery({fail, integer, capped, bytes, capability, native
             length = hasText ? bytes(part.text) :
               Uint8Array.fromBase64(part.data_base64, { lastChunkHandling: "strict" }).length;
           } catch { reject("invalid encoded source bytes"); }
-          if (part.status !== "ok" || part.complete !== true ||
+          if (!selectorComplete(part) ||
               length !== r.end - r.start || !inside(r, [selected]) ||
               (scope && !inside(r, scope)))
             reject("incomplete or out-of-scope source bytes");

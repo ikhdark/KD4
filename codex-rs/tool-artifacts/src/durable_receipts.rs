@@ -217,7 +217,7 @@ pub async fn load_durable_receipt_checked(
         ReadToolOutputError::Io(_) => Error::Unreadable,
         _ => Error::Unauthenticated,
     })?;
-    if snapshot.historical_authenticity() != "authenticated"
+    if snapshot.authenticity() != crate::HistoricalAuthenticity::Authenticated
         || !snapshot.metadata.coverage_complete()
     {
         return Err(Error::Unauthenticated);

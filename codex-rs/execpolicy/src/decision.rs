@@ -17,11 +17,7 @@ pub enum Decision {
 
 impl Decision {
     pub fn parse(raw: &str) -> Result<Self> {
-        match raw {
-            "allow" => Ok(Self::Allow),
-            "prompt" => Ok(Self::Prompt),
-            "forbidden" => Ok(Self::Forbidden),
-            other => Err(Error::InvalidDecision(other.to_string())),
-        }
+        let decision = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(raw);
+        Self::deserialize(decision).map_err(|_| Error::InvalidDecision(raw.to_owned()))
     }
 }

@@ -1,4 +1,6 @@
 use crate::FunctionCallError;
+use crate::tools::command_output_artifact::HistoricalAuthenticity;
+use crate::tools::command_output_artifact::comparison::{ComparisonLimitation, ComparisonVerdict};
 use crate::tools::command_output_artifact::comparison::DEFAULT_COMPARISON_BYTES;
 use crate::tools::command_output_artifact::comparison::MAX_COMPARISON_BYTES;
 use crate::tools::command_output_artifact::comparison::compare_artifacts;
@@ -44,7 +46,7 @@ impl ToolExecutor<ToolInvocation> for CompareArtifactsHandler {
                 "canonical_bytes":{"type":"integer","minimum":0},
                 "retained_bytes":{"type":"integer","minimum":0},
                 "capture_complete":{"type":"boolean"},
-                "historical_authenticity":{"type":"string","enum":["authenticated","unverified"]},
+                "historical_authenticity":{"type":"string","enum":HistoricalAuthenticity::ALL},
                 "available_prefix_bytes":{"type":"integer","minimum":0}
             },
             "required":["artifact_id","canonical_sha256","canonical_bytes","retained_bytes",
@@ -66,7 +68,7 @@ impl ToolExecutor<ToolInvocation> for CompareArtifactsHandler {
             output_schema: Some(json!({
                 "type":"object", "additionalProperties":false,
                 "properties": {
-                    "verdict":{"type":"string","enum":["equal","different","inconclusive"]},
+                    "verdict":{"type":"string","enum":ComparisonVerdict::ALL},
                     "left":source, "right":source,
                     "compared_bytes":{"type":"integer","minimum":0},
                     "comparison_complete":{"type":"boolean"},
@@ -78,7 +80,7 @@ impl ToolExecutor<ToolInvocation> for CompareArtifactsHandler {
                     }},
                     "difference_ranges_complete":{"type":"boolean"},
                     "length_difference":{"type":"boolean"},
-                    "limitations":{"type":"array","items":{"type":"string","enum":["incomplete_capture","unverified_origin","comparison_limit"]}}
+                    "limitations":{"type":"array","items":{"type":"string","enum":ComparisonLimitation::ALL}}
                 },
                 "required":["verdict","left","right","compared_bytes","comparison_complete",
                     "observed_different_bytes","difference_ranges","difference_ranges_complete","length_difference","limitations"]

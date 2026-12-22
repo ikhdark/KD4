@@ -1,9 +1,5 @@
 use super::*;
 use super::context_contributors::*;
-use crate::context::AvailableSkillsInstructions;
-use crate::context::SkillsUsageInstructions;
-use crate::default_skill_metadata_budget;
-use crate::skills::SkillRenderSideEffects;
 
 impl Session {
     pub(super) async fn build_context_candidate(
@@ -17,12 +13,11 @@ impl Session {
     ) -> InitialContextBuild {
         let mut developer_sections = Vec::<String>::with_capacity(8);
         let mut contextual_user_sections = Vec::<String>::with_capacity(2);
-        let mut host_skill_catalog = Vec::new();
         // Settings and world state have typed baselines and dedicated diff protocols. Fragment
         // receipts intentionally cover only unstructured prompt material that cannot otherwise be
         // compared safely.
         let mut stable_developer_sections = Vec::<String>::with_capacity(4);
-        let mut stable_contextual_user_sections = Vec::<String>::with_capacity(2);
+        let stable_contextual_user_sections = Vec::<String>::with_capacity(2);
         let (previous_turn_settings, session_source, retractable) = {
             let state = self.state.lock().await;
             (
@@ -33,7 +28,7 @@ impl Session {
         };
         // The previous model and catalog withdrawals are runtime state, not
         // reusable policy. Keep their developer authority in a separate message.
-        let mut runtime_developer_sections =
+        let runtime_developer_sections =
             crate::context_manager::updates::build_model_switch_update_item(
                 previous_turn_settings.as_ref(),
                 turn_context,
@@ -89,90 +84,7 @@ impl Session {
                 developer_sections.push(personality_message);
             }
         }
-        let mut skill_catalog_present = false;
-        // An empty host catalog does not mean executor or orchestrator skills
-        // are unavailable. Shared usage guidance follows the model/config gates.
-        let skill_usage_present = turn_context.config.include_skill_instructions
-            && turn_context.model_info.include_skills_usage_instructions;
-        if skill_usage_present {
-            let skills_usage = SkillsUsageInstructions.render();
-            developer_sections.push(skills_usage.clone());
-            stable_developer_sections.push(skills_usage);
-        }
-        let mut skill_source_unavailable = turn_context.config.include_skill_instructions
-            && !turn_context
-                .turn_skills
-                .snapshot
-                .outcome()
-                .errors
-                .is_empty();
-        if turn_context.config.include_skill_instructions {
-            let available_skills = turn_context.turn_skills.snapshot.available_skills(
-                default_skill_metadata_budget(turn_context.model_info.resolved_context_window()),
-                if estimate {
-                    SkillRenderSideEffects::None
-                } else {
-                    SkillRenderSideEffects::ThreadStart {
-                        session_telemetry: &self.services.session_telemetry,
-                    }
-                },
-            );
-            if available_skills.is_none()
-                && !turn_context
-                    .turn_skills
-                    .snapshot
-                    .outcome()
-                    .allowed_skills_for_implicit_invocation()
-                    .is_empty()
-            {
-                // A rendering-budget omission is not authoritative source removal.
-                skill_source_unavailable = true;
-            }
-            if let Some(available_skills) = available_skills {
-                skill_catalog_present = true;
-                let (skills_instructions, unlisted) =
-                    AvailableSkillsInstructions::with_omission_count(&available_skills);
-                let warning_message = if unlisted > 0 {
-                    Some(format!(
-                        "The names-only skills index omitted {unlisted} entries. Use skill:catalog for the discovered host catalog."
-                    ))
-                } else {
-                    available_skills.warning_message.clone()
-                };
-                if !estimate && let Some(warning_message) = warning_message {
-                    self.send_event_raw(Event {
-                        id: String::new(),
-                        msg: EventMsg::Warning(WarningEvent {
-                            message: warning_message,
-                        }),
-                    })
-                    .await;
-                }
-                let skills_instructions = skills_instructions.render();
-                host_skill_catalog.push(skills_instructions.clone());
-                stable_contextual_user_sections.push(skills_instructions);
-            }
-        }
         let mut extension_context_budget = ModelContextBudget::default();
-        for (present, unavailable, removal) in [
-            (
-                skill_catalog_present,
-                skill_source_unavailable,
-                crate::stable_context::SKILL_CATALOG_REMOVED,
-            ),
-            (
-                skill_usage_present,
-                false,
-                crate::stable_context::SKILL_USAGE_REMOVED,
-            ),
-        ] {
-            if !present && !unavailable {
-                stable_developer_sections.push(removal.to_string());
-                if retractable.contains(&removal) {
-                    runtime_developer_sections.push(removal.to_string());
-                }
-            }
-        }
         let mut contributions = Vec::new();
         let mut unavailable_items = Vec::new();
         let retained_history = self.clone_history().await;
@@ -199,9 +111,10 @@ impl Session {
         } else {
             (thread.await, turn.await)
         };
-        for (scope, batches) in [("thread", thread), ("turn", turn)] {
+        for (scope, batches) in [(ContributionScope::Thread, thread), (ContributionScope::Turn, turn)] {
+            let scope_label = scope.as_str();
             for (producer, batch) in batches.into_iter().enumerate() {
-                let prefix = format!("turn-contributor:{scope}:{producer}:");
+                let prefix = format!("turn-contributor:{scope_label}:{producer}:");
                 let Some(batch) = batch else {
                     let retained_before = retained_contributions.len();
                     for digest in retention_digests
@@ -224,7 +137,7 @@ impl Session {
                             .rev()
                             .filter(|item| {
                                 crate::stable_context::is_trusted_stable_context_item(item)
-                                    && (scope == "thread"
+                                    && (scope == ContributionScope::Thread
                                         || item.turn_id() == Some(turn_context.sub_id.as_str()))
                             })
                             .find_map(|item| {
@@ -257,15 +170,14 @@ impl Session {
                     }
                     if retained_contributions.len() == retained_before {
                         unavailable_items.push((PromptSlot::SeparateDeveloper, format!(
-                            "Context contributor {scope}:{producer} is temporarily unavailable, not authoritatively empty. No accepted same-scope contribution is retained."
+                            "Context contributor {scope_label}:{producer} is temporarily unavailable, not authoritatively empty. No accepted same-scope contribution is retained."
                         )));
                     }
                     continue;
                 };
                 for (fragment_index, fragment) in batch.into_iter().enumerate() {
                     // Pair registration and source-local positions before admission.
-                    let index =
-                        context_contribution_index(producer, fragment_index, scope == "thread");
+                    let index = context_contribution_index(producer, fragment_index, scope);
                     contributions.push((format!("{prefix}{index}"), index, fragment));
                 }
             }
@@ -536,13 +448,6 @@ impl Session {
         {
             items.push(contextual_user_message);
         }
-
-        // Catalog membership can change independently of project instructions.
-        // Keep the exact contextual-user catalog before the task, but outside
-        // the reusable message carrying repository guidance.
-        items.extend(crate::context_manager::updates::build_contextual_user_message(
-            host_skill_catalog,
-        ));
 
         items.extend(crate::context_manager::updates::build_developer_update_item(
             runtime_developer_sections,

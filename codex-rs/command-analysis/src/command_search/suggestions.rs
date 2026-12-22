@@ -63,7 +63,7 @@ fn missing_rg_path_advisory_with_budget(
         if capture.get(2).is_some_and(|code| code.as_str() == "123") {
             // Windows reports a literal wildcard path as an invalid name.
             if wildcards.len() < MAX_MISSING_PATH_NOTES
-                && path.contains(['*', '?'])
+                && codex_utils_absolute_path::has_path_wildcards(path)
                 && !wildcards.contains(&path)
             {
                 wildcards.push(path);

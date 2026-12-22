@@ -254,7 +254,7 @@ impl PlanStore {
                 previous.plan.len() != plan.len()
                     || previous.plan.iter().zip(&plan).any(|(old, new)| old.step != new.step)
             }) || plan.iter().any(|step| !step.continues.is_empty()) || !superseded.is_empty();
-            if structural {
+            let explanation = if structural {
                 let mapped = if superseded.is_empty() && plan.iter().all(|step| step.continues.is_empty()) {
                     HashSet::new()
                 } else {
@@ -283,22 +283,17 @@ impl PlanStore {
                         lineage.accepted_supersessions.insert(id, receipt.clone());
                     }
                 }
-                UpdatePlanArgs {
-                    explanation,
-                    plan: plan.into_iter().map(|item| PlanItemArg {
-                        step: item.step, status: item.status,
-                    }).collect(),
-                }
+                explanation
+            } else if requests_scope_change {
+                return Err(STRUCTURAL_REQUIRED.into());
             } else {
-                if requests_scope_change {
-                    return Err(STRUCTURAL_REQUIRED.into());
-                }
-                UpdatePlanArgs {
-                    explanation,
-                    plan: plan.into_iter().map(|item| PlanItemArg {
-                        step: item.step, status: item.status,
-                    }).collect(),
-                }
+                explanation
+            };
+            UpdatePlanArgs {
+                explanation,
+                plan: plan.into_iter().map(|item| PlanItemArg {
+                    step: item.step, status: item.status,
+                }).collect(),
             }
         } else if let Some(next) = status_next {
             next
@@ -348,6 +343,15 @@ impl PlanStore {
             for id in resolve {
                 if lineage.authorized_supersession(&id).is_some() {
                     return Err(format!("obligation {id:?} was retired by an immutable user decision and cannot be marked completed; no changes were made"));
+                }
+                let external = id.strip_prefix(super::INVENTORY_ID_PREFIX).unwrap_or(&id);
+                if external.starts_with(super::DELEGATION_ID_PREFIX)
+                    && lineage.requirements.get(&format!("{}{external}", super::INVENTORY_ID_PREFIX))
+                        .is_some_and(|r| r.inventory.is_some())
+                {
+                    return Err(format!(
+                        "{id:?} identifies delegation inventory, not a pin. Retry without it using the current revision. Check the owner: follow-ups settle only through native delivery and receipt evidence; reconcile parent-owned spawn rows via inventory.dispositions. No changes were made."
+                    ));
                 }
                 if lineage.requirements.get(&id).is_some_and(|r| r.inventory.is_some()) {
                     return Err(format!("inventory ID {id:?} requires an explicit disposition; no changes were made"));

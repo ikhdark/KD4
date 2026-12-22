@@ -29,14 +29,28 @@ struct ItemLocation {
 pub(super) struct ThreadTurnIndex {
     pub(super) initialized: bool,
     pub(super) rollback_eligible_turn_ids: HashSet<String>,
+    pub(super) implicit_boundaries: codex_app_server_protocol_projection::ImplicitRollbackBoundaries,
     pub(super) order: Vec<String>,
     turn_positions: HashMap<String, usize>,
     pub(super) turns: HashMap<String, Turn>,
+    pub(super) usage: HashMap<String, codex_protocol::protocol::TokenUsageInfo>,
     item_order: Vec<IndexedItemKey>,
     item_locations: HashMap<IndexedItemKey, ItemLocation>,
 }
 
 impl ThreadTurnIndex {
+    pub(super) fn overlay_boundaries(
+        &mut self,
+        live: codex_app_server_protocol_projection::ImplicitRollbackBoundaries,
+        live_order: &[String],
+        persisted_len: usize,
+    ) {
+        self.implicit_boundaries.overlay(
+            live, live_order, &self.turn_positions, persisted_len, &self.turns,
+            &mut self.rollback_eligible_turn_ids,
+        );
+    }
+
     pub(super) fn index_retained_turn_changes(&mut self, turn_id: &str, changes: &ThreadHistoryChangeSet) {
         for change in &changes.changed_items {
             let key = IndexedItemKey {
@@ -86,6 +100,10 @@ impl ThreadTurnIndex {
     fn remove_turns(&mut self, removed: Vec<String>) {
         if removed.is_empty() {
             return;
+        }
+        for turn_id in &removed {
+            self.usage.remove(turn_id);
+            self.implicit_boundaries.remove_owner(turn_id);
         }
         if !self.order.ends_with(&removed) {
             for turn_id in removed {

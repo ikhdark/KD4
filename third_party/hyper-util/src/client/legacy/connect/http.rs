@@ -225,6 +225,12 @@ impl HttpConnector {
     }
 }
 
+impl Default for HttpConnector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<R> HttpConnector<R> {
     /// Construct a new HttpConnector.
     ///

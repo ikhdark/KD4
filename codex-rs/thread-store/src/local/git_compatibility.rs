@@ -176,9 +176,16 @@ pub(super) async fn drain_git_compatibility(
         // One owner fences archive and staged deletion from target selection
         // through exact publication and acknowledgement. No SQLite patch
         // transaction is held while waiting for the physical append owner.
-        let _moves = codex_rollout::lock_rollout_moves(&store.config.codex_home)
-            .await
-            .map_err(|error| fail(error, checkpointed, false))?;
+        let moves = if live_path.is_none() && through_sequence.is_none() {
+            // Idle startup recovery must not preempt the retention pass it
+            // starts alongside. Explicit updates and writes take precedence.
+            codex_rollout::try_lock_rollout_moves(&store.config.codex_home)
+                .await
+                .and_then(|owner| owner.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock)))
+        } else {
+            codex_rollout::lock_rollout_moves(&store.config.codex_home).await
+        };
+        let _moves = moves.map_err(|error| fail(error, checkpointed, false))?;
         match publish_git_compatibility(
             store, state_db, intent, session_meta, checkpoint, live_path,
         )

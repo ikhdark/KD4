@@ -1,10 +1,7 @@
 pub(crate) use codex_conversation::context::ApprovedCommandPrefixSaved;
-pub use codex_conversation::context::AvailableSkillsInstructions;
-pub(crate) use codex_conversation::context::SkillsUsageInstructions;
 pub(crate) use codex_context_fragments::AdditionalContextDeveloperFragment;
 pub(crate) use codex_context_fragments::AdditionalContextUserFragment;
 pub use codex_context_fragments::ContextualUserFragment;
-pub(crate) use codex_core_skills::injection::SkillInjection;
 pub use codex_prompts::ApprovalPromptContext;
 pub use codex_prompts::PermissionsInstructions;
 pub(crate) use codex_conversation::context::is_startup_contextual_user_fragment;

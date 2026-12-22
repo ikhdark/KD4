@@ -13,6 +13,7 @@ use crate::session::BackgroundCommandAppendReceipt;
 use crate::session::session::Session;
 use crate::session::turn::reconcile_turn_progress_event_async;
 use crate::session::turn_context::TurnContext;
+use crate::session::turn_execution::SamplingToolOutcomeKind;
 use crate::tools::command_execution::CommandExecutionId;
 use crate::tools::command_execution::CommandExecutionLedger;
 use crate::tools::command_execution::CompletionApplyResult;
@@ -544,9 +545,8 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
             )
             .await;
         if process_exited && output_drained {
-            let mut signal = serde_json::json!({
-                "outcome": if facts.control_succeeded() { "success" } else { "failure" },
-            });
+            let outcome = SamplingToolOutcomeKind::from_control_success(facts.control_succeeded());
+            let mut signal = serde_json::json!({"outcome": outcome.as_str()});
             if let Some(passed) = facts.validation_passed() {
                 signal["collected_command_passed"] = passed.into();
             }

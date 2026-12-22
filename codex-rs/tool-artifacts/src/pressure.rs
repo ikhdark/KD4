@@ -14,8 +14,43 @@ use std::path::PathBuf;
 const MAX_EVICTION_RECEIPTS: usize = 128;
 
 #[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum EvictionScope {
+    Thread,
+    Global,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StorageStatus {
+    Absent,
+    Observed,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum EvictionOutcome {
+    Removed,
+    PartialOrFailed,
+}
+
+impl EvictionOutcome {
+    fn impact(self) -> &'static str {
+        match self {
+            Self::Removed => "retained_handle_unavailable",
+            Self::PartialOrFailed => "retained_handle_may_be_incomplete",
+        }
+    }
+}
+
+pub(super) fn unknown_storage(error: impl std::fmt::Display) -> Value {
+    serde_json::json!({"status":StorageStatus::Unknown, "error":error.to_string()})
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
 pub(super) struct EvictionReason {
-    pub(super) scope: &'static str,
+    pub(super) scope: EvictionScope,
     pub(super) artifact_count_limit: bool,
     pub(super) logical_storage_byte_limit: bool,
 }
@@ -159,6 +194,18 @@ fn allocation(_path: &Path) -> std::io::Result<Allocation> {
     ))
 }
 
+// Inventory and pre-eviction accounting must classify sidecars identically.
+fn storage_member(name: &str) -> Option<(&str, bool)> {
+    let receipt = name.strip_suffix(super::DURABLE_RECEIPT_PROTECTION_EXTENSION)
+        .and_then(|prefix| prefix.strip_suffix('.'));
+    let stem = logical_artifact_stem(name)
+        .or_else(|| name.strip_suffix(".active-tool-history"))
+        .or_else(|| name.strip_suffix(".status"))
+        .or(receipt)?;
+    let payload = receipt.is_none() && (name.ends_with(".log") || name.contains(".segment-"));
+    Some((stem, payload))
+}
+
 /// Inventory only committed artifact families, not staging files or unrelated
 /// files. Physical totals deduplicate opened file IDs across the whole scope.
 fn inventory(directory: &Path, artifact_id: &str, family_only: bool) -> std::io::Result<Value> {
@@ -168,7 +215,7 @@ fn inventory(directory: &Path, artifact_id: &str, family_only: bool) -> std::io:
                 && !metadata_is_reparse_point(&metadata)
                 && !metadata.file_type().is_symlink() => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(serde_json::json!({"status":"absent", "thread":null, "artifact":null}));
+            return Ok(serde_json::json!({"status":StorageStatus::Absent, "thread":null, "artifact":null}));
         }
         Err(error) => return Err(error),
         Ok(_) => {
@@ -185,29 +232,20 @@ fn inventory(directory: &Path, artifact_id: &str, family_only: bool) -> std::io:
         let Some(name) = name.to_str() else {
             continue;
         };
-        let durable_receipt_stem = name
-            .strip_suffix(super::DURABLE_RECEIPT_PROTECTION_EXTENSION)
-            .and_then(|prefix| prefix.strip_suffix('.'));
-        let stem = logical_artifact_stem(name)
-            .or_else(|| name.strip_suffix(".active-tool-history"))
-            .or_else(|| name.strip_suffix(".status"))
-            .or(durable_receipt_stem);
-        let Some(stem) = stem else {
+        let Some((stem, payload)) = storage_member(name) else {
             continue;
         };
         if family_only && stem != artifact_id {
             continue;
         }
         let allocation = allocation(&entry.path())?;
-        let payload =
-            durable_receipt_stem.is_none() && (name.ends_with(".log") || name.contains(".segment-"));
         thread.add(&allocation, payload)?;
         if stem == artifact_id {
             artifact.add(&allocation, payload)?;
         }
     }
     Ok(serde_json::json!({
-        "status":"observed",
+        "status":StorageStatus::Observed,
         "thread":thread.report()?,
         "artifact":artifact.report()?,
     }))
@@ -216,7 +254,7 @@ fn inventory(directory: &Path, artifact_id: &str, family_only: bool) -> std::io:
 pub(super) fn before_eviction(base: &Path, members: &[(PathBuf, bool)]) -> Value {
     let Some((directory, id)) = base.parent().zip(base.file_stem().and_then(|stem| stem.to_str()))
     else {
-        return serde_json::json!({"status":"unknown"});
+        return serde_json::json!({"status":StorageStatus::Unknown});
     };
     let mut artifact = Storage::default();
     let observed = (|| {
@@ -230,29 +268,25 @@ pub(super) fn before_eviction(base: &Path, members: &[(PathBuf, bool)]) -> Value
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            let receipt = name.strip_suffix(super::DURABLE_RECEIPT_PROTECTION_EXTENSION)
-                .and_then(|prefix| prefix.strip_suffix('.'));
-            let stem = logical_artifact_stem(name)
-                .or_else(|| name.strip_suffix(".active-tool-history"))
-                .or_else(|| name.strip_suffix(".status"))
-                .or(receipt);
-            if stem != Some(id) {
+            let Some((stem, payload)) = storage_member(name) else {
+                continue;
+            };
+            if stem != id {
                 continue;
             }
-            let payload = receipt.is_none() && (name.ends_with(".log") || name.contains(".segment-"));
             artifact.add(&allocation(path)?, payload)?;
         }
         artifact.report()
     })();
     match observed {
         Ok(value) => value,
-        Err(error) => serde_json::json!({"status":"unknown", "error":error.to_string()}),
+        Err(error) => unknown_storage(error),
     }
 }
 
 /// Called only after writer/protection admission, and never for a missing file.
 /// Receipt publication is advisory; it changes neither deletion nor recovery.
-pub(super) fn record_eviction(path: &Path, reason: EvictionReason, before: Value, removed: bool) {
+pub(super) fn record_eviction(path: &Path, reason: EvictionReason, before: Value, outcome: EvictionOutcome) {
     let path = normalized_retention_path(path);
     let id = path
         .file_stem()
@@ -261,7 +295,7 @@ pub(super) fn record_eviction(path: &Path, reason: EvictionReason, before: Value
     let value = serde_json::json!({
         "artifact_id":id,
         "reason":reason,
-        "outcome":if removed {"removed"} else {"partial_or_failed"},
+        "outcome":outcome,
         "observed_at_unix_ms":std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).ok().map(|time| time.as_millis() as u64),
         "storage_before":before,
@@ -271,7 +305,7 @@ pub(super) fn record_eviction(path: &Path, reason: EvictionReason, before: Value
         "affected_recovery_obligations":[{
             "artifact_id":id,
             "tool":"read_tool_output",
-            "impact":if removed {"retained_handle_unavailable"} else {"retained_handle_may_be_incomplete"},
+            "impact":outcome.impact(),
             "protected_history":false,
             "required_work":"unknown; consult the owning history and original selectors",
         }],
@@ -293,7 +327,7 @@ pub(super) fn record_eviction(path: &Path, reason: EvictionReason, before: Value
 /// retention reconciliation keep their existing fast listing-only path.
 pub async fn audit(directory: PathBuf, artifact_id: String) -> Value {
     if artifact_id.parse::<super::ToolOutputArtifactId>().is_err() {
-        return serde_json::json!({"status":"unknown", "reason":"invalid_artifact_id"});
+        return serde_json::json!({"status":StorageStatus::Unknown, "reason":crate::ArtifactAccessReason::InvalidArtifactId});
     }
     let result = super::run_blocking_artifact_io(move || {
         let store = directory.parent().and_then(Path::file_name).and_then(|name| name.to_str()).unwrap_or("unknown");
@@ -303,7 +337,7 @@ pub async fn audit(directory: PathBuf, artifact_id: String) -> Value {
         let storage = match inventory(&directory, &artifact_id, false) {
             Ok(value) => value,
             Err(error) => serde_json::json!({
-                "status":"unknown", "thread":null, "artifact":null, "error":error.to_string(),
+                "status":StorageStatus::Unknown, "thread":null, "artifact":null, "error":error.to_string(),
             }),
         };
         Ok(serde_json::json!({
@@ -322,5 +356,5 @@ pub async fn audit(directory: PathBuf, artifact_id: String) -> Value {
         }))
     }).await;
     result
-        .unwrap_or_else(|error| serde_json::json!({"status":"unknown", "error":error.to_string()}))
+        .unwrap_or_else(unknown_storage)
 }

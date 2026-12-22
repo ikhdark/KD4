@@ -1,4 +1,3 @@
-use crate::SkillsService;
 mod agent_tree;
 mod registry;
 mod retirement;
@@ -233,7 +232,6 @@ pub(crate) struct ThreadManagerState {
     auth_manager: Arc<AuthManager>,
     models_manager: SharedModelsManager,
     environment_manager: Arc<EnvironmentManager>,
-    skills_service: Arc<SkillsService>,
     plugins_manager: Arc<PluginsManager>,
     mcp_manager: Arc<McpManager>,
     code_mode_session_provider: Arc<dyn CodeModeSessionProvider>,
@@ -311,15 +309,10 @@ impl ThreadManager {
             codex_home.to_path_buf(),
             restriction_product,
             auth_manager.auth_mode(),
-        ).for_session_source(&session_source));
+        ));
         let mcp_manager = Arc::new(McpManager::new_with_extensions(
             Arc::clone(&plugins_manager),
             Arc::clone(&extensions),
-        ));
-        let skills_service = Arc::new(SkillsService::new_with_restriction_product(
-            codex_home,
-            config.bundled_skills_enabled(),
-            restriction_product,
         ));
         Self {
             state: Arc::new(ThreadManagerState {
@@ -334,7 +327,6 @@ impl ThreadManager {
                 removing_threads: Default::default(),
                 models_manager: build_models_manager(config, auth_manager.clone()),
                 environment_manager,
-                skills_service,
                 plugins_manager,
                 mcp_manager,
                 code_mode_session_provider: Arc::new(ProcessOwnedCodeModeSessionProvider::default()),
@@ -357,10 +349,6 @@ impl ThreadManager {
 
     pub fn auth_manager(&self) -> Arc<AuthManager> {
         self.state.auth_manager.clone()
-    }
-
-    pub fn skills_service(&self) -> Arc<SkillsService> {
-        self.state.skills_service.clone()
     }
 
     pub fn plugins_manager(&self) -> Arc<PluginsManager> {

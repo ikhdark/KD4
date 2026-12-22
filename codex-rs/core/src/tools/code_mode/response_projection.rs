@@ -10,6 +10,7 @@ use codex_tools::sanitize_original_image_detail as sanitize_image_detail_items;
 use codex_utils_output_truncation::OutputOutcome;
 use serde_json::Value as JsonValue;
 
+use crate::session::turn_execution::SamplingToolOutcomeKind;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::RequiredToolTerminalCause;
 
@@ -20,11 +21,17 @@ use super::command_control::command_control_receipts;
 use super::nested_results::nested_result_already_emitted;
 use super::nested_results::nested_result_content_items;
 use super::response_adapter::into_function_call_output_content_items;
-use super::response_adapter::runtime_response_cell_id;
 
 use crate::turn_timing::BudgetDecision;
 
 mod budget;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum NestedEffects {
+    None,
+    Possible,
+}
 
 use budget::fit_code_mode_controls;
 use budget::omitted_line_selector;
@@ -52,10 +59,10 @@ fn fold_nested_required_terminal(
     let (output, outcome) = match terminal.cause {
         RequiredToolTerminalCause::Blocked => (
             output.with_skip_disposition(ToolOutputSkipDisposition::BlockingRequiredOperation),
-            "blocked",
+            SamplingToolOutcomeKind::Blocked.as_str(),
         ),
         RequiredToolTerminalCause::Failure => {
-            (output.with_outcome(ToolOutputOutcome::Failure), "failure")
+            (output.with_outcome(ToolOutputOutcome::Failure), SamplingToolOutcomeKind::Failure.as_str())
         }
     };
     // Failed dispatches carry the whole structured failure as their message;
@@ -115,17 +122,14 @@ pub(super) fn format_runtime_response(
     no_nested_calls: bool,
     all_nested_calls_without_effects: bool,
 ) -> (FunctionToolOutput, BudgetDecision) {
-    let continuation_owner_key = runtime_response_cell_id(&response).to_string();
+    let continuation_owner_key = response.cell_id().to_string();
     let observed_terminal_result = !execution_unknown && matches!(&response, RuntimeResponse::Result { .. });
     let script_status = format_script_status(&response, execution_unknown);
     let output_loss = match &response {
         RuntimeResponse::Result { output_loss, .. } => output_loss.clone(),
         _ => None,
     };
-    let yielded = matches!(
-        &response,
-        RuntimeResponse::Yielded { .. } | RuntimeResponse::ExplicitYield { .. }
-    );
+    let yielded = !response.is_terminal();
     // A yielded cell still owns its work. Publish required failures with its
     // terminal response, even if a nested call finishes just after yielding.
     let required_terminal = if yielded { None } else { required_terminal };
@@ -274,24 +278,23 @@ pub(super) fn format_runtime_response(
         && script_error.is_some()
         && store_commit_failure.is_none();
     let without_nested_effects = observed_terminal_result
-        && !execution_unknown
         && !no_nested_calls
         && all_nested_calls_without_effects
         && store_commit_failure.is_none();
     let cell_failure_recovery = (!success).then(|| {
         if failed_before_any_call {
-            serde_json::json!({
-                "nested_effects": "none",
+            (serde_json::json!({
+                "nested_effects": NestedEffects::None,
                 "next_action": "correct_script_then_resubmit_only_intended_work",
-            })
+            }), "No nested calls started. Correct the script and resubmit only the intended work.")
         } else if without_nested_effects {
-            serde_json::json!({
-                "nested_effects": "none",
+            (serde_json::json!({
+                "nested_effects": NestedEffects::None,
                 "next_action": "address_failure_and_continue_only_needed_work",
-            })
+            }), "Nested calls had no external effects. Address the reported failure only if needed; reuse successful results.")
         } else {
-            serde_json::json!({
-                "nested_effects": "possible",
+            (serde_json::json!({
+                "nested_effects": NestedEffects::Possible,
                 "retry_safe": false,
                 "next_action": "inspect_retained_results_and_resume_only_unresolved_work",
                 "inspect": {
@@ -301,7 +304,7 @@ pub(super) fn format_runtime_response(
                         "resume_filter": {"parent_cell_id": continuation_owner_key},
                     },
                 },
-            })
+            }), "Inspect retained results and live handles. Resume only unresolved or failed work; preserve successes and never replay the cell.")
         }
     });
     if let Some(error_text) = script_error {
@@ -314,14 +317,7 @@ pub(super) fn format_runtime_response(
             None => diagnostic = Some(script_error),
         }
     }
-    if let Some(recovery) = &cell_failure_recovery {
-        let guidance = if failed_before_any_call {
-            "No nested calls started. Correct the script and resubmit only the intended work."
-        } else if without_nested_effects {
-            "Nested calls had no external effects. Address the reported failure only if needed; reuse successful results."
-        } else {
-            "Inspect retained results and live handles. Resume only unresolved or failed work; preserve successes and never replay the cell."
-        };
+    if let Some((recovery, guidance)) = &cell_failure_recovery {
         let diagnostic = diagnostic.get_or_insert_with(String::new);
         if !diagnostic.is_empty() {
             diagnostic.push_str("\n\n");
@@ -606,7 +602,7 @@ pub(super) fn format_runtime_response(
         .with_outcome(typed_outcome)
         .with_sampling_request_signal(sampling_request_signal)
         .with_deterministic_continuation_owner_key(continuation_owner_key);
-    if let Some(recovery) = cell_failure_recovery {
+    if let Some((recovery, _)) = cell_failure_recovery {
         output.essential_inline.insert("cell_failure_recovery".into(), recovery);
     }
     if let Some(receipt) = store_commit_failure {
@@ -615,7 +611,10 @@ pub(super) fn format_runtime_response(
             .insert("store_commit".to_string(), receipt);
     }
     if execution_unknown {
-        output.essential_inline.insert("cell_execution_state".into(), "unknown".into());
+        output.essential_inline.insert(
+            "cell_execution_state".into(),
+            serde_json::json!(codex_protocol::tool_failure::ToolExecutionState::Unknown),
+        );
         output.essential_inline.insert("retry_safe".into(), false.into());
     }
     if visible_output_truncated || helper_recovery_selector.is_some() {
@@ -662,7 +661,7 @@ pub(super) fn format_runtime_response(
 
 fn format_script_status(response: &RuntimeResponse, execution_unknown: bool) -> String {
     if execution_unknown {
-        return format!("Cell execution state unknown after host observation failure (cell ID {})", runtime_response_cell_id(response));
+        return format!("Cell execution state unknown after host observation failure (cell ID {})", response.cell_id());
     }
     match response {
         RuntimeResponse::Yielded { cell_id, .. } => {

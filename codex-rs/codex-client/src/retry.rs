@@ -48,7 +48,7 @@ impl RetryOn {
         }
         match err {
             TransportError::Http { status, .. } => {
-                (self.retry_429 && status.as_u16() == 429)
+                (self.retry_429 && *status == http::StatusCode::TOO_MANY_REQUESTS)
                     || (self.retry_5xx && status.is_server_error())
             }
             TransportError::Timeout

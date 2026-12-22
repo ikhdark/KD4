@@ -335,14 +335,7 @@ fn canonicalize_output_schema(schema: &mut Value) {
                     }
                 }
             }
-            "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
-                if let Some(children) = value.as_array_mut() {
-                    for child in children {
-                        canonicalize_output_schema(child);
-                    }
-                }
-            }
-            "items" if value.is_array() => {
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items" if value.is_array() => {
                 if let Some(children) = value.as_array_mut() {
                     for child in children {
                         canonicalize_output_schema(child);

@@ -1,5 +1,6 @@
-((savesEvidenceTokens, buildEvidenceLayout, resolveNativeTool) => {
+((savesEvidenceTokens, buildEvidenceLayout, resolveNativeTool, statuses) => {
   "use strict";
+  const {ExecutionState, ExecShutdownStatus, RetrievalAvailability} = statuses;
   const sha256 = s => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
   const nativeText = r => r?.file_complete === true && r.results?.length === 1 &&
     typeof r.results[0].text === "string" && r.results[0].complete !== false && sha256(r.source_sha256)
@@ -29,7 +30,7 @@
     a.canonical_uri === b.canonical_uri && a.path === b.path;
   async function refreshFile(path, base) {
     if (arguments.length > 2) throw new TypeError("refreshFile takes only a path and optional base");
-    if (/^(skill:|context:)/.test(path)) throw new TypeError("Expected a filesystem source path");
+    if (/^context:/.test(path)) throw new TypeError("Expected a filesystem source path");
     const prior = base?.requestedPath === path && hasOwner(base) &&
       typeof base.text === "string" && sha256(base.sha) ? base : undefined;
     const r = await resolveNativeTool("read_file")({path, if_source_hash: prior?.sha});
@@ -204,13 +205,13 @@
       receipt.compilation_evidence_reused === true || receipt.subscription_closed === true ||
       receipt.terminal != null || receipt.observations != null ||
       (pending != null && (!Array.isArray(pending) || pending.length > 0)) ||
-      receipt.session_capabilities?.shutdown === "shutdown_confirmed" ||
+      receipt.session_capabilities?.shutdown === ExecShutdownStatus.ShutdownConfirmed ||
       receipt.output_truncated || receipt.truncated || receipt.interaction_error;
   }
 
   function repeatRuns(r) {
     if (r?.exit_code !== 0 || r.session_id != null || requiresOriginalProcessReceipt(r) ||
-        (r.execution_state != null && r.execution_state !== "exited") ||
+        (r.execution_state != null && r.execution_state !== ExecutionState.Exited) ||
         (r.process_exited != null && r.process_exited !== true) ||
         r.output_drained === false ||
         r.streams_complete !== true || r.retained_artifact_complete !== true ||
@@ -439,7 +440,7 @@
         receipt.process_exited !== true || receipt.output_drained !== true || receipt.streams_complete !== true ||
         typeof receipt.stdout !== "string" || receipt.stderr !== "" || receipt.session_id != null ||
         receipt.error != null || receipt.tool_failure || receipt.raw_output_artifact_retention_limit_hit ||
-        !ref?.capture_complete || ref.retrieval_availability !== "available" || ref.missing_bytes !== 0 ||
+        !ref?.capture_complete || ref.retrieval_availability !== RetrievalAvailability.Available || ref.missing_bytes !== 0 ||
         typeof ref.artifact_id !== "string" || !ref.artifact_id ||
         !Number.isSafeInteger(ref.retained_bytes) || ref.retained_bytes < 1) return null;
     return {exit_code:0, artifact_id:ref.artifact_id, bytes:ref.retained_bytes};

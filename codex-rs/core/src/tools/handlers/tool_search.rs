@@ -531,9 +531,10 @@ impl ToolSearchHandler {
             })
             .filter(|id| seen_exact.insert(*id))
             .collect::<Vec<_>>();
-        if partial_name_lookup || explicit_multi_name {
-            // Name-only requests select exact identities, not ranked substitutes
-            // that happen to share their case-folded capability terms.
+        // Name-only requests select exact identities, not ranked substitutes
+        // that happen to share their case-folded capability terms.
+        let exact_only = partial_name_lookup || explicit_multi_name;
+        if exact_only || (exact_matches.len() == 1 && limit == 1) {
             let mut result = self.search_output_tools(
                 exact_matches.iter().copied(),
                 Some(&key.query),
@@ -541,18 +542,7 @@ impl ToolSearchHandler {
                 limit,
                 key.source.as_deref(),
             )?;
-            result.unmatched_identifiers = missing_names;
-            return Ok(self.finish_search(key, result, &query));
-        }
-        if exact_matches.len() == 1 && limit == 1 {
-            let mut result = self.search_output_tools(
-                exact_matches.iter().copied(),
-                Some(&key.query),
-                &query,
-                limit,
-                key.source.as_deref(),
-            )?;
-            if result.omitted_result_count == 0 && !result.tools.is_empty() {
+            if exact_only || (result.omitted_result_count == 0 && !result.tools.is_empty()) {
                 result.unmatched_identifiers = missing_names;
                 return Ok(self.finish_search(key, result, &query));
             }

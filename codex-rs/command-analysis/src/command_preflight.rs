@@ -243,7 +243,7 @@ pub async fn preflight_invocation(
     let mut outcome =
         match analyze_preflight(invocation, command, local_cwd.is_some()).await {
             Ok(outcome) => outcome,
-            Err(error) => {
+            Err(mut error) => {
                 // Windows cannot name a literal '*' file. Expand only a bounded,
                 // single-directory, read-only argv search; scripts retain their
                 // advisory so pipelines, expansion and side effects are untouched.
@@ -254,12 +254,19 @@ pub async fn preflight_invocation(
                 {
                     let invocation = invocation.clone();
                     let cwd = cwd.to_path_buf();
-                    crate::run_blocking_command_analysis(move || {
-                        repair_rg_leaf_glob(&invocation, &cwd)
-                    })
-                    .await
-                    .ok()
-                    .flatten()
+                    match crate::run_blocking_command_analysis(move || {
+                        resolve_rg_leaf_glob(&invocation, &cwd)
+                    }).await {
+                        Ok(Some(LeafResolution::Repair(outcome))) => Some(outcome),
+                        Ok(Some(LeafResolution::Advice(note))) => {
+                            // Keep the entire resolution or only the original guidance.
+                            if error.message.len() + note.len() <= 4096 {
+                                error.message.push_str(&note);
+                            }
+                            None
+                        }
+                        _ => None,
+                    }
                 } else {
                     None
                 };
@@ -305,14 +312,19 @@ fn repair_powershell_rg_leaf_glob(
         codex_shell_command::powershell::parse_noprofile_powershell_command_into_direct_argv(
             command,
         )?;
+    // Script advisers cannot consume leaf observations; avoid probing the
+    // directory unless this command is eligible for equivalent repair.
+    if !codex_shell_command::is_safe_command::is_known_safe_direct_argv(&candidate.argv) {
+        return None;
+    }
     let (program, args) = candidate.argv.split_first()?;
-    let repaired = repair_rg_leaf_glob(
+    let LeafResolution::Repair(repaired) = resolve_rg_leaf_glob(
         &CommandInvocation::Argv {
             program: program.clone(),
             args: args.to_vec(),
         },
         cwd,
-    )?;
+    )? else { return None; };
     let argv = repaired.invocation.to_direct_argv()?;
     let script = format!(
         "& {}",
@@ -341,13 +353,30 @@ fn repair_powershell_rg_leaf_glob(
     })
 }
 
-fn repair_rg_leaf_glob(
+enum LeafResolution {
+    Repair(CommandPreflightOutcome),
+    Advice(String),
+}
+
+fn local_search_path(path: &Path) -> Option<std::path::PathBuf> {
+    use std::path::{Component, Prefix};
+
+    // A containment check after canonicalization alone can contact a share.
+    if !path.is_absolute() || !matches!(path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    {
+        return None;
+    }
+    path.canonicalize().ok()
+}
+
+fn resolve_rg_leaf_glob(
     invocation: &CommandInvocation,
     cwd: &Path,
-) -> Option<CommandPreflightOutcome> {
+) -> Option<LeafResolution> {
     let argv = invocation.to_direct_argv()?;
     if !argv.first().is_some_and(|program| is_rg_program(program))
-        || !codex_shell_command::is_safe_command::is_known_safe_direct_argv(&argv)
+        || lints::rg_glob_option_after_separator(&argv).is_some()
     {
         return None;
     }
@@ -363,13 +392,13 @@ fn repair_rg_leaf_glob(
         return None;
     };
     let operand = &argv[*operand_index];
-    let root = cwd.canonicalize().ok()?;
+    let root = local_search_path(cwd)?;
     for &index in &indices {
         if index == *operand_index {
             continue;
         }
         // Preserve uncertainty rather than guessing another missing operand.
-        let path = cwd.join(&argv[index]).canonicalize().ok()?;
+        let path = local_search_path(&cwd.join(&argv[index]))?;
         if !path.starts_with(&root) {
             return None;
         }
@@ -380,14 +409,19 @@ fn repair_rg_leaf_glob(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let leaf = path.file_name()?.to_str()?;
-    if parent.to_str()?.contains(['*', '?', '[', ']'])
+    let parent_text = parent.to_str()?;
+    // Path::file_name drops trailing separators and normalizes a final ".".
+    // A directory-only operand must never expand to ordinary files.
+    if operand.rsplit(['/', '\\']).next() != Some(leaf)
+        || codex_utils_absolute_path::has_path_wildcards(parent_text)
+        || parent_text.contains(['[', ']'])
         || leaf.contains(['?', '[', ']', '{', '}'])
         || leaf.contains("**")
     {
         return None;
     }
     let pattern = glob::Pattern::new(leaf).ok()?;
-    let directory = cwd.join(parent).canonicalize().ok()?;
+    let directory = local_search_path(&cwd.join(parent))?;
     if !directory.starts_with(&root) {
         return None;
     }
@@ -413,9 +447,20 @@ fn repair_rg_leaf_glob(
         matches.push(parent.join(name).to_str()?.to_string());
     }
     if matches.is_empty() {
-        return None;
+        return Some(LeafResolution::Advice(
+            "\nNo matching leaf in the inspected directory. Do not drop that root silently.".into(),
+        ));
     }
     matches.sort();
+    // Explicit roots are useful even when configuration prevents automatic
+    // repair. Never inject --no-config or turn advice into an approved retry.
+    if !codex_shell_command::is_safe_command::is_known_safe_direct_argv(&argv) {
+        let paths = serde_json::to_string(&matches).ok()?;
+        if paths.len() > 2048 { return None; }
+        return Some(LeafResolution::Advice(format!(
+            "\nObserved paths for the wildcard: {paths}. Keep other roots and flags intact. No command was run."
+        )));
+    }
     let mut repaired_argv = argv[..*operand_index].to_vec();
     // Prevent a matched '-name' from becoming an option, including a helper.
     if *operand_index == argv.len() - 1 && !repaired_argv.iter().any(|arg| arg == "--") {
@@ -432,7 +477,7 @@ fn repair_rg_leaf_glob(
         program: repaired_argv[0].clone(),
         args: repaired_argv[1..].to_vec(),
     };
-    Some(CommandPreflightOutcome {
+    Some(LeafResolution::Repair(CommandPreflightOutcome {
         validation_invocations: vec![repaired.clone()],
         repair_notice: Some(read_only_repair_notice(
             CommandPreflightIssueCode::RgLiteralGlobPath,
@@ -441,7 +486,7 @@ fn repair_rg_leaf_glob(
         )),
         invocation: repaired,
         advisory: None,
-    })
+    }))
 }
 
 fn source_paging_advisory(argv_commands: &[Vec<String>]) -> Option<&'static str> {

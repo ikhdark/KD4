@@ -1,8 +1,8 @@
+use codex_code_mode::{PatchChangeKind, PatchOutcome};
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseInputItem;
 use codex_tools::CanonicalToolResult;
 use codex_tools::ToolOutputDiagnosticClass;
-use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputProjectionMetadata;
 use codex_tools::telemetry_preview;
 use serde_json::Value as JsonValue;
@@ -16,7 +16,7 @@ pub struct ApplyPatchToolOutput {
     pub text: String,
     pub success: bool,
     pub operation_id: String,
-    pub outcome: &'static str,
+    outcome: PatchOutcome,
     pub changes: Vec<JsonValue>,
     pub manifest: Vec<codex_apply_patch::PatchManifestEntry>,
     pub changes_exact: bool,
@@ -113,10 +113,10 @@ impl ApplyPatchToolOutput {
                         .insert(diagnostic_path.to_path_buf(), (before_path, before, new, None));
                 }
                 let (kind, move_path) = match &applied.change {
-                    AppliedPatchFileChange::Add { .. } => ("add", None),
-                    AppliedPatchFileChange::Delete { .. } => ("delete", None),
+                    AppliedPatchFileChange::Add { .. } => (PatchChangeKind::Add, None),
+                    AppliedPatchFileChange::Delete { .. } => (PatchChangeKind::Delete, None),
                     AppliedPatchFileChange::Update { move_path, .. } => {
-                        ("update", move_path.as_ref())
+                        (PatchChangeKind::Update, move_path.as_ref())
                     }
                 };
                 // Successful known additions already appear in the submitted
@@ -134,7 +134,7 @@ impl ApplyPatchToolOutput {
                     inserted_lines = inserted_lines.saturating_add(new.lines().count());
                     return serde_json::json!({
                         "path": applied.path, "kind": kind, "move_path": move_path,
-                        "outcome": "committed",
+                        "outcome": PatchOutcome::Committed.as_str(),
                         "write_receipt": applied.write_receipt,
                     });
                 }
@@ -147,7 +147,7 @@ impl ApplyPatchToolOutput {
                 }
                 // Hunk +coordinates refer to the committed post-edit source,
                 // not the proposed patch or a later filesystem read.
-                let headers_only = success && delta.is_exact() && kind == "update";
+                let headers_only = success && delta.is_exact() && kind == PatchChangeKind::Update;
                 let mut unified = diff.unified_diff();
                 unified.context_radius(3);
                 let limit = remaining_diff_bytes.min(8 * 1024);
@@ -176,7 +176,7 @@ impl ApplyPatchToolOutput {
                 let mut change = serde_json::json!({
                     "path": applied.path, "kind": kind, "move_path": move_path,
                     "canonical_uri": applied.path_uri().to_string(),
-                    "outcome": "committed",
+                    "outcome": PatchOutcome::Committed.as_str(),
                     "write_receipt": applied.write_receipt,
                     "diff_complete": rendered.prefix.len() == rendered.bytes,
                     "diff_bytes": rendered.bytes,
@@ -274,13 +274,13 @@ impl ApplyPatchToolOutput {
             // suffix can leave a committed prefix, and uncertainty wins even
             // when the executor returned success. Never infer atomicity.
             outcome: if !delta.is_exact() {
-                "unknown"
+                PatchOutcome::Unknown
             } else if !delta.is_empty() {
-                "committed"
+                PatchOutcome::Committed
             } else if success {
-                "unchanged"
+                PatchOutcome::Unchanged
             } else {
-                "failed"
+                PatchOutcome::Failed
             },
             changes,
             manifest: delta.manifest(),
@@ -381,34 +381,25 @@ impl ApplyPatchToolOutput {
     }
 
     fn model_text_with_diagnostics(&self, include_diagnostics: bool) -> String {
-        let mut text = if self.success {
-            if self.outcome == "unchanged" {
-                codex_apply_patch::UNCHANGED_SUMMARY.to_string()
-            } else if self.outcome == "unknown" {
-                let message = "Patch completed with unknown filesystem effects; inspect the affected files.";
-                if self.diagnostics.is_empty() || !include_diagnostics {
-                    message.to_string()
-                } else {
-                    format!(
-                        "{message} Advisory patch diagnostics: {}",
-                        self.diagnostic_display()
-                    )
-                }
-            } else if self.diagnostics.is_empty() || !include_diagnostics {
-                "Success. Updated the files.".to_string()
+        let with_diagnostics = |message: &str| {
+            if self.diagnostics.is_empty() || !include_diagnostics {
+                message.to_string()
             } else {
-                format!(
-                    "Success. Updated the files. Advisory patch diagnostics: {}",
-                    self.diagnostic_display()
-                )
+                format!("{message} Advisory patch diagnostics: {}", self.diagnostic_display())
             }
-        } else {
-            failed_patch_text(&self.text, self.retry.as_ref())
+        };
+        let mut text = match (self.success, self.outcome) {
+            (false, _) | (true, PatchOutcome::Failed) => failed_patch_text(&self.text, self.retry.as_ref()),
+            (true, PatchOutcome::Unchanged) => codex_apply_patch::UNCHANGED_SUMMARY.to_string(),
+            (true, PatchOutcome::Committed) => with_diagnostics("Success. Updated the files."),
+            (true, PatchOutcome::Unknown) => with_diagnostics(
+                "Patch completed with unknown filesystem effects; inspect the affected files.",
+            ),
         };
         if let Some(failure) = self.failure() {
             text.push_str(&format!("\n{}", failure.model_message()));
         }
-        text.push_str(&format!("\nOperation: {} ({}).", self.operation_id, self.outcome));
+        text.push_str(&format!("\nOperation: {} ({}).", self.operation_id, self.outcome.as_str()));
         text.push_str("\nPublication is per file, not multi-file atomic; rollback is best-effort.");
         if !self.manifest.is_empty() {
             text.push_str(&format!("\nChange manifest: {}", serde_json::json!(self.manifest)));
@@ -457,7 +448,7 @@ impl ApplyPatchToolOutput {
         let mut result = serde_json::json!({
             "success": self.success,
             "operation_id": self.operation_id,
-            "outcome": self.outcome,
+            "outcome": self.outcome.as_str(),
             "multi_file_atomic": false,
             "text": self.text,
             "changes": self.changes,
@@ -481,7 +472,7 @@ impl ToolOutput for ApplyPatchToolOutput {
     fn patch_measurement(&self) -> Option<JsonValue> {
         Some(serde_json::json!({
             "operationId": self.operation_id,
-            "outcome": self.outcome,
+            "outcome": self.outcome.as_str(),
             "success": self.success,
             "changesExact": self.changes_exact,
             "changes": self.changes.len(),
@@ -523,11 +514,7 @@ impl ToolOutput for ApplyPatchToolOutput {
 
     fn projection_metadata(&self) -> Option<ToolOutputProjectionMetadata> {
         Some(ToolOutputProjectionMetadata {
-            outcome: if self.success {
-                ToolOutputOutcome::Success
-            } else {
-                ToolOutputOutcome::Failure
-            },
+            outcome: self.outcome_for_logging(),
             diagnostic_class: ToolOutputDiagnosticClass::Normal,
             fragments: Vec::new(),
             // The projection's essential fields already retain the complete
@@ -536,7 +523,7 @@ impl ToolOutput for ApplyPatchToolOutput {
             essential_inline: serde_json::json!({
                 "success": self.success,
                 "operation_id": self.operation_id,
-                "outcome": self.outcome,
+                "outcome": self.outcome.as_str(),
                 "multi_file_atomic": false,
                 "changes_count": self.changes.len(),
                 "manifest_count": self.manifest.len(),

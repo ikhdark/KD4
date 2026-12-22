@@ -13,6 +13,10 @@ use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 
+use crate::plan_store::PlanUpdateEffect;
+use crate::unified_exec::process_inventory::ProcessWaitStatus;
+
+use super::AuthoritativeWaitDisposition;
 use super::SamplingToolOutcome;
 use super::SamplingToolOutcomeKind;
 
@@ -43,9 +47,9 @@ impl SamplingToolOutcome {
                 .is_some_and(crate::validation_task::is_compilation_evidence_reuse),
             plan: plan.filter(|_| !refused),
             plan_status_revision: signal
+                .filter(|signal| is_plan_update(signal))
                 .filter(|signal| {
-                    signal["kind"] == "plan_update"
-                        && signal["effect"] == "status_only"
+                    signal["effect"] == PlanUpdateEffect::StatusOnly.as_str()
                         && signal["no_progress"] != true
                 })
                 .and_then(|signal| signal["revision"].as_str())
@@ -80,7 +84,10 @@ impl SamplingToolOutcome {
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter(|row| matches!(row["status"].as_str(), Some("exited" | "failed" | "unavailable")))
+                .filter(|row| {
+                    row["status"].as_str().and_then(ProcessWaitStatus::from_wire)
+                        .is_some_and(ProcessWaitStatus::is_settled)
+                })
                 .filter_map(serialized_evidence_identity)
                 .collect(),
             validation_mutation_revision: signal
@@ -89,9 +96,10 @@ impl SamplingToolOutcome {
                 .and_then(|signal| signal["background_process_id"].as_u64()),
             observed_process_id: signal.and_then(|signal| signal["observed_process_id"].as_u64()),
             collected_command_passed: signal.and_then(|signal| signal["collected_command_passed"].as_bool()),
-            owner_wait_terminal: signal.is_some_and(|signal| {
-                signal["authoritative_wait_owner_v1"]["disposition"] == "terminal"
-            }),
+            owner_wait_terminal: signal
+                .and_then(|signal| signal.get("authoritative_wait_owner_v1"))
+                .and_then(AuthoritativeWaitDisposition::from_proof)
+                == Some(AuthoritativeWaitDisposition::Terminal),
         }
     }
 
@@ -156,15 +164,7 @@ fn sampling_tool_outcome_kind(
     let signalled = signal
         .and_then(|value| value.get("outcome"))
         .and_then(Value::as_str)
-        .map(|outcome| match outcome {
-            "blocked" => SamplingToolOutcomeKind::Blocked,
-            "timeout" => SamplingToolOutcomeKind::Timeout,
-            "recoverable_cancellation" => SamplingToolOutcomeKind::RecoverableCancellation,
-            "failure" => SamplingToolOutcomeKind::Failure,
-            "skipped" => SamplingToolOutcomeKind::Skipped,
-            "success" => SamplingToolOutcomeKind::Success,
-            _ => SamplingToolOutcomeKind::Unknown,
-        });
+        .map(SamplingToolOutcomeKind::from_signal);
     match outcome {
         ToolOutputOutcome::Success => signalled.unwrap_or(SamplingToolOutcomeKind::Success),
         // A signal can refine a transport-level failure, but cannot turn it into
@@ -183,18 +183,46 @@ fn sampling_tool_outcome_kind(
     }
 }
 
+fn is_plan_update(signal: &Value) -> bool {
+    signal.get("kind").and_then(Value::as_str) == Some("plan_update")
+}
+
 pub(super) fn sampling_plan(signal: Option<&Value>) -> Option<UpdatePlanArgs> {
     signal
-        .filter(|value| value.get("kind").and_then(Value::as_str) == Some("plan_update"))
+        .filter(|value| is_plan_update(value))
         .and_then(|value| value.get("plan"))
         .and_then(|value| serde_json::from_value::<UpdatePlanArgs>(value.clone()).ok())
+}
+
+/// Only these native sources carry byte coverage. Resume views and unknown
+/// evidence still participate in observation identity, not extent merging.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum CoverageSource {
+    ReadFile,
+    Artifact,
+}
+
+impl CoverageSource {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadFile => "read_file",
+            Self::Artifact => "artifact",
+        }
+    }
+
+    pub(super) fn from_evidence(evidence: &Value) -> Option<Self> {
+        let source = evidence["source"].as_str()?;
+        [Self::ReadFile, Self::Artifact]
+            .into_iter()
+            .find(|kind| kind.as_str() == source)
+    }
 }
 
 fn sampling_source_evidence(signal: Option<&Value>) -> Option<Value> {
     let signal = signal?;
     let evidence = signal.get("semantic_evidence").filter(|value| !value.is_null())?;
     if let Some(digest) = signal["resume_progress_sha256"].as_str()
-        && evidence["source"] == "read_file"
+        && CoverageSource::from_evidence(evidence) == Some(CoverageSource::ReadFile)
         && evidence["scope"]["path"] == crate::session::resume_inventory::LOCATOR
         && evidence["scope"]["environment"] == "host-context"
     {

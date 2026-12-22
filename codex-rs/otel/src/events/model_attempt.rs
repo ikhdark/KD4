@@ -2,6 +2,7 @@
 
 use super::session_telemetry::SessionTelemetry;
 use super::emission::trace_event;
+pub use codex_protocol::timing::ModelAttemptOutcome;
 use codex_protocol::timing::prompt_token_residual;
 
 const MODEL_ATTEMPT_TRANSPORT: &str = "responses_websocket";
@@ -22,23 +23,6 @@ impl ModelAttemptRetryReason {
         match self {
             Self::None => "none",
             Self::Unauthorized => "unauthorized",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModelAttemptOutcome {
-    Success,
-    Failed,
-    Cancelled,
-}
-
-impl ModelAttemptOutcome {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Success => "success",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -178,7 +162,6 @@ pub struct ModelAttemptTelemetry {
     pub conversation_history_bytes: u64,
     pub current_input_bytes: u64,
     pub repository_context_bytes: u64,
-    pub skills_bytes: u64,
     pub other_injected_context_bytes: u64,
     pub envelope_overhead_bytes: u64,
     pub reconciliation_residual_bytes: i64,
@@ -421,7 +404,6 @@ impl SessionTelemetry {
                 conversation_history_bytes = available.then_some(record.conversation_history_bytes),
                 current_input_bytes = available.then_some(record.current_input_bytes),
                 repository_context_bytes = available.then_some(record.repository_context_bytes),
-                skills_bytes = available.then_some(record.skills_bytes),
                 other_injected_context_bytes = available.then_some(record.other_injected_context_bytes),
                 envelope_overhead_bytes = available.then_some(record.envelope_overhead_bytes),
                 reconciliation_residual_bytes = available.then_some(record.reconciliation_residual_bytes),

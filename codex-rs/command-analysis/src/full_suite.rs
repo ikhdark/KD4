@@ -50,7 +50,7 @@ struct CompilationInputs {
     /// Latest exact edit of a named input omitted by the fingerprint read budget or an I/O error.
     #[serde(default, skip_serializing_if = "is_zero_revision")]
     unfingerprinted_edit_revision: u64,
-    fingerprints: BTreeMap<PathBuf, String>,
+    fingerprints: Arc<BTreeMap<PathBuf, String>>,
     #[serde(default)]
     closed_inputs: bool,
     /// Set only by the validation owner after proving dependency closure and
@@ -68,7 +68,11 @@ struct CompilationInputs {
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum CompilationRetryCheckpoint {
-    ConfirmedInterruption { command: Vec<String> },
+    ConfirmedInterruption {
+        command: Vec<String>,
+        #[serde(default)]
+        tracks_typescript: bool,
+    },
     RetryAdmitted,
 }
 
@@ -87,19 +91,35 @@ fn revision_with_retry_checkpoint(
 enum CompilationRetry {
     Ineligible,
     Original(Vec<String>),
-    ConfirmedInterruption(Vec<String>),
+    ConfirmedInterruption { command: Vec<String>, tracks_typescript: bool },
 }
 
 fn is_zero_revision(revision: &impl PartialEq<u64>) -> bool { *revision == 0 }
 
-fn same_compilation_retry_inputs(previous: &CompilationInputs, current: &CompilationInputs) -> bool {
+// The current selection contains the normalized policy leaves. With observed
+// named inputs the owner already matched the singleton to the literal launch.
+// Do not reparse checkpointed shell text, especially during session restore.
+fn selected_typescript_launch(selection: &str) -> bool {
+    let Ok((_, leaves)) = serde_json::from_str::<(serde::de::IgnoredAny, String)>(selection)
+        else { return false; };
+    let Ok([leaf]) = serde_json::from_str::<[Vec<String>; 1]>(&leaves) else { return false; };
+    crate::validation::is_typescript_launch(&leaf)
+}
+
+fn same_compilation_retry_inputs(
+    previous: &CompilationInputs, current: &CompilationInputs, tracks_typescript: bool, selection: &str,
+) -> bool {
     // The path edit map is session-local; its checkpoint clock can reset per
     // path on resume. Require the same observed fingerprints and no newer
     // exact edit, rather than treating the missing in-memory clock as a change.
     current.edit_revision <= previous.edit_revision
         && current.compilation_inputs_v1 == previous.compilation_inputs_v1
-        && current.fingerprints == previous.fingerprints
-        && current.closed_inputs == previous.closed_inputs
+        // Older TypeScript checkpoints had no named operands. New observations
+        // alone prove neither a repair nor success. Preserve only the original
+        // owner's single interruption retry, never relax an observed fingerprint.
+        && ((current.fingerprints == previous.fingerprints && current.closed_inputs == previous.closed_inputs)
+            || (!tracks_typescript && !previous.closed_inputs && previous.fingerprints.is_empty()
+                && !current.fingerprints.is_empty() && selected_typescript_launch(selection)))
         && current.reuse_context == previous.reuse_context
         && current.reuse_environment == previous.reuse_environment
         && current.command == previous.command
@@ -207,6 +227,15 @@ impl FullSuiteBudget {
         serde_json::to_string(&inputs).ok()
     }
 
+    /// An admission snapshot for drift diagnostics only. Unlike evidence
+    /// inputs this may be an open set; it cannot certify successful execution.
+    pub fn observed_compilation_inputs(&self, owner: &str) -> Option<Arc<BTreeMap<PathBuf, String>>> {
+        let state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = state.get(owner).filter(|entry| entry.started && entry.compilation_only)?;
+        let inputs = entry.policy.as_ref()?.compilation_inputs.as_ref()?;
+        (!inputs.fingerprints.is_empty()).then(|| Arc::clone(&inputs.fingerprints))
+    }
+
     pub fn compilation_evidence_inputs(&self, owner: &str) -> Option<Vec<PathBuf>> {
         let state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = state.get(owner).filter(|entry| entry.compilation_only)?;
@@ -229,7 +258,7 @@ impl FullSuiteBudget {
             policy.compilation_inputs.as_ref()) else { return; };
         if inputs.closed_inputs && inputs.reuse_context.is_some()
             && changes.latest_reuse_edit(inputs) == Some(inputs.edit_revision)
-            && !current.is_empty() && !inputs.command.is_empty() && inputs.fingerprints == current
+            && !current.is_empty() && !inputs.command.is_empty() && *inputs.fingerprints == current
             && let Some(receipt) = evidence.as_object_mut()
         {
             // Optional validation attribution is not the command owner. Keep
@@ -351,7 +380,7 @@ impl FullSuiteBudget {
             non_unicode_edit_revision,
             unfingerprinted_edit_revision,
             closed_inputs,
-            fingerprints,
+            fingerprints: Arc::new(fingerprints),
             reuse_context: None,
             reuse_environment: None,
             command: Vec::new(),
@@ -439,11 +468,13 @@ impl FullSuiteBudget {
             });
         let previous = unchanged.next();
         let retry = previous.is_some_and(|previous| {
-            matches!(&previous.retry, CompilationRetry::ConfirmedInterruption(command)
-                if retry_command == Some(command.as_slice()))
+            let CompilationRetry::ConfirmedInterruption { command, tracks_typescript } = &previous.retry
+                else { return false; };
+            retry_command == Some(command.as_slice())
                 && previous.selection == selection
                 && previous.compilation_inputs.as_ref().zip(compilation_inputs.as_ref())
-                    .is_some_and(|(previous, current)| same_compilation_retry_inputs(previous, current))
+                    .is_some_and(|(previous, current)|
+                        same_compilation_retry_inputs(previous, current, *tracks_typescript, &selection))
         }) && unchanged.next().is_none();
         let interruption_retry = retry;
         let (source_revision, retry) = if retry {
@@ -486,10 +517,10 @@ impl FullSuiteBudget {
         let CompilationRetry::Original(command) = &policy.retry else { return false; };
         let Some(revision) = revision_with_retry_checkpoint(
             &policy.source_revision,
-            &CompilationRetryCheckpoint::ConfirmedInterruption { command: command.clone() },
+            &CompilationRetryCheckpoint::ConfirmedInterruption { command: command.clone(), tracks_typescript: true },
         ) else { return false; };
         policy.source_revision = Arc::new(revision);
-        policy.retry = CompilationRetry::ConfirmedInterruption(command.clone());
+        policy.retry = CompilationRetry::ConfirmedInterruption { command: command.clone(), tracks_typescript: true };
         true
     }
 
@@ -519,11 +550,18 @@ impl FullSuiteBudget {
         let mut restored_revision = 0;
         let parsed_attempts = attempts.iter().map(|attempt| {
             let compiled = serde_json::from_str::<PersistedCompilationSelection>(&attempt.0).ok();
-            let inputs = serde_json::from_str::<CompilationInputs>(&attempt.1).ok();
+            let mut inputs = serde_json::from_str::<CompilationInputs>(&attempt.1).ok();
             if let Some(inputs) = inputs.as_ref() {
                 restored_revision = restored_revision.max(inputs.edit_revision);
             }
-            (attempt, compiled, inputs)
+            let retry = match inputs.as_mut().and_then(|inputs| inputs.retry_checkpoint.take()) {
+                Some(CompilationRetryCheckpoint::ConfirmedInterruption { command, tracks_typescript })
+                    if compiled.is_some() && !command.is_empty() => {
+                        CompilationRetry::ConfirmedInterruption { command, tracks_typescript }
+                    }
+                _ => CompilationRetry::Ineligible,
+            };
+            (attempt, compiled, inputs, retry)
         }).collect::<Vec<_>>();
         {
             let mut changes = self.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -541,7 +579,7 @@ impl FullSuiteBudget {
                 let policy = entry.policy.as_ref()?;
                 Some((entry.compilation_only, policy.selection.as_str(), policy.source_revision.as_str()))
             }).collect();
-            parsed_attempts.iter().map(|(attempt, compilation, _)| {
+            parsed_attempts.iter().map(|(attempt, compilation, _, _)| {
                 let selection = compilation.as_ref().map_or(attempt.0.as_str(), |value| {
                     value.compilation_selection_v1.as_str()
                 });
@@ -549,7 +587,7 @@ impl FullSuiteBudget {
             }).collect::<Vec<_>>()
         });
         let mut recovered_index = state.len();
-        for (index, (attempt, compilation, mut inputs)) in parsed_attempts.into_iter().enumerate() {
+        for (index, (attempt, compilation, inputs, retry)) in parsed_attempts.into_iter().enumerate() {
             let compilation_only = compilation.is_some();
             let selection = compilation.map(|value| value.compilation_selection_v1)
                 .unwrap_or_else(|| attempt.0.clone());
@@ -561,13 +599,6 @@ impl FullSuiteBudget {
             if duplicate {
                 continue;
             }
-            let retry = match inputs.as_mut().and_then(|inputs| inputs.retry_checkpoint.take()) {
-                Some(CompilationRetryCheckpoint::ConfirmedInterruption { command })
-                    if compilation_only && !command.is_empty() => {
-                        CompilationRetry::ConfirmedInterruption(command)
-                    }
-                _ => CompilationRetry::Ineligible,
-            };
             // Recovery keys only separate reservations in memory. Admission
             // still compares the exact selection and revision above.
             let slot = loop {

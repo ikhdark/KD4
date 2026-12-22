@@ -167,8 +167,10 @@ fn lint_rg_literal_glob_paths(
             moved.and_then(|moved| retry_argv_from_command(&moved)),
         ));
     }
-    for arg in rg_search_path_operands(&[argv.to_vec()]).unwrap_or_default() {
-        if looks_like_unexpanded_glob_path(&arg) {
+    let operands = rg_search_path_operands(&[argv.to_vec()]).unwrap_or_default();
+    for arg in &operands {
+        if looks_like_unexpanded_glob_path(arg) {
+            let arg = super::truncate(arg);
             let shell_detail = |shell: &str| {
                 format!(
                     "{shell} does not POSIX-expand native-command wildcard path arguments; `rg` receives `{arg}` as a literal path."
@@ -185,10 +187,11 @@ fn lint_rg_literal_glob_paths(
                 CommandPreflightIssueCode::RgLiteralGlobPath,
                 CommandPreflightRejected::Argv(argv.to_vec()),
                 detail,
-                Some(
-                    "search the parent directory and pass wildcards through `--glob`, for example `rg --files .codex/skills --glob \"**/SKILL.md\"`."
-                        .to_string(),
-                ),
+                Some(if operands.len() > 1 {
+                    "keep the other roots unchanged. Resolve the wildcard to explicit paths; a shared --glob would filter the other roots too.".to_string()
+                } else {
+                    "resolve the wildcard to explicit paths. Only for a recursive search, use the parent with --glob, e.g. `rg --files src --glob \"**/*.rs\"`.".to_string()
+                }),
                 None,
             ));
         }
@@ -203,7 +206,7 @@ fn lint_rg_literal_glob_paths(
 /// of the separator, when every dash-prefixed path operand after it is a glob
 /// or numeric match-count option with its value. Any other one may be a real
 /// path, and the caller corrects the command.
-fn rg_glob_option_after_separator(argv: &[String]) -> Option<(&str, Option<Vec<String>>)> {
+pub(super) fn rg_glob_option_after_separator(argv: &[String]) -> Option<(&str, Option<Vec<String>>)> {
     let (separator, paths) = rg_search_paths_after_separator(argv)?;
     let mut moved = Vec::new();
     let mut misplaced_glob = None;
@@ -364,7 +367,7 @@ fn is_bare_powershell_arg(arg: &str) -> bool {
 }
 
 fn looks_like_unexpanded_glob_path(arg: &str) -> bool {
-    (arg.contains('*') || arg.contains('?'))
+    codex_utils_absolute_path::has_path_wildcards(arg)
         && !arg.starts_with("http://")
         && !arg.starts_with("https://")
 }

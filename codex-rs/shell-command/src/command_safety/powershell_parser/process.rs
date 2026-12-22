@@ -221,7 +221,7 @@ impl PowershellParserProcess {
             ParserRequestBody::Syntax { payload: encode_powershell_base64(script) },
             deadline,
         )?;
-        if response.status == "resolved" || response.resolved_application.is_some() {
+        if response.status == ParserStatus::Resolved || response.resolved_application.is_some() {
             return Err(std::io::Error::new(ErrorKind::InvalidData, "unexpected parser resolution"));
         }
         let outcome = response.into_outcome();
@@ -255,10 +255,12 @@ impl PowershellParserProcess {
             },
             deadline,
         )?;
-        match response.status.as_str() {
-            "resolved" => Ok(response.resolved_application),
-            "parse_failed" => Ok(None),
-            _ => Err(std::io::Error::new(ErrorKind::InvalidData, "unexpected parser syntax result")),
+        match response.status {
+            ParserStatus::Resolved => Ok(response.resolved_application),
+            ParserStatus::ParseFailed => Ok(None),
+            ParserStatus::Ok | ParserStatus::Unsupported | ParserStatus::ParseErrors | ParserStatus::Unknown => {
+                Err(std::io::Error::new(ErrorKind::InvalidData, "unexpected parser syntax result"))
+            }
         }
     }
 
@@ -441,11 +443,37 @@ enum ParserRequestBody<'a> {
     },
 }
 
+// Keep the wire field string-only. Unknown strings are failed syntax results,
+// but an unexpected resolution response is a transport error.
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
+#[serde(from = "String")]
+enum ParserStatus {
+    Ok,
+    Unsupported,
+    ParseErrors,
+    ParseFailed,
+    Resolved,
+    Unknown,
+}
+
+impl From<String> for ParserStatus {
+    fn from(status: String) -> Self {
+        match status.as_str() {
+            "ok" => Self::Ok,
+            "unsupported" => Self::Unsupported,
+            "parse_errors" => Self::ParseErrors,
+            "parse_failed" => Self::ParseFailed,
+            "resolved" => Self::Resolved,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PowershellParserResponse {
     id: u64,
-    status: String,
+    status: ParserStatus,
     commands: Option<Vec<Vec<String>>>,
     #[serde(default)]
     standalone_command: bool,
@@ -461,8 +489,8 @@ struct PowershellParserResponse {
 
 impl PowershellParserResponse {
     fn into_outcome(self) -> PowershellParseOutcome {
-        match self.status.as_str() {
-            "ok" => self
+        match self.status {
+            ParserStatus::Ok => self
                 .commands
                 .filter(|commands| {
                     !commands.is_empty()
@@ -471,28 +499,22 @@ impl PowershellParserResponse {
                             .all(|cmd| !cmd.is_empty() && !cmd[0].is_empty())
                 })
                 .map(|commands| {
+                    let modern_argv = self.native_argument_mode.zip(self.powershell_version)
+                        .filter(|(mode, version)| {
+                            matches!(mode.as_str(), "Standard" | "Windows")
+                                && version.split('.').next() == Some("7")
+                        });
                     let inspection_argv = self.inspection_argv.filter(|argv| {
                         self.standalone_command
                             && commands.len() == 1
                             && !argv.is_empty()
                             && !argv[0].is_empty()
-                            && matches!(
-                                self.native_argument_mode.as_deref(),
-                                Some("Standard" | "Windows")
-                            )
-                            && self
-                                .powershell_version
-                                .as_deref()
-                                .is_some_and(|version| version.split('.').next() == Some("7"))
+                            && modern_argv.is_some()
                     });
                     let direct_argv = self
                         .direct_argv
                         .filter(|argv| !argv.is_empty() && !argv[0].is_empty())
-                        .zip(self.native_argument_mode.zip(self.powershell_version))
-                        .filter(|(_, (mode, version))| {
-                            matches!(mode.as_str(), "Standard" | "Windows")
-                                && version.split('.').next() == Some("7")
-                        })
+                        .zip(modern_argv)
                         .map(|(argv, (native_argument_mode, powershell_version))| {
                             PowershellDirectArgvCandidate {
                                 argv,
@@ -510,14 +532,16 @@ impl PowershellParserResponse {
                 .unwrap_or_else(|| {
                     PowershellParseOutcome::Unsupported(PossiblePowershellCommands::default())
                 }),
-            "unsupported" => PowershellParseOutcome::Unsupported(PossiblePowershellCommands {
+            ParserStatus::Unsupported => PowershellParseOutcome::Unsupported(PossiblePowershellCommands {
                 commands: self.commands.unwrap_or_default(),
                 validation_argv: self.validation_argv,
             }),
-            "parse_errors" => {
+            ParserStatus::ParseErrors => {
                 PowershellParseOutcome::SyntaxError(self.syntax_error.unwrap_or_default())
             }
-            _ => PowershellParseOutcome::Failed,
+            ParserStatus::ParseFailed | ParserStatus::Unknown | ParserStatus::Resolved => {
+                PowershellParseOutcome::Failed
+            }
         }
     }
 }

@@ -49,6 +49,45 @@ pub(super) enum RootCustody {
     CleanupReconciliation,
 }
 
+enum AdmissionEvent {
+    Custody(RootCustody),
+    AtLimit,
+    Released,
+    ReclaimStarted,
+    ReclaimAdmitted,
+    ReclaimRejected,
+    ReclaimFailed,
+    ReclaimTimedOut,
+}
+
+impl AdmissionEvent {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Custody(RootCustody::Preparing) => "reserved",
+            Self::Custody(RootCustody::Reserved) => "ready",
+            #[cfg(windows)]
+            Self::Custody(RootCustody::Attaching) => "attach_started",
+            #[cfg(windows)]
+            Self::Custody(RootCustody::Contained) => "contained",
+            #[cfg(windows)]
+            Self::Custody(RootCustody::RootExited) => "root_exited",
+            #[cfg(windows)]
+            Self::Custody(RootCustody::ReplayControlCloned) => "replay_control_cloned",
+            #[cfg(windows)]
+            Self::Custody(RootCustody::CleanupWait) => "cleanup_wait",
+            #[cfg(windows)]
+            Self::Custody(RootCustody::CleanupReconciliation) => "cleanup_reconciliation",
+            Self::AtLimit => "at_limit",
+            Self::Released => "released",
+            Self::ReclaimStarted => "reclaim_started",
+            Self::ReclaimAdmitted => "reclaim_admitted",
+            Self::ReclaimRejected => "reclaim_rejected",
+            Self::ReclaimFailed => "reclaim_failed",
+            Self::ReclaimTimedOut => "reclaim_timed_out",
+        }
+    }
+}
+
 struct AdmissionObserver {
     sample_at: usize,
     roots: BTreeMap<u64, RootCustody>,
@@ -81,7 +120,7 @@ fn admission_observer() -> Option<&'static Mutex<AdmissionObserver>> {
 
 struct AdmissionObservation {
     sequence: usize,
-    event: &'static str,
+    event: AdmissionEvent,
     lifecycle_id: Option<u64>,
     reclaim_id: Option<u64>,
     count: usize,
@@ -92,7 +131,7 @@ struct AdmissionObservation {
 impl AdmissionObserver {
     fn record(
         &mut self,
-        event: &'static str,
+        event: AdmissionEvent,
         lifecycle_id: Option<u64>,
         reclaim_id: Option<u64>,
         census: bool,
@@ -118,7 +157,7 @@ impl AdmissionObservation {
                 target: ADMISSION_OBSERVATION_TARGET,
                 "managed_root_admission seq={} event={} lifecycle_id={:?} reclaim_id={:?} count={} limit={MANAGED_ROOT_LIMIT} census={:?}",
                 self.sequence,
-                self.event,
+                self.event.as_str(),
                 self.lifecycle_id,
                 self.reclaim_id,
                 self.count,
@@ -161,7 +200,7 @@ impl AdmissionReservation {
                     if census {
                         observer.rejections += 1;
                     }
-                    observer.record("at_limit", None, reclaim_id, census)
+                    observer.record(AdmissionEvent::AtLimit, None, reclaim_id, census)
                 });
                 drop(observer);
                 if let Some(observation) = observation {
@@ -183,12 +222,13 @@ impl AdmissionReservation {
         let id = NEXT_MANAGED_ROOT_ID.fetch_add(1, Ordering::Relaxed);
         let count = current + 1;
         let observation = observer.as_mut().map(|observer| {
-            observer.roots.insert(id, RootCustody::Preparing);
+            let stage = RootCustody::Preparing;
+            observer.roots.insert(id, stage);
             let census = count >= observer.sample_at && observer.samples < ADMISSION_CENSUS_LIMIT;
             if census {
                 observer.samples += 1;
             }
-            observer.record("reserved", Some(id), reclaim_id, census)
+            observer.record(AdmissionEvent::Custody(stage), Some(id), reclaim_id, census)
         });
         drop(observer);
         if let Some(observation) = observation {
@@ -203,11 +243,12 @@ impl AdmissionReservation {
         Ok(Self { id })
     }
 
-    pub(super) fn observe(&self, stage: RootCustody, event: &'static str) {
+    pub(super) fn observe(&self, stage: RootCustody) {
         if let Some(observer) = admission_observer() {
             let mut observer = observer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if observer.roots.insert(self.id, stage) != Some(stage) {
-                let observation = observer.record(event, Some(self.id), None, false);
+                let observation =
+                    observer.record(AdmissionEvent::Custody(stage), Some(self.id), None, false);
                 drop(observer);
                 observation.emit();
             }
@@ -222,7 +263,7 @@ impl Drop for AdmissionReservation {
         let remaining = MANAGED_ROOT_COUNT.fetch_sub(1, Ordering::AcqRel) - 1;
         let observation = observer.as_mut().map(|observer| {
             observer.roots.remove(&self.id);
-            observer.record("released", Some(self.id), None, false)
+            observer.record(AdmissionEvent::Released, Some(self.id), None, false)
         });
         drop(observer);
         if remaining == MANAGED_ROOT_LIMIT - 1 {
@@ -357,7 +398,7 @@ impl ManagedRootProcess {
             job
         };
 
-        admission.observe(RootCustody::Reserved, "ready");
+        admission.observe(RootCustody::Reserved);
         Ok(Self {
             admission,
             #[cfg(windows)]
@@ -421,7 +462,7 @@ impl ManagedRootProcess {
             }
         };
         check_reservation_deadline(deadline)?;
-        observe_reclaim("reclaim_started");
+        observe_reclaim(AdmissionEvent::ReclaimStarted);
         let reclaim_deadline = Instant::now() + reclaim_timeout;
         let reclaim_deadline = deadline.map_or(reclaim_deadline, |deadline| {
             deadline.min(reclaim_deadline)
@@ -526,10 +567,10 @@ impl ManagedRootProcess {
             }
         };
         observe_reclaim(match &result {
-            Ok(Ok(_)) => "reclaim_admitted",
-            Ok(Err(error)) if Self::is_capacity_refusal(error) => "reclaim_rejected",
-            Ok(Err(_)) => "reclaim_failed",
-            Err(_) => "reclaim_timed_out",
+            Ok(Ok(_)) => AdmissionEvent::ReclaimAdmitted,
+            Ok(Err(error)) if Self::is_capacity_refusal(error) => AdmissionEvent::ReclaimRejected,
+            Ok(Err(_)) => AdmissionEvent::ReclaimFailed,
+            Err(_) => AdmissionEvent::ReclaimTimedOut,
         });
         result?
     }

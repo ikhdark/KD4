@@ -353,7 +353,6 @@ impl ModelAttemptGuard {
                 conversation_history_bytes: self.measurements.conversation_history_bytes,
                 current_input_bytes: self.measurements.current_input_bytes,
                 repository_context_bytes: self.measurements.repository_context_bytes,
-                skills_bytes: self.measurements.skills_bytes,
                 other_injected_context_bytes: self.measurements.other_injected_context_bytes,
                 envelope_overhead_bytes: self.measurements.envelope_overhead_bytes,
                 reconciliation_residual_bytes: self.measurements.reconciliation_residual_bytes,
@@ -523,7 +522,7 @@ impl ModelAttemptState {
     pub(super) fn observe_response_queue<E>(
         &self,
         receiver: &mut codex_api::response_event_channel::ResponseEventReceiver<E>,
-        stage: &'static str,
+        stage: codex_turn_timing::ResponseQueueStage,
     ) {
         let guard = self.essential.as_ref();
         if let Some(timing) = guard.turn_timing.as_ref() {
@@ -533,7 +532,7 @@ impl ModelAttemptState {
                 timing.record_response_queue_timing(
                     &identity.sampling_request_id,
                     &identity.physical_attempt_id,
-                    stage,
+                    stage.as_str(),
                     observation,
                 );
             });

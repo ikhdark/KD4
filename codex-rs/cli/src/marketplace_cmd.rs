@@ -2,6 +2,7 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use clap::Parser;
+use codex_config::types::MarketplaceSourceType;
 use codex_core::config::Config;
 use codex_core::config::find_codex_home_async;
 use codex_core_plugins::ConfiguredMarketplaceRootObservation;
@@ -355,29 +356,22 @@ fn configured_marketplace_sources_by_root(
     plugins_input: &PluginsConfigInput,
     observations: &HashMap<AbsolutePathBuf, ConfiguredMarketplaceRootObservation>,
 ) -> HashMap<PathBuf, JsonMarketplaceSource> {
-    let marketplace_sources = configured_marketplace_sources(plugins_input, codex_home);
-    let user_config = plugins_input.config_layer_stack.effective_config();
-    let Some(marketplaces) = user_config
-        .get("marketplaces")
-        .and_then(toml::Value::as_table)
-    else {
-        return HashMap::new();
-    };
-
     let default_install_root = marketplace_install_root(codex_home);
-    marketplaces
+    configured_marketplaces(plugins_input, codex_home)
         .iter()
         .filter_map(|(marketplace_name, marketplace)| {
-            let marketplace_source = marketplace_sources.get(marketplace_name)?;
-            let is_git = marketplace_source.source_type == "git";
+            let source = JsonMarketplaceSource::from_config(marketplace)?;
+            let source_type = configured_source_type(marketplace)?;
             let root = configured_marketplace_candidate_root(
                 marketplace_name,
-                marketplace,
+                source_type,
+                Some(&source.source),
                 &default_install_root,
             )?;
             let candidate_root = AbsolutePathBuf::try_from(root.as_path()).ok()?;
             let observation = observations.get(&candidate_root)?;
-            (!is_git || observation.git_source_matches).then(|| (root, marketplace_source.clone()))
+            (source_type != MarketplaceSourceType::Git || observation.git_source_matches)
+                .then_some((root, source))
         })
         .collect()
 }
@@ -579,36 +573,36 @@ pub(crate) struct JsonMarketplaceSource {
     source: String,
 }
 
+impl JsonMarketplaceSource {
+    fn from_config(marketplace: &toml::Value) -> Option<Self> {
+        // Preserve unrecognized source types in the plugin list JSON.
+        Some(Self {
+            source_type: marketplace.get("source_type")?.as_str()?.to_owned(),
+            source: marketplace.get("source")?.as_str()?.to_owned(),
+        })
+    }
+}
+
+fn configured_marketplaces(plugins_input: &PluginsConfigInput, codex_home: &Path) -> toml::Table {
+    let mut user_config = plugins_input.config_layer_stack.effective_config();
+    let Some(toml::Value::Table(mut marketplaces)) = user_config
+        .as_table_mut()
+        .and_then(|table| table.remove("marketplaces"))
+    else {
+        return toml::Table::new();
+    };
+    let allowed = allowed_configured_marketplace_names(&plugins_input.config_layer_stack, codex_home);
+    marketplaces.retain(|name, _| allowed.contains(name));
+    marketplaces
+}
+
 pub(crate) fn configured_marketplace_sources(
     plugins_input: &PluginsConfigInput,
     codex_home: &Path,
 ) -> HashMap<String, JsonMarketplaceSource> {
-    let user_config = plugins_input.config_layer_stack.effective_config();
-    let Some(marketplaces) = user_config
-        .get("marketplaces")
-        .and_then(toml::Value::as_table)
-    else {
-        return HashMap::new();
-    };
-    let allowed_marketplace_names =
-        allowed_configured_marketplace_names(&plugins_input.config_layer_stack, codex_home);
-
-    marketplaces
-        .iter()
-        .filter(|(marketplace_name, _)| allowed_marketplace_names.contains(*marketplace_name))
-        .filter_map(|(marketplace_name, marketplace)| {
-            let source_type = marketplace
-                .get("source_type")
-                .and_then(toml::Value::as_str)?;
-            let source = marketplace.get("source").and_then(toml::Value::as_str)?;
-            Some((
-                marketplace_name.clone(),
-                JsonMarketplaceSource {
-                    source_type: source_type.to_string(),
-                    source: source.to_string(),
-                },
-            ))
-        })
+    configured_marketplaces(plugins_input, codex_home)
+        .into_iter()
+        .filter_map(|(name, marketplace)| Some((name, JsonMarketplaceSource::from_config(&marketplace)?)))
         .collect()
 }
 
@@ -664,20 +658,22 @@ pub(crate) fn configured_marketplace_snapshot_issues(
     )
 }
 
+fn configured_source_type(marketplace: &toml::Value) -> Option<MarketplaceSourceType> {
+    let value = marketplace.get("source_type")?;
+    value.as_str()?;
+    value.clone().try_into().ok()
+}
+
 fn configured_marketplace_candidate_root(
     configured_name: &str,
-    marketplace: &toml::Value,
+    source_type: MarketplaceSourceType,
+    source: Option<&str>,
     default_install_root: &Path,
 ) -> Option<PathBuf> {
     // This is a config-only projection, not a filesystem resolution.
-    match marketplace.get("source_type").and_then(toml::Value::as_str) {
-        Some("git") => Some(default_install_root.join(configured_name)),
-        Some("local") => marketplace
-            .get("source")
-            .and_then(toml::Value::as_str)
-            .filter(|source| !source.is_empty())
-            .map(PathBuf::from),
-        _ => None,
+    match source_type {
+        MarketplaceSourceType::Git => Some(default_install_root.join(configured_name)),
+        MarketplaceSourceType::Local => source.filter(|source| !source.is_empty()).map(PathBuf::from),
     }
 }
 
@@ -688,23 +684,12 @@ fn configured_marketplace_snapshot_issues_with(
     marketplace_name: Option<&str>,
     mut observed_manifest: impl FnMut(&str, &toml::Value, &Path, bool) -> Option<Option<AbsolutePathBuf>>,
 ) -> Vec<ConfiguredMarketplaceSnapshotIssue> {
-    let user_config = plugins_input.config_layer_stack.effective_config();
-    let Some(configured_marketplaces) = user_config
-        .get("marketplaces")
-        .and_then(toml::Value::as_table)
-    else {
-        return Vec::new();
-    };
-    let allowed_marketplace_names =
-        allowed_configured_marketplace_names(&plugins_input.config_layer_stack, codex_home);
+    let configured_marketplaces = configured_marketplaces(plugins_input, codex_home);
 
     let default_install_root = marketplace_install_root(codex_home);
     let mut listing_paths = Vec::new();
     let mut issues = Vec::new();
-    for (configured_name, marketplace) in configured_marketplaces {
-        if !allowed_marketplace_names.contains(configured_name) {
-            continue;
-        }
+    for (configured_name, marketplace) in &configured_marketplaces {
         if marketplace_name.is_some_and(|name| configured_name != name) {
             continue;
         }
@@ -724,25 +709,21 @@ fn configured_marketplace_snapshot_issues_with(
             });
             continue;
         }
-        if marketplace.get("source_type").and_then(toml::Value::as_str) == Some("local")
-            && marketplace
-                .get("source")
-                .and_then(toml::Value::as_str)
-                .is_none_or(str::is_empty)
-        {
+        let Some(source_type) = configured_source_type(marketplace) else {
+            continue;
+        };
+        let is_git = source_type == MarketplaceSourceType::Git;
+        let Some(candidate_root) = configured_marketplace_candidate_root(
+            configured_name,
+            source_type,
+            marketplace.get("source").and_then(toml::Value::as_str),
+            &default_install_root,
+        ) else {
             issues.push(ConfiguredMarketplaceSnapshotIssue {
                 marketplace_name: configured_name.clone(),
                 path: PathBuf::from("<invalid source>"),
                 message: "configured local marketplace source is missing or empty".to_string(),
             });
-            continue;
-        }
-        let is_git = marketplace.get("source_type").and_then(toml::Value::as_str) == Some("git");
-        let Some(candidate_root) = configured_marketplace_candidate_root(
-            configured_name,
-            marketplace,
-            &default_install_root,
-        ) else {
             continue;
         };
         // A publication error is keyed by the candidate root and happens before

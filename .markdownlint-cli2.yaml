@@ -32,5 +32,5 @@ globs:
   - "!CLAUDE.md"
   - "!codex-rs/**/templates/**"
   - "!codex-rs/protocol/src/prompts/**"
-  - "!codex-rs/skills/src/assets/**"
+  - "!codex-rs/ext/image-generation/assets/**"
   - "!codex-rs/ext/**/*_description.md"

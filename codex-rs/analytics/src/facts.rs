@@ -17,7 +17,6 @@ use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::HookSource;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::SkillScope;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TurnTiming;
@@ -337,15 +336,6 @@ impl From<InputError> for TurnSteerRejectionReason {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct SkillInvocation {
-    pub skill_name: String,
-    pub skill_scope: SkillScope,
-    pub skill_path: PathBuf,
-    pub plugin_id: Option<String>,
-    pub invocation_type: InvocationType,
-}
-
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InvocationType {
@@ -530,7 +520,6 @@ pub(crate) enum CustomAnalyticsFact {
     TurnProfile(Box<TurnProfileFact>),
     TurnDelivery(Box<TurnDeliveryFact>),
     TurnCodexError(Box<TurnCodexErrorFact>),
-    SkillInvoked(SkillInvokedInput),
     AppMentioned(AppMentionedInput),
     AppUsed(AppUsedInput),
     HookRun(HookRunInput),
@@ -538,11 +527,6 @@ pub(crate) enum CustomAnalyticsFact {
     PluginInstallRequested(PluginInstallRequestedInput),
     PluginStateChanged(PluginStateChangedInput),
     PluginInstallFailed(PluginInstallFailedInput),
-}
-
-pub(crate) struct SkillInvokedInput {
-    pub tracking: TrackEventsContext,
-    pub invocations: Vec<SkillInvocation>,
 }
 
 pub(crate) struct AppMentionedInput {

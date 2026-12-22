@@ -1,5 +1,6 @@
 use super::PendingCallbackEntry;
 use super::PendingCallbackRegistration;
+use super::RequestResolution;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -7,7 +8,9 @@ use std::sync::atomic::Ordering;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::McpServerElicitationRequest;
 use codex_app_server_protocol_types::RequestId;
+use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
+use codex_app_server_protocol_types::ServerRequestResolvedNotification;
 use codex_app_server_protocol_types::ServerRequestPayload;
 use codex_app_server_protocol_types::ToolRequestUserInputParams;
 use codex_protocol::ThreadId;
@@ -19,6 +22,7 @@ use crate::error_code::internal_error;
 use crate::outgoing_message::ActiveConnection;
 use crate::outgoing_message::ClientRequestResult;
 use crate::outgoing_message::ConnectionId;
+use crate::outgoing_message::DeliveryRoute;
 use crate::outgoing_message::OutgoingEnvelope;
 use crate::outgoing_message::OutgoingMessage;
 use crate::outgoing_message::OutgoingMessageSender;
@@ -82,11 +86,12 @@ impl ThreadScopedOutgoingMessageSender {
         payload: ServerRequestPayload,
         artifact_picker_deadline: Option<tokio::time::Instant>,
     ) -> (Option<RequestId>, PendingClientRequest) {
-        let connection_ids = match &payload {
-            ServerRequestPayload::DynamicToolCall(_) => {
-                self.experimental_api_connection_ids.as_slice()
-            }
-            _ => self.connection_ids.as_slice(),
+        let (connection_ids, resolution) = match &payload {
+            ServerRequestPayload::DynamicToolCall(_) => (
+                self.experimental_api_connection_ids.as_slice(),
+                RequestResolution::Direct(self.thread_id),
+            ),
+            _ => (self.connection_ids.as_slice(), RequestResolution::Caller),
         };
         match self
             .outgoing
@@ -95,6 +100,7 @@ impl ThreadScopedOutgoingMessageSender {
                 payload,
                 Some(self.thread_id),
                 artifact_picker_deadline,
+                resolution,
             )
             .await
         {
@@ -169,7 +175,15 @@ impl OutgoingMessageSender {
         request: ServerRequestPayload,
         thread_id: Option<ThreadId>,
     ) -> std::result::Result<(RequestId, PendingClientRequest), JSONRPCErrorError> {
-        self.send_request_with_picker_deadline(connection_ids, request, thread_id, None)
+        // Startup elicitations can precede the listener. Ordinary turnless
+        // elicitations still use the thread-scoped caller's resolution path.
+        let resolution = match (&request, thread_id) {
+            (ServerRequestPayload::McpServerElicitationRequest(_), Some(id)) => {
+                RequestResolution::Direct(id)
+            }
+            _ => RequestResolution::Caller,
+        };
+        self.send_request_with_picker_deadline(connection_ids, request, thread_id, None, resolution)
             .await
     }
 
@@ -179,6 +193,7 @@ impl OutgoingMessageSender {
         request: ServerRequestPayload,
         thread_id: Option<ThreadId>,
         artifact_picker_deadline: Option<tokio::time::Instant>,
+        resolution: RequestResolution,
     ) -> std::result::Result<(RequestId, PendingClientRequest), JSONRPCErrorError> {
         if let ServerRequestPayload::ToolRequestUserInput(params) = &request {
             let mut ids = HashSet::with_capacity(params.questions.len());
@@ -269,11 +284,13 @@ impl OutgoingMessageSender {
                     _settlement: settlement.clone().drop_guard(),
                     settlement: settlement.clone(),
                     callback: tx_approve,
+                    resolution,
                     thread_id,
                     request: Arc::clone(&request),
                     artifact_picker_deadline,
                     connection_ids: authorized_connection_ids,
                     delivered_connection_ids: HashSet::new(),
+                    publication_fences: Default::default(),
                 },
             );
         }
@@ -313,7 +330,7 @@ impl OutgoingMessageSender {
                     }
                 }
             };
-            let envelope = OutgoingEnvelope::ToConnection {
+            let mut envelope = OutgoingEnvelope::ToConnection {
                 connection_id,
                 message: OutgoingMessage::Request(request.as_ref().clone()),
                 write_complete_tx: None,
@@ -321,6 +338,16 @@ impl OutgoingMessageSender {
             // Cancellation and recipient disconnect can remove this authority
             // while capacity and payload preparation are pending. Publish only
             // while it remains live under the same callback fence as replay.
+            let _delivery = match resolution {
+                RequestResolution::Direct(_) => {
+                    let accepting = self.delivery_accepting.lock().await;
+                    if !*accepting {
+                        break;
+                    }
+                    Some(accepting)
+                }
+                RequestResolution::Caller => None,
+            };
             let active = self.active_connections.lock().await;
             if !active.get(&connection_id).is_some_and(|connection| {
                 route.is_current(Some(connection)) && connection.accepts_request(&request)
@@ -348,7 +375,9 @@ impl OutgoingMessageSender {
                 send_error = Some("request delivery exceeded the resource delivery budget");
                 break;
             }
-            if entry.delivered_connection_ids.insert(connection_id) {
+            if !entry.delivered_connection_ids.contains(&connection_id) {
+                self.track_request_resolution(entry, connection_id, &route, &mut envelope);
+                entry.delivered_connection_ids.insert(connection_id);
                 permit.send(envelope);
                 analytics_connection_id.get_or_insert(connection_id);
             }
@@ -386,6 +415,83 @@ impl OutgoingMessageSender {
             _registration: Some(pending_registration),
             receiver: rx_approve,
         }))
+    }
+
+    /// Observe the callback's existing settlement fence, including caller
+    /// cancellation and turn transitions. Only published recipients need a
+    /// resolution, and resolution never implies acceptance of a reply.
+    fn track_request_resolution(
+        &self,
+        entry: &mut PendingCallbackEntry,
+        connection_id: ConnectionId,
+        route: &DeliveryRoute,
+        envelope: &mut OutgoingEnvelope,
+    ) {
+        let RequestResolution::Direct(thread_id) = entry.resolution else {
+            return;
+        };
+        let publication = if self.has_separate_notification_lane() {
+            let (receipt, fence) = self.publication_fence(false);
+            let OutgoingEnvelope::ToConnection { write_complete_tx, .. } = envelope else {
+                unreachable!("server requests are addressed to individual connections");
+            };
+            *write_complete_tx = receipt;
+            let latest = entry.publication_fences.entry(connection_id).or_default();
+            *latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fence);
+            Some(Arc::clone(latest))
+        } else {
+            None
+        };
+        if entry.delivered_connection_ids.contains(&connection_id) {
+            return;
+        }
+        let request_id = entry.request.id().clone();
+        let settled = entry.settlement.clone();
+        let route = route.clone();
+        let shutdown = self.delivery_shutdown.clone();
+        let active = Arc::clone(&self.active_connections);
+        let sender = self.notification_sender().clone();
+        self.delivery_tasks.spawn(async move {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = route.failed.cancelled() => return,
+                _ = settled.cancelled() => {}
+            }
+            let publish = async {
+                if let Some(latest) = publication {
+                    let fence = latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()?;
+                    fence.wait().await.then_some(())?;
+                }
+                let permit = sender.reserve().await.ok()?;
+                let connections = active.lock().await;
+                if route.is_current(connections.get(&connection_id)) && !shutdown.is_cancelled() {
+                    let notification = ServerNotification::ServerRequestResolved(
+                        ServerRequestResolvedNotification {
+                            thread_id: thread_id.to_string(),
+                            request_id,
+                        },
+                    );
+                    permit.send(OutgoingEnvelope::ToConnection {
+                        connection_id,
+                        message: OutgoingMessage::AppServerNotification(notification),
+                        write_complete_tx: None,
+                    });
+                }
+                Some(())
+            };
+            let result = tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = route.failed.cancelled() => return,
+                result = tokio::time::timeout(RESOURCE_DELIVERY_TIMEOUT, publish) => result,
+            };
+            if !matches!(result, Ok(Some(())))
+                && !shutdown.is_cancelled()
+                && route.is_current(active.lock().await.get(&connection_id))
+            {
+                warn!(?connection_id, "failed to enqueue server request resolution");
+                route.fail();
+            }
+        });
     }
 
     /// True only when all replay-eligible requests from the snapshot were
@@ -438,7 +544,7 @@ impl OutgoingMessageSender {
                 {
                     return None;
                 }
-                Some((request_id.clone(), entry.settlement.clone(), Arc::downgrade(&entry.request)))
+                Some((request_id.clone(), entry.settlement.clone(), Arc::downgrade(&entry.request), entry.resolution))
             }).collect::<Vec<_>>();
             (requests, connection.delivery_route())
         };
@@ -447,12 +553,12 @@ impl OutgoingMessageSender {
             let _ = codex_protocol::timing::observations::record("request_replay_inventory",
                 &thread_id.to_string(), "", &connection_id.0.to_string(), serde_json::json!({
                     "actual_count":requests.len(), "retention_complete":requests.len() <= 8192,
-                    "expected_request_ids":requests.iter().take(8192).map(|(id, _, _)| id).collect::<Vec<_>>(),
+                    "expected_request_ids":requests.iter().take(8192).map(|(id, ..)| id).collect::<Vec<_>>(),
                     "scope":"eligible_pending_requests_at_snapshot; settlement_can_remove_before_enqueue",
                     "budget_ms":RESOURCE_DELIVERY_TIMEOUT.as_millis()}));
         }
         let outcome = async {
-            for (request_id, settlement, request) in requests {
+            for (request_id, settlement, request, resolution) in requests {
                 let permit = tokio::select! {
                     biased;
                     _ = self.request_publication_stopped.cancelled() => return Err(ReplayStop::PublicationStopped),
@@ -469,13 +575,23 @@ impl OutgoingMessageSender {
                 };
                 // The replay inventory does not keep a settled request's payload alive.
                 let Some(request) = request.upgrade() else { continue };
-                let envelope = OutgoingEnvelope::ToConnection {
+                let mut envelope = OutgoingEnvelope::ToConnection {
                     connection_id,
                     message: OutgoingMessage::Request(request.as_ref().clone()),
                     write_complete_tx: None,
                 };
                 // Revalidate route and callback authority after expensive copying
                 // and keep both fenced through publication.
+                let _delivery = match resolution {
+                    RequestResolution::Direct(_) => {
+                        let accepting = self.delivery_accepting.lock().await;
+                        if !*accepting {
+                            return Err(ReplayStop::Shutdown);
+                        }
+                        Some(accepting)
+                    }
+                    RequestResolution::Caller => None,
+                };
                 let active = self.active_connections.lock().await;
                 let connection = active.get(&connection_id).filter(|connection| {
                     route.is_current(Some(connection)) && connection.initialized.load(Ordering::Acquire)
@@ -490,7 +606,7 @@ impl OutgoingMessageSender {
                 if self.delivery_shutdown.is_cancelled() {
                     return Err(ReplayStop::Shutdown);
                 }
-                let Some(entry) = callbacks.get(&request_id) else {
+                let Some(entry) = callbacks.entries.get_mut(&request_id) else {
                     continue;
                 };
                 if entry.artifact_picker_expired() || !connection.accepts_request(&entry.request) {
@@ -499,6 +615,7 @@ impl OutgoingMessageSender {
                 if tokio::time::Instant::now() >= delivery_deadline {
                     return Err(ReplayStop::Deadline);
                 }
+                self.track_request_resolution(entry, connection_id, &route, &mut envelope);
                 callbacks.record_replay(&request_id, connection_id);
                 permit.send(envelope);
                 drop(callbacks);

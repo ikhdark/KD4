@@ -503,9 +503,9 @@ fn valid_local_part(local: &str, international: bool, header_whitespace: bool) -
                 }) {
                     return false;
                 }
-            } else if !matches!(ch, ' '..='!' | '#'..='[' | ']'..='~')
-                && !(international && !ch.is_ascii())
-                && !(header_whitespace && ch == '\t')
+            } else if !(matches!(ch, ' '..='!' | '#'..='[' | ']'..='~')
+                || international && !ch.is_ascii()
+                || header_whitespace && ch == '\t')
             {
                 return false;
             }
@@ -732,9 +732,8 @@ fn validate_idna_label(label: &[char]) -> bool {
                 }
             }
             '\u{0375}' => {
-                if !label
-                    .get(i + 1)
-                    .is_some_and(|&next| scripts.get(next) == Script::Greek)
+                if label
+                    .get(i + 1).is_none_or(|&next| scripts.get(next) != Script::Greek)
                 {
                     return false;
                 }

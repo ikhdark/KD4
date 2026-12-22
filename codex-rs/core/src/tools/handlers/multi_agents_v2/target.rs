@@ -21,7 +21,8 @@ pub(super) async fn resolve_agent_target(
 ) -> Result<ThreadId, FunctionCallError> {
     // Reject malformed named paths before root registration or any durable
     // agent rehydration. Runtime/rehydration failures below stay uncertain.
-    if ThreadId::from_string(target).is_err() {
+    let thread_id = ThreadId::from_string(target);
+    if thread_id.is_err() {
         turn.session_source.get_agent_path()
             .unwrap_or_else(codex_protocol::AgentPath::root)
             .resolve(target)
@@ -58,7 +59,7 @@ pub(super) async fn resolve_agent_target(
                 .map_err(reference_error);
         }
     }
-    if let Ok(thread_id) = ThreadId::from_string(target) {
+    if let Ok(thread_id) = thread_id {
         if session
             .services
             .agent_control
@@ -98,7 +99,7 @@ fn reference_error(error: AgentReferenceError) -> FunctionCallError {
     ))
 }
 
-fn register_session_root(session: &Arc<Session>, turn: &Arc<TurnContext>) {
+pub(super) fn register_session_root(session: &Arc<Session>, turn: &Arc<TurnContext>) {
     session
         .services
         .agent_control

@@ -93,11 +93,7 @@ struct GraphContext {
 }
 
 fn graph_context(context: &str) -> Option<(&str, u8)> {
-    let (graph, node) = context.split_once('/')?;
-    if !graph.starts_with("graph-") {
-        return None;
-    }
-    let index = node.split_once(':').map_or(node, |(index, _)| index);
+    let (graph, index, _) = super::observation_callbacks::graph_tag(context)?;
     Some((graph, index.parse().ok()?))
 }
 

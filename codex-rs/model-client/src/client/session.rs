@@ -81,36 +81,11 @@ impl ModelClient {
     /// when the first stream request is issued.
     pub fn new_session(&self) -> ModelClientSession {
         let websocket_session = self.take_cached_websocket_transport();
-        ModelClientSession {
-            client: self.clone(),
-            websocket_session,
-            publish_websocket_transport: true,
-            accepted_websocket_ancestry: false,
-            websocket_ancestry_auth_mode: None,
-            pending_websocket_preconnect: None,
-            pending_websocket_preconnect_opportunistic: false,
-            preconnect_failure_setup: None,
-            failed_websocket_setup: None,
-            dispatched_account: None,
-            stream_retry_source: None,
-            preconnect_failure_credit: false,
-            prepared_startup_websocket_attempt: None,
-            tool_history_fail_open_pending: false,
-            request_entered_transport: false,
-            steer_redial: None,
-            dispatched_cache_scope: None,
-            effective_input: None,
-            effective_consumption_input: None,
-            turn_timing: None,
-            startup_timing: self.state.startup_timing.clone(),
-            logical_sampling_request_count: 0,
-            last_logical_request_counted: false,
-            logical_context_hash: logical_context_hash::LogicalContextHash::default(),
-            logical_input_measurements: LogicalInputMeasurementCache::default(),
-            prompt_context_measurements: Arc::clone(&self.state.prompt_context_measurements),
-            turn_state: Arc::new(OnceLock::new()),
-            predecessor_repair_affinity: None,
-        }
+        let mut session = self.new_speculative_session();
+        session.websocket_session = websocket_session;
+        session.publish_websocket_transport = true;
+        session.startup_timing = self.state.startup_timing.clone();
+        session
     }
 
     /// Creates a session whose transport may only become reusable by being adopted by a normal
@@ -123,7 +98,6 @@ impl ModelClient {
             accepted_websocket_ancestry: false,
             websocket_ancestry_auth_mode: None,
             pending_websocket_preconnect: None,
-            pending_websocket_preconnect_opportunistic: false,
             preconnect_failure_setup: None,
             failed_websocket_setup: None,
             dispatched_account: None,
@@ -228,14 +202,27 @@ impl ModelClientSession {
     /// Re-evaluate at the decision boundary, after tool execution. A freshly
     /// admitted full replay can warm the next increment even at zero cached input.
     pub fn cache_forecast(&mut self) -> &'static str {
-        let Some(last) = self.get_last_response() else { return "unknown" };
+        self.current_cache_forecast().as_str()
+    }
+
+    /// Replays and missing receipts cannot qualify a warm or cold decision.
+    pub fn cache_warmth(&mut self) -> Option<bool> {
+        match self.current_cache_forecast() {
+            super::CacheForecast::Warm => Some(true),
+            super::CacheForecast::Cold => Some(false),
+            super::CacheForecast::Replay | super::CacheForecast::Unknown => None,
+        }
+    }
+
+    fn current_cache_forecast(&mut self) -> super::CacheForecast {
+        let Some(last) = self.get_last_response() else { return super::CacheForecast::Unknown };
         let socket = &self.websocket_session;
         let state = self.prompt_context_measurements.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !state.latest_cache_comparison.as_ref().is_some_and(|(_, id)| *id == last.response_id) {
-            return "unknown";
+            return super::CacheForecast::Unknown;
         }
-        let Some(receipt) = &state.last_cache_receipt else { return "unknown" };
+        let Some(receipt) = &state.last_cache_receipt else { return super::CacheForecast::Unknown };
         receipt.forecast(socket.diagnostic_connection_id.as_ref() == Some(&receipt.connection)
             && socket.connection.as_ref().is_some_and(|c| c.closure_reason().is_none())
             && !websocket_connection_expiring(socket.connected_at, Instant::now())

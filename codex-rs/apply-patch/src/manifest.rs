@@ -57,16 +57,32 @@ pub enum PatchFileOutcome {
     Uncertain,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchManifestOperation {
+    Add,
+    Delete,
+    Update,
+    Move,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatchManifestRole {
+    Source,
+    Destination,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PatchManifestEntry {
     pub path: String,
-    pub operation: &'static str,
+    pub operation: PatchManifestOperation,
     pub hunk_ordinal: usize,
     pub hunk_ordinals: Vec<usize>,
-    pub operations: Vec<&'static str>,
+    pub operations: Vec<PatchManifestOperation>,
     /// Moves have separate source and destination receipts, including partial moves.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<&'static str>,
+    pub role: Option<PatchManifestRole>,
     pub before: PatchByteIdentity,
     pub after: PatchByteIdentity,
     pub outcome: PatchFileOutcome,
@@ -118,13 +134,13 @@ impl PatchManifest {
                 |path| path.to_string(),
             );
             let (operation, destination) = match hunk {
-                Hunk::AddFile { .. } => ("add", None),
-                Hunk::DeleteFile { .. } => ("delete", None),
+                Hunk::AddFile { .. } => (PatchManifestOperation::Add, None),
+                Hunk::DeleteFile { .. } => (PatchManifestOperation::Delete, None),
                 Hunk::UpdateFile {
                     move_path: Some(path),
                     ..
-                } => ("move", Some(path)),
-                Hunk::UpdateFile { .. } => ("update", None),
+                } => (PatchManifestOperation::Move, Some(path)),
+                Hunk::UpdateFile { .. } => (PatchManifestOperation::Update, None),
             };
             let entry = |path, role| ManifestTarget {
                 receipt: PatchManifestEntry {
@@ -148,9 +164,9 @@ impl PatchManifest {
                     |_| destination.display().to_string(),
                     |path| path.to_string(),
                 );
-                entries.push(entry(path, Some("destination")));
+                entries.push(entry(path, Some(PatchManifestRole::Destination)));
             }
-            entries.push(entry(source, destination.map(|_| "source")));
+            entries.push(entry(source, destination.map(|_| PatchManifestRole::Source)));
             hunk_offsets.push(entries.len());
         }
         Self {
@@ -418,6 +434,19 @@ impl PatchManifest {
             }
         } else {
             self.active_target(path)
+        }
+    }
+
+    pub fn record_discard_failure(&mut self, path: &PathUri, ordinal: usize, cleanup: PatchCleanupRequired) {
+        // Retained objects follow publication order per requested spelling. Only
+        // in-place updates can repeat, and unchanged hunks retain no object.
+        let path = path.to_string();
+        if let Some(entry) = self.entries.iter_mut()
+            .map(|target| &mut target.receipt)
+            .filter(|entry| entry.path == path && entry.outcome == PatchFileOutcome::Committed)
+            .nth(ordinal)
+        {
+            entry.cleanup_required.push(cleanup);
         }
     }
 

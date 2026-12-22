@@ -22,6 +22,7 @@ use codex_extension_api::parse_tool_input_schema_without_compaction;
 use codex_extension_items::ExtensionItem;
 use codex_extension_items::web_search::WebSearchAction;
 use codex_extension_items::web_search::WebSearchItem;
+use codex_extension_items::web_search::WebSearchTerminal as SearchTerminal;
 use codex_extension_items::web_search::web_search_action_detail;
 use codex_http_client::RouteAwareClientPool;
 use codex_model_provider::SharedModelProvider;
@@ -210,7 +211,7 @@ impl WebSearchTool {
                 id: call.call_id.clone(),
                 query: String::new(),
                 action: None,
-                status: Some("inProgress".to_string()),
+                status: Some(WebSearchItem::IN_PROGRESS.to_string()),
                 error: None,
             },
         ));
@@ -232,9 +233,9 @@ impl WebSearchTool {
             .await;
         if !matches!(started, Some(Ok(()))) {
             let (status, error) = if started.is_none() {
-                ("cancelled", cancelled_error())
+                (SearchTerminal::Cancelled, cancelled_error())
             } else {
-                ("failed", search_deadline_error())
+                (SearchTerminal::Failed, search_deadline_error())
             };
             // A pending publication may already have admitted the canonical
             // start. Settle that same future, never replay it or let the
@@ -244,7 +245,7 @@ impl WebSearchTool {
                 return Err(error);
             }
             let settled = tokio::time::timeout_at(settle_by, start).await.is_ok()
-                && publish_terminal(&call, command_action, status, Some(&error), settle_by).await;
+                && publish_terminal(&call, command_action, status, Some(error.to_string()), settle_by).await;
             if !settled {
                 tracing::warn!(call_id = %call.call_id, "web search start/terminal settlement deadline expired");
             }
@@ -263,19 +264,19 @@ impl WebSearchTool {
         match search_result {
             None => {
                 let error = cancelled_error();
-                let settled = publish_terminal(&call, command_action, "cancelled", Some(&error), settle_by).await;
+                let settled = publish_terminal(&call, command_action, SearchTerminal::Cancelled, Some(error.to_string()), settle_by).await;
                 Err(with_settlement_status(error, settled))
             }
             Some(Err(err)) => {
                 let error = search_error(&err);
-                let settled = publish_terminal(&call, command_action, "failed", Some(&error), settle_by).await;
+                let settled = publish_terminal(&call, command_action, SearchTerminal::Failed, Some(error.to_string()), settle_by).await;
                 // Only relative retry advice needs to be refreshed after publication.
                 let error = search_retry_after(&err)
                     .map_or(error, |advice| temporary_search_error(Some(advice)));
                 Err(with_settlement_status(error, settled))
             }
             Some(Ok(response)) => {
-                let settled = publish_terminal(&call, command_action, "completed", None, settle_by).await;
+                let settled = publish_terminal(&call, command_action, SearchTerminal::Completed, None, settle_by).await;
                 let mut output = response.output;
                 if !settled {
                     output.push_str(WEB_SETTLEMENT_UNCONFIRMED);
@@ -289,11 +290,18 @@ impl WebSearchTool {
 async fn publish_terminal(
     call: &ToolCall,
     action: WebSearchAction,
-    status: &str,
-    error: Option<&FunctionCallError>,
+    result: SearchTerminal,
+    error: Option<String>,
     settle_by: Instant,
 ) -> bool {
-    let terminal = completed_turn_item(&call.call_id, action, status, error.map(ToString::to_string));
+    let status = result.as_str();
+    let terminal = ExtensionItem::WebSearch(WebSearchItem {
+        id: call.call_id.to_string(),
+        query: web_search_action_detail(&action),
+        action: Some(action),
+        status: Some(status.to_string()),
+        error,
+    });
     // The emitter does not return a publication receipt. Never re-emit after
     // a timeout: the terminal event might already be persisted or delivered.
     let settled = Instant::now() < settle_by
@@ -318,19 +326,4 @@ fn with_settlement_status(error: FunctionCallError, settled: bool) -> FunctionCa
         }
         other => other,
     }
-}
-
-fn completed_turn_item(
-    call_id: &str,
-    action: WebSearchAction,
-    status: &str,
-    error: Option<String>,
-) -> ExtensionItem {
-    ExtensionItem::WebSearch(WebSearchItem {
-        id: call_id.to_string(),
-        query: web_search_action_detail(&action),
-        action: Some(action),
-        status: Some(status.to_string()),
-        error,
-    })
 }

@@ -109,6 +109,17 @@ impl RenderBudget {
         }
     }
 
+    fn visit<T>(&mut self, render: impl FnOnce(&mut Self) -> Result<T, ()>) -> Result<T, ()> {
+        self.nodes = self.nodes.checked_sub(1).ok_or(())?;
+        if self.depth >= 64 {
+            return Err(());
+        }
+        self.depth += 1;
+        let result = render(self);
+        self.depth -= 1;
+        result
+    }
+
     fn spend(&mut self, bytes: usize) -> Result<(), ()> {
         self.bytes = self.bytes.checked_sub(bytes).ok_or(())?;
         Ok(())
@@ -140,18 +151,11 @@ fn render_schema_position(
     include_description: bool,
 ) -> Rendered {
     let available_bytes = budget.bytes;
-    budget.nodes = budget.nodes.checked_sub(1).ok_or(())?;
-    if budget.depth >= 64 {
-        return Err(());
-    }
-    budget.depth += 1;
     let mut output = PositionOutput {
         available_bytes,
         object_over_budget: false,
     };
-    let rendered = render_schema(schema, root, budget, &mut output);
-    budget.depth -= 1;
-    let mut rendered = rendered?;
+    let mut rendered = budget.visit(|budget| render_schema(schema, root, budget, &mut output))?;
     if output.object_over_budget {
         return Err(());
     }
@@ -435,12 +439,7 @@ fn render_bounded_literal(value: &JsonValue, budget: &mut RenderBudget) -> Rende
 }
 
 fn bound_literal_traversal(value: &JsonValue, budget: &mut RenderBudget) -> Result<(), ()> {
-    budget.nodes = budget.nodes.checked_sub(1).ok_or(())?;
-    if budget.depth >= 64 {
-        return Err(());
-    }
-    budget.depth += 1;
-    let result = match value {
+    budget.visit(|budget| match value {
         JsonValue::Array(values) => values
             .iter()
             .try_for_each(|value| bound_literal_traversal(value, budget)),
@@ -451,9 +450,7 @@ fn bound_literal_traversal(value: &JsonValue, budget: &mut RenderBudget) -> Resu
             values.values().try_for_each(|value| bound_literal_traversal(value, budget))
         }
         _ => Ok(()),
-    };
-    budget.depth -= 1;
-    result
+    })
 }
 
 struct BoundedLiteralWriter {

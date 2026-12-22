@@ -22,16 +22,27 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RequirementState {
+    Superseded,
+    #[serde(untagged)]
+    Step(StepStatus),
+}
+
 impl PlanLineage {
     pub(super) fn authorized_supersession(&self, id: &str) -> Option<&serde_json::Value> {
         let value = self.accepted_supersessions.get(id)?;
         // Legacy free-text input references never proved a structured decision.
         let receipt = ScopeReductionReceipt::deserialize(value).ok()?;
         (receipt.source.input_id.starts_with("msg_user_decision_")
-            && receipt.question_id.strip_prefix(SCOPE_REDUCTION_QUESTION_PREFIX).is_some_and(|hash| {
-                hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-            }))
+            && receipt.question_id.strip_prefix(SCOPE_REDUCTION_QUESTION_PREFIX)
+                .is_some_and(crate::digest_writer::is_sha256_hex))
             .then_some(value)
+    }
+
+    fn requirement_superseded(&self, id: &str, requirement: &PlanRequirement) -> bool {
+        requirement.superseded_reason.is_some() && self.authorized_supersession(id).is_some()
     }
 
     pub(super) fn requirement_completed(requirement: &PlanRequirement) -> bool {
@@ -106,11 +117,10 @@ impl PlanLineage {
             (id.as_str(), requirement)
         };
         if superseded {
-                requirement.superseded_reason.is_some()
-                    && self.authorized_supersession(id).is_some()
-            } else {
-                Self::requirement_completed(requirement)
-            }
+            self.requirement_superseded(id, requirement)
+        } else {
+            Self::requirement_completed(requirement)
+        }
     }
 
     pub fn obligation_summary(&self, plan: &UpdatePlanArgs) -> PlanObligationSummary {
@@ -124,9 +134,7 @@ impl PlanLineage {
             summary.unresolved.push(PLAN_LINEAGE_GAP_ID.to_owned());
         }
         for (id, requirement) in &self.requirements {
-            if requirement.superseded_reason.is_some()
-                && self.authorized_supersession(id).is_some()
-            {
+            if self.requirement_superseded(id, requirement) {
                 summary.superseded += 1;
             } else if PlanLineage::requirement_completed(requirement) {
                 summary.completed += 1;
@@ -159,12 +167,8 @@ impl PlanLineage {
     pub fn remaining_requirements(&self, plan: &UpdatePlanArgs) -> BTreeMap<String, String> {
         let represented = std::cell::OnceCell::new();
         let mut remaining: BTreeMap<_, _> = self.requirements.iter().filter_map(|(id, requirement)| {
-            let superseded = requirement.superseded_reason.is_some();
-            let closed = if superseded {
-                self.authorized_supersession(id).is_some()
-            } else {
-                Self::requirement_completed(requirement)
-            };
+            let closed = self.requirement_superseded(id, requirement)
+                || Self::requirement_completed(requirement);
             // Both consumers project pins and inventory separately.
             (!closed && (requirement.source.is_none() || id.starts_with(APPROVED_PLAN_ID_PREFIX))
                 && requirement.inventory.is_none()
@@ -193,27 +197,32 @@ impl PlanLineage {
     }
 
     pub fn pinned_requirements(&self) -> BTreeMap<String, serde_json::Value> {
+        self.pin_view(|requirement, source, state| serde_json::json!({
+            "text": requirement.text, "source": source, "state": state,
+        }))
+    }
+
+    pub fn pinned_requirement_states(&self) -> BTreeMap<String, serde_json::Value> {
+        self.pin_view(|_, _, state| serde_json::json!({ "state": state }))
+    }
+
+    fn pin_view(
+        &self,
+        project: impl Fn(&PlanRequirement, &PlanInputReference, RequirementState) -> serde_json::Value,
+    ) -> BTreeMap<String, serde_json::Value> {
         self.requirements.iter().filter_map(|(id, requirement)| {
             if id.starts_with(APPROVED_PLAN_ID_PREFIX) {
                 return None;
             }
             let source = requirement.source.as_ref()?;
-            let state = if requirement.superseded_reason.is_some()
-                && self.authorized_supersession(id).is_some()
-            {
-                "superseded"
+            let state = if self.requirement_superseded(id, requirement) {
+                RequirementState::Superseded
             } else if requirement.superseded_reason.is_some() {
-                "pending"
+                RequirementState::Step(StepStatus::Pending)
             } else {
-                match requirement.status {
-                    StepStatus::Pending => "pending",
-                    StepStatus::InProgress => "in_progress",
-                    StepStatus::Completed => "completed",
-                }
+                RequirementState::Step(requirement.status)
             };
-            Some((id.clone(), serde_json::json!({
-                "text": requirement.text, "source": source, "state": state,
-            })))
+            Some((id.clone(), project(requirement, source, state)))
         }).collect()
     }
 
@@ -411,21 +420,18 @@ impl PlanLineage {
         }
     }
 
+    fn restored_steps(plan: &UpdatePlanArgs) -> Vec<PlanStepArg> {
+        plan.plan.iter().map(|step| PlanStepArg {
+            step: step.step.clone(),
+            status: step.status,
+            continues: Vec::new(),
+        }).collect()
+    }
+
     pub(super) fn from_plan(plan: Option<&UpdatePlanArgs>) -> Self {
         let mut lineage = Self::default();
         if let Some(plan) = plan {
-            lineage.revise(
-                None,
-                &plan
-                    .plan
-                    .iter()
-                    .map(|step| PlanStepArg {
-                        step: step.step.clone(),
-                        status: step.status,
-                        continues: Vec::new(),
-                    })
-                    .collect::<Vec<_>>(),
-            );
+            lineage.revise(None, &Self::restored_steps(plan));
         }
         lineage
     }
@@ -440,18 +446,7 @@ impl PlanLineage {
         for ids in self.step_requirements.values_mut() {
             ids.retain(|id| self.requirements.contains_key(id));
         }
-        self.revise(
-            Some(plan),
-            &plan
-                .plan
-                .iter()
-                .map(|step| PlanStepArg {
-                    step: step.step.clone(),
-                    status: step.status,
-                    continues: Vec::new(),
-                })
-                .collect::<Vec<_>>(),
-        );
+        self.revise(Some(plan), &Self::restored_steps(plan));
         self.update_statuses(plan);
         self
     }

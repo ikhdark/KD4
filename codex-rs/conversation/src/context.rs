@@ -2,7 +2,6 @@
 
 mod approved_command_prefix_saved;
 mod available_plugins_instructions;
-mod available_skills_instructions;
 mod contextual_user_message;
 pub mod desktop_instructions;
 pub mod environment_context;
@@ -28,15 +27,11 @@ pub mod world_state;
 pub use approved_command_prefix_saved::ApprovedCommandPrefixSaved;
 pub use available_plugins_instructions::AvailablePluginsInstructions;
 pub use available_plugins_instructions::PluginsInstructionsUnavailable;
-pub use available_skills_instructions::AvailableSkillsInstructions;
-pub use available_skills_instructions::SKILLS_USAGE_INSTRUCTIONS_OPEN_TAG;
-pub use available_skills_instructions::SkillsUsageInstructions;
 pub use codex_context_fragments::AdditionalContextDeveloperFragment;
 pub use codex_context_fragments::AdditionalContextUserFragment;
 pub use codex_context_fragments::ContextualUserFragment;
 pub use codex_context_fragments::FragmentRegistration;
 pub use codex_context_fragments::FragmentRegistrationProxy;
-pub use codex_core_skills::injection::SkillInjection;
 pub use codex_prompts::ApprovalPromptContext;
 pub use codex_prompts::PermissionsInstructions;
 pub use contextual_user_message::is_contextual_user_fragment;

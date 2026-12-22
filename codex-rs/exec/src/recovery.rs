@@ -15,10 +15,11 @@ use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStatus;
 use uuid::Uuid;
 
+use crate::event_processor::ItemLifecycle;
 use crate::event_processor::MAX_ITEM_ID_BYTES;
 use crate::event_processor::authoritative_final_message;
 use crate::event_processor::final_message_candidate;
-use crate::event_processor::item_is_in_progress;
+use crate::event_processor::item_lifecycle;
 use crate::server::RequestIdSequencer;
 
 const MAX_ITEMS: usize = 4096;
@@ -64,18 +65,14 @@ impl ExecRecoveryState {
                     self.mark_gap();
                     return;
                 }
-                if item_is_in_progress(item) {
-                    // Code-mode yield is emitted as ItemCompleted, but remains
-                    // pending. Only an observed start validates the transition.
-                    if !self.pending.contains(id)
-                        || !matches!(item, ThreadItem::DynamicToolCall { namespace, tool, arguments, .. }
-                            if namespace.as_deref() == Some("codex.internal")
-                                && tool == "code_mode_cell"
-                                && arguments.get("state").and_then(serde_json::Value::as_str) == Some("yielded"))
-                    {
+                match item_lifecycle(item) {
+                    // A yielded ItemCompleted stays pending only after an observed start.
+                    ItemLifecycle::Yielded if self.pending.contains(id) => return,
+                    ItemLifecycle::Yielded | ItemLifecycle::Pending => {
                         self.mark_gap();
+                        return;
                     }
-                    return;
+                    ItemLifecycle::Settled => {}
                 }
                 if matches!(item, ThreadItem::OmittedTool { .. }) || self.completed.contains(id) {
                     return;

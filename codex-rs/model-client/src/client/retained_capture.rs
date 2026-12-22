@@ -42,6 +42,11 @@ pub struct RetainedRequestCapture {
     pub dispatch_overlapped: bool,
     /// Preparation may run before the marker, but the body can only publish after it.
     pub publication_gate: Option<oneshot::Receiver<()>>,
+    /// Only the transport callback may publish this attempt's witness.
+    pub dispatch_witness: Option<(
+        Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>>,
+        oneshot::Receiver<(bytes::Bytes, Option<bool>)>,
+    )>,
 }
 
 pub type RetainedRequestCaptureCallback = Arc<

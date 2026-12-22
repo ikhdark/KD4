@@ -16,6 +16,8 @@ use crate::protocol::ReviewTarget;
 use crate::protocol::SubAgentActivityKind;
 use crate::user_input::UserInput;
 use codex_extension_items::ExtensionItem;
+pub use codex_extension_items::image_generation::ImageGenerationStatus;
+pub use codex_extension_items::web_search::WebSearchTerminal;
 pub use codex_extension_items::image_generation::ImageGenerationUsage;
 pub use codex_extension_items::image_generation::ImageTokenDetails;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -178,7 +180,7 @@ impl From<ExecCommandStatus> for CommandExecutionStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq, strum_macros::VariantArray)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecShutdownStatus {
     CancellationRequested,
@@ -196,11 +198,7 @@ impl ExecShutdownStatus {
         }
     }
 
-    pub const ALL: &'static [Self] = &[
-        Self::CancellationRequested,
-        Self::ShutdownConfirmed,
-        Self::ShutdownUncertain,
-    ];
+    pub const ALL: &'static [Self] = <Self as strum::VariantArray>::VARIANTS;
 
     pub fn from_wire(value: &str) -> Option<Self> {
         Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(value)).ok()

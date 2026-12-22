@@ -242,6 +242,24 @@ fn binding<'a>(
     found
 }
 
+fn require_directory_chain(
+    path: &Path,
+    cwd: &Path,
+    budget: &mut SearchDiagnosticBudget,
+) -> Option<()> {
+    let mut dir = cwd.to_owned();
+    for part in path.strip_prefix(cwd).ok()?.components() {
+        let Component::Normal(part) = part else {
+            return None;
+        };
+        dir.push(part);
+        if !exists(&dir, true, budget)? {
+            return None;
+        }
+    }
+    Some(())
+}
+
 pub(super) fn module(
     src: &Path,
     cwd: &Path,
@@ -255,16 +273,7 @@ pub(super) fn module(
     }
     // rg output is untrusted. Read only fixed filenames below the cwd and
     // do not descend through links or parent components supplied by a path.
-    let mut dir = cwd.to_owned();
-    for part in src.strip_prefix(cwd).ok()?.components() {
-        let Component::Normal(part) = part else {
-            return None;
-        };
-        dir.push(part);
-        if !exists(&dir, true, budget)? {
-            return None;
-        }
-    }
+    require_directory_chain(src, cwd, budget)?;
     if !budget.metadata(&package.join("Cargo.toml"))?.is_file() {
         return None;
     }
@@ -405,16 +414,7 @@ pub fn resolve_rust_module(missing: &Path, cwd: &Path) -> Option<RustModuleResol
     let module = super::rust_module_path(missing)?;
     let wanted = module.file_name()?.to_str()?;
     let parent = module.parent()?;
-    let mut dir = cwd.to_owned();
-    for part in parent.strip_prefix(cwd).ok()?.components() {
-        let Component::Normal(part) = part else {
-            return None;
-        };
-        dir.push(part);
-        if !exists(&dir, true, budget)? {
-            return None;
-        }
-    }
+    require_directory_chain(parent, cwd, budget)?;
     if missing.file_name()? == "mod.rs" {
         exists(&module, true, budget)?;
     }

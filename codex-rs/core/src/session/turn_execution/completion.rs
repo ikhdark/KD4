@@ -19,6 +19,7 @@ use super::SamplingRequestSignalCollector;
 use super::SamplingRequestSignalState;
 use super::SamplingToolOutcome;
 use super::SamplingToolOutcomeKind;
+use super::WaitOwnerAdapter;
 use super::action_identity::canonical_tool_action;
 use super::action_identity::canonical_tool_payload;
 use super::action_identity::tool_name_matches;
@@ -59,7 +60,7 @@ impl SamplingRequestSignalCollector {
                 .extend(deliveries);
         }
         if let Some(observation) = authoritative_wait_observation(
-            "multi_agent_v2",
+            WaitOwnerAdapter::MultiAgentV2,
             tool_name,
             payload,
             signal,
@@ -111,10 +112,7 @@ impl SamplingRequestSignalCollector {
             return None;
         }
         if observation.disposition == AuthoritativeWaitDisposition::Terminal
-            && !matches!(
-                observation.result.adapter.as_str(),
-                "multi_agent_v2" | "code_mode_cell"
-            )
+            && !observation.result.adapter.is_dependency()
         {
             if !state.all_outcomes_recorded()
                 || state.outcomes.iter().any(|outcome| {
@@ -199,7 +197,7 @@ impl SamplingRequestSignalCollector {
         let source_call_id = state.call_for_ordinal(*ordinal).cloned()?;
         Some(AuthoritativeWaitOwnerResult {
             source_call_id: Some(source_call_id),
-            adapter: "artifact_handoff".to_string(),
+            adapter: WaitOwnerAdapter::ArtifactHandoff,
             value: serde_json::from_str(message).ok()?,
             surfaceable_message: Some(message.clone()),
             surfaceable_text_tokens: None,
@@ -282,13 +280,13 @@ impl SamplingRequestSignalCollector {
         let adapter = if state.code_mode_call_ordinals.is_empty()
             && state.code_mode_cell_owners.is_empty()
         {
-            "agent_receipt"
+            WaitOwnerAdapter::AgentReceipt
         } else {
-            "code_mode_delivery"
+            WaitOwnerAdapter::CodeModeDelivery
         };
         Some(AuthoritativeWaitOwnerResult {
             source_call_id: state.call_for_ordinal(*ordinal).cloned(),
-            adapter: adapter.to_string(),
+            adapter,
             value: serde_json::json!({"message": message}),
             surfaceable_message: Some(message.clone()),
             surfaceable_text_tokens: Some(*text_tokens),
@@ -297,21 +295,17 @@ impl SamplingRequestSignalCollector {
 }
 
 pub(super) fn authoritative_wait_observation(
-    expected_adapter: &str,
+    expected_adapter: WaitOwnerAdapter,
     tool_name: &ToolName,
     payload: &ToolPayload,
     signal: Option<&Value>,
     result: Option<&Value>,
 ) -> Option<AuthoritativeWaitObservation> {
     let proof = signal?.get("authoritative_wait_owner_v1")?;
-    if proof.get("adapter").and_then(Value::as_str) != Some(expected_adapter) {
+    if proof.get("adapter").and_then(Value::as_str) != Some(expected_adapter.as_str()) {
         return None;
     }
-    let disposition = match proof.get("disposition").and_then(Value::as_str)? {
-        "blocked" => AuthoritativeWaitDisposition::Blocked,
-        "terminal" => AuthoritativeWaitDisposition::Terminal,
-        _ => return None,
-    };
+    let disposition = AuthoritativeWaitDisposition::from_proof(proof)?;
     let owner = proof.get("owner").and_then(Value::as_str)?.trim();
     let state_revision = proof.get("state_revision").and_then(Value::as_str)?.trim();
     let receipt_identity = proof
@@ -339,7 +333,7 @@ pub(super) fn authoritative_wait_observation(
         action.identity_payload.as_deref()?,
     );
     let identity = serde_json::to_vec(&serde_json::json!({
-        "adapter": expected_adapter,
+        "adapter": expected_adapter.as_str(),
         "disposition": disposition,
         "owner": owner,
         "state_revision": state_revision,
@@ -349,7 +343,7 @@ pub(super) fn authoritative_wait_observation(
         "surfaceable_message": surfaceable_message,
     }))
     .ok()?;
-    let assignment_ids = if expected_adapter == "multi_agent_v2" {
+    let assignment_ids = if expected_adapter == WaitOwnerAdapter::MultiAgentV2 {
         // Delivery deltas are cursor-relative, not the authoritative owner set.
         // A settled-owner observation may have no public deltas at all.
         let ids = proof.get("assignment_ids")?.as_array()?;
@@ -377,7 +371,7 @@ pub(super) fn authoritative_wait_observation(
         action_identity,
         result: AuthoritativeWaitOwnerResult {
             source_call_id: None,
-            adapter: expected_adapter.to_string(),
+            adapter: expected_adapter,
             value: result,
             surfaceable_message,
             surfaceable_text_tokens: None,

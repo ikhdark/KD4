@@ -1,5 +1,4 @@
 use codex_config::HooksFile;
-use std::collections::BTreeMap;
 
 /// Parsed plugin metadata parameterized by its resource locator representation.
 ///
@@ -13,33 +12,11 @@ pub struct PluginManifest<Resource> {
     pub keywords: Vec<String>,
     pub paths: PluginManifestPaths<Resource>,
     pub interface: Option<PluginManifestInterface<Resource>>,
-    /// Optional skill-scoped declarations for MCP operations promoted while a skill is selected.
-    ///
-    /// Missing metadata requests no skill-specific promotion. Invalid explicit
-    /// metadata is retained as a diagnostic so it cannot accidentally broaden exposure.
-    pub tool_exposure: Option<PluginToolExposure>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PluginToolExposure {
-    Valid(PluginToolExposureConfig),
-    Invalid(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginToolExposureConfig {
-    pub skills: BTreeMap<String, PluginSkillToolExposure>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginSkillToolExposure {
-    pub mcp_tools: BTreeMap<String, Vec<String>>,
 }
 
 /// Component resources declared by a plugin manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginManifestPaths<Resource> {
-    pub skills: Vec<Resource>,
     pub mcp_servers: Option<PluginManifestMcpServers<Resource>>,
     pub apps: Option<Resource>,
     pub hooks: Option<PluginManifestHooks<Resource>>,
@@ -124,10 +101,8 @@ impl<Resource> PluginManifest<Resource> {
             keywords,
             paths,
             interface,
-            tool_exposure,
         } = self;
         let PluginManifestPaths {
-            skills,
             mcp_servers,
             apps,
             hooks,
@@ -200,16 +175,11 @@ impl<Resource> PluginManifest<Resource> {
             description,
             keywords,
             paths: PluginManifestPaths {
-                skills: skills
-                    .into_iter()
-                    .map(&mut map)
-                    .collect::<Result<Vec<_>, _>>()?,
                 mcp_servers,
                 apps: apps.map(&mut map).transpose()?,
                 hooks,
             },
             interface,
-            tool_exposure,
         })
     }
 }

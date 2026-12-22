@@ -462,7 +462,7 @@ async fn load_dependency_gates_tx(
                 "gate identity does not match dependency {dependency}"
             )));
         }
-        if matches!(gate.kind, GateKind::Review | GateKind::Verification) {
+        if GateKind::ATTEMPT_SCOPED.contains(&gate.kind) {
             // Pending review remains deliberately speculative. Only an
             // explicit verdict bound to the current attempt fences it.
             if gates::requires_main(&gate) {

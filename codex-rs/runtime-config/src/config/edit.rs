@@ -46,10 +46,6 @@ pub enum ConfigEdit {
     ReplaceMcpServers(BTreeMap<String, McpServerConfig>),
     /// Add a disabled tool suggestion under `[tool_suggest].disabled_tools`.
     AddToolSuggestDisabledTool(ToolSuggestDisabledTool),
-    /// Set or clear a skill config entry under `[[skills.config]]` by path.
-    SetSkillConfig { path: PathBuf, enabled: bool },
-    /// Set or clear a skill config entry under `[[skills.config]]` by name.
-    SetSkillConfigByName { name: String, enabled: bool },
     /// Set trust_level under `[projects."<path>"]`,
     /// migrating inline tables to explicit tables.
     SetProjectTrustLevel { path: PathBuf, level: TrustLevel },
@@ -299,7 +295,7 @@ fn prepare_blocking_to_resolved_file_with_snapshot<T>(
         None => toml::from_str(&serialized)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?,
     };
-    let mut document = ConfigDocument::new(doc, resolved_config_file);
+    let mut document = ConfigDocument::new(doc);
     let mut mutated = false;
 
     for edit in edits {

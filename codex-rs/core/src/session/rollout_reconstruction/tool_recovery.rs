@@ -143,7 +143,7 @@ impl<T: std::borrow::Borrow<ResponseItem>> PendingToolRecovery<T> {
                 call_id: Some(call_id),
                 execution,
                 ..
-            } if execution == "client" => (RecoveryCallKind::ClientSearch, call_id, true, None),
+            } if execution == codex_protocol::models::CLIENT_TOOL_EXECUTION => (RecoveryCallKind::ClientSearch, call_id, true, None),
             ResponseItem::FunctionCallOutput {
                 call_id, output, ..
             } => (RecoveryCallKind::Function, call_id, false, Some(output)),
@@ -154,7 +154,7 @@ impl<T: std::borrow::Borrow<ResponseItem>> PendingToolRecovery<T> {
                 call_id: Some(call_id),
                 execution,
                 ..
-            } if execution == "client" => (RecoveryCallKind::ClientSearch, call_id, false, None),
+            } if execution == codex_protocol::models::CLIENT_TOOL_EXECUTION => (RecoveryCallKind::ClientSearch, call_id, false, None),
             _ => return,
         };
         // Match the inventory's bounded display identifier, but reconcile

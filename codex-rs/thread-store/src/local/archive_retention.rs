@@ -77,6 +77,11 @@ impl LocalThreadStore {
             return Ok(());
         };
         let maintenance = Self::with_registered_compression(config, state_db, compression_worker);
+        // A crash can strand the sole archive in staging, invisible to the
+        // physical candidate scan. Retry even if first-use recovery was busy.
+        if let Err(error) = delete_thread::recover_staged_deletes(&maintenance).await {
+            tracing::warn!(%error, "staged deletion recovery incomplete before archive expiry");
+        }
         delete_thread::expire_archives(&maintenance, chrono::Utc::now().timestamp() - 7 * 86400)
             .await?;
         codex_rollout::collect_home_payloads(&maintenance.config.codex_home)

@@ -24,8 +24,6 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -53,6 +51,7 @@ use uuid::Uuid;
 use crate::LogEntry;
 use crate::StateRuntime;
 use crate::runtime::LogRetentionScope;
+use crate::telemetry::LogRetentionEvent;
 
 const LOG_QUEUE_CAPACITY: usize = 512;
 const LOG_BATCH_SIZE: usize = 128;
@@ -122,7 +121,6 @@ impl LogSinkQueueConfig {
 
 pub struct LogDbLayer {
     sender: mpsc::Sender<LogDbCommand>,
-    has_write_failure: Arc<AtomicBool>,
     process_uuid: String,
 }
 
@@ -134,7 +132,6 @@ impl Clone for LogDbLayer {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
-            has_write_failure: self.has_write_failure.clone(),
             process_uuid: self.process_uuid.clone(),
         }
     }
@@ -151,24 +148,11 @@ impl LogDbLayer {
     ) -> Self {
         let config = config.normalized();
         let (sender, receiver) = mpsc::channel(config.queue_capacity);
-        let has_write_failure = Arc::new(AtomicBool::new(false));
-        tokio::spawn(run_inserter(
-            state_db,
-            receiver,
-            config,
-            has_write_failure.clone(),
-        ));
+        tokio::spawn(run_inserter(state_db, receiver, config));
         Self {
             sender,
-            has_write_failure,
             process_uuid: current_process_log_uuid().to_string(),
         }
-    }
-
-    /// Whether this writer has lost logs or stopped, making SQLite incomplete for feedback.
-    /// This remains true after subsequent successful writes and explicit flushes.
-    pub fn has_write_failure(&self) -> bool {
-        self.has_write_failure.load(Ordering::Relaxed) || self.sender.is_closed()
     }
 
     /// Wait for queued inserts and report a pending insertion failure, unless another flush
@@ -284,7 +268,6 @@ where
         }
 
         let Ok(permit) = self.sender.try_reserve() else {
-            self.has_write_failure.store(true, Ordering::Relaxed);
             return;
         };
         let mut visitor = SpanFieldVisitor::default();
@@ -581,7 +564,6 @@ async fn run_inserter(
     state_db: std::sync::Arc<StateRuntime>,
     mut receiver: mpsc::Receiver<LogDbCommand>,
     config: LogSinkQueueConfig,
-    has_write_failure: Arc<AtomicBool>,
 ) {
     let mut buffer = Vec::with_capacity(config.batch_size.min(LOG_BATCH_SIZE));
     let mut buffered_body_bytes = 0;
@@ -624,28 +606,16 @@ async fn run_inserter(
                             || buffered_body_bytes >= TARGET_LOG_BATCH_BODY_BYTES
                         {
                             buffered_body_bytes = 0;
-                            merge_pending_retention(
-                                &state_db,
-                                &mut pending_retention,
-                                flush(&state_db, &mut buffer, &mut insert_error, &has_write_failure).await,
-                            );
+                            flush(&state_db, &mut buffer, &mut insert_error, &mut pending_retention).await;
                         }
                     }
                     Some(LogDbCommand::Flush(reply)) => {
                         buffered_body_bytes = 0;
-                        merge_pending_retention(
-                            &state_db,
-                            &mut pending_retention,
-                            flush(&state_db, &mut buffer, &mut insert_error, &has_write_failure).await,
-                        );
+                        flush(&state_db, &mut buffer, &mut insert_error, &mut pending_retention).await;
                         let _ = reply.send(insert_error.clone());
                     }
                     None => {
-                        merge_pending_retention(
-                            &state_db,
-                            &mut pending_retention,
-                            flush(&state_db, &mut buffer, &mut insert_error, &has_write_failure).await,
-                        );
+                        flush(&state_db, &mut buffer, &mut insert_error, &mut pending_retention).await;
                         break;
                     }
                 }
@@ -653,11 +623,7 @@ async fn run_inserter(
             _ = ticker.tick() => {
                 buffered_body_bytes = 0;
                 resume_on_tick = false;
-                merge_pending_retention(
-                    &state_db,
-                    &mut pending_retention,
-                    flush(&state_db, &mut buffer, &mut insert_error, &has_write_failure).await,
-                );
+                flush(&state_db, &mut buffer, &mut insert_error, &mut pending_retention).await;
             }
             maintenance_result = async {
                 if let Some(handle) = maintenance.as_mut() {
@@ -692,18 +658,18 @@ async fn run_inserter(
     // each quantum bounded and yield between quanta, even without the ticker.
     for mut scope in continuations.into_iter().chain(pending_retention) {
         loop {
-            state_db.record_log_retention_event("cleanup_started");
+            state_db.record_log_retention_event(LogRetentionEvent::Started);
             match state_db.prune_log_retention(&mut scope).await {
                 Ok(true) => {
-                    state_db.record_log_retention_event("cleanup_completed");
+                    state_db.record_log_retention_event(LogRetentionEvent::Completed);
                     break;
                 }
                 Ok(false) => {
-                    state_db.record_log_retention_event("cleanup_progress_pending");
+                    state_db.record_log_retention_event(LogRetentionEvent::ProgressPending);
                     tokio::task::yield_now().await;
                 }
                 Err(_err) => {
-                    state_db.record_log_retention_event("cleanup_failed");
+                    state_db.record_log_retention_event(LogRetentionEvent::Failed);
                     break;
                 }
             }
@@ -719,39 +685,23 @@ fn settle_retention_maintenance(
 ) -> Option<LogRetentionScope> {
     match result {
         Ok((_scope, Ok(true))) => {
-            state_db.record_log_retention_event("cleanup_completed");
+            state_db.record_log_retention_event(LogRetentionEvent::Completed);
             None
         }
         Ok((scope, Ok(false))) => {
-            state_db.record_log_retention_event("cleanup_progress_pending");
+            state_db.record_log_retention_event(LogRetentionEvent::ProgressPending);
             Some(scope)
         }
         Ok((scope, Err(_err))) => {
-            state_db.record_log_retention_event("cleanup_failed");
-            state_db.record_log_retention_event("cleanup_retry_pending");
+            state_db.record_log_retention_event(LogRetentionEvent::Failed);
+            state_db.record_log_retention_event(LogRetentionEvent::RetryPending);
             Some(scope)
         }
         Err(_join_err) => {
-            state_db.record_log_retention_event("cleanup_failed");
-            state_db.record_log_retention_event("cleanup_retry_pending");
+            state_db.record_log_retention_event(LogRetentionEvent::Failed);
+            state_db.record_log_retention_event(LogRetentionEvent::RetryPending);
             Some(LogRetentionScope::for_reconciliation())
         }
-    }
-}
-
-fn merge_pending_retention(
-    state_db: &StateRuntime,
-    pending: &mut Option<LogRetentionScope>,
-    scope: Option<LogRetentionScope>,
-) {
-    let Some(scope) = scope else {
-        return;
-    };
-    if let Some(pending) = pending.as_mut() {
-        pending.merge(scope);
-        state_db.record_log_retention_event("cleanup_coalesced");
-    } else {
-        *pending = Some(scope);
     }
 }
 
@@ -774,7 +724,7 @@ fn start_retention_maintenance(
     let Some(mut scope) = continuations.pop_front() else {
         return;
     };
-    state_db.record_log_retention_event("cleanup_started");
+    state_db.record_log_retention_event(LogRetentionEvent::Started);
     let state_db = std::sync::Arc::clone(state_db);
     *maintenance = Some(tokio::spawn(async move {
         let result = state_db.prune_log_retention(&mut scope).await;
@@ -786,10 +736,10 @@ async fn flush(
     state_db: &StateRuntime,
     buffer: &mut Vec<LogEntry>,
     insert_error: &mut Option<InsertErrorClaim>,
-    has_write_failure: &AtomicBool,
-) -> Option<LogRetentionScope> {
+    pending: &mut Option<LogRetentionScope>,
+) {
     if buffer.is_empty() {
-        return None;
+        return;
     }
     let result = state_db
         .insert_logs_deferred_retention(buffer.as_slice())
@@ -798,9 +748,15 @@ async fn flush(
     // duplicate entries. Retain capacity and surface failure to explicit flush.
     buffer.clear();
     match result {
-        Ok(scope) => Some(scope),
+        Ok(scope) => {
+            if let Some(pending) = pending.as_mut() {
+                pending.merge(scope);
+                state_db.record_log_retention_event(LogRetentionEvent::Coalesced);
+            } else {
+                *pending = Some(scope);
+            }
+        }
         Err(error) => {
-            has_write_failure.store(true, Ordering::Relaxed);
             if let Some(claim) = insert_error.as_mut().and_then(Arc::get_mut) {
                 // With no outstanding replies, coalesce failures as before,
                 // or reuse the empty slot if its previous error was claimed.
@@ -810,7 +766,6 @@ async fn flush(
                 // Keep that reply's slot intact and publish a new one.
                 *insert_error = Some(Arc::new(Mutex::new(Some(error))));
             }
-            None
         }
     }
 }

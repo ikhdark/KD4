@@ -191,6 +191,16 @@ async fn run_cell<H: CellHost>(
             FinalizationStep::CallbacksDrained(completion)
         })
     };
+    let cancel_callbacks = async |notifications: &mut JoinSet<()>, tools: &mut JoinSet<()>| {
+        finish_callbacks(
+            &notification_cancellation_token,
+            &tool_cancellation,
+            notifications,
+            tools,
+            CallbackCompletion::Cancel,
+            task_failure_handler.as_ref(),
+        ).await;
+    };
     loop {
         // Observation floods cannot keep an already-ready runtime event below
         // the biased command branch indefinitely. An idle runtime still lets
@@ -214,20 +224,11 @@ async fn run_cell<H: CellHost>(
                 begin_termination(&runtime_terminate_handle, &tool_cancellation);
                 notification_cancellation_token.cancel();
                 if runtime_closed && finalization.is_none() {
-                    finish_callbacks(
-                        &notification_cancellation_token,
-                        &tool_cancellation,
-                        &mut notification_tasks,
-                        &mut tool_tasks,
-                        CallbackCompletion::Cancel,
-                        task_failure_handler.as_ref(),
-                    ).await;
+                    cancel_callbacks(&mut notification_tasks, &mut tool_tasks).await;
                     finish_termination(
                         &cell_state,
                         observer.take().map(|observer| observer.response_tx),
-                        CellEvent::Terminated {
-                            content_items: std::mem::take(&mut content_items),
-                        },
+                        std::mem::take(&mut content_items),
                     );
                     break;
                 }
@@ -269,9 +270,7 @@ async fn run_cell<H: CellHost>(
                             finish_termination(
                                 &cell_state,
                                 observer.take().map(|observer| observer.response_tx),
-                                CellEvent::Terminated {
-                                    content_items: std::mem::take(&mut content_items),
-                                },
+                                std::mem::take(&mut content_items),
                             );
                             break;
                         }
@@ -320,9 +319,7 @@ async fn run_cell<H: CellHost>(
                                 finish_termination(
                                     &cell_state,
                                     response_tx,
-                                    CellEvent::Terminated {
-                                        content_items: rejected_completion_content(rejected),
-                                    },
+                                    rejected_completion_content(rejected),
                                 );
                                 break;
                             }
@@ -402,20 +399,11 @@ async fn run_cell<H: CellHost>(
                 let Some(event) = maybe_event else {
                     runtime_closed = true;
                     if termination || cancellation_token.is_cancelled() {
-                        finish_callbacks(
-                            &notification_cancellation_token,
-                            &tool_cancellation,
-                            &mut notification_tasks,
-                            &mut tool_tasks,
-                            CallbackCompletion::Cancel,
-                            task_failure_handler.as_ref(),
-                        ).await;
+                        cancel_callbacks(&mut notification_tasks, &mut tool_tasks).await;
                         finish_termination(
                             &cell_state,
                             observer.take().map(|observer| observer.response_tx),
-                            CellEvent::Terminated {
-                                content_items: std::mem::take(&mut content_items),
-                            },
+                            std::mem::take(&mut content_items),
                         );
                         break;
                     }
@@ -553,15 +541,7 @@ async fn run_cell<H: CellHost>(
     cell_state.tombstone();
     drop(command_rx.take());
     begin_termination(&runtime_terminate_handle, &tool_cancellation);
-    finish_callbacks(
-        &notification_cancellation_token,
-        &tool_cancellation,
-        &mut notification_tasks,
-        &mut tool_tasks,
-        CallbackCompletion::Cancel,
-        task_failure_handler.as_ref(),
-    )
-    .await;
+    cancel_callbacks(&mut notification_tasks, &mut tool_tasks).await;
     let finalized = host.closed(&cell_state).await;
     cell_state.finalize_termination_receipt(finalized);
     cell_state.mark_closed();
@@ -619,9 +599,9 @@ fn rejected_completion_content(event: Option<CellEvent>) -> Vec<OutputItem> {
 fn finish_termination(
     cell_state: &CellState,
     observer_tx: Option<ObservationSender>,
-    event: CellEvent,
+    content_items: Vec<OutputItem>,
 ) {
-    if let Some(event) = cell_state.finish_termination(event)
+    if let Some(event) = cell_state.finish_termination(CellEvent::Terminated { content_items })
         && let Some(observer_tx) = observer_tx
     {
         let _ = observer_tx.send(Ok(event));

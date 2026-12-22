@@ -21,12 +21,13 @@ use crate::StoreResult;
 use crate::normalize_repo_scopes;
 use crate::scope::repository_identity;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AssignmentKind {
-    ReadOnly,
-    ScopedWrite,
-    Review,
+task_wire_enum! {
+    #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+    pub enum AssignmentKind {
+        ReadOnly => "read_only",
+        ScopedWrite => "scoped_write",
+        Review => "review",
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

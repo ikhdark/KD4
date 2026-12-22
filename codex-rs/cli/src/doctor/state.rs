@@ -9,6 +9,7 @@ use codex_core::config::find_codex_home;
 use codex_install_context::InstallContext;
 use codex_install_context::InstallMethod;
 
+use super::CheckHighlight;
 use super::CheckStatus;
 use super::DoctorCheck;
 
@@ -27,14 +28,15 @@ pub(super) async fn state_check(config: &Config) -> DoctorCheck {
         }
     }
     let mut corrupt_remedies = Vec::new();
-    for db in codex_state::runtime_db_paths(&config.sqlite_home) {
-        if sqlite_integrity_detail(&mut details, &mut failures, db.label, &db.path).await {
+    let databases = codex_state::runtime_db_paths(&config.sqlite_home);
+    let mut databases_healthy = !databases.is_empty();
+    for db in databases {
+        let integrity = sqlite_integrity_detail(&mut details, &mut failures, db.label, &db.path).await;
+        databases_healthy &= integrity == DbIntegrity::Healthy;
+        if integrity == DbIntegrity::Corrupt {
             let recovery = match db.label {
                 "state DB" => {
                     "Restart can reconstruct some rollout metadata, but reconstruction may be incomplete and does not restore unrelated database contents."
-                }
-                "goals DB" => {
-                    "Restart can create a fresh goals database, but saved goals are not guaranteed to be restored; completed state backfill does not restore them. Verify or explicitly restore required goals."
                 }
                 _ => {
                     "Restart can create a fresh database, but historical logs are not reconstructed. Restore required history from a verified backup."
@@ -70,6 +72,9 @@ pub(super) async fn state_check(config: &Config) -> DoctorCheck {
         .any(|detail| codex_state::sqlite_error_detail_is_lock(detail));
     details.extend(failures);
     let mut check = DoctorCheck::new("state.paths", "state", status, summary).details(details);
+    if status == CheckStatus::Ok && databases_healthy {
+        check.highlight = Some(CheckHighlight::DatabasesHealthy);
+    }
     if !corrupt_remedies.is_empty() {
         check = check.remediation(corrupt_remedies.join(" "));
     } else if locked {
@@ -83,12 +88,19 @@ pub(super) async fn state_check(config: &Config) -> DoctorCheck {
     check
 }
 
+#[derive(PartialEq, Eq)]
+enum DbIntegrity {
+    Healthy,
+    Corrupt,
+    Unverified,
+}
+
 async fn sqlite_integrity_detail(
     details: &mut Vec<String>,
     failures: &mut Vec<String>,
     label: &str,
     path: &Path,
-) -> bool {
+) -> DbIntegrity {
     details.push(format!("{label}: {}", path.display()));
     match tokio::fs::metadata(path).await {
         Ok(metadata) if metadata.is_file() => {}
@@ -97,32 +109,32 @@ async fn sqlite_integrity_detail(
                 "{label} integrity: {} is not a regular database file",
                 path.display()
             ));
-            return false;
+            return DbIntegrity::Unverified;
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             details.push(format!("{label} integrity: skipped (missing)"));
-            return false;
+            return DbIntegrity::Unverified;
         }
         Err(err) => {
             failures.push(format!("{label} integrity: {} ({err})", path.display()));
-            return false;
+            return DbIntegrity::Unverified;
         }
     }
     match codex_state::sqlite_integrity_check(path).await {
         Ok(rows) if !rows.is_empty() && rows.iter().all(|row| row == "ok") => {
             details.push(format!("{label} integrity: ok"));
-            false
+            DbIntegrity::Healthy
         }
         Ok(rows) => {
             failures.push(format!("{label} integrity: {}", rows.join("; ")));
-            true
+            DbIntegrity::Corrupt
         }
         Err(err) => {
             let detail = err.to_string();
             let corrupt = !codex_state::sqlite_error_detail_is_lock(&detail)
                 && codex_state::sqlite_error_detail_is_corruption(&detail);
             failures.push(format!("{label} integrity: {detail}"));
-            corrupt
+            if corrupt { DbIntegrity::Corrupt } else { DbIntegrity::Unverified }
         }
     }
 }

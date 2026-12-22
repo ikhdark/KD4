@@ -10,39 +10,46 @@ use codex_protocol::items::TurnItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
+use codex_protocol::protocol::TurnAbortReason;
 use std::collections::HashMap;
 
 #[derive(Default)]
 pub(crate) struct PriorUserTurnTracker {
-    explicit_turn: ExplicitTurn,
-    rollback_turn_positions: Vec<usize>,
-    user_turn_positions: Vec<usize>,
+    turn: InstructionTurnTracker,
+    // Preserve the cut at the first record even if only its partner has a turn ID.
+    implicit_turn_owners: HashMap<usize, usize>,
 }
 
 impl PriorUserTurnTracker {
+    fn from_rollout(items: &[RolloutItem]) -> Self {
+        let mut tracker = Self::default();
+        for (idx, item) in items.iter().enumerate() {
+            tracker.observe(items, idx, item);
+        }
+        tracker
+    }
+
     pub(crate) fn observe(&mut self, items: &[RolloutItem], idx: usize, item: &RolloutItem) {
-        self.explicit_turn.observe(items, idx, item);
-        if let Some(start) = self.explicit_turn.instruction_start(items, idx, item) {
-            push_instruction_start(&mut self.rollback_turn_positions, start);
+        if let Some(start) = self.turn.observe(items, idx, item)
+            && self.turn.start.is_none()
+            && start != idx
+        {
+            // The mailbox metadata precedes the committed AgentMessage.
+            self.implicit_turn_owners.insert(start, idx);
         }
-        if self.explicit_turn.user_projection_anchor == Some(idx) {
-            self.user_turn_positions.push(idx);
-        }
-        if let RolloutItem::EventMsg(EventMsg::ThreadRolledBack(rollback)) = item {
-            let num_turns = usize::try_from(rollback.num_turns).unwrap_or(usize::MAX);
-            if let Some(rollback_start_idx) = apply_rollback_to_instruction_turn_positions(
-                &mut self.rollback_turn_positions,
-                num_turns,
-            ) {
-                self.user_turn_positions
-                    .retain(|position| *position < rollback_start_idx);
-            }
+        if let Some(anchor) = self.turn.user_projection_anchor
+            && anchor != idx
+            && self.turn.start.is_none()
+            && matches!(&items[anchor], RolloutItem::ResponseItem(raw) if raw.turn_id().is_none())
+            && matches!(item, RolloutItem::EventMsg(EventMsg::ItemCompleted(_)))
+        {
+            self.implicit_turn_owners.insert(anchor, idx);
         }
     }
 
     pub(crate) fn has_prior_user_turns(&self) -> bool {
         // Mail counts for first-turn behavior, but never as a user fork boundary.
-        !self.rollback_turn_positions.is_empty()
+        !self.turn.rollback_turn_positions.is_empty()
     }
 }
 
@@ -69,18 +76,36 @@ fn is_mail_instruction(item: &RolloutItem) -> bool {
 /// including inter-agent instructions, so we track those boundaries separately from the real
 /// user-message positions returned by this function.
 pub(crate) fn user_message_positions_in_rollout(items: &[RolloutItem]) -> Vec<usize> {
-    let mut tracker = PriorUserTurnTracker::default();
-    for (idx, item) in items.iter().enumerate() {
-        tracker.observe(items, idx, item);
+    PriorUserTurnTracker::from_rollout(items).turn.user_turn_positions
+}
+
+/// Use the surviving instruction ledger, not the visible user-message projection.
+/// A gap can hide an intervening turn or rollback, so never attest a target across it.
+pub(crate) fn rollback_target_turn_id(items: &[RolloutItem], num_turns: u32) -> Option<&str> {
+    if items.iter().flat_map(notices).next().is_some() {
+        return None;
     }
-    tracker.user_turn_positions
+    let tracker = PriorUserTurnTracker::from_rollout(items);
+    let positions = &tracker.turn.rollback_turn_positions;
+    let index = positions.len().checked_sub(usize::try_from(num_turns).ok()?)?;
+    let start = *positions.get(index)?;
+    let owner = tracker.implicit_turn_owners.get(&start).copied().unwrap_or(start);
+    match items.get(owner)? {
+        RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => Some(&event.turn_id),
+        RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => Some(&event.turn_id),
+        RolloutItem::ResponseItem(item) => item.turn_id(),
+        _ => None,
+    }
 }
 
 #[derive(Default)]
-struct ExplicitTurn {
+pub(crate) struct InstructionTurnTracker {
     start: Option<usize>,
     pending_user_projections: HashMap<String, usize>,
     user_projection_anchor: Option<usize>,
+    rollback_turn_positions: Vec<usize>,
+    user_turn_positions: Vec<usize>,
+    removed_input_at: HashMap<String, usize>,
 }
 
 /// The two records share an ID only for actual accepted input. Context and hook
@@ -102,8 +127,29 @@ fn accepted_user_projection(item: &RolloutItem) -> Option<(&str, bool)> {
     }
 }
 
-impl ExplicitTurn {
-    fn observe(&mut self, items: &[RolloutItem], idx: usize, item: &RolloutItem) {
+impl InstructionTurnTracker {
+    pub(crate) fn is_late_projection(&self, idx: usize, item: &RolloutItem) -> bool {
+        !self.removed_input_at.is_empty()
+            && accepted_user_projection(item)
+                .and_then(|(id, _)| self.removed_input_at.get(id))
+                .is_some_and(|&rollback| idx > rollback)
+    }
+
+    /// A recovered model record can follow another instruction's rollback.
+    /// Its own accepted input, not the nearest reverse segment, owns it.
+    pub(crate) fn is_retained_user_record(&self, item: &RolloutItem) -> bool {
+        accepted_user_projection(item)
+            .is_some_and(|(id, raw)| raw && !self.removed_input_at.contains_key(id))
+    }
+
+    /// Return the owning start for each instruction, even without a lifecycle
+    /// or a completed item. Steering can report the same explicit start again.
+    pub(crate) fn observe(
+        &mut self,
+        items: &[RolloutItem],
+        idx: usize,
+        item: &RolloutItem,
+    ) -> Option<usize> {
         self.user_projection_anchor = None;
         let active_id = self.start.and_then(|start| match &items[start] {
             RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => Some(event.turn_id.as_str()),
@@ -124,15 +170,42 @@ impl ExplicitTurn {
                 if event.turn_id.as_deref().is_none_or(|id| active_id == Some(id)) =>
             {
                 self.start = None;
-                self.pending_user_projections.clear();
+                // Startup closes a lost turn before backfilling its recorded
+                // inputs. Keep their IDs paired without reopening the turn.
+                if event.reason != TurnAbortReason::ProcessLost {
+                    self.pending_user_projections.clear();
+                }
             }
             RolloutItem::EventMsg(EventMsg::ThreadRolledBack(event)) if event.num_turns > 0 => {
                 self.start = None;
-                self.pending_user_projections.clear();
+                let num_turns = usize::try_from(event.num_turns).unwrap_or(usize::MAX);
+                if let Some(cut) = apply_rollback_to_instruction_turn_positions(
+                    &mut self.rollback_turn_positions,
+                    num_turns,
+                ) {
+                    // Only the removed suffix loses its pending pairs. A
+                    // surviving input can still be completed after this cut.
+                    let first = self.user_turn_positions.partition_point(|&idx| idx < cut);
+                    for position in self.user_turn_positions.drain(first..) {
+                        if let Some((id, _)) = accepted_user_projection(&items[position]) {
+                            self.pending_user_projections.remove(id);
+                            self.removed_input_at.entry(id.to_owned()).or_insert(idx);
+                        }
+                    }
+                }
+            }
+            // A late completion cannot make a different active turn eligible.
+            RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
+                if active_id.is_some_and(|id| id != event.turn_id.as_str()) =>
+            {
+                return None;
             }
             _ => {}
         }
-        if let Some((id, is_model_record)) = accepted_user_projection(item) {
+        let start = if let Some((id, is_model_record)) = accepted_user_projection(item) {
+            if self.removed_input_at.contains_key(id) {
+                return None;
+            }
             // Ingestion normally writes the model record first. Recovery can
             // checkpoint the visible user item first, so pair in either order.
             let prior = self.pending_user_projections.get(id).copied();
@@ -149,18 +222,22 @@ impl ExplicitTurn {
                     self.pending_user_projections.insert(id.to_owned(), idx);
                 }
             }
-        }
-    }
-
-    fn instruction_start(&self, items: &[RolloutItem], idx: usize, item: &RolloutItem) -> Option<usize> {
-        if let Some(anchor) = self.user_projection_anchor {
-            return (anchor == idx).then_some(self.start.unwrap_or(anchor));
-        }
-        is_mail_instruction(item).then_some(self.start.unwrap_or_else(|| {
-            idx.checked_sub(1)
-                .filter(|previous| matches!(items[*previous], RolloutItem::InterAgentCommunicationMetadata { .. }))
-                .unwrap_or(idx)
-        }))
+            if prior.is_some() {
+                return None;
+            }
+            self.user_turn_positions.push(idx);
+            self.start.unwrap_or(idx)
+        } else if is_mail_instruction(item) {
+            self.start.unwrap_or_else(|| {
+                idx.checked_sub(1)
+                    .filter(|previous| matches!(items[*previous], RolloutItem::InterAgentCommunicationMetadata { .. }))
+                    .unwrap_or(idx)
+            })
+        } else {
+            return None;
+        };
+        push_instruction_start(&mut self.rollback_turn_positions, start);
+        Some(start)
     }
 }
 
@@ -183,6 +260,15 @@ fn apply_rollback_to_instruction_turn_positions(
     Some(rollback_start_idx)
 }
 
+fn notices(item: &RolloutItem) -> impl Iterator<Item = &ResponseItem> {
+    let messages = match item {
+        RolloutItem::ResponseItem(item) => std::slice::from_ref(item),
+        RolloutItem::Compacted(item) => item.replacement_history.as_slice(),
+        _ => &[],
+    };
+    messages.iter().filter(|item| codex_rollout::is_rollout_reconstruction_notice(item))
+}
+
 /// A crop cannot prove the source complete: the loader may have skipped records
 /// anywhere in it. Carry only its authenticated diagnostic, never excluded turns.
 pub(crate) fn carry_source_integrity_notice(
@@ -191,14 +277,6 @@ pub(crate) fn carry_source_integrity_notice(
 ) -> Vec<RolloutItem> {
     if retained.is_empty() {
         return retained;
-    }
-    fn notices(item: &RolloutItem) -> impl Iterator<Item = &ResponseItem> {
-        let messages = match item {
-            RolloutItem::ResponseItem(item) => std::slice::from_ref(item),
-            RolloutItem::Compacted(item) => item.replacement_history.as_slice(),
-            _ => &[],
-        };
-        messages.iter().filter(|item| codex_rollout::is_rollout_reconstruction_notice(item))
     }
     let mut seen = std::collections::HashSet::new();
     for notice in retained.iter().flat_map(notices) {

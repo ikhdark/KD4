@@ -12,16 +12,21 @@ function installStructuredReads({fail, integer, capability, nativeIsArray, array
       const { artifact_id, canonical_sha256, canonical_bytes } = initial;
       const evidence = { initial, pages: [], rows: [], errors: [], rows_scanned: 0,
         malformed_rows: 0, rows_exhausted: false, diagnosis_complete: false };
-      const reject = message => fail("read_structured_rows: " + message, evidence);
       let page = initial;
+      const reject = message => {
+        // Aggregation streams successful pages, but the rejected cursor and
+        // its native receipt must survive without replaying earlier rows.
+        if (consume && page !== initial && !evidence.cause) arrayPush(evidence.pages, page);
+        fail("read_structured_rows: " + message, evidence);
+      };
       let pageCount = 1;
       let start;
       let request;
       for (;;) {
         const part = page.results?.[0];
         const { selector: echoed, value, continuation } = part ?? {};
-        if (page.complete !== true || page.results?.length !== 1 || part?.status !== "ok" ||
-            part.complete !== true || echoed?.kind !== "structured" ||
+        if (page.complete !== true || page.results?.length !== 1 || part == null ||
+            !selectorComplete(part) || echoed?.kind !== "structured" ||
             !Number.isSafeInteger(echoed.start_row) || echoed.start_row < 1 ||
             (start !== undefined && start !== echoed.start_row) ||
             value?.coverage_complete !== true || !nativeIsArray(value.rows) ||
@@ -30,7 +35,7 @@ function installStructuredReads({fail, integer, capability, nativeIsArray, array
             !Number.isSafeInteger(value.malformed_rows) || value.malformed_rows < value.errors.length ||
             value.rows.length + value.malformed_rows > value.rows_scanned ||
             !Number.isSafeInteger(evidence.rows_scanned + value.rows_scanned))
-          reject("incomplete structured page");
+          reject(fileReadFailure(page, "incomplete structured page"));
         request ??= echoed;
         evidence.rows_scanned += value.rows_scanned;
         evidence.malformed_rows += value.malformed_rows;
@@ -53,7 +58,7 @@ function installStructuredReads({fail, integer, capability, nativeIsArray, array
             !Number.isSafeInteger(start) || start <= echoed.start_row ||
             start !== echoed.start_row + value.rows_scanned ||
             (request.end_row != null && start > request.end_row))
-          reject("missing or non-advancing structured continuation");
+          reject(fileReadFailure(page, "missing or non-advancing structured continuation"));
         if (initial.retained_artifact_complete !== true || typeof artifact_id !== "string" ||
             !artifact_id || typeof canonical_sha256 !== "string" ||
             !/^[a-f0-9]{64}$/.test(canonical_sha256) || !Number.isSafeInteger(canonical_bytes) ||
@@ -71,9 +76,11 @@ function installStructuredReads({fail, integer, capability, nativeIsArray, array
         ++pageCount;
         if (!consume) arrayPush(evidence.pages, page);
         if (!sameSnapshotPage(page, artifact_id, canonical_sha256, canonical_bytes) ||
-            page.historical_authenticity !== "authenticated" ||
-            page.retained_artifact_complete !== true || page.delivered_selection_complete !== true)
-          reject("retained page identity or coverage changed");
+            page.historical_authenticity !== Authenticity.Authenticated ||
+            page.retained_artifact_complete !== true)
+          reject("retained page identity or retention changed");
+        if (page.delivered_selection_complete !== true)
+          reject(fileReadFailure(page, "incomplete retained structured page"));
       }
     };
   Object.defineProperty(globalThis, "read_structured_rows", {

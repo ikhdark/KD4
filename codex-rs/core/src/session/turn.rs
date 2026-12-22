@@ -36,8 +36,6 @@ use input::finish_stopped_session_start;
 use input::inspect_inputs;
 use input::record_inspected_inputs;
 use input::track_turn_resolved_config_analytics;
-use request_context::ContextNoticeUpdate;
-use request_context::context_notice_item_if_changed;
 use request_context::no_prose_authorized;
 use request_context::record_developer_steering;
 use request_context::record_sampling_notices;
@@ -131,6 +129,7 @@ use crate::session::turn_execution::SamplingConvergenceDecision;
 use crate::session::turn_execution::SamplingRequestBaselines;
 use crate::session::turn_execution::SamplingRequestSettledState;
 use crate::session::turn_execution::TurnExecutionControl;
+use crate::session::turn_execution::WaitOwnerAdapter;
 use crate::stream_events_utils::FinalizedAssistantOutput;
 use crate::tasks::TurnTaskResult;
 use crate::tool_history::ModelGenerationId;
@@ -198,14 +197,7 @@ pub(crate) fn run_turn<'a>(
             let err = CodexErr::Fatal(format!(
                 "Failed to prepare the agent's follow-up task: {error}"
             ));
-            sess.track_turn_codex_error(turn_context.as_ref(), &err);
-            sess.emit_turn_error_lifecycle(turn_context.as_ref(), err.to_codex_protocol_error())
-                .await;
-            sess.send_event(
-                turn_context.as_ref(),
-                EventMsg::Error(err.to_error_event(/*message_prefix*/ None)),
-            )
-            .await;
+            sess.report_turn_codex_error(&turn_context, &err).await;
             return Err(err);
         }
         let mut seen_stop_repairs = Vec::new();
@@ -293,7 +285,6 @@ pub(crate) fn run_turn<'a>(
             .turn_timing_state
             .begin_local_phase(TurnLocalPhase::Planning);
         let mut planning_iterations = 0;
-        let mut completed_mcp_effect = None;
         let mut completed_model_transition = None;
         let pending_turn_plan_result = loop {
             let mut pending_turn_plan = match Box::pin(stabilize_pending_turn_plan(
@@ -302,7 +293,6 @@ pub(crate) fn run_turn<'a>(
                 &input,
                 &mut client_session,
                 &mut planning_iterations,
-                &mut completed_mcp_effect,
                 &mut completed_model_transition,
                 &cancellation_token,
             ))
@@ -360,10 +350,8 @@ pub(crate) fn run_turn<'a>(
             first_router,
             mut pending_soft_limit_waiver,
             injection_items,
-            skill_plan,
             ..
         } = pending_turn_plan;
-        let selected_skill_invocations = skill_plan.invocations;
 
         // Pending-turn planning is stable and compare-and-commit has atomically
         // begun persistence under the session-state owner.
@@ -458,7 +446,6 @@ pub(crate) fn run_turn<'a>(
                 && Box::pin(crate::compact::inline::compact_at_boundary(
                     &sess,
                     &turn_context,
-                    &selected_skill_invocations,
                     &mut client_session,
                     &cancellation_token,
                 ))
@@ -793,6 +780,12 @@ pub(crate) fn run_turn<'a>(
                             turn_diff_tracker.lock().await.settle_edit_audit(true);
                         }
                     }
+                    // Sweep only after ordered receipt custody and late collection.
+                    // This also covers a yielded cell without a subsequent tool relay.
+                    let notices = crate::tools::source_changes::reconcile(&sess, &step_context).await;
+                    if !notices.is_empty() {
+                        sess.record_conversation_items(&turn_context, &notices).await?;
+                    }
                     let history_snapshot_guard = turn_context
                         .turn_timing_state
                         .begin_local_phase(TurnLocalPhase::HistorySnapshot);
@@ -827,7 +820,6 @@ pub(crate) fn run_turn<'a>(
                     &responses_metadata,
                     &mut world_state,
                     sampling_request_input,
-                    &selected_skill_invocations,
                     &mut first_router,
                     &base_instructions,
                     &mut preparation_timing_guard,
@@ -1065,7 +1057,7 @@ pub(crate) fn run_turn<'a>(
                             Some(&terminal),
                         );
                         if let Some(disposition) = assessment.task_disposition.as_mut() {
-                            disposition.terminal_action = "blocked_missing_prerequisite".into();
+                            crate::task_disposition::TaskSettlement::MissingPrerequisite.apply(disposition);
                             disposition.evidence_refs.push(blocked.read_evidence_ref());
                         }
                         return Ok(TurnTaskResult {
@@ -1238,10 +1230,10 @@ pub(crate) fn run_turn<'a>(
                     if token_status.is_none() && (needs_follow_up || tracing::enabled!(tracing::Level::TRACE)) {
                         token_status = Some(context_status().await);
                     }
-                    let cache_forecast = if needs_follow_up {
-                        client_session.cache_forecast()
+                    let cache_warm = if needs_follow_up {
+                        client_session.cache_warmth()
                     } else {
-                        "unknown"
+                        None
                     };
                     if needs_follow_up
                         && !next_request_is_tool_free
@@ -1250,7 +1242,7 @@ pub(crate) fn run_turn<'a>(
                             sess.as_ref(),
                             turn_context.as_ref(),
                             client_session.effective_history().map(Arc::as_ref),
-                            cache_forecast == "cold",
+                            cache_warm == Some(false),
                             request_signals.cell_output_starved(),
                             &cancellation_token,
                         )
@@ -1322,11 +1314,8 @@ pub(crate) fn run_turn<'a>(
                                     && !logical_generation_budget.has_regular_generation_capacity())
                                 // Recheck after tool waits. Unknown and replay retain
                                 // the receipt heuristic, never waive physical pressure.
-                                || (match cache_forecast {
-                                    "warm" => true,
-                                    "cold" => false,
-                                    _ => generation_cache_warm,
-                                } && !token_status.full_context_window_limit_reached),
+                                || (cache_warm.unwrap_or(generation_cache_warm)
+                                    && !token_status.full_context_window_limit_reached),
                             token_status.active_context_tokens,
                             turn_context.model_context_window(),
                         ));
@@ -1353,7 +1342,6 @@ pub(crate) fn run_turn<'a>(
                         let relief = match run_auto_compact(
                             &sess,
                             Arc::clone(&step_context),
-                            &selected_skill_invocations,
                             &mut client_session,
                             Some(Arc::clone(&world_state)),
                             CompactionReason::ContextLimit,
@@ -1378,20 +1366,9 @@ pub(crate) fn run_turn<'a>(
                                 if matches!(err, CodexErr::TurnAborted) {
                                     return Err(err);
                                 }
-                                let error = err.to_codex_protocol_error();
                                 // `run_auto_compact` reports no failure itself; this
                                 // boundary owns the turn's single terminal error.
-                                sess.track_turn_codex_error(turn_context.as_ref(), &err);
-                                sess.emit_turn_error_lifecycle(
-                                    turn_context.as_ref(),
-                                    error.clone(),
-                                )
-                                .await;
-                                sess.send_event(
-                                    &turn_context,
-                                    EventMsg::Error(err.to_error_event(/*message_prefix*/ None)),
-                                )
-                                .await;
+                                sess.report_turn_codex_error(&turn_context, &err).await;
                                 last_agent_message =
                                     sampling_request_last_agent_message.or(last_agent_message);
                                 defer_pending_input |= has_pending_input;
@@ -1624,6 +1601,7 @@ pub(crate) fn run_turn<'a>(
                             &turn_diff_tracker,
                             completion_mutation_revision,
                             hook_may_have_changed_state,
+                            candidate.as_ref().and_then(|_| step_context.environments.primary()),
                             &cancellation_token,
                         )).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?);
                         if let Some(hook_prompt_message) =
@@ -1812,7 +1790,8 @@ pub(crate) fn run_turn<'a>(
                                     && !plan.validation_receipts.is_empty()
                             })
                             || candidate.as_ref().is_some_and(|result| {
-                                matches!(result.adapter.as_str(), "artifact_handoff" | "agent_receipt")
+                                result.adapter == WaitOwnerAdapter::ArtifactHandoff.as_str()
+                                    || result.adapter == WaitOwnerAdapter::AgentReceipt.as_str()
                             })
                         {
                             reconciled_final_epoch = Some(step_context.user_intent_epoch);
@@ -1916,7 +1895,6 @@ pub(crate) fn run_turn<'a>(
                     let relief = match run_auto_compact(
                         &sess,
                         Arc::clone(&step_context),
-                        &selected_skill_invocations,
                         &mut client_session,
                         Some(Arc::clone(&world_state)),
                         CompactionReason::ContextLimit,
@@ -1939,17 +1917,7 @@ pub(crate) fn run_turn<'a>(
                             if matches!(err, CodexErr::TurnAborted) {
                                 return Err(err);
                             }
-                            sess.track_turn_codex_error(turn_context.as_ref(), &err);
-                            sess.emit_turn_error_lifecycle(
-                                turn_context.as_ref(),
-                                err.to_codex_protocol_error(),
-                            )
-                            .await;
-                            sess.send_event(
-                                &turn_context,
-                                EventMsg::Error(err.to_error_event(None)),
-                            )
-                            .await;
+                            sess.report_turn_codex_error(&turn_context, &err).await;
                             break;
                         }
                     };
@@ -2003,12 +1971,7 @@ pub(crate) fn run_turn<'a>(
                 }
                 Err(e) => {
                     info!("Turn error: {e:#}");
-                    let error = e.to_codex_protocol_error();
-                    sess.track_turn_codex_error(turn_context.as_ref(), &e);
-                    sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone())
-                        .await;
-                    let event = EventMsg::Error(e.to_error_event(/*message_prefix*/ None));
-                    sess.send_event(&turn_context, event).await;
+                    sess.report_turn_codex_error(&turn_context, &e).await;
                     // let the user continue the conversation
                     break;
                 }

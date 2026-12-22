@@ -76,6 +76,20 @@ impl ThreadQueueRequestProcessor {
         )
         .await;
     }
+
+    // Capabilities are local, not durable queue mutations. Invalidate even
+    // at the same revision when an origin unsubscribes or disconnects.
+    pub(super) fn origins_changed(&self, ids: Vec<ThreadId>) {
+        if ids.is_empty() {
+            return;
+        }
+        let processor = self.clone();
+        self.background_tasks.spawn(async move {
+            for id in ids {
+                notify_subscribers(&processor.thread_state_manager, &processor.outgoing, id, None).await;
+            }
+        });
+    }
 }
 
 #[expect(
@@ -93,6 +107,16 @@ async fn publish_queue_change(
     if revision <= *published_revision {
         return;
     }
+    notify_subscribers(thread_state_manager, outgoing, id, Some(revision)).await;
+    *published_revision = revision;
+}
+
+async fn notify_subscribers(
+    thread_state_manager: &ThreadStateManager,
+    outgoing: &OutgoingMessageSender,
+    id: ThreadId,
+    revision: Option<u64>,
+) {
     let connections = thread_state_manager.subscribed_connection_ids(id).await;
     // Recovery publication outlives its RPC and may run after the last
     // subscriber disconnects. An empty target list means broadcast to outgoing.
@@ -102,10 +126,9 @@ async fn publish_queue_change(
                 &connections,
                 ServerNotification::ThreadQueueChanged(ThreadQueueChangedNotification {
                     thread_id: id.to_string(),
-                    revision: Some(revision),
+                    revision,
                 }),
             )
             .await;
     }
-    *published_revision = revision;
 }

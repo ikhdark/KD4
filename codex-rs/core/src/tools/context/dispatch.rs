@@ -91,6 +91,63 @@ enum ToolDispatchPhase {
     AccountingUnconfirmed = 5,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DispatchTerminal {
+    Completed,
+    AccountingUnconfirmed,
+    AbortedBeforeAdmission,
+    AbortedAfterAdmission,
+    RejectedBeforeDispatch,
+}
+
+impl DispatchTerminal {
+    fn is_aborted(self) -> bool {
+        matches!(self, Self::AbortedBeforeAdmission | Self::AbortedAfterAdmission)
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DispatchObservation {
+    Queued,
+    Admitted,
+    Running,
+    Terminal(DispatchTerminal),
+    Unknown,
+}
+
+impl DispatchObservation {
+    const TERMINAL: &'static str = "terminal";
+
+    fn from_bits(bits: u8) -> Self {
+        match bits & !HANDLER_STARTED {
+            value if value == ToolDispatchPhase::WaitingForAdmission as u8 => Self::Queued,
+            value if value == ToolDispatchPhase::Admitted as u8 => {
+                if bits & HANDLER_STARTED != 0 { Self::Running } else { Self::Admitted }
+            }
+            value if value == ToolDispatchPhase::Completed as u8 => Self::Terminal(DispatchTerminal::Completed),
+            value if value == ToolDispatchPhase::AccountingUnconfirmed as u8 =>
+                Self::Terminal(DispatchTerminal::AccountingUnconfirmed),
+            value if value == ToolDispatchPhase::AbortedBeforeAdmission as u8 =>
+                Self::Terminal(DispatchTerminal::AbortedBeforeAdmission),
+            value if value == ToolDispatchPhase::AbortedAfterAdmission as u8 =>
+                Self::Terminal(DispatchTerminal::AbortedAfterAdmission),
+            _ => Self::Unknown,
+        }
+    }
+
+    fn receipt(self, handler_started: bool) -> JsonValue {
+        let (state, terminal_outcome) = match self {
+            Self::Queued => ("queued", None),
+            Self::Admitted => ("admitted", None),
+            Self::Running => ("running", None),
+            Self::Terminal(outcome) => (Self::TERMINAL, Some(outcome)),
+            Self::Unknown => ("unknown", None),
+        };
+        serde_json::json!({ "state": state, "terminal_outcome": terminal_outcome, "handler_started": handler_started })
+    }
+}
+
 // Keep handler entry and abort in the same compare-exchange domain.
 const HANDLER_STARTED: u8 = 1 << 7;
 
@@ -253,42 +310,38 @@ impl ToolDispatchState {
 
     /// Observe the cancellation owner, not elapsed time or a caller's intent.
     pub(crate) fn execution_observation(&self) -> JsonValue {
-        let phase = self.state.load(Ordering::Acquire);
-        let handler_started = phase & HANDLER_STARTED != 0;
-        let (state, terminal_outcome) = match phase & !HANDLER_STARTED {
-            value if value == ToolDispatchPhase::WaitingForAdmission as u8 => ("queued", None),
-            value if value == ToolDispatchPhase::Admitted as u8 =>
-                (if handler_started { "running" } else { "admitted" }, None),
-            value if value == ToolDispatchPhase::Completed as u8 => ("terminal", Some("completed")),
-            value if value == ToolDispatchPhase::AccountingUnconfirmed as u8 =>
-                ("terminal", Some("accounting_unconfirmed")),
-            value if value == ToolDispatchPhase::AbortedBeforeAdmission as u8 =>
-                ("terminal", Some("aborted_before_admission")),
-            value if value == ToolDispatchPhase::AbortedAfterAdmission as u8 =>
-                ("terminal", Some("aborted_after_admission")),
-            _ => ("unknown", None),
-        };
-        serde_json::json!({
-            "state": state, "terminal_outcome": terminal_outcome,
-            "handler_started": handler_started,
-        })
+        let bits = self.state.load(Ordering::Acquire);
+        DispatchObservation::from_bits(bits).receipt(bits & HANDLER_STARTED != 0)
+    }
+
+    /// A packet closed while still queued was rejected by the packet owner,
+    /// not admitted by dispatch. Publish both facts from the same snapshot.
+    pub(crate) fn completed_packet_observation(&self) -> (JsonValue, bool) {
+        let bits = self.state.load(Ordering::Acquire);
+        let observation = DispatchObservation::from_bits(bits);
+        if observation == DispatchObservation::Queued {
+            let rejected = DispatchObservation::Terminal(DispatchTerminal::RejectedBeforeDispatch);
+            return (rejected.receipt(false), false);
+        }
+        let completed = observation == DispatchObservation::Terminal(DispatchTerminal::Completed);
+        (observation.receipt(bits & HANDLER_STARTED != 0), completed)
+    }
+
+    pub(crate) fn observation_is_aborted(execution: &JsonValue) -> bool {
+        use serde::Deserialize;
+        execution["state"] == DispatchObservation::TERMINAL
+            && execution.get("terminal_outcome")
+                .filter(|tag| tag.is_string())
+                .and_then(|tag| DispatchTerminal::deserialize(tag).ok())
+                .is_some_and(DispatchTerminal::is_aborted)
     }
 
     pub(crate) fn is_terminal(&self) -> bool {
-        matches!(
-            self.state.load(Ordering::Acquire) & !HANDLER_STARTED,
-            value if value == ToolDispatchPhase::Completed as u8
-                || value == ToolDispatchPhase::AccountingUnconfirmed as u8
-                || value == ToolDispatchPhase::AbortedBeforeAdmission as u8
-                || value == ToolDispatchPhase::AbortedAfterAdmission as u8
-        )
+        matches!(DispatchObservation::from_bits(self.state.load(Ordering::Acquire)), DispatchObservation::Terminal(_))
     }
 
     pub(crate) fn is_aborted(&self) -> bool {
-        matches!(
-            self.state.load(Ordering::Acquire) & !HANDLER_STARTED,
-            value if value == ToolDispatchPhase::AbortedBeforeAdmission as u8
-                || value == ToolDispatchPhase::AbortedAfterAdmission as u8
-        )
+        matches!(DispatchObservation::from_bits(self.state.load(Ordering::Acquire)),
+            DispatchObservation::Terminal(outcome) if outcome.is_aborted())
     }
 }

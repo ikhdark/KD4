@@ -123,10 +123,10 @@ pub(crate) struct SingleValueEnumValidator {
 
 impl SingleValueEnumValidator {
     #[inline]
-    pub(crate) fn compile<'a, F: Json>(
-        schema: &'a Value,
+    pub(crate) fn compile<F: Json>(
+        schema: &Value,
         location: Location,
-    ) -> CompilationResult<'a, F> {
+    ) -> CompilationResult<'_, F> {
         Ok(Box::new(SingleValueEnumValidator {
             options: Arc::new(schema.clone()),
             location,

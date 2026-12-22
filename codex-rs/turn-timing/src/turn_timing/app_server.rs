@@ -1,6 +1,7 @@
 //! Native accepted-tool lifecycle and model-stream receive evidence.
 //! Neither captures frontend delivery, OS execution or RPC terminal emission.
 use super::*;
+use super::labels::TraceEvent;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU64;
@@ -11,11 +12,23 @@ const MAX_TEXT_EVENTS: usize = 512;
 const MAX_TEXT_BYTES_PER_BOUNDARY: usize = 4 * 1024 * 1024;
 const TEXT_CONSUMER: &str = "kd4-harness-model-stream";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TextGap {
+    ChunkCaptureLimit,
+    UnboundChunkReceipt,
+    StreamClosureUnobserved,
+    ChunkDigestUnobserved,
+    TraceEventLimit,
+    NoNonemptyTextObserved,
+    TraceByteLimit,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TextDelivery {
     started: bool,
     active_streams: usize,
-    stop_reason: Option<&'static str>,
+    stop_reason: Option<TextGap>,
     produced_bytes: usize,
     received_bytes: usize,
     events: Vec<TextChunk>,
@@ -51,7 +64,7 @@ pub(super) struct Capture {
 }
 
 impl Capture {
-    fn event(&mut self, at_ns: u128, kind: &str, call: Option<&str>) {
+    fn event(&mut self, at_ns: u128, kind: TraceEvent, call: Option<&str>) {
         if self.events.len() >= MAX_EVENTS || self.sequence == u64::MAX {
             self.dropped = self.dropped.saturating_add(1);
             return;
@@ -76,7 +89,7 @@ impl Capture {
             // Execution identities disambiguate wire call IDs reused by later
             // generations. No arguments, output bodies or filesystem paths.
             row["call_id"] = json!(call);
-            if kind == "tool_requested" {
+            if kind == TraceEvent::ToolRequested {
                 row["human_wait"] = json!(false);
             }
         }
@@ -91,7 +104,7 @@ impl Capture {
         self.clock = clock.map(str::to_owned);
         self.capture_id = uuid::Uuid::new_v4().to_string();
         self.started = true;
-        self.event(at_ns, "turn_started", None);
+        self.event(at_ns, TraceEvent::TurnStarted, None);
     }
 
     pub(super) fn request(&mut self, execution: &str, at_ns: u128) {
@@ -107,7 +120,7 @@ impl Capture {
             return;
         }
         if self.requested.insert(execution.to_owned()) {
-            self.event(at_ns, "tool_requested", Some(execution));
+            self.event(at_ns, TraceEvent::ToolRequested, Some(execution));
         }
     }
 
@@ -122,7 +135,7 @@ impl Capture {
             return;
         }
         if self.returned.insert(execution.to_owned()) {
-            self.event(at_ns, "tool_result", Some(execution));
+            self.event(at_ns, TraceEvent::ToolResult, Some(execution));
         }
     }
 
@@ -145,13 +158,13 @@ impl Capture {
             || bytes.saturating_add(len) > MAX_TEXT_BYTES_PER_BOUNDARY
             || self.sequence >= u64::MAX - 2
         {
-            self.text_delivery.stop_reason = Some("chunk_capture_limit");
+            self.text_delivery.stop_reason = Some(TextGap::ChunkCaptureLimit);
             return None;
         }
         *bytes += len;
         self.sequence += 1;
         let tag = received_tag.or_else(|| NonZeroU64::new(self.sequence))?;
-        let kind = if received { "chunk_received" } else { "chunk_produced" };
+        let kind = if received { TraceEvent::ChunkReceived } else { TraceEvent::ChunkProduced };
         let mut event = json!({
             "id": format!("{}:{}", self.capture_id, self.sequence),
             "seq": self.sequence,
@@ -196,7 +209,7 @@ impl Capture {
         // A cancelled/unclosed reader or capture limit cannot prove loss.
         let mut text_gaps = Vec::new();
         if self.text_delivery.active_streams != 0 {
-            text_gaps.push("stream_closure_unobserved");
+            text_gaps.push(TextGap::StreamClosureUnobserved);
         }
         text_gaps.extend(self.text_delivery.stop_reason);
         let mut delivery_events = std::mem::take(&mut self.text_delivery.events);
@@ -204,22 +217,22 @@ impl Capture {
         // Do not wait for a racing hasher, or certify its unpublished digest.
         delivery_events.retain(|event| event.digest.get().is_some());
         if delivery_events.len() != reserved_events {
-            text_gaps.push("chunk_digest_unobserved");
+            text_gaps.push(TextGap::ChunkDigestUnobserved);
         }
         let export_text = !delivery_events.is_empty()
             && self.events.len() + delivery_events.len() + 2 <= MAX_EVENTS;
         if !export_text && !delivery_events.is_empty() {
-            text_gaps.push("trace_event_limit");
+            text_gaps.push(TextGap::TraceEventLimit);
         }
         if self.text_delivery.started && delivery_events.is_empty() && text_gaps.is_empty() {
-            text_gaps.push("no_nonempty_text_observed");
+            text_gaps.push(TextGap::NoNonemptyTextObserved);
         }
         let complete_text = export_text && text_gaps.is_empty();
         let terminal_seq = self.sequence + u64::from(complete_text);
         if complete_text {
             self.sequence = terminal_seq;
         }
-        self.event(at_ns, "turn_closed", None);
+        self.event(at_ns, TraceEvent::TurnClosed, None);
         let complete = inventory_complete
             && !self.invalid
             && self.dropped == 0
@@ -302,7 +315,7 @@ struct FrozenTrace {
     delivery_events: Vec<TextChunk>,
     export_text: bool,
     complete_text: bool,
-    text_gaps: Vec<&'static str>,
+    text_gaps: Vec<TextGap>,
 }
 
 impl FrozenTrace {
@@ -335,7 +348,7 @@ impl FrozenTrace {
                 let mut event = chunk.row;
                 event["content_sha256"] = json!(chunk.digest.get()?);
                 event["turn_id"] = json!(self.turn);
-                if event["kind"] == "chunk_received" {
+                if event["kind"].as_str().and_then(TraceEvent::from_wire) == Some(TraceEvent::ChunkReceived) {
                     event["received_thread"] = json!(self.thread);
                 }
                 delivery_events.push(event);
@@ -343,7 +356,7 @@ impl FrozenTrace {
             if self.complete_text {
                 delivery_events.push(json!({
                     "id": format!("{}:{}", self.capture_id, self.terminal_seq), "seq": self.terminal_seq,
-                    "at_ms": self.terminal_at_ns as f64 / 1e6, "kind": "turn_terminal", "turn_id": self.turn,
+                    "at_ms": self.terminal_at_ns as f64 / 1e6, "kind": TraceEvent::TurnTerminal.as_str(), "turn_id": self.turn,
                     "outcome": self.outcome,
                 }));
             }
@@ -370,7 +383,7 @@ impl FrozenTrace {
                 events.sort_unstable_by_key(|event| event["seq"].as_u64());
                 packet.as_object_mut()?.append(&mut delivery_fields);
             } else {
-                self.text_gaps.push("trace_byte_limit");
+                self.text_gaps.push(TextGap::TraceByteLimit);
             }
         }
         if !self.text_gaps.is_empty() {
@@ -434,7 +447,7 @@ impl TurnTimingState {
             let mut state = self.state();
             let capture = &mut state.measurements.app_server;
             if capture.closed.is_none() {
-                capture.text_delivery.stop_reason.get_or_insert("unbound_chunk_receipt");
+                capture.text_delivery.stop_reason.get_or_insert(TextGap::UnboundChunkReceipt);
             }
         }
     }

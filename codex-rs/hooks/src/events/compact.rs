@@ -18,7 +18,6 @@ use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
 use crate::engine::output_parser::OutputParseError;
-use crate::engine::output_parser::UniversalOutput;
 use crate::schema::PostCompactCommandInput;
 use crate::schema::PreCompactCommandInput;
 use crate::schema::SubagentCommandInputFields;
@@ -91,7 +90,7 @@ pub(crate) async fn run_pre(
         input_json,
         request.cwd.as_path(),
         Some(request.turn_id),
-        parse_pre_completed,
+        parse_completed,
     )
     .await;
     aggregate_results(results)
@@ -106,7 +105,7 @@ fn pre_command_input_json(request: &PreCompactRequest) -> Result<String, serde_j
         agent_type: subagent.agent_type,
         transcript_path: crate::schema::NullableString::from_path(request.transcript_path.clone()),
         cwd: request.cwd.display().to_string(),
-        hook_event_name: "PreCompact".to_string(),
+        hook_event_name: HookEventName::PreCompact.into(),
         model: request.model.clone(),
         trigger: request.trigger.clone(),
     })
@@ -158,7 +157,7 @@ pub(crate) async fn run_post(
         input_json,
         request.cwd.as_path(),
         Some(request.turn_id),
-        parse_post_completed,
+        parse_completed,
     )
     .await;
     aggregate_results(results)
@@ -173,7 +172,7 @@ fn post_command_input_json(request: &PostCompactRequest) -> Result<String, serde
         agent_type: subagent.agent_type,
         transcript_path: crate::schema::NullableString::from_path(request.transcript_path.clone()),
         cwd: request.cwd.display().to_string(),
-        hook_event_name: "PostCompact".to_string(),
+        hook_event_name: HookEventName::PostCompact.into(),
         model: request.model.clone(),
         trigger: request.trigger.clone(),
     })
@@ -207,41 +206,17 @@ struct CompactHandlerData {
     stop_reason: Option<String>,
 }
 
-fn parse_pre_completed(
-    handler: &ConfiguredHandler,
-    run_result: CommandRunResult,
-    turn_id: Option<String>,
-) -> dispatcher::ParsedHandler<CompactHandlerData> {
-    parse_completed(
-        handler,
-        run_result,
-        turn_id,
-        "PreCompact",
-        output_parser::parse_pre_compact,
-    )
-}
-
-fn parse_post_completed(
-    handler: &ConfiguredHandler,
-    run_result: CommandRunResult,
-    turn_id: Option<String>,
-) -> dispatcher::ParsedHandler<CompactHandlerData> {
-    parse_completed(
-        handler,
-        run_result,
-        turn_id,
-        "PostCompact",
-        output_parser::parse_post_compact,
-    )
-}
-
 fn parse_completed(
     handler: &ConfiguredHandler,
     run_result: CommandRunResult,
     turn_id: Option<String>,
-    event_label: &'static str,
-    parse_output: fn(&str) -> Result<UniversalOutput, OutputParseError>,
 ) -> dispatcher::ParsedHandler<CompactHandlerData> {
+    let parse_output: fn(&str) -> _ = match handler.event_name {
+        HookEventName::PreCompact => output_parser::parse_pre_compact,
+        HookEventName::PostCompact => output_parser::parse_post_compact,
+        event => panic!("expected compact hook event, got {event:?}"),
+    };
+    let event_label = handler.event_name.as_pascal_case_label();
     let mut entries = Vec::new();
     let mut status = HookRunStatus::Completed;
     let mut should_stop = false;

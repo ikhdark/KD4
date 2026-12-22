@@ -37,8 +37,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-pub const SKILL_CATALOG_REMOVED: &str = "<skills_instructions state=\"removed\" />";
-pub const SKILL_USAGE_REMOVED: &str = "<skills_usage_instructions state=\"removed\" />";
 pub(crate) const PERMISSIONS_REMOVED: &str = "<permissions instructions state=\"removed\" />";
 pub(crate) const ENVIRONMENT_REMOVED: &str = "<environment_context state=\"removed\" />";
 pub(crate) const SUBAGENTS_REMOVED: &str = "<subagents_context state=\"removed\" />";
@@ -116,21 +114,92 @@ pub fn is_trusted_stable_context_item(item: &ResponseItem) -> bool {
     item.id().is_some_and(is_trusted_stable_context_id)
 }
 
+fn all_retired_text(content: &[ContentItem], retired: fn(&str) -> bool) -> bool {
+    !content.is_empty()
+        && content.iter().all(|part| {
+            matches!(part, ContentItem::InputText { text } if retired(text))
+        })
+}
+
+pub(crate) fn is_retired_user_context(item: &ResponseItem) -> bool {
+    matches!(item, ResponseItem::Message { role, content, .. }
+        if role == "user" && is_trusted_stable_context_item(item)
+            && all_retired_text(content, classification::retired_instructions))
+}
+
+/// Old histories counted only trusted, all-selection system messages. Convert
+/// those before normal history admission rejects system messages, not after
+/// generation end positions have already been checked.
+pub fn replayed_system_item(item: &ResponseItem) -> std::borrow::Cow<'_, ResponseItem> {
+    if let ResponseItem::Message { role, content, id, phase, internal_chat_message_metadata_passthrough } = item
+        && role == "system"
+        && is_trusted_stable_context_item(item)
+        && all_retired_text(content, classification::retired_selection)
+    {
+        return std::borrow::Cow::Owned(ResponseItem::Message {
+            id: id.clone(),
+            role: "developer".into(),
+            content: Vec::new(),
+            phase: phase.clone(),
+            internal_chat_message_metadata_passthrough: internal_chat_message_metadata_passthrough.clone(),
+        });
+    }
+    std::borrow::Cow::Borrowed(item)
+}
+
+/// Project only host-authored historical fragments out of reconstructed
+/// context. A paired payload belongs to its marker even if it resembles XML.
+pub fn retire_replayed_instructions(item: &mut ResponseItem) {
+    if !is_trusted_stable_context_item(item) {
+        return;
+    }
+    let ResponseItem::Message { role, content, .. } = item else {
+        return;
+    };
+    if !matches!(role.as_str(), "user" | "developer") || content.is_empty() {
+        return;
+    }
+    let mut payload = false;
+    content.retain_mut(|part| {
+        let protected = std::mem::take(&mut payload);
+        let ContentItem::InputText { text } = part else {
+            return true;
+        };
+        if protected {
+            return true;
+        }
+        if role == "developer" {
+            payload = matches!(
+                text.trim(),
+                DEVELOPER_INSTRUCTIONS_PRESENT_MARKER | MULTI_AGENT_USAGE_HINT_PRESENT_MARKER
+            );
+            if classification::retired_developer_notice(text) {
+                return false;
+            }
+            if let Some(range) = classification::retired_plugin_hint(text) {
+                text.replace_range(range, "");
+                return !text.is_empty();
+            }
+        }
+        !classification::retired_instructions(text)
+    });
+    // An empty trusted developer message holds its canonical index without
+    // acting as a user turn, search anchor, or executable instruction.
+    if content.is_empty() {
+        *role = "developer".into();
+    }
+}
+
+pub(crate) fn is_empty_replayed_context(item: &ResponseItem) -> bool {
+    matches!(item, ResponseItem::Message { role, content, .. }
+        if role == "developer" && content.is_empty() && is_trusted_stable_context_item(item))
+}
+
 /// Resume-owned uncertainty, not a quoted warning or a provider-created message.
 /// The enclosing stable-context namespace is already reserved at provider ingress.
 pub fn is_unsettled_tool_recovery_notice(item: &ResponseItem) -> bool {
     matches!(item, ResponseItem::Message { id: Some(id), role, .. }
         if role == "developer" && id.as_str().starts_with("msg_sctx_unsettled_tools_"))
-}
-
-pub fn is_trusted_selected_skill_item(item: &ResponseItem) -> bool {
-    is_trusted_stable_context_item(item)
-        && matches!(item, ResponseItem::Message { role, content, .. }
-        if !content.is_empty() && content.iter().all(|part| {
-            matches!(part, ContentItem::InputText { text }
-                if classify_stable_text(role, text).is_some_and(|classification|
-                    classification.slot == StableContextSlot::SelectedSkill))
-        }))
 }
 
 /// Indices of the leading history items that a request builder may send
@@ -171,9 +240,6 @@ fn is_envelope_shared_context_item(item: &ResponseItem) -> bool {
 pub enum StableContextKind {
     BaseModel,
     Repository,
-    SkillUsage,
-    SkillCatalog,
-    SelectedSkill,
     DesktopApp,
     AppContext,
     Plugins,
@@ -200,9 +266,6 @@ impl StableContextKind {
         match self {
             Self::BaseModel => "base_model",
             Self::Repository => "repository",
-            Self::SkillUsage => "skill_usage",
-            Self::SkillCatalog => "skill_catalog",
-            Self::SelectedSkill => "selected_skill",
             Self::DesktopApp => "desktop_app",
             Self::AppContext => "app_context",
             Self::Plugins => "plugins",
@@ -270,11 +333,6 @@ pub(crate) struct StableContextProjection {
 enum StableContextSlot {
     TurnContribution(usize),
     Repository,
-    SkillUsage,
-    SkillCatalog,
-    ExtensionSkillCatalog,
-    EnvironmentSkillCatalog,
-    SelectedSkill,
     Apps,
     AppContext,
     Plugins,
@@ -298,11 +356,6 @@ impl StableContextSlot {
         match self {
             Self::TurnContribution(_) => StableContextKind::TurnContribution,
             Self::Repository => StableContextKind::Repository,
-            Self::SkillUsage => StableContextKind::SkillUsage,
-            Self::SkillCatalog | Self::ExtensionSkillCatalog | Self::EnvironmentSkillCatalog => {
-                StableContextKind::SkillCatalog
-            }
-            Self::SelectedSkill => StableContextKind::SelectedSkill,
             Self::Apps => StableContextKind::DesktopApp,
             Self::AppContext => StableContextKind::AppContext,
             Self::Plugins => StableContextKind::Plugins,
@@ -323,35 +376,26 @@ impl StableContextSlot {
     }
 
     fn semantic_key(self) -> std::borrow::Cow<'static, str> {
-        if let Self::TurnContribution(index) = self {
-            return format!("turn_contribution:{index}").into();
+        match self {
+            Self::TurnContribution(index) => format!("turn_contribution:{index}").into(),
+            Self::Apps => "apps".into(),
+            Self::EnvironmentTime => "environment_time".into(),
+            Self::Subagents => "subagents".into(),
+            Self::Repository
+            | Self::AppContext
+            | Self::Plugins
+            | Self::RecommendedPlugins
+            | Self::Environment
+            | Self::Permissions
+            | Self::ModelSwitch
+            | Self::Personality
+            | Self::DeveloperInstructions
+            | Self::MultiAgent
+            | Self::MultiAgentUsageHint
+            | Self::RootCoordinator
+            | Self::TaskState
+            | Self::RepositoryObservation => self.kind().as_str().into(),
         }
-        let key = match self {
-            Self::TurnContribution(_) => unreachable!(),
-            Self::Repository => "repository",
-            Self::SkillUsage => "skill_usage",
-            Self::SkillCatalog => "skill_catalog",
-            Self::ExtensionSkillCatalog => "extension_skill_catalog",
-            Self::EnvironmentSkillCatalog => "environment_skill_catalog",
-            Self::SelectedSkill => "selected_skill",
-            Self::Apps => "apps",
-            Self::AppContext => "app_context",
-            Self::Plugins => "plugins",
-            Self::RecommendedPlugins => "recommended_plugins",
-            Self::Environment => "environment",
-            Self::EnvironmentTime => "environment_time",
-            Self::Subagents => "subagents",
-            Self::Permissions => "environment_permissions",
-            Self::ModelSwitch => "model_switch",
-            Self::Personality => "personality",
-            Self::DeveloperInstructions => "developer_instructions",
-            Self::MultiAgent => "multi_agent",
-            Self::MultiAgentUsageHint => "multi_agent_usage_hint",
-            Self::RootCoordinator => "root_coordinator",
-            Self::TaskState => "task_state",
-            Self::RepositoryObservation => "repository_observation",
-        };
-        key.into()
     }
 
     /// Canonical ordering for the reusable model-visible prefix. Keep this
@@ -366,14 +410,9 @@ impl StableContextSlot {
             Self::MultiAgent => 4,
             Self::MultiAgentUsageHint => 5,
             Self::Permissions => 8,
-            Self::SkillUsage => 10,
-            Self::SkillCatalog => 11,
-            Self::ExtensionSkillCatalog => 12,
-            Self::EnvironmentSkillCatalog => 13,
             Self::Apps => 14,
             Self::Plugins => 15,
             Self::Personality => 16,
-            Self::SelectedSkill => 17,
             Self::AppContext => 18,
             Self::ModelSwitch => 19,
             Self::Environment => 20,
@@ -390,15 +429,9 @@ impl StableContextSlot {
     /// across turns while a replacement still appears immediately before its
     /// corresponding user input.
     fn is_volatile(self) -> bool {
-        matches!(
+        self.keeps_only_latest_value() || matches!(
             self,
-            Self::SelectedSkill
-                | Self::AppContext
-                | Self::ModelSwitch
-                | Self::Environment
-                | Self::EnvironmentTime
-                | Self::Subagents
-                | Self::TaskState
+            Self::TaskState
                 | Self::RepositoryObservation
                 | Self::RecommendedPlugins
         )
@@ -415,13 +448,6 @@ impl StableContextSlot {
                 | Self::Environment
                 | Self::EnvironmentTime
                 | Self::Subagents
-        )
-    }
-
-    fn is_skill_catalog(self) -> bool {
-        matches!(
-            self,
-            Self::SkillCatalog | Self::ExtensionSkillCatalog | Self::EnvironmentSkillCatalog
         )
     }
 }
@@ -541,9 +567,7 @@ pub fn project_compaction_context(items: Arc<[ResponseItem]>) -> Vec<ResponseIte
     projected.map(StableContextEdits::replacement).unwrap_or_else(|| items.to_vec())
 }
 
-/// Keep sent replacements and retractions in place until compaction. Only
-/// duplicate selected skills are filtered here, including in the active turn:
-/// deleting a duplicate only after the next user message rewrites a sent prefix.
+/// Keep sent replacements and retractions in place until compaction.
 pub(crate) fn project_sampling_history_with_receipt(
     items: Vec<ResponseItem>,
 ) -> StableContextProjection {

@@ -8,6 +8,7 @@ pub use analytics_session::AnalyticsSession;
 pub use client::AccountEntry;
 pub use client::AccountsCheckResponse;
 pub use client::AddCreditsNudgeCreditType;
+pub use http::StatusCode;
 pub use client::ChatgptThreadTurnCosts;
 pub use client::ChatgptTurnCost;
 pub use client::Client;

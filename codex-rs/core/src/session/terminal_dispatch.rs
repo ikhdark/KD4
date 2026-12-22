@@ -34,6 +34,14 @@ impl Session {
             ));
     }
 
+    /// Report a terminal failure only after the caller has ruled out retry or
+    /// cancellation. Explicitly tailored user-facing errors remain separate.
+    pub(super) async fn report_turn_codex_error(&self, turn_context: &TurnContext, error: &CodexErr) {
+        self.track_turn_codex_error(turn_context, error);
+        self.emit_turn_error_lifecycle(turn_context, error.to_codex_protocol_error()).await;
+        self.send_event(turn_context, EventMsg::Error(error.to_error_event(None))).await;
+    }
+
     /// Persist the event to rollout and send it to clients.
     pub(crate) fn send_event<'a>(
         &'a self,
@@ -153,11 +161,8 @@ impl Session {
             _ => None,
         };
         if let Some((timing, outcome)) = terminal {
-            let (review_outcome, execution_outcome) = match &outcome {
-                CoreTerminalOutcome::Success => ("completed", "success"),
-                CoreTerminalOutcome::Failed => ("failed", "failed"),
-                CoreTerminalOutcome::Cancelled(_) => ("cancelled", "cancelled"),
-            };
+            let review_outcome = outcome.review_label();
+            let execution_outcome = outcome.execution_label();
             // Close the native accepted-tool inventory only for a new append.
             // Recovery reuses the original record, including its evidence.
             if persist && let Some(timing) = timing.as_mut() {

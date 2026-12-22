@@ -1,6 +1,8 @@
 use crate::JsonSchema;
 use crate::ResponsesApiTool;
 use crate::ToolSpec;
+use codex_protocol::plan_tool::InventoryStatus;
+use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::validation::nonblank_text_schema_pattern;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -16,9 +18,7 @@ pub(super) fn input_reference_schema() -> JsonSchema {
 }
 
 pub fn create_update_plan_tool() -> ToolSpec {
-    let status = || JsonSchema::string_enum(
-        vec![json!("pending"), json!("in_progress"), json!("completed")], None,
-    );
+    let status = || JsonSchema::string_enum(StepStatus::ALL.iter().map(|s| json!(s)).collect(), None);
     let nonblank_text = |description: &str| JsonSchema {
         pattern: Some(nonblank_text_schema_pattern()),
         ..JsonSchema::string(Some(description.into()))
@@ -140,7 +140,6 @@ pub fn create_update_plan_tool() -> ToolSpec {
         pattern: Some(r"^[^\u0000-\u0020\u007F-\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\[\]]+$".into()),
         ..JsonSchema::string(Some("Exact case-sensitive inventory ID (1–128 UTF-8 bytes, enforced by the plan store, no whitespace, controls or brackets).".into()))
     };
-    let inventory_statuses = ["verified", "no_defect", "not_applicable", "blocked", "unverified"];
     let worker_evidence = JsonSchema::object(BTreeMap::from([
         ("assignment_id".into(), JsonSchema::string(None)),
         ("criterion_id".into(), bounded_text("Exact nonblank criterion ID (up to 2048 bytes).", 2048)),
@@ -185,7 +184,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
                     ]), None, None),
                     JsonSchema {
                         any_of: Some(vec![optional_null("validation_receipt_id"), optional_null("worker_proof")]),
-                        ..required_value("status", JsonSchema::string_enum(vec![json!("verified")], None))
+                        ..required_value("status", JsonSchema::string_enum(vec![json!(InventoryStatus::Verified)], None))
                     },
                 ]),
                 ..JsonSchema::object(BTreeMap::from([
@@ -194,7 +193,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
                         description: Some("External inventory ID (1–128 UTF-8 bytes) or its inventory:-qualified key.".into()),
                         ..inventory_id()
                     }),
-                    ("status".into(), JsonSchema::string_enum(inventory_statuses.iter().map(|status| json!(status)).collect(), None)),
+                    ("status".into(), JsonSchema::string_enum(InventoryStatus::ALL.iter().map(|status| json!(status)).collect(), None)),
                     ("evidence".into(), bounded_text("Evidence reference or concrete rationale (nonblank, up to 2048 bytes).", 2048)),
                     ("validation_receipt_id".into(), JsonSchema::string(Some("For a verified validation_argv criterion, cite this thread's validation_receipt_id from an eligible successful exec, returned with exact drained output at launch or on ordinary final collection of the original handle. Live, status-only, event-filter, control and reuse results do not prove completion. Cite at most eight receipts per inventory update. The harness rechecks the source, binary and workload; copied text cannot substitute.".into())).allow_null()),
                     ("worker_proof".into(), JsonSchema {

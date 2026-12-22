@@ -137,7 +137,7 @@ pub(crate) fn enforce_indexed_thread_retention_blocking(
                 return true;
             }
             let reason = pressure::EvictionReason {
-                scope: "thread",
+                scope: pressure::EvictionScope::Thread,
                 artifact_count_limit: thread_unprotected.saturating_add(reserved_artifacts) > max_retained_artifacts_per_thread(),
                 logical_storage_byte_limit: thread_bytes.saturating_add(reserved_bytes) > MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD,
             };
@@ -202,7 +202,7 @@ pub(crate) fn enforce_indexed_global_retention_blocking(
                 return true;
             }
             let reason = pressure::EvictionReason {
-                scope: "global",
+                scope: pressure::EvictionScope::Global,
                 artifact_count_limit: index.unprotected.saturating_add(reserved_artifacts) > max_retained_artifacts_total(),
                 logical_storage_byte_limit: index.unprotected_bytes.saturating_add(reserved_bytes) > MAX_RETAINED_ARTIFACT_BYTES_TOTAL,
             };
@@ -333,7 +333,7 @@ fn enforce_retention_scan_locked_blocking(
         }
         budget.attempted += 1;
         let reason = pressure::EvictionReason {
-            scope: "thread",
+            scope: pressure::EvictionScope::Thread,
             artifact_count_limit: remove_count > 0,
             logical_storage_byte_limit: total_bytes.saturating_add(reserved_bytes) > MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD,
         };
@@ -433,7 +433,7 @@ fn enforce_global_retention_scan_locked_blocking(
             }
             budget.attempted += 1;
             let reason = pressure::EvictionReason {
-                scope: "global",
+                scope: pressure::EvictionScope::Global,
                 artifact_count_limit: remove_count > 0,
                 logical_storage_byte_limit: usage.global_bytes.saturating_add(reserved_bytes) > MAX_RETAINED_ARTIFACT_BYTES_TOTAL,
             };
@@ -588,22 +588,20 @@ fn remove_inactive_output_path_blocking(
     let members = match inventory.take(&path) {
         Ok(members) => members,
         Err(error) => {
-            pressure::record_eviction(&path, reason, serde_json::json!({
-                "status":"unknown", "error":error.to_string()
-            }), false);
+            pressure::record_eviction(
+                &path, reason, pressure::unknown_storage(&error), pressure::EvictionOutcome::PartialOrFailed,
+            );
             return InactiveRemovalOutcome::Ambiguous(error);
         }
     };
     let before = pressure::before_eviction(&path, &members);
-    let removal = remove_listed_logical_artifact_files(&path, &members);
-    let removed = removal.is_ok()
-        || removal.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-    pressure::record_eviction(&path, reason, before, removed);
-    match removal {
-        Ok(()) => InactiveRemovalOutcome::RemovedOrAbsent,
+    let (outcome, result) = match remove_listed_logical_artifact_files(&path, &members) {
+        Ok(()) => (pressure::EvictionOutcome::Removed, InactiveRemovalOutcome::RemovedOrAbsent),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            InactiveRemovalOutcome::RemovedOrAbsent
+            (pressure::EvictionOutcome::Removed, InactiveRemovalOutcome::RemovedOrAbsent)
         }
-        Err(err) => InactiveRemovalOutcome::Ambiguous(err),
-    }
+        Err(err) => (pressure::EvictionOutcome::PartialOrFailed, InactiveRemovalOutcome::Ambiguous(err)),
+    };
+    pressure::record_eviction(&path, reason, before, outcome);
+    result
 }

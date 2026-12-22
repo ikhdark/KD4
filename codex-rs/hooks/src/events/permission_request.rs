@@ -24,8 +24,6 @@ use crate::schema::SubagentCommandInputFields;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::HookCompletedEvent;
 use codex_protocol::protocol::HookEventName;
-use codex_protocol::protocol::HookOutputEntry;
-use codex_protocol::protocol::HookOutputEntryKind;
 use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::HookRunSummary;
 use serde_json::Value;
@@ -167,7 +165,7 @@ fn build_command_input(request: PermissionRequestRequest) -> PermissionRequestCo
         agent_type: subagent.agent_type,
         transcript_path: crate::schema::NullableString::from_path(request.transcript_path),
         cwd: common::command_input_cwd(request.cwd.as_path(), request.tool_cwd.as_ref()),
-        hook_event_name: "PermissionRequest".to_string(),
+        hook_event_name: HookEventName::PermissionRequest.into(),
         model: request.model,
         permission_mode: request.permission_mode,
         tool_name: request.tool_name,
@@ -207,10 +205,7 @@ fn parse_completed(
                 decision = parsed.decision;
                 if let Some(PermissionRequestDecision::Deny { message }) = &decision {
                     status = HookRunStatus::Blocked;
-                    entries.push(HookOutputEntry {
-                        kind: HookOutputEntryKind::Feedback,
-                        text: message.clone(),
-                    });
+                    common::append_feedback(&mut entries, message);
                 }
             }
             Err(OutputParseError::Empty | OutputParseError::NonJson) => {}
@@ -220,26 +215,14 @@ fn parse_completed(
         },
         Ok(DecisionOutput::Block(message)) => {
             status = HookRunStatus::Blocked;
-            if let Some(message) = message {
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Feedback,
-                    text: message.clone(),
-                });
-                decision = Some(PermissionRequestDecision::Deny { message });
-            } else {
-                decision = Some(PermissionRequestDecision::Deny {
-                    message:
-                        "PermissionRequest hook denied execution without providing a reason"
-                            .to_string(),
-                });
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: common::missing_block_feedback(
-                        HookEventName::PermissionRequest,
-                        "a denial reason",
-                    ),
-                });
-            }
+            let message = common::record_exit_block(
+                &mut entries,
+                handler.event_name,
+                message,
+                "a denial reason",
+                Some("PermissionRequest hook denied execution without providing a reason"),
+            );
+            decision = Some(PermissionRequestDecision::Deny { message });
         }
     }
 

@@ -20,6 +20,9 @@ use spec::READ_TOOL_OUTPUT_TOOL_NAME;
 use spec::create_read_tool_output_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+use codex_tool_artifacts::HistoricalAuthenticity;
+use codex_tool_artifacts::ToolOutputSelectorResult;
+use codex_tool_artifacts::ToolOutputSelectorStatus;
 use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
@@ -102,6 +105,31 @@ impl CoreToolRuntime for ReadToolOutputHandler {
     }
 }
 
+enum RecoveryPhase {
+    Arguments,
+    Authorization,
+    MetadataAudit,
+    Selectors,
+    CommandSelection,
+    CommandDelivery,
+    SnapshotLoad,
+    Selection,
+    Delivery,
+}
+
+enum RecoverySettlement {
+    Abandoned,
+    Returned,
+    Failed,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ObservedSelection {
+    successful: bool,
+    complete: bool,
+    retained_artifact_complete: bool,
+}
+
 struct RecoveryAttemptObservation<'a> {
     timing: &'a codex_turn_timing::turn_timing::TurnTimingState,
     thread_id: &'a codex_protocol::ThreadId,
@@ -110,15 +138,11 @@ struct RecoveryAttemptObservation<'a> {
     source_thread_id: codex_protocol::ThreadId,
     artifact_id: String,
     started: std::time::Instant,
-    phase: &'static str,
-    completed: bool,
-    settlement: &'static str,
+    phase: RecoveryPhase,
+    settlement: RecoverySettlement,
     audit_only: bool,
-    delivery_scope: &'static str,
-    selection_observed: bool,
-    selection_successful: bool,
-    selection_complete: bool,
-    retained_artifact_complete: bool,
+    source: &'a ToolCallSource,
+    selection: Option<ObservedSelection>,
     requested_selectors: serde_json::Value,
     prior_evidence: serde_json::Value,
     selected_identity: serde_json::Value,
@@ -128,15 +152,37 @@ struct RecoveryAttemptObservation<'a> {
 impl Drop for RecoveryAttemptObservation<'_> {
     fn drop(&mut self) {
         let ended = std::time::Instant::now();
+        let phase = match self.phase {
+            RecoveryPhase::Arguments => "arguments",
+            RecoveryPhase::Authorization => "authorization",
+            RecoveryPhase::MetadataAudit => "metadata_audit",
+            RecoveryPhase::Selectors => "selectors",
+            RecoveryPhase::CommandSelection => "command_selection",
+            RecoveryPhase::CommandDelivery => "command_delivery",
+            RecoveryPhase::SnapshotLoad => "snapshot_load",
+            RecoveryPhase::Selection => "selection",
+            RecoveryPhase::Delivery => "delivery",
+        };
+        // Completion describes returning an output, not selection success.
+        let (settlement, completed) = match self.settlement {
+            RecoverySettlement::Abandoned => ("abandoned", false),
+            RecoverySettlement::Returned => ("returned", true),
+            RecoverySettlement::Failed => ("failed", false),
+        };
+        let delivery_scope = match self.source {
+            ToolCallSource::Direct => "direct",
+            ToolCallSource::CodeMode { .. } => "code_mode",
+        };
+        let selection = self.selection.unwrap_or_default();
         if !self.audit_only {
             self.timing.record_artifact_recovery(self.call_id, self.started, ended, serde_json::json!({
                 "artifact_id":self.artifact_id, "source_thread_id":self.source_thread_id,
-                "phase":self.phase, "completed":self.completed, "settlement":self.settlement,
-                "selection_observed":self.selection_observed,
-                "selection_successful":self.selection_successful,
-                "selection_complete":self.selection_complete,
-                "retained_artifact_complete":self.retained_artifact_complete,
-                "delivery_scope":self.delivery_scope, "model_delivery_verified":false,
+                "phase":phase, "completed":completed, "settlement":settlement,
+                "selection_observed":self.selection.is_some(),
+                "selection_successful":selection.successful,
+                "selection_complete":selection.complete,
+                "retained_artifact_complete":selection.retained_artifact_complete,
+                "delivery_scope":delivery_scope, "model_delivery_verified":false,
                 "requested_selectors":self.requested_selectors,
                 "prior_evidence":self.prior_evidence,
                 "selected_identity":self.selected_identity,
@@ -147,12 +193,12 @@ impl Drop for RecoveryAttemptObservation<'_> {
         tracing::info!(event.name = "codex.tool_output_recovery.attempt_finished",
             thread_id = %self.thread_id, turn_id = self.turn_id, call_id = self.call_id,
             source_thread_id = %self.source_thread_id, artifact_id = self.artifact_id.as_str(),
-            phase = self.phase, completed = self.completed, settlement = self.settlement,
-            delivery_scope = self.delivery_scope,
-            selection_observed = self.selection_observed,
-            selection_successful = self.selection_successful,
-            selection_complete = self.selection_complete,
-            retained_artifact_complete = self.retained_artifact_complete,
+            phase = phase, completed = completed, settlement = settlement,
+            delivery_scope = delivery_scope,
+            selection_observed = self.selection.is_some(),
+            selection_successful = selection.successful,
+            selection_complete = selection.complete,
+            retained_artifact_complete = selection.retained_artifact_complete,
             model_delivery_verified = false,
             requested_selectors_json = %self.requested_selectors,
             prior_evidence_json = %self.prior_evidence,
@@ -162,7 +208,7 @@ impl Drop for RecoveryAttemptObservation<'_> {
             "output recovery attempt settled (including failed and abandoned attempts)");
         if let Some(metrics) = codex_otel::global() {
             let _ = metrics.counter("codex.tool_output_recovery.attempt", 1,
-                &[("phase", self.phase), ("completed", if self.completed { "true" } else { "false" })]);
+                &[("phase", phase), ("completed", if completed { "true" } else { "false" })]);
         }
     }
 }
@@ -190,29 +236,21 @@ async fn handle_read_tool_output(
         call_id: &invocation.call_id,
         source_thread_id: invocation.session.thread_id,
         artifact_id: String::new(),
-        started: std::time::Instant::now(), phase: "arguments", completed: false,
-        settlement: "abandoned",
+        started: std::time::Instant::now(),
+        phase: RecoveryPhase::Arguments,
+        settlement: RecoverySettlement::Abandoned,
         audit_only: false,
-        delivery_scope: if matches!(&invocation.source, ToolCallSource::CodeMode { .. }) {
-            "code_mode"
-        } else {
-            "direct"
-        },
-        selection_observed: false,
-        selection_successful: false,
-        selection_complete: false,
-        retained_artifact_complete: false,
+        source: &invocation.source,
+        selection: None,
         requested_selectors: serde_json::Value::Null,
         prior_evidence: serde_json::Value::Null,
         selected_identity: serde_json::Value::Null,
         native_response_bytes: None,
     };
     let result = select_and_deliver(&invocation, &mut attempt).await;
-    attempt.completed = result.is_ok();
-    attempt.settlement = if result.is_ok() {
-        "returned"
-    } else {
-        "failed"
+    attempt.settlement = match &result {
+        Ok(_) => RecoverySettlement::Returned,
+        Err(_) => RecoverySettlement::Failed,
     };
     result
 }
@@ -237,7 +275,7 @@ async fn select_and_deliver(
         .map(|id| id.to_string())
         .filter(|id| id == &args.artifact_id)
         .unwrap_or_default();
-    attempt.phase = "authorization";
+    attempt.phase = RecoveryPhase::Authorization;
     let foreign_source = source_thread_id != invocation.session.thread_id;
     if foreign_source {
         // Possession of a child-private ID is not authority. Verify persisted
@@ -256,10 +294,10 @@ async fn select_and_deliver(
                 "audit_only cannot be combined with content selectors or delivery controls; no content was read".into(),
             ));
         }
-        attempt.phase = "metadata_audit";
+        attempt.phase = RecoveryPhase::MetadataAudit;
         return audit_evidence_handle(invocation, &args.artifact_id, source_thread_id).await;
     }
-    attempt.phase = "selectors";
+    attempt.phase = RecoveryPhase::Selectors;
     let selectors = resolved_selectors(&args)?;
     attempt.requested_selectors = serde_json::to_value(&selectors).unwrap_or_default();
     if !foreign_source {
@@ -298,7 +336,7 @@ async fn select_and_deliver(
     // already the halving retry after a cut that did not shrink the envelope.
     let mut previous_envelope = usize::MAX;
     let mut halved_after_stall = false;
-    attempt.phase = "command_selection";
+    attempt.phase = RecoveryPhase::CommandSelection;
     loop {
         let Some(mut output) = crate::tools::command_output_artifact::capture::read_command_log_with_limits(
             invocation.step_context.turn.config.codex_home.as_path(),
@@ -312,7 +350,7 @@ async fn select_and_deliver(
             }
             break;
         };
-        if foreign_source { output["source_thread_id"] = serde_json::json!(source_thread_id); }
+        if args.source_thread_id.is_some() { output["source_thread_id"] = serde_json::json!(source_thread_id); }
         let identity = (output["canonical_sha256"].clone(), output["canonical_bytes"].clone());
         if command_identity.as_ref().is_some_and(|previous| previous != &identity) {
             return Err(FunctionCallError::RespondToModel(
@@ -330,11 +368,12 @@ async fn select_and_deliver(
             FunctionCallError::RespondToModel(format!("failed to serialize command recovery: {error}"))
         )?.len();
         let success = output["results"].as_array().is_some_and(|results|
-            results.iter().all(|result| result["status"] == "ok"));
-        attempt.selection_observed = true;
-        attempt.selection_successful = success;
-        attempt.selection_complete = output["complete"] == true;
-        attempt.retained_artifact_complete = output["retained_artifact_complete"] == true;
+            results.iter().all(|row| ToolOutputSelectorResult::row_status(row) == Some(ToolOutputSelectorStatus::Ok)));
+        attempt.selection = Some(ObservedSelection {
+            successful: success,
+            complete: output["complete"] == true,
+            retained_artifact_complete: output["retained_artifact_complete"] == true,
+        });
         if envelope_bytes > command_delivery_limit {
             let has_source = output["results"].as_array().is_some_and(|results|
                 results.iter().any(|result| ["text", "data_base64"].iter().any(|key|
@@ -409,9 +448,8 @@ async fn select_and_deliver(
                     if !result["text"].is_string() && !result["data_base64"].is_string() {
                         return None;
                     }
-                    let start = result["canonical_range"]["start"].as_u64()?;
-                    let end = result["canonical_range"]["end"].as_u64()?;
-                    (start <= end && end <= output["canonical_bytes"].as_u64()?)
+                    let (start, end) = super::read_file::canonical_range(result)?;
+                    (end <= output["canonical_bytes"].as_u64()?)
                         .then(|| serde_json::json!([start, end]))
                 }).collect::<Vec<_>>())
                 .filter(|ranges| !ranges.is_empty())
@@ -421,7 +459,7 @@ async fn select_and_deliver(
                 }))
         };
         attempt.selected_identity = evidence.as_ref().map(|evidence| evidence["identity"].clone()).unwrap_or_default();
-        attempt.phase = "command_delivery";
+        attempt.phase = RecoveryPhase::CommandDelivery;
         attempt.native_response_bytes = Some(envelope_bytes as u64);
         let mut result = JsonToolOutput::with_success(output, Some(success))
             .with_code_mode_failure_as_data();
@@ -456,7 +494,7 @@ async fn select_and_deliver(
     } else {
         CODE_MODE_RECOVERY_TOKEN_CEILING
     };
-    attempt.phase = "snapshot_load";
+    attempt.phase = RecoveryPhase::SnapshotLoad;
     let snapshot = match load_tool_output_snapshot_cancellable(
         invocation.step_context.turn.config.codex_home.as_path(),
         &source_thread_id.to_string(),
@@ -478,8 +516,8 @@ async fn select_and_deliver(
     // its selections succeed or repeat earlier deliveries. Prior delivery is
     // tracked only by the session's tool-history recovery ledger.
     invocation.step_context.turn.turn_timing_state.record_tool_output_artifact_reread();
-    attempt.phase = "selection";
-    let foreign_owner = foreign_source.then_some(source_thread_id);
+    attempt.phase = RecoveryPhase::Selection;
+    let requested_owner = args.source_thread_id;
     let transaction = drain_recovery_snapshot_for_delivery(
         &snapshot,
         selectors,
@@ -487,7 +525,7 @@ async fn select_and_deliver(
         max_bytes,
         &invocation.cancellation_token,
         delivery_policy,
-        foreign_owner,
+        requested_owner,
     )
     .await
     .map_err(|err| FunctionCallError::RespondToModel(err.for_model()))?;
@@ -513,10 +551,6 @@ async fn select_and_deliver(
         *drained_continuation_pages,
     );
     let successful = recovery_call_succeeded(output, continuation_stop.as_ref());
-    attempt.selection_observed = true;
-    attempt.selection_successful = successful;
-    attempt.selection_complete = output.complete;
-    attempt.retained_artifact_complete = output.capture_complete;
     let evidence = output.delivered_evidence().map(|identity| {
         serde_json::json!({
             "source": "artifact",
@@ -530,23 +564,25 @@ async fn select_and_deliver(
     ).collect::<Vec<_>>();
     let source_bytes = output.canonical_bytes;
     let source_sha256 = output.canonical_sha256.clone();
-    let output = snapshot_envelope(&snapshot, &transaction, foreign_owner).map_err(|err| {
-        FunctionCallError::RespondToModel(format!("failed to serialize recovery result: {err}"))
-    })?;
     // A complete root JSON value is full report acquisition, but not exact
     // source spelling. Keep it separate from byte/source-inspection coverage.
-    if successful && output["complete"] == true
-        && output["results"].as_array().is_some_and(|results| results.iter().any(|result| {
-            result["status"] == "ok" && result["selector"]["kind"] == "json_pointer"
-                && result["selector"]["pointer"] == "" && result.get("value").is_some()
-                && result["complete"] != false
-        }))
-    {
+    if successful && output.complete && output.results.iter().any(|result| {
+        result.status == ToolOutputSelectorStatus::Ok && result.complete && result.value.is_some()
+            && matches!(&result.selector, ToolOutputSelector::JsonPointer { pointer } if pointer.is_empty())
+    }) {
         selectors.push(serde_json::json!({"kind":"json_pointer", "pointer":"", "semantic_value":true}));
     }
+    let output = snapshot_envelope(&snapshot, &transaction, requested_owner).map_err(|err| {
+        FunctionCallError::RespondToModel(format!("failed to serialize recovery result: {err}"))
+    })?;
+    attempt.selection = Some(ObservedSelection {
+        successful,
+        complete: output["complete"] == true,
+        retained_artifact_complete: output["retained_artifact_complete"] == true,
+    });
     let inspection_delivery = successful
         && !foreign_source
-        && snapshot.historical_authenticity() == "authenticated"
+        && snapshot.authenticity() == HistoricalAuthenticity::Authenticated
         && !invocation.cancellation_token.is_cancelled();
     let acquired = if inspection_delivery {
         super::read_file::source_inspection_selectors(&output).unwrap_or_default()
@@ -555,7 +591,7 @@ async fn select_and_deliver(
     selectors.extend(acquired);
     let mut inner = recovery_tool_output(output, successful, evidence.clone());
     attempt.native_response_bytes = Some(inner.value().to_string().len() as u64);
-    attempt.phase = "delivery";
+    attempt.phase = RecoveryPhase::Delivery;
     crate::tools::context::ensure_exact_model_delivery(&inner, invocation)?;
     if (evidence.is_some() || !selectors.is_empty()) && !foreign_source {
         invocation.session.record_tool_history_recovery(

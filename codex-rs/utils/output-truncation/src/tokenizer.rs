@@ -1,3 +1,6 @@
+use super::display::OmittedLineSpan;
+use super::display::count_newlines;
+
 // Maximum decoded length among ordinary ranks in the vendored o200k_base.tiktoken.
 // Keep this bound in sync if the fixed projection vocabulary changes.
 const MAX_ORDINARY_TOKEN_BYTES: usize = 128;
@@ -200,14 +203,12 @@ pub fn truncate_model_text_with_attribution(
         let mut tail_newlines = count_newlines(&text[cut.1..]);
         loop {
             let (head, tail) = cut;
-            let first = head_newlines + 1 + line_offset;
-            let last = newline_count - tail_newlines + 1 + line_offset
-                - usize::from(text[..tail].ends_with('\n'));
-            let partial = (head > 0 && !text[..head].ends_with('\n'))
-                || (tail < text.len() && !text[..tail].ends_with('\n'));
-            let coordinates = format!(
-                "\n[omitted lines {first}-{last} of {total_lines}{}",
-                if partial { "; boundary lines partially retained" } else { "" }
+            let span = OmittedLineSpan::from_counts(
+                text,
+                cut,
+                head_newlines,
+                newline_count - tail_newlines,
+                line_offset,
             );
 
             // Try the real marker before spending evidence on it. Artifact
@@ -216,11 +217,11 @@ pub fn truncate_model_text_with_attribution(
             let marker_budget = budget - evidence_reserve;
             let artifact_marker = artifact_id
                 .filter(|id| id.len() <= marker_budget.saturating_mul(4))
-                .map(|id| format!("{coordinates}; artifact_id={id}]\n"));
+                .map(|id| span.marker(total_lines, Some(id)));
             let marker = artifact_marker
                 .filter(|marker| model_token_count(marker) <= marker_budget)
                 .or_else(|| {
-                    let marker = format!("{coordinates}]\n");
+                    let marker = span.marker(total_lines, None);
                     (model_token_count(&marker) <= marker_budget).then_some(marker)
                 })
                 .unwrap_or_else(|| "…".to_owned());
@@ -228,7 +229,7 @@ pub fn truncate_model_text_with_attribution(
             let packet = format!("{}{marker}{}", &text[..head], &text[tail..]);
             let cost = model_token_count(&packet);
             if cost <= budget || retained == 0 {
-                return (packet, cut, (first, last), marker);
+                return (packet, cut, (span.first, span.last), marker);
             }
             let excess = (cost - budget).min(retained.saturating_sub(32));
             retained = retained.saturating_sub(excess.max(1).max(retained / 100));
@@ -313,8 +314,4 @@ fn omitted_search_counts(text: &str, head: usize, tail: usize, records: &[Search
         |_| String::new(),
         |counts| format!("Omitted hits by file: {counts}\n"),
     )
-}
-
-fn count_newlines(text: &str) -> usize {
-    text.bytes().filter(|&byte| byte == b'\n').count()
 }

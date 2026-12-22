@@ -24,11 +24,18 @@ pub const MAX_BLAME_LINES: usize = 200;
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BLAME_BYTES: usize = 1024 * 1024;
 
-#[derive(Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, serde::Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BlameSource {
     Revision,
     WorkingTree,
+}
+
+impl BlameSource {
+    pub const ALL: [Self; 2] = [
+        Self::Revision,
+        Self::WorkingTree,
+    ];
 }
 
 #[derive(Serialize)]
@@ -43,6 +50,14 @@ pub enum BlameAttribution {
     Committed,
     WorkingTree,
     UnavailableHistory,
+}
+
+impl BlameAttribution {
+    pub const ALL: [Self; 3] = [
+        Self::Committed,
+        Self::WorkingTree,
+        Self::UnavailableHistory,
+    ];
 }
 
 #[derive(Serialize)]

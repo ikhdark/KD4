@@ -189,12 +189,6 @@
             "null"
           ]
         },
-        "skills": {
-          "items": {
-            "$ref": "#/definitions/SkillSummary"
-          },
-          "type": "array"
-        },
         "summary": {
           "allOf": [
             {
@@ -239,7 +233,6 @@
         "hooks",
         "marketplaceName",
         "mcpServers",
-        "skills",
         "summary"
       ],
       "type": "object"
@@ -709,6 +702,14 @@
             "null"
           ]
         },
+        "mustShowInstallationInterstitial": {
+          "default": null,
+          "description": "Only an explicit false permits skipping the installation interstitial.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "name": {
           "type": "string"
         },
@@ -750,142 +751,6 @@
         "installed",
         "name",
         "source"
-      ],
-      "type": "object"
-    },
-    "SkillInterface": {
-      "allOf": [
-        {
-          "properties": {
-            "iconLarge": {
-              "description": "Absolute output path without ordinary dot segments. The producer normalizes paths on its native platform and preserves native verbatim syntax.",
-              "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
-                "type": "string"
-              },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\[^\\\\/]+(?:[\\\\/][^\\\\/]+|$))"
-            },
-            "iconSmall": {
-              "description": "Absolute output path without ordinary dot segments. The producer normalizes paths on its native platform and preserves native verbatim syntax.",
-              "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
-                "type": "string"
-              },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\[^\\\\/]+(?:[\\\\/][^\\\\/]+|$))"
-            }
-          }
-        }
-      ],
-      "properties": {
-        "brandColor": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "defaultPrompt": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "displayName": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "iconLarge": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AbsolutePathBuf"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "iconSmall": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AbsolutePathBuf"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "shortDescription": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "SkillSummary": {
-      "properties": {
-        "description": {
-          "type": "string"
-        },
-        "enabled": {
-          "type": "boolean"
-        },
-        "interface": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/SkillInterface"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "name": {
-          "type": "string"
-        },
-        "path": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AbsolutePathBuf"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "shortDescription": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "description",
-        "enabled",
-        "name"
       ],
       "type": "object"
     }

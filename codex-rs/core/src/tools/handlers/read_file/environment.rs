@@ -1,3 +1,7 @@
+use codex_file_system::WalkStopReason;
+use codex_tool_artifacts::SelectionStatus;
+use codex_tool_artifacts::ToolOutputSelectorStatus;
+use codex_tool_artifacts::source::ReadMode;
 use codex_tools::JsonToolOutput;
 use serde_json::json;
 
@@ -159,7 +163,10 @@ pub(super) async fn read_environment_file(
         }
     };
     let coordinator = invocation.session.services.agent_control.task_coordinator();
-    if let Some(binding) = coordinator.binding_for_turn(turn)
+    // Assignment inspection resolves aliases by design. A confined read
+    // must never follow those aliases, even for proof metadata.
+    if !args.confined()
+        && let Some(binding) = coordinator.binding_for_turn(turn)
         && binding.thread_id.as_deref() == Some(invocation.session.thread_id.to_string().as_str())
         && let Some(store) = coordinator.store()
         && let Some(start) = store.prepare_source_inspection(
@@ -218,17 +225,21 @@ pub(super) async fn read_environment_file(
     // Execution backends validate the opened regular file and enforce the
     // byte limit during the stable read. Avoid a separate RPC/helper launch
     // on success; retain metadata only to explain failures as before.
-    let result = if source_inspection.is_some() {
-        fs.read_file_bounded_with_source(&path, MAX_FILE_BYTES, Some(&sandbox)).await
-            .map(|result| result.map(|(bytes, opened)| {
-                if !source_inspection.as_ref().is_some_and(|source|
-                    source.start.canonical_path().is_some_and(|expected| opened.as_deref() == Some(expected)))
-                {
-                    *source_inspection = None;
-                    *inspection_proof_error = Some("Native read did not bind the opened source to the assignment's canonical inspection target; no source_inspection receipt was recorded.".into());
-                }
-                bytes
-            }))
+    let result = if args.confined() || source_inspection.is_some() {
+        let read = if args.confined() {
+            fs.read_file_bounded_no_follow(&path, MAX_FILE_BYTES, Some(&sandbox)).await
+        } else {
+            fs.read_file_bounded_with_source(&path, MAX_FILE_BYTES, Some(&sandbox)).await
+        };
+        read.map(|result| result.map(|(bytes, opened)| {
+            if source_inspection.as_ref().is_some_and(|source|
+                !source.start.canonical_path().is_some_and(|expected| opened.as_deref() == Some(expected)))
+            {
+                *source_inspection = None;
+                *inspection_proof_error = Some("Native read did not bind the opened source to the assignment's canonical inspection target; no source_inspection receipt was recorded.".into());
+            }
+            bytes
+        }))
     } else {
         fs.read_file_bounded(&path, MAX_FILE_BYTES, Some(&sandbox)).await
     };
@@ -236,6 +247,16 @@ pub(super) async fn read_environment_file(
     // with no effects; preserve the specific missing-path receipt below.
     let contents = match result {
         Ok(Some(contents)) => contents,
+        // Do not diagnose through metadata, suggestions or a range fallback
+        // that could follow a link after a guarded open failed.
+        Err(error) if args.confined() => {
+            return Err(FunctionCallError::RespondToModel(format!("confined read failed: {error}")));
+        }
+        Ok(None) if args.confined() => {
+            return Err(FunctionCallError::RespondToModel(
+                format!("confined file exceeds {MAX_FILE_MIB} MiB or changed during the read"),
+            ));
+        }
         failure => {
             // Metadata and listings are later observations, not the failed read.
             // Preserve its original cause even if diagnostic I/O fails or the
@@ -352,15 +373,15 @@ pub(super) async fn read_environment_file(
                     *source_inspection = None;
                     let output = JsonToolOutput::with_success(json!({
                         "path": native_path, "canonical_uri": path.to_string(),
-                        "environment_id": environment.environment_id, "read_mode": "not_found",
+                        "environment_id": environment.environment_id, "read_mode": ReadMode::NotFound,
                         "source_bytes_acquired": 0,
                         "complete": false, "delivered_selection_complete": false,
-                        "selection_status": "failed", "file_complete": false,
+                        "selection_status": SelectionStatus::Failed, "file_complete": false,
                         "retained_bytes": 0, "retained_artifact_complete": false,
                         // A script that prints only each row's text must still see
                         // the observation: with no row it printed nothing, and the
                         // live check spent two more requests establishing absence.
-                        "results": [{"status": "not_found", "complete": false, "text": note}],
+                        "results": [{"status": ToolOutputSelectorStatus::NotFound, "complete": false, "text": note}],
                         "existing_paths": existing, "delivery_note": note,
                     }), Some(true));
                     crate::tools::context::ensure_exact_model_delivery(&output, invocation)?;
@@ -421,7 +442,7 @@ pub(super) async fn read_environment_file(
                         || listing
                             .unexplored
                             .iter()
-                            .any(|stop| stop.reason != "depth_limit"));
+                            .any(|stop| stop.known_reason() != Some(WalkStopReason::DepthLimit)));
                 return Err(diagnostic_error(format!(
                     "read_file requires a regular file; this path is a directory. Immediate entries (not file contents): {}. Use a file path, or inspect_files with operation 'list' if available for a larger listing.",
                     json!({"path":path.inferred_native_path_string(), "entries":listing.entries,
@@ -444,8 +465,8 @@ pub(super) async fn read_environment_file(
                             .unwrap_or_else(|| encoding::Classification::unsupported(
                                 "file exceeds the 8 MiB text snapshot limit; readable prefix does not establish whole-file encoding or format".into(), None,
                             ));
-                        return unsupported_text_output(invocation, &path, &environment.environment_id,
-                            (prefix.file_bytes, prefix.bytes.len(), Some(&prefix.revision)), classification, None, None).await;
+                        return unsupported_text_output(invocation, args, &path, &environment.environment_id,
+                            (prefix.file_bytes, prefix.bytes.len(), Some(&prefix.revision)), classification, (None, None)).await;
                     }
                     return ranges::read_ranges(invocation, args, fs.as_ref(), &path, &sandbox,
                         &environment.environment_id).await.map(EnvironmentFileRead::Ranges);
@@ -461,13 +482,13 @@ pub(super) async fn read_environment_file(
     let (contents, decoded) = match decode(contents).await? {
         encoding::DecodedFile::Text(contents, decoded) => (contents, decoded),
         encoding::DecodedFile::Unsupported(classification, snapshot) => {
-            let (snapshot, search) = if args.selectors.is_some() {
+            let withheld = if args.selectors.is_some() {
                 (None, snapshot.and_then(|bytes| WithheldSearch::prepare(args, bytes)))
             } else {
                 (snapshot.filter(|_| source_inspection.is_none()), None)
             };
-            return unsupported_text_output(invocation, &path, &environment.environment_id,
-                (file_bytes as u64, file_bytes, None), classification, snapshot, search).await;
+            return unsupported_text_output(invocation, args, &path, &environment.environment_id,
+                (file_bytes as u64, file_bytes, None), classification, withheld).await;
         }
     };
     if decoded.is_some() && source_inspection.take().is_some() {

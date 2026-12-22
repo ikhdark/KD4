@@ -6,6 +6,11 @@ use std::{
     hash::Hash,
 };
 
+type PreparedQuery<'q, 's, D> = (
+    HashMap<&'q D, Option<(&'s HashSet<usize>, f32)>>,
+    Vec<(&'q D, f32)>,
+);
+
 /// A document scored by the BM25 algorithm. K is the type of the document id.
 #[derive(PartialEq, Debug)]
 pub struct ScoredDocument<K> {
@@ -202,10 +207,7 @@ where
     fn prepare_query<'q>(
         &self,
         query: impl IntoIterator<Item = &'q D>,
-    ) -> (
-        HashMap<&'q D, Option<(&HashSet<usize>, f32)>>,
-        Vec<(&'q D, f32)>,
-    )
+    ) -> PreparedQuery<'q, '_, D>
     where
         D: 'q,
     {

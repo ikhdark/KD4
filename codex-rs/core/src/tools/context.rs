@@ -155,13 +155,10 @@ pub(crate) async fn deliver_exact_or_retain(
     if ensure_exact_model_delivery(&output, invocation).is_ok() {
         return Ok(boxed_tool_output(output));
     }
-    let canonical = CanonicalToolResult::json(output.value().clone());
-    let home = invocation.step_context.turn.config.codex_home.as_path();
-    let thread_id = invocation.session.thread_id.to_string();
-    let artifact = crate::tools::command_output_artifact::create_tool_history_output_artifact(
-        home, &thread_id, &canonical,
-    )
-    .await;
+    let canonical = Arc::new(CanonicalToolResult::json(output.value().clone()));
+    let artifact = invocation.session
+        .create_source_snapshot_artifact(invocation.call_id.clone(), Arc::clone(&canonical), None)
+        .await;
     let Some(artifact_id) = artifact.artifact_id().filter(|_| {
         artifact.complete
             && artifact.retained_bytes == canonical.exact_bytes
@@ -251,6 +248,15 @@ pub(crate) enum RequiredToolTerminalCause {
     Failure,
 }
 
+impl RequiredToolTerminalCause {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::Failure => "failed",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RequiredToolTerminal {
     pub(crate) call_id: String,
@@ -279,32 +285,50 @@ pub(crate) fn failed_patch_text(text: &str, retry: Option<&JsonValue>) -> String
     }
 }
 
+/// The shared disposition tag, independent of each owner's retained result shape.
+#[derive(Clone, Copy, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HandlerDisposition {
+    SettledSuccess,
+    SettledFailure,
+    Unresolved,
+}
+
 pub struct AbortedToolOutput {
     pub message: String,
     pub recovery: Option<JsonValue>,
 }
 
 impl AbortedToolOutput {
-    fn failure(&self) -> codex_protocol::tool_failure::ToolFailure {
+    pub(crate) const STATUS: &'static str = "aborted";
+
+    fn failure(&self) -> ToolFailure {
         use codex_protocol::tool_failure::ToolEffectsState;
-        use codex_protocol::tool_failure::ToolFailure;
-        use codex_protocol::tool_failure::ToolFailureCode;
+        use codex_protocol::tool_failure::ToolExecutionState;
+        use serde::Deserialize;
+
         let mut failure = ToolFailure::new(ToolFailureCode::Cancelled, &self.message);
         if let Some(recovery) = &self.recovery {
             let settlement = &recovery["handler_settlement"];
-            if settlement["disposition"] == "settled_success" {
-                failure.execution_state = codex_protocol::tool_failure::ToolExecutionState::Completed;
-            } else if settlement["disposition"] == "settled_failure"
-                && let Some(result) = settlement.get("result").filter(|result| !result.is_null())
-            {
-                failure.execution_state = result.get("tool_failure")
-                    .and_then(|value| serde_json::from_value::<ToolFailure>(value.clone()).ok())
-                    .map(|failure| failure.execution_state)
-                    .unwrap_or(codex_protocol::tool_failure::ToolExecutionState::Completed);
-            }
-            failure.effects = match recovery["effects_state"].as_str() {
-                Some("none") => ToolEffectsState::None,
-                Some("reported") => ToolEffectsState::Reported,
+            // Only string tags are valid. Never promote a missing, unknown or
+            // malformed disposition to evidence that execution finished.
+            let disposition = settlement.get("disposition")
+                .filter(|tag| tag.is_string())
+                .and_then(|tag| HandlerDisposition::deserialize(tag).ok());
+            failure.execution_state = match disposition {
+                Some(HandlerDisposition::SettledSuccess) => ToolExecutionState::Completed,
+                Some(HandlerDisposition::SettledFailure) if !settlement["result"].is_null() => {
+                    settlement["result"].get("tool_failure")
+                        .and_then(|value| ToolFailure::deserialize(value).ok())
+                        .map(|failure| failure.execution_state)
+                        .unwrap_or(ToolExecutionState::Completed)
+                }
+                Some(HandlerDisposition::SettledFailure | HandlerDisposition::Unresolved) | None => {
+                    failure.execution_state
+                }
+            };
+            failure.effects = match &recovery["effects_state"] {
+                tag @ JsonValue::String(_) => ToolEffectsState::deserialize(tag).unwrap_or(ToolEffectsState::Unknown),
                 _ => ToolEffectsState::Unknown,
             };
             // Only the cancellation owner certifies a no-effect call safe to
@@ -358,7 +382,7 @@ impl ToolOutput for AbortedToolOutput {
             )],
             spillable_text: vec![self.rendered().into()],
             // tool_failure.details carries the recovery; do not repeat it.
-            essential_inline: serde_json::json!({ "state": "aborted", "tool_failure": self.failure() }),
+            essential_inline: serde_json::json!({ "state": Self::STATUS, "tool_failure": self.failure() }),
             requested_limit: None,
             predetermined_ranges: Vec::new(),
             predetermined_json_pointers: Vec::new(),
@@ -367,7 +391,7 @@ impl ToolOutput for AbortedToolOutput {
 
     fn sampling_request_signal(&self) -> Option<JsonValue> {
         Some(serde_json::json!({
-            "outcome": "recoverable_cancellation",
+            "outcome": crate::session::turn_execution::SamplingToolOutcomeKind::RecoverableCancellation.as_str(),
             "tool_failure": self.failure(),
         }))
     }
@@ -392,7 +416,7 @@ impl ToolOutput for AbortedToolOutput {
             ToolPayload::ToolSearch { .. } => {
                 code_mode_tool_search_result(CodeModeToolSearchStatus::Aborted, Vec::new(), None)
             }
-            _ => serde_json::json!({ "status": "aborted", "message": self.message, "tool_failure": self.failure() }),
+            _ => serde_json::json!({ "status": Self::STATUS, "message": self.message, "tool_failure": self.failure() }),
         }
     }
 }

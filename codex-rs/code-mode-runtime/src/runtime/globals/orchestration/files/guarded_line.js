@@ -1,4 +1,5 @@
 function installGuardedLine({fail, capability}) {
+  const LineStatus = Object.freeze({Ambiguous: "AMBIGUOUS", Unchanged: "UNCHANGED", Verified: "VERIFIED"});
   // The same path goes to native read and into the patch's unquoted, trimmed
   // header. Reject ambiguous and non-local spellings, but leave resolution
   // and access checks to the native tools.
@@ -45,9 +46,9 @@ function installGuardedLine({fail, capability}) {
       const indices = value => lines.flatMap((line, i) => i % 2 === 0 && line === value ? [i] : []);
       const hit = indices(before), present = indices(after);
       if (hit.length > 1 || (hit.length && present.length) || present.length > 1)
-        return { status: "AMBIGUOUS", success: false };
+        return { status: LineStatus.Ambiguous, success: false };
       if (!hit.length && present.length === 1)
-        return { status: "UNCHANGED", content: old, path: source.path, environment_id: source.environment_id,
+        return { status: LineStatus.Unchanged, content: old, path: source.path, environment_id: source.environment_id,
           source_sha256: hash };
       if (hit.length !== 1) throw new Error("old line missing");
       lines[hit[0]] = after;
@@ -55,7 +56,7 @@ function installGuardedLine({fail, capability}) {
       const patch = "*** Begin Patch\n*** Update File: " + path + "\n@@ codex-range " + n + ":" + n +
         " sha256:" + hash + "\n+" + after + "\n*** End Patch";
       const p = await capability("apply_patch")(patch);
-      if (p.success !== true || p.outcome !== "committed")
+      if (p.success !== true || p.outcome !== PatchOutcome.Committed)
         fail("edit refused; do not retry", p);
       let readback;
       try { readback = await get(); }
@@ -65,7 +66,7 @@ function installGuardedLine({fail, capability}) {
       const [result, content] = readback;
       if (content !== signature + lines.join("") || result.path !== source.path || result.environment_id !== source.environment_id)
         fail("edit committed; exact readback differs; do not retry", { patch: p, readback: result });
-      return { status: "VERIFIED", content, path: result.path, environment_id: result.environment_id,
+      return { status: LineStatus.Verified, content, path: result.path, environment_id: result.environment_id,
         before_sha256: hash, source_sha256: result.source_sha256 };
     },
   });

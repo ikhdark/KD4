@@ -183,23 +183,6 @@ impl CodexResponsesMetadata {
         self.session_id.clone()
     }
 
-    /// Auxiliary work has one durable attempt identity, not a synthetic coding turn.
-    pub fn for_bug_classifier(attempt_id: &str, thread_id: &str, bug_id: i64) -> Self {
-        let mut metadata = Self::new(
-            String::new(),
-            attempt_id.to_string(),
-            attempt_id.to_string(),
-            String::new(),
-        );
-        metadata.request_kind = Some(CodexResponsesRequestKind::Auxiliary);
-        metadata.turn_id = Some(attempt_id.to_string());
-        metadata.extra.insert("bug_id".into(), bug_id.to_string());
-        metadata
-            .extra
-            .insert("originating_thread_id".into(), thread_id.to_string());
-        metadata
-    }
-
     pub fn has_turn_metadata(&self) -> bool {
         self.request_kind.is_some()
     }
@@ -307,25 +290,21 @@ impl CodexResponsesMetadata {
 }
 
 pub fn subagent_header_value(session_source: &SessionSource) -> Option<String> {
-    match session_source {
-        SessionSource::SubAgent(subagent_source) => match subagent_source {
-            SubAgentSource::Review => Some("review".to_string()),
-            SubAgentSource::Compact => Some("compact".to_string()),
-            SubAgentSource::ThreadSpawn { .. } => Some("collab_spawn".to_string()),
-            SubAgentSource::Other(label) => Some(label.clone()),
-        },
-        SessionSource::Cli
-        | SessionSource::VSCode
-        | SessionSource::Exec
-        | SessionSource::Mcp
-        | SessionSource::Custom(_)
-        | SessionSource::Unknown => None,
-    }
+    let source = subagent_source(session_source)?;
+    // Thread spawns use a historical header alias, unlike request metadata.
+    Some(match source {
+        SubAgentSource::ThreadSpawn { .. } => "collab_spawn",
+        _ => source.kind(),
+    }.to_owned())
 }
 
 pub fn subagent_metadata_kind(session_source: &SessionSource) -> Option<String> {
+    subagent_source(session_source).map(|source| source.kind().to_owned())
+}
+
+fn subagent_source(session_source: &SessionSource) -> Option<&SubAgentSource> {
     match session_source {
-        SessionSource::SubAgent(subagent_source) => Some(subagent_source.kind().to_string()),
+        SessionSource::SubAgent(source) => Some(source),
         SessionSource::Cli
         | SessionSource::VSCode
         | SessionSource::Exec

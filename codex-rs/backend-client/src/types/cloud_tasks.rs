@@ -57,6 +57,10 @@ impl CodeTaskDetailsResponse {
         }
         Ok(())
     }
+
+    fn output_turns(&self) -> impl Iterator<Item = &Turn> {
+        self.current_diff_task_turn.iter().chain(&self.current_assistant_turn)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -175,21 +179,17 @@ impl ContentFragment {
 }
 
 impl TurnItem {
+    fn is_message(&self) -> bool {
+        self.kind == "message"
+    }
+
     fn diff_text(&self) -> Option<String> {
-        if self.kind == "output_diff" {
-            if let Some(diff) = &self.diff
-                && !diff.is_empty()
-            {
-                return Some(diff.clone());
-            }
-        } else if self.kind == "pr"
-            && let Some(payload) = &self.output_diff
-            && let Some(diff) = &payload.diff
-            && !diff.is_empty()
-        {
-            return Some(diff.clone());
-        }
-        None
+        let diff = match self.kind.as_str() {
+            "output_diff" => self.diff.as_ref(),
+            "pr" => self.output_diff.as_ref()?.diff.as_ref(),
+            _ => None,
+        };
+        diff.filter(|text| !text.is_empty()).cloned()
     }
 }
 
@@ -205,7 +205,7 @@ impl Turn {
         let output: Vec<_> = self
             .output_items
             .iter()
-            .filter(|item| item.kind == "message")
+            .filter(|item| item.is_message())
             .filter(|item| item.role.as_deref().is_none_or(|role| role == "assistant"))
             .filter_map(|item| message_text_parts(&item.content))
             .collect();
@@ -232,7 +232,7 @@ impl Turn {
         let parts: Vec<&str> = self
             .input_items
             .iter()
-            .filter(|item| item.kind == "message")
+            .filter(|item| item.is_message())
             .filter(|item| {
                 item.role
                     .as_deref()
@@ -295,13 +295,7 @@ pub trait CodeTaskDetailsResponseExt {
 
 impl CodeTaskDetailsResponseExt for CodeTaskDetailsResponse {
     fn unified_diff(&self) -> Option<String> {
-        [
-            self.current_diff_task_turn.as_ref(),
-            self.current_assistant_turn.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .find_map(Turn::unified_diff)
+        self.output_turns().find_map(Turn::unified_diff)
     }
 
     fn assistant_text_messages(&self) -> Vec<String> {
@@ -311,23 +305,9 @@ impl CodeTaskDetailsResponseExt for CodeTaskDetailsResponse {
             let messages = assistant.message_texts();
             return if messages.is_empty() { diff.message_texts() } else { messages };
         }
-        let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for turn in [
-            self.current_diff_task_turn.as_ref(),
-            self.current_assistant_turn.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Some(id) = turn.id.as_deref().filter(|id| !id.is_empty())
-                && !seen.insert(id)
-            {
-                continue;
-            }
-            out.extend(turn.message_texts());
-        }
-        out
+        // Only these two turns can overlap, and the shared non-empty ID
+        // case above prefers the assistant representation.
+        self.output_turns().flat_map(Turn::message_texts).collect()
     }
 
     fn user_text_prompt(&self) -> Option<String> {

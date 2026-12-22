@@ -598,13 +598,6 @@ impl CodexThread {
         self.codex.state_db()
     }
 
-    /// Read the effective config and thread settings at the same state boundary.
-    pub async fn config_snapshot_with_runtime_config(
-        &self,
-    ) -> (ThreadConfigSnapshot, Arc<crate::config::Config>, Arc<codex_login::AuthManager>) {
-        self.codex.session.snapshot_with_runtime_config().await
-    }
-
     pub async fn config_snapshot(&self) -> ThreadConfigSnapshot {
         self.codex.thread_config_snapshot().await
     }

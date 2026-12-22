@@ -47,10 +47,6 @@ impl CodeModeService {
         self
     }
 
-    pub(crate) fn session_provider(&self) -> Arc<dyn CodeModeSessionProvider> {
-        Arc::clone(&self.session_provider)
-    }
-
     /// Whether the host could be located at startup. When it cannot, cells
     /// report the startup failure; no tool runs any other way.
     pub(crate) fn is_available(&self) -> bool {
@@ -131,7 +127,7 @@ impl CodeModeService {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(step_context);
         }
         if let Ok(started) = &result {
-            self.packet_admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            self.lock_packets()
                 .cells.entry(started.cell_id.to_string()).or_default().receipt_permit = Some(Arc::new(permit));
         }
         result
@@ -220,10 +216,19 @@ impl CodeModeService {
     pub(crate) fn record_owner_drained_continuation(
         &self,
         cell_id: &CellId,
+        ordinal: usize,
         continuation: crate::session::turn_execution::PendingOwnerDrainedContinuation,
     ) {
+        // Transfer custody under the same packet → broker lock order as admission.
+        // The call remains pending for result retention, but cannot produce another receipt.
+        let mut admission = self.lock_packets();
         self.dispatch_broker
             .record_continuation(cell_id, continuation);
+        if let Some(call) = admission.metrics_mut(cell_id.as_str())
+            .and_then(|metrics| metrics.pending_calls.get_mut(&ordinal))
+        {
+            call.continuation_reserved = false;
+        }
     }
 
     pub(crate) fn owner_drained_continuation_snapshot(

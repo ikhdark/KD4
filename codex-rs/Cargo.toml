@@ -19,7 +19,6 @@ members = [
     "app-server-test-client",
     "apply-patch",
     "arg0",
-    "feedback",
     "features",
     "install-context",
     "codex-backend-openapi-models",
@@ -37,11 +36,9 @@ members = [
     "context-fragments",
     "conversation",
     "shell-command",
-    "skills",
     "core",
     "runtime-config",
     "core-plugins",
-    "core-skills",
     "hooks",
     "http-client",
     "exec",
@@ -55,7 +52,6 @@ members = [
     "ext/image-generation",
     "ext/items",
     "ext/mcp",
-    "ext/skills",
     "ext/web-search",
     "file-search",
     "file-watcher",
@@ -155,7 +151,6 @@ codex-conversation = { path = "conversation" }
 codex-core = { path = "core" }
 codex-runtime-config = { path = "runtime-config" }
 codex-core-plugins = { path = "core-plugins" }
-codex-core-skills = { path = "core-skills" }
 codex-exec = { path = "exec" }
 codex-file-system = { path = "file-system" }
 codex-exec-server-protocol = { path = "exec-server-protocol" }
@@ -166,7 +161,6 @@ codex-extension-items = { path = "ext/items" }
 codex-image-generation-extension = { path = "ext/image-generation" }
 codex-experimental-api-macros = { path = "codex-experimental-api-macros" }
 codex-features = { path = "features" }
-codex-feedback = { path = "feedback" }
 codex-install-context = { path = "install-context" }
 codex-file-search = { path = "file-search" }
 codex-file-watcher = { path = "file-watcher" }
@@ -191,8 +185,6 @@ codex-rmcp-client = { path = "rmcp-client" }
 codex-rollout = { path = "rollout" }
 codex-sandboxing = { path = "sandboxing" }
 codex-shell-command = { path = "shell-command" }
-codex-skills-extension = { path = "ext/skills" }
-codex-skills = { path = "skills" }
 codex-state = { path = "state" }
 codex-stdio-to-uds = { path = "stdio-to-uds" }
 codex-terminal-detection = { path = "terminal-detection" }
@@ -259,7 +251,6 @@ icu_locale_core = "2.4.0"
 icu_provider = { version = "2.4.0", features = ["sync"] }
 ignore = "0.4.34"
 image = { version = "0.25.10", default-features = false }
-include_dir = "0.7.4"
 indexmap = { version = "2.14.2", features = ["serde"] }
 inventory = "0.3.25"
 jsonptr = { version = "0.8.2", default-features = false }
@@ -307,15 +298,11 @@ rustls-pki-types = "1.15.1"
 # 1.x removes the schema object APIs and changes the generated schema contracts.
 schemars = { version = "0.8.22", features = ["indexmap2"] }
 semver = "1.0.28"
-# Only the envelope types are used; codex-feedback sends envelopes through
-# codex-http-client so uploads honor Codex CA/proxy policy and report failures.
-sentry = { version = "0.49.5", default-features = false }
 serde = { version = "1.0.229", features = ["rc"] }
 serde_ignored = "0.1.14"
 serde_json = { version = "1.0.154", features = ["alloc", "arbitrary_precision", "float_roundtrip", "preserve_order", "raw_value"] }
 serde_path_to_error = "0.1.20"
 serde_with = "3.24.0"
-noyalib = { version = "0.0.65", features = ["compat-serde-yaml"] }
 sha1 = "0.11.0"
 sha2 = "0.11.1"
 shlex = "2.0.1"

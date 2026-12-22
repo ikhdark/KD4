@@ -90,28 +90,35 @@ pub(crate) fn logging_enabled() -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AgentCommunicationLogMetadata {
-    content_type: &'static str,
-    content_bytes: usize,
+enum AgentCommunicationState {
+    Send,
+    Receive,
+}
+
+impl AgentCommunicationState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+            Self::Receive => "receive",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentCommunicationLogMetadata {
+    Encrypted(usize),
+    Plain(usize),
 }
 
 pub(crate) fn agent_communication_log_metadata(
     communication: &InterAgentCommunication,
 ) -> AgentCommunicationLogMetadata {
     if communication.content.is_empty() {
-        AgentCommunicationLogMetadata {
-            content_type: "encrypted",
-            content_bytes: communication
-                .encrypted_content
-                .as_deref()
-                .unwrap_or_default()
-                .len(),
-        }
+        AgentCommunicationLogMetadata::Encrypted(
+            communication.encrypted_content.as_deref().unwrap_or_default().len(),
+        )
     } else {
-        AgentCommunicationLogMetadata {
-            content_type: "plain",
-            content_bytes: communication.content.len(),
-        }
+        AgentCommunicationLogMetadata::Plain(communication.content.len())
     }
 }
 
@@ -121,17 +128,21 @@ pub(crate) fn emit_agent_communication_send(
     metadata: AgentCommunicationLogMetadata,
     receiver_thread_id: ThreadId,
 ) {
+    let (content_type, content_bytes) = match metadata {
+        AgentCommunicationLogMetadata::Encrypted(bytes) => ("encrypted", bytes),
+        AgentCommunicationLogMetadata::Plain(bytes) => ("plain", bytes),
+    };
     tracing::info!(
         target: AGENT_COMMUNICATION_TARGET,
         {
             event.name = "codex.agent_communication",
             communication_id,
             kind = context.kind.as_str(),
-            state = "send",
+            state = AgentCommunicationState::Send.as_str(),
             sender_thread_id = %context.sender_thread_id,
             receiver_thread_id = %receiver_thread_id,
-            content_type = metadata.content_type,
-            content_bytes = metadata.content_bytes,
+            content_type,
+            content_bytes,
         },
         "agent communication"
     );
@@ -143,7 +154,7 @@ pub(crate) fn emit_agent_communication_receive(communication_id: &str) {
         {
             event.name = "codex.agent_communication",
             communication_id,
-            state = "receive",
+            state = AgentCommunicationState::Receive.as_str(),
         },
         "agent communication"
     );

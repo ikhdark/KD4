@@ -61,12 +61,12 @@ pub(crate) fn record_init_result<T>(
     duration: Duration,
     result: &anyhow::Result<T>,
 ) {
-    let outcome = DbOutcomeTags::from_result(result);
+    let outcome = DbOutcome::from_result(result);
     let tags = [
-        ("status", outcome.status),
+        ("status", outcome.as_ref()),
         ("phase", phase),
         ("db", db.as_str()),
-        ("error", outcome.error),
+        ("error", outcome.error()),
     ];
     record_counter(telemetry, DB_INIT_METRIC, &tags);
     record_duration(telemetry, DB_INIT_DURATION_METRIC, duration, &tags);
@@ -105,16 +105,16 @@ impl<'a> RuntimeInitTimer<'a> {
     }
 
     pub(crate) fn finish<T>(mut self, result: &anyhow::Result<T>) {
-        self.record(DbOutcomeTags::from_result(result));
+        self.record(DbOutcome::from_result(result));
     }
 
-    fn record(&mut self, outcome: DbOutcomeTags) {
+    fn record(&mut self, outcome: DbOutcome) {
         if let Some(started) = self.started.take() {
             let tags = [
-                ("status", outcome.status),
+                ("status", outcome.as_ref()),
                 ("phase", self.phase),
                 ("db", "runtime"),
-                ("error", outcome.error),
+                ("error", outcome.error()),
                 ("operation", self.operation),
             ];
             record_duration(
@@ -129,32 +129,60 @@ impl<'a> RuntimeInitTimer<'a> {
 
 impl Drop for RuntimeInitTimer<'_> {
     fn drop(&mut self) {
-        self.record(DbOutcomeTags {
-            status: "cancelled",
-            error: "none",
-        });
+        self.record(DbOutcome::Cancelled);
     }
+}
+
+#[derive(strum::AsRefStr)]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum LogOperation {
+    Insert,
+    Retention,
+}
+
+#[derive(strum::AsRefStr)]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum LogPhase {
+    PoolAcquire,
+    FencePoolAcquire,
+    TransactionBegin,
+    Execute,
+    Commit,
+    Decision,
+    Deletion,
+    Vacuum,
+}
+
+#[derive(strum::AsRefStr)]
+#[strum(serialize_all = "snake_case", prefix = "cleanup_")]
+pub(crate) enum LogRetentionEvent {
+    Started,
+    Completed,
+    ProgressPending,
+    Failed,
+    RetryPending,
+    Coalesced,
 }
 
 pub(crate) fn record_log_phase<T>(
     telemetry: Option<&dyn DbTelemetry>,
-    operation: &'static str,
-    phase: &'static str,
+    operation: LogOperation,
+    phase: LogPhase,
     duration: Duration,
     result: &anyhow::Result<T>,
 ) {
-    let outcome = DbOutcomeTags::from_result(result);
+    let outcome = DbOutcome::from_result(result);
     let tags = [
-        ("operation", operation),
-        ("phase", phase),
-        ("status", outcome.status),
-        ("error", outcome.error),
+        ("operation", operation.as_ref()),
+        ("phase", phase.as_ref()),
+        ("status", outcome.as_ref()),
+        ("error", outcome.error()),
     ];
     record_duration(telemetry, DB_LOG_PHASE_DURATION_METRIC, duration, &tags);
 }
 
-pub(crate) fn record_log_retention_event(telemetry: Option<&dyn DbTelemetry>, event: &'static str) {
-    record_counter(telemetry, DB_LOG_RETENTION_METRIC, &[("event", event)]);
+pub(crate) fn record_log_retention_event(telemetry: Option<&dyn DbTelemetry>, event: LogRetentionEvent) {
+    record_counter(telemetry, DB_LOG_RETENTION_METRIC, &[("event", event.as_ref())]);
 }
 
 pub fn record_fallback(
@@ -190,49 +218,71 @@ fn resolve_telemetry(telemetry: Option<&dyn DbTelemetry>) -> Option<&dyn DbTelem
     telemetry.or_else(|| PROCESS_DB_TELEMETRY.get().map(AsRef::as_ref))
 }
 
-struct DbOutcomeTags {
-    status: &'static str,
-    error: &'static str,
+#[derive(strum::AsRefStr)]
+#[strum(serialize_all = "snake_case")]
+enum DbOutcome {
+    Success,
+    Failed(DbErrorKind),
+    Cancelled,
 }
 
-impl DbOutcomeTags {
+impl DbOutcome {
     fn from_result<T>(result: &anyhow::Result<T>) -> Self {
         match result {
-            Ok(_) => Self {
-                status: "success",
-                error: "none",
-            },
-            Err(err) => Self {
-                status: "failed",
-                error: classify_error(err),
-            },
+            Ok(_) => Self::Success,
+            Err(error) => Self::Failed(classify_error(error)),
+        }
+    }
+
+    fn error(&self) -> &str {
+        match self {
+            Self::Success | Self::Cancelled => "none",
+            Self::Failed(kind) => kind.as_ref(),
         }
     }
 }
 
-fn classify_error(err: &anyhow::Error) -> &'static str {
-    let mut fallback = "unknown";
+#[derive(PartialEq, Eq, strum::AsRefStr)]
+#[strum(serialize_all = "snake_case")]
+enum DbErrorKind {
+    Unknown,
+    Migration,
+    Serde,
+    Io,
+    PoolTimeout,
+    Busy,
+    Locked,
+    Readonly,
+    Corrupt,
+    Full,
+    Cantopen,
+    Schema,
+    Constraint,
+}
+
+fn classify_error(err: &anyhow::Error) -> DbErrorKind {
+    let mut fallback = DbErrorKind::Unknown;
     for cause in err.chain() {
         if let Some(sqlx_err) = cause.downcast_ref::<sqlx::Error>() {
             let kind = classify_sqlx_error(sqlx_err);
-            if kind != "unknown" {
+            if kind != DbErrorKind::Unknown {
                 return kind;
             }
         }
         if cause.is::<sqlx::migrate::MigrateError>() {
-            fallback = "migration";
+            fallback = DbErrorKind::Migration;
         }
         if cause.downcast_ref::<serde_json::Error>().is_some() {
-            return "serde";
+            return DbErrorKind::Serde;
         }
         if cause.downcast_ref::<std::io::Error>().is_some() {
-            return "io";
+            return DbErrorKind::Io;
         }
     }
     fallback
 }
 
-fn classify_sqlx_error(err: &sqlx::Error) -> &'static str {
+fn classify_sqlx_error(err: &sqlx::Error) -> DbErrorKind {
     match err {
         sqlx::Error::Database(database_error) => {
             let code = database_error
@@ -241,29 +291,29 @@ fn classify_sqlx_error(err: &sqlx::Error) -> &'static str {
                 .to_string();
             classify_sqlite_code(code.as_str())
         }
-        sqlx::Error::PoolTimedOut => "pool_timeout",
-        sqlx::Error::Io(_) => "io",
-        sqlx::Error::ColumnDecode { source, .. } if source.is::<serde_json::Error>() => "serde",
-        sqlx::Error::Decode(source) if source.is::<serde_json::Error>() => "serde",
-        _ => "unknown",
+        sqlx::Error::PoolTimedOut => DbErrorKind::PoolTimeout,
+        sqlx::Error::Io(_) => DbErrorKind::Io,
+        sqlx::Error::ColumnDecode { source, .. } if source.is::<serde_json::Error>() => DbErrorKind::Serde,
+        sqlx::Error::Decode(source) if source.is::<serde_json::Error>() => DbErrorKind::Serde,
+        _ => DbErrorKind::Unknown,
     }
 }
 
-fn classify_sqlite_code(code: &str) -> &'static str {
+fn classify_sqlite_code(code: &str) -> DbErrorKind {
     // SQLite result codes are documented at https://www.sqlite.org/rescode.html.
     // Extended codes preserve the primary code in the low byte.
     let primary_code = code.parse::<i32>().ok().map(|code| code & 0xff);
     match primary_code {
-        Some(5) => "busy",
-        Some(6) => "locked",
-        Some(8) => "readonly",
-        Some(10) => "io",
-        Some(11 | 26) => "corrupt",
-        Some(13) => "full",
-        Some(14) => "cantopen",
-        Some(17) => "schema",
-        Some(19) => "constraint",
-        _ => "unknown",
+        Some(5) => DbErrorKind::Busy,
+        Some(6) => DbErrorKind::Locked,
+        Some(8) => DbErrorKind::Readonly,
+        Some(10) => DbErrorKind::Io,
+        Some(11 | 26) => DbErrorKind::Corrupt,
+        Some(13) => DbErrorKind::Full,
+        Some(14) => DbErrorKind::Cantopen,
+        Some(17) => DbErrorKind::Schema,
+        Some(19) => DbErrorKind::Constraint,
+        _ => DbErrorKind::Unknown,
     }
 }
 

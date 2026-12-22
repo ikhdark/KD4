@@ -73,6 +73,7 @@ impl PendingCallbackRegistry {
             for id in ids {
                 let Some(entry) = self.entries.get_mut(&id) else { continue };
                 entry.delivered_connection_ids.remove(&connection_id);
+                entry.publication_fences.remove(&connection_id);
                 entry.connection_ids.remove(&connection_id);
                 // Once publication is frozen, even a picker can no longer reattach.
                 if entry.connection_ids.is_empty()
@@ -114,7 +115,14 @@ impl PendingCallbackRegistry {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RequestResolution {
+    Caller,
+    Direct(ThreadId),
+}
+
 struct PendingCallbackEntry {
+    resolution: RequestResolution,
     // Every terminal removal drops this guard, including cancellation cleanup.
     _settlement: tokio_util::sync::DropGuard,
     settlement: CancellationToken,
@@ -127,6 +135,8 @@ struct PendingCallbackEntry {
     connection_ids: HashSet<ConnectionId>,
     /// Successful initial or replay publication; only these peers may settle the callback.
     delivered_connection_ids: HashSet<ConnectionId>,
+    // On split lanes the resolution must follow the latest replay to this route.
+    publication_fences: HashMap<ConnectionId, Arc<StdMutex<Option<super::RoutePublicationFence>>>>,
 }
 
 impl PendingCallbackEntry {

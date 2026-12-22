@@ -838,6 +838,9 @@ impl<T, F, W> SubscriberBuilder<format::JsonFields, format::Format<format::Json,
 }
 
 #[cfg(feature = "env-filter")]
+type ReloadFilter<N, E, W> = crate::reload::Layer<crate::EnvFilter, Formatter<N, E, W>>;
+
+#[cfg(feature = "env-filter")]
 #[cfg_attr(docsrs, doc(cfg(feature = "env-filter")))]
 impl<N, E, W> SubscriberBuilder<N, E, crate::EnvFilter, W>
 where
@@ -847,7 +850,7 @@ where
     /// runtime.
     pub fn with_filter_reloading(
         self,
-    ) -> SubscriberBuilder<N, E, crate::reload::Layer<crate::EnvFilter, Formatter<N, E, W>>, W>
+    ) -> SubscriberBuilder<N, E, ReloadFilter<N, E, W>, W>
     {
         let (filter, _) = crate::reload::Layer::new(self.filter);
         SubscriberBuilder {

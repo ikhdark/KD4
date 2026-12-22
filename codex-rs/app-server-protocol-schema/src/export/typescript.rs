@@ -8,6 +8,7 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use codex_app_server_protocol_types as types;
+use serde_json::json;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -84,35 +85,67 @@ pub(super) fn apply_wire_constraints(v2: &Path, experimental_api: bool) -> Resul
     }
     let stdin = "({ deltaBase64: string } | { closeStdin: true })";
     let marketplace = "({ marketplacePath: string, remoteMarketplaceName?: null } | { marketplacePath?: null, remoteMarketplaceName: string })";
-    let hook_scope = r#"({ run: { scope: "thread" } } | { run: { scope: "turn" }, turnId: string })"#;
-    let hook_preview = format!(
-        r#"{hook_scope} & {{ run: {{ status: "running", entries: [], completedAt: null, durationMs: null }} }}"#
+    let hook_scope = format!(
+        "({{ run: {{ scope: {} }} }} | {{ run: {{ scope: {} }}, turnId: string }})",
+        json!(types::HookScope::Thread),
+        json!(types::HookScope::Turn),
     );
+    let hook_preview = format!(
+        "{hook_scope} & {{ run: {{ status: {}, entries: [], completedAt: null, durationMs: null }} }}",
+        json!(types::HookRunStatus::Running),
+    );
+    let output_read = format!(
+        "({{ status: {}, dataBase64: string, captureComplete: boolean }} | {{ status: {} | {}, dataBase64: null, captureComplete: null, nextCursor: null }})",
+        json!(types::ThreadCommandOutputReadStatus::Available),
+        json!(types::ThreadCommandOutputReadStatus::Incomplete),
+        json!(types::ThreadCommandOutputReadStatus::Unavailable),
+    );
+    let completed_turn = format!(
+        r#"{{ turn: {{ status: Exclude<Turn["status"], {}> }} }}"#,
+        json!(types::TurnStatus::InProgress),
+    );
+    let completed_item = format!(
+        r#"{{ item: Exclude<ThreadItem, {{ type: "mcpToolCall" }}> | (Extract<ThreadItem, {{ type: "mcpToolCall" }}> & {{ status: Exclude<Extract<ThreadItem, {{ type: "mcpToolCall" }}>["status"], {}> }}) }}"#,
+        json!(types::McpToolCallStatus::InProgress),
+    );
+    let accept = json!(types::McpServerElicitationAction::Accept);
+    let elicitation = format!(
+        "({{ action: {accept} }} | {{ action: Exclude<McpServerElicitationAction, {accept}>, content?: null }})"
+    );
+    let settings = format!(
+        "disabledPluginIds?: [] | null, collaborationMode?: {{ mode: {}, settings: {{ model?: string | null, reasoning_effort?: ReasoningEffort | null }} }} | null",
+        json!(types::ModeKind::Default),
+    );
+    let turn_start = format!("{{ toolOutput?: null, {settings} }}");
+    let thread_settings = format!("{{ {settings} }}");
     let nonempty_input = "{ input: [SubmittedUserInput, ...SubmittedUserInput[]] }";
     let stable = [
-        ("ThreadCommandOutputReadResponse", r#"({ status: "available", dataBase64: string, captureComplete: boolean } | { status: "incomplete" | "unavailable", dataBase64: null, captureComplete: null, nextCursor: null })"#),
+        ("ThreadCommandOutputReadResponse", output_read.as_str()),
         // Preserve the existing internal desktop/cloud binding, without making
         // an omitted serde-default bool mandatory for ordinary clients.
         ("ThreadStartParams", "{ ephemeral?: false | null, disabledPluginIds?: [] | null, /** @internal */ experimentalRawEvents?: boolean }"),
         ("ThreadForkParams", "{ ephemeral?: false | null }"),
         ("ThreadResumeParams", r#"{ history?: Array<Exclude<ResponseItem, { type: "other" }>> | null }"#),
-        ("TurnStartParams", r#"{ toolOutput?: null, disabledPluginIds?: [] | null, collaborationMode?: { mode: "default", settings: { model?: string | null, reasoning_effort?: ReasoningEffort | null } } | null }"#),
+        ("TurnStartParams", turn_start.as_str()),
         ("ThreadMetadataUpdateParams", "{ daybreakEnabled?: null }"),
         ("McpResourceReadParams", "{ originCallId?: null, target?: null, connectorId?: null }"),
         ("ThreadQueueAddParams", nonempty_input),
         ("ThreadQueueReplaceParams", nonempty_input),
         ("ThreadQueueUpdateParams", nonempty_input),
-        ("TurnSteerParams", "{ input: [SubmittedUserInput, ...SubmittedUserInput[]], toolOutput?: null }"),
+        (
+            "TurnSteerParams",
+            concat!(
+                "{ input: [SubmittedUserInput, ...SubmittedUserInput[]], toolOutput?: null }",
+                " & ({ queuedSubmissionId?: null, expectedRevision?: null }",
+                " | { queuedSubmissionId: string, expectedRevision: number })",
+            ),
+        ),
         (
             "ThreadInjectItemsParams",
             r#"{ items: [Exclude<InjectedResponseItem, { type: "other" | "compaction_trigger" }>, ...Exclude<InjectedResponseItem, { type: "other" | "compaction_trigger" }>[]] }"#,
         ),
         ("ThreadListParams", "({ parentThreadId?: null } | { ancestorThreadId?: null })"),
         ("ProjectListParams", "({ sortKey: ProjectSortKey } | { sortDirection?: null })"),
-        (
-            "SkillsConfigWriteParams",
-            "({ path: AbsolutePathBuf, name?: null } | { path?: null, name: string })",
-        ),
         ("ConfigReadParams", "{ explainPaths?: [string, ...string[]] | null }"),
         (
             "CommandExecParams",
@@ -128,20 +161,11 @@ pub(super) fn apply_wire_constraints(v2: &Path, experimental_api: bool) -> Resul
             "CommandExecutionRequestApprovalParams",
             "{ availableDecisions?: [CommandExecutionApprovalDecision, ...CommandExecutionApprovalDecision[]] | null }",
         ),
-        (
-            "TurnCompletedNotification",
-            r#"{ turn: { status: Exclude<Turn["status"], "inProgress"> } }"#,
-        ),
-        (
-            "ItemCompletedNotification",
-            r#"{ item: Exclude<ThreadItem, { type: "mcpToolCall" }> | (Extract<ThreadItem, { type: "mcpToolCall" }> & { status: Exclude<Extract<ThreadItem, { type: "mcpToolCall" }>["status"], "inProgress"> }) }"#,
-        ),
-        (
-            "McpServerElicitationRequestResponse",
-            r#"({ action: "accept" } | { action: Exclude<McpServerElicitationAction, "accept">, content?: null })"#,
-        ),
+        ("TurnCompletedNotification", completed_turn.as_str()),
+        ("ItemCompletedNotification", completed_item.as_str()),
+        ("McpServerElicitationRequestResponse", elicitation.as_str()),
         ("HookStartedNotification", hook_preview.as_str()),
-        ("HookCompletedNotification", hook_scope),
+        ("HookCompletedNotification", hook_scope.as_str()),
         ("PluginReadParams", marketplace),
         ("PluginInstallParams", marketplace),
         (
@@ -155,7 +179,7 @@ pub(super) fn apply_wire_constraints(v2: &Path, experimental_api: bool) -> Resul
         ),
     ];
     let experimental = [
-        ("ThreadSettingsUpdateParams", r#"{ disabledPluginIds?: [] | null, collaborationMode?: { mode: "default", settings: { model?: string | null, reasoning_effort?: ReasoningEffort | null } } | null }"#),
+        ("ThreadSettingsUpdateParams", thread_settings.as_str()),
         ("ProcessWriteStdinParams", stdin),
         (
             "ProcessSpawnParams",
@@ -168,7 +192,13 @@ pub(super) fn apply_wire_constraints(v2: &Path, experimental_api: bool) -> Resul
         let content = fs::read_to_string(&path)?;
         let (prefix, body, suffix) = split_type_alias(&content)
             .with_context(|| format!("Expected a generated type alias for {name}"))?;
-        fs::write(path, format!("{prefix}{body} & {constraint}{suffix}"))?;
+        let legacy = super::legacy_permission_fields(name)
+            .map(|fields| {
+                let fields = fields.map(|(key, value)| format!("{key}?: {value} | null")).join(", ");
+                format!(" & {{ {fields} }}")
+            })
+            .unwrap_or_default();
+        fs::write(path, format!("{prefix}{body} & {constraint}{legacy}{suffix}"))?;
     }
     Ok(())
 }

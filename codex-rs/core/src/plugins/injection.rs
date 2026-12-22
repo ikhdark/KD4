@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use codex_core_plugins::PluginLoadOutcome;
-use codex_core_skills::SkillLoadOutcome;
 use codex_protocol::models::ResponseItem;
 
 use crate::context::ContextualUserFragment;
@@ -14,8 +12,7 @@ use codex_mcp::ToolInfo;
 use codex_mcp::tool_is_model_visible;
 
 #[derive(Default)]
-struct AvailablePluginCapabilities<'a> {
-    skill_namespace: Option<&'a str>,
+struct AvailablePluginCapabilities {
     mcp_servers: Vec<String>,
 }
 
@@ -23,8 +20,6 @@ pub(crate) fn build_plugin_injections(
     mentioned_plugins: &[PluginCapabilitySummary],
     mcp_tools: &[ToolInfo],
     mcp_server_catalog: &ResolvedMcpCatalog,
-    loaded_plugins: &PluginLoadOutcome,
-    skill_catalog: &SkillLoadOutcome,
 ) -> Vec<ResponseItem> {
     if mentioned_plugins.is_empty() {
         return Vec::new();
@@ -39,36 +34,6 @@ pub(crate) fn build_plugin_injections(
             )
         })
         .collect::<HashMap<_, _>>();
-
-    // The package summary includes provisional skill discovery (even failures).
-    // The merged skill catalog owns final path deduplication and enablement.
-    let skill_namespaces = loaded_plugins
-        .plugins()
-        .iter()
-        .filter(|plugin| plugin.is_active())
-        .filter_map(|plugin| {
-            Some((
-                plugin.config_name.as_str(),
-                plugin.plugin_namespace.as_deref()?,
-            ))
-        })
-        .filter(|(plugin_id, _)| available_by_plugin.contains_key(plugin_id))
-        .collect::<HashMap<_, _>>();
-    if !skill_namespaces.is_empty() {
-        for (skill, enabled) in skill_catalog.skills_with_enabled() {
-            if enabled
-                && let Some(plugin_id) = skill.plugin_id.as_deref()
-                && let Some(&namespace) = skill_namespaces.get(plugin_id)
-                && skill
-                    .name
-                    .strip_prefix(namespace)
-                    .is_some_and(|suffix| suffix.starts_with(':'))
-                && let Some(capabilities) = available_by_plugin.get_mut(plugin_id)
-            {
-                capabilities.skill_namespace = Some(namespace);
-            }
-        }
-    }
 
     let mut seen_server_names = HashSet::new();
     for tool in mcp_tools.iter().filter(|tool| tool_is_model_visible(tool)) {
@@ -91,14 +56,13 @@ pub(crate) fn build_plugin_injections(
     }
 
     // Turn each explicit plugin mention into a developer hint that points the
-    // model at the plugin's visible MCP servers and skill prefix.
+    // model at the plugin's visible MCP servers.
     mentioned_plugins
         .iter()
         .filter_map(|plugin| {
             let capabilities = &available_by_plugin[plugin.config_name.as_str()];
             render_explicit_plugin_instructions(
                 plugin,
-                capabilities.skill_namespace,
                 &capabilities.mcp_servers,
             )
             .map(PluginInstructions::new)

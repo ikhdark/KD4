@@ -33,9 +33,9 @@ use tracing::info;
 /// workspace switch cannot keep using the identity captured at construction.
 pub type ModelsCacheIdentity = Arc<dyn Fn() -> String + Send + Sync>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum CacheWriteOutcome {
-    Written,
+    Written(PendingCacheWrite),
     RevisionConflict,
     IdentityChanged,
     IoFailure,
@@ -211,19 +211,19 @@ impl ModelsCacheManager {
         client_version: String,
         expected_identity: &str,
         expected_basis: &CacheWriteBasis,
-    ) -> (CacheWriteOutcome, Option<PendingCacheWrite>) {
+    ) -> CacheWriteOutcome {
         let _permit = match self.acquire_io_permit().await {
             Ok(permit) => permit,
             Err(err) => {
                 error!("failed to acquire models cache I/O gate: {err}");
-                return (CacheWriteOutcome::IoFailure, None);
+                return CacheWriteOutcome::IoFailure;
             }
         };
         let _file_lock = match self.acquire_file_lock().await {
             Ok(lock) => lock,
             Err(err) => {
                 error!("failed to acquire models cache file lock: {err}");
-                return (CacheWriteOutcome::IoFailure, None);
+                return CacheWriteOutcome::IoFailure;
             }
         };
         let current_identity = self.current_identity();
@@ -233,13 +233,13 @@ impl ModelsCacheManager {
                 mismatch_category = "provider_cache_identity",
                 "models cache: skipped write after identity changed"
             );
-            return (CacheWriteOutcome::IdentityChanged, None);
+            return CacheWriteOutcome::IdentityChanged;
         }
         let contents = match self.read_contents().await {
             Ok(contents) => contents,
             Err(err) => {
                 error!("failed to read models cache before write: {err}");
-                return (CacheWriteOutcome::IoFailure, None);
+                return CacheWriteOutcome::IoFailure;
             }
         };
         let entry = contents
@@ -250,7 +250,7 @@ impl ModelsCacheManager {
                 cache_path = %self.cache_path.display(),
                 "models cache: skipped stale cross-process write"
             );
-            return (CacheWriteOutcome::RevisionConflict, None);
+            return CacheWriteOutcome::RevisionConflict;
         }
         let update = CachePublication::Catalog {
             fetched_at: Utc::now(),
@@ -267,7 +267,7 @@ impl ModelsCacheManager {
                 mismatch_category = "provider_cache_identity",
                 "models cache: skipped write after identity changed under file lock"
             );
-            return (CacheWriteOutcome::IdentityChanged, None);
+            return CacheWriteOutcome::IdentityChanged;
         }
         let write = self.start_save(
             update,
@@ -275,7 +275,7 @@ impl ModelsCacheManager {
             _file_lock,
             "failed to write models cache",
         );
-        (CacheWriteOutcome::Written, Some(write))
+        CacheWriteOutcome::Written(write)
     }
 
     /// Runs every renewal check under the cross-process lock before returning.

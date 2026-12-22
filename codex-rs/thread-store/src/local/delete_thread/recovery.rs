@@ -4,16 +4,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
+use codex_rollout::DeleteStageKind;
 use codex_rollout::RECOVERABLE_DELETE_PREFIX;
 use codex_rollout::SESSIONS_SUBDIR;
 
 use super::AUXILIARY_RETIREMENT_PENDING;
-use super::COMMITTED_STAGING;
 use super::LocalThreadStore;
 use super::MAX_RECOVERY_ENTRIES;
-use super::SQLITE_BACKED_STAGING;
-use super::SQLITE_LESS_STAGING;
-use super::STAGING_KINDS;
 use super::delete_recovery_error;
 use super::mark_storage_retired;
 use super::remove_finished_stage_path;
@@ -59,48 +56,58 @@ async fn has_storage_retired_marker(
     .map_err(delete_recovery_error)
 }
 
-async fn should_restore_staged_delete(
+async fn has_retirement_evidence(
     store: &LocalThreadStore,
-    kind: &str,
-    root: &Path,
     id: codex_protocol::ThreadId,
 ) -> ThreadStoreResult<bool> {
-    if kind == COMMITTED_STAGING {
-        return Ok(false);
-    }
     if let Some(db) = &store.state_db
         && db
             .is_thread_owner_deleted(id)
             .await
             .map_err(delete_recovery_error)?
     {
-        return Ok(false);
-    }
-    if has_storage_retired_marker(&store.config.codex_home, id).await? {
-        return Ok(false);
-    }
-    if kind == SQLITE_LESS_STAGING {
-        if store.state_db.is_none() {
-            require_sqlite_absent(store).await?;
-        }
         return Ok(true);
     }
-    if kind != SQLITE_BACKED_STAGING {
-        let mut entries = tokio::fs::read_dir(root).await.map_err(delete_recovery_error)?;
-        if entries.next_entry().await.map_err(delete_recovery_error)?.is_none() {
-            // A previous cleanup can stop after discarding its last artifact
-            // but before removing the empty per-thread directory.
+    has_storage_retired_marker(&store.config.codex_home, id).await
+}
+
+async fn should_restore_staged_delete(
+    store: &LocalThreadStore,
+    kind: DeleteStageKind,
+    root: &Path,
+    id: codex_protocol::ThreadId,
+) -> ThreadStoreResult<bool> {
+    let require_db = || {
+        store.state_db.as_ref().ok_or_else(|| {
+            delete_recovery_error(
+                "staged deletion recovery requires its state database; staged files retained",
+            )
+        })
+    };
+    match kind {
+        DeleteStageKind::Committed => return Ok(false),
+        _ if has_retirement_evidence(store, id).await? => return Ok(false),
+        DeleteStageKind::SqliteLess => {
+            if store.state_db.is_none() {
+                require_sqlite_absent(store).await?;
+            }
             return Ok(true);
         }
+        DeleteStageKind::SqliteBacked => {
+            require_db()?;
+            return Ok(true);
+        }
+        DeleteStageKind::LegacyIndexed | DeleteStageKind::LegacyUnindexed => {}
     }
-    let db = store.state_db.as_ref().ok_or_else(|| {
-        delete_recovery_error(
-            "staged deletion recovery requires its state database; staged files retained",
-        )
-    })?;
-    if kind == SQLITE_BACKED_STAGING {
+
+    let mut entries = tokio::fs::read_dir(root).await.map_err(delete_recovery_error)?;
+    if entries.next_entry().await.map_err(delete_recovery_error)?.is_none() {
+        // A previous cleanup can stop after discarding its last artifact
+        // but before removing the empty per-thread directory.
         return Ok(true);
     }
+    drop(entries);
+    let db = require_db()?;
     // Both legacy directory names predate the transactional tombstone. The
     // pending-retirement file was introduced with it, and identifies a stage
     // for which a successful tombstone read can prove the delete never committed.
@@ -113,7 +120,7 @@ async fn should_restore_staged_delete(
         }
         return Ok(true);
     }
-    if kind == "indexed"
+    if kind == DeleteStageKind::LegacyIndexed
         && db
             .get_thread(id)
             .await
@@ -156,11 +163,20 @@ async fn recover_staged_deletes_inner(
 ) -> ThreadStoreResult<DeleteRecovery> {
     // A live staging guard or other maintenance may own this lock. Never
     // wait on a caller which could itself be trying to obtain the DB handle.
-    let Some(moves) = codex_rollout::try_lock_rollout_moves(&store.config.codex_home)
-        .await
-        .map_err(delete_recovery_error)?
-    else {
-        return Ok(DeleteRecovery::Busy);
+    let moves = if scope.is_some() {
+        match codex_rollout::lock_rollout_moves(&store.config.codex_home).await {
+            Ok(moves) => moves,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(DeleteRecovery::Busy),
+            Err(err) => return Err(delete_recovery_error(err)),
+        }
+    } else {
+        let Some(moves) = codex_rollout::try_lock_rollout_moves(&store.config.codex_home)
+            .await
+            .map_err(delete_recovery_error)?
+        else {
+            return Ok(DeleteRecovery::Busy);
+        };
+        moves
     };
     let moves = Arc::new(moves);
     let home = store.config.codex_home.clone();
@@ -188,7 +204,7 @@ async fn recover_staged_deletes_inner(
             let owner = match std::fs::File::options()
                 .read(true)
                 .write(true)
-                .open(directory.join(".owner"))
+                .open(directory.join(DeleteStageKind::OWNER_FILE))
             {
                 Ok(owner) => owner,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -232,10 +248,10 @@ async fn recover_staged_deletes_inner(
         while let Some(entry) = entries.next_entry().await.map_err(delete_recovery_error)? {
             let kind = entry.file_type().await.map_err(delete_recovery_error)?;
             let name = entry.file_name();
-            let known = if name == ".owner" {
+            let known = if name == DeleteStageKind::OWNER_FILE {
                 kind.is_file()
             } else {
-                kind.is_dir() && STAGING_KINDS.iter().any(|known| name == *known)
+                kind.is_dir() && DeleteStageKind::is_directory_name(&name)
             };
             if !known {
                 return Err(delete_recovery_error(
@@ -245,8 +261,8 @@ async fn recover_staged_deletes_inner(
         }
         drop(entries);
         let mut all_recovered = true;
-        'kinds: for kind in STAGING_KINDS {
-            let root = directory.join(kind);
+        'kinds: for kind in DeleteStageKind::ALL {
+            let root = directory.join(kind.directory_name());
             let mut entries = match tokio::fs::read_dir(&root).await {
                 Ok(entries) => entries,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -334,11 +350,11 @@ async fn recover_staged_deletes_inner(
             tokio::task::spawn_blocking(move || {
                 let _moves = moves;
                 // Remove only directories proven empty.
-                for kind in STAGING_KINDS {
-                    remove_finished_stage_path(std::fs::remove_dir(directory.join(kind)))?;
+                for kind in DeleteStageKind::ALL {
+                    remove_finished_stage_path(std::fs::remove_dir(directory.join(kind.directory_name())))?;
                 }
                 drop(owner);
-                remove_finished_stage_path(std::fs::remove_file(directory.join(".owner")))?;
+                remove_finished_stage_path(std::fs::remove_file(directory.join(DeleteStageKind::OWNER_FILE)))?;
                 remove_finished_stage_path(std::fs::remove_dir(directory))
             }).await.map_err(delete_recovery_error)??;
         }
@@ -360,10 +376,10 @@ fn staged_batch_may_overlap(
         let entry = entry?;
         let name = entry.file_name();
         let kind = entry.file_type()?;
-        if name == ".owner" && kind.is_file() {
+        if name == DeleteStageKind::OWNER_FILE && kind.is_file() {
             continue;
         }
-        if !kind.is_dir() || !STAGING_KINDS.iter().any(|known| name == *known) {
+        if !kind.is_dir() || !DeleteStageKind::is_directory_name(&name) {
             // Unknown identity/layout still needs the normal recovery gate.
             return Ok(true);
         }

@@ -509,24 +509,6 @@ impl<F: Json> SchemaNode<F> {
         }
     }
 
-    pub(crate) fn validators(&self) -> impl ExactSizeIterator<Item = &BoxedValidator<F>> {
-        match &self.inner.validators {
-            NodeValidators::Boolean { validator } => {
-                if let Some(v) = validator {
-                    NodeValidatorsIter::BooleanValidators(std::iter::once(v))
-                } else {
-                    NodeValidatorsIter::NoValidator
-                }
-            }
-            NodeValidators::Keyword(kvals) => {
-                NodeValidatorsIter::KeywordValidators(kvals.validators.as_slice().iter())
-            }
-            NodeValidators::Array { validators } => {
-                NodeValidatorsIter::ArrayValidators(validators.iter())
-            }
-        }
-    }
-
     pub(crate) fn evaluate_instance(
         &self,
         instance: &F::Node<'_>,
@@ -1045,55 +1027,6 @@ impl<F: Json> SchemaNode<F> {
                     )
                 }
             }
-        }
-    }
-}
-
-enum NodeValidatorsIter<'a, F: Json> {
-    NoValidator,
-    BooleanValidators(std::iter::Once<&'a BoxedValidator<F>>),
-    KeywordValidators(std::slice::Iter<'a, KeywordValidator<F>>),
-    ArrayValidators(std::slice::Iter<'a, ArrayValidatorEntry<F>>),
-}
-
-impl<'a, F: Json> Iterator for NodeValidatorsIter<'a, F> {
-    type Item = &'a BoxedValidator<F>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::NoValidator => None,
-            Self::BooleanValidators(i) => i.next(),
-            Self::KeywordValidators(v) => v.next().map(|entry| &entry.validator),
-            Self::ArrayValidators(v) => v.next().map(|entry| &entry.validator),
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let len = self.len();
-        (len, Some(len))
-    }
-
-    fn all<T>(&mut self, mut f: T) -> bool
-    where
-        Self: Sized,
-        T: FnMut(Self::Item) -> bool,
-    {
-        match self {
-            Self::NoValidator => true,
-            Self::BooleanValidators(i) => i.all(f),
-            Self::KeywordValidators(v) => v.all(|entry| f(&entry.validator)),
-            Self::ArrayValidators(v) => v.all(|entry| f(&entry.validator)),
-        }
-    }
-}
-
-impl<F: Json> ExactSizeIterator for NodeValidatorsIter<'_, F> {
-    fn len(&self) -> usize {
-        match self {
-            Self::NoValidator => 0,
-            Self::BooleanValidators(i) => i.len(),
-            Self::KeywordValidators(v) => v.len(),
-            Self::ArrayValidators(v) => v.len(),
         }
     }
 }

@@ -139,7 +139,8 @@ impl UnifiedExecProcessManager {
                     continue;
                 }
 
-                if exit_signal_received {
+                let draining = exit_signal_received;
+                let (wait_deadline, wait_remaining, block_reason, wait_kind) = if draining {
                     let now = Instant::now();
                     let close_wait_deadline = *post_exit_deadline.get_or_insert_with(|| {
                         let period = quiet_period.unwrap_or(INITIAL_OUTPUT_QUIET_PERIOD);
@@ -149,78 +150,54 @@ impl UnifiedExecProcessManager {
                     if close_wait_remaining == Duration::ZERO {
                         break ToolLifecycleWakeReason::Timeout;
                     }
-                    if wait_attempt > 0
-                        && let Some(timing) = tool_dispatch_timing.as_ref()
-                    {
-                        // Re-entering an output wait does not retry the command.
-                        timing.increment_reentry_count();
-                    }
-                    wait_attempt = wait_attempt.saturating_add(1);
-                    let requested_timeout_ms =
-                        u64::try_from(close_wait_remaining.as_millis()).unwrap_or(u64::MAX);
-                    let lifecycle_deadline_at_ms = tool_dispatch_timing
-                        .as_ref()
-                        .and_then(|timing| timing.turn_timing_state())
-                        .and_then(|timing| {
-                            timing.observe_process_wait_before(
-                                close_wait_deadline.into_std(),
-                                NextSampleBlockReason::WaitingForProcessCleanup,
-                            )
-                        });
-                    let wake_reason = tokio::select! {
-                        _ = &mut yield_observation => break ToolLifecycleWakeReason::Retry,
-                        _ = &mut output_notified => ToolLifecycleWakeReason::Completed,
-                        _ = &mut closed => ToolLifecycleWakeReason::Completed,
-                        _ = tokio::time::sleep_until(close_wait_deadline) => ToolLifecycleWakeReason::Timeout,
-                        _ = Self::wait_for_pause_change(&mut pause_state) => ToolLifecycleWakeReason::Retry,
-                    };
-                    if let Some(timing) = tool_dispatch_timing.as_ref() {
-                        timing.record_timer_wait(ToolLifecycleTimerWait {
-                            wait_kind: "post_exit_output_drain".to_string(),
-                            requested_timeout_ms: Some(requested_timeout_ms),
-                            effective_timeout_ms: Some(requested_timeout_ms),
-                            deadline_at_ms: lifecycle_deadline_at_ms,
-                            wake_reason,
-                            sequence: 0,
-                        });
-                    }
-                    if wake_reason == ToolLifecycleWakeReason::Timeout {
-                        break wake_reason;
-                    }
-                    continue;
-                }
-
-                let exit_notified = cancellation_token.cancelled();
-                tokio::pin!(exit_notified);
+                    (
+                        close_wait_deadline,
+                        close_wait_remaining,
+                        NextSampleBlockReason::WaitingForProcessCleanup,
+                        "post_exit_output_drain",
+                    )
+                } else {
+                    (
+                        effective_deadline,
+                        remaining,
+                        NextSampleBlockReason::WaitingForTool,
+                        "owner_output_wait",
+                    )
+                };
                 if wait_attempt > 0
                     && let Some(timing) = tool_dispatch_timing.as_ref()
                 {
+                    // Re-entering an output wait does not retry the command.
                     timing.increment_reentry_count();
                 }
                 wait_attempt = wait_attempt.saturating_add(1);
-                let requested_timeout_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+                let requested_timeout_ms = u64::try_from(wait_remaining.as_millis()).unwrap_or(u64::MAX);
                 let lifecycle_deadline_at_ms = tool_dispatch_timing
                     .as_ref()
                     .and_then(|timing| timing.turn_timing_state())
-                    .and_then(|timing| {
-                        timing.observe_process_wait_before(
-                            effective_deadline.into_std(),
-                            NextSampleBlockReason::WaitingForTool,
-                        )
-                    });
+                    .and_then(|timing| timing.observe_process_wait_before(wait_deadline.into_std(), block_reason));
+                // Wait for exit while running, then for the already-armed
+                // reader closure. Exit alone never proves the output drained.
+                let lifecycle = async {
+                    if draining {
+                        closed.await;
+                    } else {
+                        cancellation_token.cancelled().await;
+                    }
+                };
                 let wake_reason = tokio::select! {
                     _ = &mut yield_observation => break ToolLifecycleWakeReason::Retry,
                     _ = &mut output_notified => ToolLifecycleWakeReason::Completed,
-                    _ = &mut exit_notified => {
+                    _ = lifecycle => {
                         exit_signal_received = true;
                         ToolLifecycleWakeReason::Completed
                     },
-                    _ = tokio::time::sleep_until(effective_deadline) => ToolLifecycleWakeReason::Timeout,
+                    _ = tokio::time::sleep_until(wait_deadline) => ToolLifecycleWakeReason::Timeout,
                     _ = Self::wait_for_pause_change(&mut pause_state) => ToolLifecycleWakeReason::Retry,
                 };
                 if let Some(timing) = tool_dispatch_timing.as_ref() {
                     timing.record_timer_wait(ToolLifecycleTimerWait {
-                        wait_kind: "owner_output_wait".to_string(),
+                        wait_kind: wait_kind.to_string(),
                         requested_timeout_ms: Some(requested_timeout_ms),
                         effective_timeout_ms: Some(requested_timeout_ms),
                         deadline_at_ms: lifecycle_deadline_at_ms,
@@ -230,6 +207,9 @@ impl UnifiedExecProcessManager {
                 }
                 if wake_reason != ToolLifecycleWakeReason::Timeout {
                     continue;
+                }
+                if draining {
+                    break wake_reason;
                 }
             }
 

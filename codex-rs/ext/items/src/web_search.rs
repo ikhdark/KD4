@@ -22,6 +22,47 @@ pub struct WebSearchItem {
     pub error: Option<String>,
 }
 
+impl WebSearchItem {
+    pub const IN_PROGRESS: &'static str = "inProgress";
+
+    pub fn is_in_progress(&self) -> bool {
+        match self.status.as_deref() {
+            Some(Self::IN_PROGRESS | "in_progress") => true,
+            Some(_) => false,
+            None => self.action.is_none() && self.error.is_none(),
+        }
+    }
+
+    pub fn terminal_status(&self) -> Option<WebSearchTerminal> {
+        if self.is_in_progress() {
+            return None;
+        }
+        // Preserve the existing fallback for extension-defined terminal values.
+        Some(match self.status.as_deref() {
+            Some(value) if value == WebSearchTerminal::Failed.as_str() => WebSearchTerminal::Failed,
+            Some(value) if value == WebSearchTerminal::Cancelled.as_str() => WebSearchTerminal::Cancelled,
+            _ => WebSearchTerminal::Completed,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebSearchTerminal {
+    Cancelled,
+    Failed,
+    Completed,
+}
+
+impl WebSearchTerminal {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::Completed => "completed",
+        }
+    }
+}
+
 // App-server-facing description of the action performed by standalone web search.
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase")]

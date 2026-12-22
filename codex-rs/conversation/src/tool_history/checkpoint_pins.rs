@@ -1,6 +1,7 @@
 //! Shared checkpoint eligibility, failure resolution and exact replacement pricing.
 
 mod pressure_retirement;
+pub use pressure_retirement::PressureRetirementReason;
 pub(super) mod projection;
 
 use std::collections::BTreeMap;
@@ -20,6 +21,15 @@ const MINIMUM_RELATIVE_SAVINGS_PERCENT: u64 = 25;
 
 /// S16/AT03: only arguments larger than this are evicted with their retired output.
 const ARGUMENT_STUB_MIN_BYTES: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum NestedReadCoverage {
+    IdentityOnly,
+    FullFile,
+    SelectionOnly,
+    IncompleteOrUnknown,
+}
 
 #[derive(Default)]
 pub(super) struct FailureResolutionIndex<'a> {
@@ -121,13 +131,14 @@ impl ToolHistoryCandidate {
                 Some(serde_json::json!({"field":key, "inline_complete":inline,
                     "value":inline.then_some(value)}))
             }).collect::<Vec<_>>();
+        let not_recorded = serde_json::json!({"status":"not_recorded"});
         serde_json::json!({
             "pin":pin,
             "pin_sha256":pin_sha256,
             "producer_notes":notes,
             "producer_notes_scope":"quoted producer assertions; not verified conclusions or completion",
-            "semantic_conclusion":{"status":"not_recorded"},
-            "unresolved_task_dependencies":{"status":"not_recorded"},
+            "semantic_conclusion":not_recorded,
+            "unresolved_task_dependencies":not_recorded,
             "qualifications":{
                 "digest":"bounded producer excerpt, not a semantic summary",
                 "source_dependencies_current":self.source_dependencies_current,
@@ -231,7 +242,7 @@ impl ToolHistoryState {
                 ) else {
                     continue;
                 };
-                if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                if !is_sha256_hex(hash) {
                     continue;
                 }
                 if reads.len() == MAX_NESTED_READS {
@@ -244,14 +255,16 @@ impl ToolHistoryState {
                 }
                 // A matching source hash need not have delivered any content.
                 // Describe this observation, not freshness or cumulative coverage.
-                coverage.push(if output["unchanged"] == true || output["selection_status"] == "unchanged" {
-                    "identity_only"
+                coverage.push(if output["unchanged"] == true
+                    || output["selection_status"] == codex_tool_artifacts::source::UNCHANGED_SELECTION_STATUS
+                {
+                    NestedReadCoverage::IdentityOnly
                 } else if output["file_complete"] == true && output["complete"] == true {
-                    "full_file"
+                    NestedReadCoverage::FullFile
                 } else if output["file_complete"] == false && output["complete"] == true {
-                    "selection_only"
+                    NestedReadCoverage::SelectionOnly
                 } else {
-                    "incomplete_or_unknown"
+                    NestedReadCoverage::IncompleteOrUnknown
                 });
                 reads.push(read);
             }
@@ -281,11 +294,11 @@ impl ToolHistoryState {
             // Preserve the existing bytes for full-file batches. For mixed
             // batches qualify each entry, keeping the compact variant if the
             // alternative would drop source identities at the savings floor.
-            let (qualified, stale_qualified) = if coverage.iter().any(|scope| *scope != "full_file")
+            let (qualified, stale_qualified) = if coverage.iter().any(|scope| *scope != NestedReadCoverage::FullFile)
                 && let Some(entries) = pin.get_mut("nested_reads").and_then(serde_json::Value::as_array_mut)
             {
                 for (entry, scope) in entries.iter_mut().zip(coverage) {
-                    entry["coverage"] = scope.into();
+                    entry["coverage"] = serde_json::json!(scope);
                 }
                 variants(&mut pin)
             } else {

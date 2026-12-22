@@ -226,10 +226,7 @@ impl TurnTimingState {
             }
             false
         };
-        let matches = |request: &ModelRequestTiming| {
-            request.sampling_request_id.as_deref() == Some(sampling_request_id)
-                && request.physical_attempt_ids.iter().any(|id| id == physical_attempt_id)
-        };
+        let matches = |request: &ModelRequestTiming| request.has_attempt(sampling_request_id, physical_attempt_id);
         if let Some(request) = state.model_requests.iter_mut().find(|request| matches(request)) {
             update(request);
         }
@@ -271,9 +268,7 @@ impl TurnTimingState {
 
     pub fn record_model_estimator_model(&self, sampling: &str, attempt: &str, model: &str) {
         let mut state = self.state();
-        if let Some(request) = state.model_requests.iter_mut().find(|request|
-            request.sampling_request_id.as_deref() == Some(sampling)
-                && request.physical_attempt_ids.iter().any(|id| id == attempt)) {
+        if let Some(request) = state.model_requests.iter_mut().find(|request| request.has_attempt(sampling, attempt)) {
             request.estimator_model = Some(model.to_owned());
         }
     }

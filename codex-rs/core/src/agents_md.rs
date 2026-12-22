@@ -31,6 +31,7 @@ use budget::truncate_project_doc_to_budget;
 
 use crate::config::Config;
 use crate::context::UserInstructions as ContextUserInstructions;
+use crate::project_discovery::{DiscoveryConsumer, DiscoveryOutcome};
 use codex_config::default_project_root_markers;
 use codex_exec_server::ExecutorFileSystem;
 use codex_extension_api::UserInstructions;
@@ -71,7 +72,7 @@ fn project_instruction_source_header(source_path: &PathUri) -> String {
 
 enum ProjectDiscoveryReuse {
     Hit(AbsolutePathBuf),
-    Miss(&'static str),
+    Miss(DiscoveryOutcome),
 }
 
 pub(crate) struct ProjectInstructionsLoad {
@@ -292,12 +293,12 @@ async fn agents_md_paths_with_metrics_and_markers(
     metrics: Option<&MetricsClient>,
 ) -> io::Result<Vec<ProjectDocCandidate>> {
     let reuse = match config.config_layer_stack.project_discovery() {
-        None => ProjectDiscoveryReuse::Miss("context_unavailable"),
+        None => ProjectDiscoveryReuse::Miss(DiscoveryOutcome::ContextUnavailable),
         Some(discovery) if !discovery.matches_cwd(cwd) => {
-            ProjectDiscoveryReuse::Miss("cwd_mismatch")
+            ProjectDiscoveryReuse::Miss(DiscoveryOutcome::CwdMismatch)
         }
         Some(discovery) if discovery.project_root_markers() != project_root_markers => {
-            ProjectDiscoveryReuse::Miss("markers_mismatch")
+            ProjectDiscoveryReuse::Miss(DiscoveryOutcome::MarkersMismatch)
         }
         Some(discovery) => ProjectDiscoveryReuse::Hit(discovery.project_root().clone()),
     };
@@ -311,17 +312,12 @@ async fn agents_md_paths_with_metrics_and_markers(
         /*sandbox*/ None,
     )
     .await?;
-    match reuse {
-        ProjectDiscoveryReuse::Hit(root) if project_root.as_ref() == Some(&root) => {
-            record_project_discovery_reuse(metrics, "agents_md", "hit", "matched");
-        }
-        ProjectDiscoveryReuse::Hit(_) => {
-            record_project_discovery_reuse(metrics, "agents_md", "miss", "boundary_changed");
-        }
-        ProjectDiscoveryReuse::Miss(reason) => {
-            record_project_discovery_reuse(metrics, "agents_md", "miss", reason);
-        }
-    }
+    let outcome = match reuse {
+        ProjectDiscoveryReuse::Hit(root) if project_root.as_ref() == Some(&root) => DiscoveryOutcome::Matched,
+        ProjectDiscoveryReuse::Hit(_) => DiscoveryOutcome::BoundaryChanged,
+        ProjectDiscoveryReuse::Miss(reason) => reason,
+    };
+    DiscoveryConsumer::AgentsMd.record(metrics, outcome);
     let search_dirs = if let Some(root) = project_root {
         let mut dirs = Vec::new();
         let mut cursor = cwd.clone();
@@ -384,19 +380,6 @@ async fn agents_md_paths_with_metrics_and_markers(
         }
     }
     Ok(found)
-}
-
-fn record_project_discovery_reuse(
-    metrics: Option<&MetricsClient>,
-    consumer: &'static str,
-    result: &'static str,
-    reason: &'static str,
-) {
-    if let Err(err) = crate::project_discovery::record_project_discovery_reuse(
-        metrics, consumer, result, reason,
-    ) {
-        tracing::warn!("project discovery reuse metric failed: {err}");
-    }
 }
 
 pub(crate) fn effective_project_root_markers(config: &Config) -> Vec<String> {

@@ -168,15 +168,18 @@ fn ascii_prefix_matcher(hir: &Hir) -> Option<AhoCorasick> {
 }
 
 impl Candidates {
-    pub(super) fn new(query: &str, case_insensitive: bool) -> Option<Self> {
+    pub(super) fn new(query: &str, case_insensitive: bool) -> Result<Option<Self>, regex_syntax::Error> {
         let hir = regex_syntax::ParserBuilder::new()
             .utf8(false)
             .unicode(false)
             .case_insensitive(case_insensitive)
             .nest_limit(64)
             .build()
-            .parse(query)
-            .ok()?;
+            .parse(query)?;
+        Ok(Self::from_hir(hir, case_insensitive))
+    }
+
+    fn from_hir(hir: Hir, case_insensitive: bool) -> Option<Self> {
         if case_insensitive
             && let Some(width) = hir.properties().maximum_len()
             && let Some(matcher) = ascii_prefix_matcher(&hir)

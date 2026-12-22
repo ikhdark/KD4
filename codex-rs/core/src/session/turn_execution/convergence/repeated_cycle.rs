@@ -117,11 +117,7 @@ impl TurnExecutionControl {
             // A child assignment or code-mode cell becoming terminal proves
             // that wait is done, not that the consuming turn has no work left.
             if observation.disposition == AuthoritativeWaitDisposition::Terminal
-                && (unresolved_requirements
-                    || matches!(
-                        observation.result.adapter.as_str(),
-                        "multi_agent_v2" | "code_mode_cell"
-                    ))
+                && (unresolved_requirements || observation.result.adapter.is_dependency())
             {
                 return SamplingConvergenceDecision::default();
             }

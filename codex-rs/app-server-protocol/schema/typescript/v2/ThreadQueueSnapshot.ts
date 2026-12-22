@@ -9,7 +9,20 @@ export type ThreadQueueSnapshot = { revision: number,
  * True when update, delete, reorder, and start enforce `expectedRevision`.
  * Do not send guarded operations to a peer that did not advertise support.
  */
-supportsExpectedRevision?: boolean, paused: boolean, pendingStart: ThreadQueuePendingStart | null,
+supportsExpectedRevision?: boolean,
+/**
+ * Only send turn/steer with queuedSubmissionId and expectedRevision to supporting peers.
+ */
+supportsQueuedSteer?: boolean,
+/**
+ * True when add stores additionalContext for both start and guarded steer.
+ */
+supportsAdditionalContext?: boolean,
+/**
+ * Entries without a subscribed automatic starter on this server. This
+ * can change without a revision change; it does not grant start authority.
+ */
+manualOnlySubmissionIds?: Array<string>, paused: boolean, pendingStart: ThreadQueuePendingStart | null,
 /**
  * Bounded recent receipts. An absent ID is unknown/expired, never proof of
  * rejection or permission to resubmit potentially accepted input.

@@ -14,8 +14,16 @@ use crate::validation::classify_validation;
 use super::StructuredActionClass;
 use super::StructuredActionIdentity;
 
+#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ActionKind {
+    Function,
+    ToolSearch,
+    Custom,
+}
+
 pub(super) struct CanonicalToolAction {
-    kind: &'static str,
+    kind: ActionKind,
     pub(super) value: Value,
     pub(super) identity_payload: Option<String>,
 }
@@ -30,25 +38,25 @@ pub(super) fn canonical_tool_action(payload: &ToolPayload) -> CanonicalToolActio
                     let value = canonicalize_json(&arguments);
                     let identity_payload = serde_json::to_string(&value).ok();
                     CanonicalToolAction {
-                        kind: "function",
+                        kind: ActionKind::Function,
                         value,
                         identity_payload,
                     }
                 }
                 Err(_) => CanonicalToolAction {
-                    kind: "function",
+                    kind: ActionKind::Function,
                     value: Value::String(arguments.clone()),
                     identity_payload: None,
                 },
             }
         }
         ToolPayload::ToolSearch { arguments } => CanonicalToolAction {
-            kind: "tool_search",
+            kind: ActionKind::ToolSearch,
             value: Value::String(arguments.query.clone()),
             identity_payload: Some(arguments.query.clone()),
         },
         ToolPayload::Custom { input } => CanonicalToolAction {
-            kind: "custom",
+            kind: ActionKind::Custom,
             value: Value::String(input.clone()),
             identity_payload: Some(input.clone()),
         },
@@ -63,7 +71,7 @@ pub(super) fn deterministic_action_identity(
     if !tool_name_matches(tool_name, "wait") && !tool_name_matches(tool_name, "wait_agent") {
         return None;
     }
-    if action.kind != "function" {
+    if action.kind != ActionKind::Function {
         return None;
     }
     if action.value.get("force_fresh").and_then(Value::as_bool) == Some(true) {

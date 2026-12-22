@@ -1,4 +1,4 @@
-//! Build the bounded skill, plugin and extension context for a pending turn.
+//! Build the bounded plugin and extension context for a pending turn.
 
 use std::sync::Arc;
 
@@ -8,7 +8,6 @@ use codex_context_fragments::RenderedContextFragment;
 use codex_core_plugins::PluginLoadOutcome;
 use codex_core_plugins::PluginsConfigInput;
 use codex_core_plugins::RecommendedPluginCandidatesInput;
-use codex_core_skills::injection::InjectedHostSkillPrompts;
 use codex_extension_api::TurnInputContext;
 use codex_extension_api::TurnInputEnvironment;
 use codex_protocol::error::Result as CodexResult;
@@ -104,58 +103,6 @@ pub(super) async fn build_recommended_plugin_items(
     RecommendedPluginsInstructions::from_plugins(candidates)
         .map(ContextualUserFragment::into)
         .into_iter()
-        .collect()
-}
-
-pub(super) fn build_bounded_skill_context_items<'a>(
-    skill_fragments: impl IntoIterator<Item = &'a codex_core_skills::injection::SkillInjection>,
-) -> Vec<ResponseItem> {
-    let fragments = skill_fragments.into_iter().map(|skill| {
-        // An undelivered replacement does not carry revision authority.
-        let notice = codex_core_skills::injection::SkillInjection {
-            source_id: None,
-            name: skill.name.clone(),
-            path: skill.path.clone(),
-            scope: skill.scope,
-            contents: "INCOMPLETE MODEL DELIVERY: instructions were loaded by the host but not delivered. Before using this selected skill, use read_file with the exact path above to read the complete instructions. Do not infer permission from an excerpt.".to_owned(),
-        }.render();
-        // The raw body length is a lower bound on full rendered length.
-        let short = (skill.contents.len() <= notice.len()).then(|| skill.render());
-        (skill, notice, short)
-    }).collect::<Vec<_>>();
-    let mut budget = ModelContextBudget::default();
-    // Reserve the least expensive intact representation for every skill first.
-    // Even when these do not fit, exact recovery identities must not be cut.
-    let reserved = fragments.iter().fold(0usize, |sum, (_, notice, short)| {
-        sum.saturating_add(short.as_ref().map_or(notice.len(), |full| full.len().min(notice.len())))
-    });
-    if !budget.try_take_bytes(reserved) {
-        budget = ModelContextBudget::new(0);
-    }
-    fragments
-        .into_iter()
-        .map(|(fragment, notice, short)| {
-            let (complete, text) = if fragment.contents.len() > notice.len().saturating_add(budget.remaining_bytes()) {
-                (false, notice)
-            } else {
-                let full = short.unwrap_or_else(|| fragment.render());
-                if budget.try_take_bytes(full.len().saturating_sub(notice.len())) {
-                    (true, full)
-                } else {
-                    (false, notice)
-                }
-            };
-            let mut item: ResponseItem = ContextualUserFragment::into(
-                RenderedContextFragment::new(fragment.role(), text),
-            );
-            if complete
-                && let Some(revision) = fragment.revision_identity()
-                && let ResponseItem::Message { id, .. } = &mut item
-            {
-                *id = Some(revision.message_id());
-            }
-            item
-        })
         .collect()
 }
 
@@ -282,30 +229,5 @@ pub(super) async fn build_extension_turn_input_items(
         }
     }
     items.extend(notice);
-    if let Some(selected) = turn_context
-        .extension_data
-        .get::<InjectedHostSkillPrompts>()
-    {
-        let mut selected = (*selected).clone();
-        selected.retain_admitted_items(&items);
-        if selected.selection_incomplete() {
-            items.push(ContextualUserFragment::into(RenderedContextFragment::new(
-                "developer",
-                "Selected skill resolution is incomplete. No selected skill instructions from this attempt were admitted. Do not substitute a host-only match for an unresolved or ambiguous merged selection; discover and read the intended source before following it.".to_string(),
-            )));
-        }
-        for item in &mut items {
-            let ResponseItem::Message { id, role, content, .. } = item else {
-                continue;
-            };
-            let [ContentItem::InputText { text }] = content.as_slice() else {
-                continue;
-            };
-            if let Some(revision) = selected.host_instruction_revision(role, text) {
-                *id = Some(revision.message_id());
-            }
-        }
-        turn_context.extension_data.insert(selected);
-    }
     Ok(items)
 }

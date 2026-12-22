@@ -111,7 +111,7 @@ impl ActiveSet {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExclusivePhase {
+pub(super) enum ExclusivePhase {
     ModelOnly,
     ToolOnly,
     ModelToolOverlap,
@@ -125,7 +125,7 @@ enum ExclusivePhase {
 }
 
 impl ExclusivePhase {
-    fn wire_name(self) -> &'static str {
+    pub(super) fn wire_name(self) -> &'static str {
         match self {
             Self::ModelOnly => "modelOnly",
             Self::ToolOnly => "toolOnly",

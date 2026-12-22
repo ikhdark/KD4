@@ -2,12 +2,14 @@
 
 use super::AnalyticsEventsClient;
 use super::AnalyticsEventsQueue;
+use super::AnalyticsPermit;
 use crate::accepted_lines::accepted_line_counts_from_unified_diff;
 use crate::events::AppServerRpcTransport;
 use crate::events::current_runtime_metadata;
 use crate::facts::AnalyticsFact;
 use crate::facts::AnalyticsJsonRpcError;
 use crate::facts::AnalyticsNotification;
+use crate::facts::TurnRequestFact;
 use crate::reducer::analytics_review_request;
 use crate::reducer::analytics_tool_item;
 use crate::reducer::tracked_tool_item_id;
@@ -21,6 +23,10 @@ use codex_app_server_protocol::ThreadItem;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
 
 impl AnalyticsEventsClient {
+    fn reserve_rpc(&self) -> Option<AnalyticsPermit<'_>> {
+        self.queue.as_ref().and_then(AnalyticsEventsQueue::try_reserve)
+    }
+
     pub fn track_initialize(
         &self,
         connection_id: u64,
@@ -28,11 +34,7 @@ impl AnalyticsEventsClient {
         product_client_id: String,
         rpc_transport: AppServerRpcTransport,
     ) {
-        let Some(permit) = self
-            .queue
-            .as_ref()
-            .and_then(AnalyticsEventsQueue::try_reserve)
-        else {
+        let Some(permit) = self.reserve_rpc() else {
             return;
         };
         permit.send(AnalyticsFact::Initialize {
@@ -50,32 +52,28 @@ impl AnalyticsEventsClient {
         request_id: RequestId,
         request: &ClientRequest,
     ) {
-        if !matches!(
-            request,
-            ClientRequest::TurnStart { .. } | ClientRequest::TurnSteer { .. }
-        ) {
-            return;
-        }
-        let Some(permit) = self
-            .queue
-            .as_ref()
-            .and_then(AnalyticsEventsQueue::try_reserve)
-        else {
+        let (thread_id, input, expected_turn_id) = match request {
+            ClientRequest::TurnStart { params, .. } => (&params.thread_id, &params.input, None),
+            ClientRequest::TurnSteer { params, .. } => {
+                (&params.thread_id, &params.input, Some(&params.expected_turn_id))
+            }
+            _ => return,
+        };
+        let Some(permit) = self.reserve_rpc() else {
             return;
         };
+        let thread_id = thread_id.clone();
+        let num_input_images = crate::reducer::num_input_images(input);
         permit.send(AnalyticsFact::TurnRequest {
             connection_id,
             request_id,
-            request: match request {
-                ClientRequest::TurnStart { params, .. } => crate::facts::TurnRequestFact::Start {
-                    thread_id: params.thread_id.clone(),
-                    num_input_images: crate::reducer::num_input_images(&params.input),
+            request: match expected_turn_id {
+                None => TurnRequestFact::Start { thread_id, num_input_images },
+                Some(expected_turn_id) => TurnRequestFact::Steer {
+                    thread_id,
+                    expected_turn_id: expected_turn_id.clone(),
+                    num_input_images,
                 },
-                ClientRequest::TurnSteer { params, .. } => crate::facts::TurnRequestFact::Steer {
-                    thread_id: params.thread_id.clone(), expected_turn_id: params.expected_turn_id.clone(),
-                    num_input_images: crate::reducer::num_input_images(&params.input),
-                },
-                _ => unreachable!("request selection above"),
             },
         });
     }
@@ -115,22 +113,13 @@ impl AnalyticsEventsClient {
         mut response: ClientResponsePayload,
         thread_originator: Option<String>,
     ) {
-        if !matches!(
-            response,
-            ClientResponsePayload::ThreadStart(_)
-                | ClientResponsePayload::ThreadResume(_)
-                | ClientResponsePayload::ThreadFork(_)
-                | ClientResponsePayload::TurnStart(_)
-                | ClientResponsePayload::TurnSteer(_)
-        ) {
-            return;
-        }
         // Initialization analytics consumes metadata, never historic turns.
         match &mut response {
             ClientResponsePayload::ThreadStart(response) => response.thread.turns.clear(),
             ClientResponsePayload::ThreadResume(response) => response.thread.turns.clear(),
             ClientResponsePayload::ThreadFork(response) => response.thread.turns.clear(),
-            _ => {}
+            ClientResponsePayload::TurnStart(_) | ClientResponsePayload::TurnSteer(_) => {}
+            _ => return,
         }
         self.record_fact(AnalyticsFact::ClientResponse {
             connection_id,
@@ -154,9 +143,6 @@ impl AnalyticsEventsClient {
     }
 
     pub fn track_server_request(&self, _connection_id: u64, request: &ServerRequest) {
-        let Some(queue) = self.queue.as_ref() else {
-            return;
-        };
         if !matches!(
             request,
             ServerRequest::CommandExecutionRequestApproval { .. }
@@ -165,7 +151,7 @@ impl AnalyticsEventsClient {
         ) {
             return;
         }
-        let Some(permit) = queue.try_reserve() else {
+        let Some(permit) = self.reserve_rpc() else {
             return;
         };
         if let Some((request_id, review)) = analytics_review_request(request) {
@@ -192,11 +178,7 @@ impl AnalyticsEventsClient {
         ) {
             return;
         }
-        let Some(permit) = self
-            .queue
-            .as_ref()
-            .and_then(AnalyticsEventsQueue::try_reserve)
-        else {
+        let Some(permit) = self.reserve_rpc() else {
             return;
         };
         let Ok(response) = request.response_from_result(result.clone()) else {

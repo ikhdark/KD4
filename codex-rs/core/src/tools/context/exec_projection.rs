@@ -2,14 +2,11 @@ use crate::tools::command_output_artifact::RawOutputArtifact;
 use crate::tools::shell_output_summary::ShellOutputSummary;
 use crate::tools::shell_output_summary::ShellOutputSummaryOptions;
 use crate::tools::shell_output_summary::summarize_shell_output_with_source;
-use codex_tools::ToolOutputDiagnosticClass;
-use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputProjectionFragment;
 use codex_tools::ToolOutputProjectionFragmentKind;
 use codex_tools::ToolOutputProjectionMetadata;
 use codex_tools::ToolOutputProjectionRange;
 use codex_utils_output_truncation::OutputLimitResolution;
-use codex_utils_output_truncation::OutputOutcome;
 use codex_utils_output_truncation::TruncationPolicy;
 use codex_utils_output_truncation::classify_diagnostic;
 use codex_utils_output_truncation::formatted_truncate_text;
@@ -49,14 +46,11 @@ impl ExecCommandToolOutput {
                 let (id, bytes, error) = artifact.model_projection();
                 (id.map(|id| id.to_string()), bytes, error)
             });
-        let raw_output_artifact_retention_limit_hit = self
-            .raw_output_artifact
-            .as_ref()
-            .is_some_and(RawOutputArtifact::retention_limit_hit);
         let raw_output_artifact_retention_limit_reason = self
             .raw_output_artifact
             .as_ref()
-            .and_then(RawOutputArtifact::retention_limit_reason);
+            .and_then(RawOutputArtifact::retention_limit);
+        let raw_output_artifact_retention_limit_hit = raw_output_artifact_retention_limit_reason.is_some();
         let outcome = self.outcome_for_logging();
         let mut fragments = vec![
             ToolOutputProjectionFragment::new(
@@ -122,14 +116,7 @@ impl ExecCommandToolOutput {
         fragments.push(output_fragment);
         ToolOutputProjectionMetadata {
             outcome,
-            diagnostic_class: match classify_diagnostic(self.hook_command.as_deref(), raw_output) {
-                codex_utils_output_truncation::OutputDiagnosticClass::Normal => {
-                    ToolOutputDiagnosticClass::Normal
-                }
-                codex_utils_output_truncation::OutputDiagnosticClass::HighSignal => {
-                    ToolOutputDiagnosticClass::HighSignal
-                }
-            },
+            diagnostic_class: classify_diagnostic(self.hook_command.as_deref(), raw_output),
             fragments,
             // Give the shared projection boundary the authoritative output so
             // it applies the model budget exactly once. The process status is
@@ -225,12 +212,7 @@ impl ExecCommandToolOutput {
         raw_output: &str,
         hard_limit_cap: Option<usize>,
     ) -> OutputLimitResolution {
-        let outcome = match self.outcome_for_logging() {
-            ToolOutputOutcome::Success | ToolOutputOutcome::Yielded => OutputOutcome::Success,
-            ToolOutputOutcome::Failure => OutputOutcome::Failure,
-            ToolOutputOutcome::TimedOut => OutputOutcome::TimedOut,
-            ToolOutputOutcome::Skipped => OutputOutcome::Skipped,
-        };
+        let outcome = self.outcome_for_logging().for_output_limit();
         let hard_limit = self.truncation_policy.token_budget().min(10_000);
         resolve_projected_output_limits(
             self.requested_model_output_tokens(),
@@ -542,7 +524,7 @@ impl ExecCommandToolOutput {
             if let Some(selector) = selectors.first() {
                 fields.insert("recovery_selector".into(), selector.clone());
                 if let Some(scope) = self.recovery_scope(&selectors) {
-                    fields.insert("recovery_scope".into(), scope.into());
+                    fields.insert("recovery_scope".into(), serde_json::json!(scope));
                 }
                 fields.insert(
                     "recovery".into(),

@@ -66,10 +66,10 @@ function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuil
       }
       const sameSource = uri => uris.size === 1 && uris.has(uri);
       const observed = (hunk && patch.manifest?.find(entry =>
-        entry.operation === "update" && entry.outcome === "failed" && entry.rolled_back === false &&
+        entry.operation === PatchChangeKind.Update && entry.outcome === PatchOutcome.Failed && entry.rolled_back === false &&
         entry.hunk_ordinal === hunk && entry.hunk_ordinals?.[0] === hunk &&
         (patch.patch_input_unchanged === true || sameSource(entry.path)) &&
-        entry.before?.state === "present" && entry.after?.state === "present" &&
+        entry.before?.state === EndpointState.Present && entry.after?.state === EndpointState.Present &&
         patchHash(entry.before.sha256) && entry.after.sha256 === entry.before.sha256)?.before.sha256)
         ?? patch.diagnostics?.find(d =>
           d.edits_result_of_hunk == null && sameSource(d.canonical_path) &&
@@ -89,9 +89,9 @@ function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuil
       const patch = await apply(body);
       // Publish a recoverable draft only on a confirmed no-effect refusal.
       // Never reacquire a fresh guard or replay an operation on the caller's behalf.
-      if (patch.success !== false || patch.outcome !== "failed" || patch.historical_receipt === true ||
+      if (patch.success !== false || patch.outcome !== PatchOutcome.Failed || patch.historical_receipt === true ||
           patch.changes_exact !== true || !Array.isArray(patch.changes) || patch.changes.length ||
-          patch.tool_failure?.effects !== "none") return patch;
+          patch.tool_failure?.effects !== ToolEffectsState.None) return patch;
       try {
         const key = "patch_plan:" + patch.operation_id;
         if (!patch.operation_id || load(key) !== undefined)

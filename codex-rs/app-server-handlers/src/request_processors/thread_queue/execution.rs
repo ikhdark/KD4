@@ -3,6 +3,7 @@ use super::PauseFence;
 use super::PendingStart;
 use super::Queue;
 use super::QueueAttemptError;
+use super::QueueKickTarget;
 use super::QueueOrigin;
 use super::QueuePauseSnapshot;
 use super::RefusedQueueStart;
@@ -10,7 +11,6 @@ use super::ThreadQueueRequestProcessor;
 use super::parse_thread_id_for_request;
 use super::queue_error;
 use super::require_queue_revision;
-use super::retain_valid_text_spans;
 use super::validate_queue_submission_id;
 use codex_app_server_protocol_types::ThreadQueueStartParams;
 use codex_app_server_protocol_types::ThreadQueueStartResponse;
@@ -26,10 +26,10 @@ use crate::request_processors::Result;
 use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadStore;
 use crate::request_processors::TurnStartParams;
-use crate::request_processors::V2UserInput;
 use crate::request_processors::invalid_params;
 use crate::request_processors::invalid_request;
-use crate::request_processors::turn_processor::QueuedTurnStartError;
+use crate::request_processors::outcome::{PhaseOutcome, finish_phase};
+use crate::request_processors::turn_processor::{QueuedTurnStartError, uncertain_submission};
 use sha2::Digest as _;
 use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
@@ -64,7 +64,7 @@ impl ThreadQueueRequestProcessor {
                     .ok_or_else(|| invalid_params("queued submission not found"))
             })
             .await
-            .map_err(queue_error)?
+            .map_err(|error| uncertain_submission(queue_error(error), None))?
     }
 
     async fn replay_accepted_start(
@@ -133,8 +133,9 @@ impl ThreadQueueRequestProcessor {
         expected_revision: Option<u64>,
         origin: Option<QueueOrigin>,
         cancellation: Option<tokio_util::sync::CancellationToken>,
-        automatic_cancel: Option<&CancellationToken>,
+        automatic: Option<(&CancellationToken, &QueueKickTarget)>,
     ) -> Result<Option<ThreadQueueStartResponse>, QueueAttemptError> {
+        let automatic_cancel = automatic.map(|(cancel, _)| cancel);
         let (guard, publication) = if let Some(cancel) = automatic_cancel {
             tokio::select! {
                 biased;
@@ -186,13 +187,19 @@ impl ThreadQueueRequestProcessor {
             }
             // Before a manual start can resume an unresolved pause, retire
             // the old capabilities under this admission and finish the pause.
-            self.origins.lock()
+            let retired = self.origins.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear_thread(id);
             if !queue.paused && (!queue.submissions.is_empty() || queue.pending_start.is_some()) {
                 queue.paused = true;
-                self.save(id, &mut queue).await?;
+                self.save(id, &mut queue).await.inspect_err(|_| {
+                    if retired {
+                        self.origins_changed(vec![id]);
+                    }
+                })?;
                 self.publish_recovery(id, queue.revision);
+            } else if retired {
+                self.origins_changed(vec![id]);
             }
             self.finish_pause_fence(id, &fence.generation, true);
         }
@@ -214,46 +221,47 @@ impl ThreadQueueRequestProcessor {
         let Some(item) = item.cloned() else {
             return Ok(None);
         };
+        // A later edit or clear may have removed the newly exposed head.
+        // The earlier wake must not start the next entry in its place.
+        if let Some((_, QueueKickTarget::Exposed(head))) = automatic
+            && head != &item.id
+        {
+            return Ok(None);
+        }
         // An explicit starter owns only this submission. Automatic starts use
         // its original connection, never the last client to touch the thread.
         let mut origin = match origin.or_else(|| self.origin(id, &item.id)) {
             Some(origin) => origin,
             None => return Ok(None),
         };
-        let connections = self
-            .thread_state_manager
-            .subscribed_connection_ids(id)
-            .await;
-        if selected.is_none() && !connections.contains(&origin.request_id.connection_id) {
-            return Ok(None);
-        }
-        if !self.insert_origin(id, item.id.clone(), origin.clone()).await {
-            return Err(invalid_request("queue origin connection is closed").into());
-        }
-        if selected.is_none() {
+        let closed = || invalid_request("queue origin connection is closed");
+        let manual_origin = if selected.is_some() {
+            Some(self.reserve_manual_origin(id, &item.id, origin.clone()).await.ok_or_else(closed)?)
+        } else {
+            let connection_id = origin.request_id.connection_id;
+            let connections = self.thread_state_manager.subscribed_connection_ids(id).await;
+            if !connections.contains(&connection_id) {
+                return Ok(None);
+            }
+            // Recheck the existing capability without republishing a stale
+            // clone if unsubscribe or retirement overtook the subscription read.
+            if self.thread_state_manager
+                .with_live_connection(connection_id, || self.origin(id, &item.id).is_some())
+                .await != Some(true)
+            {
+                return Err(closed().into());
+            }
             origin.request_id.request_id =
                 RequestId::String(format!("thread-queue-{}", uuid::Uuid::new_v4()));
-        }
+            None
+        };
         let thread = self
             .thread_manager
             .get_thread(id)
             .await
             .map_err(queue_error)?;
         let turn_id = thread.reserve_turn_id();
-        let mut execution_input = match queue.execution_inputs.get(&item.id) {
-            Some(input) => (**input).clone(),
-            None if item
-                .input
-                .iter()
-                .any(|input| matches!(input, V2UserInput::LocalImage { .. })) =>
-            {
-                return Err(invalid_request(
-                    "queued local image predates immutable snapshots; update the submission before starting it",
-                ).into());
-            }
-            None => item.input.clone(),
-        };
-        retain_valid_text_spans(&mut execution_input);
+        let execution_input = queue.execution_input(&item)?;
         if let Some(cancel) = automatic_cancel
             && (cancel.is_cancelled()
                 || self.kick_shutdown.is_cancelled()
@@ -297,6 +305,7 @@ impl ThreadQueueRequestProcessor {
                     thread_id: id.to_string(),
                     client_user_message_id: item.client_user_message_id.clone(),
                     input: execution_input,
+                    additional_context: item.additional_context.clone(),
                     ..Default::default()
                 },
                 (origin.client_name, origin.client_version),
@@ -305,6 +314,12 @@ impl ThreadQueueRequestProcessor {
                 cancellation,
             )
             .await;
+        if let Some(reservation) = manual_origin {
+            match &result {
+                Err(QueuedTurnStartError::Refused(_)) => drop(reservation),
+                Ok(_) | Err(QueuedTurnStartError::OutcomeUnknown(_)) => reservation.commit(&item.id),
+            }
+        }
         match result {
             Ok(response) => {
                 if response.turn.id != turn_id
@@ -314,19 +329,18 @@ impl ThreadQueueRequestProcessor {
                     // the actual owner before reporting success so cold and
                     // live recovery both check the original input's custody.
                     pending.turn_id.clone_from(&response.turn.id);
-                    self.save(id, &mut queue).await.map_err(QueueAttemptError::after_core_admission)?;
-                    self.recover(id, &mut queue).await.map_err(QueueAttemptError::after_core_admission)?;
+                    self.save(id, &mut queue).await
+                        .map_err(|error| error.after_core_admission(&response.turn.id))?;
+                    self.recover(id, &mut queue).await
+                        .map_err(|error| error.after_core_admission(&response.turn.id))?;
                     if let Some(outcome) = queue.rolled_back_submission(&item.id) {
                         return Err(outcome.retry_error().into());
                     }
                     if queue.pending_start.is_none()
                         && !queue.accepted.iter().any(|receipt| receipt.0.queued_submission_id == item.id)
                     {
-                        let mut error = invalid_request("the original submission input could not be reconciled; the queue entry was retained");
-                        error.data = Some(serde_json::json!({
-                            "reason": "submissionOutcomeUnknown", "turnId": response.turn.id,
-                        }));
-                        return Err(error.into());
+                        let error = invalid_request("the original submission input could not be reconciled; the queue entry was retained");
+                        return Err(uncertain_submission(error, Some(&response.turn.id)).into());
                     }
                 }
                 // Keep pending_start and its input until persisted history takes
@@ -425,12 +439,7 @@ impl ThreadQueueRequestProcessor {
             )
         });
         let result = self.pause_with_result(id).await;
-        if let Some(observation) = observation {
-            observation.finish(
-                if result.is_ok() { "owner_returned" } else { "error" },
-                serde_json::Value::Null,
-            );
-        }
+        finish_phase(observation, PhaseOutcome::OwnerReturned.for_result(&result));
         if let Err(error) = &result {
             tracing::warn!(target: "codex_app_server_handlers::request_processors::thread_queue", %id, error = %error.message, "failed to pause thread queue");
         }
@@ -516,7 +525,7 @@ impl ThreadQueueRequestProcessor {
         let (has_queued, snapshot) = match db.read_thread_queue(id).await {
             Ok(Some(payload)) => {
                 let preflight = self.queue_codec(move || {
-                    let queue: Queue = serde_json::from_str(&payload)?;
+                    let queue = super::storage::decode_stored_queue(&payload)?;
                     let has_queued = !queue.submissions.is_empty() || queue.pending_start.is_some();
                     // Retain only one bounded preflight and re-read visibility
                     // and the row under admission before using it for mutation.
@@ -545,11 +554,11 @@ impl ThreadQueueRequestProcessor {
         // Retire the current origins under the same admission as recovery and
         // the pause. A later explicit start can replace them only after our
         // durable mutation, and recovery must already see them retired.
-        self.origins
+        let retired = self.origins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear_thread(id);
-        self.mutate_locked_with_pause_snapshot(id, admission, snapshot, |queue| {
+        let result = self.mutate_locked(id, admission, snapshot, /*wake_next*/ false, |queue| {
             // Preserve pause intent when preflight saw queued work, even if
             // recovery removed the last entry. An empty, origins-only cleanup
             // still avoids creating a paused queue record.
@@ -560,8 +569,13 @@ impl ThreadQueueRequestProcessor {
             }
             Ok(((), changed))
         })
-        .await
-        .map(|((), _)| ())
+        .await;
+        // Local capabilities are gone even on an already paused queue or
+        // failed write. Only a committed change publishes its own revision.
+        if retired && !matches!(result, Ok(((), Some(_)))) {
+            self.origins_changed(vec![id]);
+        }
+        result.map(|((), _)| ())
     }
 
     pub(in crate::request_processors) fn input_recorded(&self, id: ThreadId) {
@@ -577,34 +591,44 @@ impl ThreadQueueRequestProcessor {
     }
 
     pub(in crate::request_processors) fn kick(&self, id: ThreadId) {
+        self.kick_target(id, QueueKickTarget::Current);
+    }
+
+    pub(super) fn kick_target(&self, id: ThreadId, target: QueueKickTarget) {
         if self.kick_shutdown.is_cancelled() {
             return;
         }
-        let Some(cancel) = self.origins.lock()
+        let Some((cancel, mut target)) = self.origins.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .begin_kick_wait(id) else {
+            .begin_kick_wait(id, target) else {
             return;
         };
         let processor = self.clone();
         self.background_tasks.spawn(async move {
             loop {
-                processor.run_kick(id, &cancel).await;
-                if !processor.origins.lock()
+                processor.run_kick(id, &cancel, &target).await;
+                let Some(next) = processor.origins.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .finish_kick_attempt(id, &cancel)
-                {
-                    break;
-                }
+                    .finish_kick_attempt(id, &cancel) else {
+                        break;
+                    };
+                target = next;
             }
         });
     }
 
-    async fn run_kick(&self, id: ThreadId, cancel: &CancellationToken) {
+    async fn run_kick(&self, id: ThreadId, cancel: &CancellationToken, target: &QueueKickTarget) {
         let Ok(thread) = self.thread_manager.get_thread(id).await else {
             return;
         };
         let mut status = thread.subscribe_status();
         drop(thread);
+        // A running turn already owns the completion or pause decision.
+        if matches!(target, QueueKickTarget::Exposed(_))
+            && matches!(*status.borrow(), AgentStatus::Running)
+        {
+            return;
+        }
         let mut delay = QUEUE_RETRY_INITIAL;
         loop {
             // Completion precedes the final status. Keep one owner through
@@ -623,7 +647,7 @@ impl ThreadQueueRequestProcessor {
             if !ready {
                 return;
             }
-            match self.start_inner(id, None, None, None, None, Some(cancel)).await {
+            match self.start_inner(id, None, None, None, None, Some((cancel, target))).await {
                 Ok(_) => return,
                 Err(error) if error.retryable => {}
                 Err(error) => {

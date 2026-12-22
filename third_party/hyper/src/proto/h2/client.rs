@@ -487,7 +487,7 @@ where
 
         // Keep polling the deadline after delivery, even if the send
         // window is closed and the body future is never polled again.
-        if this.upload_timer.as_mut().is_some_and(|timer| timer.expired(cx)) {
+        if this.upload_timer.as_mut().map_or(false, |timer| timer.expired(cx)) {
             debug!("request body deadline elapsed, resetting stream");
             this.pipe.as_mut().send_reset(h2::Reason::CANCEL);
             return Poll::Ready(());
@@ -536,7 +536,7 @@ where
 {
     fn poll_pipe(&mut self, mut f: FutCtx<B>, cx: &mut Context<'_>) {
         // The stream may have waited for capacity since header admission.
-        if f.upload_deadline.as_ref().is_some_and(crate::ext::UploadDeadline::elapsed) {
+        if matches!(f.upload_deadline.as_ref(), Some(deadline) if deadline.elapsed()) {
             f.body_tx.send_reset(h2::Reason::CANCEL);
             f.cb.send(Err(TrySendError {
                 error: crate::Error::new_body_write(crate::error::TimedOut),
@@ -806,7 +806,7 @@ where
                     }
 
                     let upload_deadline = req.extensions_mut().remove::<crate::ext::UploadDeadline>();
-                    if upload_deadline.as_ref().is_some_and(crate::ext::UploadDeadline::elapsed) {
+                    if matches!(upload_deadline.as_ref(), Some(deadline) if deadline.elapsed()) {
                         cb.send(Err(TrySendError {
                             error: crate::Error::new_body_write(crate::error::TimedOut),
                             message: None,

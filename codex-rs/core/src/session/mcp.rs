@@ -119,8 +119,8 @@ impl Session {
             .unwrap_or_else(|| configuration.cwd().clone());
         let mut config = Self::build_per_turn_config(&configuration, cwd);
         // Contributors receive the effective Config and thread ModelInfo. Keep
-        // those inputs exact on a rebuild, without discovering skills,
-        // refreshing instructions/plan state, or spawning Git enrichment.
+        // those inputs exact without refreshing instructions or plan state
+        // or spawning Git enrichment.
         let model = self.services.models_manager.get_model_info(
             configuration.model.as_str(),
             &config.to_models_manager_config(),
@@ -566,18 +566,5 @@ impl Session {
         if !self.startup_cancellation.is_cancelled() {
             *token = CancellationToken::new();
         }
-    }
-
-    pub(crate) async fn mcp_dependency_prompted(&self) -> HashSet<String> {
-        let state = self.state.lock().await;
-        state.mcp_dependency_prompted()
-    }
-
-    pub(crate) async fn record_mcp_dependency_prompted<I>(&self, names: I)
-    where
-        I: IntoIterator<Item = String>,
-    {
-        let mut state = self.state.lock().await;
-        state.record_mcp_dependency_prompted(names);
     }
 }

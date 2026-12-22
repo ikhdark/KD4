@@ -61,8 +61,6 @@ use codex_api::SharedAuthProvider;
 use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
-use codex_login::auth_env_telemetry::AuthEnvTelemetry;
-use codex_login::auth_env_telemetry::collect_auth_env_telemetry;
 use codex_model_provider::SharedModelProvider;
 use codex_model_provider::create_model_provider;
 use codex_models_manager::manager::SharedModelsManager;
@@ -85,7 +83,6 @@ use request_measurements::ModelRequestMeasurements;
 use request_measurements::PromptContextBaseline;
 use retained_capture::RetainedRequestCaptureSink;
 use tokio::sync::oneshot;
-use tokio_util::task::AbortOnDropHandle;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -226,7 +223,6 @@ pub fn validate_reasoning_effort(
 struct ModelClientState {
     thread_id: ThreadId,
     provider: SharedModelProvider,
-    auth_env_telemetry: AuthEnvTelemetry,
     exec_cache_group: Option<Uuid>,
     session_source: SessionSource,
     originator: String,
@@ -267,18 +263,37 @@ struct CacheReceipt {
     incremental: bool,
 }
 
+#[derive(Clone, Copy)]
+enum CacheForecast {
+    Cold,
+    Replay,
+    Warm,
+    Unknown,
+}
+
+impl CacheForecast {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::Replay => "replay",
+            Self::Warm => "warm",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 impl CacheReceipt {
     // Observational bands, not a provider TTL or proof of a hit.
-    fn forecast(&self, incremental: bool) -> &'static str {
+    fn forecast(&self, incremental: bool) -> CacheForecast {
         let idle = self.completed.elapsed().as_secs();
         if idle > 65 * 60 {
-            "cold"
+            CacheForecast::Cold
         } else if !incremental {
-            "replay"
+            CacheForecast::Replay
         } else if idle < 30 * 60 && self.input.is_some_and(|n| n > 0) {
-            "warm"
+            CacheForecast::Warm
         } else {
-            "unknown"
+            CacheForecast::Unknown
         }
     }
 }
@@ -397,10 +412,7 @@ pub struct ModelClientSession {
     publish_websocket_transport: bool,
     accepted_websocket_ancestry: bool,
     websocket_ancestry_auth_mode: Option<AuthMode>,
-    pending_websocket_preconnect: Option<AbortOnDropHandle<Result<Option<WebsocketSession>>>>,
-    /// The pending dial is a recovery-backoff prewarm: dispatch adopts only an already
-    /// connected socket and otherwise connects exactly as it would without the prewarm.
-    pending_websocket_preconnect_opportunistic: bool,
+    pending_websocket_preconnect: Option<preconnect::PendingPreconnect>,
     preconnect_failure_setup: Option<Arc<StdMutex<Option<WebsocketSetupFingerprint>>>>,
     failed_websocket_setup: Option<WebsocketSetupFingerprint>,
     dispatched_account: Option<crate::account_identity::AccountChangeIdentity>,
@@ -569,12 +581,10 @@ impl ModelClient {
         http_client_factory: HttpClientFactory,
     ) -> Self {
         let model_provider = create_model_provider(auth_manager);
-        let auth_env_telemetry = collect_auth_env_telemetry();
         Self {
             state: Arc::new(ModelClientState {
                 thread_id,
                 provider: model_provider,
-                auth_env_telemetry,
                 // Snapshot the opt-in once, for root exec jobs only. Keep the raw
                 // caller label out of metadata, headers, debug state and requests.
                 exec_cache_group: if matches!(session_source, SessionSource::Exec) {

@@ -7,6 +7,7 @@ mod response;
 mod runtime;
 mod session;
 mod shared_clock;
+mod status;
 
 pub use cancellation::CancellationCause;
 pub use cancellation::CancellationCauseCell;
@@ -32,6 +33,10 @@ pub use description::parse_exec_source;
 pub use description::render_code_mode_sample;
 pub use description::render_code_mode_tool_bundle;
 pub use description::render_json_schema_to_typescript;
+pub use output_projection::available_capture;
+pub use output_projection::is_command_launch_name;
+pub use output_projection::is_command_name;
+pub use output_projection::is_read_name;
 pub use output_projection::model_visible_error_text;
 pub use output_projection::model_visible_tool_result;
 pub use output_projection::omit_first_attempt_history;
@@ -84,6 +89,12 @@ pub use session::StartedCell;
 pub use session::ToolInvocationFuture;
 pub use shared_clock::SharedMonotonicNanos;
 pub use shared_clock::shared_monotonic_now;
+pub use status::CellState;
+pub use status::NestedTransportOutcome;
+pub use status::PatchChangeKind;
+pub use status::PatchOutcome;
+pub use status::RetrievalAvailability;
+pub use status::ToolHistoryPersistence;
 
 // Inclusive safe-integer bound for JavaScript inputs, declarations and projections.
 const MAX_JS_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;

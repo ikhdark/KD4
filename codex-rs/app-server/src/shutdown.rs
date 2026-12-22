@@ -188,6 +188,22 @@ pub(super) enum RuntimeTaskOwners {
     },
 }
 
+#[derive(Clone, Copy)]
+enum RuntimeTask {
+    Processor,
+    OutboundRouter,
+    Transport,
+}
+
+impl RuntimeTask {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Processor => "processor",
+            Self::OutboundRouter => "outbound router",
+            Self::Transport => "transport",
+        }
+    }
+}
 const RUNTIME_FAILURE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) async fn finish_runtime_task_groups(
@@ -217,18 +233,18 @@ pub(super) async fn finish_runtime_task_groups(
     let mut failure_deadline = first_error
         .as_ref()
         .map(|_| tokio::time::Instant::now() + RUNTIME_FAILURE_DRAIN_TIMEOUT);
-    for (name, handle) in processor
-        .map(|handle| ("processor", handle))
+    for (task, handle) in processor
+        .map(|handle| (RuntimeTask::Processor, handle))
         .into_iter()
-        .chain(outbound.map(|handle| ("outbound router", handle)))
+        .chain(outbound.map(|handle| (RuntimeTask::OutboundRouter, handle)))
         .chain(
             transport_handles
                 .into_iter()
-                .map(|handle| ("transport", handle)),
+                .map(|handle| (RuntimeTask::Transport, handle)),
         )
     {
         abort_handles.push(handle.abort_handle());
-        owners.push(async move { (name, handle.await) });
+        owners.push(async move { (task, handle.await) });
     }
     let mut forced = false;
     tokio::pin!(shutdown_observation);
@@ -278,13 +294,14 @@ pub(super) async fn finish_runtime_task_groups(
             next = next_owner => next,
         };
         let Some((task, result)) = next else { break };
-        if task != "transport" {
+        if !matches!(task, RuntimeTask::Transport) {
             primary_owners -= 1;
         }
         if let Err(error) = result {
             if forced && error.is_cancelled() {
                 continue;
             }
+            let task = task.name();
             warn!(target: APP_SERVER_LOG_TARGET, task, %error, "app-server runtime task failed");
             if first_error.is_none() {
                 first_error = Some(std::io::Error::other(format!(

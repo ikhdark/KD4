@@ -1,6 +1,7 @@
 //! Per-turn validation mode policy.
 
 mod compilation_inputs;
+pub(crate) use compilation_inputs::compilation_input_fingerprints;
 
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
@@ -82,12 +83,29 @@ pub(crate) fn validation_diagnostic_range(
     diagnostic_window(std::str::from_utf8(canonical_output).ok()?).range(id)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValidationReceiptStatus {
+    Reused,
+    Unvalidated,
+}
+
+impl ValidationReceiptStatus {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reused => "reused",
+            Self::Unvalidated => "unvalidated",
+        }
+    }
+}
+
+pub(crate) const COMPLETE_DEPENDENCY_COVERAGE: &str = "complete";
+
 /// Historical proof supplied by the validation owner, not a command launch.
 pub(crate) fn is_compilation_evidence_reuse(receipt: &serde_json::Value) -> bool {
     receipt["compilation_evidence_reused"] == true
-        && receipt["status"] == "reused"
-        && receipt["dependency_coverage"] == "complete"
-        && receipt["execution_state"] == "not_started"
+        && receipt["status"] == ValidationReceiptStatus::Reused.as_str()
+        && receipt["dependency_coverage"] == COMPLETE_DEPENDENCY_COVERAGE
+        && receipt["execution_state"] == codex_code_mode::command_outcome::ExecutionState::NotStarted.as_str()
         && receipt["did_run"] == false
         && receipt["process_exited"] == false
         && receipt["exit_code"].is_null()
@@ -132,8 +150,8 @@ pub(crate) fn policy_refusal(
     let signal = serde_json::json!({
         "validation_policy_refusal": true,
         "mode": turn.validation_mode,
-        "execution_state": "not_started",
-        "status": "unvalidated",
+        "execution_state": codex_code_mode::command_outcome::ExecutionState::NotStarted,
+        "status": ValidationReceiptStatus::Unvalidated.as_str(),
         "reason": reason.into(),
     });
     let mut output = crate::tools::context::FunctionToolOutput::from_text(
@@ -159,6 +177,7 @@ pub(crate) async fn reserve_policy(
     command: &[String],
     allow_interruption_retry: bool,
     environment: &std::collections::HashMap<String, String>,
+    allow_native_analysis: bool,
     fs: &dyn codex_exec_server::ExecutorFileSystem,
 ) -> Result<Option<codex_command_analysis::command_preflight::FullSuitePermit>, Box<dyn codex_tools::ToolOutput>> {
     use codex_command_analysis::validation::ValidationPolicyClassification as Class;
@@ -171,11 +190,16 @@ pub(crate) async fn reserve_policy(
     }
     let sandbox = codex_file_system::FileSystemSandboxContext::default();
     let before_observation = turn.full_suite_budget.compilation_edit_clock();
-    let receipt_inputs = if classification == Class::TargetedCompilation {
+    let observed_at = std::time::SystemTime::now();
+    let mut raw_inputs = None;
+    let receipt_inputs = if classification == Class::TargetedCompilation
+        && turn.file_system_sandbox_policy().has_full_disk_read_access()
+    {
         node_syntax_receipt_inputs(command, cwd, environment, fs, &sandbox).await
     } else { None };
     let revision = if let Some(named) = receipt_inputs {
-        let fingerprints = compilation_reuse_fingerprints(fs, &sandbox, &named).await;
+        let (fingerprints, bytes) = compilation_reuse_fingerprints(fs, &sandbox, &named).await;
+        raw_inputs = Some(bytes);
         // A fresh command receipt still requires both named inputs. These
         // fingerprints do not close Node startup: an unset OPENSSL_CONF can
         // select default configuration and its dependencies, and supported
@@ -212,19 +236,21 @@ pub(crate) async fn reserve_policy(
             crate::tools::context::boxed_tool_output(policy_refusal(turn, "validation working directory is not a native absolute path"))
         })?;
         let explicit_inputs = if !unambiguous { Some(Vec::new()) } else {
-            codex_command_analysis::validation::explicit_compilation_inputs(&selection, command).map(|paths|
+            codex_command_analysis::validation::explicit_compilation_inputs(&selection, command).and_then(|paths|
                 paths.into_iter().map(|path|
-                    codex_utils_absolute_path::AbsolutePathBuf::resolve_literal_path_against_base(path, &native_cwd)
-                        .to_path_buf()
-                ).collect::<Vec<_>>())
+                    codex_utils_absolute_path::AbsolutePathBuf::try_resolve_literal_path_against_base(path, &native_cwd)
+                        .ok().map(|absolute| absolute.to_path_buf())
+                ).collect::<Option<Vec<_>>>())
         };
+        // Exact edits remain usable without host access. Never substitute local
+        // file bytes or a local Cargo graph for a restricted or remote workspace.
         let mut paths = explicit_inputs.clone().unwrap_or_default();
-        let mut fingerprints = if !paths.is_empty() {
+        let mut fingerprints = if allow_native_analysis && !paths.is_empty() {
             let paths = paths.clone();
-            tokio::task::spawn_blocking(move || compilation_inputs::compilation_input_fingerprints(paths))
+            tokio::task::spawn_blocking(move || compilation_input_fingerprints(paths))
                 .await.unwrap_or_default()
         } else { Default::default() };
-        if explicit_inputs.is_none() && unambiguous {
+        if allow_native_analysis && explicit_inputs.is_none() && unambiguous {
             let (selection, command, cwd) = (selection.clone(), command.to_vec(), native_cwd.to_path_buf());
             let environment = environment.clone();
             if let Ok(Some((named, current))) = tokio::task::spawn_blocking(move || {
@@ -251,12 +277,18 @@ pub(crate) async fn reserve_policy(
             .observe_repository_revision(&turn.sub_id, 0).await;
         serde_json::json!([source_revision, epoch]).to_string()
     };
-    turn.full_suite_budget.reserve_policy(
+    let permit = turn.full_suite_budget.reserve_policy(
         reservation_owner(session, turn, call_id),
         serde_json::json!([execution_scope, selection]).to_string(), revision,
         classification == Class::TargetedCompilation,
         allow_interruption_retry.then_some(command),
-    ).map(Some).map_err(|reason| crate::tools::context::boxed_tool_output(policy_refusal(turn, reason)))
+    ).map_err(|reason| crate::tools::context::boxed_tool_output(policy_refusal(turn, reason)))?;
+    if classification == Class::TargetedCompilation
+        && allow_native_analysis && environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID
+    {
+        crate::tools::handlers::workspace::compilation::remember(turn, call_id, observed_at, raw_inputs);
+    }
+    Ok(Some(permit))
 }
 
 /// Identify the named source and executable for a freshly executed CommonJS
@@ -292,12 +324,15 @@ async fn node_syntax_receipt_inputs(
     Some(vec![source.to_path_buf(), tool.to_path_buf()])
 }
 
+type InputHashes = std::collections::BTreeMap<std::path::PathBuf, String>;
+
 async fn compilation_reuse_fingerprints(
     fs: &dyn codex_exec_server::ExecutorFileSystem,
     sandbox: &codex_exec_server::FileSystemSandboxContext,
     paths: &[std::path::PathBuf],
-) -> std::collections::BTreeMap<std::path::PathBuf, String> {
+) -> (InputHashes, InputHashes) {
     let mut result = std::collections::BTreeMap::new();
+    let mut bytes = std::collections::BTreeMap::new();
     let mut remaining = 256 * 1024 * 1024u64;
     for path in paths.iter().take(256) {
         let Ok(absolute) = codex_utils_absolute_path::AbsolutePathBuf::try_from(path.clone()) else { continue; };
@@ -312,9 +347,10 @@ async fn compilation_reuse_fingerprints(
         {
             remaining -= digest.file_bytes;
             result.insert(path.clone(), codex_agent_task_store::NativeCommandResult::input_fingerprint(&digest));
+            bytes.insert(path.clone(), digest.sha256);
         }
     }
-    result
+    (result, bytes)
 }
 
 pub(crate) enum NativeValidationTarget {
@@ -415,7 +451,7 @@ pub(crate) async fn retain_compilation_success(
         return None;
     }
     let sandbox = codex_file_system::FileSystemSandboxContext::default();
-    let current = compilation_reuse_fingerprints(
+    let (current, _) = compilation_reuse_fingerprints(
         environment.environment.get_filesystem().as_ref(), &sandbox, &paths,
     ).await;
     if !still_passed() {
@@ -430,7 +466,7 @@ pub(crate) async fn retain_compilation_success(
     let argv = settled.get("argv").cloned()
         .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())?;
     let proof = codex_agent_task_store::NativeCommandResult {
-        kind: "native_command_execution_v1".into(), argv, call_id: call_id.into(),
+        kind: codex_agent_task_store::NativeCommandResult::KIND.into(), argv, call_id: call_id.into(),
         status: codex_agent_task_store::ValidationCallStatus::Succeeded,
         duration_ms: duration.as_millis().min(u128::from(u64::MAX)) as u64,
         input_fingerprints: current,

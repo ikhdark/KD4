@@ -7,3 +7,8 @@ mod toml_sections;
 mod structural_metrics;
 pub mod structure;
 pub mod snapshot;
+
+// A freshness check is not a selector delivery outcome.
+pub const UNCHANGED_SELECTION_STATUS: &str = "unchanged";
+
+pub use codex_protocol::artifact::ReadMode;

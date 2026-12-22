@@ -269,14 +269,12 @@ impl Ignore {
             let load_git = index < git_parents;
             let slot = usize::from(load_git);
             let mut compiled = self.inner.compiled.write().unwrap();
-            if let Some(cached) = compiled.get(parent.as_os_str()) {
-                if let Some(prebuilt) = cached[slot].upgrade() {
-                    ig = Ignore {
-                        inner: prebuilt,
-                        absolute_base: Some(absolute_base.clone()),
-                    };
-                    continue;
-                }
+            if let Some(prebuilt) = compiled.get(parent.as_os_str()).and_then(|cached| cached[slot].upgrade()) {
+                ig = Ignore {
+                    inner: prebuilt,
+                    absolute_base: Some(absolute_base.clone()),
+                };
+                continue;
             }
             let (mut igtmp, err) =
                 ig.add_child_path(parent, opts.parents, load_git);
@@ -575,85 +573,85 @@ impl Ignore {
             }
             saw_git = saw_git || ig.inner.has_git;
         }
-        if self.inner.opts.parents && self.inner.has_absolute_parent_rules {
-            if let Some(abs_parent_path) = self.absolute_base() {
-                // What we want to do here is take the absolute base path of
-                // this directory and join it with the path we're searching.
-                // The main issue we want to avoid is accidentally duplicating
-                // directory components, so we try to strip any common prefix
-                // off of `path`. Overall, this seems a little ham-fisted, but
-                // it does fix a nasty bug. It should do fine until we overhaul
-                // this crate.
-                let path = abs_parent_path.join(
-                    self.parents()
-                        .take_while(|ig| !ig.inner.is_absolute_parent)
-                        .last()
-                        .map_or(path, |ig| {
-                            // This is a weird special case when ripgrep users
-                            // search with just a `.`, as some tools do
-                            // automatically (like consult). In this case, if
-                            // we don't bail out now, the code below will strip
-                            // a leading `.` from `path`, which might mangle
-                            // a hidden file name!
-                            if ig.inner.dir.as_path() == Path::new(".") {
-                                return path;
-                            }
-                            let without_dot_slash = strip_if_is_prefix(
-                                "./",
-                                ig.inner.dir.as_path(),
-                            );
-                            let relative_base =
-                                strip_if_is_prefix(without_dot_slash, path);
-                            strip_if_is_prefix("/", relative_base)
-                        }),
-                );
+        if self.inner.opts.parents && self.inner.has_absolute_parent_rules
+            && let Some(abs_parent_path) = self.absolute_base()
+        {
+            // What we want to do here is take the absolute base path of
+            // this directory and join it with the path we're searching.
+            // The main issue we want to avoid is accidentally duplicating
+            // directory components, so we try to strip any common prefix
+            // off of `path`. Overall, this seems a little ham-fisted, but
+            // it does fix a nasty bug. It should do fine until we overhaul
+            // this crate.
+            let path = abs_parent_path.join(
+                self.parents()
+                    .take_while(|ig| !ig.inner.is_absolute_parent)
+                    .last()
+                    .map_or(path, |ig| {
+                        // This is a weird special case when ripgrep users
+                        // search with just a `.`, as some tools do
+                        // automatically (like consult). In this case, if
+                        // we don't bail out now, the code below will strip
+                        // a leading `.` from `path`, which might mangle
+                        // a hidden file name!
+                        if ig.inner.dir.as_path() == Path::new(".") {
+                            return path;
+                        }
+                        let without_dot_slash = strip_if_is_prefix(
+                            "./",
+                            ig.inner.dir.as_path(),
+                        );
+                        let relative_base =
+                            strip_if_is_prefix(without_dot_slash, path);
+                        strip_if_is_prefix("/", relative_base)
+                    }),
+            );
 
-                for ig in self
-                    .parents()
-                    .skip_while(|ig| !ig.inner.is_absolute_parent)
-                {
-                    if m_custom_ignore.is_none() {
-                        m_custom_ignore = ig
-                            .inner
-                            .custom_ignore_matcher
-                            .matched(&path, is_dir)
-                            .map(IgnoreMatch::gitignore);
-                    }
-                    if m_ignore.is_none() {
-                        m_ignore = ig
-                            .inner
-                            .ignore_matcher
-                            .matched(&path, is_dir)
-                            .map(IgnoreMatch::gitignore);
-                    }
-                    if any_git && !saw_git && m_gi.is_none() {
-                        m_gi = ig
-                            .inner
-                            .git_ignore_matcher
-                            .matched(&path, is_dir)
-                            .map(IgnoreMatch::gitignore);
-                    }
-                    if any_git && !saw_git && m_gi_exclude.is_none() {
-                        m_gi_exclude = ig
-                            .inner
-                            .git_exclude_matcher
-                            .matched(&path, is_dir)
-                            .map(IgnoreMatch::gitignore);
-                    }
-                    saw_git = saw_git || ig.inner.has_git;
+            for ig in self
+                .parents()
+                .skip_while(|ig| !ig.inner.is_absolute_parent)
+            {
+                if m_custom_ignore.is_none() {
+                    m_custom_ignore = ig
+                        .inner
+                        .custom_ignore_matcher
+                        .matched(&path, is_dir)
+                        .map(IgnoreMatch::gitignore);
                 }
+                if m_ignore.is_none() {
+                    m_ignore = ig
+                        .inner
+                        .ignore_matcher
+                        .matched(&path, is_dir)
+                        .map(IgnoreMatch::gitignore);
+                }
+                if any_git && !saw_git && m_gi.is_none() {
+                    m_gi = ig
+                        .inner
+                        .git_ignore_matcher
+                        .matched(&path, is_dir)
+                        .map(IgnoreMatch::gitignore);
+                }
+                if any_git && !saw_git && m_gi_exclude.is_none() {
+                    m_gi_exclude = ig
+                        .inner
+                        .git_exclude_matcher
+                        .matched(&path, is_dir)
+                        .map(IgnoreMatch::gitignore);
+                }
+                saw_git = saw_git || ig.inner.has_git;
             }
         }
         for gi in self.inner.explicit_ignores.iter().rev() {
             if !m_explicit.is_none() {
                 break;
             }
-            m_explicit = gi.matched(&path, is_dir).map(IgnoreMatch::gitignore);
+            m_explicit = gi.matched(path, is_dir).map(IgnoreMatch::gitignore);
         }
         let m_global = if any_git {
             self.inner
                 .git_global_matcher
-                .matched(&path, is_dir)
+                .matched(path, is_dir)
                 .map(IgnoreMatch::gitignore)
         } else {
             Match::None

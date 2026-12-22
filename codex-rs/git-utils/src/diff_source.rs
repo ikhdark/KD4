@@ -48,6 +48,14 @@ pub struct DiffSourceRanges {
     pub ranges_complete: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceUnavailableReason {
+    BinarySource,
+    SourceNotUtf8,
+    NotRegularFile,
+}
+
 #[derive(Serialize)]
 pub struct SourceFile {
     pub old: SourceSide,
@@ -55,7 +63,7 @@ pub struct SourceFile {
     pub hunks: Vec<SourceHunk>,
     pub total_hunks: usize,
     pub ranges_complete: bool,
-    pub unavailable_reason: Option<&'static str>,
+    pub unavailable_reason: Option<SourceUnavailableReason>,
 }
 
 #[derive(Serialize)]
@@ -127,10 +135,10 @@ pub(crate) fn resolve(
             (projectable_mode(&file.old_mode) && projectable_mode(&file.new_mode)).then_some(first)
         };
         source.unavailable_reason = if file.binary {
-            Some("binary_source")
+            Some(SourceUnavailableReason::BinarySource)
         } else if let Some(block) = block {
             match std::str::from_utf8(block) {
-                Err(_) => Some("source_not_utf8"),
+                Err(_) => Some(SourceUnavailableReason::SourceNotUtf8),
                 Ok(text) => {
                     parse_hunks(text, &mut source, &mut remaining, &mut remaining_hunks)?;
                     for side in [&source.old, &source.new] {
@@ -144,11 +152,11 @@ pub(crate) fn resolve(
                     }
                     // Zero-length ranges in this block are on the unavailable
                     // non-regular side, even though that path itself is present.
-                    second.is_some().then_some("not_regular_file")
+                    second.is_some().then_some(SourceUnavailableReason::NotRegularFile)
                 }
             }
         } else {
-            Some("not_regular_file")
+            Some(SourceUnavailableReason::NotRegularFile)
         };
         source.ranges_complete &= source.unavailable_reason.is_none();
         selected.push(source);
@@ -201,7 +209,7 @@ pub(crate) fn patch_file_blocks<'a>(
     let mut grouped = Vec::new();
     for file in files {
         let first = blocks.next().ok_or("missing Git patch block for raw file")?;
-        let second = if file.status == "T" {
+        let second = if crate::inspection::DiffStatus::parse(&file.status) == crate::inspection::DiffStatus::TypeChange {
             let added = blocks.next().ok_or("missing Git type change addition block")?;
             if !mode_matches(first, b"deleted file mode ", &file.old_mode)
                 || !mode_matches(added, b"new file mode ", &file.new_mode)

@@ -522,9 +522,12 @@ impl McpConnectionManager {
             .server_supports_sandbox_state_meta_capability)
     }
 
-    /// Returns initialized stdio server presentation metadata.
-    pub(crate) async fn list_available_server_infos(&self) -> HashMap<String, McpServerInfo> {
+    /// Read identity and capabilities from the same initialized catalog.
+    pub(crate) async fn list_available_server_metadata(
+        &self,
+    ) -> (HashMap<String, McpServerInfo>, HashMap<String, serde_json::Value>) {
         let mut server_infos = HashMap::new();
+        let mut server_capabilities = HashMap::new();
         for (server_name, client) in &self.clients {
             if !client.startup_complete.load(Ordering::Acquire) {
                 continue;
@@ -533,9 +536,15 @@ impl McpConnectionManager {
                 && let Some(catalog) = managed_client.current_catalog()
             {
                 server_infos.insert(server_name.clone(), catalog.server_info.as_ref().clone());
+                match serde_json::to_value(catalog.server_capabilities.as_ref()) {
+                    Ok(capabilities) => {
+                        server_capabilities.insert(server_name.clone(), capabilities);
+                    }
+                    Err(err) => warn!(server = %server_name, %err, "Failed to serialize MCP capabilities"),
+                }
             }
         }
-        server_infos
+        (server_infos, server_capabilities)
     }
 
     fn with_server_metadata(&self, mut tool: ToolInfo) -> ToolInfo {

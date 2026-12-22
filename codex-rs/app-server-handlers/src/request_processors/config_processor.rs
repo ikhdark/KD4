@@ -156,7 +156,6 @@ impl ConfigRequestProcessor {
     fn refresh_policy_consumers(&self) {
         self.config_manager.recheck_remote_policy_after_config_mutation();
         self.thread_manager.plugins_manager().clear_cache();
-        self.thread_manager.skills_service().clear_cache();
     }
 
     async fn write_value(

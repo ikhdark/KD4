@@ -149,16 +149,14 @@ impl PreparedHistoryFingerprint {
             hasher.update(b"pressure_reasoning_retirement");
         }
         hasher.update(manifest.fingerprint());
-        hash_prepared_history_items(&mut hasher, items)?;
-        let digest = hasher.clone().finalize().into();
-        Ok(Self {
-            hasher,
-            digest,
-        })
+        Self::with_items(hasher, items)
     }
 
     pub(super) fn append(&self, items: &[ResponseItem]) -> serde_json::Result<Self> {
-        let mut hasher = self.hasher.clone();
+        Self::with_items(self.hasher.clone(), items)
+    }
+
+    fn with_items(mut hasher: Sha256, items: &[ResponseItem]) -> serde_json::Result<Self> {
         hash_prepared_history_items(&mut hasher, items)?;
         let digest = hasher.clone().finalize().into();
         Ok(Self {

@@ -21,6 +21,25 @@ pub struct ErrorLocation {
     pub range: TextRange,
 }
 
+impl ErrorLocation {
+    pub(crate) fn from_file_span(span: &starlark::codemap::FileSpan) -> Self {
+        let resolved = span.resolve_span();
+        Self {
+            path: span.filename().to_string(),
+            range: TextRange {
+                start: TextPosition {
+                    line: resolved.begin.line + 1,
+                    column: resolved.begin.column + 1,
+                },
+                end: TextPosition {
+                    line: resolved.end.line + 1,
+                    column: resolved.end.column + 1,
+                },
+            },
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("policy source exceeds the 64 MiB limit")]
@@ -84,22 +103,7 @@ impl Error {
         match self {
             Error::ExampleDidNotMatch { location, .. }
             | Error::ExampleDidMatch { location, .. } => location.clone(),
-            Error::Starlark(err) => err.span().map(|span| {
-                let resolved = span.resolve_span();
-                ErrorLocation {
-                    path: span.filename().to_string(),
-                    range: TextRange {
-                        start: TextPosition {
-                            line: resolved.begin.line + 1,
-                            column: resolved.begin.column + 1,
-                        },
-                        end: TextPosition {
-                            line: resolved.end.line + 1,
-                            column: resolved.end.column + 1,
-                        },
-                    },
-                }
-            }),
+            Error::Starlark(err) => err.span().map(ErrorLocation::from_file_span),
             _ => None,
         }
     }

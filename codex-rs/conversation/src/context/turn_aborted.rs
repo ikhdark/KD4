@@ -1,5 +1,6 @@
 use super::ContextualUserFragment;
 use codex_protocol::models::{ContentItem, ResponseItem, SearchToolCallParams};
+use codex_tools::CodeModeToolSearchStatus;
 use codex_tools::TOOL_SEARCH_TOOL_NAME;
 
 pub fn append_retained_work(notice: &mut String, checkpoint: Option<&str>, plan: Option<&str>) {
@@ -139,7 +140,7 @@ fn recent_tool_calls(history: &[ResponseItem]) -> Vec<serde_json::Value> {
                 execution,
                 arguments,
                 ..
-            } if execution == "client"
+            } if execution == CodeModeToolSearchStatus::EXECUTION
                 && <SearchToolCallParams as serde::Deserialize>::deserialize(arguments).is_ok() =>
             {
                 TOOL_SEARCH_TOOL_NAME
@@ -184,7 +185,7 @@ fn recent_tool_calls(history: &[ResponseItem]) -> Vec<serde_json::Value> {
             *pending = false;
             if let Some(row) = row.take() {
                 recorded_results[row] = match item {
-                    ResponseItem::ToolSearchOutput { execution, .. } => execution == "client",
+                    ResponseItem::ToolSearchOutput { execution, .. } => execution == CodeModeToolSearchStatus::EXECUTION,
                     _ => true,
                 };
             }

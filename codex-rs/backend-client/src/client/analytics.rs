@@ -18,7 +18,6 @@ pub enum AnalyticsReport {
     EnterpriseCredits { breakdown: &'static str },
     Messages,
     Plugins { limit: u8 },
-    Skills { limit: u8 },
 }
 
 /// Endpoint-specific backend contracts; normalization belongs to the consumer.
@@ -29,7 +28,6 @@ pub enum AnalyticsResponse {
     EnterpriseCredits(models::CurrentUserCreditUsageResponse),
     Messages(models::DailyWorkspaceUsageCountResponse),
     Plugins(models::PluginUsageMetricsResponse),
-    Skills(models::DailySkillUsageMetricsResponse),
 }
 
 impl Client {
@@ -67,9 +65,6 @@ impl Client {
             AnalyticsReport::Plugins { .. } => {
                 serde_json::from_str(&body).map(AnalyticsResponse::Plugins)
             }
-            AnalyticsReport::Skills { .. } => {
-                serde_json::from_str(&body).map(AnalyticsResponse::Skills)
-            }
         };
         response.map_err(|_| RequestError::Other(anyhow::anyhow!("Invalid analytics response.")))
     }
@@ -89,7 +84,6 @@ impl Client {
             AnalyticsReport::EnterpriseCredits { .. } => "usage/daily-workspace-user-credit-usage",
             AnalyticsReport::Messages => "analytics/daily-workspace-usage-counts",
             AnalyticsReport::Plugins { .. } => "analytics/daily-plugin-usage-metrics",
-            AnalyticsReport::Skills { .. } => "analytics/daily-skill-usage-metrics",
         };
         let mut url = self.route_url(route)?;
         if report != AnalyticsReport::Credits {
@@ -106,7 +100,6 @@ impl Client {
             report,
             AnalyticsReport::Messages
                 | AnalyticsReport::Plugins { .. }
-                | AnalyticsReport::Skills { .. }
         ) {
             url.query_pairs_mut().append_pair("workspace_user", "true");
         }
@@ -120,10 +113,6 @@ impl Client {
             AnalyticsReport::Plugins { limit } => {
                 url.query_pairs_mut()
                     .append_pair("top_plugin_limit", &limit.to_string());
-            }
-            AnalyticsReport::Skills { limit } => {
-                url.query_pairs_mut()
-                    .append_pair("top_skill_limit", &limit.to_string());
             }
             AnalyticsReport::Usage
             | AnalyticsReport::Credits

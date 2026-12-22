@@ -14,4 +14,8 @@ marketplacePath?: AbsolutePathBuf | null,
 /**
  * Select a remote marketplace by its name.
  */
-remoteMarketplaceName?: string | null, pluginName: string, } & ({ marketplacePath: string, remoteMarketplaceName?: null } | { marketplacePath?: null, remoteMarketplaceName: string });
+remoteMarketplaceName?: string | null, pluginName: string,
+/**
+ * Correlation ID for the remote installation attempt.
+ */
+installAttemptId?: string | null, } & ({ marketplacePath: string, remoteMarketplaceName?: null } | { marketplacePath?: null, remoteMarketplaceName: string });

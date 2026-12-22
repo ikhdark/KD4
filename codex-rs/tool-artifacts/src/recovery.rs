@@ -11,7 +11,7 @@ mod reconstruction;
 pub use drain::drain_recovery_snapshot_with_byte_limit;
 use reconstruction::{
     direct_page_index, merge_adjacent_recovery_pages, missing_search_context, next_owner_continuation,
-    pending_search_context, push_uncovered_bytes, reconstruct_selection, selector_stop_reason,
+    pending_search_context, push_uncovered_bytes, reconstruct_selection,
     shortened_search_cursor,
 };
 
@@ -105,27 +105,7 @@ struct ReconstructedSelection {
     direct_index: Option<usize>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ContinuationStopReason {
-    Budget,
-    PageLimit,
-    Cancelled,
-    IdentityDrift,
-    IncompleteOwnerResult,
-    EnrichmentUnavailable,
-    InvalidSelector,
-    SelectorNotFound,
-    PageReadError,
-    RepeatedSelector,
-    NoProgress,
-}
-
-impl ContinuationStopReason {
-    fn is_limit(self) -> bool {
-        matches!(self, Self::Budget | Self::PageLimit)
-    }
-}
+pub use codex_protocol::artifact::ContinuationStopReason;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RecoveryContinuationStopV1 {
@@ -335,7 +315,7 @@ impl RecoveryContinuationState {
                 let result = &self.output.results[index];
                 if self.reconstructed[self.result_owners[index]]
                     .as_ref().is_some_and(|cached| cached.result.complete)
-                    || selector_stop_reason(result.status).is_some() || result.complete
+                    || result.status.stop_reason().is_some() || result.complete
                 {
                     None
                 } else if result.status == ToolOutputSelectorStatus::Ok && result.selector.is_search() {
@@ -366,7 +346,7 @@ impl RecoveryContinuationState {
                 continue;
             }
             let result = &self.output.results[result_index];
-            if selector_stop_reason(result.status).is_some() {
+            if result.status.stop_reason().is_some() {
                 // A selector-local failure remains in results, but must not
                 // strand independent selectors later in this transaction.
                 continue;
@@ -427,7 +407,7 @@ impl RecoveryContinuationState {
         if page.results.len() != 1 || &page.results[0].selector != selector {
             return Err(ContinuationStopReason::IncompleteOwnerResult);
         }
-        let selector_failed = selector_stop_reason(page.results[0].status).is_some();
+        let selector_failed = page.results[0].status.stop_reason().is_some();
         if !selector_failed {
             let result = &page.results[0];
             if let ToolOutputSelector::Bytes { start, end } = selector {
@@ -568,7 +548,7 @@ impl RecoveryContinuationState {
     fn finish(mut self) -> DrainedRecoveryTransaction {
         if self.continuation_stop.is_none()
             && let Some((reason, selector)) = self.output.results.iter().find_map(|result| {
-                selector_stop_reason(result.status).map(|reason| (reason, result.selector.clone()))
+                result.status.stop_reason().map(|reason| (reason, result.selector.clone()))
             })
         {
             // Report the local error after draining independent work, without
@@ -682,7 +662,7 @@ impl RecoveryContinuationState {
             .iter()
             .enumerate()
         {
-            if owner.status == ToolOutputSelectorStatus::Ok || selector_stop_reason(owner.status).is_some() {
+            if owner.status == ToolOutputSelectorStatus::Ok || owner.status.stop_reason().is_some() {
                 continue;
             }
             // An omitted search/structured page can fit on its own. Its
@@ -811,7 +791,7 @@ pub fn recovery_call_succeeded(
     if stop.is_some() && !bounded_stop {
         return false;
     }
-    if output.selection_status() == "complete" {
+    if output.selection_outcome() == crate::SelectionStatus::Complete {
         return true;
     }
     output.unavailable_ranges.is_empty()
@@ -821,12 +801,5 @@ pub fn recovery_call_succeeded(
                 && stop.resumable
                 && (stop.selector.is_some() || !stop.page_selectors.is_empty())
         })
-        && output.results.iter().all(|result| {
-            matches!(
-                result.status,
-                ToolOutputSelectorStatus::Ok
-                    | ToolOutputSelectorStatus::SelectorTooLarge
-                    | ToolOutputSelectorStatus::AggregateOmitted
-            )
-        })
+        && output.results.iter().all(|result| result.status.is_resumable())
 }

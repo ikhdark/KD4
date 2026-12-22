@@ -25,13 +25,13 @@ function installCompensatedReplace({patchPath, patchHash}, {
       } catch (cause) {
         throw Object.assign(new Error("original bytes are not valid UTF-8", {cause}), {evidence: source});
       }
-      if (preimage === text) return {status:"unchanged", readback:rawIdentity(source)};
+      if (preimage === text) return {status:EditStatus.Unchanged, readback:rawIdentity(source)};
 
       const committed = (patch, byteLength) => {
         const change = patch.changes?.[0];
-        return patch.success === true && patch.changes_exact === true && patch.outcome === "committed" &&
+        return exactCommit(patch) &&
           patch.environment_id === source.environment_id && patch.changes?.length === 1 &&
-          change?.kind === "update" && change.move_path == null &&
+          change?.kind === PatchChangeKind.Update && change.move_path == null &&
           patchHash(change.write_receipt?.sha256) && change.write_receipt.bytes === byteLength
           ? change.write_receipt.sha256 : null;
       };
@@ -48,7 +48,7 @@ function installCompensatedReplace({patchPath, patchHash}, {
         if (verdict === true) {
           const readback = await verifyBytes(path, newBytes);
           if (readback.readback_sha256 === postHash && readback.environment_id === source.environment_id)
-            return {status:"verified", patch, readback};
+            return {status:EditStatus.Verified, patch, readback};
           throw Object.assign(new Error("readback does not bind to the committed revision"), {evidence: readback});
         }
         if (verdict !== false) throw new Error("check must return true or the declared failure false");
@@ -58,7 +58,7 @@ function installCompensatedReplace({patchPath, patchHash}, {
         const readback = await verifyBytes(path, smallBytes(preimage));
         if (readback.readback_sha256 !== source_sha256 || readback.environment_id !== source.environment_id)
           throw Object.assign(new Error("readback does not bind to the original revision"), {evidence: readback});
-        return {status:"compensated", patch, restore, readback};
+        return {status:EditStatus.Compensated, patch, restore, readback};
       } catch (cause) {
         throw Object.assign(new Error("write committed; workflow unsettled; do not retry", {cause}), {
           evidence: {patch, verdict, restore, failure: cause?.evidence ?? cause?.tool_failure ?? String(cause)},

@@ -34,7 +34,6 @@ use crate::preflight::preflight_hunks_interruptible;
 use crate::preflight::validate_revision_guards_interruptible;
 use crate::transaction;
 use mutation::PatchRecoveryRequired;
-use mutation::conditional_mutation_with_retention;
 use mutation::rollback_committed_changes;
 use publication::apply_hunks_to_files;
 
@@ -106,15 +105,40 @@ pub(super) async fn apply_hunks_with_verified_action(
                 }
             }
             for (path, files) in retained_deletions {
-                for (file, content) in files {
-                let retained_path = file.path.clone();
-                if let Err(error) = conditional_mutation_with_retention(
-                    fs, &path, Some(&content), None,
-                    codex_exec_server::FileMutationRetention::DiscardDeleted(file),
-                    sandbox, &mut delta.exact, &mut delta.manifest,
-                ).await {
-                    errors.push(format!("{error:#}; original object retained at {}", retained_path.display()));
-                }
+                for (ordinal, (file, content)) in files.into_iter().enumerate() {
+                    use codex_exec_server::FileMutationOutcome;
+                    // Discard mutates the recovery object, not the published endpoint.
+                    // Never invalidate the latter's write receipt on a cleanup error.
+                    let retained_path = file.path.clone();
+                    let result = fs.mutate_file_if_matches_with_retention(
+                        &path,
+                        Some(content.into_bytes()),
+                        None,
+                        codex_exec_server::FileMutationRetention::DiscardDeleted(file),
+                        sandbox,
+                    ).await;
+                    let (retained_path, message) = match result {
+                        Ok(FileMutationOutcome::Committed) => continue,
+                        Ok(FileMutationOutcome::CommittedCleanupRequired { retained_path, message }) => {
+                            (retained_path, message)
+                        }
+                        Ok(FileMutationOutcome::RecoveryRequired { retained_path, message }) => {
+                            delta.exact = false;
+                            (retained_path, message)
+                        }
+                        Ok(FileMutationOutcome::CommittedRetained { file }) => {
+                            (file.path, "executor retained the object during discard".into())
+                        }
+                        Ok(FileMutationOutcome::Conflict | FileMutationOutcome::Unchanged) => {
+                            (retained_path, "executor did not confirm discard".into())
+                        }
+                        Err(error) => (retained_path, error.to_string()),
+                    };
+                    errors.push(format!("{message}; check recovery object for {path} at {}", retained_path.display()));
+                    delta.manifest.record_discard_failure(&path, ordinal, crate::manifest::PatchCleanupRequired {
+                        retained_path: retained_path.display().to_string(),
+                        message,
+                    });
                 }
             }
             if !errors.is_empty() {

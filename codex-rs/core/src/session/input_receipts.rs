@@ -4,6 +4,7 @@ use codex_protocol::protocol::TurnStartedEvent;
 use codex_state::InputReceipt;
 use serde::Deserialize;
 use serde::Serialize;
+pub(super) use codex_protocol::user_input::InputReceiptKind as ReceiptKind;
 
 #[derive(Serialize, Deserialize)]
 struct ReceiptInput {
@@ -46,7 +47,7 @@ pub(crate) enum UserInputIdentity {
 }
 
 impl UserInputIdentity {
-    pub(super) fn client_id(&self) -> Option<&str> {
+    pub(crate) fn client_id(&self) -> Option<&str> {
         match self {
             Self::Unreceipted(client_id) => client_id.as_deref(),
             Self::Receipted(receipt) => Some(receipt.key.client_id.as_str()),
@@ -54,7 +55,7 @@ impl UserInputIdentity {
     }
 
     pub(super) fn is_receipted_steering(&self) -> bool {
-        self.accepted_receipt().is_some_and(|receipt| receipt.key.kind == "steer")
+        self.accepted_receipt().is_some_and(|receipt| receipt.key.kind == ReceiptKind::Steer.as_str())
     }
 
     pub(super) fn accepted_receipt(&self) -> Option<&AcceptedInputReceipt> {
@@ -87,6 +88,29 @@ fn receipt_item_id(suffix: &str) -> ResponseItemId {
     ResponseItemId::with_suffix(crate::event_mapping::USER_INPUT_ITEM_ID_BASE, suffix)
 }
 
+const RECOVERED_STEER_PREFIX: &str = "recovered_steer_";
+
+fn recovered_steer_notice(item: &RolloutItem) -> Option<(&ItemCompletedEvent, &str, &str)> {
+    let RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) = item else { return None };
+    let TurnItem::AgentMessage(message) = &event.item else { return None };
+    if !message.id.starts_with(RECOVERED_STEER_PREFIX) {
+        return None;
+    }
+    let [codex_protocol::items::AgentMessageContent::Text { text }] = message.content.as_slice() else {
+        return None;
+    };
+    Some((event, message.id.as_str(), text.as_str()))
+}
+
+pub(super) fn restore_interrupted_steer_artifacts(state: &mut SessionState, history: &[RolloutItem]) {
+    let mut notices = history.iter().filter_map(recovered_steer_notice).peekable();
+    if notices.peek().is_some() {
+        let mut snapshot = state.tool_history_state();
+        snapshot.pin_interrupted_steer_artifacts(notices.map(|(_, _, notice)| notice));
+        state.set_tool_history_state(snapshot);
+    }
+}
+
 impl Session {
     pub(crate) async fn reject_unaccepted_start_receipt(&self, turn_id: &str) -> CodexResult<()> {
         self.receipt_db()?.reject_unaccepted_start_receipt(self.thread_id, turn_id)
@@ -105,7 +129,7 @@ impl Session {
     }
 
     pub(crate) async fn find_start_receipt(&self, client_id: &str, fingerprint: &str) -> CodexResult<Option<String>> {
-        let receipt = self.receipt_db()?.input_receipt(self.thread_id, "start", "", client_id)
+        let receipt = self.receipt_db()?.input_receipt(self.thread_id, ReceiptKind::Start.as_str(), "", client_id)
             .await.map_err(std::io::Error::other)?;
         if let Some(receipt) = receipt {
             if receipt.fingerprint.is_empty() {
@@ -132,7 +156,7 @@ impl Session {
     pub(crate) async fn reserve_start_receipt_with_mode(&self, client_id: &str, fingerprint: &str, turn_id: &str, replay_only: bool) -> CodexResult<String> {
         let _gate = self.input_receipt_gate.lock().await;
         if let Some(original) = self.find_start_receipt(client_id, fingerprint).await? { return Ok(original); }
-        let receipt = InputReceipt { kind: "start".into(), scope: String::new(), client_id: client_id.into(),
+        let receipt = InputReceipt { kind: ReceiptKind::Start.as_str().into(), scope: String::new(), client_id: client_id.into(),
             fingerprint: fingerprint.into(), turn_id: turn_id.into(), payload: None };
         let db = self.receipt_db()?;
         let inserted = if replay_only {
@@ -141,7 +165,7 @@ impl Session {
             db.reserve_input_receipt(self.thread_id, &receipt).await
         }.map_err(std::io::Error::other)?;
         if inserted {
-            tracing::debug!(target: "codex_input_custody", phase = "reserved", thread_id = %self.thread_id, turn_id, receipt_kind = "start", "input custody boundary");
+            tracing::debug!(target: "codex_input_custody", phase = "reserved", thread_id = %self.thread_id, turn_id, receipt_kind = ReceiptKind::Start.as_str(), "input custody boundary");
             Ok(turn_id.into())
         } else {
             self.find_start_receipt(client_id, fingerprint).await?.ok_or_else(|| CodexErr::Fatal("input receipt disappeared".into()))
@@ -157,12 +181,12 @@ impl Session {
     ) -> CodexResult<Option<Arc<AcceptedInputReceipt>>> {
         let Some(client_id) = client_id else { return Ok(None); };
         let db = self.receipt_db()?;
-        let Some(receipt) = db.input_receipt(self.thread_id, "start", "", client_id).await.map_err(std::io::Error::other)? else { return Ok(None); };
+        let Some(receipt) = db.input_receipt(self.thread_id, ReceiptKind::Start.as_str(), "", client_id).await.map_err(std::io::Error::other)? else { return Ok(None); };
         if receipt.turn_id != turn_id {
             return Err(CodexErr::InvalidRequest("client submission already belongs to another turn".into()));
         }
         let (payload, item_id_suffix) = self.receipt_payload(&receipt, input, additional_context)?;
-        db.accept_input_receipt(self.thread_id, "start", "", client_id, turn_id, &payload).await.map_err(std::io::Error::other)?;
+        db.accept_input_receipt(self.thread_id, ReceiptKind::Start.as_str(), "", client_id, turn_id, &payload).await.map_err(std::io::Error::other)?;
         tracing::debug!(target: "codex_input_custody", phase = "accepted", thread_id = %self.thread_id, turn_id, payload_bytes = payload.len(), "input custody boundary");
         self.input_queue.remember_input_receipt(&item_id_suffix);
         Ok(Some(AcceptedInputReceipt::new(receipt, item_id_suffix)))
@@ -175,7 +199,7 @@ impl Session {
         scope: &str,
         client_id: &str,
     ) -> std::io::Result<String> {
-        fingerprint(&(self.thread_id.to_string(), kind, scope, client_id))
+        codex_protocol::user_input::input_receipt_suffix(self.thread_id, kind, scope, client_id)
     }
 
     pub(super) fn receipt_payload(
@@ -230,9 +254,22 @@ impl Session {
     }
 
     pub(super) async fn reconcile_input_receipts(&self, history: &[RolloutItem], turn_context: &TurnContext) -> std::io::Result<()> {
-        if self.state_db().is_none() { return Ok(()); }
+        // A queued startup event has no listener if initialization later fails.
+        // The durable lifecycle item is visible on later resumes only if its
+        // turn exists. Project orphan notices from that same item on every
+        // resume; never synthesize a turn or depend on a consumed DB payload.
+        let notices = history.iter().filter_map(recovered_steer_notice)
+            .filter(|(event, _, _)| event.thread_id == self.thread_id
+                && !history.iter().any(|item| matches!(item,
+                    RolloutItem::EventMsg(EventMsg::TurnStarted(start)) if start.turn_id == event.turn_id
+                )))
+            .map(|(_, id, notice)| (id.to_owned(), notice.to_owned()))
+            .collect::<IndexMap<_, _>>();
+        if self.state_db().is_none() {
+            return self.publish_interrupted_steer_notices(turn_context, notices).await;
+        }
         let mut completed = Vec::new();
-        let scanned = self.scan_pending_input_receipts(history, turn_context, &mut completed).await;
+        let scanned = self.scan_pending_input_receipts(history, turn_context, &mut completed, notices).await;
         // A failed scan still settles the receipts it finished, as each
         // per-receipt barrier did; the scan's own error is reported first.
         let settled = self.complete_input_receipts(&completed).await;
@@ -257,6 +294,7 @@ impl Session {
         history: &[RolloutItem],
         turn_context: &TurnContext,
         completed: &mut Vec<(InputReceipt, String)>,
+        mut notices: IndexMap<String, String>,
     ) -> std::io::Result<Vec<(String, Vec<TurnInput>)>> {
         let db = self.receipt_db()?;
         // The state DB may have been replaced after corruption. Match the
@@ -268,7 +306,7 @@ impl Session {
             let TurnItem::UserMessage(user) = &event.item else { continue };
             let Some(client_id) = &user.client_id else { continue };
             if event.thread_id != self.thread_id { continue }
-            let suffix = self.receipt_item_suffix("start", "", client_id)?;
+            let suffix = self.receipt_item_suffix(ReceiptKind::Start.as_str(), "", client_id)?;
             if user.id == receipt_item_id(&suffix).as_str() {
                 starts.push((client_id.as_str(), event.turn_id.as_str()));
             }
@@ -286,9 +324,15 @@ impl Session {
             _ => None,
         }).collect::<HashSet<_>>();
         let mut recovered_input = Vec::new();
+        // A startup-only warning has no listener if a later receipt fails.
+        // Keep its receipt retryable until the complete scan succeeds.
+        let mut notified = Vec::new();
         for receipt in db.pending_input_receipts(self.thread_id).await.map_err(std::io::Error::other)? {
-            let payload = receipt.payload.as_deref().map(serde_json::from_str::<ReceiptInput>)
-                .transpose().map_err(std::io::Error::other)?;
+            let payload = receipt.payload.as_deref().map(|data| {
+                codex_protocol::user_input::decode_stored_input::<ReceiptInput>(data, |value| {
+                    codex_protocol::user_input::discard_retired_selections(value.get_mut("input"))
+                })
+            }).transpose().map_err(std::io::Error::other)?;
             // A crash between recording model input and completing its UI
             // item must not consume the only remaining copy of text spans.
             // Recovered steering can belong to a later turn than admission.
@@ -306,7 +350,9 @@ impl Session {
                             if event.turn_id == owner && matches!(&event.item, TurnItem::UserMessage(user) if user.id == id)
                     ))
                 {
-                    let mut user = UserMessageItem::new(&input.input);
+                    let projected = self.preserve_input_attachments(input.input.clone()).await
+                        .map_err(std::io::Error::other)?;
+                    let mut user = UserMessageItem::new(&projected);
                     user.id = id;
                     user.client_id = Some(receipt.client_id.clone());
                     self.persist_rollout_items_ordered(&[RolloutItem::EventMsg(
@@ -319,50 +365,97 @@ impl Session {
                     )]).await?;
                 }
             }
-            if receipt.kind == "start" {
-                if let Some(payload) = payload.as_ref() {
-                    let id = receipt_item_id(&payload.item_id_suffix);
-                    if !recorded.contains(&id.to_string()) {
-                        // Preserve the accepted source without resampling it or
-                        // re-reading mutable local attachments. The existing
-                        // artifact owner retains the exact prompt/context and
-                        // the existing item lifecycle exposes its disposition.
-                        let recovery = self.retain_context_source("interrupted_input", serde_json::json!({
-                            "turn_id": receipt.turn_id, "client_id": receipt.client_id,
-                            "input": payload.input, "additional_context": payload.additional_context,
-                        })).await.map_err(std::io::Error::other)?;
-                        self.flush_tool_history_persistence().await.map_err(std::io::Error::other)?;
-                        tracing::debug!(target: "codex_input_custody", phase = "recovery_artifact_checkpoint", thread_id = %self.thread_id, turn_id = %receipt.turn_id, "input custody boundary");
-                        let notice = format!("Accepted submission for turn {} was interrupted before recording and has not been re-admitted or executed by recovery. Its exact prompt and context are retained at /items/input and /items/additional_context. Do not resume it without an explicit user request. Preserve each source's original authority. {recovery}", receipt.turn_id);
-                        let mut user_item = UserMessageItem::new(&payload.input);
-                        user_item.id = id.to_string();
-                        user_item.client_id = Some(receipt.client_id.clone());
-                        user_item.content.push(UserInput::Text { text: notice.clone(), text_elements: Vec::new() });
-                        let response = ResponseItem::Message {
-                            id: Some(id), role: "user".to_string(),
-                            content: vec![codex_protocol::models::ContentItem::InputText { text: notice }],
-                            phase: None, internal_chat_message_metadata_passthrough: None,
+            let start = receipt.kind == ReceiptKind::Start.as_str();
+            // A retired-only steer still owns its identity and any additional
+            // context. Archive it like an interrupted start without creating
+            // a turn, aborting its target, or executing context by itself.
+            if let Some(payload) = payload.as_ref()
+                && (start || (payload.input.is_empty() && !cancelled.contains(&receipt.turn_id)))
+            {
+                let id = receipt_item_id(&payload.item_id_suffix);
+                let recovery_id = format!("{RECOVERED_STEER_PREFIX}{}", payload.item_id_suffix);
+                if !start
+                    && let Some((_, _, notice)) = history.iter().filter_map(recovered_steer_notice)
+                        .find(|(event, id, _)| event.thread_id == self.thread_id
+                            && event.turn_id == receipt.turn_id && *id == recovery_id)
+                {
+                    notices.insert(recovery_id, notice.to_owned());
+                    notified.push((InputReceipt { payload: None, ..receipt }, payload.item_id_suffix.clone()));
+                    continue;
+                } else if !recorded.contains(&id.to_string()) {
+                    // Preserve the accepted source without resampling it or
+                    // re-reading mutable local attachments. The existing
+                    // artifact owner retains the exact prompt/context and
+                    // the existing item lifecycle exposes its disposition.
+                    let original: serde_json::Value = serde_json::from_str(
+                        receipt.payload.as_deref().unwrap_or_default(),
+                    ).map_err(std::io::Error::other)?;
+                    let recovery = self.retain_context_source("interrupted_input", serde_json::json!({
+                        "turn_id": receipt.turn_id, "client_id": receipt.client_id,
+                        "input": original["input"], "additional_context": payload.additional_context,
+                    })).await.map_err(std::io::Error::other)?;
+                    self.flush_tool_history_persistence().await.map_err(std::io::Error::other)?;
+                    tracing::debug!(target: "codex_input_custody", phase = "recovery_artifact_checkpoint", thread_id = %self.thread_id, turn_id = %receipt.turn_id, "input custody boundary");
+                    let notice = format!("Accepted submission for turn {} was interrupted before recording and has not been re-admitted or executed by recovery. Its exact prompt and context are retained at /items/input and /items/additional_context. Do not resume it without an explicit user request. Preserve each source's original authority. {recovery}", receipt.turn_id);
+                    if !start {
+                        // An informational lifecycle item attaches to the original
+                        // turn. Never append a new user boundary after ProcessLost.
+                        let message = codex_protocol::items::AgentMessageItem {
+                            id: recovery_id.clone(),
+                            content: vec![codex_protocol::items::AgentMessageContent::Text { text: notice.clone() }],
+                            phase: Some(codex_protocol::models::MessagePhase::Commentary),
+                            interruption: None,
                         };
-                        let mut records = Vec::new();
-                        if !history.iter().any(|item| matches!(item, RolloutItem::EventMsg(EventMsg::TurnStarted(event)) if event.turn_id == receipt.turn_id)) {
-                            records.push(RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
-                                turn_id: receipt.turn_id.clone(), trace_id: None, started_at: None,
-                                model_context_window: turn_context.model_context_window(),
-                            })));
-                        }
-                        // Put the visible item before its deterministic response
-                        // marker: even a prefix-only crash cannot consume the
-                        // receipt before its visible recovery item is durable.
-                        records.push(RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
-                            thread_id: self.thread_id, turn_id: receipt.turn_id.clone(),
-                            item: TurnItem::UserMessage(user_item), completed_at_ms: now_unix_timestamp_ms(),
-                        })));
-                        records.push(RolloutItem::ResponseItem(response.clone()));
-                        self.persist_rollout_items_ordered(&records).await?;
-                        tracing::debug!(target: "codex_input_custody", phase = "recovery_append", thread_id = %self.thread_id, turn_id = %receipt.turn_id, item_count = records.len(), "input custody boundary");
-                        self.state.lock().await.record_items(std::slice::from_ref(&response), turn_context.model_info.truncation_policy.into());
+                        self.persist_rollout_items_ordered(&[RolloutItem::EventMsg(
+                            EventMsg::ItemCompleted(ItemCompletedEvent {
+                                thread_id: self.thread_id,
+                                turn_id: receipt.turn_id.clone(),
+                                item: TurnItem::AgentMessage(message),
+                                completed_at_ms: now_unix_timestamp_ms(),
+                            }),
+                        )]).await?;
+                        notices.insert(recovery_id, notice);
+                        notified.push((InputReceipt { payload: None, ..receipt }, payload.item_id_suffix.clone()));
+                        continue;
                     }
+                    let mut user_item = UserMessageItem::new(&payload.input);
+                    if Self::validate_attachments(&payload.input).map_err(std::io::Error::other)? {
+                        // The notice already points at the exact accepted input.
+                        for item in &mut user_item.content {
+                            if let UserInput::LocalPath { content, .. } = item {
+                                content.clear();
+                            }
+                        }
+                    }
+                    user_item.id = id.to_string();
+                    user_item.client_id = Some(receipt.client_id.clone());
+                    user_item.content.push(UserInput::Text { text: notice.clone(), text_elements: Vec::new() });
+                    let response = ResponseItem::Message {
+                        id: Some(id), role: "user".to_string(),
+                        content: vec![codex_protocol::models::ContentItem::InputText { text: notice }],
+                        phase: None, internal_chat_message_metadata_passthrough: None,
+                    };
+                    let mut records = Vec::new();
+                    if !history.iter().any(|item| matches!(item, RolloutItem::EventMsg(EventMsg::TurnStarted(event)) if event.turn_id == receipt.turn_id)) {
+                        records.push(RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
+                            turn_id: receipt.turn_id.clone(), trace_id: None, started_at: None,
+                            model_context_window: turn_context.model_context_window(),
+                        })));
+                    }
+                    // Put the visible item before its deterministic response
+                    // marker: even a prefix-only crash cannot consume the
+                    // receipt before its visible recovery item is durable.
+                    records.push(RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+                        thread_id: self.thread_id, turn_id: receipt.turn_id.clone(),
+                        item: TurnItem::UserMessage(user_item), completed_at_ms: now_unix_timestamp_ms(),
+                    })));
+                    records.push(RolloutItem::ResponseItem(response.clone()));
+                    self.persist_rollout_items_ordered(&records).await?;
+                    tracing::debug!(target: "codex_input_custody", phase = "recovery_append", thread_id = %self.thread_id, turn_id = %receipt.turn_id, item_count = records.len(), "input custody boundary");
+                    self.state.lock().await.record_items(std::slice::from_ref(&response), turn_context.model_info.truncation_policy.into());
                 }
+            }
+            if start {
                 // Process loss cannot be interpreted as a request to launch the
                 // logical submission again. Close an unresolved reserved start
                 // under its original ID; callers can intentionally submit new
@@ -385,7 +478,7 @@ impl Session {
             }
             let Some(payload) = payload else { continue; };
             let item_id = receipt_item_id(&payload.item_id_suffix).to_string();
-            if recorded.contains(&item_id) || cancelled.contains(&receipt.turn_id) {
+            if recorded.contains(&item_id) || cancelled.contains(&receipt.turn_id) || payload.input.is_empty() {
                 completed.push((InputReceipt { payload: None, ..receipt }, payload.item_id_suffix));
             } else {
                 let identity = UserInputIdentity::Receipted(AcceptedInputReceipt::new(
@@ -398,6 +491,40 @@ impl Session {
                 ]));
             }
         }
+        self.publish_interrupted_steer_notices(turn_context, notices).await?;
+        completed.extend(notified);
         Ok(recovered_input)
+    }
+
+    async fn publish_interrupted_steer_notices(
+        &self,
+        turn_context: &TurnContext,
+        notices: IndexMap<String, String>,
+    ) -> std::io::Result<()> {
+        if !notices.is_empty() {
+            // Newly archived lifecycle items were not in the reconstruction
+            // snapshot. Keep their exact origins live across compaction too.
+            {
+                let mut state = self.state.lock().await;
+                let mut snapshot = state.tool_history_state();
+                snapshot.pin_interrupted_steer_artifacts(notices.values().map(String::as_str));
+                state.set_tool_history_state(snapshot);
+            }
+            // Cold resume takes its history snapshot before reconciliation.
+            // Use one required startup slot for all locators, even for orphan
+            // steers, and leave their receipts pending if publication fails.
+            let mut published = None;
+            let event = codex_protocol::protocol::Event {
+                id: turn_context.sub_id.clone(),
+                msg: EventMsg::Warning(codex_protocol::protocol::WarningEvent {
+                    message: notices.into_values().collect::<Vec<_>>().join("\n"),
+                }),
+            };
+            self.deliver_event_raw_with_receipt(event, Some(&mut published)).await;
+            if published.is_none() {
+                return Err(std::io::Error::other("interrupted input notices were not published"));
+            }
+        }
+        Ok(())
     }
 }

@@ -114,7 +114,7 @@ pub(super) fn mappings(output: &Value) -> Vec<(usize, Value)> {
     let mut prior = Vec::new();
     let mut mappings = Vec::new();
     for (i, row) in results.iter().enumerate() {
-        if row["status"] != "ok" || row["complete"] != true {
+        if !codex_tool_artifacts::ToolOutputSelectorResult::is_complete_row(row) {
             continue;
         }
         if row["selector"]["kind"] == "search" {

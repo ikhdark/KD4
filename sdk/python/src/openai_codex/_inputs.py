@@ -27,14 +27,6 @@ class LocalImageInput:
 
 
 @dataclass(slots=True)
-class SkillInput:
-    """Named skill reference supplied as turn input."""
-
-    name: str
-    path: str
-
-
-@dataclass(slots=True)
 class MentionInput:
     """Named resource mention supplied as turn input."""
 
@@ -42,7 +34,7 @@ class MentionInput:
     path: str
 
 
-InputItem = TextInput | ImageInput | LocalImageInput | SkillInput | MentionInput
+InputItem = TextInput | ImageInput | LocalImageInput | MentionInput
 Input = list[InputItem] | InputItem
 RunInput = Input | str
 
@@ -54,8 +46,6 @@ def _to_wire_item(item: InputItem) -> JsonObject:
         return {"type": "image", "url": item.url}
     if isinstance(item, LocalImageInput):
         return {"type": "localImage", "path": item.path}
-    if isinstance(item, SkillInput):
-        return {"type": "skill", "name": item.name, "path": item.path}
     if isinstance(item, MentionInput):
         return {"type": "mention", "name": item.name, "path": item.path}
     raise TypeError(f"unsupported input item: {type(item)!r}")

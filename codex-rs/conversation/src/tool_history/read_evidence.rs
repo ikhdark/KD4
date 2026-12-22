@@ -7,7 +7,10 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use codex_protocol::models::ResponseItem;
+use codex_tool_artifacts::ToolOutputSelectorResult;
+use codex_tool_artifacts::ToolOutputSelectorStatus;
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::SourceDependencyV1;
 use super::ToolHistoryState;
@@ -16,6 +19,62 @@ use super::sha256;
 use super::source_dependency_overlaps;
 use super::source_locator_key;
 use super::textual_output_body;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvidenceAttribution {
+    Recorded,
+    Unknown,
+}
+
+impl EvidenceAttribution {
+    pub(super) fn from_recorded(recorded: bool) -> Self {
+        if recorded { Self::Recorded } else { Self::Unknown }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Recorded => "recorded",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReadCoverage { Full, Partial }
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReadFreshness { Unverified, Invalidated }
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PathObservation { Observed, Unknown }
+
+pub(super) fn selector_succeeded(result: &Value) -> bool {
+    ToolOutputSelectorResult::row_status(result) == Some(ToolOutputSelectorStatus::Ok)
+}
+
+pub(super) fn selected_parts(value: &Value) -> impl Iterator<Item = &Value> {
+    value["results"].as_array().into_iter().flatten()
+        .filter(|result| selector_succeeded(result))
+        .flat_map(|result| std::iter::once(result).chain(
+            result["value"]["hydrated_ranges"].as_array().into_iter().flatten(),
+        ))
+}
+
+fn merged_byte_ranges(ranges: &mut [(u64, u64)]) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for &(start, end) in ranges.iter() {
+        if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
 
 /// Count delivered payloads, including partial search pages; coordinates or
 /// retained recovery addresses alone do not establish obtained coverage.
@@ -32,33 +91,22 @@ fn collect_obtained_read_ranges(
             ranges.push((start, end));
         }
     }
-    for result in value["results"].as_array().into_iter().flatten() {
-        if result["status"] != "ok" {
-            continue;
-        }
-        let selected = std::iter::once(result).chain(
-            result["value"]["hydrated_ranges"]
-                .as_array()
-                .into_iter()
-                .flatten(),
-        );
-        for part in selected {
-            let range = &part["canonical_range"];
-            if let (Some(start), Some(end)) = (range["start"].as_u64(), range["end"].as_u64())
-                && start <= end
-                && end <= size
-                && (part["text"]
-                    .as_str()
-                    .is_some_and(|text| text.len() as u64 == end - start)
-                    || (part["data_base64"].is_string()
-                        && part["exact_bytes"].as_u64() == Some(end - start))
-                    || part["data_hex"].as_str().is_some_and(|hex| {
-                        (end - start).checked_mul(2) == Some(hex.len() as u64)
-                            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    }))
-            {
-                ranges.push((start, end));
-            }
+    for part in selected_parts(value) {
+        let range = &part["canonical_range"];
+        if let (Some(start), Some(end)) = (range["start"].as_u64(), range["end"].as_u64())
+            && start <= end
+            && end <= size
+            && (part["text"]
+                .as_str()
+                .is_some_and(|text| text.len() as u64 == end - start)
+                || (part["data_base64"].is_string()
+                    && part["exact_bytes"].as_u64() == Some(end - start))
+                || part["data_hex"].as_str().is_some_and(|hex| {
+                    (end - start).checked_mul(2) == Some(hex.len() as u64)
+                        && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }))
+        {
+            ranges.push((start, end));
         }
     }
 }
@@ -67,6 +115,16 @@ fn collect_obtained_read_ranges(
 /// retaining payloads. Delivery, retention and whole-file coverage stay distinct;
 /// none of these fields certifies semantic examination.
 pub fn compact_read_evidence(value: &serde_json::Value) -> serde_json::Value {
+    Value::Object(read_evidence_fields(value, ReadEvidenceView::History))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadEvidenceView {
+    History,
+    Receipt,
+}
+
+pub(super) fn read_evidence_fields(value: &Value, view: ReadEvidenceView) -> serde_json::Map<String, Value> {
     let mut pin = serde_json::Map::new();
     for key in [
         "path",
@@ -111,21 +169,26 @@ pub fn compact_read_evidence(value: &serde_json::Value) -> serde_json::Value {
             .unwrap_or(0),
         &mut ranges,
     );
-    ranges.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::new();
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
+    let mut merged = merged_byte_ranges(&mut ranges);
     pin.insert(
         "coverage_history_complete".into(),
         serde_json::json!(value["coverage_history_complete"] != false && merged.len() <= 64),
     );
     merged.truncate(64);
     pin.insert("delivered_ranges".into(), serde_json::json!(merged));
+    insert_selector_evidence(&mut pin, value, view);
+    pin.insert("historical_source".into(), true.into());
+    if value["artifact_id"].is_string() {
+        pin.insert("recovery_tool".into(), "read_tool_output".into());
+    }
+    pin
+}
+
+pub(super) fn insert_selector_evidence(
+    pin: &mut serde_json::Map<String, Value>,
+    value: &Value,
+    view: ReadEvidenceView,
+) {
     if let Some(results) = value["results"].as_array() {
         pin.insert(
             "results".into(),
@@ -138,9 +201,13 @@ pub fn compact_read_evidence(value: &serde_json::Value) -> serde_json::Value {
                         "status",
                         "complete",
                         "canonical_range",
+                        "message",
                         "continuation",
                         "child_selectors",
                     ] {
+                        if key == "message" && view == ReadEvidenceView::History {
+                            continue;
+                        }
                         if let Some(detail) = result.get(key) {
                             selected.insert(key.into(), detail.clone());
                         }
@@ -151,11 +218,17 @@ pub fn compact_read_evidence(value: &serde_json::Value) -> serde_json::Value {
                 .into(),
         );
     }
-    pin.insert("historical_source".into(), true.into());
-    if value["artifact_id"].is_string() {
-        pin.insert("recovery_tool".into(), "read_tool_output".into());
+}
+
+pub(super) const FORGOTTEN_COVERAGE: &str = "forgotten_coverage";
+
+pub(super) fn recovered_byte_range(selector: &Value) -> Option<(u64, u64)> {
+    if selector["kind"] != "bytes" {
+        return None;
     }
-    serde_json::Value::Object(pin)
+    let start = selector["start"].as_u64()?;
+    let end = selector["end"].as_u64()?;
+    (start <= end).then_some((start, end))
 }
 
 /// Keep continuous coverage as intervals before bounding the directory. The
@@ -165,28 +238,16 @@ pub(super) fn merge_recovered_selectors(ranges: &mut Vec<serde_json::Value>, inc
     let mut bytes = Vec::new();
     let mut other = Vec::new();
     for selector in ranges.iter().chain(incoming) {
-        if selector["kind"] == "forgotten_coverage" {
+        if selector["kind"] == FORGOTTEN_COVERAGE {
             forgotten = true;
-        } else if selector["kind"] == "bytes"
-            && let (Some(start), Some(end)) = (selector["start"].as_u64(), selector["end"].as_u64())
-            && start <= end
-        {
-            bytes.push((start, end));
+        } else if let Some(range) = recovered_byte_range(selector) {
+            bytes.push(range);
         } else if !other.contains(selector) {
             other.push(selector.clone());
         }
     }
-    bytes.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::new();
-    for (start, end) in bytes {
-        if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
     other.extend(
-        merged
+        merged_byte_ranges(&mut bytes)
             .into_iter()
             .map(|(start, end)| serde_json::json!({"kind":"bytes", "start":start, "end":end})),
     );
@@ -196,7 +257,7 @@ pub(super) fn merge_recovered_selectors(ranges: &mut Vec<serde_json::Value>, inc
         other.drain(..other.len() - limit);
     }
     if forgotten {
-        other.push(serde_json::json!({"kind":"forgotten_coverage"}));
+        other.push(serde_json::json!({"kind":FORGOTTEN_COVERAGE}));
     }
     *ranges = other;
 }
@@ -414,14 +475,9 @@ impl ToolHistoryState {
             // delivery. Byte selectors compose without reopening snapshots;
             // other selectors remain unknown rather than inferred as bytes.
             for selector in recovered.into_iter().flat_map(|coverage| &coverage.selectors) {
-                snapshot.forgotten |= selector["kind"] == "forgotten_coverage";
-                if selector["kind"] == "bytes"
-                    && let (Some(start), Some(end)) =
-                        (selector["start"].as_u64(), selector["end"].as_u64())
-                    && start <= end
-                    && end <= size
-                {
-                    snapshot.ranges.push((start, end));
+                snapshot.forgotten |= selector["kind"] == FORGOTTEN_COVERAGE;
+                if let Some(range) = recovered_byte_range(selector).filter(|&(_, end)| end <= size) {
+                    snapshot.ranges.push(range);
                 }
             }
         }
@@ -439,13 +495,7 @@ impl ToolHistoryState {
                 let (environment, uri, hash, size, legacy, representation) = identity;
                 let ReadStatusSnapshotCoverage { ranges, artifacts, current, forgotten, observed } = coverage;
                 let (size, current, forgotten) = (*size, *current, *forgotten);
-                ranges.sort_unstable();
-                let mut merged: Vec<(u64, u64)> = Vec::new();
-                for &(start, end) in ranges.iter() {
-                    if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
-                        last.1 = last.1.max(end);
-                    } else { merged.push((start, end)); }
-                }
+                let merged = merged_byte_ranges(ranges);
                 let covered = merged.iter().map(|(start, end)| end - start).sum::<u64>();
                 let mut missing = Vec::new();
                 let mut end = 0;
@@ -456,9 +506,9 @@ impl ToolHistoryState {
                 if end < size { missing.push((end, size)); }
                 let mut snapshot = serde_json::json!({"snapshot_id":id, "source_sha256":hash, "canonical_bytes":size,
                     "environment_id":environment, "canonical_uri":uri,
-                    "source_attribution":if legacy.is_some() {"unknown"} else {"recorded"},
-                    "observation_recency":if observed.is_some() {"recorded"} else {"unknown"},
-                    "coverage": if covered == size {"full"} else {"partial"},
+                    "source_attribution":EvidenceAttribution::from_recorded(legacy.is_none()).as_str(),
+                    "observation_recency":EvidenceAttribution::from_recorded(observed.is_some()).as_str(),
+                    "coverage": if covered == size {ReadCoverage::Full} else {ReadCoverage::Partial},
                     "obtained_bytes":covered, "obtained_ranges":merged.iter().skip(query.range_offset).take(64).collect::<Vec<_>>(),
                     "omitted_obtained_ranges":merged.len().saturating_sub(query.range_offset.saturating_add(64)),
                     "next_range_offset": (merged.len().max(missing.len()) > query.range_offset.saturating_add(64)).then(|| query.range_offset.saturating_add(64)),
@@ -470,7 +520,7 @@ impl ToolHistoryState {
                     "artifact_ids":artifacts.iter().skip(query.artifact_offset).take(8).collect::<Vec<_>>(),
                     "omitted_artifact_ids":artifacts.len().saturating_sub(query.artifact_offset.saturating_add(8)),
                     "next_artifact_offset":(artifacts.len() > query.artifact_offset.saturating_add(8)).then(|| query.artifact_offset.saturating_add(8)),
-                    "freshness":if current {"unverified"} else {"invalidated"}});
+                    "freshness":if current {ReadFreshness::Unverified} else {ReadFreshness::Invalidated}});
                 // Like read_file, UTF-8 snapshots omit identities and labels
                 // that only a decoded snapshot distinguishes.
                 if let Some((canonical_hash, source_encoding, source_bytes)) = representation {
@@ -485,7 +535,7 @@ impl ToolHistoryState {
                 }
                 Some(snapshot)
             }).collect::<Vec<_>>();
-            serde_json::json!({"path":path, "status":if total == 0 {"unknown"} else {"observed"},
+            serde_json::json!({"path":path, "status":if total == 0 {PathObservation::Unknown} else {PathObservation::Observed},
                 "snapshots":snapshots, "omitted_snapshots":total.saturating_sub(query.snapshot_offset.saturating_add(8)),
                 "next_snapshot_offset":(total > query.snapshot_offset.saturating_add(8)).then(|| query.snapshot_offset.saturating_add(8))})
         }).collect::<Vec<_>>();

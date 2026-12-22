@@ -581,19 +581,12 @@ impl AgentControl {
             .ok_or_else(|| CodexErr::UnsupportedOperation("thread manager dropped".to_string()))
     }
 
-    async fn inherited_environments_for_source(
+    async fn inherited_environments_for_parent(
         &self,
         state: &Arc<ThreadManagerState>,
-        session_source: Option<&SessionSource>,
+        parent_thread_id: ThreadId,
     ) -> Option<TurnEnvironmentSnapshot> {
-        let Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-            parent_thread_id, ..
-        })) = session_source
-        else {
-            return None;
-        };
-
-        let parent_thread = state.get_thread(*parent_thread_id).await.ok()?;
+        let parent_thread = state.get_thread(parent_thread_id).await.ok()?;
         Some(
             parent_thread
                 .codex
@@ -605,20 +598,13 @@ impl AgentControl {
         )
     }
 
-    async fn inherited_exec_policy_for_source(
+    async fn inherited_exec_policy_for_parent(
         &self,
         state: &Arc<ThreadManagerState>,
-        session_source: Option<&SessionSource>,
+        parent_thread_id: ThreadId,
         child_config: &Config,
     ) -> Option<Arc<crate::exec_policy::ExecPolicyManager>> {
-        let Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-            parent_thread_id, ..
-        })) = session_source
-        else {
-            return None;
-        };
-
-        let parent_thread = state.get_thread(*parent_thread_id).await.ok()?;
+        let parent_thread = state.get_thread(parent_thread_id).await.ok()?;
         let parent_config = parent_thread.codex.session.get_config().await;
         if !crate::exec_policy::child_uses_parent_exec_policy(&parent_config, child_config) {
             return None;

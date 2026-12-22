@@ -433,9 +433,17 @@ pub(crate) fn search_logical_artifact(
     // find_at uses the original bytes so anchors and boundaries survive paging.
     let mut candidates = None;
     let compiled = if regex {
+        let invalid_regex = |error: String| format!(
+            "invalid or oversized regex: {error}. No matches evaluated for this selector. \
+             Retry on the same source with a simpler consuming Rust byte regex (no lookaround or backreferences), \
+             or search for a literal anchor with regex:false and filter the returned lines."
+        );
         if snapshot.len() > ARTIFACT_REGEX_MAX_SEARCH_BYTES {
             if snapshot.len() <= MAX_RAW_OUTPUT_ARTIFACT_BYTES {
-                candidates = regex_candidates::Candidates::new(&query, case_insensitive);
+                candidates = match regex_candidates::Candidates::new(&query, case_insensitive) {
+                    Ok(candidates) => candidates,
+                    Err(error) => return invalid_selector_result(selector, invalid_regex(error.to_string())),
+                };
             }
             if candidates.is_none() {
                 return invalid_selector_result(selector, format!(
@@ -454,7 +462,7 @@ pub(crate) fn search_logical_artifact(
             .build()
         {
             Ok(compiled) => Some(compiled),
-            Err(error) => return invalid_selector_result(selector, format!("invalid or oversized regex: {error}")),
+            Err(error) => return invalid_selector_result(selector, invalid_regex(error.to_string())),
         }
     } else { None };
     // Earlier results in this transaction counted the same immutable bytes.
@@ -467,7 +475,7 @@ pub(crate) fn search_logical_artifact(
         (metadata.capture_complete && metadata.retained_bytes == metadata.canonical_bytes)
             .then_some(&metadata.canonical_sha256)
     });
-    let cache_key = retained_digest.filter(|_| !regex && metadata.version != 0).map(|digest| ExactReuseKey {
+    let cache_key = retained_digest.filter(|_| !regex && metadata.authenticity() == crate::HistoricalAuthenticity::Authenticated).map(|digest| ExactReuseKey {
         operation: "artifact.literal_search_count.v1",
         inputs: (query.clone(), start_byte),
         source_revision: (metadata.artifact_id.clone(), digest.clone(), metadata.retained_bytes),

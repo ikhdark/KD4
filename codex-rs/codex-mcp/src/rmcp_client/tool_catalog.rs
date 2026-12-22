@@ -60,6 +60,7 @@ type ContractValidators = HashMap<String, OnceLock<ContractValidation>>;
 #[derive(Clone)]
 pub(crate) struct NegotiatedCatalog {
     pub(crate) server_info: Arc<McpServerInfo>,
+    pub(crate) server_capabilities: Arc<rmcp::model::ServerCapabilities>,
     pub(crate) tools: Vec<ToolInfo>,
     input_validators: Arc<ContractValidators>,
     output_validators: Arc<ContractValidators>,
@@ -95,6 +96,7 @@ impl NegotiatedCatalog {
         // clone of the retired tool list or its validators.
         Self {
             server_info: Arc::clone(&self.server_info),
+            server_capabilities: Arc::clone(&self.server_capabilities),
             input_validators: Arc::new(validator_slots(&tools, /*input*/ true)),
             output_validators: Arc::new(validator_slots(&tools, /*input*/ false)),
             retained_validators: self.compiled_validators(),
@@ -199,6 +201,7 @@ pub(super) fn negotiated_catalog(
         server_supports_resources_capability: result.capabilities.resources.is_some(),
         server_supports_tools_capability: discover_tools && result.capabilities.tools.is_some(),
         server_info: Arc::new(mcp_server_info_from_implementation(result.server_info)),
+        server_capabilities: Arc::new(result.capabilities),
         server_instructions: result.instructions,
         input_validators: Arc::new(validator_slots(&tools, /*input*/ true)),
         output_validators: Arc::new(validator_slots(&tools, /*input*/ false)),

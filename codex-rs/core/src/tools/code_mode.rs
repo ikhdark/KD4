@@ -96,6 +96,13 @@ pub(crate) struct ExecContext {
     pub(super) turn: Arc<TurnContext>,
 }
 
+impl ExecContext {
+    fn packet_output_limit(&self) -> usize {
+        let ceiling = codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
+        self.turn.config.tool_output_token_limit.unwrap_or(ceiling).min(ceiling)
+    }
+}
+
 pub(crate) struct CodeModeService {
     session: OnceCell<Arc<dyn CodeModeSession>>,
     recovery_path: Option<std::path::PathBuf>,
@@ -108,6 +115,12 @@ pub(crate) struct CodeModeService {
     packet_admission: Mutex<CodeModePacketAdmission>,
     receipt_capacity: Arc<tokio::sync::Semaphore>,
     shutting_down: AtomicBool,
+}
+
+impl CodeModeService {
+    fn lock_packets(&self) -> std::sync::MutexGuard<'_, CodeModePacketAdmission> {
+        self.packet_admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 #[derive(Default)]
@@ -136,11 +149,17 @@ impl CodeModePacketAdmission {
     }
 
     fn metrics_mut(&mut self, cell_id: &str) -> Option<&mut CodeModePacketMetrics> {
-        if self.cells.contains_key(cell_id) {
-            self.cells.get_mut(cell_id)
-        } else {
-            self.terminal_cells.get_mut(cell_id)
-        }
+        self.cells.get_mut(cell_id).or_else(|| self.terminal_cells.get_mut(cell_id))
+    }
+
+    fn turn_cells<'a>(&'a self, turn_id: &'a str) -> impl Iterator<Item = &'a CodeModePacketMetrics> {
+        self.cells.values().chain(self.terminal_cells.values())
+            .filter(move |cell| cell.turn_id.as_deref() == Some(turn_id))
+    }
+
+    fn turn_cells_mut<'a>(&'a mut self, turn_id: &'a str) -> impl Iterator<Item = &'a mut CodeModePacketMetrics> {
+        self.cells.values_mut().chain(self.terminal_cells.values_mut())
+            .filter(move |cell| cell.turn_id.as_deref() == Some(turn_id))
     }
 }
 
@@ -167,16 +186,15 @@ struct CodeModePacketMetrics {
     next_nested_ordinal: usize,
     // Cumulative owner proof, independent of bounded packet presentation.
     settled_no_effect_calls: usize,
+    // Pre-admission steering is neither a started call nor a failed tool.
+    input_change_refusals: usize,
     post_tool_use_feedback: Vec<FunctionCallOutputContentItem>,
     nested_results: Vec<CodeModeNestedResultEvidence>,
     nested_recovery: std::collections::BTreeMap<usize, JsonValue>,
     inline_recovery_bytes: usize,
     recovery_metadata_bytes: usize,
-    pending_recovery_metadata: std::collections::BTreeMap<usize, usize>,
-    /// Owner-backed identities of submitted calls that have not settled. Carried
-    /// across packets like their reservations, so a terminal packet can name
-    /// work the script stopped waiting for.
-    pending_call_identities: std::collections::BTreeMap<usize, PendingNestedCall>,
+    /// Charge and name each admitted call until the callback settles.
+    pending_calls: std::collections::BTreeMap<usize, PendingNestedCall>,
     settled_call_transitions: Vec<JsonValue>,
     /// Settled outcomes the script never observed: its wait was cancelled
     /// (wrapper deadline or cell end) and it saw only an error.
@@ -190,8 +208,21 @@ struct CodeModePacketMetrics {
     tool_output_recovery_count: u32,
 }
 
-#[derive(Clone)]
+// Decode only actual wire strings. Missing, malformed and future statuses
+// never establish an affirmative owner fact.
+fn receipt_status<'a, T: serde::Deserialize<'a>>(value: &'a JsonValue) -> Option<T> {
+    value.as_str()?;
+    T::deserialize(value).ok()
+}
+
+fn no_effects(receipt: &JsonValue) -> bool {
+    receipt_status(&receipt["effects"]) == Some(codex_protocol::tool_failure::ToolEffectsState::None)
+}
+
 struct PendingNestedCall {
+    continuation_reserved: bool,
+    metadata_bytes: usize,
+    inline_bytes: usize,
     identity: JsonValue,
     dispatch: Arc<crate::tools::context::ToolDispatchState>,
     last_observation: Option<JsonValue>,

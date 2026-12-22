@@ -34,7 +34,7 @@ pub use path::try_existing_rollout_path;
 pub use reader::RolloutLineReader;
 pub(crate) use reader::open_rollout_file_with_retry;
 pub use reader::open_rollout_line_reader;
-pub use reader::read_rollout_for_feedback;
+pub(crate) use reader::scan_input;
 
 const LOG_TARGET: &str = module_path!();
 
@@ -175,11 +175,11 @@ pub(crate) fn prepare_rollout_source_fence(path: &Path) -> io::Result<(File, Fil
 }
 
 fn open_rollout_lock_file(path: &Path) -> io::Result<File> {
-    open_lock_file(rollout_lock_path(path).as_path())
+    open_lock_file(rollout_lock_path(path, "lock").as_path())
 }
 
 fn open_rollout_write_lock_file(path: &Path) -> io::Result<File> {
-    open_lock_file(rollout_write_lock_path(path).as_path())
+    open_lock_file(rollout_lock_path(path, "write.lock").as_path())
 }
 
 fn open_lock_file(lock_path: &Path) -> io::Result<File> {
@@ -247,22 +247,13 @@ fn cleanup_orphan_rollout_lock(lock_path: &Path) -> io::Result<bool> {
     }
 }
 
-fn rollout_lock_path(path: &Path) -> PathBuf {
+fn rollout_lock_path(path: &Path, suffix: &str) -> PathBuf {
     let plain_path = plain_rollout_path(path);
     let file_name = plain_path
         .file_name()
         .map(OsStr::to_os_string)
         .unwrap_or_else(|| OsStr::new("rollout").to_os_string());
-    plain_path.with_file_name(format!(".{}.lock", file_name.to_string_lossy()))
-}
-
-fn rollout_write_lock_path(path: &Path) -> PathBuf {
-    let plain_path = plain_rollout_path(path);
-    let file_name = plain_path
-        .file_name()
-        .map(OsStr::to_os_string)
-        .unwrap_or_else(|| OsStr::new("rollout").to_os_string());
-    plain_path.with_file_name(format!(".{}.write.lock", file_name.to_string_lossy()))
+    plain_path.with_file_name(format!(".{}.{suffix}", file_name.to_string_lossy()))
 }
 
 pub(crate) fn materialize_rollout_for_append_locked(path: &Path) -> io::Result<PathBuf> {
@@ -270,11 +261,11 @@ pub(crate) fn materialize_rollout_for_append_locked(path: &Path) -> io::Result<P
     let compressed_path = path::compressed_rollout_path(&plain_path);
     if plain_path.try_exists()? {
         reconcile_append_representations(&plain_path, &compressed_path)?;
-        metrics::materialize("plain_exists");
+        metrics::materialize(metrics::Materialization::PlainExists);
         return Ok(plain_path);
     }
     if !compressed_path.try_exists()? {
-        metrics::materialize("missing");
+        metrics::materialize(metrics::Materialization::Missing);
         return Ok(plain_path);
     }
 
@@ -311,15 +302,43 @@ pub(crate) fn materialize_rollout_for_append_locked(path: &Path) -> io::Result<P
         let _ = std::fs::remove_file(temp_path.as_path());
         if err.kind() == io::ErrorKind::NotFound && plain_path.exists() {
             reconcile_append_representations(&plain_path, &compressed_path)?;
-            metrics::materialize("materialized_concurrently");
+            metrics::materialize(metrics::Materialization::MaterializedConcurrently);
             return Ok(plain_path);
         }
-        metrics::materialize("failed");
+        metrics::materialize(metrics::Materialization::Failed);
         tracing::warn!(path = %plain_path.display(), error = %err, "rollout materialization failed");
         return Err(err);
     }
-    metrics::materialize("decompressed");
+    metrics::materialize(metrics::Materialization::Decompressed);
     Ok(plain_path)
+}
+
+/// Preflight is advisory; repeat under the physical lock before staging.
+/// A hidden sibling is not automatically safe to retire.
+pub fn rollout_files_for_deletion(plain: &Path) -> io::Result<Vec<PathBuf>> {
+    let compressed = path::compressed_rollout_path(plain);
+    let mut copies = Vec::new();
+    for path in [plain, compressed.as_path()] {
+        match open_rollout_duplicate(path) {
+            Ok(file) => copies.push((path, file)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    if let [(first, a), (second, b)] = copies.as_slice()
+        && !rollouts_have_identical_bytes((first, a), (second, b))?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "conflicting rollout representations; both copies retained",
+        ));
+    }
+    for (path, file) in &copies {
+        if !rollout_handles_same_identity(&open_rollout_duplicate(path)?, file)? {
+            return Err(io::Error::other("rollout changed before deletion"));
+        }
+    }
+    Ok(copies.into_iter().map(|(path, _)| path.to_owned()).collect())
 }
 
 // The append owner already holds the representation and byte-write locks.

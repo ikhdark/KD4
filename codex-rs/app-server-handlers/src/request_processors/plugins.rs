@@ -29,8 +29,6 @@ use super::PluginShareContext;
 use super::PluginShareDiscoverability;
 use super::PluginSharePrincipal;
 use super::PluginSharePrincipalType;
-use super::PluginSkillReadParams;
-use super::PluginSkillReadResponse;
 use super::PluginSource;
 use super::PluginSummary;
 use super::RemoteCatalogPluginDetail;
@@ -39,7 +37,6 @@ use super::RemoteCatalogPluginSummary;
 use super::RemotePluginCatalogError;
 use super::RemotePluginServiceConfig;
 use super::Result;
-use super::SkillSummary;
 use super::ThreadManager;
 use super::connectors;
 use super::load_latest_config;
@@ -67,31 +64,6 @@ pub(crate) struct PluginRequestProcessor {
     analytics_events_client: AnalyticsEventsClient,
     config_manager: ConfigManager,
     workspace_settings_cache: Arc<workspace_settings::WorkspaceSettingsCache>,
-}
-
-fn plugin_skills_to_info<'a>(
-    skills: impl Iterator<Item = &'a codex_core::skills::SkillMetadata>,
-    disabled_skill_paths: &HashSet<AbsolutePathBuf>,
-) -> Vec<SkillSummary> {
-    skills
-        .map(|skill| SkillSummary {
-            name: skill.name.clone(),
-            description: skill.description.clone(),
-            short_description: skill.short_description.clone(),
-            interface: skill.interface.clone().map(|interface| {
-                codex_app_server_protocol_types::SkillInterface {
-                    display_name: interface.display_name,
-                    short_description: interface.short_description,
-                    icon_small: interface.icon_small,
-                    icon_large: interface.icon_large,
-                    brand_color: interface.brand_color,
-                    default_prompt: interface.default_prompt,
-                }
-            }),
-            path: Some(skill.path_to_skills_md.clone()),
-            enabled: !disabled_skill_paths.contains(&skill.path_to_skills_md),
-        })
-        .collect()
 }
 
 fn local_plugin_interface_to_info(interface: PluginManifestInterface) -> PluginInterface {
@@ -296,15 +268,6 @@ impl PluginRequestProcessor {
             .map(|response| Some(response.into()))
     }
 
-    pub(crate) async fn plugin_skill_read(
-        &self,
-        params: PluginSkillReadParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.plugin_skill_read_response(params)
-            .await
-            .map(|response| Some(response.into()))
-    }
-
     pub(crate) fn effective_plugins_changed_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
         // The plugin manager stores this callback and is itself owned by the
         // thread manager. Retaining the latter here pins its RPC sender forever.
@@ -350,7 +313,6 @@ impl PluginRequestProcessor {
         config_manager: ConfigManager,
     ) {
         thread_manager.plugins_manager().clear_cache();
-        thread_manager.skills_service().clear_cache();
         tokio::spawn(async move {
             if thread_manager.list_thread_ids().await.is_empty() {
                 return;
@@ -362,7 +324,6 @@ impl PluginRequestProcessor {
     fn clear_plugin_related_caches(&self) {
         self.config_manager.invalidate_load_cache();
         self.thread_manager.plugins_manager().clear_cache();
-        self.thread_manager.skills_service().clear_cache();
     }
 
     async fn load_marketplace_scopes(
@@ -493,15 +454,6 @@ impl PluginRequestProcessor {
                     &outcome.plugin.app_category_by_id,
                 );
                 let (share_context, app_summaries) = tokio::join!(sharing, apps);
-                let visible_skills = outcome
-                    .plugin
-                    .skills
-                    .iter()
-                    .filter(|skill| {
-                        skill.matches_product_restriction_for_product(
-                            self.thread_manager.session_source().restriction_product(),
-                        )
-                    });
                 PluginDetail {
                     marketplace_name: outcome.marketplace_name,
                     marketplace_path: outcome.marketplace_path,
@@ -517,6 +469,7 @@ impl PluginRequestProcessor {
                         enabled: outcome.plugin.enabled,
                         install_policy: outcome.plugin.policy.installation.into(),
                         install_policy_source: None,
+                        must_show_installation_interstitial: None,
                         auth_policy: outcome.plugin.policy.authentication.into(),
                         availability: PluginAvailability::Available,
                         interface: outcome.plugin.interface.map(local_plugin_interface_to_info),
@@ -524,10 +477,6 @@ impl PluginRequestProcessor {
                     },
                     share_url: None,
                     description: outcome.plugin.description,
-                    skills: plugin_skills_to_info(
-                        visible_skills,
-                        &outcome.plugin.disabled_skill_paths,
-                    ),
                     hooks: outcome
                         .plugin
                         .hooks
@@ -578,43 +527,6 @@ impl PluginRequestProcessor {
         )
         .await?;
         Ok(PluginReadResponse { plugin })
-    }
-
-    async fn plugin_skill_read_response(
-        &self,
-        params: PluginSkillReadParams,
-    ) -> Result<PluginSkillReadResponse, JSONRPCErrorError> {
-        let PluginSkillReadParams {
-            remote_marketplace_name,
-            remote_plugin_id,
-            skill_name,
-        } = params;
-
-        let config = load_latest_config(&self.config_manager, /*fallback_cwd*/ None).await?;
-        validate_remote_plugin_id(&remote_plugin_id)?;
-        if skill_name.is_empty() {
-            return Err(invalid_request(
-                "invalid remote plugin skill name: cannot be empty",
-            ));
-        }
-
-        let auth = self.auth_manager.auth().await;
-        let remote_plugin_service_config = plugin_service_config(&config);
-        let remote_skill_detail = codex_core_plugins::remote::fetch_remote_plugin_skill_detail(
-            &remote_plugin_service_config,
-            auth.as_ref(),
-            &remote_marketplace_name,
-            &remote_plugin_id,
-            &skill_name,
-        )
-        .await
-        .map_err(|err| {
-            remote_plugin_catalog_error_to_jsonrpc(err, "read remote plugin skill details")
-        })?;
-
-        Ok(PluginSkillReadResponse {
-            contents: remote_skill_detail.contents,
-        })
     }
 
     fn marketplace_error(err: MarketplaceError, action: &str) -> JSONRPCErrorError {
@@ -701,6 +613,7 @@ fn remote_plugin_summary_to_info(summary: RemoteCatalogPluginSummary) -> PluginS
         enabled: summary.enabled,
         install_policy: summary.install_policy,
         install_policy_source: summary.install_policy_source,
+        must_show_installation_interstitial: summary.must_show_installation_interstitial,
         auth_policy: summary.auth_policy,
         availability: summary.availability,
         interface: summary.interface,
@@ -778,18 +691,6 @@ fn remote_plugin_detail_to_info(
         summary: remote_plugin_summary_to_info(detail.summary),
         share_url: detail.share_url,
         description: detail.description,
-        skills: detail
-            .skills
-            .into_iter()
-            .map(|skill| SkillSummary {
-                name: skill.name,
-                description: skill.description,
-                short_description: skill.short_description,
-                interface: skill.interface,
-                path: None,
-                enabled: skill.enabled,
-            })
-            .collect(),
         hooks: Vec::new(),
         apps,
         app_templates,

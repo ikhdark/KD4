@@ -4,6 +4,20 @@ use codex_protocol::protocol::ToolExecutionId;
 use serde_json::{Value, json};
 
 use super::{LIMIT, TurnTimingState, u128_to_u64_ms};
+use crate::turn_timing::{CausalAgentKind, labels::ParentJoinBasis};
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum JournalStatus {
+    Expected,
+    Unavailable,
+}
+
+impl JournalStatus {
+    fn prepared(ready: bool) -> Self {
+        if ready { Self::Expected } else { Self::Unavailable }
+    }
+}
 
 impl TurnTimingState {
     /// Binds a new cell to the native execution that started it. A later
@@ -105,7 +119,7 @@ impl TurnTimingState {
             return;
         }
         capture.nested_parent_joins.insert(key, json!({
-            "basis":"runtime_resumed_by_nested_result",
+            "basis":ParentJoinBasis::ResumedByNestedResult.as_str(),
             "cellId":cell, "runtimeCallId":runtime_call,
             "suspendedAtNs":start, "resumedAtNs":end,
         }));
@@ -118,7 +132,7 @@ impl TurnTimingState {
         if state.completed_snapshot.is_some() { return; }
         let capture = &mut state.measurements;
         capture.enabled = true;
-        if capture.causal_agents.len() >= LIMIT || !matches!(kind, "spawn" | "join") {
+        if capture.causal_agents.len() >= LIMIT || CausalAgentKind::from_wire(kind).is_none() {
             capture.dropped_causal_records = capture.dropped_causal_records.saturating_add(1);
             return;
         }
@@ -183,17 +197,9 @@ impl TurnTimingState {
         let scope = self.observation_scope.get();
         let origin = state.started_sample.map(|sample| sample.time.monotonic_ns);
         drop(state);
-        let terminal_journal = if codex_protocol::timing::observations::prepare_terminal_lane() {
-            "expected"
-        } else {
-            "unavailable"
-        };
+        let terminal_journal = JournalStatus::prepared(codex_protocol::timing::observations::prepare_terminal_lane());
         let runtime_async_journal =
-            if codex_protocol::timing::observations::prepare_runtime_async_lane() {
-                "expected"
-            } else {
-                "unavailable"
-            };
+            JournalStatus::prepared(codex_protocol::timing::observations::prepare_runtime_async_lane());
         let _ = codex_protocol::timing::observations::record(
             "scope_bound", thread, turn, scope.map_or("", String::as_str),
             json!({"origin_ns":origin, "terminal_journal":terminal_journal,

@@ -5,7 +5,9 @@ use std::path::Path;
 use super::CAPTURE_LIMIT;
 use super::DiffComparison;
 use super::DiffEndpoint;
+use super::DiffEndpointKind;
 use super::DiffFile;
+use super::PatchEncoding;
 use super::bounded_warnings;
 #[cfg(windows)]
 use super::check_inspection_argv;
@@ -43,7 +45,7 @@ pub(super) fn parse_diff(bytes: &[u8], metadata_only: bool) -> Result<(Vec<DiffF
             );
         }
         let old_path = fields.next().ok_or("missing Git raw path")?.to_string();
-        let renamed = header[4].starts_with(['R', 'C']);
+        let renamed = super::DiffStatus::parse(header[4]) == super::DiffStatus::RenameOrCopy;
         let new_path = if renamed {
             fields
                 .next()
@@ -163,7 +165,7 @@ pub(super) fn unmatched_paths(
         DiffComparison::Unstaged => Vec::new(),
         DiffComparison::Staged | DiffComparison::Revisions => endpoints
             .iter()
-            .filter(|endpoint| endpoint.kind == "commit_tree")
+            .filter(|endpoint| endpoint.kind == DiffEndpointKind::CommitTree)
             .filter_map(|endpoint| endpoint.tree_oid.clone())
             .collect(),
     };
@@ -228,13 +230,13 @@ fn path_argument_units(path: &str) -> usize {
 /// Keep the wire contract: a single lossless prefix. For mixed-encoding
 /// captures, use the readable prefix when it carries more exact bytes than
 /// the hex alternative. Hex still handles invalid bytes near the start.
-pub(super) fn bounded_patch(patch: &[u8], max_bytes: usize) -> (String, &'static str, usize) {
+pub(super) fn bounded_patch(patch: &[u8], max_bytes: usize) -> (String, PatchEncoding, usize) {
     let utf8_prefix = |text: &str| {
         let mut end = text.len().min(max_bytes);
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        (text[..end].to_string(), "utf8", end)
+        (text[..end].to_string(), PatchEncoding::Utf8, end)
     };
     match std::str::from_utf8(patch) {
         Ok(text) => utf8_prefix(text),
@@ -249,7 +251,7 @@ pub(super) fn bounded_patch(patch: &[u8], max_bytes: usize) -> (String, &'static
             {
                 return utf8_prefix(text);
             }
-            (crate::working_tree::hex(&patch[..hex_bytes]), "hex", hex_bytes)
+            (crate::working_tree::hex(&patch[..hex_bytes]), PatchEncoding::Hex, hex_bytes)
         }
     }
 }

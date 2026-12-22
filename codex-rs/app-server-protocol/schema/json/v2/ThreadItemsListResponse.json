@@ -856,6 +856,13 @@
             "id": {
               "type": "string"
             },
+            "isTurnStart": {
+              "description": "True for a receipted turn start, false for a steer, absent for legacy input.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "type": {
               "enum": [
                 "userMessage"
@@ -1867,30 +1874,6 @@
             "type"
           ],
           "title": "LocalPathUserInput",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "name": {
-              "type": "string"
-            },
-            "path": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "skill"
-              ],
-              "title": "SkillUserInputType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "name",
-            "path",
-            "type"
-          ],
-          "title": "SkillUserInput",
           "type": "object"
         },
         {

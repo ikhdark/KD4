@@ -1,4 +1,15 @@
 use super::*;
+use codex_tool_artifacts::ArtifactAccess;
+use codex_tool_artifacts::HistoricalAuthenticity;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum IdentityMatch {
+    Mismatched,
+    Unknown,
+    Unverified,
+    Matched,
+}
 
 /// Missing owners or incomplete log metadata do not establish a conflict.
 /// A match compares the recorded fields only, not historical authenticity.
@@ -7,7 +18,7 @@ pub(super) fn recorded_identity_match(
     bytes: Option<u64>,
     sha256: Option<&str>,
 ) -> Option<bool> {
-    if audit["access"] != "readable" {
+    if audit["access"] != ArtifactAccess::Readable.as_str() {
         return None;
     }
     let observed = &audit["identity"];
@@ -356,10 +367,10 @@ impl Session {
         // A readable handle missing a required field remains unusable even
         // though we cannot conclude that its contents differ.
         let observed = &check["identity"];
-        let incomplete = check["access"] == "readable"
+        let incomplete = check["access"] == ArtifactAccess::Readable.as_str()
             && ((expected_bytes.is_some() && !observed["canonical_bytes"].is_u64())
                 || (expected_hash.is_some() && !observed["canonical_sha256"].is_string()));
-        check["identity_match"] = if comparison == Some(false) || incomplete {
+        let identity_match = if comparison == Some(false) || incomplete {
             let mismatch = comparison == Some(false);
             check["reason"] = if mismatch {
                 "recorded_identity_mismatch"
@@ -369,14 +380,15 @@ impl Session {
             check["recovery"] = serde_json::json!({
                 "instruction": "Do not use this handle as the recorded artifact. Preserve both identities and original selectors; use already delivered evidence or resolve the mismatch with the storage owner. Do not replay the producer.",
             });
-            if mismatch { "mismatched" } else { "unknown" }
+            if mismatch { IdentityMatch::Mismatched } else { IdentityMatch::Unknown }
         } else if comparison.is_none() {
-            "unknown"
-        } else if check["identity"]["historical_authenticity"] != "authenticated" {
-            "unverified"
+            IdentityMatch::Unknown
+        } else if observed["historical_authenticity"] != HistoricalAuthenticity::Authenticated.as_str() {
+            IdentityMatch::Unverified
         } else {
-            "matched"
-        }.into();
+            IdentityMatch::Matched
+        };
+        check["identity_match"] = serde_json::json!(identity_match);
         pin["reference_check"] = check;
     }
 

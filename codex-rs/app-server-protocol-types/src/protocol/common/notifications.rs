@@ -210,8 +210,6 @@ server_notification_definitions! {
     #[delivery(required)]
     ThreadClosed => "thread/closed" (v2::ThreadClosedNotification),
     #[delivery(required)]
-    SkillsChanged => "skills/changed" (v2::SkillsChangedNotification),
-    #[delivery(required)]
     ThreadNameUpdated => "thread/name/updated" (v2::ThreadNameUpdatedNotification),
     #[experimental("project/changed")]
     ProjectChanged => "project/changed" (v2::ProjectChangedNotification),

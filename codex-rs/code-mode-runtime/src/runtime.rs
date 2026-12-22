@@ -12,6 +12,7 @@ mod observation_callbacks;
 mod output_admission;
 mod output_callbacks;
 mod output_projection;
+mod receipt_status;
 mod startup;
 mod storage_callbacks;
 mod stored_values;

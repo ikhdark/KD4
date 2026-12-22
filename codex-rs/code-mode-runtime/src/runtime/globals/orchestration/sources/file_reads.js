@@ -5,13 +5,61 @@ function hasOriginalUtf8(snapshot, hash) {
     (snapshot.canonical_sha256 ?? hash) === hash);
 }
 
+// Keep the caller's failure and evidence shape. A withheld display is not
+// a short read, and only the native receipt knows which bytes are retained.
+function fileReadFailure(read, message, fallbackHint = "") {
+  const compact = value => {
+    const line = value.replace(/[\r\n]+/g, " ");
+    return line.length > 240 ? line.slice(0, 239).toWellFormed() + "…" : line;
+  };
+  const retention = read?.snapshot_error ? "; snapshot_error: " + compact(read.snapshot_error) : "";
+  if (read?.read_mode !== ReadMode.UnsupportedText) {
+    if (read?.read_mode === ReadMode.NotFound) return message + ": " + compact(read.delivery_note ?? "path not found");
+    const failure = read?.selector_errors?.[0] ??
+      read?.results?.find(part => !selectorComplete(part));
+    const detail = read?.tool_failure?.message ?? failure?.message ??
+      (failure?.status === SelectorStatus.Ok ? undefined : failure?.status);
+    const recovery = read?.range_recovery ? "; see range_recovery for live bytes" : "";
+    return message + (detail ? ": " + compact(detail) : "") + recovery + retention +
+      (detail || recovery || retention ? "" : fallbackHint);
+  }
+  const c = read.classification;
+  const reason = c.reason.split("; text_diagnostics:", 1)[0].replace(/[\r\n]+/g, " ").slice(0, 180);
+  const positions = read.literal_positions ? "; literal_positions available (offsets only)" : "";
+  const recovery = read.retained_artifact_complete === true && read.artifact_id
+    ? "; see read_tool_output bytes via artifact_id (retained original)"
+    : read.binary_recovery?.length ? "; see binary_recovery for live bytes" : "; no live byte recovery";
+  return message + ": unsupported_text (" + read.classification_scope + ", " + c.kind +
+    ", " + c.confidence + " confidence): " + reason + positions + recovery + retention;
+}
+
+// Projection failures must not discard the difference between no row, a
+// native selection, a freshness check, and a settled missing path.
+function readRowIssue(row) {
+  if (row == null) return "no row; check the batch index or stored key before selecting text";
+  if (row.missing || row.value?.read_mode === ReadMode.NotFound) {
+    const candidate = row.candidates?.[0];
+    if (typeof candidate !== "string") return "file not found; verify the path with inspect_files list";
+    return candidate.length > 240 ? "file not found; see row.candidates (unverified)"
+      : "file not found; unverified candidate: " + candidate.replace(/[\r\n]+/g, " ");
+  }
+  if (row.status === BatchStatus.Rejected) return "read rejected" + (typeof row.reason?.message === "string"
+    ? ": " + row.reason.message.replace(/[\r\n]+/g, " ").slice(0, 400) : "");
+  if (!row.value?.initial) return Array.isArray(row.value?.results ?? row.results)
+    ? "native receipt; inspect its results and coverage instead of wrapping it as a read_files row"
+    : "expected one read_files row with value.initial";
+  if (row.value.unchanged) return "unchanged is freshness only; use the retained original row";
+  return "incomplete read; use the retained selection or complete the read";
+}
+
 function installFileReads({
   fail, integer, bytes, capability, ownDescriptor, nativeIsArray, arrayPush, isLineWindow,
 }, restoreLineWindows) {
+  const Consistency = Object.freeze({Unknown: "unknown", Verified: "verified", Inconsistent: "inconsistent"});
   // Oversized native selectors are envelopes; only their fragments deliver text.
-  const textEnvelope = part => part.status === "selector_too_large" && part.complete === false &&
+  const textEnvelope = part => part.status === SelectorStatus.SelectorTooLarge && part.complete === false &&
     part.text === undefined && Array.isArray(part.child_selectors);
-  const contiguousText = (part, offset) => part.status === "ok" && part.complete === true &&
+  const contiguousText = (part, offset) => selectorComplete(part) &&
     typeof part.text === "string" && part.canonical_range?.start === offset &&
     part.canonical_range.end === offset + bytes(part.text);
 
@@ -32,16 +80,20 @@ function installFileReads({
         line_ranges, selectors_by_path, outline = false, symbols } = options;
       // Repeated exact paths share one observation within this batch; paths
       // are not canonicalized across aliases.
-      if (
-        !Array.isArray(paths) ||
-        paths.length > 32 ||
-        paths.some((path) => typeof path !== "string" || !path.trim())
-      ) {
-        throw new TypeError("read_files requires an array of up to 32 nonempty paths");
+      if (!nativeIsArray(paths)) throw new TypeError("read_files requires an array of paths");
+      const count = paths.length;
+      if (count > 32)
+        throw new TypeError(`read_files received ${count} paths; split into batches of at most 32`);
+      const requested = [];
+      for (let i = 0; i < count; ++i) {
+        const path = paths[i];
+        if (typeof path !== "string" || !path.trim())
+          throw new TypeError(`read_files requires a nonempty path at index ${i}`);
+        arrayPush(requested, path);
       }
       integer(concurrency, 1, 16, "concurrency");
-      if (intent !== undefined && intent !== "browse" && intent !== "exact")
-        throw new TypeError("read_files intent must be browse or exact");
+      if (intent !== undefined && intent !== "browse" && intent !== "exact" && intent !== "confined")
+        throw new TypeError("read_files intent must be browse, exact or confined");
       if (typeof outline !== "boolean")
         throw new TypeError("outline must be boolean");
       if (outline || symbols !== undefined) {
@@ -53,7 +105,6 @@ function installFileReads({
       }
       if (typeof full !== "boolean")
         throw new TypeError("full must be boolean");
-      const requested = [...paths];
       const unique = [...new Set(requested)];
       const selected = new Map();
       if (outline) {
@@ -210,7 +261,7 @@ function installFileReads({
           try {
             initial = await schedule(() => read({
               path, revision, ...(scriptPage ? { full_snapshot: true } : {}),
-              ...(expected.size || refresh_hashes !== undefined ? { intent: "exact" } :
+              ...(intent !== "confined" && (expected.size || refresh_hashes !== undefined) ? { intent: "exact" } :
                 intent === undefined ? {} : { intent }),
               ...(selectors ? { selectors } : {}),
               ...(prior === undefined ? {} : { if_source_hash: prior }),
@@ -238,7 +289,7 @@ function installFileReads({
               ? `native file read failed: ${reason.replace(/[\r\n]+/g, " ").slice(0, 300)}`
               : "native file read returned no usable receipt", { initial });
           }
-          if (initial.read_mode === "not_found")
+          if (initial.read_mode === ReadMode.NotFound)
             return {initial, missing:true, file_complete:false};
           const evidence = {
             initial,
@@ -246,7 +297,7 @@ function installFileReads({
             file_complete: initial.file_complete === true,
             consistency: {
               kind: revision !== undefined ? "git_commit" : expected.size ? "declared_identities" : "independent",
-              status: "unknown",
+              status: Consistency.Unknown,
               atomic_live_workspace: false,
               ...(revision === undefined && !expected.size ? {} : {
                 reason: "Independent file observations do not establish an atomic live-workspace snapshot.",
@@ -277,19 +328,19 @@ function installFileReads({
                 typeof initial.git_source?.repository_root !== "string" ||
                 typeof initial.git_source?.blob_oid !== "string" ||
                 typeof initial.environment_id !== "string")
-              fail("read did not establish the declared immutable Git snapshot", evidence);
-            evidence.consistency.status = "verified";
+              fail(fileReadFailure(initial, "read did not establish the declared immutable Git snapshot"), evidence);
+            evidence.consistency.status = Consistency.Verified;
             evidence.consistency.reason = "Read from the declared immutable commit, not the live workspace.";
           }
           if (expected.has(path)) {
             evidence.consistency.source_sha256 = expected.get(path);
             if (typeof initial.source_sha256 !== "string")
-              fail("read has no source identity to verify", evidence);
+              fail(fileReadFailure(initial, "read has no source identity to verify"), evidence);
             if (!initial.source_sha256.toLowerCase().startsWith(expected.get(path))) {
-              evidence.consistency.status = "inconsistent";
+              evidence.consistency.status = Consistency.Inconsistent;
               fail("file differs from its declared source identity", evidence);
             }
-            evidence.consistency.status = "verified";
+            evidence.consistency.status = Consistency.Verified;
             if (revision === undefined)
               evidence.consistency.reason = "Per-file source identities match; sequential or concurrent opens are not atomic.";
           }
@@ -304,13 +355,13 @@ function installFileReads({
             initial.complete !== true ||
             (!defaultFullyDelivered &&
               (!Array.isArray(initial.results) ||
-                initial.results.some(r => r.status !== "ok" || r.complete !== true)))
+                initial.results.some(r => !selectorComplete(r))))
           ) {
-            fail("incomplete file read", evidence);
+            fail(fileReadFailure(initial, "incomplete file read"), evidence);
           }
           if (line_ranges !== undefined) {
             const reject = message => fail("incomplete file selection: " + message, evidence);
-            const live = initial.read_mode === "byte_ranges" &&
+            const live = initial.read_mode === ReadMode.ByteRanges &&
               initial.selector_coordinate_space === "source_bytes" &&
               typeof initial.file_revision === "string" && initial.file_revision.length > 0 &&
               initial.file_complete === false && totalLines !== undefined;
@@ -324,12 +375,12 @@ function installFileReads({
           }
           if (!full) return evidence;
           const size = initial.canonical_bytes;
-          if (
-            !Number.isSafeInteger(size) ||
-            size > remainingBytes ||
-            size < 0
-          ) {
-            fail("full read exceeds its bounded snapshot scope", evidence);
+          if (!Number.isSafeInteger(size) || size < 0)
+            fail(fileReadFailure(initial, "full read lacks a valid snapshot byte count"), evidence);
+          if (size > remainingBytes) {
+            const remedy = size > fullReadBudget ? "use bounded selectors or a structured query"
+              : "keep completed rows and request only the rejected paths in smaller batches";
+            fail(`full read needs ${size} bytes for ${path}; ${remainingBytes} of ${fullReadBudget} batch bytes remain; ${remedy}`, evidence);
           }
           // Reserve the whole snapshot synchronously before any recovery await.
           // Duplicate paths share this reservation; uneven files share the budget.
@@ -422,17 +473,17 @@ function installFileReads({
         }),
       );
       if (revision !== undefined) {
-        const anchor = settled.find(result => result.status === "fulfilled")?.value.initial;
+        const anchor = settled.find(result => result.status === BatchStatus.Fulfilled)?.value.initial;
         for (let i = 0; anchor && i < settled.length; ++i) {
           const result = settled[i];
-          if (result.status !== "fulfilled") continue;
+          if (result.status !== BatchStatus.Fulfilled) continue;
           const evidence = result.value;
           if (evidence.initial.git_source.repository_root !== anchor.git_source.repository_root ||
               evidence.initial.environment_id !== anchor.environment_id) {
-            evidence.consistency.status = "inconsistent";
+            evidence.consistency.status = Consistency.Inconsistent;
             const reason = new Error("batch crossed repository or environment identities");
             reason.evidence = evidence;
-            settled[i] = { status: "rejected", reason };
+            settled[i] = { status: BatchStatus.Rejected, reason };
           }
         }
       }
@@ -444,11 +495,11 @@ function installFileReads({
           const {initial} = row.value;
           // Remain rejected for dependency and batch consumers, but carry
           // only inert data so the entire batch can round-trip through store.
-          return {path, status:"rejected", missing:true, exists:false, file_complete:false,
+          return {path, status:BatchStatus.Rejected, missing:true, exists:false, file_complete:false,
             candidates:initial.existing_paths ?? [],
             reason:{message:initial.delivery_note, evidence:{initial}}};
         }
-        const file_complete = row.status === "fulfilled" && row.value.file_complete === true;
+        const file_complete = row.status === BatchStatus.Fulfilled && row.value.file_complete === true;
         const initial = row.value?.initial;
         // The same hash, also beside the row's other facts. Scripts look for it
         // here, and reading undefined costs a repeated acquisition. Enumerable
@@ -482,12 +533,13 @@ function installFileReads({
   // Project an existing full read; do not reopen a file or discard its receipt.
   Object.defineProperty(globalThis, "full_read_text", {
     value: function full_read_text(row) {
-      if (row?.missing) fail("path not found on disk: " + row.path + " (use inspect_files with operation 'list' if available, or verify the module path)", row);
-      if (row?.status === "rejected") throw row.reason;
+      if (row?.missing) fail("full_read_text: " + row.path + ": " + readRowIssue(row), row);
+      if (row?.status === BatchStatus.Rejected) throw row.reason;
       const value = row?.value, initial = value?.initial;
-      if (row?.status !== "fulfilled" || value?.file_complete !== true ||
+      if (row?.status !== BatchStatus.Fulfilled || value?.file_complete !== true ||
           !initial || !Array.isArray(value.pages) || !Number.isSafeInteger(initial.canonical_bytes))
-        fail("full_read_text requires a complete read_files row", row);
+        fail("full_read_text requires a complete read_files row" + (row?.path ? " (" + row.path + ")" : "") +
+          ": " + readRowIssue(row), row);
       const parts = [];
       let offset = 0;
       for (const page of [initial, ...value.pages]) {
@@ -510,6 +562,7 @@ function installFileReads({
   // Convert a completed original UTF-8 snapshot, never decoded or rendered text.
   Object.defineProperty(globalThis, "full_read_bytes", {
     value: function full_read_bytes(row) {
+      if (row?.status === BatchStatus.Rejected) throw row.reason;
       const initial = row?.value?.initial;
       const hash = initial?.source_sha256;
       if (typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash) || !hasOriginalUtf8(initial, hash))

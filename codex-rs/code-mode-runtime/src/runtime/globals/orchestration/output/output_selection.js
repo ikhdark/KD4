@@ -28,8 +28,8 @@ function installOutputSelection({
   // Byte ranges name their exact retained scope even when an earlier window
   // exhausts the page. Complete the already-selected gaps without asking the
   // model to interpret aggregate omission, re-read a prefix, or fill holes.
-  function commandByteScopes(selectors) {
-    if (selectors.length > 64 || !arrayEvery(selectors, s => s?.kind === "bytes" &&
+  function commandByteScopes(selectors, minimum = 2) {
+    if (!arrayEvery(selectors, s => s?.kind === "bytes" &&
         Number.isSafeInteger(s.start) && Number.isSafeInteger(s.end) &&
         s.start >= 0 && s.start < s.end)) return null;
     const scopes = [];
@@ -39,11 +39,11 @@ function installOutputSelection({
       if (last && start <= last.end) last.end = Math.max(last.end, end);
       else arrayPush(scopes, { kind: "bytes", start, end });
     }
-    return scopes.length > 1 ? scopes : null;
+    return scopes.length >= minimum ? scopes : null;
   }
   const byteWindowsLimit = "command-log byte windows exceed the recovery limits";
   async function recoverCommandByteWindows(evidence, scopes, read, reject,
-    maxCalls = 64, maxBytes = 8 * 1024 * 1024) {
+    maxCalls = 64, maxBytes = 8 * 1024 * 1024, searchContext = false) {
     const { initial, pages } = evidence;
     const { artifact_id, source_thread_id, canonical_sha256, canonical_bytes } = initial;
     const matches = (selector, { start, end }) =>
@@ -51,7 +51,7 @@ function installOutputSelection({
     let retained = 0;
     function consume(packet, expected, partial) {
       if (!sameSnapshotPage(packet, artifact_id, canonical_sha256, canonical_bytes) ||
-          !retainedPageAuthority(packet, source_thread_id, "unverified") || packet.continuation_stop ||
+          !retainedPageAuthority(packet, source_thread_id, Authenticity.Unverified) || packet.continuation_stop ||
           packet.delivered_selection_complete !== !partial || packet.results?.length !== expected.length)
         reject("command-log byte windows changed identity or coverage");
       retained += bytes(nativeStringify(packet));
@@ -61,7 +61,7 @@ function installOutputSelection({
         const window = expected[index], row = packet.results[index];
         if (!matches(row?.selector, window)) reject("command-log byte windows changed scope");
         const { start, end } = window;
-        if (partial && row.status === "aggregate_omitted" && row.complete === false &&
+        if (partial && row.status === SelectorStatus.AggregateOmitted && row.complete === false &&
             row.canonical_range == null && row.exact_bytes == null &&
             row.text == null && row.data_base64 == null && matches(row.continuation, window)) {
           arrayPush(pending, window);
@@ -69,7 +69,7 @@ function installOutputSelection({
         }
         const range = row.canonical_range;
         const next = range?.end;
-        if (row.status !== "ok" || range?.start !== start || !Number.isSafeInteger(next) ||
+        if (row.status !== SelectorStatus.Ok || range?.start !== start || !Number.isSafeInteger(next) ||
             next <= start || next > end || row.exact_bytes !== next - start ||
             (typeof row.text === "string") === (typeof row.data_base64 === "string") ||
             row.complete !== (next === end) ||
@@ -90,19 +90,29 @@ function installOutputSelection({
       return pending;
     }
 
-    // The native owner clamps byte ends to its retained EOF.
-    const bounded = scopes.map(scope => ({ ...scope, end: Math.min(scope.end, canonical_bytes) }));
-    if (bounded.some(({ start, end }) => start >= end)) reject("command-log byte window is outside the retained log");
-    const pending = consume(initial, bounded, true);
+    // A search already delivered coordinates. Its missing_context lists
+    // exact gaps, not a prefix receipt or permission to advance the search.
+    let pending;
+    if (searchContext) {
+      if (scopes.some(scope => scope.end > canonical_bytes))
+        reject("search context is outside the retained log");
+      retained = bytes(nativeStringify(initial));
+      pending = scopes;
+    } else {
+      // The native owner clamps byte ends to its retained EOF.
+      const bounded = scopes.map(scope => ({ ...scope, end: Math.min(scope.end, canonical_bytes) }));
+      if (bounded.some(({ start, end }) => start >= end)) reject("command-log byte window is outside the retained log");
+      pending = consume(initial, bounded, true);
+    }
     if (!pending.length) reject("command-log byte windows have no exact remainder");
     const chunkSize = 128 * 1024; // Leave space for UTF-8 escaping and the receipt envelope.
     let remaining = pending.reduce((total, { start, end }) => total + end - start, 0);
     while (pending.length) {
-      if (Math.ceil(remaining / chunkSize) > maxCalls - pages.length || remaining > maxBytes - retained)
+      if (Math.max(Math.ceil(pending.length / 64), Math.ceil(remaining / chunkSize)) > maxCalls - pages.length || remaining > maxBytes - retained)
         reject(byteWindowsLimit);
       const selectors = [];
       let budget = chunkSize;
-      while (pending.length && budget > 0) {
+      while (pending.length && budget > 0 && selectors.length < 64) {
         const window = pending[0], count = Math.min(budget, window.end - window.start);
         const end = window.start + count;
         arrayPush(selectors, { ...window, end });
@@ -156,7 +166,7 @@ function installOutputSelection({
       const part = page?.results?.[0], range = part?.canonical_range;
       const hasText = typeof part?.text === "string", hasBase64 = typeof part?.data_base64 === "string";
       if (!sameSnapshotPage(page, initial.artifact_id, initial.canonical_sha256, initial.canonical_bytes) ||
-          !retainedPageAuthority(page, initial.source_thread_id, "unverified") ||
+          !retainedPageAuthority(page, initial.source_thread_id, Authenticity.Unverified) ||
           page.continuation_stop || page.results?.length !== 1 ||
           part?.selector?.kind !== kind || part.selector.start !== selector.start || part.selector.end !== selector.end ||
           !isSize(range?.start) || !isSize(range.end) || range.end < range.start ||
@@ -165,11 +175,11 @@ function installOutputSelection({
         reject(`command-log ${kind === "lines" ? "line" : "byte"} continuation changed identity or range`);
 
       const next = part.continuation;
-      const complete = part.status === "ok" && part.complete === true &&
+      const complete = selectorComplete(part) &&
         page.delivered_selection_complete === true && !next;
       // Only the initial direct byte read can be a prefix. Our follow-ups
       // request exact chunks that fit and must deliver the whole chunk.
-      const bytePrefix = kind === "bytes" && page === initial && part.status === "ok" &&
+      const bytePrefix = kind === "bytes" && page === initial && part.status === SelectorStatus.Ok &&
         part.complete === false && page.delivered_selection_complete === false &&
         range.end > range.start && range.end < byteEnd &&
         next?.kind === "bytes" && next.start === range.end && next.end === byteEnd;
@@ -213,12 +223,12 @@ function installOutputSelection({
         if (part.complete !== false || page.delivered_selection_complete !== false)
           reject("command-log line continuation did not return a partial selection");
 
-        if (part.status === "selector_too_large" && part.text === "" && part.exact_bytes === 0 &&
+        if (part.status === SelectorStatus.SelectorTooLarge && part.text === "" && part.exact_bytes === 0 &&
             next?.kind === "bytes" && next.start === offset &&
             isSize(next.end) && next.end > next.start && next.end <= initial.canonical_bytes) {
           byteEnd = next.end;
         } else {
-          if (part.status !== "ok" || part.exact_bytes === 0 ||
+          if (part.status !== SelectorStatus.Ok || part.exact_bytes === 0 ||
               !isLineWindow(next?.kind, next?.start, next?.end) ||
               next.start <= selector.start || next.end !== window.end)
             reject("command-log line continuation did not advance within the requested window");
@@ -282,11 +292,35 @@ function installOutputSelection({
   // raw read_tool_output and the checkpoint-based helper unchanged.
   Object.defineProperty(globalThis, "select_output", {
     value: async function select_output(
-      { artifact_id, source_thread_id, selectors, max_bytes: initial_max_bytes },
+      request,
       { expected_sha256, expected_bytes, max_calls, max_bytes, preserve_line_windows = false } = {},
     ) {
       const isHash = (v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
       const isSize = (v) => Number.isSafeInteger(v) && v >= 0;
+      // Only the native read operation may be resumed here, never an arbitrary
+      // tool named by a receipt. Direct selector calls retain their contract.
+      if (request?.artifact_id === undefined && request?.selectors === undefined) {
+        const receipt = request?.terminal ?? request;
+        const ref = receipt?.output_reference;
+        // Locator-only successes can have no display gaps. In that case
+        // the output owner still supplies its bounded tail recipe.
+        const recipe = receipt?.recovery ?? ref?.recovery;
+        if (!closedCommand(receipt) || receipt.output_drained !== true ||
+            ref?.retrieval_availability !== RetrievalAvailability.Available || ref.capture_complete !== true ||
+            ref.missing_bytes !== 0 || !isSize(ref.retained_bytes) || recipe?.tool !== "read_tool_output" ||
+            !ref.artifact_id || recipe.arguments?.artifact_id !== ref.artifact_id ||
+            recipe.arguments.source_thread_id !== undefined)
+          fail("select_output: need a drained complete command with matching recovery; resume any live handle or select explicit retained ranges", receipt);
+        if (expected_bytes !== undefined && expected_bytes !== ref.retained_bytes)
+          fail("select_output: command length disagrees with expected bytes", receipt);
+        expected_bytes = ref.retained_bytes;
+        request = recipe.arguments;
+      }
+      const { artifact_id, source_thread_id: owner, selectors, max_bytes: initial_max_bytes } = request;
+      // The owner parses UUIDs and echoes their canonical hyphenated spelling.
+      const source_thread_id = typeof owner === "string" ? owner.toLowerCase()
+        .replace(/^(?:urn:uuid:|\{)([0-9a-f-]{36})\}?$/, "$1")
+        .replace(/^([0-9a-f]{8})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{12})$/, "$1-$2-$3-$4-$5") : owner;
       if (typeof artifact_id !== "string" || !artifact_id ||
           (source_thread_id !== undefined && (typeof source_thread_id !== "string" || !source_thread_id)))
         fail("select_output: missing or invalid artifact identity", { pages: [], selection_complete: false });
@@ -318,9 +352,9 @@ function installOutputSelection({
       }
 
       const window = contiguousCommandWindow(requested);
-      const byteScopes = !window && !preserve_line_windows ? commandByteScopes(requested) : null;
+      const byteScopes = requested.length <= 64 && !window && !preserve_line_windows ? commandByteScopes(requested) : null;
       const read = capability("read_tool_output");
-      const args = { artifact_id, source_thread_id, selectors: requested, max_bytes: initial_max_bytes };
+      const args = { artifact_id, source_thread_id: owner, selectors: requested, max_bytes: initial_max_bytes };
       const initial = preserve_line_windows
         ? await readLineSelection(read, args, expected_sha256, expected_bytes)
         : await read(args);
@@ -349,29 +383,47 @@ function installOutputSelection({
         reject("selection evidence or retained capture is incomplete");
 
       const invalid = initial.results.find(result =>
-        result.status === "invalid" && typeof result.message === "string" && result.message);
+        result.status === SelectorStatus.Invalid && typeof result.message === "string" && result.message);
       if (invalid) reject(`native selector rejected: ${invalid.message.replace(/[\r\n]+/g, " ").slice(0, 300)}`);
 
       const authenticity = initial.historical_authenticity;
       const stop = initial.continuation_stop;
       if (!stop && initial.delivered_selection_complete === true &&
-          (authenticity === "authenticated" || authenticity === "unverified") &&
-          arrayEvery(initial.results, (result) => result.status === "ok" && result.complete === true)) {
+          (authenticity === Authenticity.Authenticated || authenticity === Authenticity.Unverified) &&
+          arrayEvery(initial.results, (result) => selectorComplete(result))) {
         // Keep the native authenticity label: a complete command-log selection
         // bound to the requested artifact is not an authenticated snapshot.
         if (preserve_line_windows) {
-          if (authenticity !== "authenticated") reject("line windows require an authenticated snapshot");
+          if (authenticity !== Authenticity.Authenticated) reject("line windows require an authenticated snapshot");
           evidence.line_windows = restoreLineWindows(requested, initial.results, reject);
+        } else if (authenticity === Authenticity.Unverified && initial.results.length === 1) {
+          // A single UTF-8 window has the same text contract with or without
+          // continuation pages. Never join disjoint ranges or decode binary as text.
+          const part = initial.results[0];
+          const wholeTail = requested.length === 1 && requested[0]?.kind === "tail" &&
+            part.selector?.kind === "tail" && part.canonical_range?.start === 0 &&
+            part.canonical_range.end === initial.canonical_bytes && part.exact_bytes === initial.canonical_bytes;
+          if ((wholeTail || (window && part.selector?.kind === window.kind)) && typeof part.text === "string")
+            evidence.command_log_text = part.text;
         }
         evidence.selection_complete = true;
         return withinLimit(evidence);
       }
       if (preserve_line_windows) reject("line windows need a complete native selection");
 
-      if (!stop && authenticity === "unverified" && initial.delivered_selection_complete === false &&
+      if (!stop && authenticity === Authenticity.Unverified && initial.delivered_selection_complete === false &&
           initial.results.length === 1) {
+        const part = initial.results[0];
+        const value = part.value;
+        if (requested.length === 1 && part.selector?.kind === "search" && part.status === SelectorStatus.Ok &&
+            part.complete === false && nativeIsArray(value?.missing_context)) {
+          const gaps = commandByteScopes(value.missing_context, 1);
+          if (!gaps || value.coverage_complete !== true || value.page_shortened || part.selector.enclosing)
+            reject("incomplete search; inspect missing_context and the separate match continuation in initial.results[0]");
+          return withinLimit(await recoverCommandByteWindows(evidence, gaps, read, reject, max_calls, max_bytes, true));
+        }
         // Only follow native cursors within the window already requested.
-        const follow = initial.results[0].continuation;
+        const follow = part.continuation;
         if (window?.kind === "lines" && (follow?.kind === "lines" || follow?.kind === "bytes"))
           return withinLimit(await recoverCommandWindow(evidence, window, initial_max_bytes, read, reject, max_calls, max_bytes));
         if (window?.kind === "bytes" && follow?.kind === "bytes") {
@@ -380,9 +432,9 @@ function installOutputSelection({
           return withinLimit(await recoverCommandWindow(evidence, clamped, initial_max_bytes, read, reject, max_calls, max_bytes));
         }
       }
-      if (!stop && authenticity === "unverified" && initial.delivered_selection_complete === false && byteScopes)
+      if (!stop && authenticity === Authenticity.Unverified && initial.delivered_selection_complete === false && byteScopes)
         return withinLimit(await recoverCommandByteWindows(evidence, byteScopes, read, reject, max_calls, max_bytes));
-      if (initial.delivered_selection_complete !== false || authenticity !== "authenticated" ||
+      if (initial.delivered_selection_complete !== false || authenticity !== Authenticity.Authenticated ||
           !resumableBudgetStop(stop) ||
           !nativeIsArray(stop.remaining_selectors) || !stop.remaining_selectors.length ||
           !arrayEvery(initial.results, (result) => result.selector?.kind === "bytes") ||

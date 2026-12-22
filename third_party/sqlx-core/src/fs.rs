@@ -16,6 +16,7 @@ pub struct ReadDir {
     buffered: VecDeque<io::Result<DirEntry>>,
 }
 
+#[expect(clippy::large_enum_variant, reason = "Keep the directory handle inline when cycling between batches without per-batch allocation")]
 enum ReadDirState {
     Ready(std::fs::ReadDir, usize),
     Reading(rt::JoinHandle<ReadDirBatch>),

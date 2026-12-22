@@ -102,6 +102,15 @@ v2_enum_from_core!(
     }
 );
 
+impl HookScope {
+    fn accepts_turn_id(self, turn_id: Option<&str>) -> bool {
+        match self {
+            Self::Thread => true,
+            Self::Turn => turn_id.is_some_and(|id| !id.is_empty()),
+        }
+    }
+}
+
 v2_enum_from_core!(
     pub enum HookSource from CoreHookSource {
         System,
@@ -253,7 +262,7 @@ impl TryFrom<HookStartedNotificationWire> for HookStartedNotification {
     type Error = &'static str;
 
     fn try_from(value: HookStartedNotificationWire) -> Result<Self, Self::Error> {
-        if value.run.scope == HookScope::Turn && value.turn_id.as_deref().is_none_or(str::is_empty) {
+        if !value.run.scope.accepts_turn_id(value.turn_id.as_deref()) {
             return Err("turn-scoped hook start requires a nonempty turn id");
         }
         if value.run.status != HookRunStatus::Running {
@@ -297,7 +306,7 @@ fn hook_started_run_schema(generator: &mut SchemaGenerator) -> Schema {
     empty_entries.array().max_items = Some(0);
     let null = generator.subschema_for::<()>();
     schema.object().properties.extend([
-        ("status".to_owned(), constant_schema("running")),
+        ("status".to_owned(), constant_schema(serde_json::json!(HookRunStatus::Running))),
         ("entries".to_owned(), empty_entries.into()),
         ("completedAt".to_owned(), null.clone()),
         ("durationMs".to_owned(), null),
@@ -312,6 +321,10 @@ fn hook_started_run_schema(generator: &mut SchemaGenerator) -> Schema {
 #[ts(export_to = "v2/")]
 pub struct HookCompletedRunSummary {
     pub id: String,
+    /// Submission inspected by a UserPromptSubmit hook, when keyed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub client_user_message_id: Option<String>,
     pub event_name: HookEventName,
     /// Command and MCP tool handlers are currently executable. Prompt and agent
     /// are reserved values; they do not designate a model request in this report.
@@ -434,6 +447,7 @@ impl TryFrom<CoreHookRunSummary> for HookCompletedRunSummary {
         };
         Ok(Self {
             id: run.id,
+            client_user_message_id: run.client_user_message_id,
             event_name: run.event_name.into(),
             handler_type: run.handler_type.into(),
             execution_mode: run.execution_mode.into(),
@@ -530,7 +544,7 @@ impl TryFrom<HookCompletedNotificationWire> for HookCompletedNotification {
     type Error = &'static str;
 
     fn try_from(value: HookCompletedNotificationWire) -> Result<Self, Self::Error> {
-        if value.run.scope == HookScope::Turn && value.turn_id.as_deref().is_none_or(str::is_empty) {
+        if !value.run.scope.accepts_turn_id(value.turn_id.as_deref()) {
             return Err("turn-scoped hook completion requires a nonempty turn id");
         }
         Ok(Self {
@@ -558,7 +572,8 @@ impl JsonSchema for HookCompletedNotification {
 }
 
 fn require_turn_id_for_turn_scope(generator: &mut SchemaGenerator, schema: &mut SchemaObject) {
-    let condition = required_property("run", required_property("scope", constant_schema("turn")));
+    let scope = required_property("scope", constant_schema(serde_json::json!(HookScope::Turn)));
+    let condition = required_property("run", scope);
     let mut turn_id = generator.subschema_for::<String>().into_object();
     turn_id.string().min_length = Some(1);
     let subschemas = schema.subschemas();

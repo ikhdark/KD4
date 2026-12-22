@@ -9,6 +9,7 @@ import {
 } from "./events";
 import { CodexExec, throwIfAborted } from "./exec";
 import { ThreadItem } from "./items";
+import { inProgress, wireInProgress, yielded } from "./itemStatuses";
 import { ThreadOptions } from "./threadOptions";
 import { TurnOptions } from "./turnOptions";
 import { createOutputSchemaFile } from "./outputSchemaFile";
@@ -463,8 +464,8 @@ function isOpenSnapshot(item: ThreadItem): boolean {
   // A provisional update must not reopen a settled item, even when the
   // producer could not track the item across recovery.
   return (
-    ("status" in item && (item.status === "in_progress" || item.status === "inProgress")) ||
-    (item.type === "code_mode_cell" && item.status === "yielded")
+    ("status" in item && (item.status === inProgress || item.status === wireInProgress)) ||
+    (item.type === "code_mode_cell" && item.status === yielded)
   );
 }
 

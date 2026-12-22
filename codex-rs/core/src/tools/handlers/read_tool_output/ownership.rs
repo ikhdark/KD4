@@ -5,6 +5,9 @@ use crate::tools::command_output_artifact::find_other_thread_artifact_owner;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_MAX_BYTES;
+use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_TOOL_NAME;
+use codex_tool_artifacts::ArtifactAccess;
+use codex_tool_artifacts::ArtifactAccessReason;
 use codex_tools::JsonToolOutput;
 use serde_json::Value;
 
@@ -28,7 +31,7 @@ pub(super) async fn audit_evidence_handle(
     let owner_routed =
         route_audit_to_readable_owner(&invocation.session, &mut audit, artifact_id, &mut None)
             .await;
-    let readable = audit["access"] == "readable";
+    let readable = audit["access"] == ArtifactAccess::Readable.as_str();
     let directory = home.join(if command_log { "command-output" } else { "tool-output" }).join(&thread_id);
     audit["retention"]["pressure"] = crate::tools::command_output_artifact::pressure::audit(
         directory, artifact_id.to_string(),
@@ -58,59 +61,47 @@ pub(crate) async fn route_audit_to_readable_owner(
     artifact_id: &str,
     descendants: &mut Option<Vec<codex_protocol::ThreadId>>,
 ) -> bool {
-    if audit["reason"] != "different_owner" {
+    if audit["reason"] != ArtifactAccessReason::DifferentOwner.as_str() {
         return false;
     }
     let Some(owner_thread_id) = audit["owner_thread_id"].as_str().map(str::to_string) else {
         return false;
     };
-    let Ok(owner) = codex_protocol::ThreadId::from_string(&owner_thread_id) else {
-        return false;
-    };
-    if owner == session.thread_id {
-        // The live subtree lists the caller itself; it is not a descendant.
-        audit["recovery"] = serde_json::json!({
-            "tool": "read_tool_output",
-            "owner_thread_id": owner_thread_id,
-            "arguments": {"artifact_id": artifact_id, "audit_only": true},
-            "instruction": format!(
+    let (arguments, instruction, message) = match owner_relation(session, &owner_thread_id, descendants).await {
+        OwnerRelation::Unknown => return false,
+        OwnerRelation::Caller => (
+            serde_json::json!({"artifact_id": artifact_id, "audit_only": true}),
+            format!(
                 concat!(
                     "The handle was found in the calling thread. ",
                     "Audit or read it directly through read_tool_output without source_thread_id. {DO_NOT_REPLAY}",
                 ),
                 DO_NOT_REPLAY = DO_NOT_REPLAY,
             ),
-        });
-        audit["message"] = caller_owned_handle_message(&owner_thread_id).into();
-        return true;
-    }
-    if descendants.is_none() {
-        *descendants = Some(known_live_descendants(session).await);
-    }
-    if !descendants
-        .as_ref()
-        .is_some_and(|known| known.contains(&owner))
-    {
-        return false;
-    }
-    audit["recovery"] = serde_json::json!({
-        "tool": "read_tool_output",
-        "owner_thread_id": owner_thread_id,
-        "arguments": {"artifact_id": artifact_id, "source_thread_id": owner_thread_id, "audit_only": true},
-        "instruction": format!(
-            concat!(
-                "Audit or read it through read_tool_output with source_thread_id set to the owning descendant; ",
-                "that call re-verifies the descendant lineage. {DO_NOT_REPLAY}",
-            ),
-            DO_NOT_REPLAY = DO_NOT_REPLAY,
+            caller_owned_handle_message(&owner_thread_id),
         ),
+        OwnerRelation::Descendant => (
+            serde_json::json!({"artifact_id": artifact_id, "source_thread_id": owner_thread_id, "audit_only": true}),
+            format!(
+                concat!(
+                    "Audit or read it through read_tool_output with source_thread_id set to the owning descendant; ",
+                    "that call re-verifies the descendant lineage. {DO_NOT_REPLAY}",
+                ),
+                DO_NOT_REPLAY = DO_NOT_REPLAY,
+            ),
+            ReadToolOutputError::OwnedByOtherThread {
+                owner_thread_id: owner_thread_id.clone(),
+                known_descendant: true,
+            }.for_model(),
+        ),
+    };
+    audit["recovery"] = serde_json::json!({
+        "tool": READ_TOOL_OUTPUT_TOOL_NAME,
+        "owner_thread_id": owner_thread_id,
+        "arguments": arguments,
+        "instruction": instruction,
     });
-    audit["message"] = ReadToolOutputError::OwnedByOtherThread {
-        owner_thread_id,
-        known_descendant: true,
-    }
-    .for_model()
-    .into();
+    audit["message"] = message.into();
     true
 }
 
@@ -138,15 +129,14 @@ pub(super) async fn missing_artifact_error(
     else {
         return ReadToolOutputError::Expired.for_model();
     };
-    if codex_protocol::ThreadId::from_string(&owner_thread_id)
-        .is_ok_and(|owner| owner == session.thread_id)
-    {
-        return caller_owned_handle_message(&owner_thread_id);
-    }
-    let known_descendant = is_known_live_descendant(session, &owner_thread_id).await;
-    if !known_descendant && source_thread_id != session.thread_id {
-        return ReadToolOutputError::Expired.for_model();
-    }
+    let known_descendant = match owner_relation(session, &owner_thread_id, &mut None).await {
+        OwnerRelation::Caller => return caller_owned_handle_message(&owner_thread_id),
+        OwnerRelation::Descendant => true,
+        OwnerRelation::Unknown if source_thread_id != session.thread_id => {
+            return ReadToolOutputError::Expired.for_model();
+        }
+        OwnerRelation::Unknown => false,
+    };
     ReadToolOutputError::OwnedByOtherThread {
         owner_thread_id,
         known_descendant,
@@ -194,7 +184,7 @@ pub(in super::super) async fn thread_confined_artifact_error(
             READ_TOOL_OUTPUT_MAX_BYTES,
         )
         .await;
-        if audit["access"] == "readable" {
+        if audit["access"] == ArtifactAccess::Readable.as_str() {
             continue;
         }
         if route_audit_to_readable_owner(&invocation.session, &mut audit, artifact_id, &mut None)
@@ -222,15 +212,33 @@ pub(in super::super) async fn thread_confined_artifact_error(
     error.for_model()
 }
 
-/// The live-subtree relation that admits `source_thread_id`, bounded for
-/// diagnosis. Report only positive membership: retained spawn edges cannot
-/// certify a complete subtree, and an unavailable or slow graph is not evidence.
-async fn is_known_live_descendant(session: &Session, owner_thread_id: &str) -> bool {
-    let owner = codex_protocol::ThreadId::from_string(owner_thread_id);
-    known_live_descendants(session)
-        .await
-        .iter()
-        .any(|known| owner.as_ref().is_ok_and(|owner| owner == known))
+enum OwnerRelation {
+    Caller,
+    Descendant,
+    Unknown,
+}
+
+/// Only a positive relation can suggest a recovery route. Reuse a caller's
+/// bounded lookup across audits, never as authorization for the read itself.
+async fn owner_relation(
+    session: &Session,
+    owner_thread_id: &str,
+    descendants: &mut Option<Vec<codex_protocol::ThreadId>>,
+) -> OwnerRelation {
+    let Ok(owner) = codex_protocol::ThreadId::from_string(owner_thread_id) else {
+        return OwnerRelation::Unknown;
+    };
+    if owner == session.thread_id {
+        return OwnerRelation::Caller;
+    }
+    if descendants.is_none() {
+        *descendants = Some(known_live_descendants(session).await);
+    }
+    if descendants.as_ref().is_some_and(|known| known.contains(&owner)) {
+        OwnerRelation::Descendant
+    } else {
+        OwnerRelation::Unknown
+    }
 }
 
 /// The same relation as a set, without the calling thread that the live

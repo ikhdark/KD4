@@ -5,8 +5,17 @@ import type { McpServerInfo } from "../McpServerInfo";
 import type { Resource } from "../Resource";
 import type { ResourceTemplate } from "../ResourceTemplate";
 import type { Tool } from "../Tool";
+import type { JsonValue } from "../serde_json/JsonValue";
 
-export type McpServerStatus = { name: string, serverInfo: McpServerInfo | null, tools: { [key in string]: Tool },
+export type McpServerStatus = { name: string,
+/**
+ * Winning plugin registration, not an identity supplied by the server.
+ */
+pluginId?: string, serverInfo: McpServerInfo | null,
+/**
+ * Capabilities advertised at initialization, including extension settings.
+ */
+serverCapabilities?: { [key in string]: JsonValue }, tools: { [key in string]: Tool },
 /**
  * Local conversion errors for this server's tool inventory, if any.
  */

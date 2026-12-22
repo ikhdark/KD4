@@ -93,6 +93,7 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
     tracker: Option<SharedTurnDiffTracker>,
     emitter: ToolEmitter,
     mut reconciliation: crate::tools::source_path_repair::Reconciliation,
+    preview: Option<super::PatchPreview>,
 ) -> Result<ApplyPatchToolOutput, FunctionCallError> {
     let terminal_tasks = tool_ctx.session.terminal_tasks.clone();
     let timing = crate::tools::tool_dispatch_trace::active_tool_dispatch_timing();
@@ -124,6 +125,9 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                 tracing::warn!(target: super::APPLY_PATCH_TRACE_TARGET, %evidence_error, "no-effect managed-patch evidence could not be settled");
             }
             return Err(FunctionCallError::Fatal(error.to_string()));
+        }
+        if let Some(preview) = preview {
+            preview.started();
         }
         // Audit the whole prepared operation while its workspace lease is held.
         // A refused or cancelled proposal must not advance the committed edit clock.

@@ -16,21 +16,17 @@ use codex_analytics::AnalyticsEventsClient;
 use codex_analytics::PluginInstallSource;
 use codex_config::ConfigLayerStack;
 use codex_config::types::ToolSuggestDisabledTool;
-use codex_core_skills::PluginSkillSnapshots;
-use codex_core_skills::SkillMetadata;
 use codex_http_client::HttpClientFactory;
 use codex_login::CodexAuth;
 use codex_plugin::AppConnectorId;
 use codex_plugin::PluginCapabilitySummary;
 use codex_plugin::PluginId;
-use codex_plugin::PluginSkillRoot;
 use codex_plugin::prompt_safe_plugin_description;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::Product;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock;
@@ -157,8 +153,6 @@ pub struct PluginDetail {
     pub keywords: Vec<String>,
     pub installed: bool,
     pub enabled: bool,
-    pub skills: Vec<SkillMetadata>,
-    pub disabled_skill_paths: HashSet<AbsolutePathBuf>,
     pub hooks: Vec<PluginHookSummary>,
     pub apps: Vec<AppConnectorId>,
     pub app_category_by_id: HashMap<String, String>,
@@ -214,16 +208,10 @@ pub struct PluginMarketplaceScope {
 
 impl From<PluginDetail> for PluginCapabilitySummary {
     fn from(value: PluginDetail) -> Self {
-        let has_skills = value.skills.iter().any(|skill| {
-            !value
-                .disabled_skill_paths
-                .contains(&skill.path_to_skills_md)
-        });
         Self {
             config_name: value.id,
             display_name: value.name,
             description: prompt_safe_plugin_description(value.description.as_deref()),
-            has_skills,
             mcp_server_names: value.mcp_server_names,
             app_connector_ids: value.apps,
         }
@@ -263,7 +251,6 @@ pub struct PluginsManager {
     analytics_events_client: RwLock<Option<AnalyticsEventsClient>>,
     plugin_telemetry_tail: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     plugin_install_source: PluginInstallSource,
-    configured_remote_skills_only: bool,
 }
 
 struct LoadedPluginsCacheEntry {
@@ -271,7 +258,6 @@ struct LoadedPluginsCacheEntry {
     plugins: Vec<LoadedPlugin>,
     resolved_auth_mode: Option<AuthMode>,
     resolved_outcome: PluginLoadOutcome,
-    plugin_skill_snapshots: PluginSkillSnapshots,
     retry_after: Option<std::time::Instant>,
 }
 
@@ -279,16 +265,6 @@ struct LoadedPluginsCacheEntry {
 struct LoadedPluginsCache {
     generation: u64,
     entries: Vec<LoadedPluginsCacheEntry>,
-    skill_roots: Vec<CachedPluginSkillRoots>,
-}
-
-struct CachedPluginSkillRoots {
-    key: PluginLoadCacheKey,
-    auth_mode: Option<AuthMode>,
-    snapshot_generation: u64,
-    roots: Vec<PluginSkillRoot>,
-    plugin_roots: Vec<(String, AbsolutePathBuf, Option<String>)>,
-    snapshots: PluginSkillSnapshots,
 }
 
 #[derive(Clone, Debug)]
@@ -370,15 +346,7 @@ impl PluginsManager {
             analytics_events_client: RwLock::new(None),
             plugin_telemetry_tail: std::sync::Mutex::new(None),
             plugin_install_source: PluginInstallSource::Manual,
-            configured_remote_skills_only: false,
         }
-    }
-
-    /// Exec owns its manager and caches. Account-wide remote installations
-    /// alone do not select a skill for a noninteractive CLI workspace.
-    pub fn for_session_source(mut self, source: &codex_protocol::protocol::SessionSource) -> Self {
-        self.configured_remote_skills_only = matches!(source, codex_protocol::protocol::SessionSource::Exec);
-        self
     }
 
     pub fn with_plugin_install_source(mut self, source: PluginInstallSource) -> Self {
@@ -440,7 +408,6 @@ impl PluginsManager {
         };
         cache.generation = cache.generation.wrapping_add(1);
         cache.entries.clear();
-        cache.skill_roots.clear();
     }
 
     pub fn maybe_start_remote_plugin_caches_refresh(

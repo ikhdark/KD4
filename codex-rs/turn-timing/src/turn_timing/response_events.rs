@@ -7,11 +7,6 @@ use crate::output_text::has_assistant_output_text;
 /// timestamp. Tool headers and opaque compaction checkpoints are not content.
 pub fn response_event_records_model_content(event: &ResponseEvent) -> bool {
     match event {
-        ResponseEvent::OutputTextDelta(text)
-        | ResponseEvent::ReasoningSummaryDelta { delta: text, .. }
-        | ResponseEvent::ReasoningContentDelta { delta: text, .. }
-        | ResponseEvent::ReasoningSummaryDone { text, .. }
-        | ResponseEvent::ToolCallInputDelta { delta: text, .. } => !text.is_empty(),
         ResponseEvent::OutputItemAdded(item) => response_item_records_visible_output(item),
         ResponseEvent::OutputItemDone(item) => {
             response_item_records_visible_output(item)
@@ -25,7 +20,7 @@ pub fn response_event_records_model_content(event: &ResponseEvent) -> bool {
                     _ => false,
                 }
         }
-        _ => false,
+        _ => response_event_records_model_output(event),
     }
 }
 
@@ -34,20 +29,9 @@ pub fn response_event_records_model_output(event: &ResponseEvent) -> bool {
         ResponseEvent::OutputItemDone(item) | ResponseEvent::OutputItemAdded(item) => {
             response_item_records_model_output(item)
         }
-        ResponseEvent::OutputTextDelta(text)
-        | ResponseEvent::ReasoningSummaryDelta { delta: text, .. }
-        | ResponseEvent::ReasoningContentDelta { delta: text, .. }
-        | ResponseEvent::ReasoningSummaryDone { text, .. }
+        ResponseEvent::ReasoningSummaryDone { text, .. }
         | ResponseEvent::ToolCallInputDelta { delta: text, .. } => !text.is_empty(),
-        ResponseEvent::Created { .. }
-        | ResponseEvent::ServerModel(_)
-        | ResponseEvent::ModelVerifications(_)
-        | ResponseEvent::TurnModerationMetadata(_)
-        | ResponseEvent::SafetyBuffering(_)
-        | ResponseEvent::ServerReasoningIncluded(_)
-        | ResponseEvent::Completed { .. }
-        | ResponseEvent::ReasoningSummaryPartAdded { .. }
-        | ResponseEvent::RateLimits(_) => false,
+        _ => response_event_records_visible_output(event),
     }
 }
 
@@ -110,18 +94,10 @@ fn response_item_records_model_output(item: &ResponseItem) -> bool {
 }
 
 fn response_item_records_actionable_output(item: &ResponseItem) -> bool {
-    match item {
-        ResponseItem::FunctionCall { .. }
-        | ResponseItem::CustomToolCall { .. }
-        | ResponseItem::ImageGenerationCall { .. } => true,
-        // Hosted web search and server-side tool search finish inside the provider and
-        // give the client neither an executable call nor answer text (see ToolRouter).
-        ResponseItem::ToolSearchCall { execution, .. } => execution == "client",
-        ResponseItem::Message { .. } => {
-            has_assistant_output_text(item)
-        }
-        _ => false,
-    }
+    // Hosted searches finish inside the provider and are not executable client calls.
+    item.is_client_tool_call()
+        || matches!(item, ResponseItem::ImageGenerationCall { .. })
+        || has_assistant_output_text(item)
 }
 
 fn response_item_records_visible_output(item: &ResponseItem) -> bool {

@@ -1,4 +1,20 @@
 use super::*;
+use codex_code_mode::ToolHistoryPersistence;
+
+async fn prepare_evidence_mutation(
+    mutation: crate::tool_history::ToolHistoryMutation,
+    failure: &'static str,
+) -> Option<(session::ToolHistoryPersistenceCommand, usize)> {
+    match tokio::task::spawn_blocking(move || {
+        session::ToolHistoryPersistenceCommand::charge_mutation(mutation)
+    }).await {
+        Ok(prepared) => Some(prepared),
+        Err(error) => {
+            tracing::warn!(target: "codex_core::session", %error, "{failure}");
+            None
+        }
+    }
+}
 
 impl Session {
     /// The caller holds the reconciliation permit. Queue refusal must leave
@@ -93,16 +109,21 @@ impl Session {
         let mut advisory = state.tool_history_state_ref().operation_attempt_advisory(attempt).delivery;
         // Preserve admission ordering, but a journal refusal must not erase
         // an owner's settlement or continuation from this live session.
-        let enqueue = writer.enqueue_prepared_mutation(command, retained_bytes, "operation retry memory");
-        if enqueue.is_err() {
-            let crate::tool_history::ToolHistoryMutation::RecordOperationAttempt { attempt } = &mut mutation else {
-                unreachable!("prepared an operation attempt");
-            };
-            attempt.mark_persistence_unavailable();
-        }
+        let (persistence, failure) = match writer.enqueue_prepared_mutation(
+            command, retained_bytes, "operation retry memory",
+        ) {
+            Ok(()) => (ToolHistoryPersistence::Queued, None),
+            Err(error) => {
+                let crate::tool_history::ToolHistoryMutation::RecordOperationAttempt { attempt } = &mut mutation else {
+                    unreachable!("prepared an operation attempt");
+                };
+                attempt.mark_persistence_unavailable();
+                (ToolHistoryPersistence::Unavailable, Some(error))
+            }
+        };
         let live_recorded = state.apply_tool_history_mutation(&mutation);
-        advisory["persistence"] = serde_json::json!(if enqueue.is_ok() { "queued" } else { "unavailable" });
-        if let Err(error) = enqueue {
+        advisory["persistence"] = serde_json::json!(persistence);
+        if let Some(error) = failure {
             advisory["restart_protection"] = serde_json::json!("not_confirmed");
             let crate::tool_history::ToolHistoryMutation::RecordOperationAttempt { attempt } = &mutation else {
                 unreachable!("prepared an operation attempt");
@@ -153,14 +174,10 @@ impl Session {
         let mutation = crate::tool_history::ToolHistoryMutation::RegisterCandidate {
             candidate: Box::new(candidate),
         };
-        let (command, retained_bytes) = match tokio::task::spawn_blocking(move || {
-            session::ToolHistoryPersistenceCommand::charge_mutation(mutation)
-        }).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                tracing::warn!(target: "codex_core::session", %error, "could not prepare tool-history evidence for admission");
-                return;
-            }
+        let Some((command, retained_bytes)) = prepare_evidence_mutation(
+            mutation, "could not prepare tool-history evidence for admission",
+        ).await else {
+            return;
         };
         let Ok(_reconciliation_permit) = self.tool_history_reconciliation_gate.acquire().await
         else {
@@ -254,14 +271,10 @@ impl Session {
             call_id,
             output,
         };
-        let (command, retained_bytes) = match tokio::task::spawn_blocking(move || {
-            session::ToolHistoryPersistenceCommand::charge_mutation(mutation)
-        }).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                tracing::warn!(target: "codex_core::session", %error, "could not prepare tool-history evidence for admission");
-                return;
-            }
+        let Some((command, retained_bytes)) = prepare_evidence_mutation(
+            mutation, "could not prepare tool-history evidence for admission",
+        ).await else {
+            return;
         };
         let Ok(_permit) = self.tool_history_reconciliation_gate.acquire().await else {
             unreachable!("session-owned tool-history reconciliation semaphore is never closed");
@@ -341,16 +354,11 @@ impl Session {
         // order through charging and enqueue, even if the caller is cancelled.
         let admission = self.terminal_tasks.spawn(async move {
             let _reconciliation_permit = reconciliation_permit;
-            let (command, retained_bytes) =
-                match tokio::task::spawn_blocking(move || {
-                    session::ToolHistoryPersistenceCommand::charge_mutation(mutation)
-                }).await {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        tracing::warn!(target: "codex_core::session", %error, "failed to prepare completed-tool consumption state");
-                        return;
-                    }
-                };
+            let Some((command, retained_bytes)) = prepare_evidence_mutation(
+                mutation, "failed to prepare completed-tool consumption state",
+            ).await else {
+                return;
+            };
             let mut writer = session.tool_history_persistence.writer().await;
             if let Err(err) = writer.enqueue_prepared_mutation(
                 command,

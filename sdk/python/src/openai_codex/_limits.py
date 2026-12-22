@@ -183,7 +183,6 @@ class _NotificationQueue:
             self._notify_async_locked()
 
     def __del__(self) -> None:
-        # A completed goal may outlive its router, then be abandoned by its caller.
         for _, size in self._items:
             self._budget.release(size)
 

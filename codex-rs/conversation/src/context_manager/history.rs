@@ -9,6 +9,7 @@ mod token_accounting;
 pub use recording::truncate_function_output_payload;
 
 use preparation::SamplingProjectionCacheEntry;
+pub use preparation::restored_user_image_projection;
 use prepared_cache::PendingPreparedAppend;
 use prepared_cache::PreparedHistoryFingerprint;
 use prepared_cache::PreparedPromptItems;
@@ -604,7 +605,6 @@ fn is_api_message(message: &ResponseItem) -> bool {
     match message {
         ResponseItem::Message { role, .. } => {
             role.as_str() != "system"
-                || crate::stable_context::is_trusted_selected_skill_item(message)
         }
         ResponseItem::AdditionalTools { .. }
         | ResponseItem::AgentMessage { .. }

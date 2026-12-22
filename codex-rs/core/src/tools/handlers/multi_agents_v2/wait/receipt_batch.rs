@@ -29,7 +29,7 @@ impl ReceiptBatch {
         if self.budget.0 == 0 {
             return;
         }
-        if serde_json::to_writer(&mut self.budget, &receipt).is_err() || self.budget.0 <= 1 {
+        if !self.budget.charge(&receipt) || self.budget.0 <= 1 {
             self.receipts.clear();
             self.budget.0 = 0;
             return;

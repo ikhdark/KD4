@@ -122,8 +122,8 @@ impl HiArgs {
 
         // We modify the mode in-place on `low` so that subsequent conversions
         // see the correct mode.
-        match low.mode {
-            Mode::Search(ref mut mode) => match *mode {
+        if let Mode::Search(ref mut mode) = low.mode {
+            match *mode {
                 // treat `-v --count-matches` as `-v --count`
                 SearchMode::CountMatches if low.invert_match => {
                     *mode = SearchMode::Count;
@@ -133,8 +133,7 @@ impl HiArgs {
                     *mode = SearchMode::CountMatches;
                 }
                 _ => {}
-            },
-            _ => {}
+            }
         }
 
         let mut state = State::new()?;
@@ -193,9 +192,7 @@ impl HiArgs {
             threads
         };
         log::debug!("using {threads} thread(s)");
-        let with_filename = low
-            .with_filename
-            .unwrap_or_else(|| low.vimgrep || !paths.is_one_file);
+        let with_filename = low.with_filename.unwrap_or(low.vimgrep || !paths.is_one_file);
         let hyperlink_config =
             take_hyperlink_config(&mut low, &color, with_filename);
 
@@ -226,8 +223,8 @@ impl HiArgs {
                 SearchMode::FilesWithMatches
                 | SearchMode::FilesWithoutMatch
                 | SearchMode::Count
-                | SearchMode::CountMatches => return false,
-                SearchMode::JSON => return true,
+                | SearchMode::CountMatches => false,
+                SearchMode::Json => true,
                 SearchMode::Standard => {
                     // A few things can imply counting line numbers. In
                     // particular, we generally want to show line numbers by
@@ -388,7 +385,7 @@ impl HiArgs {
             );
         let exact_paths = cfg!(windows)
             && !self.quiet
-            && (matches!(self.mode, Mode::Search(SearchMode::JSON))
+            && (matches!(self.mode, Mode::Search(SearchMode::Json))
                 || (self.path_terminator.is_some() && prints_path));
         let mut builder = HaystackBuilder::new(exact_paths);
         builder.strip_dot_prefix(self.paths.has_implicit_path);
@@ -620,7 +617,7 @@ impl HiArgs {
                 SearchMode::FilesWithMatches
                 | SearchMode::Count
                 | SearchMode::CountMatches
-                | SearchMode::JSON
+                | SearchMode::Json
                 | SearchMode::Standard => SummaryKind::QuietWithMatch,
                 SearchMode::FilesWithoutMatch => {
                     SummaryKind::QuietWithoutMatch
@@ -632,8 +629,8 @@ impl HiArgs {
                 SearchMode::FilesWithoutMatch => SummaryKind::PathWithoutMatch,
                 SearchMode::Count => SummaryKind::Count,
                 SearchMode::CountMatches => SummaryKind::CountMatches,
-                SearchMode::JSON => {
-                    return Printer::JSON(self.printer_json(wtr));
+                SearchMode::Json => {
+                    return Printer::Json(self.printer_json(wtr));
                 }
                 SearchMode::Standard => {
                     return Printer::Standard(self.printer_standard(wtr));
@@ -850,7 +847,7 @@ impl HiArgs {
             SortModeKind::Path if !sort.reverse => return Box::new(haystacks),
             SortModeKind::Path => {
                 let mut haystacks = haystacks.collect::<Vec<Haystack>>();
-                haystacks.sort_by(|ref h1, ref h2| {
+                haystacks.sort_by(|h1, h2| {
                     h1.path().cmp(h2.path()).reverse()
                 });
                 return Box::new(haystacks.into_iter());
@@ -1490,11 +1487,11 @@ fn stats(low: &LowArgs) -> Option<grep::printer::Stats> {
     if !matches!(
         low.mode,
         Mode::Search(SearchMode::Standard | SearchMode::Count
-            | SearchMode::CountMatches | SearchMode::JSON)
+            | SearchMode::CountMatches | SearchMode::Json)
     ) {
         return None;
     }
-    if low.stats || matches!(low.mode, Mode::Search(SearchMode::JSON)) {
+    if low.stats || matches!(low.mode, Mode::Search(SearchMode::Json)) {
         return Some(grep::printer::Stats::new());
     }
     None
@@ -1537,13 +1534,13 @@ fn take_hyperlink_config(
     {
         return grep::printer::HyperlinkConfig::new(env, fmt);
     }
-    if low.hyperlink_host {
-        if let Some(hostname) = hostname(low.hostname_bin.as_deref()) {
-            log::debug!(
-                "found hostname for hyperlink configuration: {hostname:?}",
-            );
-            env.host(Some(hostname));
-        }
+    if low.hyperlink_host
+        && let Some(hostname) = hostname(low.hostname_bin.as_deref())
+    {
+        log::debug!(
+            "found hostname for hyperlink configuration: {hostname:?}",
+        );
+        env.host(Some(hostname));
     }
     if let Some(wsl_prefix) = wsl_prefix() {
         log::debug!(
@@ -1566,10 +1563,10 @@ fn current_dir() -> anyhow::Result<PathBuf> {
         Err(err) => err,
         Ok(cwd) => return Ok(cwd),
     };
-    if let Some(cwd) = std::env::var_os("PWD") {
-        if !cwd.is_empty() {
-            return Ok(PathBuf::from(cwd));
-        }
+    if let Some(cwd) = std::env::var_os("PWD")
+        && !cwd.is_empty()
+    {
+        return Ok(PathBuf::from(cwd));
     }
     anyhow::bail!(
         "failed to get current working directory: {err}\n\

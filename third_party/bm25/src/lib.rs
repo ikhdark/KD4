@@ -1,7 +1,6 @@
 #![warn(missing_docs)]
 #![cfg_attr(feature = "language_detection", doc = include_str!("../README.md"))]
-// Suppress missing docs warning for this file
-//!
+//! BM25 scoring and search over tokenized documents.
 
 mod embedder;
 mod scorer;

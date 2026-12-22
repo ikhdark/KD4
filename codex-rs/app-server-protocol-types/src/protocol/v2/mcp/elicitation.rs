@@ -679,7 +679,10 @@ impl JsonSchema for McpServerElicitationRequestResponse {
 
         let mut schema = McpServerElicitationResponseWire::json_schema(generator).into_object();
         let not_accepted = SchemaObject {
-            enum_values: Some(vec!["decline".into(), "cancel".into()]),
+            enum_values: Some(vec![
+                serde_json::json!(McpServerElicitationAction::Decline),
+                serde_json::json!(McpServerElicitationAction::Cancel),
+            ]),
             ..Default::default()
         };
         let condition = schema.subschemas();

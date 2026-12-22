@@ -5,6 +5,9 @@ use super::commands::command_recovery_selectors;
 use super::commands::compact_command_artifact_aliases;
 use super::commands::routine_launch_receipt;
 use super::is_listing_tool;
+use crate::PatchOutcome;
+use crate::RetrievalAvailability;
+use crate::command_outcome::ExecutionState;
 
 /// A settled result whose print can drop what only matters when something went wrong: every
 /// call repeats these fields, and later requests carry each print. A plain nonzero exit with
@@ -38,12 +41,12 @@ impl RoutineSuccess {
                 let healthy = raw.get("error").is_none_or(Value::is_null)
                     && raw["stream_chunks_complete"] != false
                     && raw["output_reduced"] != true;
-                let finished = raw["exit_code"].is_number()
-                    && raw["execution_state"] == "exited"
-                    && raw.get("session_id").is_none_or(Value::is_null);
+                let finished = raw["exit_code"].is_number() && super::commands::exited_without_handle(raw);
                 if !healthy {
                     None
-                } else if raw["execution_state"] == "running" && raw["session_id"].is_number() {
+                } else if raw["execution_state"] == ExecutionState::Running.as_str()
+                    && raw["session_id"].is_number()
+                {
                     Some(Self::RunningCommand)
                 } else if !finished {
                     None
@@ -59,7 +62,7 @@ impl RoutineSuccess {
             }
             "apply_patch" => (is_true("success")
                 && is_true("changes_exact")
-                && raw["outcome"] == "committed"
+                && raw["outcome"] == PatchOutcome::Committed.as_str()
                 && raw.get("tool_failure").is_none()
                 && raw.get("retry").is_none())
                 .then_some(Self::Patch),
@@ -149,13 +152,15 @@ impl RoutineSuccess {
                         })
                     {
                         printed.shift_remove("recovery");
-                        if printed.get("recovery_scope").is_some_and(|scope| scope == "retained_command_log") {
+                        if printed.get("recovery_scope").is_some_and(|scope| {
+                            scope == crate::command_outcome::RecoveryScope::RetainedCommandLog.as_str()
+                        }) {
                             printed.shift_remove("recovery_scope");
                         }
                     }
                 } else if printed.get("output").and_then(Value::as_str).is_some_and(str::is_empty)
                     && printed.get("output_reference").is_some_and(|reference| {
-                        reference["retrieval_availability"] == "unavailable"
+                        reference["retrieval_availability"] == RetrievalAvailability::Unavailable.as_str()
                             && reference["artifact_id"].is_null()
                             && reference["retained_bytes"] == 0
                     })
@@ -174,7 +179,9 @@ impl RoutineSuccess {
                         if change.get("move_path").is_some_and(Value::is_null) {
                             change.shift_remove("move_path");
                         }
-                        if change.get("outcome").is_some_and(|outcome| outcome == "committed") {
+                        if change.get("outcome").and_then(Value::as_str)
+                            == Some(PatchOutcome::Committed.as_str())
+                        {
                             change.shift_remove("outcome");
                         }
                         // The paired change-only coordinates are for review_patch;

@@ -8,7 +8,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::{
-    Operations, Span, intersect, length, merged, ns, ratio, reasons, span, status, summary,
+    MetricStatus, Operations, Span, intersect, length, merged, ns, ratio, reasons, span, status, summary,
     unavailable,
 };
 
@@ -143,7 +143,7 @@ pub(super) fn synchronization_wait(timing: &TurnTiming, duration: u64) -> Value 
     };
     let all = merged(rows.iter().map(|row| row.2).collect());
     json!({
-        "status": if dropped == 0 { "available" } else { "partial" },
+        "status": MetricStatus::for_coverage(dropped == 0),
         "valueNs": length(&all),
         "lowerBound": dropped != 0,
         "droppedIntervals": dropped,
@@ -341,7 +341,7 @@ pub(super) fn idle_gaps(ops: &Operations<'_>, timing: &TurnTiming, exact: bool) 
         timeline
             .intervals
             .iter()
-            .filter(|interval| interval.phase == "orchestration")
+            .filter(|interval| interval.phase == crate::turn_timing::activity::ExclusivePhase::Orchestration.wire_name())
             .map(|interval| (interval.start_ns, interval.end_ns))
             .collect(),
     );

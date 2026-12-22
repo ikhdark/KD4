@@ -4,7 +4,6 @@ use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::models::ResponseItem;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
-use tracing::warn;
 
 use crate::session::context_window;
 use crate::session::session::Session;
@@ -13,6 +12,7 @@ use crate::session::turn_context::TurnContext;
 use super::CONTEXT_PRESSURE_KEPT_GENERATIONS;
 use super::ProjectedPromptPressure;
 use super::RetirementAttemptObservation;
+use super::RetirementOutcome;
 
 /// Routine soft-limit retirement must reclaim at least this share of the band
 /// between the automatic-compaction limit and its two-thirds target (a
@@ -48,7 +48,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
     let mut observation = RetirementAttemptObservation::new(
         sess,
         turn_context,
-        "context_limit",
+        crate::tool_history::PressureRetirementTrigger::ContextLimit,
         projected_pressure.is_some(),
         kept_generations,
     );
@@ -69,7 +69,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
     });
     observation.observe_status(&status, pressure_tokens);
     let Some(limit) = status.auto_compact_scope_limit.filter(|limit| *limit > 0) else {
-        observation.outcome = "no_limit";
+        observation.outcome = RetirementOutcome::NoLimit;
         return false;
     };
     // Aim well below the soft limit, but also select enough to put the same
@@ -83,7 +83,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         .map_or(0, |full| pressure_tokens.abs_diff(full).saturating_add(1));
     let mut excess = soft_reclaim.max(hard_reclaim);
     if excess == 0 {
-        observation.outcome = "below_target";
+        observation.outcome = RetirementOutcome::BelowTarget;
         return false;
     }
     // Pins rewrite the prompt behind the provider's cached prefix, so the next
@@ -105,21 +105,21 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
     // Without a prefill, the pending body is measured relative to the
     // current history. Shrinking that history shrinks its baseline equally.
     if !scope_has_baseline && status.auto_compact_scope_tokens >= limit {
-        observation.outcome = "insufficient_reclaim";
+        observation.outcome = RetirementOutcome::InsufficientReclaim;
         return false;
     }
     let candidate = sess.clone_history().await;
     let modalities = &turn_context.model_info.input_modalities;
     let instructions = turn_context.base_instructions.as_ref();
     let Some(before) = candidate.estimate_token_count(modalities, instructions) else {
-        observation.outcome = "estimate_unavailable";
+        observation.outcome = RetirementOutcome::EstimateUnavailable;
         return false;
     };
     let rewrite_reclaim = |tokens| super::rewritten_history_reclaim(turn_context, &status, tokens);
     let checkpoint_for = |ids: &[String], obs: &RetirementAttemptObservation<'_>| {
         crate::tool_history::pressure_retirement_checkpoint(
             ids,
-            crate::tool_history::PressureRetirementTrigger::ContextLimit,
+            obs.trigger,
             candidate.reasoning_retirement_evidence(obs.checkpoint_evidence()),
         )
     };
@@ -142,13 +142,13 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         observation.output_decisions = decisions;
         observation.selected_outputs = call_ids.len();
         if call_ids.is_empty() {
-            observation.outcome = "no_eligible_outputs";
+            observation.outcome = RetirementOutcome::NoEligibleOutputs;
             return false;
         }
         observation.supporting_state = serde_json::json!({"target_tokens":target, "excess_tokens":excess});
         let checkpoint = checkpoint_for(&call_ids, &observation);
         let Some((baseline_rewrite, after)) = prepare(&checkpoint) else {
-            observation.outcome = "estimate_unavailable";
+            observation.outcome = RetirementOutcome::EstimateUnavailable;
             return false;
         };
         let shortfall = rewrite_reclaim(after);
@@ -181,7 +181,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         if minimum_reclaim > 0 {
             observation.supporting_state["minimum_reclaim_tokens"] = minimum_reclaim.into();
         }
-        observation.outcome = "insufficient_reclaim";
+        observation.outcome = RetirementOutcome::InsufficientReclaim;
         return false;
     }
     // A fitting physical-window batch may also have a later cut. Preserve
@@ -279,19 +279,11 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         }
     }
     drop(baseline_rewrite);
-    match sess.record_retirement_checkpoint(
+    let publication = sess.record_retirement_checkpoint(
         turn_context, checkpoint, candidate, saved, cancellation_token,
-    ).await {
-        Ok(true) => {}
-        Ok(false) => {
-            observation.outcome = "cancelled_or_stale";
-            return false;
-        }
-        Err(error) => {
-            warn!(target: "codex_core::session::turn", %error, "context-pressure retirement was not recorded; compacting instead");
-            observation.outcome = "publication_failed";
-            return false;
-        }
+    ).await;
+    if !observation.publication_succeeded(publication) {
+        return false;
     }
     observation.published = true;
     sess.send_token_count_event(turn_context).await;
@@ -303,7 +295,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         .await
         .estimate_token_count(&turn_context.model_info.input_modalities, turn_context.base_instructions.as_ref())
     else {
-        observation.outcome = "committed_estimate_unavailable";
+        observation.outcome = RetirementOutcome::CommittedEstimateUnavailable;
         return false;
     };
     let committed_saved = sess
@@ -316,7 +308,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
             .full_context_window_limit
             .is_some_and(|full| pressure_tokens.saturating_sub(committed_saved) >= full)
     {
-        observation.outcome = "committed_pressure_exceeded";
+        observation.outcome = RetirementOutcome::CommittedPressureExceeded;
         return false;
     }
     info!(target: "codex_core::session::turn",
@@ -324,6 +316,6 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         estimated_saved_tokens = saved,
         "retired consumed tool outputs instead of compacting"
     );
-    observation.outcome = "retired";
+    observation.outcome = RetirementOutcome::Retired;
     true
 }

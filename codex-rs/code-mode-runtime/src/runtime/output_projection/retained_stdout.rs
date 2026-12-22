@@ -1,5 +1,6 @@
 //! Lossless display layouts for commands with a verified, retained output.
 
+use codex_code_mode_protocol::command_outcome::ExecutionState;
 use serde_json::Value;
 
 /// Compact only the whole presentation of an exact retained command result.
@@ -12,7 +13,7 @@ pub(super) fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map
     let bytes = stdout.len().saturating_add(stderr.len());
     if !(512..=128 * 1024).contains(&bytes)
         || raw["exit_code"] != 0
-        || raw["execution_state"] != "exited"
+        || raw["execution_state"] != ExecutionState::Exited.as_str()
         || !raw["session_id"].is_null()
         || !raw["error"].is_null()
         || !raw["tool_failure"].is_null()
@@ -42,10 +43,8 @@ pub(super) fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map
     let reference = &raw["output_reference"];
     if raw["raw_output_artifact_bytes"] != bytes
         || reference["artifact_id"] != artifact_id
-        || reference["capture_complete"] != true
+        || !codex_code_mode_protocol::available_capture(reference)
         || reference["retained_bytes"] != bytes
-        || reference["missing_bytes"] != 0
-        || reference["retrieval_availability"] != "available"
         || reference.pointer("/recovery/arguments/artifact_id").and_then(Value::as_str)
             != Some(artifact_id)
     {

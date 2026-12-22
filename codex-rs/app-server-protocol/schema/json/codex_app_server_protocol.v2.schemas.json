@@ -578,10 +578,6 @@
                 },
                 "sandbox_approval": {
                   "type": "boolean"
-                },
-                "skill_approval": {
-                  "default": false,
-                  "type": "boolean"
                 }
               },
               "required": [
@@ -630,64 +626,6 @@
           "type": "string"
         }
       ]
-    },
-    "BugCreateParams": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "additionalProperties": false,
-      "description": "Exact decoded report text. The server accepts no attachments or turn data.",
-      "properties": {
-        "rawText": {
-          "type": "string"
-        },
-        "threadId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "rawText",
-        "threadId"
-      ],
-      "title": "BugCreateParams",
-      "type": "object"
-    },
-    "BugCreateResponse": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "displayId": {
-          "type": "string"
-        },
-        "durableSaveResult": {
-          "type": "boolean"
-        },
-        "id": {
-          "format": "int64",
-          "maximum": 9223372036854775807,
-          "minimum": -9223372036854775808,
-          "type": "integer"
-        },
-        "status": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/BugCreateStatus"
-            }
-          ],
-          "description": "Always `pending` when returned; persistence has committed already."
-        }
-      },
-      "required": [
-        "displayId",
-        "durableSaveResult",
-        "id",
-        "status"
-      ],
-      "title": "BugCreateResponse",
-      "type": "object"
-    },
-    "BugCreateStatus": {
-      "enum": [
-        "pending"
-      ],
-      "type": "string"
     },
     "ByteRange": {
       "properties": {
@@ -1967,54 +1905,6 @@
             },
             "method": {
               "enum": [
-                "skills/list"
-              ],
-              "title": "Skills/listRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/SkillsListParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Skills/listRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/RequestId"
-            },
-            "method": {
-              "enum": [
-                "skills/extraRoots/set"
-              ],
-              "title": "Skills/extraRoots/setRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/SkillsExtraRootsSetParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Skills/extraRoots/setRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/RequestId"
-            },
-            "method": {
-              "enum": [
                 "hooks/list"
               ],
               "title": "Hooks/listRequestMethod",
@@ -2174,30 +2064,6 @@
             "params"
           ],
           "title": "Plugin/readRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/RequestId"
-            },
-            "method": {
-              "enum": [
-                "plugin/skill/read"
-              ],
-              "title": "Plugin/skill/readRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/PluginSkillReadParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Plugin/skill/readRequest",
           "type": "object"
         },
         {
@@ -2615,30 +2481,6 @@
             },
             "method": {
               "enum": [
-                "skills/config/write"
-              ],
-              "title": "Skills/config/writeRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/SkillsConfigWriteParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Skills/config/writeRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/RequestId"
-            },
-            "method": {
-              "enum": [
                 "plugin/install"
               ],
               "title": "Plugin/installRequestMethod",
@@ -2798,30 +2640,6 @@
             "params"
           ],
           "title": "Turn/interruptRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/RequestId"
-            },
-            "method": {
-              "enum": [
-                "bug/create"
-              ],
-              "title": "Bug/createRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/BugCreateParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Bug/createRequest",
           "type": "object"
         },
         {
@@ -3299,30 +3117,6 @@
           "type": "object"
         },
         {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/RequestId"
-            },
-            "method": {
-              "enum": [
-                "feedback/upload"
-              ],
-              "title": "Feedback/uploadRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/FeedbackUploadParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Feedback/uploadRequest",
-          "type": "object"
-        },
-        {
           "description": "Execute a standalone command (argv vector) subject to server permission checks, without sandbox isolation.",
           "properties": {
             "id": {
@@ -3779,7 +3573,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Returned when `turn/start` or `turn/steer` is submitted while the current active turn cannot accept same-turn steering, for example `/review` or manual `/compact`.",
+          "description": "Returned when `turn/start` or `turn/steer` is submitted while the current active turn cannot accept same-turn steering, for example manual `/compact`.",
           "properties": {
             "activeTurnNotSteerable": {
               "properties": {
@@ -6116,68 +5910,6 @@
         }
       ]
     },
-    "FeedbackUploadParams": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "additionalProperties": false,
-      "properties": {
-        "classification": {
-          "type": "string"
-        },
-        "extraLogFiles": {
-          "description": "Explicit file attachments, considered in order within the server's attachment-count and byte budgets, even when `includeLogs` is false.",
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "includeLogs": {
-          "description": "Include automatically collected logs and diagnostics. Defaults to false. Explicit `extraLogFiles` are considered independently.",
-          "type": "boolean"
-        },
-        "reason": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "tags": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "threadId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "classification"
-      ],
-      "title": "FeedbackUploadParams",
-      "type": "object"
-    },
-    "FeedbackUploadResponse": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "threadId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "threadId"
-      ],
-      "title": "FeedbackUploadResponse",
-      "type": "object"
-    },
     "FileChangeEffect": {
       "properties": {
         "after": {
@@ -7995,6 +7727,13 @@
       ],
       "description": "A terminal report can be synthetic (for example, when an abort closes a started lifecycle without observing the hook outcome).",
       "properties": {
+        "clientUserMessageId": {
+          "description": "Submission inspected by a UserPromptSubmit hook, when keyed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "completedAt": {
           "description": "Unix wall-clock timestamp in seconds, or null if the completion time is unknown. Use durationMs for elapsed time; the system clock may change.",
           "format": "int64",
@@ -9758,6 +9497,13 @@
         "name": {
           "type": "string"
         },
+        "pluginId": {
+          "description": "Winning plugin registration, not an identity supplied by the server.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "resourceErrors": {
           "default": [],
           "description": "Resource discovery or conversion errors. Nonempty means this server's resource inventory is incomplete.",
@@ -9777,6 +9523,14 @@
             "$ref": "#/definitions/Resource"
           },
           "type": "array"
+        },
+        "serverCapabilities": {
+          "additionalProperties": true,
+          "description": "Capabilities advertised at initialization, including extension settings.",
+          "type": [
+            "object",
+            "null"
+          ]
         },
         "serverInfo": {
           "anyOf": [
@@ -11399,12 +11153,6 @@
             "null"
           ]
         },
-        "skills": {
-          "items": {
-            "$ref": "#/definitions/SkillSummary"
-          },
-          "type": "array"
-        },
         "summary": {
           "allOf": [
             {
@@ -11449,7 +11197,6 @@
         "hooks",
         "marketplaceName",
         "mcpServers",
-        "skills",
         "summary"
       ],
       "type": "object"
@@ -11497,6 +11244,12 @@
         ]
       },
       "properties": {
+        "installAttemptId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "marketplacePath": {
           "allOf": [
             {
@@ -12463,46 +12216,6 @@
       "title": "PluginShareUpdateTargetsResponse",
       "type": "object"
     },
-    "PluginSkillReadParams": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "remoteMarketplaceName": {
-          "description": "Use a remote marketplace name returned by the catalog.",
-          "minLength": 1,
-          "type": "string"
-        },
-        "remotePluginId": {
-          "minLength": 1,
-          "pattern": "^[A-Za-z0-9_~-]+$",
-          "type": "string"
-        },
-        "skillName": {
-          "minLength": 1,
-          "type": "string"
-        }
-      },
-      "required": [
-        "remoteMarketplaceName",
-        "remotePluginId",
-        "skillName"
-      ],
-      "title": "PluginSkillReadParams",
-      "type": "object"
-    },
-    "PluginSkillReadResponse": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "contents": {
-          "description": "Complete skill contents when available. This read is not pinned to a release.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "title": "PluginSkillReadResponse",
-      "type": "object"
-    },
     "PluginSource": {
       "oneOf": [
         {
@@ -12681,6 +12394,14 @@
           "description": "Version of the locally materialized plugin package when available.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "mustShowInstallationInterstitial": {
+          "default": null,
+          "description": "Only an explicit false permits skipping the installation interstitial.",
+          "type": [
+            "boolean",
             "null"
           ]
         },
@@ -13207,6 +12928,16 @@
     "QueuedSubmission": {
       "description": "A durable follow-up, in queue order. Starting it uses the current thread settings.",
       "properties": {
+        "additionalContext": {
+          "additionalProperties": {
+            "$ref": "#/definitions/AdditionalContextEntry"
+          },
+          "description": "Stored with the input; input-only edits preserve these fragments.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "clientUserMessageId": {
           "type": [
             "string",
@@ -14862,26 +14593,6 @@
           "properties": {
             "method": {
               "enum": [
-                "skills/changed"
-              ],
-              "title": "Skills/changedNotificationMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/SkillsChangedNotification"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ],
-          "title": "Skills/changedNotification",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "method": {
-              "enum": [
                 "thread/name/updated"
               ],
               "title": "Thread/name/updatedNotificationMethod",
@@ -15638,472 +15349,6 @@
           "type": "object"
         }
       ]
-    },
-    "SkillDependencies": {
-      "properties": {
-        "tools": {
-          "items": {
-            "$ref": "#/definitions/SkillToolDependency"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "tools"
-      ],
-      "type": "object"
-    },
-    "SkillErrorInfo": {
-      "properties": {
-        "message": {
-          "type": "string"
-        },
-        "path": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "message",
-        "path"
-      ],
-      "type": "object"
-    },
-    "SkillInterface": {
-      "allOf": [
-        {
-          "properties": {
-            "iconLarge": {
-              "description": "Absolute output path without ordinary dot segments. The producer normalizes paths on its native platform and preserves native verbatim syntax.",
-              "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
-                "type": "string"
-              },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\[^\\\\/]+(?:[\\\\/][^\\\\/]+|$))"
-            },
-            "iconSmall": {
-              "description": "Absolute output path without ordinary dot segments. The producer normalizes paths on its native platform and preserves native verbatim syntax.",
-              "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
-                "type": "string"
-              },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\[^\\\\/]+(?:[\\\\/][^\\\\/]+|$))"
-            }
-          }
-        }
-      ],
-      "properties": {
-        "brandColor": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "defaultPrompt": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "displayName": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "iconLarge": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AbsolutePathBuf"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "iconSmall": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AbsolutePathBuf"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "shortDescription": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "SkillMetadata": {
-      "allOf": [
-        {
-          "properties": {
-            "path": {
-              "description": "Absolute output path without ordinary dot segments. The producer normalizes paths on its native platform and preserves native verbatim syntax.",
-              "not": {
-                "anyOf": [
-                  {
-                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
-                  },
-                  {
-                    "not": {
-                      "pattern": "^\\\\\\\\\\?\\\\"
-                    },
-                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
-                  }
-                ],
-                "type": "string"
-              },
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\[^\\\\/]+(?:[\\\\/][^\\\\/]+|$))"
-            }
-          }
-        }
-      ],
-      "properties": {
-        "dependencies": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/SkillDependencies"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "description": {
-          "type": "string"
-        },
-        "enabled": {
-          "type": "boolean"
-        },
-        "interface": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/SkillInterface"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "name": {
-          "type": "string"
-        },
-        "path": {
-          "$ref": "#/definitions/AbsolutePathBuf"
-        },
-        "scope": {
-          "$ref": "#/definitions/SkillScope"
-        },
-        "shortDescription": {
-          "description": "Legacy SKILL.md short description or a local description override. For display, prefer `interface.shortDescription` from agents/openai.yaml.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "description",
-        "enabled",
-        "name",
-        "path",
-        "scope"
-      ],
-      "type": "object"
-    },
-    "SkillScope": {
-      "enum": [
-        "user",
-        "repo",
-        "system",
-        "admin"
-      ],
-      "type": "string"
-    },
-    "SkillSummary": {
-      "properties": {
-        "description": {
-          "type": "string"
-        },
-        "enabled": {
-          "type": "boolean"
-        },
-        "interface": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/SkillInterface"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "name": {
-          "type": "string"
-        },
-        "path": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AbsolutePathBuf"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "shortDescription": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "description",
-        "enabled",
-        "name"
-      ],
-      "type": "object"
-    },
-    "SkillToolDependency": {
-      "properties": {
-        "command": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "description": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "transport": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "type": {
-          "type": "string"
-        },
-        "url": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "value": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "type",
-        "value"
-      ],
-      "type": "object"
-    },
-    "SkillsChangedNotification": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Notification emitted when watched local skill files change.\n\nTreat this as an invalidation signal and re-run `skills/list` with the client's current parameters when refreshed skill metadata is needed.",
-      "title": "SkillsChangedNotification",
-      "type": "object"
-    },
-    "SkillsConfigWriteParams": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Supply exactly one non-null selector. The unused selector may be omitted or null.\nA name is trimmed and must not be blank.",
-      "else": {
-        "properties": {
-          "name": {
-            "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
-            "type": "string"
-          }
-        },
-        "required": [
-          "name"
-        ]
-      },
-      "if": {
-        "properties": {
-          "path": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "path"
-        ]
-      },
-      "properties": {
-        "enabled": {
-          "type": "boolean"
-        },
-        "name": {
-          "description": "Name-based selector. Must not be blank after trimming; omit or set to null when selecting by path.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "path": {
-          "allOf": [
-            {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/AbsolutePathBuf"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Path-based selector. Omit or set to null when selecting by name."
-            },
-            {
-              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
-            }
-          ]
-        }
-      },
-      "required": [
-        "enabled"
-      ],
-      "then": {
-        "properties": {
-          "name": {
-            "type": "null"
-          }
-        }
-      },
-      "title": "SkillsConfigWriteParams",
-      "type": "object"
-    },
-    "SkillsConfigWriteResponse": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "effectiveEnabled": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "effectiveEnabled"
-      ],
-      "title": "SkillsConfigWriteResponse",
-      "type": "object"
-    },
-    "SkillsExtraRootsSetParams": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "extraRoots": {
-          "allOf": [
-            {
-              "items": {
-                "$ref": "#/definitions/AbsolutePathBuf"
-              },
-              "type": "array"
-            },
-            {
-              "items": {
-                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
-              }
-            }
-          ]
-        }
-      },
-      "required": [
-        "extraRoots"
-      ],
-      "title": "SkillsExtraRootsSetParams",
-      "type": "object"
-    },
-    "SkillsExtraRootsSetResponse": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "title": "SkillsExtraRootsSetResponse",
-      "type": "object"
-    },
-    "SkillsListEntry": {
-      "properties": {
-        "cwd": {
-          "type": "string"
-        },
-        "errors": {
-          "items": {
-            "$ref": "#/definitions/SkillErrorInfo"
-          },
-          "type": "array"
-        },
-        "skills": {
-          "items": {
-            "$ref": "#/definitions/SkillMetadata"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "cwd",
-        "errors",
-        "skills"
-      ],
-      "type": "object"
-    },
-    "SkillsListParams": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "cwds": {
-          "description": "When empty, defaults to the current session working directory.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "forceReload": {
-          "description": "When true, bypass the skills cache and re-scan skills from disk.",
-          "type": "boolean"
-        }
-      },
-      "title": "SkillsListParams",
-      "type": "object"
-    },
-    "SkillsListResponse": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "data": {
-          "items": {
-            "$ref": "#/definitions/SkillsListEntry"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "data"
-      ],
-      "title": "SkillsListResponse",
-      "type": "object"
     },
     "SortDirection": {
       "enum": [
@@ -16971,6 +16216,10 @@
     "ThreadDeleteParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
+        "archivedOnly": {
+          "description": "Require the thread and every descendant to still be archived at deletion.",
+          "type": "boolean"
+        },
         "threadId": {
           "type": "string"
         }
@@ -17035,6 +16284,12 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "approvalsReviewer": {
+          "enum": [
+            "user",
+            null
           ]
         },
         "baseInstructions": {
@@ -17118,6 +16373,20 @@
                 "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
               }
             }
+          ]
+        },
+        "sandbox": {
+          "enum": [
+            "danger-full-access",
+            null
+          ]
+        },
+        "sandboxPolicy": {
+          "enum": [
+            {
+              "type": "dangerFullAccess"
+            },
+            null
           ]
         },
         "serviceTier": {
@@ -17448,6 +16717,13 @@
             },
             "id": {
               "type": "string"
+            },
+            "isTurnStart": {
+              "description": "True for a receipted turn start, false for a steer, absent for legacy input.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "type": {
               "enum": [
@@ -18827,6 +18103,26 @@
     "ThreadQueueAddParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
+        "additionalContext": {
+          "allOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/definitions/AdditionalContextEntry"
+              },
+              "description": "Same context limits as turn/start. Part of keyed retry identity.",
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            {
+              "maxProperties": 64,
+              "propertyNames": {
+                "maxLength": 256
+              }
+            }
+          ]
+        },
         "clientUserMessageId": {
           "description": "Stable identity within this thread. Retrying the same input returns the existing submission while its entry or bounded receipt is retained; different input conflicts. Supply an ID for retry recovery. Omission requests an unkeyed add, not a safe retry.",
           "type": [
@@ -18837,7 +18133,7 @@
         "input": {
           "allOf": [
             {
-              "description": "Must contain usable input. Text and inline local-path content share a 1,048,576-character limit. The durable queue is limited to 100 entries and 16 MiB of serialized state, including any sealed local image data.",
+              "description": "Must contain usable input. Instructions are limited to 1,048,576 characters. Local-path attachments allow up to 32 MiB total, subject to locator and transport limits. The durable queue holds at most 100 entries and 16 MiB of serialized state, including sealed local images.",
               "items": {
                 "$ref": "#/definitions/UserInput"
               },
@@ -18903,7 +18199,7 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
         "revision": {
-          "description": "Committed revision at publication; this is an invalidation, not a queue snapshot. Notifications may coalesce; refresh after reconnect or a lost acknowledgement. A replacement no-op does not advance the revision.",
+          "description": "Committed revision at publication; this is an invalidation, not a queue snapshot. Notifications may coalesce; refresh after reconnect or a lost acknowledgement. A replacement no-op does not advance the revision. An invalidation without a revision may signal changed automatic-start capabilities.",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
@@ -18942,6 +18238,13 @@
         "threadId": {
           "minLength": 1,
           "type": "string"
+        },
+        "wakeNext": {
+          "description": "For a standalone delete with expectedRevision, recheck automatic start of the newly exposed head. Omit for clear, edit, and transfer operations.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -19260,7 +18563,7 @@
               "$ref": "#/definitions/QueuedSubmission"
             }
           ],
-          "description": "The stored submission. If `omitEchoedInput` was requested and supported, `input` is empty in this acknowledgement only. Use the queue list for the authoritative input."
+          "description": "Acknowledges the replacement. With `operationId`, both the initial reply and retries omit inherited `additionalContext`. With `omitEchoedInput` supported and requested, `input` is empty in the reply only. Use the queue list for the authoritative pending submission."
         }
       },
       "required": [
@@ -19324,6 +18627,16 @@
           },
           "type": "array"
         },
+        "manualOnlySubmissionIds": {
+          "description": "Entries without a subscribed automatic starter on this server. This can change without a revision change; it does not grant start authority.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "paused": {
           "type": "boolean"
         },
@@ -19343,8 +18656,22 @@
           "minimum": 0,
           "type": "integer"
         },
+        "supportsAdditionalContext": {
+          "description": "True when add stores additionalContext for both start and guarded steer.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "supportsExpectedRevision": {
           "description": "True when update, delete, reorder, and start enforce `expectedRevision`. Do not send guarded operations to a peer that did not advertise support.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "supportsQueuedSteer": {
+          "description": "Only send turn/steer with queuedSubmissionId and expectedRevision to supporting peers.",
           "type": [
             "boolean",
             "null"
@@ -19564,6 +18891,12 @@
             }
           ]
         },
+        "approvalsReviewer": {
+          "enum": [
+            "user",
+            null
+          ]
+        },
         "baseInstructions": {
           "type": [
             "string",
@@ -19682,6 +19015,20 @@
                 "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
               }
             }
+          ]
+        },
+        "sandbox": {
+          "enum": [
+            "danger-full-access",
+            null
+          ]
+        },
+        "sandboxPolicy": {
+          "enum": [
+            {
+              "type": "dangerFullAccess"
+            },
+            null
           ]
         },
         "serviceTier": {
@@ -19809,8 +19156,22 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "description": "Deprecated: `thread/rollback`.",
       "properties": {
+        "expectedTurnId": {
+          "allOf": [
+            {
+              "description": "If supplied, the oldest instruction turn being removed must have this ID. Standalone compactions do not count; committed input and mailbox turns do.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            {
+              "minLength": 1
+            }
+          ]
+        },
         "numTurns": {
-          "description": "The number of turns to drop from the end of the thread. Must be >= 1.\n\nThis only modifies the thread's history and does not revert local file changes that have been made by the agent. Clients are responsible for reverting these changes.",
+          "description": "The number of instruction turns to drop from the end of the thread. Must be >= 1.\n\nThis only modifies the thread's history and does not revert local file changes that have been made by the agent. Clients are responsible for reverting these changes.",
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 1.0,
@@ -20093,6 +19454,12 @@
             }
           ]
         },
+        "approvalsReviewer": {
+          "enum": [
+            "user",
+            null
+          ]
+        },
         "baseInstructions": {
           "type": [
             "string",
@@ -20177,6 +19544,20 @@
                 "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
               }
             }
+          ]
+        },
+        "sandbox": {
+          "enum": [
+            "danger-full-access",
+            null
+          ]
+        },
+        "sandboxPolicy": {
+          "enum": [
+            {
+              "type": "dangerFullAccess"
+            },
+            null
           ]
         },
         "selectedCapabilityRoots": {
@@ -21892,6 +21273,12 @@
           ],
           "description": "Override the approval policy for this turn and subsequent turns."
         },
+        "approvalsReviewer": {
+          "enum": [
+            "user",
+            null
+          ]
+        },
         "clientUserMessageId": {
           "description": "Retry identity scoped to this thread. While the receipt is retained, retrying the same request returns the original turn without starting another. Reusing the ID with different contents is rejected.",
           "type": [
@@ -22090,6 +21477,20 @@
             }
           ]
         },
+        "sandbox": {
+          "enum": [
+            "danger-full-access",
+            null
+          ]
+        },
+        "sandboxPolicy": {
+          "enum": [
+            {
+              "type": "dangerFullAccess"
+            },
+            null
+          ]
+        },
         "serviceTier": {
           "description": "Override the service tier for this turn and subsequent turns.",
           "type": [
@@ -22163,6 +21564,33 @@
     },
     "TurnSteerParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
+      "anyOf": [
+        {
+          "properties": {
+            "expectedRevision": {
+              "type": "null"
+            },
+            "queuedSubmissionId": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "properties": {
+            "expectedRevision": {
+              "type": "integer"
+            },
+            "queuedSubmissionId": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "queuedSubmissionId",
+            "expectedRevision"
+          ]
+        }
+      ],
       "properties": {
         "additionalContext": {
           "allOf": [
@@ -22188,6 +21616,16 @@
           "description": "Optional retry identity scoped to this thread and `expectedTurnId`. While an acceptance receipt is retained, retrying the same steering contents returns the original turn ID without appending input again. Reusing the identity with different contents is rejected. Requests without an identity are not deduplicated.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "expectedRevision": {
+          "description": "Revision of the selected queued submission. Not valid for direct steering.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -22224,6 +21662,13 @@
                 }
               }
             }
+          ]
+        },
+        "queuedSubmissionId": {
+          "description": "Select a queued entry instead of directly steering. Requires the matching expectedRevision and a peer advertising supportsQueuedSteer. The stored input and additionalContext are authoritative. Supply the entry's clientUserMessageId (null for an unkeyed entry); success consumes the entry without a separate delete.",
+          "type": [
+            "string",
+            "null"
           ]
         },
         "responsesapiClientMetadata": {
@@ -25455,13 +24900,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "skills": {
-          "default": 0,
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        },
         "toolOutputSerializedBytes": {
           "description": "Serialized tool-result bytes in this request's full logical input, including retained results. Subset of conversation_history; not transport bytes.",
           "format": "uint64",
@@ -26691,30 +26129,6 @@
             "type"
           ],
           "title": "LocalPathUserInput",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "name": {
-              "type": "string"
-            },
-            "path": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "skill"
-              ],
-              "title": "SkillUserInputType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "name",
-            "path",
-            "type"
-          ],
-          "title": "SkillUserInput",
           "type": "object"
         },
         {

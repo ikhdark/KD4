@@ -92,7 +92,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
                     args.intents,
                 )
                 .await
-                .map_err(|error| task_store_context_error(TOOL, TOOL, error))?;
+                .map_err(|error| task::assignment_refusal(TOOL, "edit_intent_validation", error))?;
             let author = invocation
                 .step_context
                 .turn

@@ -25,10 +25,11 @@ pub(super) fn evaluate_main_module(
             .exception()
             .map(|exception| value_to_error_text(&mut tc, exception))
             .unwrap_or_else(|| super::value::UNKNOWN_EXCEPTION.to_string());
-        let illegal_return = text.lines().next() == Some("SyntaxError: Illegal return statement");
+        let hint = text.lines().next().and_then(compile_error_hint);
         text.push_str(&location.unwrap_or_default());
-        if illegal_return {
-            text.push_str("\nThis cell is an ES module. Use if/else to guard the remaining work, or return inside an awaited async function.");
+        if let Some(hint) = hint {
+            text.push('\n');
+            text.push_str(hint);
         }
         text
     })?;
@@ -60,6 +61,26 @@ pub(super) fn evaluate_main_module(
     }
 
     Ok(None)
+}
+
+fn compile_error_hint(message: &str) -> Option<&'static str> {
+    if message == "SyntaxError: Illegal return statement" {
+        return Some("This cell is an ES module. Use if/else to guard the remaining work, or return inside an awaited async function.");
+    }
+    // Explain the syntax from V8's diagnostic without rewriting or re-evaluating the cell.
+    let regex = message.strip_prefix("SyntaxError: Invalid regular expression: ")?;
+    match regex {
+        _ if regex == "missing /" || regex.contains(r"\\[") => Some(
+            r"Check the closing / and any open character class. In a regex literal, \[ matches [; \\[ can open a class that hides the closing /.",
+        ),
+        _ if regex.contains(r"\\(") || regex.contains(r"\\)") => Some(
+            r"In a regex literal, \( and \) match parentheses. Outside a class, \\( matches a backslash and opens a group.",
+        ),
+        _ if regex.ends_with("(/: Unterminated group") => Some(
+            r"Check the / after the opening parenthesis. An unescaped / ends a regex literal; use \/\/ to match //.",
+        ),
+        _ => None,
+    }
 }
 
 /// `exec_main.mjs:line:column` plus a bounded excerpt of the line with a caret.
@@ -157,7 +178,7 @@ pub(super) fn resolve_tool_response(
                 // completed evidence on the same canonical Error.results path
                 // used by graph recovery, without reporting timely success.
                 let results = serde_json::json!({"completed": {
-                    "status": "rejected", "value": result,
+                    "status": super::receipt_status::BatchStatus::Rejected, "value": result,
                     "reason": "completed after the nested deadline", "retry_safe": false
                 }});
                 let results = json_to_v8(&mut tc, &results)

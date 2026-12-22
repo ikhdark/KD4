@@ -6,7 +6,6 @@ use std::sync::Weak;
 use arc_swap::ArcSwap;
 use codex_exec_server::EnvironmentManager;
 use codex_exec_server::ExecServerError;
-use codex_exec_server::ExecutorFileSystem;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -196,14 +195,15 @@ impl ThreadEnvironments {
         &self,
         timing: Arc<crate::startup_timing::StartupTimingState>,
     ) -> TurnEnvironmentSnapshot {
+        use crate::startup_timing::ExecutorStatus;
         let _guard = timing.begin_phase(crate::startup_timing::StartupPhase::ExecutorReadiness);
-        timing.record_executor_status("pending");
+        timing.record_executor_status(ExecutorStatus::Pending);
         let snapshot = self.snapshot().await;
         timing.record_executor_status(match snapshot.workspace.as_ref() {
-            Some(SnapshotWorkspace::Starting(workspace)) if workspace.has_failed() => "failed",
-            Some(SnapshotWorkspace::Starting(_)) => "deferred",
-            Some(SnapshotWorkspace::Ready(_)) => "ready",
-            None => "not_started",
+            Some(SnapshotWorkspace::Starting(workspace)) if workspace.has_failed() => ExecutorStatus::Failed,
+            Some(SnapshotWorkspace::Starting(_)) => ExecutorStatus::Deferred,
+            Some(SnapshotWorkspace::Ready(_)) => ExecutorStatus::Ready,
+            None => ExecutorStatus::NotStarted,
         });
         snapshot
     }
@@ -280,10 +280,5 @@ impl TurnEnvironmentSnapshot {
                 Some(&workspace.cwd)
             }
         }
-    }
-
-    pub(crate) fn primary_host_path_filesystem(&self) -> Option<Arc<dyn ExecutorFileSystem>> {
-        self.primary()
-            .map(|workspace| workspace.environment.get_filesystem())
     }
 }

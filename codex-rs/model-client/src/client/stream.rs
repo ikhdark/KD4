@@ -8,6 +8,7 @@ use codex_otel::current_span_w3c_trace_context;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
+use codex_protocol::models::CLIENT_TOOL_EXECUTION;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
@@ -267,7 +268,7 @@ impl ModelClientSession {
         fn local(tool: &serde_json::Value) -> bool {
             match tool["type"].as_str() {
                 Some("function" | "custom") => true,
-                Some("tool_search") => tool["execution"] == "client",
+                Some("tool_search") => tool["execution"] == CLIENT_TOOL_EXECUTION,
                 Some("namespace") => tool["tools"].as_array()
                     .is_some_and(|members| members.iter().all(local)),
                 _ => false,
@@ -276,7 +277,7 @@ impl ModelClientSession {
         self.effective_input.as_ref().is_some_and(|input| input.iter().all(|item| match item {
             ResponseItem::AdditionalTools { tools, .. } => tools.iter().all(local),
             ResponseItem::ToolSearchOutput { tools, execution, .. } =>
-                execution == "client" && tools.iter().all(local),
+                execution == CLIENT_TOOL_EXECUTION && tools.iter().all(local),
             _ => true,
         }))
     }

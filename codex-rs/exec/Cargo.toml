@@ -25,7 +25,6 @@ codex-app-server-protocol = { workspace = true }
 codex-cloud-config = { workspace = true }
 codex-config = { workspace = true }
 codex-core = { workspace = true }
-codex-feedback = { workspace = true }
 codex-file-system = { workspace = true }
 codex-git-utils = { workspace = true }
 codex-login = { workspace = true }

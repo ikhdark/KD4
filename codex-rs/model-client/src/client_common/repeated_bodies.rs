@@ -158,6 +158,11 @@ pub(super) fn deduplicate(source: &[ResponseItem]) -> BTreeMap<usize, Arc<Respon
                 FunctionCallOutputBody::ContentItems(items) => items.len() == 1 && texts.len() == 1,
             };
         for (content_index, text) in texts {
+            // Keep producer loss notices visible even on exact repeats. A source
+            // listing that merely quotes one can still fold its numbered gutters.
+            if exec_layout::preserve_loss_notice(text) {
+                continue;
+            }
             let location = json!({"call_id":call_id,"content_index":content_index});
             let Some(replacement) = is_exec_evidence
                 .then(|| included.project_packed_evidence(text, &location))
@@ -407,7 +412,14 @@ impl<'a> IncludedContent<'a> {
         // references must not form chains to content that was removed above.
         // Ordinary exec and completed wait results often use content items,
         // not a single text body. Both can carry a literal earlier excerpt.
-        if is_code_mode_result && let Some(excerpt) = self.project_exec_excerpt(text) {
+        // An excerpt hides every field in this output. Keep structured
+        // sources and requirements literal, and don't orphan a new field
+        // owner by turning its only display into a reference to another call.
+        if is_code_mode_result
+            && self.new_field_owners.is_empty()
+            && let Some(excerpt) = self.project_exec_excerpt(text)
+            && !exec_layout::protected(text)
+        {
             return Some(excerpt);
         }
         if let Some(id) = layout_call
@@ -423,8 +435,7 @@ impl<'a> IncludedContent<'a> {
             }
             // Reuse the visible, self-contained representation on exact
             // repeats, never the hidden original or an indirect reference.
-            if !display.starts_with("Layout 8\n")
-                && !display.starts_with("Layout 9\n")
+            if !matches!(display.lines().next(), Some("Layout 8" | "Layout 9" | "Layout 10"))
                 && let Some(repeated) = self.repeated_display_reference(&display, location)
                 && saves_tokens(&display, &repeated)
             {

@@ -244,11 +244,15 @@ impl<DB: Database> PoolInner<DB> {
         let idle = self.idle_conns.pop()?;
         // Increment takes place before the queue push (see release_idle). Keep the
         // defensive saturation and bounded maintenance scan from the earlier fix.
-        let _ = self
-            .num_idle
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                Some(n.saturating_sub(1))
-            });
+        let mut count = self.num_idle.load(Ordering::Acquire);
+        loop {
+            match self.num_idle.compare_exchange_weak(
+                count, count.saturating_sub(1), Ordering::AcqRel, Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => count = observed,
+            }
+        }
         Some(idle)
     }
 
@@ -284,15 +288,18 @@ impl<DB: Database> PoolInner<DB> {
     }
 
     fn try_increment_size(self: &Arc<Self>, limit: u32) -> Option<DecrementSizeGuard<DB>> {
-        self.size
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |size| {
-                if self.is_closed() {
-                    return None;
-                }
-
-                size.checked_add(1).filter(|size| *size <= limit)
-            })
-            .ok()?;
+        let mut size = self.size.load(Ordering::Acquire);
+        loop {
+            if self.is_closed() || size >= limit {
+                return None;
+            }
+            match self.size.compare_exchange_weak(
+                size, size + 1, Ordering::AcqRel, Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => size = observed,
+            }
+        }
 
         Some(DecrementSizeGuard::new_permit(Arc::clone(self)))
     }

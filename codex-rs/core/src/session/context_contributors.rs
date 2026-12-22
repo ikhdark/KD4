@@ -59,11 +59,30 @@ pub(super) fn digest_context_fragments(items: &[ResponseItem]) -> Vec<ContextFra
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ContributionScope {
+    Thread,
+    Turn,
+}
+
+impl ContributionScope {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Thread => "thread",
+            Self::Turn => "turn",
+        }
+    }
+}
+
 #[expect(
     clippy::expect_used,
     reason = "context source identities must fit usize; overflow must fail rather than alias a different contributor"
 )]
-pub(super) fn context_contribution_index(producer: usize, fragment: usize, thread: bool) -> usize {
+pub(super) fn context_contribution_index(
+    producer: usize,
+    fragment: usize,
+    scope: ContributionScope,
+) -> usize {
     // Cantor pairing is injective; source identity cannot shift when another
     // contributor times out or an earlier fragment fails admission.
     let sum = producer
@@ -75,7 +94,7 @@ pub(super) fn context_contribution_index(producer: usize, fragment: usize, threa
         / 2
         + fragment;
     pair.checked_mul(2)
-        .and_then(|value| value.checked_add(usize::from(thread)))
+        .and_then(|value| value.checked_add(usize::from(scope == ContributionScope::Thread)))
         .expect("context source identity fits usize")
 }
 
@@ -185,9 +204,9 @@ impl Session {
     ) -> Vec<Option<Vec<PromptFragment>>> {
         // Poll contributors concurrently, but yield their fragments in registration order.
         let scope = if turn_context.is_some() {
-            "turn"
+            ContributionScope::Turn
         } else {
-            "thread"
+            ContributionScope::Thread
         };
         let mut pending = FuturesOrdered::new();
         let deadline = tokio::time::Instant::now() + EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT;
@@ -230,7 +249,7 @@ impl Session {
                     Err(_) => {
                         warn!(target: "codex_core::session",
                             contributor_index,
-                            scope,
+                            scope = scope.as_str(),
                             timeout = ?EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT,
                             "extension context contributor timed out; omitting its fragments"
                         );

@@ -1,6 +1,0 @@
-interface:
-  display_name: "OpenAI Docs"
-  short_description: "Official docs, Codex guidance, and model upgrades"
-  icon_small: "./assets/openai-small.svg"
-  icon_large: "./assets/openai.png"
-  default_prompt: "Use $openai-docs for official documentation, Codex guidance, model selection, and model or prompt upgrades."

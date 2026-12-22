@@ -170,7 +170,17 @@ impl FunctionToolOutput {
         self
     }
 
-    pub fn into_text(self) -> String {
+    // A live yield counts toward logging success, not model success.
+    // Keep the producer's optional flag when there is no typed outcome.
+    fn model_success(&self) -> Option<bool> {
+        if self.outcome.is_some() || self.skip_disposition.is_some() {
+            Some(self.outcome_for_logging() == ToolOutputOutcome::Success)
+        } else {
+            self.success
+        }
+    }
+
+    fn display_text(&self) -> String {
         function_call_output_content_items_to_text(&self.body).unwrap_or_default()
     }
 }
@@ -197,18 +207,17 @@ impl ToolOutput for FunctionToolOutput {
             ToolOutputOutcome::Skipped
         } else if let Some(outcome) = self.outcome {
             outcome
-        } else if self.success.unwrap_or(false) {
-            ToolOutputOutcome::Success
         } else {
-            ToolOutputOutcome::Failure
+            ToolOutputOutcome::from_success(self.success.unwrap_or(false))
         }
     }
 
     fn outcome_context(&self) -> ToolOutputOutcomeContext {
-        if self.outcome_for_logging() == ToolOutputOutcome::Skipped {
+        let outcome = self.outcome_for_logging();
+        if outcome == ToolOutputOutcome::Skipped {
             ToolOutputOutcomeContext::skipped(self.skip_disposition)
         } else {
-            ToolOutputOutcomeContext::new(self.outcome_for_logging())
+            ToolOutputOutcomeContext::new(outcome)
         }
     }
 
@@ -227,12 +236,7 @@ impl ToolOutput for FunctionToolOutput {
     }
 
     fn projection_metadata(&self) -> Option<ToolOutputProjectionMetadata> {
-
-        let model_success = if self.outcome.is_some() || self.skip_disposition.is_some() {
-            Some(self.outcome_for_logging() == ToolOutputOutcome::Success)
-        } else {
-            self.success
-        };
+        let model_success = self.model_success();
         Some(ToolOutputProjectionMetadata {
             outcome: self.outcome_for_logging(),
             diagnostic_class: ToolOutputDiagnosticClass::Normal,
@@ -290,11 +294,6 @@ impl ToolOutput for FunctionToolOutput {
     }
 
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        let success = if self.outcome.is_some() || self.skip_disposition.is_some() {
-            Some(self.outcome_for_logging() == ToolOutputOutcome::Success)
-        } else {
-            self.success
-        };
         let body = if !self.essential_inline.is_empty()
             && self
                 .body
@@ -302,12 +301,12 @@ impl ToolOutput for FunctionToolOutput {
                 .all(|item| matches!(item, FunctionCallOutputContentItem::InputText { .. }))
         {
             vec![FunctionCallOutputContentItem::InputText {
-                text: function_call_output_content_items_to_text(&self.body).unwrap_or_default(),
+                text: self.display_text(),
             }]
         } else {
             self.body.clone()
         };
-        function_tool_response(call_id, payload, body, success)
+        function_tool_response(call_id, payload, body, self.model_success())
     }
 
     fn post_tool_use_response(&self, _call_id: &str, _payload: &ToolPayload) -> Option<JsonValue> {

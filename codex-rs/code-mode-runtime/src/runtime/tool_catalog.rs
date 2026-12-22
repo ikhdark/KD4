@@ -24,6 +24,16 @@ pub(crate) struct EnabledToolCatalog {
     input_bytes: usize,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ResolutionStatus {
+    Ambiguous,
+    NotFound,
+    InvalidName,
+    OperationUnavailable,
+    ContractChanged,
+}
+
 enum ScriptToolResolution<'a> {
     Resolved(usize),
     Ambiguous { name: &'a str, registered: bool },
@@ -195,6 +205,16 @@ impl EnabledToolCatalog {
             return Err("native groups require { operation, arguments }".into());
         };
         let Some(JsonValue::String(operation)) = fields.get("operation") else {
+            if let Some(tool) = fields.get("tool").and_then(JsonValue::as_str)
+                && self.native_index(tool) == Some(index)
+                && let Some(group) = fields.get("arguments")
+                && group["operation"].as_str().is_some_and(|op| operations.contains_key(op))
+                && group["arguments"].is_object()
+            {
+                return Err("This call was not dispatched: received a whole tool handle. \
+                    Pass the original continuation.arguments ({ operation, arguments }) instead. \
+                    Poll options belong inside continuation.arguments.arguments.".into());
+            }
             return Err("native group operation must be a string".into());
         };
         let Some(arguments @ JsonValue::Object(_)) = fields.get("arguments") else {
@@ -454,14 +474,14 @@ impl EnabledToolCatalog {
                                 && tool.tool_name.name == local_name
                         })
                 }).collect();
-                ("ambiguous", matches)
+                (ResolutionStatus::Ambiguous, matches)
             }
-            Some(ScriptToolResolution::Missing(name)) => ("not_found", self.tools.iter()
+            Some(ScriptToolResolution::Missing(name)) => (ResolutionStatus::NotFound, self.tools.iter()
                 .filter(|tool| !name.is_empty() && tool.global_name.contains(name)).collect()),
             // An error rendering a property call can refer to an enabled
             // name that is callable through resolve_tool instead.
-            Some(ScriptToolResolution::Resolved(index)) => ("not_found", vec![&self.tools[index]]),
-            None => ("invalid_name", Vec::new()),
+            Some(ScriptToolResolution::Resolved(index)) => (ResolutionStatus::NotFound, vec![&self.tools[index]]),
+            None => (ResolutionStatus::InvalidName, Vec::new()),
         };
         let total = candidates.len();
         let mut bytes = 0;
@@ -481,7 +501,11 @@ impl EnabledToolCatalog {
             "status": status,
             "omitted_candidate_count": total.saturating_sub(candidates.len()),
             "candidates": candidates,
-            "recovery": "Resolve an exact canonical candidate with resolve_tool(name); otherwise use tool_search for capability discovery. No tool was invoked."
+            "recovery": if self.native_index("tool_search").is_some() {
+                "Resolve an exact candidate with resolve_tool(name); check ALL_TOOL_NAMES or use tool_search for discovery. No tool was invoked."
+            } else {
+                "Check ALL_TOOL_NAMES and resolve an exact candidate with resolve_tool(name). No tool was invoked."
+            }
         })
     }
 }

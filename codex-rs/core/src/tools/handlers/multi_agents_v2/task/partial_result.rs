@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::agent::control::completion::Acceptance;
 use codex_agent_task_store::AgentPartialResult;
 use codex_agent_task_store::PartialResultDraft;
 
@@ -127,10 +128,13 @@ async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Functi
         .collect::<Vec<_>>();
     let output = codex_tools::JsonToolOutput::new(json!({
         "reports":reports, "groups":groups, "verification_candidates":verification_candidates,
-        "acceptance":"not_evaluated", "discards_reports":false,
+        "acceptance":Acceptance::NotEvaluated, "discards_reports":false,
         "count_semantics":"sum of original reported counts, not unique physical defects",
     }));
-    crate::tools::context::ensure_exact_model_delivery(&output, &invocation)?;
+    // Retention is not acquisition. Leave wakes pending for reports that do not fit.
+    if !reports_fit(&output, &invocation).await {
+        return crate::tools::context::deliver_exact_or_retain(output, &invocation).await;
+    }
     // A large nested group can be returned as a recovery pointer instead
     // of the reports. Leave those wakes deliverable rather than acknowledging
     // an acquisition that did not include the report bodies.
@@ -140,7 +144,7 @@ async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Functi
     ) || serde_json::to_vec(output.value()).is_ok_and(|encoded| {
         encoded.len() <= codex_code_mode::host::MAX_FRAME_BYTES / 2 - 1024 * 1024
     });
-    if reports_inline && reports_fit(&output, &invocation).await && let Some(root) = coordinator.root_session_id() {
+    if reports_inline && let Some(root) = coordinator.root_session_id() {
         record_result_consumption(&invocation, &store, &root, &reports).await;
     }
     Ok(boxed_tool_output(output))
@@ -284,7 +288,7 @@ fn reconstruct_statuses(
 #[derive(Serialize)]
 struct PartialResultOutput {
     partial_result: Option<AgentPartialResult>,
-    acceptance: &'static str,
+    acceptance: Acceptance,
     completes_assignment: bool,
     retrieval: JsonValue,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -332,7 +336,7 @@ fn output(
     });
     PartialResultOutput {
         partial_result: result,
-        acceptance: "not_evaluated",
+        acceptance: Acceptance::NotEvaluated,
         completes_assignment: false,
         retrieval,
         reconstructed_statuses: None,

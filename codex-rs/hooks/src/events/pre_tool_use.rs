@@ -209,7 +209,7 @@ fn command_input_json(request: PreToolUseRequest) -> Result<String, serde_json::
         agent_type: subagent.agent_type,
         transcript_path: crate::schema::NullableString::from_path(request.transcript_path),
         cwd: common::command_input_cwd(request.cwd.as_path(), request.tool_cwd.as_ref()),
-        hook_event_name: "PreToolUse".to_string(),
+        hook_event_name: HookEventName::PreToolUse.into(),
         model: request.model,
         permission_mode: request.permission_mode,
         tool_name: request.tool_name,
@@ -251,11 +251,8 @@ fn parse_completed(
                         status = HookRunStatus::Blocked;
                         should_block = true;
                         if let Some(reason) = parsed.block_reason {
-                            block_reason = Some(reason.clone());
-                            entries.push(HookOutputEntry {
-                                kind: HookOutputEntryKind::Feedback,
-                                text: reason,
-                            });
+                            common::append_feedback(&mut entries, &reason);
+                            block_reason = Some(reason);
                         } else {
                             block_reason = Some(invalid_reason.clone());
                         }
@@ -277,11 +274,8 @@ fn parse_completed(
                     if let Some(reason) = parsed.block_reason {
                         status = HookRunStatus::Blocked;
                         should_block = true;
-                        block_reason = Some(reason.clone());
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Feedback,
-                            text: reason,
-                        });
+                        common::append_feedback(&mut entries, &reason);
+                        block_reason = Some(reason);
                     }
                     if !should_block {
                         updated_input = parsed.updated_input;
@@ -296,24 +290,13 @@ fn parse_completed(
         Ok(DecisionOutput::Block(reason)) => {
             status = HookRunStatus::Blocked;
             should_block = true;
-            if let Some(reason) = reason {
-                block_reason = Some(reason.clone());
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Feedback,
-                    text: reason,
-                });
-            } else {
-                block_reason = Some(
-                    "PreToolUse hook blocked execution without providing a reason".to_string(),
-                );
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: common::missing_block_feedback(
-                        HookEventName::PreToolUse,
-                        "a blocking reason",
-                    ),
-                });
-            }
+            block_reason = Some(common::record_exit_block(
+                &mut entries,
+                handler.event_name,
+                reason,
+                "a blocking reason",
+                Some("PreToolUse hook blocked execution without providing a reason"),
+            ));
         }
     }
 

@@ -18,7 +18,6 @@ fn list_available_plugins_to_install_output_schema() -> serde_json::Value {
                         "id": { "type": "string" },
                         "name": { "type": "string" },
                         "description": { "type": ["string", "null"] },
-                        "has_skills": { "type": "boolean" },
                         "mcp_server_names": {
                             "type": "array",
                             "items": { "type": "string" }
@@ -28,7 +27,6 @@ fn list_available_plugins_to_install_output_schema() -> serde_json::Value {
                         "id",
                         "name",
                         "description",
-                        "has_skills",
                         "mcp_server_names"
                     ],
                     "additionalProperties": false

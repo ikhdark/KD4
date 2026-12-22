@@ -223,7 +223,15 @@ impl RolloutWriterState {
             )
         });
         let clock = || detail.as_ref().map(|_| Instant::now());
-        let mut phase = "flush";
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "snake_case")]
+        enum SyncPhase {
+            Flush,
+            PayloadSync,
+            IndexSync,
+            NamespaceSync,
+        }
+        let mut phase = SyncPhase::Flush;
         let mut flush_ns = None;
         let mut payload_ns = None;
         let mut data_ns = None;
@@ -236,19 +244,19 @@ impl RolloutWriterState {
             flush_ns = start.map(|start| start.elapsed().as_nanos());
             flush?;
 
-            phase = "payload_sync";
+            phase = SyncPhase::PayloadSync;
             let start = clock();
             let sync = crate::payload_artifact::sync_payload_artifacts(&self.rollout_path).await;
             payload_ns = start.map(|start| start.elapsed().as_nanos());
             payloads = Some(sync?);
             if let Some(writer) = self.writer.as_mut() {
-                phase = "index_sync";
+                phase = SyncPhase::IndexSync;
                 let start = clock();
                 let sync = writer.sync_data_unless_covered().await;
                 data_ns = start.map(|start| start.elapsed().as_nanos());
                 data = Some(sync?);
                 if self.namespace_sync_pending {
-                    phase = "namespace_sync";
+                    phase = SyncPhase::NamespaceSync;
                     let path = self.rollout_path.clone();
                     let start = clock();
                     let sync = tokio::task::spawn_blocking(move || sync_rollout_namespace(&path)).await;
@@ -574,6 +582,37 @@ impl RolloutWriterState {
     }
 }
 
+pub(super) enum WriterExit<'a> {
+    Shutdown,
+    Discard,
+    MaintenanceCommit,
+    ChannelDrained,
+    Error(&'a IoError),
+}
+
+impl WriterExit<'_> {
+    // A shutdown acknowledgement can immediately trigger process-wide journal
+    // drain. Enqueue the disposition before publishing any terminal signal.
+    pub(super) fn finish(self, lifecycle: &mut Option<codex_protocol::timing::observations::Span>) {
+        let Some(span) = lifecycle.take() else {
+            return;
+        };
+        let reason = match self {
+            Self::Shutdown => "shutdown",
+            Self::Discard => "discard",
+            Self::MaintenanceCommit => "maintenance_commit",
+            Self::ChannelDrained => "channel_drained",
+            Self::Error(error) => {
+                span.finish("error", serde_json::json!({
+                    "error_kind": format!("{:?}", error.kind()),
+                }));
+                return;
+            }
+        };
+        span.finish(reason, serde_json::Value::Null);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn rollout_writer(
     writer: Option<JsonlWriter>,
@@ -587,12 +626,7 @@ pub(super) async fn rollout_writer(
     tool_manifests: crate::ToolManifestDictionary,
     writer_task: Arc<RolloutWriterTask>,
     lifecycle: &mut Option<codex_protocol::timing::observations::Span>,
-) -> Result<&'static str, Arc<IoError>> {
-    // A shutdown acknowledgement can immediately trigger process-wide journal
-    // drain. Enqueue the disposition before publishing any terminal signal.
-    let mut finish = |reason: &'static str, facts| {
-        if let Some(span) = lifecycle.take() { span.finish(reason, facts); }
-    };
+) -> Result<(), Arc<IoError>> {
     let mut state = RolloutWriterState::new(
         writer,
         deferred_log_file_info,
@@ -644,11 +678,11 @@ pub(super) async fn rollout_writer(
             RolloutCmd::Shutdown { ack } => match state.shutdown().await {
                 Ok(()) => {
                     drop(state);
-                    finish("shutdown", serde_json::Value::Null);
+                    WriterExit::Shutdown.finish(lifecycle);
                     writer_task.finish_shutdown(true);
                     writer_task.shutdown_confirmed.store(true, Ordering::Release);
                     let _ = ack.send(Ok(()));
-                    return Ok("shutdown");
+                    return Ok(());
                 }
                 Err(err) => {
                     writer_task.finish_shutdown(false);
@@ -659,10 +693,10 @@ pub(super) async fn rollout_writer(
                 // Release pending payload permits and the file before acknowledging.
                 // In particular, do not fall through to the channel-close drain.
                 drop(state);
-                finish("discard", serde_json::Value::Null);
+                WriterExit::Discard.finish(lifecycle);
                 writer_task.finish_shutdown(true);
                 let _ = ack.send(());
-                return Ok("discard");
+                return Ok(());
             }
             RolloutCmd::Maintenance {
                 ack,
@@ -674,7 +708,7 @@ pub(super) async fn rollout_writer(
                 if !preserve_bytes && materialized && let Err(error) = state.flush().await {
                     if state.retry_blocked_error.is_some() {
                         let error = Arc::new(error);
-                        finish("error", serde_json::json!({"error_kind": format!("{:?}", error.kind())}));
+                        WriterExit::Error(&error).finish(lifecycle);
                         writer_task.mark_failed(Arc::clone(&error));
                         let _ = ack.send(Err(share_io_error(&error)));
                         return Err(error);
@@ -689,9 +723,9 @@ pub(super) async fn rollout_writer(
                 match decision.await.unwrap_or(MaintenanceDecision::Resume) {
                     MaintenanceDecision::Commit => {
                         drop(state);
-                        finish("maintenance_commit", serde_json::Value::Null);
+                        WriterExit::MaintenanceCommit.finish(lifecycle);
                         writer_task.finish_shutdown(true);
-                        return Ok("maintenance_commit");
+                        return Ok(());
                     }
                     MaintenanceDecision::RestoreFailed(error) => return Err(error),
                     MaintenanceDecision::Resume if materialized => {
@@ -734,7 +768,7 @@ pub(super) async fn rollout_writer(
             )));
             error!(target: super::LOG_TARGET, pending_records, path = %state.rollout_path.display(), "rollout writer stopped with unconfirmed buffered records");
             // Batching may already have removed a pending barrier from rx.
-            finish("error", serde_json::json!({"error_kind": format!("{:?}", err.kind())}));
+            WriterExit::Error(&err).finish(lifecycle);
             writer_task.mark_failed(Arc::clone(&err));
             return Err(err);
         }
@@ -743,8 +777,8 @@ pub(super) async fn rollout_writer(
     // Closing the last sender still must finish writes for accepted records.
     state.shutdown().await?;
     drop(state);
-    finish("channel_drained", serde_json::Value::Null);
+    WriterExit::ChannelDrained.finish(lifecycle);
     writer_task.finish_shutdown(true);
     writer_task.shutdown_confirmed.store(true, Ordering::Release);
-    Ok("channel_drained")
+    Ok(())
 }

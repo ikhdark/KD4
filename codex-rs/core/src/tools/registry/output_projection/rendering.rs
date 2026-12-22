@@ -4,6 +4,7 @@ use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseInputItem;
 use codex_tools::CanonicalByteRange;
+use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputProjectionFragment;
 use codex_tools::ToolProjectionInclusion;
 use codex_tools::ToolProjectionSection;
@@ -11,6 +12,7 @@ use codex_tools::ToolProjectionV1;
 use codex_utils_output_truncation::approx_token_count;
 use serde_json::Value;
 
+use super::ProjectionRecoveryScope;
 use super::fragments::select_typed_projection_fragments;
 use super::recovery::mark_delivered_recovery_sections;
 
@@ -225,7 +227,7 @@ pub(super) fn serialize_projection_fragments(
                 };
             }
             if let Some(facts) = envelope.result.get_mut("selection") {
-                facts["mode"] = selection.mode.into();
+                facts["mode"] = serde_json::json!(selection.mode);
                 facts["available_fragments"] = selection.available_fragments.into();
                 facts["selected_fragments"] = selection.selected_fragments.into();
                 facts["exact_duplicates_removed"] = selection.exact_duplicates_removed.into();
@@ -259,12 +261,7 @@ pub(super) fn serialize_projection_fragments(
                 }
             }
         }
-        envelope.omitted_sections = envelope
-            .sections
-            .iter()
-            .filter(|section| section.inclusion == ToolProjectionInclusion::Omitted)
-            .map(|section| section.id.clone())
-            .collect();
+        super::refresh_omitted_sections(&mut envelope);
         // Fitting changes spillable selection, not the authenticated
         // recovery rows in preserved_content. Keep both inclusion sources.
         mark_delivered_recovery_sections(&mut envelope, delivered_recovery);
@@ -353,9 +350,9 @@ pub(super) fn render_projection_with_exact_metrics(envelope: &mut ToolProjection
     fields.retain(|_, value| !value.is_null());
     let outcome_visible = fields.get("outcome").and_then(Value::as_str)
         == Some(envelope.outcome.as_str())
-        || (envelope.outcome == "success"
+        || (envelope.outcome == ToolOutputOutcome::Success.projection_label()
             && fields.get("exit_code").and_then(Value::as_i64) == Some(0))
-        || (envelope.outcome == "failure"
+        || (envelope.outcome == ToolOutputOutcome::Failure.projection_label()
             && fields
                 .get("exit_code")
                 .and_then(Value::as_i64)
@@ -388,11 +385,11 @@ pub(super) fn render_projection_with_exact_metrics(envelope: &mut ToolProjection
             let mut selectors = recovery_byte_selectors(&envelope.sections, envelope.canonical_bytes);
             let scope = if selectors.is_empty() || selectors.len() > 64 {
                 selectors = vec![serde_json::json!({"kind":"bytes", "start":0, "end":envelope.canonical_bytes})];
-                "canonical_result"
+                ProjectionRecoveryScope::CanonicalResult
             } else {
-                "omitted_sections"
+                ProjectionRecoveryScope::OmittedSections
             };
-            fields.insert("recovery_scope".into(), scope.into());
+            fields.insert("recovery_scope".into(), serde_json::json!(scope));
             fields.insert("recovery".into(), serde_json::json!({
                 "tool":"read_tool_output", "arguments": {
                     "artifact_id":artifact_id, "selectors":selectors

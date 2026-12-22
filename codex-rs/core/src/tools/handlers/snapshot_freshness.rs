@@ -13,10 +13,12 @@ use serde_json::json;
 
 use crate::FunctionCallError;
 use crate::context_manager::ContextManager;
+use crate::tool_history::EvidenceAttribution;
 use crate::tool_history::ReadStatusQuery;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
+use crate::tools::handlers::checksum_file::ChecksumFailureReason;
 use crate::tools::handlers::checksum_file::FileChecksum;
 use crate::tools::handlers::checksum_file::checksum_source;
 use crate::tools::handlers::checksum_file::is_sha256_hex;
@@ -41,8 +43,33 @@ struct CheckInput {
     snapshot_id: Option<String>,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FreshnessStatus {
+    Matches,
+    Changed,
+    Unknown,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Uncertainty {
+    UnsupportedSource,
+    SnapshotUnavailable,
+    RepresentationUnavailable,
+    SourceAttributionUnknown,
+    #[serde(untagged)]
+    Checksum(ChecksumFailureReason),
+}
+
+impl From<ChecksumFailureReason> for Uncertainty {
+    fn from(reason: ChecksumFailureReason) -> Self {
+        Self::Checksum(reason)
+    }
+}
+
 struct Observation {
-    checksum: Result<FileChecksum, &'static str>,
+    checksum: Result<FileChecksum, ChecksumFailureReason>,
     check_started_at: String,
     observed_at: String,
 }
@@ -116,7 +143,7 @@ impl ToolExecutor<ToolInvocation> for CheckSnapshotFreshnessHandler {
                 "path":{"type":"string"}, "environment_id":{"type":"string"},
                 "canonical_uri":{"type":"string"},
                 "snapshot_id":{"type":"string"}, "source_sha256":{"type":"string"},
-                "status":{"type":"string","enum":["matches","changed","unknown"]},
+                "status":{"type":"string","enum":[FreshnessStatus::Matches, FreshnessStatus::Changed, FreshnessStatus::Unknown]},
                 "reason":{"type":"string"}, "input_index":{"type":"integer","minimum":0},
                 "checked_sha256":{"type":"string"}, "bytes_hashed":{"type":"integer","minimum":0},
                 "source_identity":{"type":"string"},
@@ -184,7 +211,7 @@ impl ToolExecutor<ToolInvocation> for CheckSnapshotFreshnessHandler {
                 checks.push(match parsed {
                     Ok(args) => resolve(invocation, args, &mut recorded).await,
                     Err(reason) if batch => Check::Settled(json!({
-                        "path":input["path"].as_str().unwrap_or(""), "status":"unknown", "reason":reason,
+                        "path":input["path"].as_str().unwrap_or(""), "status":FreshnessStatus::Unknown, "reason":reason,
                         "check_started_at":chrono::Utc::now().to_rfc3339(),
                         "observed_at":chrono::Utc::now().to_rfc3339(),
                     })),
@@ -277,7 +304,7 @@ async fn shared_history<'a>(
 
 fn unknown(
     mut value: serde_json::Value,
-    reason: &'static str,
+    reason: Uncertainty,
     started: chrono::DateTime<chrono::Utc>,
 ) -> serde_json::Value {
     value["reason"] = json!(reason);
@@ -296,7 +323,7 @@ async fn resolve(
 ) -> Check {
     let started = chrono::Utc::now();
     let mut value = json!({
-        "path":args.path, "status":"unknown", "reason":"source_unavailable",
+        "path":args.path, "status":FreshnessStatus::Unknown, "reason":ChecksumFailureReason::SourceUnavailable,
     });
     if let Some(id) = &args.snapshot_id {
         value["snapshot_id"] = json!(id);
@@ -305,9 +332,9 @@ async fn resolve(
         value["source_sha256"] = json!(hash);
     }
     let result = if invocation.cancellation_token.is_cancelled() {
-        Err("cancelled")
+        Err(ChecksumFailureReason::Cancelled.into())
     } else if super::read_file::is_host_locator(&args.path) || args.path.starts_with("git:") {
-        Err("unsupported_source")
+        Err(Uncertainty::UnsupportedSource)
     } else {
         expected_identity(invocation, &args, &mut value, recorded).await
     };
@@ -329,19 +356,19 @@ async fn expected_identity(
     args: &CheckInput,
     value: &mut serde_json::Value,
     recorded: &mut Option<ContextManager>,
-) -> Result<((String, String), [PathBuf; 1], String), &'static str> {
+) -> Result<((String, String), [PathBuf; 1], String), Uncertainty> {
     let environment = wait_for_tool_environment(
         &invocation.step_context.environments,
         &invocation.cancellation_token,
     )
     .await
-    .map_err(|_| "environment_unavailable")?
-    .ok_or("environment_unavailable")?;
+    .map_err(|_| ChecksumFailureReason::EnvironmentUnavailable)?
+    .ok_or(ChecksumFailureReason::EnvironmentUnavailable)?;
     value["environment_id"] = json!(environment.environment_id);
     let path = environment
         .cwd()
         .join(&args.path)
-        .map_err(|_| "source_unavailable")?;
+        .map_err(|_| ChecksumFailureReason::SourceUnavailable)?;
     value["canonical_uri"] = json!(path.to_string());
     let paths = [PathBuf::from(path.inferred_native_path_string())];
     let expected = if let Some(id) = &args.snapshot_id {
@@ -360,22 +387,22 @@ async fn expected_identity(
             .as_array()
             .filter(|snapshots| snapshots.len() == 1)
             .and_then(|snapshots| snapshots.first())
-            .ok_or("snapshot_unavailable")?;
-        if snapshot["source_attribution"] != "recorded"
+            .ok_or(Uncertainty::SnapshotUnavailable)?;
+        if snapshot["source_attribution"] != EvidenceAttribution::Recorded.as_str()
             || snapshot["environment_id"] != environment.environment_id
             || snapshot["canonical_uri"] != path.to_string()
         {
-            return Err("source_attribution_unknown");
+            return Err(Uncertainty::SourceAttributionUnknown);
         }
         if html_path(&args.path) {
-            return Err("representation_unavailable");
+            return Err(Uncertainty::RepresentationUnavailable);
         }
         snapshot["source_sha256"]
             .as_str()
-            .ok_or("snapshot_unavailable")?
+            .ok_or(Uncertainty::SnapshotUnavailable)?
             .to_owned()
     } else {
-        args.source_sha256.clone().ok_or("snapshot_unavailable")?
+        args.source_sha256.clone().ok_or(Uncertainty::SnapshotUnavailable)?
     };
     value["source_sha256"] = json!(expected);
     let key = (environment.environment_id.clone(), path.to_string());
@@ -397,13 +424,13 @@ async fn conclude(
         paths,
         expected,
     } = pending;
-    let compared: Result<(), &'static str> = async {
+    let compared: Result<(), Uncertainty> = async {
         // Only a call cancelled before this path's turn leaves it unobserved.
         let observation = observations.get(&key).ok_or_else(|| {
             if invocation.cancellation_token.is_cancelled() {
-                "cancelled"
+                ChecksumFailureReason::Cancelled
             } else {
-                "source_unavailable"
+                ChecksumFailureReason::SourceUnavailable
             }
         })?;
         // Failures and outcome-specific uncertainty still use the acquisition interval.
@@ -411,14 +438,14 @@ async fn conclude(
         value["observed_at"] = json!(observation.observed_at);
         let checksum = observation.checksum.as_ref().map_err(|reason| *reason)?;
         if invocation.cancellation_token.is_cancelled() {
-            return Err("cancelled");
+            return Err(ChecksumFailureReason::Cancelled.into());
         }
         let matches = checksum.sha256 == expected;
         // Rendered HTML and decoded UTF-16 canonical hashes are not raw-file
         // identities. A mismatch cannot establish a change in those representations.
         if !matches && args.snapshot_id.is_none() {
             if html_path(&args.path) {
-                return Err("representation_unavailable");
+                return Err(Uncertainty::RepresentationUnavailable);
             }
             // Taken after every acquisition, so never older than a view
             // taken right after this path's own read.
@@ -438,15 +465,16 @@ async fn conclude(
                         .any(|snapshot| snapshot["source_sha256"] != expected)
                 })
             {
-                return Err("representation_unavailable");
+                return Err(Uncertainty::RepresentationUnavailable);
             }
         }
-        value["status"] = json!(if matches { "matches" } else { "changed" });
-        value["reason"] = json!(if matches {
-            "content_hash_matches"
+        let (status, reason) = if matches {
+            (FreshnessStatus::Matches, "content_hash_matches")
         } else {
-            "content_hash_changed"
-        });
+            (FreshnessStatus::Changed, "content_hash_changed")
+        };
+        value["status"] = json!(status);
+        value["reason"] = json!(reason);
         value["checked_sha256"] = json!(checksum.sha256);
         value["bytes_hashed"] = json!(checksum.bytes_hashed);
         value["source_identity"] = json!(checksum.source_identity);

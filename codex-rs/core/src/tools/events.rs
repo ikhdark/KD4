@@ -650,6 +650,7 @@ async fn emit_patch_end(
     let changed_paths = effects.changes.iter().filter(|change| change.before != change.after)
         .map(|change| change.path.to_path_buf()).collect::<std::collections::BTreeSet<_>>();
     if !effects.exact || !changed_paths.is_empty() {
+        crate::tools::source_changes::published(ctx.turn, &changed_paths);
         ctx.session.invalidate_tool_history_sources(
             effects.exact.then_some(changed_paths.clone()), Some(ctx.call_id),
         ).await;

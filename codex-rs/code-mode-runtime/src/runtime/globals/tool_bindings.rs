@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::runtime::EnabledToolCatalog;
 use crate::runtime::RuntimeState;
 use crate::runtime::callbacks::tool_callback;
+use crate::runtime::tool_catalog::ResolutionStatus;
 use crate::runtime::value;
 use crate::runtime::value::throw_type_error;
 
@@ -108,6 +109,18 @@ pub(super) fn resolve_native_tool_callback(
     }
 }
 
+fn return_diagnostic(
+    scope: &mut v8::PinScope<'_, '_>,
+    mut retval: v8::ReturnValue<v8::Value>,
+    diagnostic: &serde_json::Value,
+    kind: &str,
+) {
+    match value::json_to_v8(scope, diagnostic) {
+        Some(value) => retval.set(value),
+        None => throw_type_error(scope, &format!("failed to create {kind} diagnostic")),
+    }
+}
+
 pub(super) fn resolve_tool_callback(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
@@ -163,10 +176,7 @@ pub(super) fn resolve_tool_callback(
                 .as_deref()
                 .unwrap_or(&EnabledToolCatalog::default())
                 .resolution_diagnostic(requested_name.as_deref());
-            match value::json_to_v8(scope, &value) {
-                Some(value) => retval.set(value),
-                None => throw_type_error(scope, "failed to create resolution diagnostic"),
-            }
+            return_diagnostic(scope, retval, &value, "resolution");
             return;
         }
         retval.set(v8::undefined(scope).into());
@@ -179,12 +189,9 @@ pub(super) fn resolve_tool_callback(
     {
         if diagnostic {
             let value = serde_json::json!({
-                "status": "operation_unavailable", "name": requested_name, "operation": operation,
+                "status": ResolutionStatus::OperationUnavailable, "name": requested_name, "operation": operation,
             });
-            match value::json_to_v8(scope, &value) {
-                Some(value) => retval.set(value),
-                None => throw_type_error(scope, "failed to create operation diagnostic"),
-            }
+            return_diagnostic(scope, retval, &value, "operation");
         } else {
             retval.set(v8::undefined(scope).into());
         }
@@ -200,15 +207,12 @@ pub(super) fn resolve_tool_callback(
         let observed = codex_code_mode_protocol::contract_section(&tool.description, name);
         if observed != Some(expected) {
             let value = serde_json::json!({
-                "status": "contract_changed",
+                "status": ResolutionStatus::ContractChanged,
                 "name": requested_name,
                 "section": name,
                 "observed": observed,
             });
-            match value::json_to_v8(scope, &value) {
-                Some(value) => retval.set(value),
-                None => throw_type_error(scope, "failed to create section diagnostic"),
-            }
+            return_diagnostic(scope, retval, &value, "section");
             return;
         }
     }

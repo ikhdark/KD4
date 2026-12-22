@@ -2,10 +2,13 @@
 use super::Session;
 use super::rollout_reconstruction::PendingToolRecovery;
 use super::rollout_reconstruction::recovery_item_turn;
+use crate::unified_exec::process_inventory::ObservationStatus;
+use codex_conversation::tool_history::EvidenceAttribution;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
+use codex_tool_artifacts::ArtifactAccess;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -17,6 +20,8 @@ use std::sync::Arc;
 mod process_records;
 mod shutdown_corrections;
 
+use process_records::DurableOrigin;
+use process_records::OperationOutcome;
 use process_records::observe_command_record;
 use process_records::reconcile;
 
@@ -127,7 +132,8 @@ impl ResumeInventoryFilter {
             && self.artifact_id.as_deref().is_none_or(|id| record["raw_output_artifact_id"].as_str() == Some(id))
             && self.session_id.is_none_or(|id| record["session_id"].as_u64() == Some(u64::from(id)))
             && (!self.unresolved_only || (!record["terminal_receipt"].is_object()
-                && record["current_status"] != "exited" && record["status"] != "exited"))
+                && record["current_status"] != ObservationStatus::Exited.as_str()
+                && record["status"] != ObservationStatus::Exited.as_str()))
     }
 }
 
@@ -429,7 +435,7 @@ impl Session {
                 fields.remove("command_preview_truncated");
             }
             owner["verified_live"] =
-                json!(owner["status"] == "running" && owner["incarnation"].is_string());
+                json!(owner["status"] == ObservationStatus::Running.as_str() && owner["incarnation"].is_string());
         }
         for record in records.values_mut() {
             corrections.apply(record);
@@ -439,7 +445,7 @@ impl Session {
         if let Some(filter) = filter {
             records.retain(|_, record| filter.matches(record));
             owners.retain(|owner| {
-                (!filter.unresolved_only || owner["status"] != "exited")
+                (!filter.unresolved_only || owner["status"] != ObservationStatus::Exited.as_str())
                     && (!filter.has_identity() || filter.matches(owner)
                         || records.values().any(|record| record["session_id"].is_number()
                             && record["session_id"] == owner["session_id"]
@@ -507,10 +513,10 @@ impl Session {
             "observation": "non_atomic_point_in_time; no output consumed, content examined, control granted, termination inferred or work restarted",
             "rollout_parse_errors": parse_errors, "rollout_parse_complete": parse_errors == 0,
             "counts": {"durable_operations": records.len(),
-                "durable_commands": records.iter().filter(|record| record["kind"] == "durable_command").count(),
+                "durable_commands": records.iter().filter(|record| record["kind"] == DurableOrigin::Command.kind()).count(),
                 "verified_live_handles": owners.iter().filter(|owner| owner["verified_live"] == true).count(),
                 "durable_terminal_receipts": records.iter().filter(|record| record["terminal_receipt"].is_object()).count(),
-                "unresolved_commands": records.iter().filter(|record| record["outcome"] == "unresolved").count(),
+                "unresolved_commands": records.iter().filter(|record| record["outcome"] == OperationOutcome::Unresolved.as_str()).count(),
                 "unresolved_invocations": unresolved_invocations.len(), "evidence_references": evidence.len()},
             "operations": records, "current_process_owner": owners,
             "retained_evidence": evidence, "unresolved_invocations": unresolved_invocations,
@@ -519,7 +525,7 @@ impl Session {
         // Keep the complete immutable inventory recoverable, but default to
         // bounded identities and exact pointers, never historical output bodies.
         let operations = inventory["operations"].as_array().into_iter().flatten()
-            .enumerate().filter(|(_, record)| filter.is_some() || record["outcome"] != "durable_terminal_receipt")
+            .enumerate().filter(|(_, record)| filter.is_some() || record["outcome"] != OperationOutcome::DurableTerminalReceipt.as_str())
             .take(32).map(|(index, record)| json!({
                 "pointer": format!("/operations/{index}"),
                 "call_id": record["call_id"], "session_id": record["session_id"],
@@ -536,7 +542,7 @@ impl Session {
                 "pointer": format!("/unresolved_invocations/{index}"),
             })).collect::<Vec<_>>();
         let owners = inventory["current_process_owner"].as_array().into_iter().flatten()
-            .enumerate().filter(|(_, owner)| owner["status"] != "exited")
+            .enumerate().filter(|(_, owner)| owner["status"] != ObservationStatus::Exited.as_str())
             .take(32).map(|(index, owner)| json!({
                 "pointer": format!("/current_process_owner/{index}"),
                 "session_id": owner["session_id"], "incarnation": owner["incarnation"],
@@ -548,19 +554,19 @@ impl Session {
         // written, or a recorded identity that cannot be confirmed. Settled
         // references stay counted and complete at /retained_evidence.
         let held = inventory["operations"].as_array().into_iter().flatten()
-            .filter(|record| record["outcome"] != "durable_terminal_receipt")
+            .filter(|record| record["outcome"] != OperationOutcome::DurableTerminalReceipt.as_str())
             .chain(inventory["current_process_owner"].as_array().into_iter().flatten()
-                .filter(|owner| owner["status"] != "exited"))
+                .filter(|owner| owner["status"] != ObservationStatus::Exited.as_str()))
             .filter_map(|record| record["raw_output_artifact_id"].as_str())
             .collect::<std::collections::BTreeSet<_>>();
         // Identity and access only. The recorded obligation repeats fixed
         // coverage text per row (about 560 bytes) and stays at the pointer.
         let evidence = inventory["retained_evidence"].as_array().into_iter().flatten()
             .enumerate().filter(|(_, evidence)| filter.is_some()
-                || evidence["access"] == "writing"
+                || evidence["access"] == ArtifactAccess::Writing.as_str()
                 || evidence["identity_matches_record"] == false
                 || (evidence["identity_matches_record"].is_null()
-                    && evidence["recorded_reference"]["reference_status"] == "recorded")
+                    && evidence["recorded_reference"]["reference_status"] == EvidenceAttribution::Recorded.as_str())
                 || evidence["artifact_id"].as_str().is_some_and(|id| held.contains(id)))
             .take(32).map(|(index, evidence)| json!({
                 "pointer": format!("/retained_evidence/{index}"),

@@ -44,6 +44,7 @@ impl<'a> Writer<'a> {
     }
 
     #[inline]
+    #[cfg(feature = "__internal-api")]
     pub unsafe fn new_uninit_raw(ptr: *mut u8, len: usize, capacity: usize) -> Writer<'a> {
         let buf =
             unsafe { WeakSliceMut::from_raw_parts_mut(ptr as *mut MaybeUninit<u8>, capacity) };
@@ -194,6 +195,7 @@ impl<'a> Writer<'a> {
     /// copy, because there is no padding at the end and the window and output buffer alias.
     /// So a standard `memmove` will have to do.
     #[inline(always)]
+    #[cfg(feature = "__internal-api")]
     pub fn extend_from_window_back(&mut self, window: &super::window::Window, range: Range<usize>) {
         let len = range.end - range.start;
 
@@ -300,6 +302,7 @@ impl<'a> Writer<'a> {
     /// Variant of `copy_match` used with `inflateBack`. It does not attempt a chunked
     /// copy, because there is no padding at the end.
     #[inline(always)]
+    #[cfg(feature = "__internal-api")]
     pub fn copy_match_back(&mut self, offset_from_end: usize, length: usize) {
         let capacity = self.buf.len();
         let len = Ord::min(self.filled + length, capacity);

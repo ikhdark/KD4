@@ -24,7 +24,6 @@ use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::exec_policy::ExecPolicyManager;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnEnvironment;
-use crate::skills::load_skills_snapshot;
 use crate::turn_metadata::TurnMetadataState;
 use crate::turn_timing::now_unix_timestamp_ms;
 use async_channel::Receiver;
@@ -60,7 +59,6 @@ use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::dynamic_tools::DynamicToolOutcome;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
-use codex_protocol::items::EnteredReviewModeItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
 use codex_protocol::models::ActivePermissionProfile;
@@ -182,6 +180,7 @@ mod submission_admission;
 mod terminal_dispatch;
 mod tool_artifacts;
 mod tool_history_evidence;
+mod input_artifacts;
 mod user_input;
 mod user_interaction;
 mod config_lock;
@@ -196,7 +195,6 @@ mod mcp_runtime;
 mod model_usage;
 pub(crate) mod multi_agents;
 pub(crate) mod paired_lifecycle;
-mod review;
 pub(crate) mod resume_inventory;
 mod rollout_reconstruction;
 #[allow(clippy::module_inception)]
@@ -231,7 +229,6 @@ pub(crate) use self::input_queue::TurnInputQueue;
 use self::input_receipts::UserInputIdentity;
 pub(crate) use self::mcp_runtime::McpManagerLifecycle;
 pub use self::mcp_runtime::McpRuntimeSnapshot;
-use self::review::spawn_review_thread;
 pub(crate) use self::rollout_reconstruction::is_plan_reconstruction_notice;
 pub(crate) use self::rollout_reconstruction::is_unified_exec_resume_invalidation;
 use self::session::AppServerClientMetadata;
@@ -239,7 +236,6 @@ pub(crate) use self::session::Session;
 use self::session::SessionConfiguration;
 pub(crate) use self::session::SessionSettingsUpdate;
 use self::turn_context::TurnContext;
-use self::turn_context::TurnSkillsContext;
 
 pub(super) const EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -277,7 +273,6 @@ pub(crate) struct PreviousTurnSettings {
     pub(crate) comp_hash: Option<String>,
 }
 
-use crate::SkillsService;
 use crate::mcp::McpManager;
 use self::init_error::map_session_init_error;
 use crate::session_startup_prewarm::SessionStartupPrewarmHandle;
@@ -288,7 +283,6 @@ use crate::state::AutoCompactWindowSnapshot;
 use crate::state::ContextBaselineCandidate;
 use crate::state::SessionServices;
 use crate::state::SessionState;
-use crate::tasks::ReviewTask;
 use crate::tools::sandboxing::ApprovalStore;
 use crate::turn_timing::InteractiveWaitKind;
 use crate::turn_timing::TurnLocalPhase;
@@ -318,7 +312,6 @@ use codex_protocol::protocol::InitialHistory;
 use codex_protocol::protocol::McpServerRefreshConfig;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
-use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_protocol::protocol::Submission;
 use codex_protocol::protocol::TokenUsageInfo;
@@ -364,7 +357,6 @@ pub(crate) struct CodexSpawnArgs {
     pub(crate) auth_manager: Arc<AuthManager>,
     pub(crate) models_manager: SharedModelsManager,
     pub(crate) environment_manager: Arc<EnvironmentManager>,
-    pub(crate) skills_service: Arc<SkillsService>,
     pub(crate) plugins_manager: Arc<PluginsManager>,
     pub(crate) mcp_manager: Arc<McpManager>,
     pub(crate) code_mode_session_provider: Arc<dyn codex_code_mode::CodeModeSessionProvider>,
@@ -536,22 +528,36 @@ impl Codex {
     }
 }
 
+enum TierOmission {
+    FastModeDisabled,
+    Unsupported,
+}
+
+fn service_tier_omission(
+    tier: &str,
+    fast_mode_enabled: bool,
+    model_info: &ModelInfo,
+) -> Option<TierOmission> {
+    // Keep explicit Standard even with FastMode disabled. Keep Flex until
+    // request preflight validates it rather than silently changing its route.
+    if tier == SERVICE_TIER_DEFAULT_REQUEST_VALUE || tier == ServiceTier::Flex.request_value() {
+        None
+    } else if !fast_mode_enabled {
+        Some(TierOmission::FastModeDisabled)
+    } else if !model_info.supports_service_tier(tier) {
+        Some(TierOmission::Unsupported)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn get_service_tier(
     configured_service_tier: Option<String>,
     fast_mode_enabled: bool,
     model_info: &ModelInfo,
 ) -> Option<String> {
-    // Keep explicit Standard even with FastMode disabled. Keep Flex until
-    // request preflight validates it rather than silently changing its route.
-    if configured_service_tier.as_deref().is_some_and(|tier| {
-        tier == SERVICE_TIER_DEFAULT_REQUEST_VALUE || tier == ServiceTier::Flex.request_value()
-    }) {
-        return configured_service_tier;
-    }
-    if !fast_mode_enabled {
-        return None;
-    }
-    configured_service_tier.filter(|service_tier| model_info.supports_service_tier(service_tier))
+    configured_service_tier
+        .filter(|tier| service_tier_omission(tier, fast_mode_enabled, model_info).is_none())
 }
 
 fn unsupported_service_tier_warning(
@@ -559,22 +565,16 @@ fn unsupported_service_tier_warning(
     fast_mode_enabled: bool,
     model_info: &ModelInfo,
 ) -> Option<String> {
-    let service_tier = configured_service_tier.filter(|service_tier| {
-        *service_tier != SERVICE_TIER_DEFAULT_REQUEST_VALUE
-            && *service_tier != ServiceTier::Flex.request_value()
-    })?;
-    if !fast_mode_enabled {
-        return Some(format!(
+    let service_tier = configured_service_tier?;
+    Some(match service_tier_omission(service_tier, fast_mode_enabled, model_info)? {
+        TierOmission::FastModeDisabled => format!(
             "Configured service tier `{service_tier}` will be omitted from requests because FastMode is disabled (`features.fast_mode = false`)."
-        ));
-    }
-    if model_info.supports_service_tier(service_tier) {
-        return None;
-    }
-    Some(format!(
-        "Configured service tier `{service_tier}` is not advertised as supported for model `{}` and will be omitted from requests.",
-        model_info.slug
-    ))
+        ),
+        TierOmission::Unsupported => format!(
+            "Configured service tier `{service_tier}` is not advertised as supported for model `{}` and will be omitted from requests.",
+            model_info.slug
+        ),
+    })
 }
 
 pub(crate) fn session_loop_termination_from_handle(
@@ -766,15 +766,6 @@ impl Session {
             state.history.raw_items(),
             candidates,
         )
-    }
-
-    pub async fn interrupt_task(self: &Arc<Self>) {
-        info!("interrupt received: abort current task, if any");
-        let had_active_turn = self.active_turn.lock().await.is_some();
-        self.abort_all_tasks(TurnAbortReason::Interrupted).await;
-        if !had_active_turn {
-            self.cancel_mcp_startup().await;
-        }
     }
 
     pub(crate) fn hooks(&self) -> Arc<Hooks> {

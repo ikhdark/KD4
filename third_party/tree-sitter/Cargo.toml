@@ -109,10 +109,6 @@ optional = true
 [build-dependencies.cc]
 version = "1.2.63"
 
-[build-dependencies.serde_json]
-version = "1.0.150"
-features = ["preserve_order"]
-
 [lints.clippy]
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"

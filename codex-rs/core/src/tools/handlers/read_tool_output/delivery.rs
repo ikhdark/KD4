@@ -5,6 +5,7 @@ use super::spec::READ_TOOL_OUTPUT_TOOL_NAME;
 use crate::tools::command_output_artifact::ReadToolOutputError;
 use crate::tools::command_output_artifact::ToolOutputSelector;
 use crate::tools::command_output_artifact::ToolOutputSelectorStatus;
+use codex_tool_artifacts::ToolOutputSelectorResult;
 use crate::tools::command_output_artifact::ToolOutputSnapshot;
 use crate::tools::context::ToolPayload;
 use codex_protocol::models::ResponseInputItem;
@@ -105,7 +106,10 @@ pub(super) fn recovery_tool_output(
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|result| result["status"] != "ok" || result["complete"] == false)
+            .filter(|result| {
+                ToolOutputSelectorResult::row_status(result) != Some(ToolOutputSelectorStatus::Ok)
+                    || result["complete"] == false
+            })
             .map(|result| {
                 serde_json::json!({
                     "selector": result["selector"], "status": result["status"],
@@ -147,7 +151,7 @@ pub(super) fn snapshot_envelope(
     source_thread_id: Option<codex_protocol::ThreadId>,
 ) -> serde_json::Result<Value> {
     let mut envelope = recovery_envelope(&transaction.output, transaction.continuation_stop.as_ref())?;
-    envelope["historical_authenticity"] = serde_json::json!(snapshot.historical_authenticity());
+    envelope["historical_authenticity"] = serde_json::json!(snapshot.authenticity());
     if let Some(source_thread_id) = source_thread_id {
         envelope["source_thread_id"] = serde_json::json!(source_thread_id);
     }
@@ -219,14 +223,7 @@ pub(super) fn exact_code_mode_recovery_receipt(
         && suppressed_continuation_count > 0
         && output.unavailable_ranges.is_empty()
         && !output.results.is_empty()
-        && output.results.iter().all(|result| {
-            matches!(
-                result.status,
-                ToolOutputSelectorStatus::Ok
-                    | ToolOutputSelectorStatus::SelectorTooLarge
-                    | ToolOutputSelectorStatus::AggregateOmitted
-            )
-        }))
+        && output.results.iter().all(|result| result.status.is_resumable()))
     .then(|| TurnTimingDeterministicContinuationReceipt {
         class: DeterministicContinuationClass::ArtifactRange,
         wire_identity: String::new(),

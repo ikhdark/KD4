@@ -286,7 +286,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Returned when `turn/start` or `turn/steer` is submitted while the current active turn cannot accept same-turn steering, for example `/review` or manual `/compact`.",
+          "description": "Returned when `turn/start` or `turn/steer` is submitted while the current active turn cannot accept same-turn steering, for example manual `/compact`.",
           "properties": {
             "activeTurnNotSteerable": {
               "properties": {
@@ -1519,6 +1519,13 @@
       ],
       "description": "A terminal report can be synthetic (for example, when an abort closes a started lifecycle without observing the hook outcome).",
       "properties": {
+        "clientUserMessageId": {
+          "description": "Submission inspected by a UserPromptSubmit hook, when keyed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "completedAt": {
           "description": "Unix wall-clock timestamp in seconds, or null if the completion time is unknown. Use durationMs for elapsed time; the system clock may change.",
           "format": "int64",
@@ -2967,10 +2974,6 @@
         }
       ]
     },
-    "SkillsChangedNotification": {
-      "description": "Notification emitted when watched local skill files change.\n\nTreat this as an invalidation signal and re-run `skills/list` with the client's current parameters when refreshed skill metadata is needed.",
-      "type": "object"
-    },
     "SpendControlLimitSnapshot": {
       "properties": {
         "limit": {
@@ -3472,6 +3475,13 @@
             },
             "id": {
               "type": "string"
+            },
+            "isTurnStart": {
+              "description": "True for a receipted turn start, false for a steer, absent for legacy input.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "type": {
               "enum": [
@@ -4384,7 +4394,7 @@
     "ThreadQueueChangedNotification": {
       "properties": {
         "revision": {
-          "description": "Committed revision at publication; this is an invalidation, not a queue snapshot. Notifications may coalesce; refresh after reconnect or a lost acknowledgement. A replacement no-op does not advance the revision.",
+          "description": "Committed revision at publication; this is an invalidation, not a queue snapshot. Notifications may coalesce; refresh after reconnect or a lost acknowledgement. A replacement no-op does not advance the revision. An invalidation without a revision may signal changed automatic-start capabilities.",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
@@ -8691,13 +8701,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "skills": {
-          "default": 0,
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        },
         "toolOutputSerializedBytes": {
           "description": "Serialized tool-result bytes in this request's full logical input, including retained results. Subset of conversation_history; not transport bytes.",
           "format": "uint64",
@@ -9891,30 +9894,6 @@
             },
             "type": {
               "enum": [
-                "skill"
-              ],
-              "title": "SkillUserInputType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "name",
-            "path",
-            "type"
-          ],
-          "title": "SkillUserInput",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "name": {
-              "type": "string"
-            },
-            "path": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
                 "mention"
               ],
               "title": "MentionUserInputType",
@@ -10235,26 +10214,6 @@
         "params"
       ],
       "title": "Thread/closedNotification",
-      "type": "object"
-    },
-    {
-      "properties": {
-        "method": {
-          "enum": [
-            "skills/changed"
-          ],
-          "title": "Skills/changedNotificationMethod",
-          "type": "string"
-        },
-        "params": {
-          "$ref": "#/definitions/SkillsChangedNotification"
-        }
-      },
-      "required": [
-        "method",
-        "params"
-      ],
-      "title": "Skills/changedNotification",
       "type": "object"
     },
     {

@@ -152,6 +152,22 @@ impl ToolFailure {
         failure
     }
 
+    pub fn invalid_field_refusal(
+        message: impl Into<String>,
+        kind: &str,
+        path: &str,
+        expected: impl Into<String>,
+        correction: &str,
+    ) -> Self {
+        let mut failure = Self::handler_refusal(ToolFailureCode::InvalidInput, message, kind);
+        failure.field_errors.push(ToolFieldError {
+            path: path.into(),
+            expected: expected.into(),
+            correction: correction.into(),
+        });
+        failure
+    }
+
     pub fn is_handler_refusal(&self) -> bool {
         self.details
             .as_ref()

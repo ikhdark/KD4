@@ -24,6 +24,7 @@ codex-utils-path-uri = { workspace = true }
 codex-utils-string = { workspace = true }
 encoding_rs = { workspace = true }
 globset = { workspace = true }
+hex = { workspace = true }
 http = { workspace = true }
 icu_decimal = { workspace = true }
 icu_locale_core = { workspace = true }
@@ -35,6 +36,7 @@ schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_with = { workspace = true, features = ["macros", "base64"] }
+sha2 = { workspace = true }
 strum = { workspace = true }
 strum_macros = { workspace = true }
 sys-locale = { workspace = true }

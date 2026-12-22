@@ -1,6 +1,10 @@
 //! Own the paired wait lifecycle and publish durable progress only after retention and cursor CAS.
 
 use super::*;
+use crate::agent::control::completion::CompletionReason;
+use codex_agent_task_store::AgentTask;
+use codex_agent_task_store::WakeEvent;
+use codex_agent_task_store::WakeRead;
 use codex_tools::builtin_specs::WaitAgentTimeoutOptions;
 use codex_tools::builtin_specs::create_wait_agent_tool_v2;
 use codex_agent_task_store::MAX_WAKE_EVENTS_PER_READ;
@@ -9,8 +13,6 @@ use codex_agent_task_store::WakeEventId;
 use codex_protocol::protocol::DeterministicContinuationClass;
 use codex_protocol::protocol::DeterministicContinuationHostAction;
 use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
-use codex_protocol::tool_failure::ToolFailure;
-use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ToolSpec;
 use serde_json::json;
 use sha2::Digest;
@@ -120,13 +122,7 @@ impl Handler {
         let turn = Arc::clone(&step_context.turn);
         let arguments = function_arguments(payload)?;
         let args: WaitArgs = parse_arguments(&arguments)?;
-        let invalid_arguments = |message: &'static str| {
-            FunctionCallError::structured(ToolFailure::handler_refusal(
-                ToolFailureCode::InvalidInput,
-                message,
-                "wait_agent_arguments",
-            ))
-        };
+        let invalid_arguments = |message: &'static str| pre_effect_refusal("wait_agent_arguments", message);
         if (args.acceptance.is_some() && (args.dependencies_only || args.mailbox_only
             || args.targets.is_some() || args.cursor.is_some() || args.completion_mode.is_some()
             || args.dependency_cursor.is_some()))
@@ -184,7 +180,11 @@ impl Handler {
         let unopened = |reason| unopened_wait_result(&turn, &args, initial_cursor, wait_started, reason);
         let interrupted = || {
             if deadline.is_some() && (cancellation_token.is_cancelled() || deadline_elapsed(deadline)) {
-                let reason = if cancellation_token.is_cancelled() { "cancelled" } else { "timed_out" };
+                let reason = if cancellation_token.is_cancelled() {
+                    CompletionReason::Cancelled
+                } else {
+                    CompletionReason::TimedOut
+                };
                 Some(unopened(reason))
             } else {
                 None
@@ -204,8 +204,8 @@ impl Handler {
         let (turn_state, activity_rx) = if deadline.is_some() {
             tokio::select! {
                 biased;
-                _ = cancellation_token.cancelled() => return unopened("cancelled").map(boxed_tool_output),
-                _ = wait_until_deadline(deadline) => return unopened("timed_out").map(boxed_tool_output),
+                _ = cancellation_token.cancelled() => return unopened(CompletionReason::Cancelled).map(boxed_tool_output),
+                _ = wait_until_deadline(deadline) => return unopened(CompletionReason::TimedOut).map(boxed_tool_output),
                 input = setup => input,
             }
         } else {
@@ -286,31 +286,50 @@ impl Handler {
                 };
                 let resolved = tokio::select! {
                     biased;
-                    _ = cancellation_token.cancelled() => Err("cancelled"),
-                    _ = wait_until_deadline(deadline) => Err("timed_out"),
+                    _ = cancellation_token.cancelled() => Err(CompletionReason::Cancelled),
+                    _ = wait_until_deadline(deadline) => Err(CompletionReason::TimedOut),
                     result = resolve => {
-                        if deadline_elapsed(deadline) { Err("timed_out") } else { Ok(result?) }
+                        if deadline_elapsed(deadline) { Err(CompletionReason::TimedOut) } else { Ok(result?) }
                     }
 
                 };
                 let mut batch = receipt_batch::ReceiptBatch::new();
                 let completion = match resolved {
-                    Ok(children) => serde_json::to_value(session.services.agent_control.wait_for_child_completions(
+                    Ok(children) => session.services.agent_control.wait_for_child_completions(
                         &turn.session_source.get_agent_path().unwrap_or_else(AgentPath::root),
                         &children, args.completion_mode.unwrap_or_default(), &cancellation_token, deadline,
                         |receipt| batch.push(receipt),
-                    ).await.map_err(|error| task_store_context_error("wait_agent", "selected completion wait failed", error))?)
-                        .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?,
+                    ).await.map_err(|error| task_store_context_error("wait_agent", "selected completion wait failed", error))?,
                     Err(reason) => return unopened_wait_result(&turn, &args, parsed_cursor, wait_started, reason),
                 };
-                let recovery = if completion["reason"] == "completed" {
+                let reason = completion.reason;
+                let completion = serde_json::to_value(completion)
+                    .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
+                let recovery = if reason == CompletionReason::Completed {
                     receivers::observe_wait_enrichment(
                         deadline, &cancellation_token, batch.retain(&session, &call_id),
                     ).await.flatten()
                 } else {
                     None
                 };
-                return Ok(WaitAgentResult::selected(completion, recovery));
+                // A selected wait can return a sealed receipt before the runtime
+                // publishes its terminal metric. Reconcile those exact attempts
+                // before the parent gets a plan revision, subject to the same
+                // cancellation/deadline as other wait enrichment.
+                if let Some(outcomes) = completion["outcomes"].as_array() {
+                    let attempts = outcomes.iter().filter_map(|row| {
+                        Some((
+                            serde_json::from_value(row.get("assignment_id")?.clone()).ok()?,
+                            serde_json::from_value(row.get("attempt_id")?.clone()).ok()?,
+                        ))
+                    }).collect::<std::collections::HashMap<_, _>>();
+                    if !attempts.is_empty() {
+                        let _ = receivers::observe_wait_enrichment(
+                            deadline, &cancellation_token, session.settle_spawn_rows(Some(&attempts), Some(&cancellation_token), deadline),
+                        ).await;
+                    }
+                }
+                return Ok(WaitAgentResult::selected(reason, completion, recovery));
             }
             let mut previous_delivery_at_start = None;
             let mut folded_admission_events = 0_usize;
@@ -398,14 +417,15 @@ impl Handler {
             }
             let coordinator = session.services.agent_control.task_coordinator();
             let store = coordinator.store();
+            let current_binding = || coordinator.binding_for_turn(&turn).filter(|binding|
+                binding.thread_id.as_deref() == Some(session.thread_id.to_string().as_str()));
             if let Some(targets) = &args.acceptance {
                 let root = coordinator.root_session_id().ok_or_else(||
                     FunctionCallError::RespondToModel("acceptance wait requires durable coordination".into()))?;
                 let caller = turn.session_source.get_agent_path().unwrap_or_else(AgentPath::root).to_string();
                 let prefix = format!("{caller}/");
                 let bindings = coordinator.bindings_for_recovery();
-                let caller_binding = coordinator.binding_for_turn(&turn).filter(|binding|
-                    binding.thread_id.as_deref() == Some(session.thread_id.to_string().as_str()));
+                let caller_binding = current_binding();
                 if turn.session_source.is_non_root_agent() && caller_binding.is_none() {
                     return Err(FunctionCallError::RespondToModel("acceptance wait requires the worker's bound attempt".into()));
                 }
@@ -441,8 +461,7 @@ impl Handler {
                 });
             }
             if args.dependencies_only {
-                let binding = coordinator.binding_for_turn(&turn).filter(|binding|
-                    binding.thread_id.as_deref() == Some(session.thread_id.to_string().as_str()))
+                let binding = current_binding()
                     .ok_or_else(|| FunctionCallError::RespondToModel("dependency readiness requires the caller's bound task attempt".into()))?;
                 let store = store.as_ref().ok_or_else(|| FunctionCallError::RespondToModel("dependency readiness store unavailable".into()))?;
                 let mut subscription = before_delivery!(store.subscribe_dependency_readiness(
@@ -482,6 +501,29 @@ impl Handler {
                     cursor
                 }
                 _ => parsed_cursor,
+            };
+            let record_progress = |event: &WakeEvent, task: &AgentTask| {
+                coordinator.record_first_meaningful_progress_once(
+                    event.attempt_id, event.reason, &task.assignment.created_at,
+                    &event.created_at, &turn.session_telemetry,
+                );
+            };
+            // Record progress in the original order. Only folded rows with a
+            // matching receipt count as hydrated here; delivery owns the rest.
+            let record_folded = |read: &WakeRead, hydrated: &HydratedAssignments,
+                                 consumed: Option<&std::collections::HashSet<WakeEventId>>| {
+                for event in &read.updated_agents {
+                    if let Some(task) = hydrated.tasks.get(&event.assignment_id) {
+                        record_progress(event, task);
+                        if consumed.is_none_or(|ids| ids.contains(&event.event_id))
+                            && task.receipt.as_ref().is_some_and(|r| r.attempt_id == event.attempt_id)
+                        {
+                            coordinator.record_root_receipt_hydration_once(
+                                event.attempt_id, &turn.session_telemetry,
+                            );
+                        }
+                    }
+                }
             };
             // Admission is not progress. Admission-only pages advance this scan
             // cursor without ending the wait; `cursor` stays the input-only report
@@ -816,21 +858,7 @@ impl Handler {
                             Ok(consumed) if !consumed.is_empty() => {
                                 // Observe the original event order before filtering consumed
                                 // partials. The coordinator deduplicates retained events.
-                                for event in &wake_read.updated_agents {
-                                    if let Some(task) = hydrated_assignments.tasks.get(&event.assignment_id) {
-                                        coordinator.record_first_meaningful_progress_once(
-                                            event.attempt_id, event.reason, &task.assignment.created_at,
-                                            &event.created_at, &turn.session_telemetry,
-                                        );
-                                        if consumed.contains(&event.event_id)
-                                            && task.receipt.as_ref().is_some_and(|r| r.attempt_id == event.attempt_id)
-                                        {
-                                            coordinator.record_root_receipt_hydration_once(
-                                                event.attempt_id, &turn.session_telemetry,
-                                            );
-                                        }
-                                    }
-                                }
+                                record_folded(&wake_read, &hydrated_assignments, Some(&consumed));
                                 wake_read.updated_agents.retain(|event| !consumed.contains(&event.event_id));
                                 wake_read.reason = wake_read.updated_agents.last().map(|event| event.reason);
                                 if wake_read.updated_agents.is_empty()
@@ -868,23 +896,7 @@ impl Handler {
                         CompletionMail::Delivered,
                     ), cursor)
                 {
-                    for event in &wake_read.updated_agents {
-                        if let Some(task) = hydrated_assignments.tasks.get(&event.assignment_id) {
-                            coordinator.record_first_meaningful_progress_once(
-                                event.attempt_id,
-                                event.reason,
-                                &task.assignment.created_at,
-                                &event.created_at,
-                                &turn.session_telemetry,
-                            );
-                            if task.receipt.as_ref().is_some_and(|r| r.attempt_id == event.attempt_id) {
-                                coordinator.record_root_receipt_hydration_once(
-                                    event.attempt_id,
-                                    &turn.session_telemetry,
-                                );
-                            }
-                        }
-                    }
+                    record_folded(&wake_read, &hydrated_assignments, None);
                     folded_completion_events =
                         folded_completion_events.saturating_add(wake_read.updated_agents.len());
                     scan_cursor = wake_read.latest_event_id;
@@ -965,65 +977,45 @@ impl Handler {
                         ))
                     );
                 };
-                coordinator.record_first_meaningful_progress_once(
-                    event.attempt_id,
-                    event.reason,
-                    &task.assignment.created_at,
-                    &event.created_at,
-                    &turn.session_telemetry,
-                );
+                record_progress(event, task);
+                let mut delta = json!(event);
                 if task.current_attempt.attempt_id != event.attempt_id {
-                    typed_deltas.push(json!({
-                        "event_id": event.event_id,
+                    delta["historical"] = true.into();
+                    delta["receipt"] = json!({
+                        "source": "agent_task/get",
                         "assignment_id": event.assignment_id,
                         "attempt_id": event.attempt_id,
-                        "reason": event.reason,
-                        "summary": event.summary,
-                        "created_at": event.created_at,
-                        "historical": true,
-                        "receipt": {
-                            "source": "agent_task/get",
-                            "assignment_id": event.assignment_id,
-                            "attempt_id": event.attempt_id,
-                            "availability": "not_observed"
-                        },
-                    }));
-                    continue;
-                }
-                if task.receipt.is_some() {
-                    coordinator
-                        .record_root_receipt_hydration_once(event.attempt_id, &turn.session_telemetry);
-                }
-                typed_deltas.push(json!({
-                    "event_id": event.event_id,
-                    "assignment_id": event.assignment_id,
-                    "attempt_id": event.attempt_id,
-                    "reason": event.reason,
-                    "summary": event.summary,
-                    "created_at": event.created_at,
-                    "gates": task.gates,
-                    "receipt": durable_receipt_pointer(
+                        "availability": "not_observed",
+                    });
+                } else {
+                    if task.receipt.is_some() {
+                        coordinator.record_root_receipt_hydration_once(event.attempt_id, &turn.session_telemetry);
+                    }
+                    delta["gates"] = json!(task.gates);
+                    delta["receipt"] = durable_receipt_pointer(
                         event.assignment_id.to_string(),
                         task.receipt.is_some(),
                         Some(event.attempt_id),
-                    ),
-                    "last_progress_at": task.workspace_status.last_progress_at,
-                    "lease_state": task.workspace_status.lease_state,
-                    "stale_reason": task.workspace_status.stale_reason,
-                    "next_required_action": task.workspace_status.next_required_action,
-                    "nudge_sent_at": task.workspace_status.nudge_sent_at,
-                }));
+                    );
+                    let status = &task.workspace_status;
+                    delta["last_progress_at"] = json!(status.last_progress_at);
+                    delta["lease_state"] = json!(status.lease_state);
+                    delta["stale_reason"] = json!(status.stale_reason);
+                    delta["next_required_action"] = json!(status.next_required_action);
+                    delta["nudge_sent_at"] = json!(status.nudge_sent_at);
+                }
+                typed_deltas.push(delta);
             }
             let mut failures = hydrated_assignments.failures.clone();
             failures.extend(owner_assignments.failures.clone());
             for (assignment_id, error) in failures {
-                typed_deltas.push(json!({"assignment_id": assignment_id, "health": "unavailable",
+                typed_deltas.push(json!({"assignment_id": assignment_id, "health": TaskHealth::Unavailable,
                     "obligation_resolved": false, "receipt": durable_receipt_pointer(assignment_id.to_string(), false, None),
                     "error": error}));
             }
             let unresolved_descendants = coordinator.unavailable_descendants();
             for (thread_id, error) in &unresolved_descendants {
-                typed_deltas.push(json!({"thread_id": thread_id, "health": "unavailable",
+                typed_deltas.push(json!({"thread_id": thread_id, "health": TaskHealth::Unavailable,
                     "obligation_resolved": false, "error": error}));
             }
             let mut result = WaitAgentResult::from_outcome(

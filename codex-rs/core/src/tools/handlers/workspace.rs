@@ -15,6 +15,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub(crate) mod compilation;
+
 fn hash(text: &str) -> String {
     hex::encode(Sha256::digest(text))
 }
@@ -64,11 +66,11 @@ async fn activity(db: &SqlitePool, path: &str, owner: &str) -> sqlx::Result<Vec<
     }
     Ok(events)
 }
-pub(super) async fn read_activity(home: &Path, path: &Path, owner: &str) -> Option<Value> {
-    if !location(home).is_file() {
+async fn reader(home: &Path) -> Option<SqlitePool> {
+    if !tokio::fs::try_exists(location(home)).await.ok()? {
         return None;
     }
-    let db = SqlitePoolOptions::new()
+    SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
             SqliteConnectOptions::new()
@@ -77,7 +79,11 @@ pub(super) async fn read_activity(home: &Path, path: &Path, owner: &str) -> Opti
                 .busy_timeout(Duration::from_millis(50)),
         )
         .await
-        .ok()?;
+        .ok()
+}
+
+pub(super) async fn read_activity(home: &Path, path: &Path, owner: &str) -> Option<Value> {
+    let db = reader(home).await?;
     let rows = activity(&db, &key(path), owner).await.ok()?;
     (!rows.is_empty()).then(|| json!(rows))
 }

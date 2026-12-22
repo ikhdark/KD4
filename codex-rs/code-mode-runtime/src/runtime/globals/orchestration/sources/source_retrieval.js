@@ -1,4 +1,7 @@
 function makeSourceRetrieval(search) {
+  const SourceSelection = Object.freeze({
+    Mixed: "mixed", Exact: "exact", Incomplete: "incomplete", Relaxed: "relaxed", None: "none",
+  });
   const maxPatterns = 32;
   const allowedOptions = new Set(["path", "glob", "hidden", "no_ignore", "max_per_file", "force_fresh"]);
 
@@ -97,9 +100,9 @@ function makeSourceRetrieval(search) {
         .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
       : hits(exactReceipt, exactPatterns);
     const relatedMatches = hits(combined, relatedPatterns);
-    const selection = !relax ? "mixed" : exactMatches.length ? "exact" :
-      !exactReceipt.search_complete ? "incomplete" : relatedMatches.length ? "relaxed" :
-        combined.search_complete ? "none" : "incomplete";
+    const selection = !relax ? SourceSelection.Mixed : exactMatches.length ? SourceSelection.Exact :
+      !exactReceipt.search_complete ? SourceSelection.Incomplete : relatedMatches.length ? SourceSelection.Relaxed :
+        combined.search_complete ? SourceSelection.None : SourceSelection.Incomplete;
     return {
       combined,
       exact_fallback: exactFallback,
@@ -108,7 +111,7 @@ function makeSourceRetrieval(search) {
       ...(narrowed ? { exact_fallback_scope: "capped_files" } : {}),
       exact_matches: exactMatches,
       exact_complete: exactReceipt.search_complete === true,
-      related_matches: !relax || selection === "relaxed" ? relatedMatches : [],
+      related_matches: !relax || selection === SourceSelection.Relaxed ? relatedMatches : [],
       selection,
     };
   };

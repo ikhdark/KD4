@@ -13,6 +13,23 @@ struct CompilerSourceLine<'a> {
     compacted_fingerprint: Option<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiagnosticLevel {
+    Error,
+    Warning,
+    Other,
+}
+
+impl DiagnosticLevel {
+    fn of(diagnostic: &serde_json::Value) -> Option<Self> {
+        Some(match diagnostic["level"].as_str()? {
+            "error" | "fatal" => Self::Error,
+            "warning" => Self::Warning,
+            _ => Self::Other,
+        })
+    }
+}
+
 pub(super) fn structured_compiler_summary_with_streams(
     output: &str,
     exit_code: i32,
@@ -92,6 +109,15 @@ pub(super) fn structured_compiler_summary_with_streams(
         }
         groups.push(group);
     };
+    let evict = |item: serde_json::Value,
+                 groups: &mut Vec<serde_json::Value>,
+                 omitted: &mut usize,
+                 omitted_group_count: &mut usize| {
+        record_omission(groups, &item);
+        forget_source(&item);
+        *omitted += item["occurrence_count"].as_u64().unwrap_or(1) as usize;
+        *omitted_group_count += 1;
+    };
     // Evict the latest lowest-priority complete group. This keeps actionable
     // errors ahead of warning floods and preserves source order within ties.
     let lowest_priority_index = |diagnostics: &[serde_json::Value]| {
@@ -103,10 +129,10 @@ pub(super) fn structured_compiler_summary_with_streams(
                 let summary = diagnostic["message"]
                     .as_str()
                     .is_some_and(|message| message.starts_with("aborting due to "));
-                let priority = match diagnostic["level"].as_str() {
-                    Some("error" | "fatal") if !summary => 0,
-                    Some("warning") => 1,
-                    _ => 2,
+                let priority = match DiagnosticLevel::of(diagnostic) {
+                    Some(DiagnosticLevel::Error) if !summary => 0,
+                    Some(DiagnosticLevel::Warning) => 1,
+                    Some(DiagnosticLevel::Other | DiagnosticLevel::Error) | None => 2,
                 };
                 (priority, *index)
             })
@@ -179,14 +205,13 @@ pub(super) fn structured_compiler_summary_with_streams(
             None if record["$message_type"] == "diagnostic" => &mut record,
             _ => return None,
         };
-        let level = diagnostic["level"].as_str()?;
+        let level = DiagnosticLevel::of(diagnostic)?;
         let message = diagnostic["message"].as_str()?;
         let is_abort_summary = message.starts_with("aborting due to ")
             && (message.contains(" previous error") || message.contains(" previous warning"))
             && diagnostic["spans"].as_array().is_some_and(Vec::is_empty);
-        errors += usize::from(matches!(level, "error" | "fatal") && !is_abort_summary);
-        warnings += usize::from(level == "warning");
-        diagnostic["message"].as_str()?;
+        errors += usize::from(level == DiagnosticLevel::Error && !is_abort_summary);
+        warnings += usize::from(level == DiagnosticLevel::Warning);
         diagnostic["spans"].as_array()?;
         diagnostic["children"].as_array()?;
         total += 1;
@@ -271,10 +296,7 @@ pub(super) fn structured_compiler_summary_with_streams(
         diagnostics.push(item);
         if diagnostics.len() > MAX_DIAGNOSTIC_GROUPS {
             let removed = diagnostics.remove(lowest_priority_index(&diagnostics)?);
-            record_omission(&mut omitted_groups, &removed);
-            forget_source(&removed);
-            omitted += removed["occurrence_count"].as_u64().unwrap_or(1) as usize;
-            omitted_group_count += 1;
+            evict(removed, &mut omitted_groups, &mut omitted, &mut omitted_group_count);
         }
     }
     let original_lines = output.lines().count();
@@ -383,20 +405,15 @@ pub(super) fn structured_compiler_summary_with_streams(
         let item = &mut diagnostics[index];
         // Warnings/notes yield before actionable error detail. Once only errors
         // remain, shed bulky excerpts before evicting their locations and fixes.
-        if matches!(
-            item["diagnostic"]["level"].as_str(),
-            Some("error" | "fatal")
-        ) && compact_compiler_diagnostic(&mut item["diagnostic"])
+        if DiagnosticLevel::of(&item["diagnostic"]) == Some(DiagnosticLevel::Error)
+            && compact_compiler_diagnostic(&mut item["diagnostic"])
         {
             item["details_omitted"] = true.into();
             item["recovery_selector"] = recovery_selector(item["source_line"].as_u64()? as usize);
             continue;
         }
         let removed = diagnostics.remove(index);
-        record_omission(&mut omitted_groups, &removed);
-        forget_source(&removed);
-        omitted += removed["occurrence_count"].as_u64().unwrap_or(1) as usize;
-        omitted_group_count += 1;
+        evict(removed, &mut omitted_groups, &mut omitted, &mut omitted_group_count);
     }
 }
 

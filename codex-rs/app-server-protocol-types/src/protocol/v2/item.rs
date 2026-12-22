@@ -88,6 +88,16 @@ impl CommandAction {
 
 }
 
+// Historical messages from older peers can include retired selections.
+// Keep this compatibility confined to returned items, never submitted input.
+fn deserialize_message_content<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<UserInput>, D::Error> {
+    let mut content = JsonValue::deserialize(deserializer)?;
+    codex_protocol::user_input::discard_retired_selections(Some(&mut content));
+    serde_json::from_value(content).map_err(serde::de::Error::custom)
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 #[ts(tag = "type")]
@@ -98,6 +108,11 @@ pub enum ThreadItem {
     UserMessage {
         id: String,
         client_id: Option<String>,
+        /// True for a receipted turn start, false for a steer, absent for legacy input.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        is_turn_start: Option<bool>,
+        #[serde(deserialize_with = "deserialize_message_content")]
         content: Vec<UserInput>,
     },
     #[serde(rename_all = "camelCase")]
@@ -396,40 +411,28 @@ impl From<codex_protocol::items::HookPromptFragment> for HookPromptFragment {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub enum CommandExecutionStatus {
-    InProgress,
-    Completed,
-    Failed,
-    Declined,
+v2_enum_from_core! {
+    project;
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+    #[serde(rename_all = "camelCase")]
+    #[ts(export_to = "v2/")]
+    pub enum CommandExecutionStatus from CoreCommandExecutionStatus {
+        InProgress,
+        Completed,
+        Failed,
+        Declined,
+    }
 }
 
 impl From<CoreExecCommandStatus> for CommandExecutionStatus {
     fn from(value: CoreExecCommandStatus) -> Self {
-        Self::from(&value)
-    }
-}
-
-impl From<CoreCommandExecutionStatus> for CommandExecutionStatus {
-    fn from(value: CoreCommandExecutionStatus) -> Self {
-        match value {
-            CoreCommandExecutionStatus::InProgress => Self::InProgress,
-            CoreCommandExecutionStatus::Completed => Self::Completed,
-            CoreCommandExecutionStatus::Failed => Self::Failed,
-            CoreCommandExecutionStatus::Declined => Self::Declined,
-        }
+        Self::from(CoreCommandExecutionStatus::from(value))
     }
 }
 
 impl From<&CoreExecCommandStatus> for CommandExecutionStatus {
     fn from(value: &CoreExecCommandStatus) -> Self {
-        match value {
-            CoreExecCommandStatus::Completed => CommandExecutionStatus::Completed,
-            CoreExecCommandStatus::Failed => CommandExecutionStatus::Failed,
-            CoreExecCommandStatus::Declined => CommandExecutionStatus::Declined,
-        }
+        Self::from(value.clone())
     }
 }
 
@@ -444,15 +447,18 @@ v2_enum_from_core! {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub enum CollabAgentTool {
-    SpawnAgent,
-    SendInput,
-    ResumeAgent,
-    Wait,
-    CloseAgent,
+v2_enum_from_core! {
+    project;
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+    #[serde(rename_all = "camelCase")]
+    #[ts(export_to = "v2/")]
+    pub enum CollabAgentTool from CoreCollabAgentTool {
+        SpawnAgent,
+        SendInput,
+        ResumeAgent,
+        Wait,
+        CloseAgent,
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -512,95 +518,53 @@ impl From<&CorePatchApplyStatus> for PatchApplyStatus {
     }
 }
 
-impl From<CoreMcpToolCallStatus> for McpToolCallStatus {
-    fn from(value: CoreMcpToolCallStatus) -> Self {
-        match value {
-            CoreMcpToolCallStatus::InProgress => McpToolCallStatus::InProgress,
-            CoreMcpToolCallStatus::Completed => McpToolCallStatus::Completed,
-            CoreMcpToolCallStatus::Failed => McpToolCallStatus::Failed,
-        }
+v2_enum_from_core! {
+    project;
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+    #[serde(rename_all = "camelCase")]
+    #[ts(export_to = "v2/")]
+    pub enum McpToolCallStatus from CoreMcpToolCallStatus {
+        InProgress,
+        Completed,
+        Failed,
     }
 }
 
-impl From<CoreDynamicToolCallStatus> for DynamicToolCallStatus {
-    fn from(value: CoreDynamicToolCallStatus) -> Self {
-        match value {
-            CoreDynamicToolCallStatus::InProgress => Self::InProgress,
-            CoreDynamicToolCallStatus::Completed => Self::Completed,
-            CoreDynamicToolCallStatus::Failed => Self::Failed,
-            CoreDynamicToolCallStatus::Cancelled => Self::Cancelled,
-            CoreDynamicToolCallStatus::Unknown => Self::Unknown,
-        }
+v2_enum_from_core! {
+    project;
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+    #[serde(rename_all = "camelCase")]
+    #[ts(export_to = "v2/")]
+    pub enum DynamicToolCallStatus from CoreDynamicToolCallStatus {
+        InProgress,
+        Completed,
+        Failed,
+        Cancelled,
+        Unknown,
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub enum McpToolCallStatus {
-    InProgress,
-    Completed,
-    Failed,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub enum DynamicToolCallStatus {
-    InProgress,
-    Completed,
-    Failed,
-    Cancelled,
-    Unknown,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub enum CollabAgentToolCallStatus {
-    InProgress,
-    Completed,
-    Failed,
-}
-
-impl From<CoreCollabAgentTool> for CollabAgentTool {
-    fn from(value: CoreCollabAgentTool) -> Self {
-        match value {
-            CoreCollabAgentTool::SpawnAgent => Self::SpawnAgent,
-            CoreCollabAgentTool::SendInput => Self::SendInput,
-            CoreCollabAgentTool::ResumeAgent => Self::ResumeAgent,
-            CoreCollabAgentTool::Wait => Self::Wait,
-            CoreCollabAgentTool::CloseAgent => Self::CloseAgent,
-        }
+v2_enum_from_core! {
+    project;
+    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+    #[serde(rename_all = "camelCase")]
+    #[ts(export_to = "v2/")]
+    pub enum CollabAgentToolCallStatus from CoreCollabAgentToolCallStatus {
+        InProgress,
+        Completed,
+        Failed,
     }
 }
 
-impl From<CoreCollabAgentToolCallStatus> for CollabAgentToolCallStatus {
-    fn from(value: CoreCollabAgentToolCallStatus) -> Self {
-        match value {
-            CoreCollabAgentToolCallStatus::InProgress => Self::InProgress,
-            CoreCollabAgentToolCallStatus::Completed => Self::Completed,
-            CoreCollabAgentToolCallStatus::Failed => Self::Failed,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub enum SubAgentActivityKind {
-    Started,
-    Interacted,
-    Interrupted,
-}
-
-impl From<CoreSubAgentActivityKind> for SubAgentActivityKind {
-    fn from(value: CoreSubAgentActivityKind) -> Self {
-        match value {
-            CoreSubAgentActivityKind::Started => SubAgentActivityKind::Started,
-            CoreSubAgentActivityKind::Interacted => SubAgentActivityKind::Interacted,
-            CoreSubAgentActivityKind::Interrupted => SubAgentActivityKind::Interrupted,
-        }
+v2_enum_from_core! {
+    project;
+    #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+    #[serde(rename_all = "camelCase")]
+    #[ts(export_to = "v2/")]
+    pub enum SubAgentActivityKind from CoreSubAgentActivityKind {
+        Started,
+        Interacted,
+        Interrupted,
     }
 }
 

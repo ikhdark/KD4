@@ -42,7 +42,6 @@ pub enum AppServerRpcTransport {
 #[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum TrackEventRequest {
-    SkillInvocation(SkillInvocationEventRequest),
     ThreadInitialized(ThreadInitializedEvent),
     AppMentioned(CodexAppMentionedEventRequest),
     AppUsed(CodexAppUsedEventRequest),
@@ -91,26 +90,6 @@ pub(crate) struct CodexAcceptedLineFingerprintsEventParams {
 pub(crate) struct CodexAcceptedLineFingerprintsEventRequest {
     pub(crate) event_type: &'static str,
     pub(crate) event_params: CodexAcceptedLineFingerprintsEventParams,
-}
-
-#[derive(Serialize)]
-pub(crate) struct SkillInvocationEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) skill_id: String,
-    pub(crate) skill_name: String,
-    pub(crate) event_params: SkillInvocationEventParams,
-}
-
-#[derive(Serialize)]
-pub(crate) struct SkillInvocationEventParams {
-    pub(crate) product_client_id: Option<String>,
-    pub(crate) skill_scope: Option<String>,
-    pub(crate) plugin_id: Option<String>,
-    pub(crate) repo_url: Option<String>,
-    pub(crate) thread_id: Option<String>,
-    pub(crate) turn_id: Option<String>,
-    pub(crate) invoke_type: Option<InvocationType>,
-    pub(crate) model_slug: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -607,7 +586,6 @@ pub(crate) struct CodexPluginMetadata {
     pub(crate) remote_plugin_id: Option<String>,
     pub(crate) plugin_name: Option<String>,
     pub(crate) marketplace_name: Option<String>,
-    pub(crate) has_skills: Option<bool>,
     pub(crate) mcp_server_count: Option<usize>,
     pub(crate) connector_ids: Option<Vec<String>>,
     pub(crate) product_client_id: Option<String>,
@@ -722,9 +700,6 @@ fn codex_plugin_metadata_with_product_client_id(
             .as_ref()
             .map(|plugin_id| plugin_id.plugin_name().to_string()),
         marketplace_name: plugin_id.map(|plugin_id| plugin_id.marketplace_name().to_string()),
-        has_skills: capability_summary
-            .as_ref()
-            .map(|summary| summary.has_skills),
         mcp_server_count: capability_summary
             .as_ref()
             .map(|summary| summary.mcp_server_names.len()),

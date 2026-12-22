@@ -91,6 +91,7 @@ where
 }
 
 #[cfg(feature = "handshake")]
+#[expect(clippy::result_large_err, reason = "Keep the recoverable handshake state inline without allocating on WouldBlock")]
 pub(crate) async fn client_handshake<F, S>(
     stream: S,
     f: F,
@@ -110,6 +111,7 @@ where
 }
 
 #[cfg(feature = "handshake")]
+#[expect(clippy::result_large_err, reason = "Keep the recoverable handshake state inline without allocating on WouldBlock")]
 pub(crate) async fn server_handshake<C, F, S>(
     stream: S,
     f: F,

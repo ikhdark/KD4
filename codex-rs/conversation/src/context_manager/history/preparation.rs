@@ -124,15 +124,15 @@ impl ContextManager {
             }
         }
         if stable_context_target != StableContextTarget::Sampling {
-            evict_resolved_reasoning(Arc::make_mut(&mut self.items));
-        }
-        // Provider-held assistant calls and their outputs must remain verbatim
-        // until an explicit reset. Compact plan history only for reset prompts.
-        if stable_context_target != StableContextTarget::Sampling {
-            project_update_plan_history(Arc::make_mut(&mut self.items));
+            let items = Arc::make_mut(&mut self.items);
+            evict_resolved_reasoning(items);
+            // Provider-held assistant calls and their outputs must remain verbatim
+            // until an explicit reset. Compact plan history only for reset prompts.
+            project_update_plan_history(items);
         }
         let repaired_pairing = self.normalize_history();
         let mut normalized_items = Arc::unwrap_or_clone(self.items);
+        normalized_items.retain(|item| !crate::stable_context::is_empty_replayed_context(item));
         crate::stable_context::retain_current_multi_agent_policy(&mut normalized_items);
         let omitted_restored_user_images = !policy.supports_images
             && project_restored_user_images(&mut normalized_items);
@@ -152,9 +152,6 @@ impl ContextManager {
             // its identity and turn metadata); changed values still retire below.
             normalized_items =
                 crate::stable_context::filter_unchanged_sampling_context_items(normalized_items);
-            // Selected-skill injections follow the user item. Deduplicate
-            // there on first presentation, not when a later user item moves
-            // them into the prefix. Other updates stay in chronological order.
             if normalized_items.iter().rev().any(|item| {
                 matches!(item, ResponseItem::Message { role, .. } if role == "user")
                     && is_user_turn_boundary(item)
@@ -223,42 +220,34 @@ impl ContextManager {
         let items = prepared.shared_items();
         let fallback_items = prepared.shared_fallback_items();
         let shares_input = Arc::ptr_eq(&items, &fallback_items);
-        if shares_input {
+        let continuation = if shares_input {
             let anchor = anchor_slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            if let Some(projection) = anchor.as_ref().and_then(|anchor| {
+            anchor.and_then(|anchor| {
                 tool_history.project_continuation(&anchor.anchor, Arc::clone(&items))
-            }) {
+                    .map(|projection| (projection, anchor))
+            })
+        } else {
+            None
+        };
+        let (projection, anchor) = match continuation {
+            Some((projection, anchor)) => {
                 tracing::debug!(target: "codex_core::context_manager::history",
                     tool_history_projection_policy = "stable_sampling_continuation",
                     "selected provider-bound tool history projection"
                 );
-                let prepared = apply_tool_history_projection(
-                    prepared,
-                    projection.clone(),
-                    projection.clone(),
-                    anchor.as_ref(),
-                );
-                *anchor_slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(SamplingProjectionCacheEntry::new(
-                        SamplingProjectionAnchor {
-                            prepared_items: items,
-                            projection,
-                        },
-                        &prepared.projection,
-                    ));
-                return prepared;
+                (projection, Some(anchor))
             }
-        }
-        tracing::debug!(target: "codex_core::context_manager::history",
-            tool_history_projection_policy = "sampling_checkpoints",
-            "selected provider-bound tool history projection"
-        );
-        let projection = tool_history.project_sampling(Arc::clone(&items));
+            None => {
+                tracing::debug!(target: "codex_core::context_manager::history",
+                    tool_history_projection_policy = "sampling_checkpoints",
+                    "selected provider-bound tool history projection"
+                );
+                (tool_history.project_sampling(Arc::clone(&items)), None)
+            }
+        };
         // Most prompts have identical sampling and fallback input. Reuse this
         // request's projection, including its substitutions;
         // a distinct fallback must still be projected independently.
@@ -268,7 +257,7 @@ impl ContextManager {
             tool_history.project_sampling(fallback_items)
         };
         let prepared =
-            apply_tool_history_projection(prepared, projection.clone(), fallback_projection, None);
+            apply_tool_history_projection(prepared, projection.clone(), fallback_projection, anchor.as_ref());
         if shares_input {
             *anchor_slot
                 .lock()
@@ -440,7 +429,7 @@ fn project_restored_user_images(items: &mut [ResponseItem]) -> bool {
 // Live user images are marked required before history admission. Only the
 // optional user-message form restored from history may be replaced; tool and
 // generated images have no such omission contract.
-pub(super) fn restored_user_image_projection(item: &ResponseItem) -> Option<ResponseItem> {
+pub fn restored_user_image_projection(item: &ResponseItem) -> Option<ResponseItem> {
     let ResponseItem::Message {
         id,
         role,

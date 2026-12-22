@@ -1,6 +1,8 @@
 //! Shape selected and ordinary wait outcomes, including the no-delivery cursor contract.
 use super::WaitArgs;
 use super::activity::WaitOutcome;
+use crate::agent::control::completion::Acceptance;
+use crate::agent::control::completion::CompletionReason;
 use crate::FunctionCallError;
 use crate::tools::context::{ToolOutput, ToolPayload};
 use crate::tools::handlers::multi_agents_common::{
@@ -59,21 +61,22 @@ pub(super) fn unopened_wait_result(
     args: &WaitArgs,
     cursor: Option<WakeEventId>,
     started: Instant,
-    reason: &'static str,
+    reason: CompletionReason,
 ) -> Result<WaitAgentResult, FunctionCallError> {
     if let Some(targets) = &args.targets {
         return Ok(WaitAgentResult::selected(
+            reason,
             json!({
                 "reason": reason,
                 "mode": args.completion_mode.unwrap_or_default(),
                 "outcomes": [],
                 "unresolved_targets": targets,
-                "acceptance": "not_evaluated",
+                "acceptance": Acceptance::NotEvaluated,
             }),
             None,
         ));
     }
-    if reason == "cancelled" {
+    if reason == CompletionReason::Cancelled {
         return Err(wait_cancelled());
     }
     Ok(input_only_result(turn, WaitOutcome::TimedOut, cursor, started))
@@ -161,7 +164,11 @@ fn completion_fold_note(count: usize) -> String {
 }
 
 impl WaitAgentResult {
-    pub(super) fn selected(mut completion: JsonValue, recovery: Option<JsonValue>) -> Self {
+    pub(super) fn selected(
+        reason: CompletionReason,
+        mut completion: JsonValue,
+        recovery: Option<JsonValue>,
+    ) -> Self {
         let mut message = SELECTED_WAIT_MESSAGE.to_string();
         if let Some(recovery) = recovery
             && let Some(first) = completion["outcomes"].as_array_mut().and_then(|outcomes| {
@@ -177,7 +184,7 @@ impl WaitAgentResult {
         }
         Self {
             message,
-            timed_out: completion["reason"] == "timed_out",
+            timed_out: reason == CompletionReason::TimedOut,
             completion: Some(completion),
             ..Default::default()
         }

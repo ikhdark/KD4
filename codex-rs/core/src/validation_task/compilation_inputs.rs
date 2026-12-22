@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
+use codex_tool_artifacts::source::code_sections::CompilationModulePaths;
 use sha2::{Digest, Sha256};
 
 use crate::file_dependency::DependencyState;
@@ -13,7 +14,7 @@ use crate::file_dependency::file_dependency_state;
 
 /// Reobserve only named compilation inputs; never enumerate the repository.
 /// Unavailable/oversized/concurrently changed files provide no change proof.
-pub(super) fn compilation_input_fingerprints(paths: Vec<PathBuf>) -> BTreeMap<PathBuf, String> {
+pub(crate) fn compilation_input_fingerprints(paths: Vec<PathBuf>) -> BTreeMap<PathBuf, String> {
     let mut result = BTreeMap::new();
     let mut remaining = 16 * 1024 * 1024u64;
     for path in paths.into_iter().take(256) {
@@ -48,20 +49,22 @@ pub(super) fn compilation_rust_inputs(
     let mut paths_left = MAX_INPUTS;
     let mut path_bytes_left = MAX_PATH_BYTES;
     let mut read_bytes_left = 128 * 1024 * 1024u64;
-    let mut enqueue = |pending: &mut std::collections::VecDeque<_>, path: PathBuf, crate_root| {
+    let mut charge = |path: &Path| {
         paths_left = paths_left.checked_sub(1)?;
         path_bytes_left = path_bytes_left.checked_sub(path.as_os_str().len())?;
-        pending.push_back((path, crate_root));
         Some(())
     };
     let mut pending = std::collections::VecDeque::new();
     for path in roots {
-        enqueue(&mut pending, path, true)?;
+        charge(&path)?;
+        pending.push_back((path, true));
     }
     for path in manifests {
-        enqueue(&mut pending, path, false)?;
+        charge(&path)?;
+        pending.push_back((path, false));
     }
     let mut named = BTreeSet::new();
+    let mut embedded = BTreeSet::new();
     let mut expanded = BTreeSet::new();
     let mut fingerprints = BTreeMap::new();
     while let Some((path, crate_root)) = pending.pop_front() {
@@ -103,13 +106,26 @@ pub(super) fn compilation_rust_inputs(
         if path.extension().is_some_and(|extension| extension == "rs")
             && expanded.insert(dunce::canonicalize(&path).unwrap_or_else(|_| path.clone()))
             && let Ok(source) = std::str::from_utf8(&bytes) {
-            for dependency in cached_compilation_module_paths(&path, source, digest, crate_root, deadline)? {
-                enqueue(&mut pending, dependency, false)?;
+            let links = cached_compilation_module_paths(&path, source, digest, crate_root, deadline)?;
+            for dependency in links.paths {
+                charge(&dependency)?;
+                pending.push_back((dependency, false));
+            }
+            // Match only exact patch receipts. Do not open paths supplied by
+            // macro operands or let an embedded .rs suppress a real module.
+            for asset in links.embedded {
+                let Ok(asset) = codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path_checked(asset)
+                    else { continue };
+                if !embedded.contains(asset.as_path()) {
+                    charge(asset.as_path())?;
+                    embedded.insert(asset.to_path_buf());
+                }
             }
         }
     }
     // An expired traversal cannot publish partial fingerprints as repair or
     // reuse proof; only a returned observation reaches the validation owner.
+    named.extend(embedded);
     (Instant::now() < deadline).then(|| (named.into_iter().collect(), fingerprints))
 }
 
@@ -121,7 +137,7 @@ struct CompilationModuleKey {
 }
 
 struct CompilationModuleEntry {
-    paths: Vec<PathBuf>,
+    paths: CompilationModulePaths,
     bytes: usize,
 }
 
@@ -141,7 +157,7 @@ static COMPILATION_MODULES: std::sync::LazyLock<StdMutex<CompilationModuleCache>
 
 fn cached_compilation_module_paths(
     path: &Path, source: &str, digest: [u8; 32], crate_root: bool, deadline: Instant,
-) -> Option<Vec<PathBuf>> {
+) -> Option<CompilationModulePaths> {
     let key = CompilationModuleKey { path: path.to_owned(), digest, crate_root };
     if let Some(paths) = COMPILATION_MODULES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         .entries.get(&key).map(|entry| entry.paths.clone())
@@ -154,12 +170,13 @@ fn cached_compilation_module_paths(
         path, source, crate_root, deadline.min(Instant::now() + Duration::from_secs(2)),
     )?;
     let complete = parsed.syntax_complete && parsed.discovery_complete;
-    let paths = parsed.paths;
+    let paths = parsed;
     let bytes = std::mem::size_of::<CompilationModuleKey>()
         .saturating_add(std::mem::size_of::<CompilationModuleEntry>())
         .saturating_add(key.path.capacity().saturating_mul(2))
-        .saturating_add(paths.capacity().saturating_mul(std::mem::size_of::<PathBuf>()))
-        .saturating_add(paths.iter().map(|path| path.capacity().saturating_mul(2)).sum::<usize>());
+        .saturating_add((paths.paths.capacity() + paths.embedded.capacity()).saturating_mul(std::mem::size_of::<PathBuf>()))
+        .saturating_add(paths.paths.iter().chain(&paths.embedded)
+            .map(|path| path.capacity().saturating_mul(2)).sum::<usize>());
     // Failed, timed-out and recovered parses never become complete warm hits.
     if complete && bytes <= COMPILATION_MODULE_CACHE_BYTES {
         let mut cache = COMPILATION_MODULES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

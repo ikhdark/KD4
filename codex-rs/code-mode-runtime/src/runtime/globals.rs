@@ -76,7 +76,9 @@ static AGGREGATES: BootstrapScript =
     BootstrapScript::new(include_str!("globals/promise_aggregates.js"), "promise aggregate provenance");
 static GRAPH: BootstrapScript = BootstrapScript::new(
     concat!(
-        "((classifyCommandExit) => {\n",
+        "((classifyCommandExit, statuses) => {\n",
+        "const {BatchStatus, ExecutionState, ExecShutdownStatus, SelectionStatus} = statuses;\n",
+        include_str!("selection.js"), "\n",
         include_str!("globals/command_facts.js"), "\n",
         include_str!("globals/graph/dependency_graph.js"), "\n",
         include_str!("globals/graph/decision_frontier.js"), "\n",
@@ -88,7 +90,11 @@ static GRAPH: BootstrapScript = BootstrapScript::new(
 // separators stable: installers share bindings and V8 caches the combined source.
 static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
     concat!(
-        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys, snapshotBytes, resolveNativeTool, commandFacts) => {\n",
+        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys, snapshotBytes, resolveNativeTool, commandFacts, statuses) => {\n",
+        "const {BatchStatus, ExecutionState, PatchChangeKind, PatchOutcome, RetrievalAvailability, StepStatus, ToolDispatchState, ToolEffectsState, ToolExecutionState, ToolFailureCode} = statuses;\n",
+        "const {ContinuationStopReason, FeatureStatus, HistoricalAuthenticity: Authenticity} = statuses;\n",
+        include_str!("selection.js"), "\n",
+        include_str!("globals/orchestration/discovery.js"), "\n",
         include_str!("globals/orchestration/search/search_pagination.js"), "\n",
         include_str!("globals/orchestration/sources/batch_workflows.js"), "\n",
         include_str!("globals/orchestration/files/guarded_line.js"), "\n",
@@ -111,6 +117,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         include_str!("globals/orchestration/commands/command_packets.js"), "\n",
         include_str!("globals/orchestration/orchestration.js"), "\n",
         include_str!("globals/orchestration/sources/source_retrieval.js"), "\n",
+        include_str!("globals/orchestration/sources/rust_diagnostics.js"), "\n",
         include_str!("globals/orchestration/prototypes.js"), "\n",
         include_str!("globals/orchestration/files/patch_plans.js"), "\n",
         include_str!("globals/orchestration/files/patch_drafts.js"), "\n",
@@ -139,6 +146,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
 // Prepared on the one-use isolate's thread beside the output projector. The
 // scripts are only run after admission, when cell-specific globals are bound.
 pub(super) struct PreparedHelpers<'s> {
+    statuses: v8::Local<'s, v8::Value>,
     text_encoding: v8::Local<'s, v8::Script>,
     aggregates: v8::Local<'s, v8::Script>,
     graph: v8::Local<'s, v8::Script>,
@@ -147,8 +155,10 @@ pub(super) struct PreparedHelpers<'s> {
 
 pub(super) fn prepare_helpers<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    statuses: v8::Local<'s, v8::Value>,
 ) -> Result<PreparedHelpers<'s>, String> {
     Ok(PreparedHelpers {
+        statuses,
         text_encoding: TEXT_ENCODING.prepare(scope)?,
         aggregates: AGGREGATES.prepare(scope)?,
         graph: GRAPH.prepare(scope)?,
@@ -206,9 +216,11 @@ pub(super) fn install_globals<'s>(
     }
     let projections_key = v8::String::new(scope, "output_projections")
         .ok_or_else(|| "failed to allocate output_projections key".to_string())?;
-    if global.set_lazy_data_property(scope, projections_key.into(), output_projections_callback)
-        != Some(true)
-    {
+    if global.set_lazy_data_property_with_data(
+        scope, projections_key.into(), output_projections_callback, prepared.statuses,
+        v8::PropertyAttribute::NONE, v8::SideEffectType::HasSideEffect,
+        v8::SideEffectType::HasSideEffect,
+    ) != Some(true) {
         return Err("failed to install lazy output_projections".to_string());
     }
     set_global(scope, global, "ALL_TOOL_NAMES", all_tool_names)?;
@@ -276,7 +288,7 @@ pub(super) fn install_globals<'s>(
         .map_err(|_| "invalid dependency graph factory".to_string())?;
     let classify = helper_function(scope, "classifyCommandExit", classify_command_exit)?;
     let receiver = v8::undefined(scope).into();
-    let command_facts = graph.call(scope, receiver, &[classify.into()])
+    let command_facts = graph.call(scope, receiver, &[classify.into(), prepared.statuses])
         .ok_or_else(|| "failed to initialize dependency graph helper".to_string())?;
     // Keep helper registration capabilities private to the owned closures.
     let factory = prepared.orchestration.run(scope)
@@ -301,7 +313,7 @@ pub(super) fn install_globals<'s>(
     factory.call(scope, receiver, &[
         register.into(), register_command, observe_graph.into(), read_file_full_snapshot.into(),
         callback_capacity.into(), expired_search_keys.into(),
-        snapshot_bytes.into(), resolve_native.into(), command_facts,
+        snapshot_bytes.into(), resolve_native.into(), command_facts, prepared.statuses,
     ])
         .ok_or_else(|| "failed to initialize orchestration helpers".to_string())?;
     Ok(())

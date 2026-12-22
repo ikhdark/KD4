@@ -1,3 +1,4 @@
+use crate::request_processors::outcome::{PhaseOutcome, finish_phase};
 use super::THREAD_PAGE_MAX_LIMIT;
 use super::ThreadRequestProcessor;
 use super::projection::apply_live_subagent_model;
@@ -192,9 +193,7 @@ impl ThreadRequestProcessor {
         }
         let status_observation = request_phase_observation(diagnostic_operation, "thread_list_status_hydration");
         self.refresh_loaded_thread_statuses(&mut threads).await;
-        if let Some(observation) = status_observation {
-            observation.finish("completed", serde_json::Value::Null);
-        }
+        finish_phase(status_observation, PhaseOutcome::Completed);
         Ok(ThreadListResponse {
             data: threads,
             next_cursor,
@@ -447,9 +446,7 @@ impl ThreadRequestProcessor {
                     )?;
                     Ok(page)
                 });
-            if let Some(observation) = observation {
-                observation.finish(if page.is_ok() { "completed" } else { "error" }, serde_json::Value::Null);
-            }
+            finish_phase(observation, PhaseOutcome::Completed.for_result(&page));
             let page = page?;
 
             let mut filtered = Vec::with_capacity(page.items.len());

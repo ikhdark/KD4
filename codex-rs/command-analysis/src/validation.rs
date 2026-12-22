@@ -12,6 +12,7 @@ pub use compilation_inputs::compilation_cargo_cwd;
 pub use compilation_inputs::compilation_source_selection;
 pub use compilation_inputs::compilation_wrapper_context;
 pub use compilation_inputs::explicit_compilation_inputs;
+pub(crate) use compilation_inputs::is_typescript_launch;
 pub use runners::repository_runners;
 
 /// Launch-time metadata, retained with the process through polling. Repository
@@ -178,13 +179,11 @@ pub async fn resolve_command_launch_analysis(
                 .to_ascii_lowercase();
             let binary = binary.strip_suffix(".exe").unwrap_or(&binary);
             let managed_lane = codex_shell_command::validation::is_python_launcher(binary)
-                && runners.iter().any(|runner| runner.matches(program, args)
-                    && runner.admission_runner.as_deref() == Some("rust_build_status")
-                    && runner.passthrough_after.as_deref() == Some("--"));
+                && runners.iter().any(|runner| runner.matches_rust_run_lane(program, args));
             let supported = matches!(binary, "cargo" | "cargo-real") || managed_lane || binary == "just"
                 && args.first().is_some_and(|arg| arg == "check-lane")
                 && runners.iter().any(|runner| runner.matches(program, args)
-                    && runner.admission_runner.as_deref() == Some("rust_build_status")
+                    && runner.is_rust_build_status()
                     && runner.operations.contains(&ValidationOperation::Check));
             if supported
                 && let (ValidationPolicyClassification::TargetedCompilation, selection) =

@@ -615,15 +615,8 @@ impl RolloutRecorder {
                 &mut lifecycle,
             )
             .await;
-            if let Some(lifecycle) = lifecycle {
-                match &result {
-                    Ok(reason) => lifecycle.finish(reason, serde_json::Value::Null),
-                    Err(err) => lifecycle.finish("error", serde_json::json!({
-                        "error_kind": format!("{:?}", err.kind()),
-                    })),
-                }
-            }
             if let Err(err) = &result {
+                writer::WriterExit::Error(err).finish(&mut lifecycle);
                 // This is the terminal background-task failure path. Normal I/O failures stay inside
                 // `rollout_writer`, are reported through command acks, and leave items buffered for retry.
                 writer_task_for_spawn.mark_failed(Arc::clone(err));

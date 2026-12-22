@@ -30,7 +30,6 @@ use codex_tools::ToolSpec;
 use super::ExecContext;
 use super::WAIT_TOOL_NAME;
 use super::packet_observation::CellDispatchLease;
-use super::response_adapter::runtime_response_cell_id;
 use super::runtime_response::emit_failed_code_mode_cell_item;
 use super::runtime_response::handle_runtime_response;
 use super::wait_spec::create_wait_tool;
@@ -122,15 +121,7 @@ impl CodeModeWaitHandler {
                     .code_mode_service
                     .record_output_budget(
                         &cell_id,
-                        args.max_tokens.map(|max_tokens| {
-                            max_tokens
-                                .min(
-                                    exec.turn.config.tool_output_token_limit.unwrap_or(
-                                        codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
-                                    ),
-                                )
-                                .min(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
-                        }),
+                        args.max_tokens.map(|tokens| tokens.min(exec.packet_output_limit())),
                         args.max_tokens.is_some(),
                     );
                 let effective_max_tokens = exec
@@ -141,16 +132,7 @@ impl CodeModeWaitHandler {
                 let observation = if args.terminate {
                     observe_cell_termination(&exec, &cell_id, None, Some(&cancellation_token)).await
                 } else {
-                    let turn_state = exec
-                        .session
-                        .input_queue
-                        .turn_state_for_sub_id(&exec.session.active_turn, &exec.turn.sub_id)
-                        .await;
-                    let (activity_rx, _) = exec
-                        .session
-                        .input_queue
-                        .subscribe_code_mode_activity(turn_state.as_deref(), false)
-                        .await;
+                    let (turn_state, activity_rx, _) = exec.subscribe_cell_activity().await;
                     // Buffered output is not a new model decision. The script
                     // owns its awaited continuation until explicit yield or
                     // completion; input and the idle bound remain steerable.
@@ -175,17 +157,16 @@ impl CodeModeWaitHandler {
                 let mut terminal_parent_call_id = None;
                 if let codex_code_mode::WaitOutcome::LiveCell(response) = &wait_response
                     && !observation_failed
-                    && super::runtime_response::runtime_response_is_terminal(response)
+                    && response.is_terminal()
                 {
                     // Only a live-cell wait can close a CodeCell. A missing
                     // cell is still an ordinary `wait` tool result, but there
                     // is no runtime object for the reducer to complete.
-                    let runtime_cell_id = runtime_response_cell_id(response);
                     terminal_parent_call_id = exec
                         .session
                         .services
                         .code_mode_service
-                        .cell_parent_call_id(runtime_cell_id);
+                        .cell_parent_call_id(response.cell_id());
                 }
                 // An already captured response does not need session-wide dialog
                 // clearance. Pending approvals remain owned by their operations.
@@ -222,8 +203,7 @@ impl CodeModeWaitHandler {
                 if let Some(signal) = authoritative_wait_signal {
                     output = super::response_projection::merge_code_mode_signal(output, signal);
                 }
-                super::delivery::attach_delivery_decision(&exec, &call_id, &cell_id, &mut output, delivery);
-                super::delivery::attach_sealed_receipt_handoff(&mut output, &exec.turn);
+                super::delivery::attach_delivery(&exec, &call_id, &cell_id, &mut output, delivery);
                 exec.turn
                     .turn_timing_state
                     .record_code_mode_projection_delivery(&call_id, &delivered_call_ids);
@@ -344,26 +324,31 @@ fn terminal_wait_owner_signal(
         // owner state. Retained terminal receipts arrive as LiveCell.
         codex_code_mode::WaitOutcome::MissingCell(_) => return None,
     };
-    let state = match response {
-        codex_code_mode::RuntimeResponse::Terminated { .. } => "terminated",
-        codex_code_mode::RuntimeResponse::Result { error_text, .. } => {
-            if error_text.is_some() {
-                "failed"
-            } else {
-                "completed"
-            }
-        }
-        codex_code_mode::RuntimeResponse::Yielded { .. }
-        | codex_code_mode::RuntimeResponse::ExplicitYield { .. } => return None,
-    };
+    let state = response.state();
+    if !state.is_terminal() {
+        return None;
+    }
     Some(serde_json::json!({
         "authoritative_wait_owner_v1": {
-            "adapter": "code_mode_cell",
-            "disposition": "terminal",
+            "adapter": crate::session::turn_execution::WaitOwnerAdapter::CodeModeCell.as_str(),
+            "disposition": crate::session::turn_execution::AuthoritativeWaitDisposition::Terminal.as_str(),
             "owner": cell_id.as_str(),
             "state_revision": state,
         }
     }))
+}
+
+impl ExecContext {
+    pub(super) async fn subscribe_cell_activity(&self) -> (
+        Option<Arc<tokio::sync::Mutex<crate::state::TurnState>>>,
+        tokio::sync::watch::Receiver<InputQueueActivity>,
+        Option<InputQueueActivity>,
+    ) {
+        let queue = &self.session.input_queue;
+        let turn_state = queue.turn_state_for_sub_id(&self.session.active_turn, &self.turn.sub_id).await;
+        let (receiver, pending) = queue.subscribe_code_mode_activity(turn_state.as_deref(), false).await;
+        (turn_state, receiver, pending)
+    }
 }
 
 /// One decision wait for either entry point. The session, not this observer,

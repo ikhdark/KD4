@@ -4,7 +4,7 @@ Provides completions for ripgrep's CLI for the nushell shell.
 
 use crate::flags::{CompletionType, defs::FLAGS};
 
-const PRELUDE: &'static str = r#"
+const PRELUDE: &str = r#"
 # Decode quoted literal values only. Never evaluate a shell expression.
 def rg-type-literal [word: string] {
   if ($word | str starts-with '"') {
@@ -62,7 +62,7 @@ export extern "rg" [
   ...paths: path # The paths to search
 "#;
 
-const TEMPLATE_CHOICES: &'static str =
+const TEMPLATE_CHOICES: &str =
     "def \"nu-complete rg !LONG!\" [] { [!CHOICES!] }\n";
 
 /// Generate completions for Nushell.

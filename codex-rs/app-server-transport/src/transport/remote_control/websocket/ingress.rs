@@ -4,6 +4,7 @@ use crate::transport::remote_control::client_tracker::IngressEffect;
 use crate::transport::remote_control::client_tracker::IngressTrackerEvent;
 use crate::transport::remote_control::client_tracker::OpeningReservations;
 use crate::transport::remote_control::client_tracker::PendingClientOpen;
+use crate::transport::remote_control::client_tracker::RetirementReason;
 use crate::transport::remote_control::client_tracker::Stopped;
 use crate::transport::remote_control::protocol::ClientEnvelope;
 use crate::transport::remote_control::protocol::ClientStreamChange;
@@ -67,11 +68,10 @@ async fn retire_ingress_stream(
     tracker: &mut ClientTracker,
     state: &Mutex<WebsocketState>,
     key: &ClientStreamKey,
-    reason: &'static str,
 ) {
     let mut state = state.lock().await;
     state.invalidate_client_message_stream(&key.0, &key.1);
-    tracker.close_client(key, reason);
+    tracker.close_client(key, RetirementReason::OutboundStopped);
 }
 
 #[expect(clippy::await_holding_invalid_type, reason = "one ingress owner serializes client lifecycle; transport waits are polled independently")]
@@ -93,7 +93,7 @@ pub(super) async fn run_client_ingress(
             break;
         }
         for key in stopped {
-            retire_ingress_stream(&mut tracker, &state, &key, "outbound_stopped").await;
+            retire_ingress_stream(&mut tracker, &state, &key).await;
         }
         // The state lock may have yielded to other writers while we retired
         // this batch. Recheck before exposing the new reader to replay.
@@ -124,7 +124,7 @@ pub(super) async fn run_client_ingress(
             let Some(key) = stopped else { break };
             // The tracker deletes the retirement only with the route, after
             // the state lock. Cancellation before that point leaves it intact.
-            retire_ingress_stream(&mut tracker, &state, &key, "outbound_stopped").await;
+            retire_ingress_stream(&mut tracker, &state, &key).await;
         }
         let mut index = 0;
         while index < waiting_to_open.len() {
@@ -274,7 +274,7 @@ pub(super) async fn run_client_ingress(
                     }
                     state.invalidate_client_message_stream(&client, &stream);
                     state.client_segment_reassembler.replay.retire_route(&client, Some(&stream));
-                    tracker.close_client(&(client, stream), "idle_expired");
+                    tracker.close_client(&(client, stream), RetirementReason::IdleExpired);
                 }
             }
         }

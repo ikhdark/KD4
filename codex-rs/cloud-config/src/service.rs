@@ -6,8 +6,9 @@
 use crate::backend::BackendBundleClient;
 use crate::backend::BundleRequestError;
 use crate::backend::RetryableFailureKind;
+use crate::metrics::FetchFailure;
+use crate::metrics::FetchPhase;
 use crate::metrics::FetchProgress;
-use crate::metrics::emit_fetch_attempt_metric;
 use crate::metrics::emit_fetch_final_metric;
 use crate::metrics::emit_load_metric;
 use crate::validation::validate_bundle;
@@ -34,7 +35,6 @@ const CLOUD_CONFIG_BUNDLE_MAX_ATTEMPTS: usize = 5;
 // A blocking validation that has already started cannot be cancelled. Keep its
 // permit until the worker exits, including after the startup observer times out.
 static BUNDLE_VALIDATION_SLOTS: Semaphore = Semaphore::const_new(2);
-const STARTUP_TRIGGER: &str = "startup";
 
 fn timeout_error(timeout: Duration) -> CloudConfigBundleLoadError {
     CloudConfigBundleLoadError::new(
@@ -166,21 +166,16 @@ impl CloudConfigBundleService {
                 Ok(result) if tokio::time::Instant::now() < deadline => result,
                 Ok(_) | Err(_) => Err(timeout_error(self.timeout)),
             };
-        emit_fetch_final_metric(STARTUP_TRIGGER, &progress, &load_result);
+        emit_fetch_final_metric(&progress, &load_result);
 
-        let result = match load_result {
-            Ok(result) => result.and_then(optional_bundle),
+        let result = load_result.map(|bundle| bundle.and_then(optional_bundle));
+        match &result {
             Err(err) => {
                 if err.code() == CloudConfigBundleLoadErrorCode::Timeout {
                     tracing::error!("{err}");
                 }
-                emit_load_metric(STARTUP_TRIGGER, "error", None);
-                return Err(err);
             }
-        };
-
-        match result.as_ref() {
-            Some(bundle) => {
+            Ok(Some(bundle)) => {
                 tracing::info!(
                     elapsed_ms = started_at.elapsed().as_millis(),
                     config_fragments = bundle.config_toml.baseline.len()
@@ -191,18 +186,16 @@ impl CloudConfigBundleService {
                         + bundle.requirements_toml.system_overlay.len(),
                     "Cloud config bundle downloaded; effective validation pending"
                 );
-                emit_load_metric("startup", "candidate", Some(bundle));
             }
-            None => {
+            Ok(None) => {
                 tracing::info!(
                     elapsed_ms = started_at.elapsed().as_millis(),
                     "Cloud config bundle load completed (none)"
                 );
-                emit_load_metric("startup", "candidate", /*bundle*/ None);
             }
         }
-
-        Ok(result)
+        emit_load_metric(&result);
+        result
     }
 
     async fn load_startup_bundle(
@@ -255,49 +248,37 @@ impl CloudConfigBundleService {
                 Arc::clone(&self.auth_manager),
                 &auth,
             );
-            progress.phase = "auth_check";
-            progress.failure_reason = "auth_epoch_changed";
+            progress.phase = FetchPhase::AuthCheck;
+            progress.failure_reason = FetchFailure::AuthEpochChanged;
             self.validate_current()?;
             self.check_deadline(deadline)?;
             progress.request_started(attempt);
-            match self.client.get_bundle(Arc::clone(&request_auth)).await {
+            let response = self.client.get_bundle(Arc::clone(&request_auth)).await;
+            progress.record_response(&response);
+            match response {
                 Ok(bundle) => {
-                    progress.last_status_code = None;
-                    emit_fetch_attempt_metric(STARTUP_TRIGGER, attempt, "success", None);
                     return self
                         .validate_remote_bundle(deadline, progress, bundle)
                         .await
                         .map(Some);
                 }
                 Err(BundleRequestError::Retryable(status)) => {
-                    progress.last_status_code = status.status_code();
-                    progress.phase = "retry_backoff";
-                    if self
-                        .retry_after_request_failure(STARTUP_TRIGGER, attempt, status)
-                        .await
-                    {
+                    progress.phase = FetchPhase::RetryBackoff;
+                    if self.retry_after_request_failure(attempt, status).await {
                         attempt += 1;
                         continue;
                     }
                 }
                 Err(BundleRequestError::Terminal(error)) => {
-                    progress.last_status_code = error.status_code();
-                    progress.failure_reason = "terminal_request";
-                    emit_fetch_attempt_metric(
-                        STARTUP_TRIGGER,
-                        attempt,
-                        "error",
-                        error.status_code(),
-                    );
+                    progress.failure_reason = FetchFailure::TerminalRequest;
                     return Err(error);
                 }
                 Err(BundleRequestError::Unauthorized {
                     status_code,
                     message,
                 }) => {
-                    progress.last_status_code = status_code;
-                    progress.phase = "auth_recovery";
-                    progress.failure_reason = "auth_recovery_failed";
+                    progress.phase = FetchPhase::AuthRecovery;
+                    progress.failure_reason = FetchFailure::AuthRecoveryFailed;
                     match self
                         .handle_unauthorized(
                             (&mut auth, &mut auth_recovery),
@@ -321,7 +302,7 @@ impl CloudConfigBundleService {
             break;
         }
 
-        progress.failure_reason = "request_retry_exhausted";
+        progress.failure_reason = FetchFailure::RequestRetryExhausted;
         tracing::error!("{CLOUD_CONFIG_BUNDLE_LOAD_FAILED_MESSAGE}");
         Err(CloudConfigBundleLoadError::new(
             CloudConfigBundleLoadErrorCode::RequestFailed,
@@ -346,7 +327,7 @@ impl CloudConfigBundleService {
         progress: &mut FetchProgress,
         bundle: CloudConfigBundle,
     ) -> Result<CloudConfigBundle, CloudConfigBundleLoadError> {
-        progress.phase = "validation";
+        progress.phase = FetchPhase::Validation;
         self.validate_current()?;
         let permit = BUNDLE_VALIDATION_SLOTS
             .acquire()
@@ -365,7 +346,7 @@ impl CloudConfigBundleService {
         })
         .await
         .map_err(|err| {
-            progress.failure_reason = "validation_worker_failed";
+            progress.failure_reason = FetchFailure::ValidationWorkerFailed;
             CloudConfigBundleLoadError::new(
                 CloudConfigBundleLoadErrorCode::Internal,
                 None,
@@ -374,11 +355,11 @@ impl CloudConfigBundleService {
         })?;
         let bundle = validated.inspect_err(|error: &CloudConfigBundleLoadError| {
             if error.code() == CloudConfigBundleLoadErrorCode::InvalidBundle {
-                progress.failure_reason = "invalid_bundle";
+                progress.failure_reason = FetchFailure::InvalidBundle;
             }
         })?;
 
-        progress.phase = "publication";
+        progress.phase = FetchPhase::Publication;
         // Keep the exact auth fence, and never admit a late validation result.
         // The loader fences publication separately.
         self.publish_if_current(|| {
@@ -389,12 +370,9 @@ impl CloudConfigBundleService {
 
     async fn retry_after_request_failure(
         &self,
-        trigger: &'static str,
         attempt: usize,
         status: RetryableFailureKind,
     ) -> bool {
-        let status_code = status.status_code();
-        emit_fetch_attempt_metric(trigger, attempt, "error", status_code);
         if attempt < CLOUD_CONFIG_BUNDLE_MAX_ATTEMPTS {
             tracing::warn!(
                 status = ?status,
@@ -423,7 +401,6 @@ impl CloudConfigBundleService {
         message: &str,
         progress: &mut FetchProgress,
     ) -> Result<UnauthorizedRecoveryAction, CloudConfigBundleLoadError> {
-        emit_fetch_attempt_metric(STARTUP_TRIGGER, attempt, "unauthorized", status_code);
         if auth_recovery.has_next() {
             tracing::warn!(
                 attempt,
@@ -461,7 +438,7 @@ impl CloudConfigBundleService {
                         tracing::error!(
                             "Auth recovery succeeded but no auth is available for cloud config bundle"
                         );
-                        progress.failure_reason = "auth_recovery_missing_auth";
+                        progress.failure_reason = FetchFailure::AuthRecoveryMissingAuth;
                         return Err(CloudConfigBundleLoadError::new(
                             CloudConfigBundleLoadErrorCode::Auth,
                             status_code,
@@ -470,7 +447,7 @@ impl CloudConfigBundleService {
                     };
                     *auth = refreshed_auth;
                     if !cloud_config_eligible_auth(auth) {
-                        progress.failure_reason = "auth_recovery_ineligible";
+                        progress.failure_reason = FetchFailure::AuthRecoveryIneligible;
                         return Err(CloudConfigBundleLoadError::new(
                             CloudConfigBundleLoadErrorCode::Auth,
                             status_code,
@@ -484,7 +461,7 @@ impl CloudConfigBundleService {
                         error = %failed,
                         "Failed to recover from unauthorized cloud config bundle request"
                     );
-                    progress.failure_reason = "auth_recovery_unrecoverable";
+                    progress.failure_reason = FetchFailure::AuthRecoveryUnrecoverable;
                     return Err(CloudConfigBundleLoadError::new(
                         CloudConfigBundleLoadErrorCode::Auth,
                         status_code,
@@ -499,7 +476,7 @@ impl CloudConfigBundleService {
                             max_attempts = CLOUD_CONFIG_BUNDLE_MAX_ATTEMPTS,
                             "Failed to recover from unauthorized cloud config bundle request; retrying"
                         );
-                        progress.phase = "auth_recovery_backoff";
+                        progress.phase = FetchPhase::AuthRecoveryBackoff;
                         sleep(backoff(attempt as u64)).await;
                     }
                     return Ok(UnauthorizedRecoveryAction::RetryNextAttempt);
@@ -511,7 +488,7 @@ impl CloudConfigBundleService {
             error = %message,
             "Cloud config bundle request was unauthorized and no auth recovery is available"
         );
-        progress.failure_reason = "auth_recovery_unavailable";
+        progress.failure_reason = FetchFailure::AuthRecoveryUnavailable;
         Err(CloudConfigBundleLoadError::new(
             CloudConfigBundleLoadErrorCode::Auth,
             status_code,

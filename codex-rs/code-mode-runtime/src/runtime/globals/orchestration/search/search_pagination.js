@@ -1,4 +1,5 @@
 const __codex_search_inventory_limit = 128;
+const FreshnessStatus = Object.freeze({Unknown: "unknown", Changed: "changed", Matches: "matches"});
 // Intended scope comes from the existing launch/path owner, never match paths.
 // Missing old-host provenance remains unknown, including on empty searches.
 const __codex_search_scope = (options, result) => {
@@ -176,14 +177,14 @@ const __codex_paginate_search = (search) => {
         if (result?.input_index !== index || result.path !== checks[index].path ||
             result.environment_id !== environment || result.source_sha256 !== source.sha256)
           throw new Error("search source freshness identity unavailable");
-        if (result.status === "unknown" && result.reason === "representation_unavailable") {
+        if (result.status === FreshnessStatus.Unknown && result.reason === "representation_unavailable") {
           // Hashes here came from checksum_file, not a rendered snapshot.
           // This hash-only batch reports representation uncertainty only after
           // a raw mismatch. Do not let a later read erase that observation.
           matches = false;
-        } else if (result.status === "changed") {
+        } else if (result.status === FreshnessStatus.Changed) {
           matches = false;
-        } else if (result.status === "matches" && result.checked_sha256 === source.sha256 &&
+        } else if (result.status === FreshnessStatus.Matches && result.checked_sha256 === source.sha256 &&
             typeof result.source_identity === "string" && Number.isSafeInteger(result.bytes_hashed)) {
           matches = result.source_identity === source.source_identity &&
             result.bytes_hashed === source.bytes_hashed && matches;

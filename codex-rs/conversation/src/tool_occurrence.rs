@@ -1,6 +1,7 @@
 //! Order-aware pairing for legacy histories. New provider ID collisions are
 //! assigned a fresh durable call ID before dispatch, not rejected or replayed.
 use codex_protocol::models::ResponseItem;
+use codex_tools::CodeModeToolSearchStatus;
 use std::collections::HashMap;
 
 /// Explicit call IDs only. The live recorder uses this before dispatch.
@@ -41,8 +42,10 @@ pub fn is_missing_result(item: &ResponseItem) -> bool {
                             && details["call_id"].as_str() == Some(call_id.as_str())
                     }))
         }
-        ResponseItem::ToolSearchOutput { execution, status, .. } => {
-            execution == "client" && status == "incomplete"
+        ResponseItem::ToolSearchOutput { execution, status, tools, omitted_result_count, .. } => {
+            tools.is_empty() && omitted_result_count.is_none()
+                && execution == CodeModeToolSearchStatus::EXECUTION
+                && status == CodeModeToolSearchStatus::Incomplete.as_str()
         }
         _ => false,
     }

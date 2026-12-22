@@ -146,8 +146,8 @@ fn merge(mut leaves: Vec<NumberLeaf>) -> Vec<NumberLeaf> {
 /// Index only by strict differences between comparable numeric limits. Rounding can place
 /// different limits at the same key (kept for the full predicate), never reverse their order.
 fn number_window_key(leaf: &NumberLeaf) -> Option<(Option<u64>, Option<u64>)> {
-    fn key(bound: Option<&BoundNumber>) -> Option<Option<u64>> {
-        let Some(bound) = bound else { return Some(None) };
+    fn key(bound: &BoundNumber) -> Option<u64> {
+        const SIGN: u64 = 1 << 63;
         let limit = bound.to_number();
         // The arbitrary-precision runtime can conservatively decline to order a decimal.
         // Signed/unsigned machine integers are always compared exactly in this build.
@@ -157,10 +157,17 @@ fn number_window_key(leaf: &NumberLeaf) -> Option<(Option<u64>, Option<u64>)> {
         }
         let value = limit.as_f64().filter(|value| value.is_finite())?;
         let bits = if value == 0.0 { 0 } else { value.to_bits() };
-        const SIGN: u64 = 1 << 63;
-        Some(Some(if bits & SIGN == 0 { bits ^ SIGN } else { !bits }))
+        Some(if bits & SIGN == 0 { bits ^ SIGN } else { !bits })
     }
-    Some((key(leaf.minimum.as_ref())?, key(leaf.maximum.as_ref())?))
+    let minimum = match leaf.minimum.as_ref() {
+        Some(bound) => Some(key(bound)?),
+        None => None,
+    };
+    let maximum = match leaf.maximum.as_ref() {
+        Some(bound) => Some(key(bound)?),
+        None => None,
+    };
+    Some((minimum, maximum))
 }
 
 /// Whether `outer` admits every real value `inner` does, divisors aside.

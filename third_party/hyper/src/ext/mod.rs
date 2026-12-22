@@ -220,7 +220,7 @@ impl HeaderCaseMap {
         self.0
             .try_append(name, orig)
             .map(|_| ())
-            .map_err(|_| crate::error::Parse::TooLarge)
+            .map_err(|_err| crate::error::Parse::TooLarge)
     }
 }
 

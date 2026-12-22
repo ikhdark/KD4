@@ -17,7 +17,7 @@ toolOutputSerializedBytes?: number,
  * Native tool-result token estimate for this request's full logical input,
  * including retained results. Subset of conversation_history; not provider usage.
  */
-toolOutputTokensEstimate?: number, currentInput: number, repositoryContext: number, skills: number, otherInjectedContext: number,
+toolOutputTokensEstimate?: number, currentInput: number, repositoryContext: number, otherInjectedContext: number,
 /**
  * Sum of the mutually exclusive category estimates above.
  */

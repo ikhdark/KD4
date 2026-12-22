@@ -110,12 +110,13 @@ impl LocalAgentTaskStore {
             }
         }
         sqlx::query(
-            "UPDATE workspace_actors SET actor_id = ?, attempt_id = ?, state = 'active',
+            "UPDATE workspace_actors SET actor_id = ?, attempt_id = ?, state = ?,
              last_progress_at = ?, lease_expires_at = ?, nudge_sent_at = NULL
              WHERE assignment_id = ? AND attempt_id = ?",
         )
         .bind(format!("attempt:{}", next.attempt_id))
         .bind(next.attempt_id.to_string())
+        .bind(WorkspaceActorState::Active.as_str())
         .bind(encode(&next.created_at)?)
         .bind(encode(
             &(next.created_at + chrono::Duration::seconds(crate::DEFAULT_WORKSPACE_LEASE_SECONDS)),
@@ -126,7 +127,7 @@ impl LocalAgentTaskStore {
         .await?;
         let gate_now = Utc::now();
         let gate_epoch = 0;
-        for kind in [GateKind::Review, GateKind::Verification] {
+        for kind in GateKind::ATTEMPT_SCOPED {
             let correction_gate = AgentGate {
                 assignment_id,
                 kind,

@@ -35,12 +35,25 @@ impl ToolExecutor<ToolInvocation> for StructuredQueryHandler {
     }
 
     fn spec(&self) -> ToolSpec {
+        use codex_tool_artifacts::structured_query::Query;
+        let aliases = || JsonSchema::array(JsonSchema::string(None), None).allow_null();
+        let query = JsonSchema::object(BTreeMap::from([
+            ("filter".into(), JsonSchema::object(BTreeMap::new(), None, Some(true.into())).allow_null()),
+            ("group_by".into(), aliases()),
+            ("measures".into(), aliases()),
+            ("limit".into(), JsonSchema {
+                minimum: Some(0.into()),
+                maximum: Some(Query::MAX_ROW_LIMIT.into()),
+                ..JsonSchema::integer(None)
+            }.allow_null()),
+        ]), None, Some(true.into()));
         ToolSpec::Function(ResponsesApiTool {
             name: "query_structured".into(),
             description: concat!(
-                "Native derived projections over 1-64 local files or artifact:<own authenticated id>. query:{format:jsonl|json|csv|tsv,select:{alias:pointer or {op:byte_len|char_len|line_count|sha256|prefix|num_sub|coalesce,pointer,other?:pointer,n?:prefix chars}},",
+                "Native derived projections over 1-64 local files or artifact:<own authenticated snapshot id> (for command logs use read_tool_output). ",
+                "query:{format:jsonl|json|csv|tsv,select:{alias:pointer or {op:byte_len|char_len|line_count|sha256|prefix|num_sub|coalesce,pointer,other?:pointer,n?:prefix chars}},",
                 "filter?:{pointer,op:eq|ne|lt|le|gt|ge|contains|exists|missing,value?} or {eq:[pointer,value]} or {pointer,regex} or {pointer,in:[...]} or {all:[...]}|{any:[...]}|{not:...},",
-                "group_by?:aliases[],measures?:aliases[] (finite f64 stats/nearest-rank quantiles),",
+                "group_by?:aliases[],measures?:aliases[] (string aliases for finite f64 stats/nearest-rank quantiles; groups already include count),",
                 "correlate_by?:pointer (previous matching projection per key per file),",
                 "top_k?:{field:alias,k:1..100},limit?:0..1000 (default 20),",
                 "malformed_rows?:error|skip|report,after?:prior pins (new rows only; lag resets)}. ",
@@ -48,6 +61,8 @@ impl ToolExecutor<ToolInvocation> for StructuredQueryHandler {
                 "LF pins exclude incomplete tails except JSON. ",
                 "File order then byte order. ",
                 "Up to 512 MiB total, 8 MiB/row (JSONL excludes LF/CRLF). ",
+                "Select up to 32 scalars per row; strings must fit 8192 UTF-8 bytes even beyond limit. ",
+                "For long strings use {op:'prefix',pointer,n:160}, byte_len or sha256. ",
                 "Measures, top_k and num_sub accept finite numbers and numeric strings. ",
                 "Locators reference pins[source], not edit guards or inspection evidence. ",
                 "Returns pins:object keyed by path, groups:array of {key,count,stats}, rows:array of {fields,locator,previous?}, scanned: number, matched: number, pairs: number, top:array of [score,event]. ",
@@ -56,7 +71,7 @@ impl ToolExecutor<ToolInvocation> for StructuredQueryHandler {
             strict:false,defer_loading:None,
             parameters:JsonSchema::object(BTreeMap::from([
                 ("paths".into(),JsonSchema::array(JsonSchema::string(None),None)),
-                ("query".into(),JsonSchema::object(BTreeMap::new(),None,Some(true.into()))),
+                ("query".into(), query),
             ]),Some(vec!["paths".into(),"query".into()]),Some(false.into())),
             output_schema:None,
         })
@@ -65,7 +80,9 @@ impl ToolExecutor<ToolInvocation> for StructuredQueryHandler {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             use codex_tool_artifacts::structured_query::Source;
-            let fail = FunctionCallError::RespondToModel;
+            let fail = |message| {
+                super::read_tool_output::settled_recovery_failure(FunctionCallError::RespondToModel(message))
+            };
             let ToolPayload::Function { ref arguments } = invocation.payload else {
                 return Err(fail("expected query arguments".into()));
             };

@@ -1,19 +1,8 @@
-use codex_code_mode::CellId;
 use codex_code_mode::ImageDetail as CodeModeImageDetail;
 use codex_code_mode::OutputAttribution;
-use codex_code_mode::RuntimeResponse;
 use codex_protocol::models::DEFAULT_IMAGE_DETAIL;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ImageDetail;
-
-pub(super) fn runtime_response_cell_id(response: &RuntimeResponse) -> &CellId {
-    match response {
-        RuntimeResponse::Yielded { cell_id, .. }
-        | RuntimeResponse::ExplicitYield { cell_id, .. }
-        | RuntimeResponse::Terminated { cell_id, .. }
-        | RuntimeResponse::Result { cell_id, .. } => cell_id,
-    }
-}
 
 trait IntoProtocol<T> {
     fn into_protocol(self) -> T;

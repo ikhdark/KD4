@@ -21,8 +21,10 @@ function focusSource({integer, group, lines, check, isLineWindow, window, bytes}
       }
       if (query.length) {
         [start, end] = query;
-        check((query.length === 2 || query.length === 3) && isLineWindow("lines", start, end) && start <= last,
-          "invalid focus range: " + path);
+        check((query.length === 2 || query.length === 3) && isLineWindow("lines", start, end),
+          "query " + answer.index + " for " + path + ": expected [start,end,filter?] with positive ordered line numbers; use a literal or RegExp alone to search");
+        check(start <= last, "query " + answer.index + " for " + path + " starts at " + start +
+          " past EOF (" + last + " lines); verify the selected file and range");
       }
       if (end > last) {
         answer.requested_end = end;

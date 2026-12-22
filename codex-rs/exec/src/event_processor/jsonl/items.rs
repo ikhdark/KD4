@@ -3,7 +3,6 @@
 use codex_app_server_protocol::CollabAgentTool;
 use codex_app_server_protocol::CollabAgentToolCallStatus;
 use codex_app_server_protocol::CommandExecutionStatus;
-use codex_app_server_protocol::DynamicToolCallStatus;
 use codex_app_server_protocol::McpToolCallStatus;
 use codex_app_server_protocol::PatchApplyStatus;
 use codex_app_server_protocol::PatchChangeKind;
@@ -15,6 +14,7 @@ use super::SettledItem;
 use crate::event_processor::EvidenceDigest;
 use crate::event_processor::can_track_output_item;
 use crate::event_processor::final_message_candidate;
+use crate::event_processor::is_code_mode_cell;
 use crate::event_processor::item_is_in_progress;
 use crate::exec_events::AgentMessageItem;
 use crate::exec_events::CodeModeCellItem;
@@ -113,7 +113,7 @@ impl EventProcessorWithJsonOutput {
                 status,
                 error,
                 ..
-            } if namespace == "codex.internal" && tool == "code_mode_cell" => {
+            } if is_code_mode_cell(Some(&namespace), &tool) => {
                 let call_id = arguments.get("call_id")?.as_str()?.to_string();
                 let cell_id = arguments.get("cell_id")?.as_str()?.to_string();
                 Some(ExecThreadItem {
@@ -121,17 +121,7 @@ impl EventProcessorWithJsonOutput {
                     details: ThreadItemDetails::CodeModeCell(CodeModeCellItem {
                         call_id,
                         cell_id,
-                        status: match arguments.get("state").and_then(|value| value.as_str()) {
-                            Some("yielded") => CodeModeCellStatus::Yielded,
-                            Some("terminated") => CodeModeCellStatus::Terminated,
-                            _ => match status {
-                                DynamicToolCallStatus::InProgress => CodeModeCellStatus::InProgress,
-                                DynamicToolCallStatus::Completed => CodeModeCellStatus::Completed,
-                                DynamicToolCallStatus::Failed => CodeModeCellStatus::Failed,
-                                DynamicToolCallStatus::Cancelled => CodeModeCellStatus::Cancelled,
-                                DynamicToolCallStatus::Unknown => CodeModeCellStatus::Unknown,
-                            },
-                        },
+                        status: CodeModeCellStatus::from_call(&arguments, &status),
                         error: error.unwrap_or_default(),
                     }),
                 })

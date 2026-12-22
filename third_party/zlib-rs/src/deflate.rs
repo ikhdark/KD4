@@ -95,6 +95,7 @@ impl<'a> DeflateStream<'a> {
     ///
     /// [`pointer::as_ref`]: https://doc.rust-lang.org/core/primitive.pointer.html#method.as_ref
     #[inline(always)]
+    #[cfg(feature = "__internal-api")]
     pub unsafe fn from_stream_ref(strm: *const z_stream) -> Option<&'a Self> {
         {
             // Safety: ptr points to a valid value of type z_stream (if non-null)
@@ -118,6 +119,7 @@ impl<'a> DeflateStream<'a> {
         unsafe { &mut *(self as *mut DeflateStream as *mut z_stream) }
     }
 
+    #[cfg(feature = "__internal-api")]
     pub fn pending(&self) -> (usize, u8) {
         (
             self.state.bit_writer.pending.pending,
@@ -126,6 +128,7 @@ impl<'a> DeflateStream<'a> {
     }
 
     /// Last number of used bits when going to a byte boundary.
+    #[cfg(feature = "__internal-api")]
     pub fn bits_used(&self) -> u8 {
         self.state.bit_writer.bits_used
     }
@@ -143,6 +146,7 @@ impl<'a> DeflateStream<'a> {
 /// number of elements in hash table
 pub(crate) const HASH_SIZE: usize = 65536;
 /// log2(HASH_SIZE)
+#[cfg(feature = "__internal-api")]
 const HASH_BITS: usize = 16;
 
 /// Maximum value for memLevel in deflateInit2
@@ -507,7 +511,7 @@ pub fn set_dictionary(stream: &mut DeflateStream, mut dictionary: &[u8]) -> Retu
 
     // when using zlib wrappers, compute Adler-32 for provided dictionary
     if wrap == 1 {
-        stream.adler = adler32(stream.adler as u32, dictionary) as z_checksum;
+        stream.adler = adler32(stream.adler, dictionary) as z_checksum;
     }
 
     // avoid computing Adler-32 in read_buf
@@ -563,6 +567,7 @@ pub fn set_dictionary(stream: &mut DeflateStream, mut dictionary: &[u8]) -> Retu
     ReturnCode::Ok
 }
 
+#[cfg(feature = "__internal-api")]
 pub fn prime(stream: &mut DeflateStream, mut bits: i32, value: i32) -> ReturnCode {
     // our logic actually supports up to 32 bits.
     debug_assert!(bits <= 16, "zlib only supports up to 16 bits here");
@@ -604,6 +609,7 @@ pub fn prime(stream: &mut DeflateStream, mut bits: i32, value: i32) -> ReturnCod
     ReturnCode::Ok
 }
 
+#[cfg(feature = "__internal-api")]
 pub fn copy<'a>(
     dest: &mut MaybeUninit<DeflateStream<'a>>,
     source: &mut DeflateStream<'a>,
@@ -814,6 +820,7 @@ fn lm_set_level(state: &mut State, level: i8) {
     state.level = level;
 }
 
+#[cfg(feature = "__internal-api")]
 pub fn tune(
     stream: &mut DeflateStream,
     good_length: usize,
@@ -1710,7 +1717,7 @@ pub(crate) fn read_buf_window(stream: &mut DeflateStream, offset: usize, size: u
         unsafe { window.copy_and_initialize(offset..offset + len, stream.next_in) };
 
         let data = &stream.state.window.filled()[offset..][..len];
-        stream.adler = adler32(stream.adler as u32, data) as _;
+        stream.adler = adler32(stream.adler, data) as _;
     } else {
         let window = &mut stream.state.window;
         // SAFETY: len is bounded by avail_in, so this copy is in bounds.
@@ -2457,7 +2464,7 @@ fn flush_bytes(stream: &mut DeflateStream, mut bytes: &[u8]) -> ControlFlow<Retu
         state.bit_writer.pending.extend(&bytes[..copy]);
 
         stream.adler = crc32(
-            stream.adler as u32,
+            stream.adler,
             &state.bit_writer.pending.pending()[beg..],
         ) as z_checksum;
 
@@ -2478,7 +2485,7 @@ fn flush_bytes(stream: &mut DeflateStream, mut bytes: &[u8]) -> ControlFlow<Retu
     state.bit_writer.pending.extend(bytes);
 
     stream.adler = crc32(
-        stream.adler as u32,
+        stream.adler,
         &state.bit_writer.pending.pending()[beg..],
     ) as z_checksum;
     state.gzindex = 0;
@@ -2554,7 +2561,7 @@ pub fn deflate(stream: &mut DeflateStream, flush: DeflateFlush) -> ReturnCode {
 
         /* Save the adler32 of the preset dictionary: */
         if stream.state.strstart != 0 {
-            let adler = stream.adler as u32;
+            let adler = stream.adler;
             stream.state.bit_writer.pending.extend(&adler.to_be_bytes());
         }
 
@@ -2600,7 +2607,7 @@ pub fn deflate(stream: &mut DeflateStream, flush: DeflateFlush) -> ReturnCode {
             }
             Some(gzhead) => {
                 stream.state.bit_writer.pending.extend(&[gzhead.flags()]);
-                let bytes = (gzhead.time as u32).to_le_bytes();
+                let bytes = gzhead.time.to_le_bytes();
                 stream.state.bit_writer.pending.extend(&bytes);
                 stream
                     .state
@@ -2615,7 +2622,7 @@ pub fn deflate(stream: &mut DeflateStream, flush: DeflateFlush) -> ReturnCode {
 
                 if gzhead.hcrc != 0 {
                     stream.adler = crc32(
-                        stream.adler as u32,
+                        stream.adler,
                         stream.state.bit_writer.pending.pending(),
                     ) as z_checksum
                 }
@@ -2774,17 +2781,17 @@ pub fn deflate(stream: &mut DeflateStream, flush: DeflateFlush) -> ReturnCode {
         let crc_fold = core::mem::take(&mut stream.state.crc_fold);
         stream.adler = crc_fold.finish() as z_checksum;
 
-        let adler = stream.adler as u32;
+        let adler = stream.adler;
         stream.state.bit_writer.pending.extend(&adler.to_le_bytes());
 
-        let total_in = stream.total_in as u32;
+        let total_in = stream.total_in;
         stream
             .state
             .bit_writer
             .pending
             .extend(&total_in.to_le_bytes());
     } else if stream.state.wrap == 1 {
-        let adler = stream.adler as u32;
+        let adler = stream.adler;
         stream.state.bit_writer.pending.extend(&adler.to_be_bytes());
     }
 
@@ -2863,6 +2870,7 @@ pub fn compress<'a>(
     compress_with_flush(output, input, config, DeflateFlush::Finish)
 }
 
+#[cfg(feature = "__internal-api")]
 pub fn compress_slice_with_flush<'a>(
     output: &'a mut [u8],
     input: &[u8],
@@ -3145,6 +3153,7 @@ impl Heap {
 ///     - `head.extra` is `NULL` or is readable for at least `head.extra_len` bytes
 ///     - `head.name` is `NULL` or satisfies the requirements of [`core::ffi::CStr::from_ptr`]
 ///     - `head.comment` is `NULL` or satisfies the requirements of [`core::ffi::CStr::from_ptr`]
+#[cfg(feature = "__internal-api")]
 pub unsafe fn set_header<'a>(
     stream: &mut DeflateStream<'a>,
     head: Option<&'a mut gz_header>,
@@ -3160,6 +3169,7 @@ pub unsafe fn set_header<'a>(
 // zlib format overhead
 const ZLIB_WRAPLEN: usize = 6;
 // gzip format overhead
+#[cfg(feature = "__internal-api")]
 const GZIP_WRAPLEN: usize = 18;
 
 const DEFLATE_HEADER_BITS: usize = 3;
@@ -3193,6 +3203,7 @@ const fn deflate_quick_overhead(x: usize) -> usize {
 /// every combination of windowBits and memLevel.  But even the conservative
 /// upper bound of about 14% expansion does not seem onerous for output buffer
 /// allocation.
+#[cfg(feature = "__internal-api")]
 pub fn bound(stream: Option<&mut DeflateStream>, source_len: usize) -> usize {
     // on windows, c_ulong is only a 32-bit integer
     let mask = core::ffi::c_ulong::MAX as usize;
@@ -3292,6 +3303,7 @@ pub fn bound(stream: Option<&mut DeflateStream>, source_len: usize) -> usize {
 /// # Safety
 ///
 /// The `dictionary` must have enough space for the dictionary.
+#[cfg(feature = "__internal-api")]
 pub unsafe fn get_dictionary(stream: &DeflateStream<'_>, dictionary: *mut u8) -> usize {
     let s = &stream.state;
     let len = Ord::min(s.strstart + s.lookahead, s.w_size);

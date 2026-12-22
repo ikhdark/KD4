@@ -13,7 +13,6 @@ codex-analytics = { workspace = true }
 codex-api = { workspace = true }
 codex-code-mode-protocol = { workspace = true }
 codex-conversation = { workspace = true }
-codex-feedback = { workspace = true }
 codex-git-utils = { workspace = true }
 codex-http-client = { workspace = true }
 codex-login = { workspace = true }

@@ -53,7 +53,6 @@ codex-protocol = { workspace = true }
 codex-app-server-protocol-types = { workspace = true }
 codex-app-server-protocol-projection = { workspace = true }
 codex-app-server-transport = { workspace = true }
-codex-feedback = { workspace = true }
 codex-file-system = { workspace = true }
 codex-rmcp-client = { workspace = true }
 codex-rollout = { workspace = true }

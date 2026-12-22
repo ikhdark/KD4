@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
-use codex_analytics::SkillInvocation;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
@@ -18,6 +17,8 @@ use crate::session::context_window;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
+use crate::tool_history::PressureRetirementTrigger;
+use codex_conversation::tool_history::PressureRetirementReason;
 
 use super::planning_failure_with_timing;
 
@@ -102,7 +103,6 @@ pub(super) async fn run_pending_input_pre_sampling_compact(
     turn_context: &Arc<TurnContext>,
     client_session: &mut ModelClientSession,
     step_context: Arc<StepContext>,
-    selected_skill_invocations: &[SkillInvocation],
     projected_prompt_pressure: ProjectedPromptPressure,
     pending_body_floor_tokens: i64,
     pending_body_growth_tokens: i64,
@@ -222,7 +222,6 @@ pub(super) async fn run_pending_input_pre_sampling_compact(
     run_auto_compact(
         sess,
         step_context,
-        selected_skill_invocations,
         client_session,
         /*prefetched_world_state*/ None,
         CompactionReason::ContextLimit,
@@ -298,6 +297,45 @@ impl ContextPressureRelief {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RetirementOutcome {
+    CancelledOrAbandoned,
+    CancelledOrStale,
+    PublicationFailed,
+    NoLimit,
+    BelowTarget,
+    InsufficientReclaim,
+    EstimateUnavailable,
+    NoEligibleOutputs,
+    LogicalPromptUnavailable,
+    NotCostEffective,
+    RewriteExceedsLimit,
+    CommittedEstimateUnavailable,
+    CommittedPressureExceeded,
+    Retired,
+}
+
+impl RetirementOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::CancelledOrAbandoned => "cancelled_or_abandoned",
+            Self::CancelledOrStale => "cancelled_or_stale",
+            Self::PublicationFailed => "publication_failed",
+            Self::NoLimit => "no_limit",
+            Self::BelowTarget => "below_target",
+            Self::InsufficientReclaim => "insufficient_reclaim",
+            Self::EstimateUnavailable => "estimate_unavailable",
+            Self::NoEligibleOutputs => "no_eligible_outputs",
+            Self::LogicalPromptUnavailable => "logical_prompt_unavailable",
+            Self::NotCostEffective => "not_cost_effective",
+            Self::RewriteExceedsLimit => "rewrite_exceeds_limit",
+            Self::CommittedEstimateUnavailable => "committed_estimate_unavailable",
+            Self::CommittedPressureExceeded => "committed_pressure_exceeded",
+            Self::Retired => "retired",
+        }
+    }
+}
+
 /// Content-free observations attached to existing turn timing; no new queues or policy.
 /// Drop also records cancellation without calling an abandoned attempt a success.
 struct RetirementAttemptObservation<'a> {
@@ -309,8 +347,8 @@ struct RetirementAttemptObservation<'a> {
     thread_id: &'a codex_protocol::ThreadId,
     turn_id: &'a str,
     started: std::time::Instant,
-    trigger: &'static str,
-    outcome: &'static str,
+    trigger: PressureRetirementTrigger,
+    outcome: RetirementOutcome,
     projected: bool,
     kept_generations: usize,
     limits_observed: bool,
@@ -327,7 +365,7 @@ impl<'a> RetirementAttemptObservation<'a> {
     fn new(
         sess: &'a Session,
         turn: &'a TurnContext,
-        trigger: &'static str,
+        trigger: PressureRetirementTrigger,
         projected: bool,
         kept_generations: usize,
     ) -> Self {
@@ -341,7 +379,7 @@ impl<'a> RetirementAttemptObservation<'a> {
             turn_id: &turn.sub_id,
             started: std::time::Instant::now(),
             trigger,
-            outcome: "cancelled_or_abandoned",
+            outcome: RetirementOutcome::CancelledOrAbandoned,
             projected,
             kept_generations,
             limits_observed: false,
@@ -367,12 +405,32 @@ impl<'a> RetirementAttemptObservation<'a> {
         self.full_limit = status.full_context_window_limit;
     }
 
+    fn publication_succeeded(&mut self, result: std::io::Result<bool>) -> bool {
+        match result {
+            Ok(true) => return true,
+            Ok(false) => self.outcome = RetirementOutcome::CancelledOrStale,
+            Err(error) => {
+                let message = match self.trigger {
+                    PressureRetirementTrigger::ModelSwitch =>
+                        "model-switch retirement was not recorded; leaving history unchanged",
+                    PressureRetirementTrigger::Proactive =>
+                        "proactive context retirement was not recorded; leaving history unchanged",
+                    PressureRetirementTrigger::ContextLimit =>
+                        "context-pressure retirement was not recorded; compacting instead",
+                };
+                tracing::warn!(target: "codex_core::session::turn", %error, "{message}");
+                self.outcome = RetirementOutcome::PublicationFailed;
+            }
+        }
+        false
+    }
+
     fn checkpoint_evidence(&self) -> serde_json::Value {
         let outputs = self.output_decisions["rows"].as_array().into_iter().flatten()
-            .filter(|row| row["reason"] == "selected").collect::<Vec<_>>();
+            .filter(|row| PressureRetirementReason::Selected.matches(&row["reason"])).collect::<Vec<_>>();
         serde_json::json!({
             "version":1, "event_id":self.event_id,
-            "trigger":self.trigger, "kept_generations":self.kept_generations,
+            "trigger":self.trigger.as_str(), "kept_generations":self.kept_generations,
             "pressure_tokens":self.limits_observed.then_some(self.pressure_tokens),
             "scope_tokens":self.limits_observed.then_some(self.scope_tokens),
             "scope_limit":self.scope_limit, "full_limit":self.full_limit,
@@ -388,7 +446,7 @@ impl Drop for RetirementAttemptObservation<'_> {
     fn drop(&mut self) {
         self.timing.record_context_retirement(&self.event_id, self.started, serde_json::json!({
             "thread_id":self.thread_id, "turn_id":self.turn_id,
-            "trigger":self.trigger, "outcome":self.outcome, "published":self.published,
+            "trigger":self.trigger.as_str(), "outcome":self.outcome.as_str(), "published":self.published,
             "projected":self.projected, "kept_generations":self.kept_generations,
             "limits_observed":self.limits_observed, "pressure_tokens":self.pressure_tokens,
             "scope_tokens":self.scope_tokens, "scope_limit":self.scope_limit,
@@ -404,8 +462,8 @@ impl Drop for RetirementAttemptObservation<'_> {
                 retirement_event_id = self.event_id.as_str(),
                 thread_id = %self.thread_id,
                 turn_id = self.turn_id,
-                trigger = self.trigger,
-                outcome = self.outcome,
+                trigger = self.trigger.as_str(),
+                outcome = self.outcome.as_str(),
                 projected = self.projected,
                 kept_generations = self.kept_generations,
                 limits_observed = self.limits_observed,
@@ -434,7 +492,6 @@ impl Drop for RetirementAttemptObservation<'_> {
 pub(super) fn run_auto_compact<'a>(
     sess: &'a Arc<Session>,
     step_context: Arc<StepContext>,
-    selected_skill_invocations: &'a [SkillInvocation],
     client_session: &'a mut ModelClientSession,
     prefetched_world_state: Option<Arc<WorldState>>,
     reason: CompactionReason,
@@ -454,11 +511,16 @@ pub(super) fn run_auto_compact<'a>(
         // shows how often the window was relieved, by which means and how long
         // the turn waited for it. A failed or cancelled attempt writes none.
         let relief_started = std::time::Instant::now();
-        let relief_row = |relief: &'static str| {
+        let relief_row = |relief: ContextPressureRelief| {
+            let (relief, branch) = match relief {
+                ContextPressureRelief::RoutineRetirement => ("retirement", "routine_retirement"),
+                ContextPressureRelief::Compaction => ("compaction", "inline_remote"),
+                ContextPressureRelief::BudgetExhausted => unreachable!("no relief was delivered"),
+            };
             serde_json::json!({
                 "turn_id": turn_context.sub_id,
                 "relief": relief,
-                "branch": if relief == "retirement" { "routine_retirement" } else { "inline_remote" },
+                "branch": branch,
                 "soft_basis": turn_context.config.model_auto_compact_token_limit_scope,
                 "completed_tool_history_projection": turn_context.config.completed_tool_history_projection,
                 "reason": reason,
@@ -482,9 +544,9 @@ pub(super) fn run_auto_compact<'a>(
             return if cancellation_token.is_cancelled() {
                 Err(CodexErr::TurnAborted)
             } else {
-                sess.record_diagnostic("context_pressure_relief", relief_row("retirement"))
-                    .await;
-                Ok(ContextPressureRelief::RoutineRetirement)
+                let relief = ContextPressureRelief::RoutineRetirement;
+                sess.record_diagnostic("context_pressure_relief", relief_row(relief)).await;
+                Ok(relief)
             };
         }
         if cancellation_token.is_cancelled() {
@@ -514,7 +576,6 @@ pub(super) fn run_auto_compact<'a>(
         run_inline_remote_compact_task(
             sess,
             &step_context,
-            selected_skill_invocations,
             client_session,
             &world_state,
             reason,
@@ -543,8 +604,8 @@ pub(super) fn run_auto_compact<'a>(
                 ));
             }
         }
-        sess.record_diagnostic("context_pressure_relief", relief_row("compaction"))
-            .await;
-        Ok(ContextPressureRelief::Compaction)
+        let relief = ContextPressureRelief::Compaction;
+        sess.record_diagnostic("context_pressure_relief", relief_row(relief)).await;
+        Ok(relief)
     })
 }

@@ -19,6 +19,8 @@ use crate::tools::registry::ToolExecutor;
 
 pub(crate) struct CanonicalPathsHandler;
 
+use codex_protocol::artifact::PathStatus;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Arguments {
@@ -56,7 +58,7 @@ impl ToolExecutor<ToolInvocation> for CanonicalPathsHandler {
                         "properties":{
                             "path":{"type":"string"}, "absolute_path":{"type":["string","null"]},
                             "canonical_path":{"type":["string","null"]},
-                            "status":{"enum":["resolved","invalid_path","not_found","access_denied","unsupported","error"]},
+                            "status":{"enum":PathStatus::ALL},
                             "error":{"type":["string","null"]}
                         },
                         "required":["path","absolute_path","canonical_path","status","error"]
@@ -121,17 +123,17 @@ impl ToolExecutor<ToolInvocation> for CanonicalPathsHandler {
                     Ok(path) => path,
                     Err(err) => {
                         results.push(json!({"path":input,"absolute_path":null,"canonical_path":null,
-                            "status":"invalid_path","error":err.to_string()}));
+                            "status":PathStatus::InvalidPath,"error":err.to_string()}));
                         continue;
                     }
                 };
                 let (canonical_path, status, message) = match observed.next().unwrap_or_else(|| unreachable!("validated batch count")) {
-                    R::Resolved { path } => (Some(path.inferred_native_path_string()), "resolved", None),
-                    R::Missing => (None, "not_found", Some("path not found".to_string())),
-                    R::Inaccessible { error } => (None, "access_denied", Some(error)),
-                    R::Unsupported { error } => (None, "unsupported", Some(error)),
-                    R::Invalid { error } => (None, "invalid_path", Some(error)),
-                    R::Unknown { error } => (None, "error", Some(error)),
+                    R::Resolved { path } => (Some(path.inferred_native_path_string()), PathStatus::Resolved, None),
+                    R::Missing => (None, PathStatus::NotFound, Some("path not found".to_string())),
+                    R::Inaccessible { error } => (None, PathStatus::AccessDenied, Some(error)),
+                    R::Unsupported { error } => (None, PathStatus::Unsupported, Some(error)),
+                    R::Invalid { error } => (None, PathStatus::InvalidPath, Some(error)),
+                    R::Unknown { error } => (None, PathStatus::Error, Some(error)),
                 };
                 results.push(json!({"path":input,"absolute_path":path.inferred_native_path_string(),
                     "canonical_path":canonical_path,"status":status,"error":message}));

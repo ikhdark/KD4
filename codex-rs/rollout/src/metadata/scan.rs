@@ -17,7 +17,7 @@ use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
 use codex_state::ExtractionOutcome;
 use codex_state::ThreadMetadataBuilder;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::BackfillReadStop;
@@ -191,18 +191,11 @@ fn scan_rollout_metadata(
         stop.check()?;
     }
     let (physical, file) = compression::open_rollout_file_with_retry(rollout_path)?;
-    let mut payload_versions = HashMap::new();
+    let mut payload_versions = BTreeMap::new();
     let mut all_payload_versions_known = true;
     let backfill_read = stop.is_some_and(|stop| stop.runtime.is_some());
     let file = BackfillReader(file, stop);
-    let input: Box<dyn Read + Send + '_> = if physical
-        .extension()
-        .is_some_and(|extension| extension == "zst")
-    {
-        Box::new(zstd::stream::read::Decoder::new(file)?)
-    } else {
-        Box::new(file)
-    };
+    let input = compression::scan_input(&physical, file)?;
     let mut reader =
         std::io::BufReader::with_capacity(METADATA_SCAN_BUFFER_BYTES, BackfillReader(input, stop));
     let mut decoder = crate::recorder::RolloutRecordDecoder::default();
@@ -269,11 +262,7 @@ fn scan_rollout_metadata(
                 let versions = crate::payload_artifact::named_payload_version(&physical, &text);
                 all_payload_versions_known &= !versions.is_empty();
                 for version in versions {
-                    // Repeated references share one dependency; keep the earliest
-                    // observation so a repair during the scan cannot certify it.
-                    payload_versions
-                        .entry(version.path.clone())
-                        .or_insert(version);
+                    version.record(&mut payload_versions);
                 }
             }
             match crate::payload_artifact::hydrate_line(&physical, text) {

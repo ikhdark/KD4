@@ -7,7 +7,6 @@ use codex_client::TransportError;
 use codex_http_client::HttpClientFactory;
 use http::HeaderMap;
 use http::StatusCode;
-use serde::Deserialize;
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
@@ -246,18 +245,16 @@ fn close_frame_to_probe(frame: CloseFrame) -> ResponsesWebsocketClose {
 
 /// Reports only the presence of an explicit rejection, never any payload values.
 pub(super) fn is_probe_rejection(message: &Message) -> bool {
-    #[derive(Deserialize)]
-    struct EventKind {
-        #[serde(rename = "type")]
-        kind: String,
-    }
 
     let Message::Text(text) = message else {
         return false;
     };
     // Require a JSON object: serde structs can also deserialize from positional arrays.
     text.trim_start().starts_with('{')
-        && serde_json::from_str::<EventKind>(text).is_ok_and(|event| event.kind == "error")
+        && matches!(
+            crate::responses_stream::probe_frame_kind(text),
+            Some(crate::responses_stream::FrameKind::Error)
+        )
 }
 
 pub(super) fn probe_tracking_headers(source: &HeaderMap) -> HeaderMap {

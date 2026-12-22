@@ -2,8 +2,6 @@ use std::path::PathBuf;
 
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::HookEventName;
-use codex_protocol::protocol::HookOutputEntry;
-use codex_protocol::protocol::HookOutputEntryKind;
 use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::HookRunSummary;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -62,7 +60,7 @@ pub(crate) async fn run(
         agent_type: subagent.agent_type,
         transcript_path: NullableString::from_path(request.transcript_path.clone()),
         cwd: request.cwd.display().to_string(),
-        hook_event_name: "UserPromptSubmit".to_string(),
+        hook_event_name: HookEventName::UserPromptSubmit.into(),
         model: request.model.clone(),
         permission_mode: request.permission_mode.clone(),
         prompt: request.prompt,
@@ -129,22 +127,11 @@ fn parse_completed(
                     status = HookRunStatus::Stopped;
                     should_stop = true;
                     stop_reason = common::append_stop(&mut entries, parsed.universal.stop_reason);
-                } else {
-                    match parsed.decision {
-                        BlockDecision::NoDecision(_) => {}
-                        BlockDecision::Invalid(reason) => {
-                            status = common::record_failure(&mut entries, reason);
-                        }
-                        BlockDecision::Block(reason) => {
-                            status = HookRunStatus::Blocked;
-                            should_stop = true;
-                            stop_reason = Some(reason.clone());
-                            entries.push(HookOutputEntry {
-                                kind: HookOutputEntryKind::Feedback,
-                                text: reason,
-                            });
-                        }
-                    }
+                } else if let Some(reason) =
+                    common::record_block_decision(&mut entries, &mut status, parsed.decision)
+                {
+                    should_stop = true;
+                    stop_reason = Some(reason);
                 }
             }
             Err(OutputParseError::Empty) => {}
@@ -162,23 +149,13 @@ fn parse_completed(
         Ok(DecisionOutput::Block(reason)) => {
             status = HookRunStatus::Blocked;
             should_stop = true;
-            if let Some(reason) = reason {
-                stop_reason = Some(reason.clone());
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Feedback,
-                    text: reason,
-                });
-            } else {
-                let reason = common::missing_block_feedback(
-                    HookEventName::UserPromptSubmit,
-                    "a blocking reason",
-                );
-                stop_reason = Some(reason.clone());
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: reason,
-                });
-            }
+            stop_reason = Some(common::record_exit_block(
+                &mut entries,
+                handler.event_name,
+                reason,
+                "a blocking reason",
+                None,
+            ));
         }
     }
 

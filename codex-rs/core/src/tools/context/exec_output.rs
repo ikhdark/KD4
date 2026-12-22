@@ -26,6 +26,16 @@ use super::function_tool_response;
 use super::windows_abnormal_exit_notice;
 
 impl ExecCommandToolOutput {
+    pub(crate) fn collection_handle(&self) -> Option<codex_protocol::tool_failure::ToolOperationHandle> {
+        self.process_id.zip(self.session_capabilities)
+            .filter(|(_, capabilities)| capabilities.polling)
+            .map(|(id, capabilities)| {
+                codex_protocol::tool_failure::ToolOperationHandle::process_collection(
+                    id, capabilities.incarnation,
+                )
+            })
+    }
+
     /// Only a definitive collection settles a validation launch. Successful
     /// termination acknowledges cancellation, not a passing check.
     pub(crate) fn collected_command_passed(&self) -> Option<bool> {
@@ -69,10 +79,8 @@ impl ToolOutput for ExecCommandToolOutput {
             ToolOutputOutcome::Failure
         } else if facts.has_handle {
             ToolOutputOutcome::Yielded
-        } else if facts.control_succeeded() {
-            ToolOutputOutcome::Success
         } else {
-            ToolOutputOutcome::Failure
+            ToolOutputOutcome::from_success(facts.control_succeeded())
         }
     }
 
@@ -81,18 +89,11 @@ impl ToolOutput for ExecCommandToolOutput {
         // Successful observations may be source text, diffs, or external data.
         // Diagnostic normalization must not erase their whitespace, values, or metadata.
         let mut signal = match outcome {
-            ToolOutputOutcome::Success => Some(serde_json::json!({
-                "kind": "semantic_evidence",
-                "semantic_evidence": command_evidence(&self.raw_output, self.hook_command.as_deref(), outcome),
-            })),
-            ToolOutputOutcome::Failure => {
-                let semantic_evidence = command_evidence(&self.raw_output, self.hook_command.as_deref(), outcome);
-                Some(serde_json::json!({
-                    "kind": "semantic_evidence",
-                    "outcome": "failure",
-                    "failure_signature": command_failure_signature(&semantic_evidence, self.exit_code),
-                    "semantic_evidence": semantic_evidence,
-                }))
+            ToolOutputOutcome::Success | ToolOutputOutcome::Failure => {
+                let evidence = command_evidence(&self.raw_output, self.hook_command.as_deref(), outcome);
+                let failure_signature = (outcome == ToolOutputOutcome::Failure)
+                    .then(|| command_failure_signature(&evidence, self.exit_code));
+                Some(super::semantic_evidence::semantic_sampling_signal(evidence, failure_signature))
             }
             ToolOutputOutcome::Yielded => Some(serde_json::json!({})),
             ToolOutputOutcome::TimedOut | ToolOutputOutcome::Skipped => None,
@@ -297,7 +298,7 @@ impl ToolOutput for ExecCommandToolOutput {
             raw_output_artifact_error: Option<String>,
             raw_output_artifact_retention_limit_hit: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
-            raw_output_artifact_retention_limit_reason: Option<&'static str>,
+            raw_output_artifact_retention_limit_reason: Option<codex_tool_artifacts::RetentionLimitReason>,
             #[serde(skip_serializing_if = "Option::is_none")]
             repair: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -308,7 +309,7 @@ impl ToolOutput for ExecCommandToolOutput {
             #[serde(skip_serializing_if = "Option::is_none")]
             recovery: Option<JsonValue>,
             #[serde(skip_serializing_if = "Option::is_none")]
-            recovery_scope: Option<&'static str>,
+            recovery_scope: Option<super::exec_recovery::RecoveryScope>,
             #[serde(skip_serializing_if = "Option::is_none")]
             validation: Option<JsonValue>,
             #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -416,10 +417,10 @@ impl ToolOutput for ExecCommandToolOutput {
         let (stdout, stderr) = streams
             .map(|[stdout, stderr]| (Some(stdout.clone()), Some(stderr.clone())))
             .unwrap_or_default();
-        let raw_output_artifact_retention_limit_hit = self
+        let raw_output_artifact_retention_limit_reason = self
             .raw_output_artifact
             .as_ref()
-            .is_some_and(RawOutputArtifact::retention_limit_hit);
+            .and_then(RawOutputArtifact::retention_limit);
         let retained_output = (!locator_only).then(|| self.retained_terminal_output(limits.applied_limit)).flatten().map(str::to_owned);
         let exact_view_count = |count: Option<usize>| {
             if count == Some(0) {
@@ -471,7 +472,7 @@ impl ToolOutput for ExecCommandToolOutput {
                         .is_some_and(RawOutputArtifact::capture_finalized_complete)
                     && self.process_id.is_none()
                     && raw_output_artifact_error.is_none()
-                    && !raw_output_artifact_retention_limit_hit
+                    && raw_output_artifact_retention_limit_reason.is_none()
             }),
             recovery_scope: self.recovery_scope(&recovery_selectors),
             recovery: raw_output_artifact_id
@@ -508,13 +509,7 @@ impl ToolOutput for ExecCommandToolOutput {
             // The same callable handle must survive storage in a cell and
             // projection into the model's live-command receipt. An exited
             // process may still have a session while its output drains.
-            continuation: self.process_id.zip(self.session_capabilities)
-                .filter(|(_, capabilities)| capabilities.polling)
-                .map(|(id, capabilities)| {
-                    codex_protocol::tool_failure::ToolOperationHandle::process_collection(
-                        id, capabilities.incarnation,
-                    )
-                }),
+            continuation: self.collection_handle(),
             process_exited: self.process_exited,
             output_drained: facts.drained,
             search_no_match: (facts.exit == CommandExit::SearchMiss).then_some(true),
@@ -541,11 +536,8 @@ impl ToolOutput for ExecCommandToolOutput {
             raw_output_artifact_id,
             raw_output_artifact_bytes,
             raw_output_artifact_error,
-            raw_output_artifact_retention_limit_hit,
-            raw_output_artifact_retention_limit_reason: self
-                .raw_output_artifact
-                .as_ref()
-                .and_then(RawOutputArtifact::retention_limit_reason),
+            raw_output_artifact_retention_limit_hit: raw_output_artifact_retention_limit_reason.is_some(),
+            raw_output_artifact_retention_limit_reason,
             repair: self.repair_notice.clone(),
             output_decoding_notice: self.output_decoding_notice(),
             validation: self.declared_validation_metadata(),

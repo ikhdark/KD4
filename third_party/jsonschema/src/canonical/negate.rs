@@ -901,10 +901,9 @@ fn negate_array_leaf(
     // Position i needs i leading True schemas and the violating item. Refuse the whole
     // triangular allocation before constructing any branch, including on arithmetic overflow.
     let width = leaf.prefix.len();
-    if !width
+    if width
         .checked_add(1)
-        .and_then(|next| width.checked_mul(next))
-        .is_some_and(|twice_slots| twice_slots / 2 <= PREFIX_SLOT_BUDGET)
+        .and_then(|next| width.checked_mul(next)).is_none_or(|twice_slots| twice_slots / 2 > PREFIX_SLOT_BUDGET)
     {
         return keep_symbolic(schema);
     }

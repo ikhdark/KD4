@@ -20,7 +20,8 @@ pub use input::{
     is_image_close_tag_text, is_image_open_tag_text, is_local_image_close_tag_text,
     is_local_image_open_tag_text, local_image_content_items_from_acquired_bytes,
     local_image_content_items_with_label_number, local_image_label_text,
-    local_image_open_tag_text_with_path,
+    local_image_open_tag_text_with_path, local_path_context_fits,
+    attachment_locator, attachment_locators_fit, attachment_locator_estimate,
 };
 pub use permission_profiles::{
     ActivePermissionProfile, AdditionalPermissionProfile,
@@ -312,7 +313,19 @@ macro_rules! response_item_slots {
     };
 }
 
+/// Responses API execution tag for client-owned tool searches.
+pub const CLIENT_TOOL_EXECUTION: &str = "client";
+
 impl ResponseItem {
+    /// Ownership only: a client call can still lack a valid call ID or arguments.
+    pub fn is_client_tool_call(&self) -> bool {
+        match self {
+            Self::FunctionCall { .. } | Self::CustomToolCall { .. } => true,
+            Self::ToolSearchCall { execution, .. } => execution == CLIENT_TOOL_EXECUTION,
+            _ => false,
+        }
+    }
+
     /// Returns whether this item is an ordinary user-role message.
     pub fn is_user_message(&self) -> bool {
         matches!(self, Self::Message { role, .. } if role == "user")

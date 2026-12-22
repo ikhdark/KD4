@@ -25,11 +25,38 @@ use tracing::warn;
 use super::ClientOperationError;
 use super::RmcpClient;
 use super::RunningClientService;
+use crate::elicitation_timing::ElicitationOperationRegistration;
 use crate::elicitation_timing::ElicitationPauseRegistry;
 use crate::elicitation_timing::ElicitationPauseState;
 use crate::elicitation_timing::active_time_timeout;
 
 mod requests;
+
+#[derive(Clone, Copy)]
+enum ServiceOperation {
+    ListPage(&'static str),
+    ReadResource,
+    CallTool,
+    CustomNotification,
+    CustomRequest,
+}
+
+impl ServiceOperation {
+    fn timeout(self, duration: Duration, dispatch_started: bool) -> ClientOperationError {
+        let (label, completion_unknown) = match self {
+            Self::ListPage(method) => (method, false),
+            Self::ReadResource => ("resources/read", false),
+            Self::CallTool => ("tools/call", dispatch_started),
+            Self::CustomNotification => ("notifications/custom", false),
+            Self::CustomRequest => ("requests/custom", false),
+        };
+        ClientOperationError::Timeout {
+            label: label.to_string(),
+            duration,
+            completion_unknown,
+        }
+    }
+}
 
 /// Upper bound for the liveness ping that gates a call after a timeout.
 const LIVENESS_PROBE_MAX: Duration = Duration::from_secs(10);
@@ -107,6 +134,13 @@ impl OperationRequestTracker {
             pause_registry,
         }
     }
+
+    fn register_pause(&self) -> Option<ElicitationOperationRegistration> {
+        self.pause_registry
+            .as_ref()
+            .map(|registry| registry.register(self.pause_state.clone()))
+    }
+
     fn register(&self, service: Arc<RunningClientService>, id: RequestId) {
         *self
             .current
@@ -266,10 +300,7 @@ async fn send_tracked_request_observed(
         Some(_) => Some(routes.registration.lock().await),
         None => None,
     };
-    let _pause_registration = tracker
-        .pause_registry
-        .as_ref()
-        .map(|registry| registry.register(tracker.pause_state.clone()));
+    let _pause_registration = tracker.register_pause();
     // A transport error or future drop from here does not prove no send.
     tracker.dispatch_started.store(true, Ordering::Release);
     if let Some(attempted) = attempted {
@@ -305,10 +336,7 @@ async fn prepare_tracked_input_round(
 ) -> std::result::Result<(Option<InputResponses>, Option<String>), service::ServiceError> {
     // A local MRTR elicitation may wait for the user even when there is
     // no pending wire request. Use the same active-time accounting.
-    let _pause_registration = tracker
-        .pause_registry
-        .as_ref()
-        .map(|registry| registry.register(tracker.pause_state.clone()));
+    let _pause_registration = tracker.register_pause();
     service
         .prepare_input_required_retry(result, state_only_rounds)
         .await
@@ -405,7 +433,7 @@ impl RmcpClient {
 
     async fn run_service_operation<T, F, Fut>(
         &self,
-        label: &str,
+        kind: ServiceOperation,
         timeout: Option<Duration>,
         operation: F,
     ) -> Result<T>
@@ -413,14 +441,14 @@ impl RmcpClient {
         F: Fn(Arc<RunningClientService>, OperationRequestTracker) -> Fut,
         Fut: std::future::Future<Output = std::result::Result<T, rmcp::service::ServiceError>>,
     {
-        self.run_service_operation_with_timing(label, timeout, operation)
+        self.run_service_operation_with_timing(kind, timeout, operation)
             .await
             .map(|(result, _)| result)
     }
 
     async fn run_service_operation_with_timing<T, F, Fut>(
         &self,
-        label: &str,
+        kind: ServiceOperation,
         timeout: Option<Duration>,
         operation: F,
     ) -> Result<(T, Duration)>
@@ -449,12 +477,7 @@ impl RmcpClient {
                     tokio::spawn(async move {
                         tracker.cancel_current("request timeout").await;
                     });
-                    Err(ClientOperationError::Timeout {
-                        label: label.to_string(),
-                        duration,
-                        completion_unknown: label == "tools/call" && dispatch_started,
-                    }
-                    .into())
+                    Err(kind.timeout(duration, dispatch_started).into())
                 }
             },
             None => operation_future.await,

@@ -16,7 +16,9 @@ pub(super) const PROJECTOR_UNAVAILABLE: &str = "output projector unavailable";
 // One closure per isolate: the fragments share captured intrinsics and weak
 // identity maps. Keep the order and whitespace stable for V8's code cache.
 const PROJECTOR: &str = concat!(
-    "((isProxy, boxedKind, projectTool, isNativeError) => {\n",
+    "((isProxy, boxedKind, projectTool, isNativeError, statuses) => {\n",
+    "const {BatchStatus, ToolFailureCode} = statuses;\n",
+    include_str!("selection.js"), "\n",
     include_str!("output_projection/registry.js"),
     include_str!("output_projection/diagnostics.js"),
     include_str!("output_projection/source_frames.js"),
@@ -127,6 +129,7 @@ static PROJECTOR_SCRIPT: super::globals::BootstrapScript =
 
 pub(super) fn prepare(
     scope: &mut v8::PinScope<'_, '_>,
+    statuses: v8::Local<'_, v8::Value>,
 ) -> Result<v8::Global<v8::Function>, String> {
     let factory = PROJECTOR_SCRIPT
         .prepare(scope)?
@@ -151,6 +154,7 @@ pub(super) fn prepare(
                 boxed_kind.into(),
                 project_tool.into(),
                 is_native_error.into(),
+                statuses,
             ],
         )
         .and_then(|value| v8::Local::<v8::Function>::try_from(value).ok())
@@ -245,12 +249,13 @@ pub(super) fn tool_result_to_v8<'s>(
     }
     // All structured native results retain extraction identity; only the
     // existing eligible envelopes acquire lazy display recipes.
+    let read_tool = codex_code_mode_protocol::is_read_name(&tool.name);
     let presentation = raw.is_object()
         && (tool.namespace.is_some() || tool.name.starts_with("mcp__")
-            || matches!(tool.name.as_str(), "update_plan" | "apply_patch" | "read_file"
-                | "read_tool_output" | "exec_command" | "cargo_workspace" | "write_stdin" | "inspect_files" | "list_files"
+            || read_tool || codex_code_mode_protocol::is_command_name(&tool.name)
+            || matches!(tool.name.as_str(), "update_plan" | "apply_patch" | "inspect_files" | "list_files"
                 | "get_agent_task" | "submit_agent_receipt" | "mcp_resources" | "list_mcp_resources"
-| "read_mcp_resource"));
+                | "read_mcp_resource"));
     let native_owner = tool.namespace.is_none() && scope.get_slot::<RuntimeState>()
         .is_some_and(|state| state.enabled_tools.native_index(&tool.name).is_some());
     let native = json_to_v8(scope, &serde_json::json!({
@@ -266,8 +271,7 @@ pub(super) fn tool_result_to_v8<'s>(
     };
     let name = v8::String::new(scope, &tool.name)
         .ok_or_else(|| "failed to allocate projection tool name".to_string())?;
-    let fragments = v8::Boolean::new(scope, tool.namespace.is_none()
-        && matches!(tool.name.as_str(), "read_file" | "read_tool_output"));
+    let fragments = v8::Boolean::new(scope, tool.namespace.is_none() && read_tool);
     let function = scope.get_slot::<RuntimeState>()
         .map(|state| v8::Local::new(scope, &state.output_projector))
         .ok_or_else(|| PROJECTOR_UNAVAILABLE.to_string())?;

@@ -175,7 +175,7 @@ impl Gitignore {
     ///
     /// All matches are done relative to this path.
     pub fn path(&self) -> &Path {
-        &*self.root
+        &self.root
     }
 
     /// Returns true if and only if this gitignore has zero globs, and
@@ -291,7 +291,7 @@ impl Gitignore {
         let path = path.as_ref();
         let mut matches = self.matches.as_ref().unwrap().get();
         let candidate = Candidate::new(path);
-        self.set.matches_candidate_into(&candidate, &mut *matches);
+        self.set.matches_candidate_into(&candidate, &mut matches);
         for &i in matches.iter().rev() {
             let glob = &self.globs[i];
             if !glob.is_only_dir() || is_dir {
@@ -326,13 +326,13 @@ impl Gitignore {
         //
         // As an additional special case, if the root is just `.`, then we
         // shouldn't try to strip anything, e.g., when path begins with a `.`.
-        if self.root != Path::new(".") && !is_file_name(path) {
-            if let Some(p) = strip_prefix(&self.root, path) {
+        if self.root != Path::new(".") && !is_file_name(path)
+            && let Some(p) = strip_prefix(&self.root, path)
+        {
+            path = p;
+            // If we're left with a leading slash, get rid of it.
+            if let Some(p) = strip_prefix("/", path) {
                 path = p;
-                // If we're left with a leading slash, get rid of it.
-                if let Some(p) = strip_prefix("/", path) {
-                    path = p;
-                }
             }
         }
         path
@@ -496,7 +496,7 @@ impl GitignoreBuilder {
             num_ignores: nignore as u64,
             num_whitelists: nwhite as u64,
             matches: Some(Arc::new(
-                Pool::with_available_parallelism_capacity(|| vec![]),
+                Pool::with_available_parallelism_capacity(std::vec::Vec::new),
             )),
         })
     }

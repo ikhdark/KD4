@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 /// file selector, a cross-thread locator or a partial page must stay verbatim.
 fn packed_read(entry: &Value, prefix: &str) -> Option<Value> {
     let tool = entry["tool_name"].as_str()?;
-    if !matches!(tool, "read_file" | "read_tool_output")
+    if !codex_code_mode::is_read_name(tool)
         || entry["failed"] != false
         || entry.as_object()?.len() != 4
     {
@@ -21,9 +21,7 @@ fn packed_read(entry: &Value, prefix: &str) -> Option<Value> {
     if id.is_empty() || digest.len() != 64 || bytes == 0
         || outcome.as_object()?.len() != 4 + usize::from(summary.is_some())
         || summary.is_some_and(|s| !s.is_object())
-        || outcome["recovery"] != json!({"tool":"read_tool_output","arguments":{
-            "artifact_id":id,"selectors":[{"kind":"bytes","start":0,"end":bytes}]
-        }})
+        || outcome["recovery"] != super::super::nested_results::byte_recovery(Some(id), bytes)
     {
         return None;
     }

@@ -1,4 +1,5 @@
 use super::string_literal;
+use codex_app_server_protocol_types as types;
 use serde_json::Map;
 use serde_json::Value;
 
@@ -99,7 +100,7 @@ fn constrain_thread_contract(name: &str, object: &mut Map<String, Value>) {
         "ThreadCommandOutputReadResponse" => {
             object.insert("if".into(), json!({
                 "required": ["status"],
-                "properties": {"status": {"not": {"const": "available"}}}
+                "properties": {"status": {"not": {"const": types::ThreadCommandOutputReadStatus::Available}}}
             }));
             object.insert("then".into(), json!({
                 "properties": {
@@ -116,13 +117,13 @@ fn constrain_thread_contract(name: &str, object: &mut Map<String, Value>) {
             object.insert("allOf".into(), json!([
                 {
                     "if": { "required": ["status"], "properties": {
-                        "status": { "not": { "const": "failed" } }
+                        "status": { "not": { "const": types::TurnStatus::Failed } }
                     } },
                     "then": { "properties": { "error": { "type": "null" } } }
                 },
                 {
                     "if": { "required": ["itemsView"], "properties": {
-                        "itemsView": { "const": "notLoaded" }
+                        "itemsView": { "const": types::TurnItemsView::NotLoaded }
                     } },
                     "then": { "properties": { "items": { "maxItems": 0 } } }
                 }
@@ -202,14 +203,14 @@ fn constrain_path_contract(name: &str, object: &mut Map<String, Value>) {
             return;
         }
         "PluginInstallParams" | "PluginReadParams" | "PluginShareSaveParams"
-        | "SkillsConfigWriteParams" | "ProcessSpawnParams" => {
+        | "ProcessSpawnParams" => {
             for field in ["marketplacePath", "pluginPath", "path", "cwd"] {
                 wrap_property(object, field, json!({"pattern": ABSOLUTE}));
             }
             return;
         }
-        "PluginInstalledParams" | "PluginListParams" | "SkillsExtraRootsSetParams" => {
-            for field in ["cwds", "extraRoots"] {
+        "PluginInstalledParams" | "PluginListParams" => {
+            for field in ["cwds"] {
                 wrap_property(object, field, json!({"items": {"pattern": ABSOLUTE}}));
             }
             return;
@@ -275,6 +276,11 @@ fn reject_mismatched_output_tags(object: &mut Map<String, Value>) {
 // Constraints on submitted values must not narrow provider output or history.
 fn constrain_submission(name: &str, object: &mut Map<String, Value>) {
     use serde_json::json;
+    if let Some(fields) = crate::export::legacy_permission_fields(name) {
+        for (field, value) in fields {
+            object["properties"][field] = json!({"enum": [value, null]});
+        }
+    }
     if matches!(name, "ThreadStartParams" | "ThreadSettingsUpdateParams" | "TurnStartParams") {
         object["properties"]["disabledPluginIds"] = json!({"type": ["null", "array"], "maxItems": 0});
     }
@@ -282,7 +288,7 @@ fn constrain_submission(name: &str, object: &mut Map<String, Value>) {
         object["properties"]["collaborationMode"] = json!({
             "type": ["null", "object"], "required": ["mode", "settings"],
             "properties": {
-                "mode": {"const": "default"},
+                "mode": {"const": types::ModeKind::Default},
                 "settings": {"type": "object", "properties": {
                     "model": {"type": ["string","null"]},
                     "reasoning_effort": object["properties"]["effort"].clone()
@@ -306,13 +312,27 @@ fn constrain_submission(name: &str, object: &mut Map<String, Value>) {
             "then": {"properties": {"url": {"pattern": "^[Dd][Aa][Tt][Aa]:"}}}
         }}));
     }
+    if matches!(name, "TurnStartParams" | "TurnSteerParams" | "ThreadQueueAddParams") {
+        // Draft-07 counts characters; the server also checks UTF-8 and aggregate byte limits.
+        wrap_property(object, "additionalContext", json!({
+            "maxProperties": 64, "propertyNames": {"maxLength": 256}
+        }));
+    }
+    if matches!(name, "TurnStartParams" | "TurnSteerParams") {
+        object["properties"]["toolOutput"] = json!({"type": "null"});
+    }
     match name {
-        "TurnStartParams" | "TurnSteerParams" => {
-            wrap_property(object, "additionalContext", json!({
-                "maxProperties": 64, "propertyNames": {"maxLength": 256}
-            }));
-            object["properties"]["toolOutput"] = json!({"type": "null"});
+        "TurnSteerParams" => {
+            // Null and omission both select direct steering. A queued transfer needs both guards.
+            object.insert("anyOf".into(), json!([
+                {"properties": {"queuedSubmissionId": {"type": "null"}, "expectedRevision": {"type": "null"}}},
+                {"required": ["queuedSubmissionId", "expectedRevision"], "properties": {
+                    "queuedSubmissionId": {"type": "string", "minLength": 1},
+                    "expectedRevision": {"type": "integer"}
+                }}
+            ]));
         }
+        "ThreadRollbackParams" => wrap_property(object, "expectedTurnId", json!({"minLength": 1})),
         "ThreadStartParams" | "ThreadForkParams" => {
             object["properties"]["ephemeral"] = json!({"enum": [false, null]});
         }
@@ -515,7 +535,7 @@ pub(super) fn constrain_app_server_object(name: &str, schema: &mut Value) {
         "ExperimentalFeature" => {
             object.insert("if".into(), serde_json::json!({
                 "required": ["stage"],
-                "properties": { "stage": { "not": { "const": "beta" } } }
+                "properties": { "stage": { "not": { "const": types::ExperimentalFeatureStage::Beta } } }
             }));
             object.insert("then".into(), serde_json::json!({
                 "properties": {
@@ -539,12 +559,8 @@ pub(super) fn constrain_app_server_object(name: &str, schema: &mut Value) {
             }
             return;
         }
-        "HookRunSummary" | "HookCompletedRunSummary" | "HookMetadata" | "SkillMetadata" | "SkillInterface" => {
-            let fields: &[&str] = match name {
-                "HookRunSummary" | "HookCompletedRunSummary" | "HookMetadata" => &["sourcePath"],
-                "SkillMetadata" => &["path"],
-                _ => &["iconLarge", "iconSmall"],
-            };
+        "HookRunSummary" | "HookCompletedRunSummary" | "HookMetadata" => {
+            let fields = &["sourcePath"];
             // Conjoin at the record level so Draft-07 never ignores a
             // keyword next to a $ref, and field references keep their types.
             let shape = serde_json::json!({
@@ -582,7 +598,7 @@ pub(super) fn constrain_app_server_object(name: &str, schema: &mut Value) {
                 } }
             }));
             object.insert("then".into(), serde_json::json!({
-                "properties": { "access": { "const": "deny" } }
+                "properties": { "access": { "const": types::FileSystemAccessMode::Deny } }
             }));
             return;
         }

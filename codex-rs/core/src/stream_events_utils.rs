@@ -123,8 +123,7 @@ pub(crate) async fn publish_deferred_final_output(
     // Never hold the buffer lock while acquiring session/event locks.
     let items = std::mem::take(&mut *buffer.items.lock().await);
     for item in items.into_iter().filter(|item| item.id() == accepted_item_id) {
-        sess.emit_turn_item_started(turn, &item).await;
-        emit_finalized_assistant_text_replay(sess, turn, &item).await;
+        emit_synthetic_item_start(sess, turn, &item).await;
         sess.emit_turn_item_completed(turn, item).await;
     }
 }
@@ -253,7 +252,7 @@ pub(crate) async fn handle_output_item_done(
     // Malformed client searches must hit the same terminal-only fence as
     // valid calls, before recording a rejection or a synthetic tool result.
     if !matches!(&tool_call, Ok(None))
-        || matches!(&item, ResponseItem::ToolSearchCall { execution, .. } if execution == "client")
+        || matches!(&item, ResponseItem::ToolSearchCall { execution, .. } if execution == codex_protocol::models::CLIENT_TOOL_EXECUTION)
     {
         ctx.tool_runtime
             .ensure_execution_allowed()
@@ -377,36 +376,18 @@ pub(crate) async fn handle_output_item_done(
             let tool_runtime = ctx.tool_runtime.clone();
             let accepted_call = call.clone();
             let future_timing = Arc::clone(&timing);
-            let session = Arc::clone(&ctx.sess);
-            let authoring_epoch = session.input_queue.incorporated_user_intent_epoch();
-            // Cooperative waits and Code Mode already yield on steering.
-            // Other direct tools must enter their supervised cancellation path
-            // rather than holding the model behind a long-running operation.
-            let yields_on_steering = tool_runtime.tool_yields_on_steering(&call.tool_name);
+            let authoring_epoch = ctx.sess.input_queue.incorporated_user_intent_epoch();
             // Call history is the admission boundary, including hooks and tools
             // whose apparent read-only payload can still invoke effectful work.
             let completion = async move {
                 persistence_barrier.await.map_err(CodexErr::Fatal)?;
-                let execution = tool_runtime.handle_model_tool_call_with_admission(
+                tool_runtime.handle_model_tool_call_with_admission(
                     call,
-                    cancellation_token.clone(),
+                    cancellation_token,
                     future_timing,
                     Some((admission, read_only)),
-                );
-                tokio::pin!(execution);
-                if yields_on_steering {
-                    return execution.await;
-                }
-                tokio::select! {
-                    biased;
-                    _ = session.input_queue.wait_for_user_intent_change(authoring_epoch) => {
-                        cancellation_token.cancel();
-                        // Preserve completed results and required effect/commit
-                        // cleanup receipts before relaying the tool output.
-                        execution.await
-                    }
-                    result = &mut execution => result,
-                }
+                    authoring_epoch,
+                ).await
             };
             let tool_future: InFlightFuture<'static> = Box::pin(completion);
 
@@ -441,33 +422,7 @@ pub(crate) async fn handle_output_item_done(
                     buffer.items.lock().await.push(finalized_turn_item.turn_item);
                 } else {
                     if previously_active_item.is_none() {
-                        // A done-only image still needs a start, but its result and
-                        // terminal status belong only to the completion.
-                        let synthetic_start;
-                        let started_item = match &finalized_turn_item.turn_item {
-                            TurnItem::ImageGeneration(image) => {
-                                synthetic_start = TurnItem::ImageGeneration(ImageGenerationItem {
-                                    id: image.id.clone(),
-                                    status: "in_progress".to_string(),
-                                    revised_prompt: None,
-                                    result: None,
-                                    error: None,
-                                    saved_path: None,
-                                    provider_usage: None,
-                                });
-                                &synthetic_start
-                            }
-                            item => item,
-                        };
-                        ctx.sess
-                            .emit_turn_item_started(&ctx.turn_context, started_item)
-                            .await;
-                        // S1: this item never streamed live, either because a turn-item
-                        // contributor may rewrite assistant text or because the provider sent no
-                        // `OutputItemAdded`. Replay the finalized text as a delta so a client
-                        // still observes started -> delta -> completed, and so the deltas it sees
-                        // agree with the contributed item rather than the pre-contribution text.
-                        emit_finalized_assistant_text_replay(
+                        emit_synthetic_item_start(
                             ctx.sess.as_ref(),
                             &ctx.turn_context,
                             &finalized_turn_item.turn_item,
@@ -601,16 +556,41 @@ pub(crate) async fn handle_non_tool_response_item(
     }
 }
 
-/// Emits the finalized assistant text of an item that was never streamed live.
-///
-/// Clients treat assistant text as an incremental stream. An item that produced no deltas
-/// would otherwise appear only at completion, so replay its finalized text as one delta
-/// between the started and completed events. Items with no visible text emit nothing.
-pub(crate) async fn emit_finalized_assistant_text_replay(
+/// An item that never streamed (including contributor rewrites) needs a
+/// synthetic start. Clients append the finalized delta to the start, so
+/// never include that same text in both notifications.
+pub(crate) async fn emit_synthetic_item_start(
     sess: &Session,
     turn_context: &TurnContext,
     turn_item: &TurnItem,
 ) {
+    let synthetic_start;
+    let started_item = match turn_item {
+        TurnItem::AgentMessage(message) => {
+            synthetic_start = TurnItem::AgentMessage(AgentMessageItem {
+                id: message.id.clone(),
+                phase: message.phase.clone(),
+                interruption: message.interruption.clone(),
+                content: Vec::new(),
+            });
+            &synthetic_start
+        }
+        // Terminal image state belongs only to completion.
+        TurnItem::ImageGeneration(image) => {
+            synthetic_start = TurnItem::ImageGeneration(ImageGenerationItem {
+                id: image.id.clone(),
+                status: codex_protocol::items::ImageGenerationStatus::InProgress.as_str().to_owned(),
+                revised_prompt: None,
+                result: None,
+                error: None,
+                saved_path: None,
+                provider_usage: None,
+            });
+            &synthetic_start
+        }
+        item => item,
+    };
+    sess.emit_turn_item_started(turn_context, started_item).await;
     let TurnItem::AgentMessage(agent_message) = turn_item else {
         return;
     };

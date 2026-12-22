@@ -346,11 +346,18 @@ pub(super) fn list_keys_callback(
         match super::value::v8_value_to_json_with_limit(
             scope, args.get(0), MAX_SESSION_STORED_VALUE_BYTES + framing,
         ) {
-            Ok(Some(value)) if value.is_object() => value,
+            // Ignoring an unsupported cursor (e.g. offset) silently repeats page one.
+            Ok(Some(value))
+                if value.as_object().is_some_and(|options| {
+                    options.keys().all(|key| matches!(key.as_str(), "after" | "limit"))
+                }) =>
+            {
+                value
+            }
             _ => {
                 throw_type_error(
                     scope,
-                    "listKeys options must be {after?: string, limit?: number}",
+                    "listKeys accepts only {after?: string, limit?: number}. For the next page use listKeys({after: page.next_after}); stop at null.",
                 );
                 return;
             }

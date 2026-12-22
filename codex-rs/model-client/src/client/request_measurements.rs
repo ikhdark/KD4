@@ -45,7 +45,6 @@ pub(super) struct ModelRequestMeasurements {
     pub(super) conversation_history_bytes: u64,
     pub(super) current_input_bytes: u64,
     pub(super) repository_context_bytes: u64,
-    pub(super) skills_bytes: u64,
     pub(super) other_injected_context_bytes: u64,
     pub(super) envelope_overhead_bytes: u64,
     pub(super) reconciliation_residual_bytes: i64,
@@ -257,9 +256,6 @@ impl ModelRequestMeasurements {
             tool_output_tokens_estimate: tool_outputs.map(|measurement| measurement.estimated_tokens),
             current_input: self.tokens(PromptContextCategory::TaskInput),
             repository_context: self.tokens(PromptContextCategory::Repository),
-            skills: self
-                .tokens(PromptContextCategory::Skills)
-                .saturating_add(self.tokens(PromptContextCategory::SkillCatalog)),
             other_injected_context,
             logical_total,
             local_input_estimate: self.full_prompt_estimated_tokens,
@@ -307,9 +303,6 @@ impl ModelRequestMeasurements {
             .saturating_add(context.bytes(PromptContextCategory::ToolOutputs));
         let current_input_bytes = context.bytes(PromptContextCategory::TaskInput);
         let repository_context_bytes = context.bytes(PromptContextCategory::Repository);
-        let skills_bytes = context
-            .bytes(PromptContextCategory::Skills)
-            .saturating_add(context.bytes(PromptContextCategory::SkillCatalog));
         let other_injected_context_bytes =
             sum_other_injected_context(|category| context.bytes(category));
         let classified_and_other = context.total_bytes();
@@ -332,7 +325,6 @@ impl ModelRequestMeasurements {
             conversation_history_bytes,
             current_input_bytes,
             repository_context_bytes,
-            skills_bytes,
             other_injected_context_bytes,
             envelope_overhead_bytes,
             reconciliation_residual_bytes,

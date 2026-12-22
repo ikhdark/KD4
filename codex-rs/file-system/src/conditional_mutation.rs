@@ -507,13 +507,16 @@ fn settle_retained(
             ));
         }
         let retained_name = normalize_guarded_path(&retained.path)?;
-        let file = open_pinned_existing(
-            &target.directory,
-            mutation_file_name(&retained_name)?,
-            GENERIC_READ | DELETE,
-            FILE_SHARE_READ,
-            false,
-        )?;
+        let retained_name = mutation_file_name(&retained_name)?;
+        let file = retry_transient_denial(|| {
+            open_pinned_existing(
+                &target.directory,
+                retained_name,
+                GENERIC_READ | DELETE,
+                FILE_SHARE_READ,
+                false,
+            )
+        })?;
         if retained_identity(&file)? != retained.identity
             || !preimage_matches(&file, bytes)?
         {
@@ -573,12 +576,7 @@ fn preimage_matches(file: &File, expected: &[u8]) -> io::Result<bool> {
             "conditional mutation requires an ordinary file",
         ));
     }
-    if metadata.permissions().readonly() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "destination is read-only",
-        ));
-    }
+    crate::file_security::writable_permissions(&metadata)?;
     if metadata.len() != expected.len() as u64 {
         return Ok(false);
     }
@@ -604,7 +602,7 @@ fn preimage_matches(file: &File, expected: &[u8]) -> io::Result<bool> {
 /// Scanners and other short-lived holders of a mapped section or handle deny
 /// publication and cleanup briefly after a write. Retry only those denials,
 /// within a bound, before reporting the retained recovery object.
-fn retry_transient_denial(mut operation: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+fn retry_transient_denial<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     for delay_ms in [10, 40, 100, 250] {
         match operation() {
             Err(error)

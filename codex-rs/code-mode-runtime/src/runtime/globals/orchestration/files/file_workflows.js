@@ -39,7 +39,7 @@
     const observed = await Promise.allSettled(paths.map(path => checksum(path)));
     for (const [i, row] of observed.entries()) {
       const source = row.value;
-      if (row.status !== "fulfilled" || !patchHash(source?.sha256) ||
+      if (row.status !== BatchStatus.Fulfilled || !patchHash(source?.sha256) ||
           !patchPath(source.path) || publishedPathKey(source.path) === undefined ||
           typeof source.environment_id !== "string" ||
           source.environment_id !== observed[0]?.value?.environment_id)
@@ -111,5 +111,5 @@
   installVerifiedFiles(common, raw);
   installCompensatedReplace(common, raw);
   installStreamSave(raw);
-  installJsonFiles();
+  installJsonFiles(common);
 })();

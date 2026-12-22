@@ -205,8 +205,14 @@ async fn emit_exec_end(
     // Command outputs are not a file-change inventory. Keep caches conservative
     // independently of the argv classification used only for request reporting.
     if execution_possible {
+        if let Some(environment) = ctx.patch_environment {
+            crate::tools::handlers::workspace::compilation::schedule(ctx.turn, ctx.session, ctx.call_id, environment);
+        }
         let mutation = command_mutation(exec_input.command, None);
         let classified_mutation = matches!(mutation, CommandMutation::KnownMutation { .. });
+        if mutation.may_have_mutated() {
+            crate::tools::source_changes::schedule(ctx.turn, exec_input.command, classified_mutation);
+        }
         if classified_mutation {
             // Shell effects are not a verified path/identity delta. Do not
             // guess destinations from argv or attribute existing drift to

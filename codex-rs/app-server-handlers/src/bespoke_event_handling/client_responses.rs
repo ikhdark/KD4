@@ -445,7 +445,7 @@ fn request_permissions_response_from_client_result(
     response: std::result::Result<ClientRequestResult, oneshot::error::RecvError>,
     cwd: &PathUri,
 ) -> Option<CoreRequestPermissionsResponse> {
-    let value = match response {
+    let mut value = match response {
         Ok(Ok(value)) => value,
         Ok(Err(err)) if is_turn_transition_server_request_error(&err) => return None,
         Ok(Err(err)) => {
@@ -464,6 +464,13 @@ fn request_permissions_response_from_client_result(
         }
     };
 
+    // The desktop includes this flag even for ordinary user review. Only
+    // explicit false is equivalent to omission; unsupported grants still fail closed.
+    if let Some(fields) = value.as_object_mut()
+        && fields.get("strictAutoReview") == Some(&serde_json::Value::Bool(false))
+    {
+        fields.remove("strictAutoReview");
+    }
     let response = serde_json::from_value::<PermissionsRequestApprovalResponse>(value)
         .unwrap_or_else(|err| {
             error!(target: "codex_app_server_handlers::bespoke_event_handling", "failed to deserialize PermissionsRequestApprovalResponse: {err}");

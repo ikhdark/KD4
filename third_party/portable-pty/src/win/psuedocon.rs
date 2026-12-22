@@ -9,7 +9,7 @@ use std::io::Error as IoError;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::{mem, ptr};
-use winapi::shared::minwindef::{DWORD, HMODULE};
+use winapi::shared::minwindef::{DWORD, FARPROC, HMODULE};
 use winapi::shared::winerror::{HRESULT, S_OK};
 use winapi::um::handleapi::*;
 use winapi::um::libloaderapi::{
@@ -23,7 +23,7 @@ use winapi::um::winbase::{
 use winapi::um::wincon::COORD;
 use winapi::um::winnt::HANDLE;
 
-pub type HPCON = HANDLE;
+pub type Hpcon = HANDLE;
 
 pub const PSEUDOCONSOLE_RESIZE_QUIRK: DWORD = 0x2;
 pub const PSEUDOCONSOLE_WIN32_INPUT_MODE: DWORD = 0x4;
@@ -31,9 +31,9 @@ pub const PSEUDOCONSOLE_WIN32_INPUT_MODE: DWORD = 0x4;
 pub const PSEUDOCONSOLE_PASSTHROUGH_MODE: DWORD = 0x8;
 
 type CreatePseudoConsole =
-    unsafe extern "system" fn(COORD, HANDLE, HANDLE, DWORD, *mut HPCON) -> HRESULT;
-type ResizePseudoConsole = unsafe extern "system" fn(HPCON, COORD) -> HRESULT;
-type ClosePseudoConsole = unsafe extern "system" fn(HPCON);
+    unsafe extern "system" fn(COORD, HANDLE, HANDLE, DWORD, *mut Hpcon) -> HRESULT;
+type ResizePseudoConsole = unsafe extern "system" fn(Hpcon, COORD) -> HRESULT;
+type ClosePseudoConsole = unsafe extern "system" fn(Hpcon);
 
 struct ConPtyFuncs {
     create: CreatePseudoConsole,
@@ -52,9 +52,9 @@ impl ConPtyFuncs {
         // These named exports match the WINAPI signatures; "system" is
         // required on 32-bit x86 even though it coincides with "C" on x64.
         Some(Self {
-            create: unsafe { mem::transmute::<_, CreatePseudoConsole>(create) },
-            resize: unsafe { mem::transmute::<_, ResizePseudoConsole>(resize) },
-            close: unsafe { mem::transmute::<_, ClosePseudoConsole>(close) },
+            create: unsafe { mem::transmute::<FARPROC, CreatePseudoConsole>(create) },
+            resize: unsafe { mem::transmute::<FARPROC, ResizePseudoConsole>(resize) },
+            close: unsafe { mem::transmute::<FARPROC, ClosePseudoConsole>(close) },
         })
     }
 }
@@ -107,7 +107,7 @@ lazy_static! {
 }
 
 pub struct PsuedoCon {
-    con: HPCON,
+    con: Hpcon,
     functions: &'static ConPtyFuncs,
 }
 
@@ -128,7 +128,7 @@ impl PsuedoCon {
                 "ConPTY is unavailable; Windows 10 October 2018 or newer is required",
             )
         })?;
-        let mut con: HPCON = INVALID_HANDLE_VALUE;
+        let mut con: Hpcon = INVALID_HANDLE_VALUE;
         let result = unsafe {
             (functions.create)(
                 size,

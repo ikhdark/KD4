@@ -1,9 +1,21 @@
+use codex_tool_artifacts::ToolOutputSelectorResult;
+use codex_tool_artifacts::ToolOutputSelectorStatus;
+use codex_tool_artifacts::source::UNCHANGED_SELECTION_STATUS;
 use serde_json::json;
 
 use crate::tools::context::ToolInvocation;
 
 use super::current_file_fingerprint;
 use super::file_projection_fits;
+
+// Bounds and evidence policy depend on the consumer. Only decode an ordered
+// interval here; coordinates alone never establish delivery.
+pub(in super::super) fn canonical_range(row: &serde_json::Value) -> Option<(u64, u64)> {
+    let range = &row["canonical_range"];
+    let start = range["start"].as_u64()?;
+    let end = range["end"].as_u64()?;
+    (start <= end).then_some((start, end))
+}
 
 /// Metadata only; never clone the file body or promote parsed/structured
 /// selections to exact delivered source-byte extents.
@@ -15,12 +27,12 @@ pub(in super::super) fn native_read_measurement(packet: &serde_json::Value, scop
     let results = packet["results"].as_array()?;
     // A matched freshness guard returns no selection, not a missing receipt.
     // Its empty delivery must never confer inspection or semantic evidence.
-    let unchanged = packet["unchanged"] == true && packet["selection_status"] == "unchanged";
+    let unchanged = packet["unchanged"] == true && packet["selection_status"] == UNCHANGED_SELECTION_STATUS;
     if results.len() > 2048 || (results.is_empty() && !unchanged) { return None; }
     let mut known_empty = unchanged;
     let mut ranges = Vec::new();
     for result in results {
-        if result["status"] != "ok" || result["complete"] != true {
+        if !ToolOutputSelectorResult::is_complete_row(result) {
             return None;
         }
         if result["selector"]["kind"] == "search" {
@@ -39,8 +51,7 @@ pub(in super::super) fn native_read_measurement(packet: &serde_json::Value, scop
             }
             for part in parts {
                 if part["shared"] == true { continue; }
-                let start = part["canonical_range"]["start"].as_u64()?;
-                let end = part["canonical_range"]["end"].as_u64()?;
+                let (start, end) = canonical_range(part)?;
                 let len = part["exact_bytes"].as_u64()?;
                 // The selector owner emits standard padded base64 for a
                 // non-UTF-8 context window. Measure source bytes, not wire bytes.
@@ -53,7 +64,7 @@ pub(in super::super) fn native_read_measurement(packet: &serde_json::Value, scop
                     if padding > 2 { return None; }
                     (encoded.len() / 4 * 3).checked_sub(padding)? as u64
                 };
-                if ranges.len() >= 2048 || end > bytes || end.checked_sub(start)? != len
+                if ranges.len() >= 2048 || end > bytes || end - start != len
                     || delivered != len
                 {
                     return None;
@@ -73,9 +84,8 @@ pub(in super::super) fn native_read_measurement(packet: &serde_json::Value, scop
             || !(result["text"].is_string() || result["data_base64"].is_string() || result["data_hex"].is_string()) {
             return None;
         }
-        let start = result["canonical_range"]["start"].as_u64()?;
-        let end = result["canonical_range"]["end"].as_u64()?;
-        if start > end || end > bytes { return None; }
+        let (start, end) = canonical_range(result)?;
+        if end > bytes { return None; }
         ranges.push((start, end));
     }
     if ranges.is_empty() && !known_empty { return None; }
@@ -93,31 +103,33 @@ pub(in super::super) fn native_read_measurement(packet: &serde_json::Value, scop
 /// Only exact source selections acquire inspection coverage. Search hydration,
 /// parsed JSON, outline listings and failed batches retain their ordinary read
 /// history without being promoted to a typed acquisition receipt.
-fn source_inspection_delivery_eligible(packet: &serde_json::Value) -> bool {
-    packet["selector_errors"].as_array().is_none_or(Vec::is_empty)
-        && packet["selector_errors_omitted"].as_u64().unwrap_or(0) == 0
-        && packet["results"].as_array().is_some_and(|results| !results.is_empty()
-            && results.iter().all(|result| matches!(result["status"].as_str(),
-                Some("ok" | "selector_too_large" | "aggregate_omitted"))))
-}
-
-// An eligible packet with no literal ranges still binds its origin for
-// future recovery. A rejected batch must not bind an origin at all.
+/// An eligible packet with no literal ranges still binds its origin for
+/// future recovery. A rejected batch must not bind an origin at all.
 pub(in super::super) fn source_inspection_selectors(packet: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
-    if !source_inspection_delivery_eligible(packet) { return None; }
-    Some(packet["results"].as_array()?.iter().filter_map(|result| {
-        if result["status"] != "ok"
-            // A bounded tail delivers only its exact suffix; neither the
-            // requested line count nor its prefix child acquires any bytes.
-            || !matches!(result["selector"]["kind"].as_str(), Some("bytes" | "lines" | "tail" | "section"))
-            || !(result["text"].is_string() || result["data_base64"].is_string())
-        {
+    let rows = packet["results"].as_array()?;
+    if rows.is_empty()
+        || packet["selector_errors"].as_array().is_some_and(|errors| !errors.is_empty())
+        || packet["selector_errors_omitted"].as_u64().unwrap_or(0) != 0
+    {
+        return None;
+    }
+    let mut acquired = Vec::new();
+    for row in rows {
+        let status = ToolOutputSelectorResult::row_status(row)?;
+        if !status.is_resumable() {
             return None;
         }
-        let start = result["canonical_range"]["start"].as_u64()?;
-        let end = result["canonical_range"]["end"].as_u64()?;
-        (start <= end).then(|| json!({"kind":"bytes", "start":start, "end":end}))
-    }).collect())
+        // A bounded tail delivers only its exact suffix; neither the
+        // requested line count nor its prefix child acquires any bytes.
+        if status == ToolOutputSelectorStatus::Ok
+            && matches!(row["selector"]["kind"].as_str(), Some("bytes" | "lines" | "tail" | "section"))
+            && (row["text"].is_string() || row["data_base64"].is_string())
+            && let Some((start, end)) = canonical_range(row)
+        {
+            acquired.push(json!({"kind":"bytes", "start":start, "end":end}));
+        }
+    }
+    Some(acquired)
 }
 
 pub(in super::super) async fn completed_source_inspection_evidence(

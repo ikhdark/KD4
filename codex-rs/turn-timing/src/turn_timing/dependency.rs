@@ -7,6 +7,9 @@ use codex_protocol::protocol::{TurnTiming, TurnTimingToolCallSource};
 use codex_protocol::timing::{TurnTimingDependencyGraph, TurnTimingDependencyNodeKind as Kind};
 use serde_json::Value;
 
+use super::CausalAgentKind;
+use super::labels::{DependencyRelation, ParentJoinBasis};
+
 mod inputs;
 mod projection;
 
@@ -20,7 +23,7 @@ const RETENTION_EXCEEDED: &str = "dependency_graph_retention_exceeded";
 
 const NS_PER_MS: u64 = 1_000_000;
 
-fn ns(ms: Option<u64>) -> Option<u64> {
+pub(super) fn ns(ms: Option<u64>) -> Option<u64> {
     ms.and_then(|ms| ms.checked_mul(NS_PER_MS))
 }
 
@@ -55,7 +58,9 @@ impl Lane {
     }
 }
 
-fn merge_spans(mut spans: Vec<Span>) -> Vec<Span> {
+/// Shared turn-clock projection. Empty or inverted spans contribute no work.
+pub(super) fn merge_spans(mut spans: Vec<Span>) -> Vec<Span> {
+    spans.retain(|(start, end)| start < end);
     spans.sort_unstable();
     let mut merged: Vec<Span> = Vec::with_capacity(spans.len());
     for span in spans {
@@ -66,6 +71,18 @@ fn merge_spans(mut spans: Vec<Span>) -> Vec<Span> {
         }
     }
     merged
+}
+
+pub(super) fn request_inventory_complete(timing: &TurnTiming, generations: impl Iterator<Item = u32>) -> bool {
+    timing.model_request_history_truncated == Some(false)
+        && generations.eq(0..timing.counters.logical_generation_count)
+        && timing.counters.saturation_count == 0
+}
+
+pub(super) fn tool_inventory_complete(timing: &TurnTiming) -> bool {
+    timing.tool_closure.has_complete_coverage()
+        && timing.tool_call_timing_overflow == 0
+        && timing.tool_calls.len() == timing.tool_closure.accepted_count as usize
 }
 
 fn covers(spans: &[Span], start: u64, end: u64) -> bool {
@@ -97,11 +114,11 @@ impl<'a> LaneDependencies<'a> {
 
     fn bind(
         &mut self, lanes: &mut BTreeMap<String, Lane>, reasons: &mut BTreeSet<&'static str>,
-        dependent: &'a str, prerequisite: &str, relation: &str,
+        dependent: &'a str, prerequisite: &str, relation: DependencyRelation,
         fork_not_after: Option<u64>,
     ) {
         let release = match relation {
-            "emitted_by" | "nested_emitted_by" => {
+            DependencyRelation::EmittedBy | DependencyRelation::NestedEmittedBy => {
                 let at = lanes.get(dependent).map(|lane| lane.start.min(fork_not_after.unwrap_or(u64::MAX)));
                 let point = at.and_then(|at| lanes.get_mut(prerequisite)
                     .and_then(|lane| lane.release(prerequisite, at)));
@@ -109,7 +126,7 @@ impl<'a> LaneDependencies<'a> {
                 self.emitted.insert(dependent);
                 point
             }
-            "consumes_tool_result" | "nested_consumes_tool_result" => {
+            DependencyRelation::ConsumesToolResult | DependencyRelation::NestedConsumesToolResult => {
                 // Owner cessation can close a work envelope, not release a
                 // result to the continuation. The consumer stays incomplete.
                 let input = lanes.get(prerequisite).filter(|lane| lane.kind == Kind::Tool && !lane.owner_end);
@@ -123,10 +140,10 @@ impl<'a> LaneDependencies<'a> {
                     Some(format!("{prerequisite}:end"))
                 })
             }
-            "continues_generation" => {
+            DependencyRelation::ContinuesGeneration => {
                 lanes.get(prerequisite).map(|_| format!("{prerequisite}:end"))
             }
-            _ => return,
+            DependencyRelation::Awaits => return,
         };
         if let (Some(release), Some(lane)) = (release, lanes.get_mut(dependent)) {
             self.retain_unique(&mut lane.prerequisites, release);
@@ -159,23 +176,18 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
             reasons.insert("ambiguous_request_identity");
         }
     }
-    if timing.model_request_history_truncated != Some(false)
-        || !generations.keys().copied().eq(0..timing.counters.logical_generation_count)
+    if !request_inventory_complete(timing, generations.keys().copied())
         || timing.model_requests.windows(2).any(|pair| pair[1].generation_index < pair[0].generation_index)
-        || timing.counters.saturation_count != 0
     {
         reasons.insert("incomplete_request_inventory");
     }
-    if !timing.tool_closure.has_complete_coverage()
-        || timing.tool_call_timing_overflow != 0
-        || timing.tool_calls.len() != timing.tool_closure.accepted_count as usize
-    {
+    if !tool_inventory_complete(timing) {
         reasons.insert("incomplete_tool_inventory");
     }
     let mut lanes = BTreeMap::new();
     let mut retry_attempts = BTreeMap::<String, Vec<Attempt<'_>>>::new();
     for (index, (generation, attempts)) in generations.iter().enumerate() {
-        let id = format!("generation-{generation}");
+        let id = super::generation_id(*generation);
         let bounds = attempts.iter().map(|request| Some((
             ns(request.dispatch_ms)?, ns(inputs.request_end(request))?
         ))).collect::<Option<Vec<_>>>();
@@ -278,8 +290,7 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
         let (Some(suspended), Some(resumed)) =
             (row["suspendedAtNs"].as_u64(), row["resumedAtNs"].as_u64())
         else { continue; };
-        if !matches!(row["basis"].as_str(),
-                Some("runtime_resumed_by_nested_result" | "runtime_top_level_promise_settled"))
+        if row["basis"].as_str().and_then(ParentJoinBasis::from_wire).is_none()
             || row["parentExecutionId"].as_str() != Some(parent.execution_id.0.as_str())
             || outer.owner_end || inner.owner_end
             || !(outer.start <= suspended && suspended < resumed)
@@ -349,7 +360,9 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
             reasons.insert("dropped_dependency_evidence");
         }
         for edge in &blocking.dependencies {
-            dependencies.bind(&mut lanes, &mut reasons, &edge.dependent, &edge.prerequisite, &edge.relation, None);
+            if let Some(relation) = DependencyRelation::from_wire(&edge.relation) {
+                dependencies.bind(&mut lanes, &mut reasons, &edge.dependent, &edge.prerequisite, relation, None);
+            }
         }
         let nested = timing.measurement_evidence.as_ref().map(|evidence| &evidence["nestedDependencies"]);
         if nested.is_some_and(|packet| packet["complete"] != true) {
@@ -374,7 +387,7 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
                 .and_then(|(joins, child)| joins.iter().find(|join| child.start < join.resumed))
                 .map(|join| join.suspended);
             dependencies.bind(&mut lanes, &mut reasons, &call.execution_id.0,
-                &parent.execution_id.0, "nested_emitted_by", fork_not_after);
+                &parent.execution_id.0, DependencyRelation::NestedEmittedBy, fork_not_after);
             if !joined_children.contains(call.execution_id.0.as_str()) {
                 reasons.insert("nested_parent_join_not_recorded");
             }
@@ -385,7 +398,7 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
                     reasons.insert("nested_result_identity_not_retained"); continue;
                 };
                 dependencies.bind(&mut lanes, &mut reasons, &call.execution_id.0,
-                    &prior.execution_id.0, "nested_consumes_tool_result", None);
+                    &prior.execution_id.0, DependencyRelation::NestedConsumesToolResult, None);
             }
         }
         for call in &timing.tool_calls {
@@ -399,7 +412,7 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
 
     if let Some(agents) = timing.measurement_evidence.as_ref().map(|evidence| &evidence["causalAgents"]) {
         if agents["complete"] != true { reasons.insert("agent_causal_capture_dropped"); }
-        for link in agents["rows"].as_array().into_iter().flatten().filter(|row| row["kind"] == "spawn") {
+        for link in agents["rows"].as_array().into_iter().flatten().filter(|row| row["kind"] == CausalAgentKind::Spawn.as_str()) {
             let point = link["executionId"].as_str().zip(link["atMs"].as_u64())
                 .and_then(|(id, at)| lanes.get_mut(id).and_then(|lane|
                     at.checked_mul(1_000_000).and_then(|at| lane.release(id, at))));

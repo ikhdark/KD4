@@ -110,6 +110,21 @@ impl<'de> Deserialize<'de> for LayerMcpServer {
     }
 }
 
+// Ignore only a well-typed retired flag during strict validation. Preserve
+// the raw configuration layers, and keep reporting unknown sibling keys.
+fn strict_input<T>(mut value: TomlValue) -> TomlValue {
+    if std::any::type_name::<T>() == std::any::type_name::<ConfigToml>()
+        && let Some(granular) = value
+            .get_mut("approval_policy")
+            .and_then(|policy| policy.get_mut("granular"))
+            .and_then(TomlValue::as_table_mut)
+        && granular.get("skill_approval").is_some_and(TomlValue::is_bool)
+    {
+        granular.remove("skill_approval");
+    }
+    value
+}
+
 fn config_error_from_ignored_toml_value_fields_for_source<T: DeserializeOwned>(
     source: ConfigDiagnosticSource<'_>,
     contents: &str,
@@ -121,7 +136,7 @@ fn config_error_from_ignored_toml_value_fields_for_source<T: DeserializeOwned>(
     let mut ignored_callback = |ignored_path: serde_ignored::Path<'_>| {
         record_first_ignored_path(&mut first_ignored_path, &ignored_path, &|_| true);
     };
-    let deserializer = serde_ignored::Deserializer::new(value, &mut ignored_callback);
+    let deserializer = serde_ignored::Deserializer::new(strict_input::<T>(value), &mut ignored_callback);
     let result: Result<T, _> = serde_path_to_error::deserialize(deserializer);
 
     match result {
@@ -148,7 +163,7 @@ fn first_ignored_toml_value_path<T: DeserializeOwned>(
     matches: &impl Fn(&[String]) -> bool,
 ) -> Result<Option<Vec<String>>, ()> {
     let mut first_ignored_path = None;
-    let result: Result<T, _> = serde_ignored::deserialize(value, |ignored_path| {
+    let result: Result<T, _> = serde_ignored::deserialize(strict_input::<T>(value), |ignored_path| {
         record_first_ignored_path(&mut first_ignored_path, &ignored_path, matches);
     });
     if result.is_err() {
@@ -350,10 +365,16 @@ fn push_ignored_path_segments(path: &serde_ignored::Path<'_>, segments: &mut Vec
             push_ignored_path_segments(parent, segments);
             segments.push(key.clone());
         }
-        serde_ignored::Path::Some { parent }
-        | serde_ignored::Path::NewtypeStruct { parent }
-        | serde_ignored::Path::NewtypeVariant { parent } => {
+        serde_ignored::Path::Some { parent } | serde_ignored::Path::NewtypeStruct { parent } => {
             push_ignored_path_segments(parent, segments);
+        }
+        serde_ignored::Path::NewtypeVariant { parent } => {
+            push_ignored_path_segments(parent, segments);
+            // serde_ignored omits the variant key. Granular is the only
+            // data-bearing approval policy; merged overrides need the full path.
+            if segments.as_slice() == ["approval_policy"] {
+                segments.push("granular".to_string());
+            }
         }
     }
 }

@@ -29,68 +29,36 @@ impl ToolSearchResultBuilder {
     }
 
     pub(super) fn try_push(&mut self, candidate: &LoadableToolSpec) -> bool {
-        match candidate {
-            LoadableToolSpec::Function(_) => {
-                let separator = usize::from(!self.tools.is_empty());
-                let Some(remaining) = MAX_TOOL_SEARCH_RESULT_BYTES
-                    .checked_sub(self.encoded_len)
-                    .and_then(|remaining| remaining.checked_sub(separator))
-                else {
+        let mut next_len = self.encoded_len;
+        if let LoadableToolSpec::Namespace(namespace) = candidate
+            && let Some(&index) = self.namespace_indexes.get(&namespace.name)
+        {
+            let LoadableToolSpec::Namespace(existing) = &mut self.tools[index] else {
+                unreachable!("namespace index must point to a namespace");
+            };
+            let mut has_tools = !existing.tools.is_empty();
+            for tool in &namespace.tools {
+                let Some(len) = appended_len(next_len, has_tools, tool) else {
                     return false;
                 };
-                let Some(encoded_len) = serialized_len_with_limit(candidate, remaining) else {
-                    return false;
-                };
-                self.tools.push(candidate.clone());
-                self.encoded_len += separator + encoded_len;
-                true
+                next_len = len;
+                has_tools = true;
             }
-            LoadableToolSpec::Namespace(namespace) => {
-                let Some(&existing_index) = self.namespace_indexes.get(&namespace.name) else {
-                    let separator = usize::from(!self.tools.is_empty());
-                    let Some(remaining) = MAX_TOOL_SEARCH_RESULT_BYTES
-                        .checked_sub(self.encoded_len)
-                        .and_then(|remaining| remaining.checked_sub(separator))
-                    else {
-                        return false;
-                    };
-                    let Some(encoded_len) = serialized_len_with_limit(candidate, remaining) else {
-                        return false;
-                    };
-                    let index = self.tools.len();
-                    self.tools.push(candidate.clone());
-                    self.namespace_indexes.insert(namespace.name.clone(), index);
-                    self.encoded_len += separator + encoded_len;
-                    return true;
-                };
-
-                let LoadableToolSpec::Namespace(existing) = &self.tools[existing_index] else {
-                    unreachable!("namespace index must point to a namespace");
-                };
-                let mut next_len = self.encoded_len;
-                let mut has_tools = !existing.tools.is_empty();
-                for tool in &namespace.tools {
-                    let separator = usize::from(has_tools);
-                    let Some(remaining) = MAX_TOOL_SEARCH_RESULT_BYTES
-                        .checked_sub(next_len)
-                        .and_then(|remaining| remaining.checked_sub(separator))
-                    else {
-                        return false;
-                    };
-                    let Some(encoded_len) = serialized_len_with_limit(tool, remaining) else {
-                        return false;
-                    };
-                    next_len += separator + encoded_len;
-                    has_tools = true;
-                }
-                let LoadableToolSpec::Namespace(existing) = &mut self.tools[existing_index] else {
-                    unreachable!("namespace index must point to a namespace");
-                };
-                existing.tools.extend(namespace.tools.iter().cloned());
-                self.encoded_len = next_len;
-                true
+            // A rejected candidate must leave both the namespace and its byte accounting intact.
+            existing.tools.extend(namespace.tools.iter().cloned());
+        } else {
+            let Some(len) = appended_len(next_len, !self.tools.is_empty(), candidate) else {
+                return false;
+            };
+            next_len = len;
+            let index = self.tools.len();
+            self.tools.push(candidate.clone());
+            if let LoadableToolSpec::Namespace(namespace) = candidate {
+                self.namespace_indexes.insert(namespace.name.clone(), index);
             }
         }
+        self.encoded_len = next_len;
+        true
     }
 
     pub(super) fn finish(self) -> (Vec<LoadableToolSpec>, usize) {
@@ -129,11 +97,11 @@ impl Write for ByteBudgetWriter {
         Ok(())
     }
 }
-
-fn serialized_len_with_limit<T: serde::Serialize>(value: &T, limit: usize) -> Option<usize> {
-    let mut writer = ByteBudgetWriter::new(limit);
+fn appended_len(current: usize, needs_separator: bool, value: &impl serde::Serialize) -> Option<usize> {
+    let start = current.checked_add(usize::from(needs_separator))?;
+    let mut writer = ByteBudgetWriter::new(MAX_TOOL_SEARCH_RESULT_BYTES.checked_sub(start)?);
     serde_json::to_writer(&mut writer, value).ok()?;
-    Some(writer.written)
+    Some(start + writer.written)
 }
 
 pub(super) fn serialize_loadable_tools(tools: &[LoadableToolSpec]) -> Vec<serde_json::Value> {

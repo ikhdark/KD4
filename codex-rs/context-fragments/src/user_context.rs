@@ -7,8 +7,6 @@ use codex_protocol::items::parse_hook_prompt_fragment;
 use codex_protocol::models::ContentItem;
 use codex_protocol::protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG;
 use codex_protocol::protocol::ENVIRONMENT_CONTEXT_OPEN_TAG;
-use codex_protocol::protocol::SKILLS_INSTRUCTIONS_CLOSE_TAG;
-use codex_protocol::protocol::SKILLS_INSTRUCTIONS_OPEN_TAG;
 
 pub type Markers = (&'static str, &'static str);
 
@@ -16,8 +14,6 @@ pub const INSTRUCTIONS: Markers = ("# AGENTS.md instructions", "</INSTRUCTIONS>"
 pub const ENVIRONMENT: Markers = (ENVIRONMENT_CONTEXT_OPEN_TAG, ENVIRONMENT_CONTEXT_CLOSE_TAG);
 pub const ENVIRONMENT_TIME: Markers = ("<environment_time>", "</environment_time>");
 pub const SUBAGENTS: Markers = ("<subagents_context>", "</subagents_context>");
-pub const SKILL: Markers = ("<skill>", "</skill>");
-pub const SKILLS: Markers = (SKILLS_INSTRUCTIONS_OPEN_TAG, SKILLS_INSTRUCTIONS_CLOSE_TAG);
 pub const RECOMMENDED_PLUGINS: Markers = ("<recommended_plugins>", "</recommended_plugins>");
 pub const SHELL_COMMAND: Markers = ("<user_shell_command>", "</user_shell_command>");
 pub const TURN_ABORTED: Markers = ("<turn_aborted>", "</turn_aborted>");
@@ -33,8 +29,6 @@ const STARTUP: &[Markers] = &[
     ENVIRONMENT,
     ENVIRONMENT_TIME,
     SUBAGENTS,
-    SKILL,
-    SKILLS,
     RECOMMENDED_PLUGINS,
 ];
 const RUNTIME: &[Markers] = &[

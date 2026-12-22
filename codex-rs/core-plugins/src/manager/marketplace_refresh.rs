@@ -88,7 +88,7 @@ impl PluginsManager {
     }
 
     /// Publishes a background rewrite of installed plugin roots. Besides this manager's caches,
-    /// the host derives config, skills, and running MCP servers from those roots.
+    /// the host derives config and running MCP servers from those roots.
     fn publish_installed_plugin_cache_refresh(
         &self,
         on_effective_plugins_changed: Option<&EffectivePluginsChangedNotifier>,

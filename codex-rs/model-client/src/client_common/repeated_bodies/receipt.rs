@@ -250,7 +250,9 @@ impl<'a> IncludedContent<'a> {
                 // Only exact acquired source rows qualify for range sharing.
                 if object.contains_key("canonical_range")
                     && object.get("complete") != Some(&Value::Bool(false))
-                    && object.get("status").is_none_or(|status| status == "ok")
+                    && object.get("status").is_none_or(|status| {
+                        status == codex_protocol::artifact::ToolOutputSelectorStatus::Ok.as_str()
+                    })
                     && let Some(key) = key
                 {
                     if let Some(text) = object.get("text").and_then(Value::as_str) {

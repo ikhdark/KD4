@@ -232,7 +232,7 @@ impl Types {
             glob_to_selection: vec![],
             set: GlobSetBuilder::new().build().unwrap(),
             matches: Arc::new(Pool::with_available_parallelism_capacity(
-                || vec![],
+                std::vec::Vec::new,
             )),
         }
     }
@@ -282,7 +282,7 @@ impl Types {
             }
         };
         let mut matches = self.matches.get();
-        self.set.matches_into(name, &mut *matches);
+        self.set.matches_into(name, &mut matches);
         // The highest precedent match is the last one.
         if let Some(&i) = matches.last() {
             let (isel, _) = self.glob_to_selection[i];
@@ -360,7 +360,7 @@ impl TypesBuilder {
             glob_to_selection,
             set,
             matches: Arc::new(Pool::with_available_parallelism_capacity(
-                || vec![],
+                std::vec::Vec::new,
             )),
         })
     }
@@ -437,10 +437,11 @@ impl TypesBuilder {
     /// Add a new file type definition specified in string form. There are two
     /// valid formats:
     /// 1. `{name}:{glob}`.  This defines a 'root' definition that associates the
-    ///     given name with the given glob.
-    /// 2. `{name}:include:{comma-separated list of already defined names}.
-    ///     This defines an 'include' definition that associates the given name
-    ///     with the definitions of the given existing types.
+    ///    given name with the given glob.
+    /// 2. `{name}:include:{comma-separated list of already defined names}`.
+    ///    This defines an 'include' definition that associates the given name
+    ///    with the definitions of the given existing types.
+    ///
     /// Names may not include any characters that are not
     /// Unicode letters or numbers.
     pub fn add_def(&mut self, def: &str) -> Result<(), Error> {
@@ -473,7 +474,7 @@ impl TypesBuilder {
 
     /// Add a set of default file type definitions.
     pub fn add_defaults(&mut self) -> &mut TypesBuilder {
-        static MSG: &'static str = "adding a default type should never fail";
+        static MSG: &str = "adding a default type should never fail";
         for &(names, exts) in DEFAULT_TYPES {
             for name in names {
                 for ext in exts {
@@ -482,5 +483,11 @@ impl TypesBuilder {
             }
         }
         self
+    }
+}
+
+impl Default for TypesBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }

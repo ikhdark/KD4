@@ -149,9 +149,26 @@ struct CreatedFileId {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(from = "String")]
+enum FinalizeStatus {
+    Success,
+    Retry,
+    Failed,
+}
+
+impl From<String> for FinalizeStatus {
+    fn from(value: String) -> Self {
+        match value.as_str() {
+            "success" => Self::Success,
+            "retry" => Self::Retry,
+            _ => Self::Failed,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct DownloadLinkResponse {
-    status: String,
+    status: FinalizeStatus,
     download_url: Option<String>,
     file_name: Option<String>,
     mime_type: Option<String>,
@@ -473,8 +490,8 @@ async fn upload_openai_file_contents_with_pool(
                 url: diagnostic_url(&finalize_url),
                 source,
             })?;
-            match finalize_payload.status.as_str() {
-                "success" => {
+            match finalize_payload.status {
+                FinalizeStatus::Success => {
                     return Ok(UploadedOpenAiFile {
                         file_id: create_payload.file_id.clone(),
                         uri: openai_file_uri(&create_payload.file_id),
@@ -489,17 +506,15 @@ async fn upload_openai_file_contents_with_pool(
                         mime_type: finalize_payload.mime_type,
                     });
                 }
-                "retry" => {
+                FinalizeStatus::Retry => {
                     let retry_deadline =
                         (Instant::now() + OPENAI_FILE_FINALIZE_RETRY_DELAY).min(finalize_deadline);
                     tokio::time::sleep_until(retry_deadline).await;
                     if Instant::now() >= finalize_deadline {
-                        return Err(OpenAiFileError::UploadNotReady {
-                            file_id: create_payload.file_id.clone(),
-                        });
+                        return Err(finalize_timed_out());
                     }
                 }
-                _ => {
+                FinalizeStatus::Failed => {
                     return Err(OpenAiFileError::UploadFailed {
                         file_id: create_payload.file_id.clone(),
                         message: finalize_payload

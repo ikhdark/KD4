@@ -38,6 +38,32 @@ const REMOTE_CONTROL_TRANSPORT_EVENT_SEND_TIMEOUT: Duration = Duration::from_sec
 #[derive(Debug)]
 pub(crate) struct Stopped;
 
+pub(super) enum RetirementReason {
+    TransportRetired,
+    InitializeRejectionFailed,
+    Reinitialized,
+    PeerClosed,
+    ReassemblyCapacity,
+    InitializeForwardFailed,
+    OutboundStopped,
+    IdleExpired,
+}
+
+impl RetirementReason {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::TransportRetired => "transport_retired",
+            Self::InitializeRejectionFailed => "initialize_rejection_failed",
+            Self::Reinitialized => "reinitialized",
+            Self::PeerClosed => "peer_closed",
+            Self::ReassemblyCapacity => "reassembly_capacity",
+            Self::InitializeForwardFailed => "initialize_forward_failed",
+            Self::OutboundStopped => "outbound_stopped",
+            Self::IdleExpired => "idle_expired",
+        }
+    }
+}
+
 struct ClientState {
     connection_id: ConnectionId,
     writer: mpsc::Sender<QueuedOutgoingMessage>,
@@ -288,7 +314,7 @@ impl ClientTracker {
         self.legacy_stream_ids.clear();
         self.unknown_legacy_stream_id = StreamId::new_random();
         for (key, client) in clients {
-            observe_retirement(client.connection_id, "transport_retired");
+            observe_retirement(client.connection_id, RetirementReason::TransportRetired);
             client.disconnect_token.cancel();
             self.spawn_connection_closed(key, client.connection_id);
         }
@@ -434,7 +460,7 @@ impl ClientTracker {
                             }
                         }
                         // Never commit a silent rejection on a still-live route.
-                        let closed = self.close_client(&client_key, "initialize_rejection_failed");
+                        let closed = self.close_client(&client_key, RetirementReason::InitializeRejectionFailed);
                         self.send_unknown(client_id, stream_id);
                         return Ok(if closed { IngressEffect::Closing(client_key) } else { IngressEffect::Ready });
                     }
@@ -460,7 +486,7 @@ impl ClientTracker {
                 let mut admitted_initializes = Vec::new();
                 if is_initialize && let Some(client) = self.clients.get_mut(&client_key) {
                     admitted_initializes = std::mem::take(&mut client.admitted_initializes);
-                    self.close_client(&client_key, "reinitialized");
+                    self.close_client(&client_key, RetirementReason::Reinitialized);
                 }
 
                 if let Some((connection_id, writer)) = self.clients.get_mut(&client_key).map(|client| {
@@ -524,13 +550,13 @@ impl ClientTracker {
                 self.send_unknown(client_id, stream_id);
                 Ok(IngressEffect::Ready)
             }
-            ClientEvent::ClientClosed => Ok(if self.close_client(&client_key, "peer_closed") {
+            ClientEvent::ClientClosed => Ok(if self.close_client(&client_key, RetirementReason::PeerClosed) {
                 IngressEffect::Closing(client_key)
             } else {
                 IngressEffect::Ready
             }),
             ClientEvent::ReassemblyRejected => {
-                let closed = self.close_client(&client_key, "reassembly_capacity");
+                let closed = self.close_client(&client_key, RetirementReason::ReassemblyCapacity);
                 self.send_unknown(client_id, stream_id);
                 Ok(if closed { IngressEffect::Closing(client_key) } else { IngressEffect::Ready })
             }
@@ -570,7 +596,7 @@ impl ClientTracker {
         }
         info!(?connection_id, "remote control client opened");
         if let Err(err) = self.forward_message(&writer, connection_id, message, message_bytes) {
-            self.close_client(&key, "initialize_forward_failed");
+            self.close_client(&key, RetirementReason::InitializeForwardFailed);
             return Err(err);
         }
         if let Some(admitted_initialize) = admitted_initialize
@@ -606,7 +632,7 @@ impl ClientTracker {
     pub(super) fn close_client(
         &mut self,
         client_key: &ClientStreamKey,
-        retirement_reason: &'static str,
+        retirement_reason: RetirementReason,
     ) -> bool {
         let Some(client) = self.remove_client(client_key) else {
             return false;
@@ -684,7 +710,8 @@ impl ClientTracker {
     }
 }
 
-fn observe_retirement(connection_id: ConnectionId, retirement_reason: &'static str) {
+fn observe_retirement(connection_id: ConnectionId, reason: RetirementReason) {
+    let retirement_reason = reason.as_str();
     info!(?connection_id, retirement_reason, "retiring remote control client");
     if codex_protocol::timing::observations::enabled() {
         let _ = codex_protocol::timing::observations::record(

@@ -26,6 +26,11 @@ pub const X_ERROR_JSON_HEADER: &str = "x-error-json";
 
 pub use crate::requests::headers::X_CODEX_INSTALLATION_ID_HEADER;
 pub use crate::requests::headers::build_session_headers;
+pub use crate::responses_stream::ProviderPhase;
+pub use crate::responses_stream::ReasoningInputStatus;
+pub use crate::responses_stream::ScopedTokenScope;
+pub use crate::responses_stream::is_service_tier_label;
+pub use crate::responses_stream::valid_receipt_identity;
 pub use crate::responses_stream::MAX_SCOPED_RECEIPT_OUTPUT_TOKENS;
 pub use crate::responses_stream::X_CODEX_TURN_STATE_HEADER;
 pub use codex_client::RequestTelemetry;

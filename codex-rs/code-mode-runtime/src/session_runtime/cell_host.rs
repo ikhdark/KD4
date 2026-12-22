@@ -302,7 +302,7 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                         let pending = storage_failure_event_with_status(
                             stage_event.as_ref().clone(),
                             "snapshot publication is owned and pending; durability is unconfirmed".into(),
-                            "unknown",
+                            StoreCommitFailure::Unknown,
                         );
                         let timeout_error = match stage_event.as_ref() {
                             CellEvent::Completed { error_text, .. } => {
@@ -433,7 +433,8 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                     Ok(()) => completed,
                     Err(error) => Arc::new(storage_failure_event_with_status(
                         Arc::unwrap_or_clone(completed),
-                        format!("snapshot publication failed: {error}; in-memory values remain committed"), "unknown",
+                        format!("snapshot publication failed: {error}; in-memory values remain committed"),
+                        StoreCommitFailure::Unknown,
                     )),
                 };
                 // Settlement owns refinement, even after the observation deadline.
@@ -648,14 +649,21 @@ fn storage_rejected_event(event: CellEvent) -> CellEvent {
     storage_failure_event(event, stored_value_limit_message())
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StoreCommitFailure {
+    Rejected,
+    Unknown,
+}
+
 fn storage_failure_event(event: CellEvent, limit_error: String) -> CellEvent {
-    storage_failure_event_with_status(event, limit_error, "rejected")
+    storage_failure_event_with_status(event, limit_error, StoreCommitFailure::Rejected)
 }
 
 fn storage_failure_event_with_status(
     event: CellEvent,
     limit_error: String,
-    status: &str,
+    status: StoreCommitFailure,
 ) -> CellEvent {
     match event {
         CellEvent::Completed {
@@ -663,10 +671,11 @@ fn storage_failure_event_with_status(
             error_text,
             output_loss,
         } => {
-            let recovery = if status == "rejected" {
-                "inspect retained nested call receipts; recompute only the rejected named-state transaction"
-            } else {
-                "inspect current named state and retained nested call receipts; durability is unconfirmed, so do not assume a rejected transaction or replay the cell"
+            let recovery = match status {
+                StoreCommitFailure::Rejected =>
+                    "inspect retained nested call receipts; recompute only the rejected named-state transaction",
+                StoreCommitFailure::Unknown =>
+                    "inspect current named state and retained nested call receipts; durability is unconfirmed, so do not assume a rejected transaction or replay the cell",
             };
             // This is a rejected local transaction, not rollback of nested
             // tools, or an uncertain durable publication of committed values.

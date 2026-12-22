@@ -25,6 +25,14 @@ pub enum EncodingDetection {
     Unknown,
 }
 
+impl EncodingDetection {
+    pub const ALL: [Self; 3] = [
+        Self::Bom,
+        Self::InferredUtf8,
+        Self::Unknown,
+    ];
+}
+
 /// The first strict decoding failure; coordinates include the original BOM.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct DecodingError {
@@ -45,6 +53,17 @@ pub enum DecodingErrorKind {
     IncompleteUtf32CodeUnit,
 }
 
+impl DecodingErrorKind {
+    pub const ALL: [Self; 6] = [
+        Self::InvalidUtf8Sequence,
+        Self::IncompleteUtf8Sequence,
+        Self::UnpairedUtf16Surrogate,
+        Self::IncompleteUtf16CodeUnit,
+        Self::InvalidUtf32Scalar,
+        Self::IncompleteUtf32CodeUnit,
+    ];
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 pub struct LineEndings {
     pub lf: u64,
@@ -62,8 +81,17 @@ pub enum FinalNewline {
     Cr,
 }
 
+impl FinalNewline {
+    pub const ALL: [Self; 4] = [
+        Self::Lf,
+        Self::Crlf,
+        Self::Cr,
+        Self::None,
+    ];
+}
+
 #[derive(Clone, Copy, Default)]
-enum Encoding {
+pub enum Encoding {
     #[default]
     Utf8,
     Utf16Le,
@@ -73,7 +101,15 @@ enum Encoding {
 }
 
 impl Encoding {
-    fn name(self) -> &'static str {
+    pub const ALL_NAMES: [&'static str; 5] = [
+        Self::Utf8.name(),
+        Self::Utf16Le.name(),
+        Self::Utf16Be.name(),
+        Self::Utf32Le.name(),
+        Self::Utf32Be.name(),
+    ];
+
+    const fn name(self) -> &'static str {
         match self {
             Self::Utf8 => "utf-8",
             Self::Utf16Le => "utf-16le",

@@ -3,6 +3,7 @@
 
 use super::Client;
 use super::RequestError;
+use super::usage_capture::FailureStage;
 use http::Method;
 use serde::Deserialize;
 use serde::Serialize;
@@ -147,15 +148,15 @@ pub(super) fn decode_thread_estimate(
     body: &str,
     thread_id: &str,
     turn_id: &str,
-) -> Result<Option<ChatgptThreadTurnCosts>, &'static str> {
+) -> Result<Option<ChatgptThreadTurnCosts>, FailureStage> {
     let mut response: TurnCostsResponse =
-        serde_json::from_str(body).map_err(|_| "response_validation")?;
+        serde_json::from_str(body).map_err(|_| FailureStage::ResponseValidation)?;
     if response.threads.len() > 1 {
-        return Err("response_validation");
+        return Err(FailureStage::ResponseValidation);
     }
     let mut requested = HashMap::from([(thread_id, HashSet::from([turn_id]))]);
     validate_thread_turn_costs(&response.threads, &mut requested)
-        .map_err(|_| "response_validation")?;
+        .map_err(|_| FailureStage::ResponseValidation)?;
     Ok(response.threads.pop())
 }
 

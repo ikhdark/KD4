@@ -106,21 +106,21 @@ async fn wait_receivers(
     let mut thread_ids = Vec::new();
     let mut seen_threads = HashSet::new();
     let mut seen_assignments = BTreeSet::new();
-    let completion_outcomes = result
-        .completion
-        .as_ref()
-        .and_then(|completion| completion.get("outcomes"))
-        .and_then(JsonValue::as_array)
-        .into_iter()
-        .flatten();
-    let completion_pending = result
-        .completion
-        .as_ref()
-        .and_then(|completion| completion.get("pending"))
-        .and_then(JsonValue::as_array)
-        .into_iter()
-        .flatten();
-    for delta in result.typed_deltas.iter().chain(completion_outcomes).chain(completion_pending) {
+    let mut add_receiver = |thread_id| {
+        if let Some(thread_id) = thread_id
+            && seen_threads.insert(thread_id)
+        {
+            thread_ids.push(thread_id);
+        }
+    };
+    let completion_rows = ["outcomes", "pending"].into_iter().flat_map(|key| {
+        result.completion.as_ref()
+            .and_then(|completion| completion.get(key))
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+    });
+    for delta in result.typed_deltas.iter().chain(completion_rows) {
         let thread_id = if let Some(thread_id) = delta.get("thread_id").and_then(JsonValue::as_str)
         {
             codex_protocol::ThreadId::from_string(thread_id).ok()
@@ -150,11 +150,7 @@ async fn wait_receivers(
         } else {
             None
         };
-        if let Some(thread_id) = thread_id
-            && seen_threads.insert(thread_id)
-        {
-            thread_ids.push(thread_id);
-        }
+        add_receiver(thread_id);
     }
     let enrichment_closed = || cancellation_token.is_cancelled() || deadline_elapsed(deadline);
     for author in mailbox_authors {
@@ -167,11 +163,7 @@ async fn wait_receivers(
             receivers.enrichment_incomplete = true;
             break;
         }
-        if let Some(thread_id) = thread_id
-            && seen_threads.insert(thread_id)
-        {
-            thread_ids.push(thread_id);
-        }
+        add_receiver(thread_id);
     }
     for thread_id in thread_ids {
         let metadata = if enrichment_closed() {

@@ -136,6 +136,12 @@ async fn try_init_with_roots(
     Ok(runtime)
 }
 
+fn next_uncertified_retry(retry: &mut Duration) -> Duration {
+    let delay = *retry;
+    *retry = delay.saturating_mul(2).min(BACKFILL_REFRESH_INTERVAL);
+    delay
+}
+
 fn spawn_backfill_refresh(
     runtime: &StateDbHandle,
     codex_home: PathBuf,
@@ -173,10 +179,7 @@ fn spawn_backfill_refresh(
             let Ok(remainder) = refresh else {
                 // A failed refresh never entered the traversal. Keep its memo and
                 // checkpoint, but don't schedule from the previous pass's result.
-                delay = uncertified_retry;
-                uncertified_retry = uncertified_retry
-                    .saturating_mul(2)
-                    .min(BACKFILL_REFRESH_INTERVAL);
+                delay = next_uncertified_retry(&mut uncertified_retry);
                 continue;
             };
             // Archive and delete wait on certification (`await_thread_index`), and a
@@ -189,10 +192,7 @@ fn spawn_backfill_refresh(
                 Some(metadata::PassRemainder::DiscoveryPending | metadata::PassRemainder::Stopped)
             ) && !runtime.thread_index_certified().await;
             if retry_uncertified {
-                delay = uncertified_retry;
-                uncertified_retry = uncertified_retry
-                    .saturating_mul(2)
-                    .min(BACKFILL_REFRESH_INTERVAL);
+                delay = next_uncertified_retry(&mut uncertified_retry);
                 continue;
             }
             uncertified_retry = BACKFILL_RESUME_DELAY;
@@ -228,7 +228,8 @@ async fn refresh_backfill_once(
 ) -> anyhow::Result<Option<metadata::PassRemainder>> {
     recover_pending_indexed_rollout_moves(runtime, codex_home).await?;
     recover_pending_rollout_publications(runtime, codex_home).await?;
-    if let Err(error) = runtime.request_backfill_refresh(60).await {
+    let minimum_age_seconds = i64::try_from(BACKFILL_REFRESH_INTERVAL.as_secs())?;
+    if let Err(error) = runtime.request_backfill_refresh(minimum_age_seconds).await {
         warn!(%error, "rollout metadata reconciliation remains pending");
         return Err(error);
     }

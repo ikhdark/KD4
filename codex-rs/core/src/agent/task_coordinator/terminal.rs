@@ -8,6 +8,31 @@ use codex_agent_task_store::PendingTerminalOutcome;
 use codex_agent_task_store::ReceiptDraft;
 
 impl AgentTaskCoordinator {
+    pub(crate) async fn abandon_agent_task_checked(
+        &self,
+        actor: TaskActor,
+        assignment_id: AssignmentId,
+        expected_attempt_id: Option<AttemptId>,
+        reason: String,
+    ) -> StoreResult<AgentReceipt> {
+        let result = self.required_store()?
+            .abandon_agent_task_checked(actor, assignment_id, expected_attempt_id, reason)
+            .await;
+        match &result {
+            Ok(receipt) => self.forget_attempt_writes(receipt.attempt_id),
+            Err(StoreError::AttemptSealed(attempt_id)) => self.forget_attempt_writes(*attempt_id),
+            Err(_) => {}
+        }
+        result
+    }
+
+    // Terminal metrics may precede a durable seal. Never retire a ledger
+    // solely on a live status or while a failed seal can still be retried.
+    fn mark_receipt_sealed(&self, receipt: &AgentReceipt) {
+        self.forget_attempt_writes(receipt.attempt_id);
+        self.mark_attempt_terminal(receipt.assignment_id, receipt.attempt_id);
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "Serialize durable assignment recovery and binding cache invalidation"
@@ -36,7 +61,7 @@ impl AgentTaskCoordinator {
                 .recover_unstarted_assignment(assignment, threshold, owner)
                 .await?;
             if let NonproductiveRecovery::Recovered { receipt, .. } = recovered {
-                self.mark_attempt_terminal(receipt.assignment_id, receipt.attempt_id);
+                self.mark_receipt_sealed(&receipt);
                 self.forget_binding(assignment);
             }
         }
@@ -125,7 +150,7 @@ impl AgentTaskCoordinator {
                 &binding, &path, thread, &pending.turn_id, &status, &event,
             ).await?;
             self.record_host_completion_observation(&binding, thread,
-                &format!("{}:parent-delivery", pending.turn_id),
+                &crate::agent::status::parent_delivery_origin(&pending.turn_id),
                 format!("Completion retained across recovery; parent delivery is unacknowledged. Read agent_task/get for assignment {} attempt {}; do not replay the child.", binding.assignment_id, binding.attempt_id), None).await?;
             // Receipt recovery is not parent delivery. Retain the original
             // event until the delivery owner acknowledges it explicitly.
@@ -423,6 +448,7 @@ impl AgentTaskCoordinator {
             )
             .await?;
         if let NonproductiveRecovery::Recovered { receipt, .. } = &recovery {
+            self.forget_attempt_writes(receipt.attempt_id);
             self.mark_attempt_abandoned(receipt.assignment_id, receipt.attempt_id);
         } else if matches!(recovery, NonproductiveRecovery::NotEligible)
             && (store.has_retained_terminal_outcome(observed.attempt_id).await?
@@ -475,11 +501,10 @@ impl AgentTaskCoordinator {
         }
         let store = self.required_store()?;
         let mut task = store.get_agent_task(binding.assignment_id, Some(0)).await?;
-        if task.current_attempt.attempt_id != binding.attempt_id {
-            return Ok(None);
-        }
-        if task.receipt.is_some() || task.current_attempt.state != AttemptState::Active {
-            if let Some(publication) = host_completion.as_mut() {
+        if self.retire_settled_attempt_writes(&binding, &task) {
+            if task.current_attempt.attempt_id == binding.attempt_id
+                && let Some(publication) = host_completion.as_mut()
+            {
                 publication.publish().await?;
             }
             return Ok(None);
@@ -511,7 +536,7 @@ impl AgentTaskCoordinator {
                     ));
                 }
                 task = store.get_agent_task(binding.assignment_id, Some(0)).await?;
-                if task.current_attempt.attempt_id != binding.attempt_id || task.receipt.is_some() {
+                if self.retire_settled_attempt_writes(&binding, &task) {
                     return Ok(None);
                 }
             } else {
@@ -519,7 +544,7 @@ impl AgentTaskCoordinator {
                     binding.assignment_id, Some(binding.attempt_id), Utc::now(),
                 ).await? {
                     NonproductiveRecovery::Recovered { receipt, .. } => {
-                        self.mark_attempt_terminal(receipt.assignment_id, receipt.attempt_id);
+                        self.mark_receipt_sealed(&receipt);
                         return Ok(Some(*receipt));
                     }
                     NonproductiveRecovery::Suspended(_) => return Ok(None),
@@ -607,11 +632,12 @@ impl AgentTaskCoordinator {
         };
         match result {
             Ok(receipt) => {
-                self.mark_attempt_terminal(receipt.assignment_id, receipt.attempt_id);
+                self.mark_receipt_sealed(&receipt);
                 Ok(Some(receipt))
             }
             Err(error) => {
-                if binding_no_longer_needs_receipt(store.as_ref(), &binding).await? {
+                let task = store.get_agent_task(binding.assignment_id, Some(0)).await?;
+                if self.retire_settled_attempt_writes(&binding, &task) {
                     self.mark_task_inactive(binding.assignment_id, binding.attempt_id);
                     Ok(None)
                 } else {
@@ -620,14 +646,14 @@ impl AgentTaskCoordinator {
             }
         }
     }
-}
 
-async fn binding_no_longer_needs_receipt(
-    store: &LocalAgentTaskStore,
-    binding: &AgentTaskBinding,
-) -> StoreResult<bool> {
-    let task = store.get_agent_task(binding.assignment_id, Some(0)).await?;
-    Ok(task.current_attempt.attempt_id != binding.attempt_id
-        || task.receipt.is_some()
-        || task.current_attempt.state != AttemptState::Active)
+    fn retire_settled_attempt_writes(&self, binding: &AgentTaskBinding, task: &AgentTask) -> bool {
+        let settled = task.current_attempt.attempt_id != binding.attempt_id
+            || task.receipt.is_some()
+            || task.current_attempt.state.is_terminal();
+        if settled {
+            self.forget_attempt_writes(binding.attempt_id);
+        }
+        settled
+    }
 }

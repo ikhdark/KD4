@@ -608,6 +608,7 @@ impl Version {
     }
 }
 
+#[expect(clippy::large_enum_variant, reason = "Keep the preconfigured TLS client inline until the connector consumes it")]
 pub(crate) enum TlsBackend {
     // This is the default and HTTP/3 feature does not use it so suppress it.
     #[allow(dead_code)]

@@ -39,7 +39,7 @@ pub enum PressureRetirementTrigger {
 }
 
 impl PressureRetirementTrigger {
-    fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Proactive => "proactive",
             Self::ContextLimit => "context_limit",

@@ -58,7 +58,7 @@ impl ThreadHistoryBuilder {
     fn apply_shutdown(&mut self, handle: &Key, location: ItemLocation) -> bool {
         let Some((shutdown, failure)) = self.shutdown.observations.get(handle) else { return false };
         let item = if location.turn == self.turns.len() {
-            self.current_turn.as_mut().and_then(|turn| turn.items.get_mut(location.item))
+            self.current_turn.as_mut().and_then(|pending| pending.turn.items.get_mut(location.item))
         } else {
             self.turns.get_mut(location.turn).and_then(|turn| turn.items.get_mut(location.item))
         };

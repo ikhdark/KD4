@@ -349,6 +349,7 @@ impl<Stream: Read + Write> WebSocket<Stream> {
     ///   error on your part.
     /// - [`Error::Io`] is returned if the underlying connection returns an error
     ///   (consider these fatal except for WouldBlock).
+    ///
     /// The configured [`WebSocketConfig::max_message_size`] applies only to incoming messages.
     pub fn write(&mut self, message: Message) -> Result<()> {
         self.context.write(&mut self.socket, message)

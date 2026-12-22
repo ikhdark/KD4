@@ -1,6 +1,7 @@
 // Private to the orchestration factory. Collection can settle exceptional
 // exits, but only a clean exit can certify a successful stream save.
 const { closedCommand, commandNeedsDecision, shutdownConfirmed, expectedNonzeroExit } = commandFacts;
+const CompilationReuse = Object.freeze({Status: "reused", Coverage: "complete"});
 
 function canCheckCommandExit(receipt) {
   return receipt.output_drained === true && receipt.status_only !== true &&
@@ -26,7 +27,7 @@ function installCommandCollection({
     value: async function finish_stdin(launch, chars) {
       const caps = launch?.session_capabilities;
       if (typeof chars !== "string" || !chars.isWellFormed() ||
-          launch?.execution_state !== "running" || launch.error != null ||
+          launch?.execution_state !== ExecutionState.Running || launch.error != null ||
           launch.tool_failure != null || !Number.isSafeInteger(launch.session_id) ||
           !caps?.stdin || !caps.close_stdin || typeof caps.incarnation !== "string" || !caps.incarnation)
         throw new TypeError("expected an owned running stdin pipe and well-formed UTF-8 text");
@@ -37,7 +38,7 @@ function installCommandCollection({
         let sent = null;
         if (chars.length !== 0) {
           sent = evidence.sent = await write({ ...handle, chars, acknowledge_only: true, yield_time_ms: 250 });
-          if (sent?.execution_state !== "running" || sent.error != null || sent.tool_failure != null ||
+          if (sent?.execution_state !== ExecutionState.Running || sent.error != null || sent.tool_failure != null ||
               sent.session_id !== handle.session_id || sent.session_capabilities?.incarnation !== handle.incarnation ||
               sent.session_capabilities.close_stdin !== true)
             throw new Error("input did not return the same running, closable pipe");
@@ -108,7 +109,7 @@ function installCommandCollection({
       let current = prior[0] ?? initial;
       let session;
       let incarnation;
-      const reject = (message, evidence, code = "failed", cause) => {
+      const reject = (message, evidence, code = ToolFailureCode.Failed, cause) => {
         const error = new Error(message);
         // Collection failed, not necessarily the process. Keep the handle and
         // terminal facts but never admit this wrapper as a successful dependency.
@@ -137,15 +138,15 @@ function installCommandCollection({
           code: inherited?.code ?? code,
           message,
           execution_state: inherited?.execution_state ?? (
-            !cause && current?.execution_state === "exited" && current?.process_exited === true
-              ? "completed" : "unknown"),
-          effects: inherited?.effects ?? "unknown",
+            !cause && current?.execution_state === ExecutionState.Exited && current?.process_exited === true
+              ? ToolExecutionState.Completed : ToolExecutionState.Unknown),
+          effects: inherited?.effects ?? ToolEffectsState.Unknown,
           retry_safe: false,
           live_operations: handles,
           safe_next_actions: [...(inherited?.safe_next_actions ?? []),
             "A wait ending does not establish process termination. Preserve the evidence and resume only an owner-issued live handle; do not relaunch the command."],
           details: { ...inherited?.details,
-            last_observation: { execution_state: current?.execution_state ?? "unknown",
+            last_observation: { execution_state: current?.execution_state ?? ExecutionState.Unknown,
               process_exited: current?.process_exited ?? null,
               exit_code: current?.exit_code ?? null } },
         };
@@ -237,15 +238,15 @@ function installCommandCollection({
           retainedBytes = observationBytes + evidenceFramingBytes;
         } catch (cause) {
           reject("could not account for command evidence; retain and resume only the owner handle",
-            evidence, "failed", cause);
+            evidence, ToolFailureCode.Failed, cause);
         }
         if (commandNeedsDecision(current)) reject(decisionRequired, evidence);
         // Reuse is settled evidence, not a process observation. Preserve the
         // native receipt and do not register it as a completed command.
         if (prior.length === 0 && observations.length === 1 &&
-            current.compilation_evidence_reused === true && current.status === "reused" &&
-            current.dependency_coverage === "complete" && current.did_run === false &&
-            current.execution_state === "not_started" && current.process_exited === false &&
+            current.compilation_evidence_reused === true && current.status === CompilationReuse.Status &&
+            current.dependency_coverage === CompilationReuse.Coverage && current.did_run === false &&
+            current.execution_state === ExecutionState.NotStarted && current.process_exited === false &&
             current.exit_code === null && current.session_id == null &&
             current.tool_failure == null && current.success !== false &&
             current.original_evidence?.exit_code === 0 &&
@@ -262,15 +263,15 @@ function installCommandCollection({
         if (current.completion_recovered === true && current.success !== true &&
             !(shutdownConfirmed(current) && current.success == null && current.tool_failure == null)) {
           reject("retained command outcome is failed or unresolved; reuse its provenance and output reference, not a dead handle", evidence,
-            current.success === false ? "failed" : "uncertain_effects");
+            current.success === false ? ToolFailureCode.Failed : ToolFailureCode.UncertainEffects);
         }
         const exited =
           current.process_exited === true ||
-          current.execution_state === "exited";
+          current.execution_state === ExecutionState.Exited;
         if (exited) {
           if (
             current.process_exited !== true ||
-            current.execution_state !== "exited"
+            current.execution_state !== ExecutionState.Exited
           ) {
             reject("inconsistent command exit state", evidence);
           }
@@ -300,14 +301,14 @@ function installCommandCollection({
             reject(
               (expected_exit_code === undefined ? "command did not succeed" : `command did not settle with expected exit code ${expected_exit_code}`) +
                 ` (exit_code=${current.exit_code ?? "unknown"}, ` +
-                `execution_state=${current.execution_state ?? "unknown"}, ` +
+                `execution_state=${current.execution_state ?? ExecutionState.Unknown}, ` +
                 `process_exited=${current.process_exited ?? "unknown"})`,
               evidence,
             );
           }
         }
         if (
-          (!exited && current.execution_state !== "running") ||
+          (!exited && current.execution_state !== ExecutionState.Running) ||
           !Number.isInteger(current.session_id) ||
           current.session_id < 0 ||
           current.session_capabilities?.polling !== true ||
@@ -379,7 +380,7 @@ function installCommandCollection({
               silent
                 ? "command wait budget reached with no output observed; inspect and resume the retained handle"
                 : "command wait budget reached; inspect and resume the retained handle",
-              evidence, "timed_out",
+              evidence, ToolFailureCode.TimedOut,
             );
           }
           // The nested deadline caps observation even when the native interact operation
@@ -402,10 +403,10 @@ function installCommandCollection({
           // the reason visible even to callers that print only error.message.
           const refusal = cause?.tool_failure;
           reject(
-            refusal?.code === "stale_input" && refusal.execution_state === "not_started"
-              ? `command observation refused (stale_input): ${refusal.message} Resume only the retained handle if still authorized.`
+            refusal?.code === ToolFailureCode.StaleInput && refusal.execution_state === ToolExecutionState.NotStarted
+              ? `command observation refused (${ToolFailureCode.StaleInput}): ${refusal.message} Resume only the retained handle if still authorized.`
               : "command observation failed; resume only the retained handle",
-            evidence, "failed", cause,
+            evidence, ToolFailureCode.Failed, cause,
           );
         }
       }

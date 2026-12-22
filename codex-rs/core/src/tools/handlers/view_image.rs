@@ -78,16 +78,13 @@ struct ViewImageRegionArgs {
 /// A decoder-accepted region the source cannot satisfy. Nothing was shown.
 fn region_refusal(message: String, expected: String) -> FunctionCallError {
     use codex_protocol::tool_failure::ToolFailure;
-    use codex_protocol::tool_failure::ToolFailureCode;
-    use codex_protocol::tool_failure::ToolFieldError;
-    let mut failure =
-        ToolFailure::handler_refusal(ToolFailureCode::InvalidInput, message, "view_image_region");
-    failure.field_errors.push(ToolFieldError {
-        path: "/region".into(),
+    FunctionCallError::structured(ToolFailure::invalid_field_refusal(
+        message,
+        "view_image_region",
+        "/region",
         expected,
-        correction: "Choose a rectangle inside the source, or omit `region` to view the whole image.".into(),
-    });
-    FunctionCallError::structured(failure)
+        "Choose a rectangle inside the source, or omit `region` to view the whole image.",
+    ))
 }
 
 impl ToolExecutor<ToolInvocation> for ViewImageHandler {

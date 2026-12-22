@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::exact_reuse::ExactResultCache;
 use crate::exact_reuse::ExactReuseKey;
 use crate::{
+    ArtifactAccess, ArtifactAccessReason, HistoricalAuthenticity, RetentionObservation, SelectionStatus,
     LOGICAL_ARTIFACT_METADATA_VERSION, LogicalArtifactMetadata, MAX_RAW_OUTPUT_ARTIFACT_BYTES,
     RECOVERY_AGGREGATE_TOKEN_CEILING, RECOVERY_SELECTION_CANCELLED, ReadToolOutputError,
     ReadToolOutputResult, ToolOutputArtifactId, ToolOutputSelector, ToolOutputSnapshot,
@@ -53,7 +54,7 @@ pub async fn read_complete_canonical_snapshot(
             load_logical_metadata_with_snapshot(&path, id), failure,
             |(metadata, _, _)| metadata.version == LOGICAL_ARTIFACT_METADATA_VERSION,
         )?;
-        if metadata.version == 0
+        if metadata.authenticity() != HistoricalAuthenticity::Authenticated
             || !metadata.coverage_complete()
             || metadata.canonical_bytes != metadata.retained_bytes
             || metadata.canonical_bytes > max_bytes as u64
@@ -85,12 +86,12 @@ pub async fn read_tool_output_selectors_with_ceiling_and_reuse(
 
 impl ToolOutputSnapshot {
     /// Original byte identity, independent of capture completeness or freshness.
+    pub fn authenticity(&self) -> HistoricalAuthenticity {
+        self.metadata.authenticity()
+    }
+
     pub fn historical_authenticity(&self) -> &'static str {
-        if self.metadata.version == 0 {
-            "unverified"
-        } else {
-            "authenticated"
-        }
+        self.authenticity().as_str()
     }
 
     pub fn page_selectors(
@@ -146,7 +147,7 @@ impl ToolOutputSnapshot {
             // pure cache is reachable. Confine it to that observation: metadata
             // and structural indexes cannot change beneath a cached selection.
             // Cheap byte/line reads and unknown/incomplete sources execute normally.
-            let key = (snapshot.metadata.version != 0
+            let key = (snapshot.authenticity() == HistoricalAuthenticity::Authenticated
                 && snapshot.metadata.complete && snapshot.metadata.capture_complete
                 && selectors.iter().any(|selector| matches!(selector,
                     ToolOutputSelector::Search { .. } | ToolOutputSelector::Structured { .. }
@@ -186,7 +187,7 @@ impl ToolOutputSnapshot {
                 token_ceiling,
                 pointers,
                 source_bytes,
-                (snapshot.metadata.version != 0).then_some(&snapshot.structured_rows),
+                (snapshot.authenticity() == HistoricalAuthenticity::Authenticated).then_some(&snapshot.structured_rows),
                 cancellation,
             )?;
             check_selection_cancelled(cancellation)?;
@@ -243,7 +244,7 @@ pub async fn read_retained_command_output_page(
                 Ok(parsed) if parsed.canonical_bytes == parsed.retained_bytes => parsed,
                 _ => return Incomplete,
             };
-            if offset > parsed.canonical_bytes || parsed.selection_status() != "complete" {
+            if offset > parsed.canonical_bytes || parsed.selection_outcome() != SelectionStatus::Complete {
                 return Incomplete;
             }
             let [item] = parsed.results.as_slice() else {
@@ -287,7 +288,7 @@ pub async fn read_retained_command_output_page(
             };
             let metadata = &snapshot.metadata;
             let len = snapshot.bytes.len() as u64;
-            if metadata.version == 0
+            if metadata.authenticity() != HistoricalAuthenticity::Authenticated
                 || !metadata.complete
                 || metadata.canonical_bytes != len
                 || metadata.retained_bytes != len
@@ -427,22 +428,22 @@ pub async fn audit_tool_output_reference(
         "kind": "evidence_handle_audit",
         "artifact_id": artifact_id,
         "owner_thread_id": null,
-        "access": "unavailable",
+        "access": ArtifactAccess::Unavailable,
         "content_delivered_by_check": false,
         "content_examined_by_check": false,
-        "retention": {"observed": "unknown", "guarantee": "point_in_time_only", "indefinite": false},
+        "retention": {"observed": RetentionObservation::Unknown, "guarantee": "point_in_time_only", "indefinite": false},
         "recovery": {"tool": "read_tool_output", "arguments": {"artifact_id": artifact_id, "audit_only": true}},
     });
     match observation {
         Ok(output) => {
-            audit["access"] = "readable".into();
+            audit["access"] = ArtifactAccess::Readable.as_str().into();
             audit["owner_thread_id"] = thread_id.into();
             audit["identity"] = serde_json::json!({
                 "canonical_sha256": output["canonical_sha256"],
                 "canonical_bytes": output["canonical_bytes"],
                 "historical_authenticity": output["historical_authenticity"],
             });
-            audit["retention"]["observed"] = "retained".into();
+            audit["retention"]["observed"] = RetentionObservation::Retained.as_str().into();
             audit["retention"]["retained_bytes"] = output["retained_bytes"].clone();
             audit["retention"]["retained_artifact_complete"] = output["retained_artifact_complete"].clone();
             if let Some(ranges) = output.get("unavailable_ranges") {
@@ -469,13 +470,13 @@ pub async fn audit_tool_output_reference(
                     audit["recovery"] = serde_json::json!({
                         "instruction": "Recover the exact canonical artifact UUID from the original owner receipt; do not retry the malformed handle or replay its producer.",
                     });
-                    ("invalid", "invalid_artifact_id")
+                    (ArtifactAccess::Invalid, ArtifactAccessReason::InvalidArtifactId)
                 }
                 ReadToolOutputError::StillWriting => {
                     audit["recovery"] = serde_json::json!({
                         "instruction": "Resume the live operation with its original owner-issued handle; wait for retention to finish. Do not poll this artifact or replay its producer.",
                     });
-                    ("writing", "retention_pending")
+                    (ArtifactAccess::Writing, ArtifactAccessReason::RetentionPending)
                 }
                 ReadToolOutputError::OwnedByOtherThread { owner_thread_id, .. } => {
                     audit["owner_thread_id"] = owner_thread_id.clone().into();
@@ -483,19 +484,19 @@ pub async fn audit_tool_output_reference(
                         "owner_thread_id": owner_thread_id,
                         "instruction": "Have the owning thread recover and share the required evidence using its original selectors. Do not retry this handle in the calling thread or replay its producer.",
                     });
-                    ("other_thread", "different_owner")
+                    (ArtifactAccess::OtherThread, ArtifactAccessReason::DifferentOwner)
                 }
                 ReadToolOutputError::Expired => {
                     audit["recovery"]["instruction"] = "Use output already delivered or inspect affected state. Preserve the handle and original selectors; absence here does not prove global expiry or authorize producer replay.".into();
-                    ("unavailable", "not_found_in_calling_thread")
+                    (ArtifactAccess::Unavailable, ArtifactAccessReason::NotFoundInCallingThread)
                 }
-                _ => {
+                ReadToolOutputError::Io(_) | ReadToolOutputError::InvalidRange(_) | ReadToolOutputError::Corrupt(_) => {
                     audit["recovery"]["instruction"] = "Preserve the handle and original selectors; resolve the reported storage or access failure before recovery. Use already delivered output; do not replay producer effects.".into();
-                    ("unavailable", "storage_error")
+                    (ArtifactAccess::Unavailable, ArtifactAccessReason::StorageError)
                 }
             };
-            audit["access"] = access.into();
-            audit["reason"] = reason.into();
+            audit["access"] = access.as_str().into();
+            audit["reason"] = reason.as_str().into();
             audit["message"] = error.for_model().into();
         }
     }

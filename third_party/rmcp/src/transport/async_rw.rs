@@ -419,13 +419,12 @@ where
                     let write = write.as_mut().ok_or_else(|| std::io::Error::new(
                         std::io::ErrorKind::NotConnected, "Transport is closed",
                     ))?;
-                    if legacy_unknown_error_id {
-                        if let TxJsonRpcMessage::<Role>::Error(error) = &item {
-                            if error.id.is_none() {
-                                queue_legacy_error(write, error)?;
-                                return write.flush().await.map_err(Into::into);
-                            }
-                        }
+                    if legacy_unknown_error_id
+                        && let TxJsonRpcMessage::<Role>::Error(error) = &item
+                        && error.id.is_none()
+                    {
+                        queue_legacy_error(write, error)?;
+                        return write.flush().await.map_err(Into::into);
                     }
                     write.send(item).await.map_err(Into::into)
                 } => result,

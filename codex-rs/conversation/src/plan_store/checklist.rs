@@ -544,7 +544,7 @@ fn in_progress_conflict(
     let keep = active().find(|(index, _)| activated.contains(index))
         .or_else(|| active().next());
     let mut repair = PlanRepairRows::default();
-    let mut push = |index: usize, item: &PlanItemArg, status: &str| repair.push_lazy(|| {
+    let mut push = |index: usize, item: &PlanItemArg, status: StepStatus| repair.push_lazy(|| {
         let id = lineage.step_id(&item.step);
         let address = if by_step_id {
             serde_json::json!({"step_id": id, "status": status})
@@ -559,17 +559,17 @@ fn in_progress_conflict(
     });
     // Show the proposed kept row and the previously active rows first.
     if let Some((index, item)) = keep {
-        push(index, item, "in_progress");
+        push(index, item, StepStatus::InProgress);
     }
     for (index, item) in active().filter(|(index, _)| keep.is_none_or(|(kept, _)| *index != kept)
         && !activated.contains(index))
     {
-        push(index, item, "pending");
+        push(index, item, StepStatus::Pending);
     }
     for (index, item) in active().filter(|(index, _)| keep.is_none_or(|(kept, _)| *index != kept)
         && activated.contains(index))
     {
-        push(index, item, "pending");
+        push(index, item, StepStatus::Pending);
     }
     format!(
         "{IN_PROGRESS_CONFLICT} In the corrected call, mark each other step completed only if finished or pending to pause it. Consult the latest full_v1 plan receipt and the submitted set for omitted rows. Repair rows at revision {revision}: {}",

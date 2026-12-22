@@ -6,36 +6,30 @@
 use std::sync::Arc;
 
 use crate::mcp_tool_exposure::build_mcp_tool_exposure;
-use crate::mcp_tool_exposure::resolve_selected_skill_mcp_exposure;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use crate::tools::ToolRouter;
 use crate::tools::exposure::AgentSurfaceStage;
-use crate::tools::exposure::DirectMcpToolEntrypoint;
 use crate::tools::exposure::DynamicToolExposureIdentity;
-use crate::tools::exposure::GoalSurfaceState;
 use crate::tools::exposure::ToolExposureIdentity;
 use crate::tools::router::ToolRouterParams;
 use crate::tools::router::extension_tool_surface_revision;
 use crate::tools::router::extension_tool_surface_snapshot;
 use crate::tools::spec_plan::search_tool_enabled;
 use crate::turn_timing::TurnLocalPhase;
-use codex_analytics::SkillInvocation;
 use codex_async_utils::OrCancelExt;
 use codex_core_plugins::PluginLoadOutcome;
 use codex_core_plugins::RecommendedPluginCandidatesInput;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_tools::DiscoverablePluginInfo;
-use codex_tools::ToolName;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 use tracing::instrument;
 use tracing::trace;
 use tracing::trace_span;
-use tracing::warn;
 
 pub(super) async fn finalized_router_matches_current_exposure(
     sess: &Session,
@@ -199,7 +193,6 @@ impl SessionPreparedRouterCache {
 pub(super) async fn built_tools_for_pending_turn(
     sess: &Session,
     step_context: &Arc<StepContext>,
-    selected_skill_invocations: &[SkillInvocation],
     planning_generation: u64,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<Arc<ToolRouter>> {
@@ -208,12 +201,9 @@ pub(super) async fn built_tools_for_pending_turn(
         let _router_build_timing_guard = turn_context
             .turn_timing_state
             .begin_local_phase(TurnLocalPhase::RouterBuild);
-        sess.startup_prepared_router
-            .take_for_first_turn(selected_skill_invocations.is_empty())
-            .await
+        sess.startup_prepared_router.take_for_first_turn().await
     };
-    if selected_skill_invocations.is_empty()
-        && let Some(prepared) = prepared
+    if let Some(prepared) = prepared
         && prepared.planning_generation == planning_generation
         && prepared.config.as_ref() == turn_context.config.as_ref()
         && prepared.dynamic_tools.as_slice() == turn_context.dynamic_tools.as_slice()
@@ -246,8 +236,7 @@ pub(super) async fn built_tools_for_pending_turn(
         }
     }
 
-    if selected_skill_invocations.is_empty()
-        && let Some(router) = sess
+    if let Some(router) = sess
             .prepared_tool_router
             .get(planning_generation, turn_context)
         && sess.services.planning_generation() == planning_generation
@@ -261,12 +250,10 @@ pub(super) async fn built_tools_for_pending_turn(
     let router = built_tools(
         sess,
         step_context,
-        selected_skill_invocations,
         cancellation_token,
     )
     .await?;
-    if selected_skill_invocations.is_empty()
-        && sess.services.planning_generation() == planning_generation
+    if sess.services.planning_generation() == planning_generation
     {
         sess.prepared_tool_router
             .publish(planning_generation, turn_context, Arc::clone(&router));
@@ -284,7 +271,6 @@ pub(super) async fn built_tools_for_pending_turn(
 pub(crate) async fn built_tools(
     sess: &Session,
     step_context: &Arc<StepContext>,
-    selected_skill_invocations: &[SkillInvocation],
     cancellation_token: &CancellationToken,
 ) -> CodexResult<Arc<ToolRouter>> {
     let turn_context = step_context.turn.as_ref();
@@ -310,22 +296,11 @@ pub(crate) async fn built_tools(
     phases.mark("plugins");
     let extension_snapshot = extension_tool_surface_snapshot(sess);
     let extension_tool_executors = extension_snapshot.tools;
-    let selected_skill_mcp_exposure = resolve_selected_skill_mcp_exposure(
-        selected_skill_invocations,
-        &loaded_plugins,
-        all_mcp_tools,
-        &step_context.mcp.config().mcp_server_catalog,
-    );
-    for diagnostic in &selected_skill_mcp_exposure.diagnostics {
-        warn!("{diagnostic}");
-    }
     let worker_exposure = worker_tool_exposure(sess, step_context).await;
     let exposure_identity = derive_tool_exposure_identity(
         sess,
         step_context,
-        &selected_skill_mcp_exposure.direct_entrypoints,
         (mcp_tool_catalog_revision, mcp_tool_snapshot.resources_available),
-        &extension_tool_executors,
         extension_snapshot.revision,
         worker_exposure,
     );
@@ -334,7 +309,6 @@ pub(crate) async fn built_tools(
     let mcp_tool_exposure = build_mcp_tool_exposure(
         all_mcp_tools,
         search_tool_enabled(turn_context),
-        &selected_skill_mcp_exposure.selection,
     );
     let mcp_tools = has_mcp_servers.then_some(mcp_tool_exposure.direct_tools);
     let deferred_mcp_tools = mcp_tool_exposure.deferred_tools;
@@ -376,24 +350,17 @@ pub(crate) async fn built_tools(
 fn derive_tool_exposure_identity(
     sess: &Session,
     step_context: &StepContext,
-    selected_skill_direct_mcp_entrypoints: &[DirectMcpToolEntrypoint],
     (mcp_tool_catalog_revision, mcp_resources_available): (u64, bool),
-    extension_tool_executors: &[Arc<
-        dyn codex_extension_api::ToolExecutor<codex_extension_api::ToolCall>,
-    >],
     extension_tool_surface_revision: u64,
     (worker_patch_exposed, scoped_read_only_assignment): (bool, bool),
 ) -> ToolExposureIdentity {
     let turn_context = step_context.turn.as_ref();
     let agent_surface_stage = agent_surface_stage(sess, turn_context);
-    let goal_surface_state = goal_surface_state(extension_tool_executors);
     let tool_search_available = search_tool_enabled(turn_context);
     let environment_starting = step_context.environments.starting().is_some();
 
     ToolExposureIdentity {
-        selected_skill_direct_mcp_entrypoints: selected_skill_direct_mcp_entrypoints.to_vec(),
         agent_surface_stage,
-        goal_surface_state,
         extension_tool_surface_revision,
         mcp_tool_catalog_revision,
         mcp_resources_available,
@@ -439,24 +406,3 @@ fn agent_surface_stage_from_snapshot(
         AgentSurfaceStage::Prohibited
     }
 }
-
-fn goal_surface_state(
-    executors: &[Arc<dyn codex_extension_api::ToolExecutor<codex_extension_api::ToolCall>>],
-) -> GoalSurfaceState {
-    if executors.iter().any(|executor| {
-        matches!(
-            executor.tool_name().name.as_str(),
-            "get_goal" | "update_goal"
-        ) && executor.exposure() == codex_tools::ToolExposure::Direct
-    }) {
-        GoalSurfaceState::Active
-    } else if executors
-        .iter()
-        .any(|executor| executor.tool_name() == ToolName::plain("create_goal"))
-    {
-        GoalSurfaceState::Inactive
-    } else {
-        GoalSurfaceState::Disabled
-    }
-}
-

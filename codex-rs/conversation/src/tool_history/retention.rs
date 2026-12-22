@@ -12,6 +12,22 @@ use super::operation_archive;
 use super::output_call_id;
 
 impl ToolHistoryState {
+    /// Retired steering is archived on a UI lifecycle item, not in the
+    /// sampling history. Rebuild its reachability only from the selected
+    /// rollout, so a truncated fork cannot inherit unrelated input archives.
+    pub fn pin_interrupted_steer_artifacts<'a>(
+        &mut self,
+        notices: impl IntoIterator<Item = &'a str>,
+    ) {
+        for id in self.internal_artifact_references(notices) {
+            if let Some(ArtifactOrigin(source, _, _, _)) = self.internal_artifact_origins.get(&id)
+                && source == "context:interrupted_input"
+            {
+                self.interrupted_steer_artifacts.insert(id);
+            }
+        }
+    }
+
     pub fn retain_for_history(&mut self, items: &[ResponseItem]) {
         let serialized = if self.internal_artifact_origins.is_empty() {
             String::new()
@@ -130,6 +146,7 @@ impl ToolHistoryState {
         self.internal_artifact_origins
             .retain(|id, ArtifactOrigin(call_id, _, _, _)| {
                 artifacts.contains(id)
+                    || self.interrupted_steer_artifacts.contains(id)
                     || nested_references.contains(id)
                     || (!call_id.starts_with("context:") && live.contains(call_id))
             });
@@ -320,6 +337,7 @@ pub async fn remint_tool_history_state_for_fork(
         workspace_evidence,
         code_mode_nested_evidence,
         internal_artifact_origins,
+        interrupted_steer_artifacts: state.interrupted_steer_artifacts,
         artifact_directory_members: state.artifact_directory_members,
         artifact_call_ids: BTreeMap::new(),
 

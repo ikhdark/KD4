@@ -92,10 +92,7 @@ fn ensure_patch_parents(path: &Path, created: &mut CreatedPatchParents) -> io::R
             Component::RootDir => chain.push(pin_directory_by_path(&current)?),
             Component::Normal(name) => {
                 let parent = chain.last().ok_or_else(missing_guarded_root)?;
-                let open = || {
-                    open_pinned_existing(parent, name, FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, true)
-                };
+                let open = || open_child_directory(parent, name);
                 let pinned = match open() {
                     Ok(pinned) => pinned,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -219,23 +216,9 @@ pub(crate) fn lock_normalized_directory_chain(path: &Path) -> io::Result<Vec<Fil
             Component::Normal(name) => {
                 current.push(component);
                 let parent = handles.last().ok_or_else(missing_guarded_root)?;
-                let handle = open_pinned_existing(
-                    parent,
-                    name,
-                    FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    true,
-                )
-                .map_err(|error| directory_pin_error(&current, error))?;
-                check_pinned_directory(&handle)?;
-                handle
+                pin_child_directory(parent, name, &current)?
             }
-            Component::ParentDir => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "parent traversal is not allowed in a guarded path",
-                ));
-            }
+            Component::ParentDir => return Err(guarded_parent_traversal()),
         };
         handles.push(file);
     }
@@ -276,27 +259,37 @@ pub fn lock_directory_components_below(
         let name = match component {
             Component::Normal(name) => name,
             Component::CurDir => continue,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "parent traversal is not allowed in a guarded path",
-                ));
-            }
+            _ => return Err(guarded_parent_traversal()),
         };
         current.push(name);
         let parent = handles.last().unwrap_or(pinned_base);
-        let handle = open_pinned_existing(
-            parent,
-            name,
-            FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            true,
-        )
-        .map_err(|error| directory_pin_error(&current, error))?;
-        check_pinned_directory(&handle)?;
-        handles.push(handle);
+        handles.push(pin_child_directory(parent, name, &current)?);
     }
     Ok(handles)
+}
+
+fn guarded_parent_traversal() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "parent traversal is not allowed in a guarded path",
+    )
+}
+
+fn open_child_directory(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_pinned_existing(
+        parent,
+        name,
+        FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        true,
+    )
+}
+
+fn pin_child_directory(parent: &File, name: &OsStr, current: &Path) -> io::Result<File> {
+    let handle = open_child_directory(parent, name)
+        .map_err(|error| directory_pin_error(current, error))?;
+    check_pinned_directory(&handle)?;
+    Ok(handle)
 }
 
 /// Open an independent enumeration cursor for a directory whose chain is

@@ -6,6 +6,14 @@ use codex_agent_task_store::AttemptAmendment;
 use codex_protocol::protocol::SessionSource;
 use tokio_util::sync::CancellationToken;
 
+impl TypedFollowupAttempt {
+    // The store lookup is scoped by assignment. A live path alone cannot
+    // authorize an earlier turn after its attempt has been replaced.
+    fn is_active(self, current: &Attempt) -> bool {
+        current.attempt_id == self.attempt_id && current.state == AttemptState::Active
+    }
+}
+
 impl AgentTaskCoordinator {
     #[expect(
         clippy::await_holding_invalid_type,
@@ -39,6 +47,7 @@ impl AgentTaskCoordinator {
             .required_store()?
             .amend_agent_task_with_binding(self.root_actor()?, assignment_id, amendment)
             .await?;
+        self.start_attempt_writes(attempt.attempt_id);
         self.advance_task_metric_attempt(assignment_id, attempt.attempt_id);
         if let Some(binding) = binding {
             self.remember_binding(binding);
@@ -66,6 +75,8 @@ impl AgentTaskCoordinator {
             .required_store()?
             .remove_agent_task_binding_checked(self.root_actor()?, assignment_id, Some(attempt_id))
             .await?;
+        // Even an already-absent binding requires this exact attempt to be sealed.
+        self.forget_attempt_writes(attempt_id);
         if let Some(attempt) = terminal_attempt {
             self.mark_attempt_terminal(assignment_id, attempt);
         }
@@ -208,9 +219,7 @@ impl AgentTaskCoordinator {
             return Ok(None);
         };
         let authorization = self.get_agent_task_authorization(attempt.assignment_id).await?;
-        if authorization.current_attempt.attempt_id != attempt.attempt_id
-            || authorization.current_attempt.state != AttemptState::Active
-        {
+        if !attempt.is_active(&authorization.current_attempt) {
             return Ok(None);
         }
         Ok(Some(ActiveTypedFollowup { binding, _guard: guard, _update: update }))
@@ -288,7 +297,7 @@ impl AgentTaskCoordinator {
         });
         let captured = turn.agent_task_binding.get();
         let mut candidate = captured.cloned().unwrap_or_else(current_binding);
-        let (store, binding) = loop {
+        let (store, binding, attempt) = loop {
             if cancellation_token.is_cancelled() {
                 return Ok(()); // The worker reports an interrupted turn.
             }
@@ -323,13 +332,13 @@ impl AgentTaskCoordinator {
                 return Ok(());
             }
             self.require_root_scope(&authorization.root_session_id)?;
-            let active = authorization.current_attempt.attempt_id == binding.attempt_id
-                && authorization.current_attempt.state == AttemptState::Active;
+            let attempt = TypedFollowupAttempt {
+                assignment_id: binding.assignment_id,
+                attempt_id: binding.attempt_id,
+            };
+            let active = attempt.is_active(&authorization.current_attempt);
             if captured.is_some()
-                && (!active || !current_binding().is_some_and(|current| {
-                    current.assignment_id == binding.assignment_id
-                        && current.attempt_id == binding.attempt_id
-                }))
+                && (!active || !current_binding().is_some_and(|current| attempt.matches(&current)))
             {
                 // The exact wake was superseded before sampling. Recover
                 // unrecorded mail through the existing finalizer.
@@ -343,28 +352,19 @@ impl AgentTaskCoordinator {
                 )));
             }
             turn.agent_task_binding.get_or_init(|| Some(binding.clone()));
-            turn.extension_data.get_or_init(|| TypedFollowupAttempt {
-                assignment_id: binding.assignment_id,
-                attempt_id: binding.attempt_id,
-            });
+            turn.extension_data.get_or_init(|| attempt);
             self.register_task_usage(thread_id, turn, &binding);
-            break (store, binding);
+            break (store, binding, attempt);
         };
 
         if !self.has_task_metric_runtime(binding.assignment_id) {
             match store.get_agent_task(binding.assignment_id, Some(0)).await {
-                Ok(task)
-                    if task.current_attempt.attempt_id == binding.attempt_id
-                        && task.current_attempt.state == AttemptState::Active =>
-                {
+                Ok(task) if attempt.is_active(&task.current_attempt) => {
                     // Restore telemetry outside the mutation's I/O section,
                     // then recheck the exact assignment before publishing it.
                     let update = self.assignment_update(binding.assignment_id);
                     let _guard = update.lock().await;
-                    if current_binding().is_some_and(|current|
-                        current.assignment_id == binding.assignment_id
-                            && current.attempt_id == binding.attempt_id)
-                    {
+                    if current_binding().is_some_and(|current| attempt.matches(&current)) {
                         self.activate_task_metric_attempt(&task, /*restored_active_attempt*/ true);
                     }
                 }
@@ -383,6 +383,9 @@ impl AgentTaskCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(previous) = bindings.by_assignment.remove(&binding.assignment_id) {
             bindings.by_agent_path.remove(&previous.agent_path);
+            if previous.attempt_id != binding.attempt_id {
+                bindings.attempt_writes.remove(&previous.attempt_id);
+            }
             if previous.attempt_id != binding.attempt_id || previous.thread_id != binding.thread_id {
                 bindings.pending_terminal_dispatches.remove(&previous.attempt_id);
             }

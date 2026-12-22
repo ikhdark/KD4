@@ -135,6 +135,16 @@ pub(in crate::client) fn measure_responses_request_after_dispatch(
                 let wire_request_bytes = encoded_request.as_ref().map_or(0, |encoded| {
                     u64::try_from(encoded.len()).unwrap_or(u64::MAX)
                 });
+                let measure_logical_input = || {
+                    ModelRequestMeasurements::for_responses_request_cancellable(
+                        &request,
+                        &provenance,
+                        &prompt.base_instructions,
+                        Some(&blocking_cancellation),
+                        logical_request_bytes,
+                        &logical_input_measurements,
+                    )
+                };
                 let mut measurements = match (full_encoded_fields, input_items.as_deref()) {
                     (Some(fields), Some(items)) => {
                         ModelRequestMeasurements::for_responses_request_from_encoded_cancellable(
@@ -154,24 +164,10 @@ pub(in crate::client) fn measure_responses_request_after_dispatch(
                             if err.io_error_kind() == Some(std::io::ErrorKind::Interrupted) {
                                 return Err(err);
                             }
-                            ModelRequestMeasurements::for_responses_request_cancellable(
-                                &request,
-                                &provenance,
-                                &prompt.base_instructions,
-                                Some(&blocking_cancellation),
-                                logical_request_bytes,
-                                &logical_input_measurements,
-                            )
+                            measure_logical_input()
                         })?
                     }
-                    _ => ModelRequestMeasurements::for_responses_request_cancellable(
-                        &request,
-                        &provenance,
-                        &prompt.base_instructions,
-                        Some(&blocking_cancellation),
-                        logical_request_bytes,
-                        &logical_input_measurements,
-                    )?,
+                    _ => measure_logical_input()?,
                 };
                 measurements.wire_request_bytes = wire_request_bytes;
                 // Incremental transport bodies still carry their settings.
@@ -220,7 +216,7 @@ pub(in crate::client) fn measure_responses_request_after_dispatch(
             (measurements, stable_context_manifest)
         })
         .await;
-        let mut result = match result {
+        match result {
             Ok((Ok(measurements), stable_context_manifest)) => PostDispatchRequestMeasurements {
                 measurements,
                 stable_context_manifest,
@@ -239,8 +235,6 @@ pub(in crate::client) fn measure_responses_request_after_dispatch(
                     stable_context_manifest: fallback_stable_context_manifest,
                 }
             }
-        };
-        result.measurements.selected_representation = Some(selected_representation);
-        result
+        }
     }.in_current_span())
 }

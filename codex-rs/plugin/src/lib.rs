@@ -50,11 +50,3 @@ pub struct PluginTelemetryMetadata {
     pub remote_plugin_id: Option<String>,
     pub capability_summary: Option<PluginCapabilitySummary>,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PluginSkillRoot {
-    pub path: AbsolutePathBuf,
-    pub plugin_id: String,
-    pub plugin_namespace: String,
-    pub plugin_root: AbsolutePathBuf,
-}

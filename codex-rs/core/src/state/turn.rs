@@ -82,7 +82,6 @@ impl Default for ActiveTurn {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TaskKind {
     Regular,
-    Review,
     Compact,
 }
 
@@ -568,10 +567,6 @@ impl TurnState {
         self.pending_approvals.insert(key, approval)
     }
 
-    pub(crate) fn remove_pending_approval(&mut self, key: &str) -> Option<PendingApproval> {
-        self.pending_approvals.remove(key)
-    }
-
     pub(crate) fn remove_pending_approval_if(
         &mut self,
         key: &str,
@@ -593,31 +588,11 @@ impl TurnState {
         self.pending_dynamic_tools.clear();
     }
 
-    pub(crate) fn insert_pending_request_permissions(
-        &mut self,
-        key: String,
-        pending_request_permissions: PendingRequestPermissions,
-    ) -> Option<PendingRequestPermissions> {
-        self.pending_request_permissions
-            .insert(key, pending_request_permissions)
-    }
-
-
     pub(crate) fn remove_pending_request_permissions(
         &mut self,
         key: &str,
     ) -> Option<PendingRequestPermissions> {
         self.pending_request_permissions.remove(key)
-    }
-
-    pub(crate) fn remove_pending_request_permissions_if_same(
-        &mut self,
-        key: &str,
-        cancellation_token: &Arc<CancellationToken>,
-    ) {
-        let _ = remove_pending_if(&mut self.pending_request_permissions, key, |pending| {
-            Arc::ptr_eq(&pending.cancellation_token, cancellation_token)
-        });
     }
 
     pub(crate) fn insert_pending_user_input(

@@ -7,7 +7,6 @@ use codex_protocol::models::ResponseItem;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing::trace;
-use tracing::warn;
 
 use crate::session::context_window;
 use crate::session::session::Session;
@@ -15,6 +14,7 @@ use crate::session::turn_context::TurnContext;
 
 use super::CONTEXT_PRESSURE_KEPT_GENERATIONS;
 use super::RetirementAttemptObservation;
+use super::RetirementOutcome;
 
 // Demand substantial absolute and relative savings before rewriting an old prefix.
 // In particular, switching back may still find the old model's prefix warm.
@@ -57,7 +57,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_model_switch(
     let mut observation = RetirementAttemptObservation::new(
         sess,
         turn_context,
-        "model_switch",
+        crate::tool_history::PressureRetirementTrigger::ModelSwitch,
         /*projected*/ false,
         CONTEXT_PRESSURE_KEPT_GENERATIONS,
     );
@@ -66,7 +66,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_model_switch(
     observation.supporting_state = serde_json::json!({ "estimated_context_before": before });
     let checkpoint = crate::tool_history::pressure_retirement_checkpoint(
         &call_ids,
-        crate::tool_history::PressureRetirementTrigger::ModelSwitch,
+        observation.trigger,
         observation.checkpoint_evidence(),
     );
     let mut projected = history.clone();
@@ -75,7 +75,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_model_switch(
         turn_context.model_info.truncation_policy.into(),
     );
     let Some(after) = projected.estimate_token_count(modalities, instructions) else {
-        observation.outcome = "estimate_unavailable";
+        observation.outcome = RetirementOutcome::EstimateUnavailable;
         return;
     };
     let saved = before.saturating_sub(after);
@@ -84,7 +84,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_model_switch(
     if saved < MODEL_SWITCH_MIN_SAVED_TOKENS
         || saved.saturating_mul(MODEL_SWITCH_MIN_SAVED_DIVISOR) < before
     {
-        observation.outcome = "insufficient_reclaim";
+        observation.outcome = RetirementOutcome::InsufficientReclaim;
         return;
     }
     let calibrated_saved = sess
@@ -92,24 +92,15 @@ pub(super) async fn retire_consumed_tool_outputs_for_model_switch(
         .await
         .saturating_sub(sess.calibrated_prompt_tokens(turn_context, after).await);
     drop(projected);
-    match sess
+    let publication = sess
         .record_retirement_checkpoint(turn_context, checkpoint, history, calibrated_saved, cancellation_token)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
-            observation.outcome = "cancelled_or_stale";
-            return;
-        }
-        Err(error) => {
-            warn!(target: "codex_core::session::turn", %error, "model-switch retirement was not recorded; leaving history unchanged");
-            observation.outcome = "publication_failed";
-            return;
-        }
+        .await;
+    if !observation.publication_succeeded(publication) {
+        return;
     }
     sess.send_token_count_event(turn_context).await;
     observation.published = true;
-    observation.outcome = "retired";
+    observation.outcome = RetirementOutcome::Retired;
 }
 
 /// Price of a cached input token as a fraction of an uncached one. OpenAI's
@@ -182,7 +173,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
     let mut observation = RetirementAttemptObservation::new(
         sess,
         turn_context,
-        "proactive",
+        crate::tool_history::PressureRetirementTrigger::Proactive,
         false,
         CONTEXT_PRESSURE_KEPT_GENERATIONS,
     );
@@ -192,7 +183,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
     // it there is no limit to stay below, and the limit-triggered path remains
     // the only owner of retirement.
     let Some(limit) = status.auto_compact_scope_limit.filter(|limit| *limit > 0) else {
-        observation.outcome = "no_limit";
+        observation.outcome = RetirementOutcome::NoLimit;
         return false;
     };
     let target = super::retirement_target(limit);
@@ -212,16 +203,16 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
             // No request is re-sending retirable outputs, so no charge accrues.
             state.proactive_retirement_rent_by_call.clear();
             observation.outcome = if excess == 0 {
-                "below_target"
+                RetirementOutcome::BelowTarget
             } else {
-                "no_eligible_outputs"
+                RetirementOutcome::NoEligibleOutputs
             };
             return false;
         }
         (call_ids, saved, state.history.clone())
     };
     let Some(delivered) = delivered else {
-        observation.outcome = "logical_prompt_unavailable";
+        observation.outcome = RetirementOutcome::LogicalPromptUnavailable;
         return false;
     };
     let charged = history
@@ -249,7 +240,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
             text: String::new(),
         },
     ) else {
-        observation.outcome = "estimate_unavailable";
+        observation.outcome = RetirementOutcome::EstimateUnavailable;
         return false;
     };
     let mut rewritten = u64::try_from(history_tokens)
@@ -296,7 +287,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
             rewritten_tokens = rewritten,
             "deferring proactive context retirement until re-sending the outputs costs more than the cache miss"
         );
-        observation.outcome = "not_cost_effective";
+        observation.outcome = RetirementOutcome::NotCostEffective;
         return false;
     }
     // Only try a later cut once the default batch is ready to publish.
@@ -326,7 +317,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
             let mut projected = history.clone();
             let checkpoint = crate::tool_history::pressure_retirement_checkpoint(
                 ids,
-                crate::tool_history::PressureRetirementTrigger::Proactive,
+                observation.trigger,
                 history.reasoning_retirement_evidence(serde_json::Value::Null),
             );
             projected.record_items(
@@ -379,7 +370,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
     }
     let checkpoint = crate::tool_history::pressure_retirement_checkpoint(
         &call_ids,
-        crate::tool_history::PressureRetirementTrigger::Proactive,
+        observation.trigger,
         history.reasoning_retirement_evidence(observation.checkpoint_evidence()),
     );
     // Selection prices individual outputs. Accounting must price the actual
@@ -387,7 +378,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
     let modalities = &turn_context.model_info.input_modalities;
     let instructions = turn_context.base_instructions.as_ref();
     let Some(before) = history.estimate_token_count(modalities, instructions) else {
-        observation.outcome = "estimate_unavailable";
+        observation.outcome = RetirementOutcome::EstimateUnavailable;
         return false;
     };
     let mut projected = history.clone();
@@ -396,7 +387,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         turn_context.model_info.truncation_policy.into(),
     );
     let Some(after) = projected.estimate_token_count(modalities, instructions) else {
-        observation.outcome = "estimate_unavailable";
+        observation.outcome = RetirementOutcome::EstimateUnavailable;
         return false;
     };
     let saved_tokens = {
@@ -410,30 +401,20 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
     observation.estimate_available = true;
     observation.estimated_saved_tokens = saved_tokens;
     if saved_tokens <= 0 {
-        observation.outcome = "insufficient_reclaim";
+        observation.outcome = RetirementOutcome::InsufficientReclaim;
         return false;
     }
     // A proactive cache rewrite must not itself force immediate compaction.
     if super::rewritten_history_reclaim(turn_context, &status, after) > 0 {
-        observation.outcome = "rewrite_exceeds_limit";
+        observation.outcome = RetirementOutcome::RewriteExceedsLimit;
         return false;
     }
     drop(projected);
-    match sess
+    let publication = sess
         .record_retirement_checkpoint(turn_context, checkpoint, history, saved_tokens, cancellation_token)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
-            observation.outcome = "cancelled_or_stale";
-            return false;
-        }
-        Err(error) => {
-            // The limit-triggered path still owns this history later.
-            warn!(target: "codex_core::session::turn", %error, "proactive context retirement was not recorded; leaving history unchanged");
-            observation.outcome = "publication_failed";
-            return false;
-        }
+        .await;
+    if !observation.publication_succeeded(publication) {
+        return false;
     }
     observation.published = true;
     sess.send_token_count_event(turn_context).await;
@@ -446,6 +427,6 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         target,
         "retired consumed tool outputs before reaching the compaction limit"
     );
-    observation.outcome = "retired";
+    observation.outcome = RetirementOutcome::Retired;
     true
 }

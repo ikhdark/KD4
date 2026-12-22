@@ -2,6 +2,7 @@
 //! Never infer usage from cumulative counts, quota updates or the previous turn.
 
 use crate::context_manager::ContextManager;
+use crate::session::model_usage::UsageSource;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ReasoningGenerationItem;
 use codex_protocol::protocol::RolloutItem;
@@ -114,11 +115,12 @@ impl<'a> ReasoningReplay<'a> {
                 // A recovered receipt has no UI snapshot. Forks deliberately
                 // zero the ledger but preserve the original attempt for replay.
                 // Neither case may supply a new accounting or calibration anchor.
-                let consistent = match (event.usage_source.as_deref(), &event.info) {
-                    (Some("provider_metered"), Some(info)) => info.last_token_usage == receipt.usage,
-                    (Some("inherited"), Some(info)) => *info == info.for_fork(),
-                    (Some("provider_metered" | "inherited"), None) => event.rate_limits.is_none(),
-                    _ => false,
+                let source = event.usage_source.as_deref().and_then(UsageSource::from_wire);
+                let consistent = match (source, &event.info) {
+                    (Some(UsageSource::ProviderMetered), Some(info)) => info.last_token_usage == receipt.usage,
+                    (Some(UsageSource::Inherited), Some(info)) => *info == info.for_fork(),
+                    (Some(UsageSource::ProviderMetered | UsageSource::Inherited), None) => event.rate_limits.is_none(),
+                    (Some(UsageSource::LocalEstimate) | None, _) => false,
                 };
                 if let Some(generation) = generation
                     && !receipt.sampling_request_id.is_empty()

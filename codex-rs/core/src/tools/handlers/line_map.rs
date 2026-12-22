@@ -1,4 +1,5 @@
 use crate::FunctionCallError;
+use crate::tools::command_output_artifact::line_mapping::LineMappingStatus;
 use crate::tools::command_output_artifact::line_mapping::MAX_REQUEST_LINES;
 use crate::tools::command_output_artifact::line_mapping::map_lines;
 use crate::tools::context::ToolInvocation;
@@ -79,7 +80,7 @@ impl ToolExecutor<ToolInvocation> for LineMapHandler {
                         "properties": {
                             "before_line":{"type":"integer","minimum":1},
                             "after_line":{"type":["integer","null"],"minimum":1},
-                            "status":{"type":"string","enum":["mapped","ambiguous","unmapped"]},
+                            "status":{"type":"string","enum":LineMappingStatus::ALL},
                             "reason":{"type":"string"}
                         }, "required":["before_line","after_line","status","reason"]
                     }},
@@ -89,7 +90,7 @@ impl ToolExecutor<ToolInvocation> for LineMapHandler {
                             "before_start":{"type":"integer","minimum":1},
                             "after_start":{"type":["integer","null"],"minimum":1},
                             "line_count":{"type":"integer","minimum":1},
-                            "status":{"type":"string","enum":["mapped","ambiguous","unmapped"]},
+                            "status":{"type":"string","enum":LineMappingStatus::ALL},
                             "reason":{"type":"string"}
                         },"required":["before_start","after_start","line_count","status","reason"]
                     }}

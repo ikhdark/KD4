@@ -94,15 +94,42 @@ enum ProjectionMaterialization {
     InlineCarrier,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProjectionSelectionMode {
+    TypedFragments,
+    InlineContinuationCarrier,
+    GenericFallback,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProjectionRecoveryScope {
+    OmittedOutput,
+    PrefixDiscovery,
+    FullOutput,
+    CanonicalResult,
+    OmittedSections,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ProjectionSelectionFacts {
-    mode: &'static str,
+    mode: ProjectionSelectionMode,
     available_fragments: usize,
     selected_fragments: usize,
     exact_duplicates_removed: usize,
     selected_ids: Vec<String>,
     omitted_inline_ids: Vec<String>,
     partial_ids: Vec<String>,
+}
+
+fn refresh_omitted_sections(envelope: &mut ToolProjectionV1) {
+    envelope.omitted_sections = envelope
+        .sections
+        .iter()
+        .filter(|section| section.inclusion == ToolProjectionInclusion::Omitted)
+        .map(|section| section.id.clone())
+        .collect();
 }
 
 pub(super) fn generic_projection_is_exempt(tool_name: &ToolName, force_inline_carrier: bool) -> bool {
@@ -258,13 +285,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         preserved_content.clear();
         applied_token_limit = applied_token_limit.saturating_sub(non_text_tokens).max(1);
     }
-    let outcome = match outcome {
-        ToolOutputOutcome::Success => "success",
-        ToolOutputOutcome::Failure => "failure",
-        ToolOutputOutcome::TimedOut => "timeout",
-        ToolOutputOutcome::Yielded => "yielded",
-        ToolOutputOutcome::Skipped => "skipped",
-    };
+    let outcome = outcome.projection_label();
     // Inline and artifact-backed projections expose the same selection facts.
     let new_envelope = |essential_inline: &Value, projected_text: &str, artifact_id: Option<String>| {
         let result_value = serde_json::json!({
@@ -463,7 +484,11 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         let mut deferred_cell_recovery = None;
         let (original_response, original_output_text) = if visible_output_truncated {
             let qualified = &original_output_text;
-            let scope = if missing_selector.is_some() { "omitted_output" } else { "prefix_discovery" };
+            let scope = if missing_selector.is_some() {
+                ProjectionRecoveryScope::OmittedOutput
+            } else {
+                ProjectionRecoveryScope::PrefixDiscovery
+            };
             let compact = serde_json::json!({
                 "output_truncated": true,
                 "artifact_id": artifact_id,
@@ -503,7 +528,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                 // In that case offer the entire canonical output, not a stale
                 // omission directory. A tiny budget may fit only the ID.
                 let mut recovery = compact.clone();
-                recovery["recovery_scope"] = "full_output".into();
+                recovery["recovery_scope"] = serde_json::json!(ProjectionRecoveryScope::FullOutput);
                 recovery["recovery"]["arguments"]["selectors"] = serde_json::json!([
                     {"kind":"bytes", "start":0, "end":canonical.exact_bytes}
                 ]);
@@ -615,12 +640,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         "error": artifact.error,
     });
     envelope.sections = canonical.sections.clone();
-    envelope.omitted_sections = envelope
-        .sections
-        .iter()
-        .filter(|section| section.inclusion == ToolProjectionInclusion::Omitted)
-        .map(|section| section.id.clone())
-        .collect();
+    refresh_omitted_sections(&mut envelope);
     let (bounded, drained_content, deterministic_continuation_receipt) = {
         let may_drain = !predetermined_ranges.is_empty() || !predetermined_json_pointers.is_empty();
         let original_envelope = may_drain.then(|| envelope.clone());

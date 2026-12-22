@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 
 use crate::CellId;
+use crate::CellState;
 use crate::CodeModeToolKind;
 use crate::FunctionCallOutputContentItem;
 use crate::ToolDefinition;
@@ -129,6 +130,58 @@ pub enum RuntimeResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_loss: Option<OutputLoss>,
     },
+}
+
+impl RuntimeResponse {
+    /// Classify the raw response. An observation failure is not evidence
+    /// of the underlying cell's state; observers handle that separately.
+    pub fn state(&self) -> CellState {
+        match self {
+            Self::Yielded { .. } => CellState::InProgress,
+            Self::ExplicitYield { .. } => CellState::Yielded,
+            Self::Terminated { .. } => CellState::Terminated,
+            Self::Result { error_text: Some(_), .. } => CellState::Failed,
+            Self::Result { error_text: None, .. } => CellState::Completed,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.state().is_terminal()
+    }
+
+    fn parts(&self) -> (&CellId, &[FunctionCallOutputContentItem]) {
+        match self {
+            Self::Yielded { cell_id, content_items }
+            | Self::ExplicitYield { cell_id, content_items }
+            | Self::Terminated { cell_id, content_items }
+            | Self::Result { cell_id, content_items, .. } => (cell_id, content_items),
+        }
+    }
+
+    fn parts_mut(&mut self) -> (&mut CellId, &mut Vec<FunctionCallOutputContentItem>) {
+        match self {
+            Self::Yielded { cell_id, content_items }
+            | Self::ExplicitYield { cell_id, content_items }
+            | Self::Terminated { cell_id, content_items }
+            | Self::Result { cell_id, content_items, .. } => (cell_id, content_items),
+        }
+    }
+
+    pub fn cell_id(&self) -> &CellId {
+        self.parts().0
+    }
+
+    pub fn cell_id_mut(&mut self) -> &mut CellId {
+        self.parts_mut().0
+    }
+
+    pub fn content_items(&self) -> &[FunctionCallOutputContentItem] {
+        self.parts().1
+    }
+
+    pub fn content_items_mut(&mut self) -> &mut Vec<FunctionCallOutputContentItem> {
+        self.parts_mut().1
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

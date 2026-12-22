@@ -453,7 +453,7 @@ impl<'a> DocumentLocations<'a> {
             match value {
                 Value::Object(map) => pending.extend(map.values()),
                 Value::Array(items) => pending.extend(items),
-                _ => {}
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
             }
         }
         let mut scopes = AHashMap::new();
@@ -511,7 +511,7 @@ fn has_reference_keyword(target: &Value) -> bool {
                 pending.extend(map.values());
             }
             Value::Array(items) => pending.extend(items),
-            _ => {}
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
         }
     }
     false

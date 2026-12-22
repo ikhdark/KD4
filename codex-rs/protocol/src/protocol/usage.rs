@@ -345,14 +345,8 @@ impl FromStr for RateLimitReachedType {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "rate_limit_reached" => Ok(Self::RateLimitReached),
-            "workspace_owner_credits_depleted" => Ok(Self::WorkspaceOwnerCreditsDepleted),
-            "workspace_member_credits_depleted" => Ok(Self::WorkspaceMemberCreditsDepleted),
-            "workspace_owner_usage_limit_reached" => Ok(Self::WorkspaceOwnerUsageLimitReached),
-            "workspace_member_usage_limit_reached" => Ok(Self::WorkspaceMemberUsageLimitReached),
-            other => Err(format!("unknown rate limit reached type: {other}")),
-        }
+        Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(value))
+            .map_err(|_| format!("unknown rate limit reached type: {value}"))
     }
 }
 

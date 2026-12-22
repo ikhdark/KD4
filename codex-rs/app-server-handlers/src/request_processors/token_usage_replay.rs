@@ -127,29 +127,32 @@ pub(super) fn snapshot_from_history(
     rollout_items: &[RolloutItem],
     response_turns: &[Turn],
 ) -> Option<TokenUsageReplaySnapshot> {
-    let mut replay = TokenUsageReplay::default();
-    let _ = codex_app_server_protocol_projection::build_turns_from_rollout_items_with_observer(
-        rollout_items.iter().filter(|item| is_persisted_rollout_item(item)),
-        codex_app_server_protocol_types::TurnItemsView::NotLoaded,
-        |builder, item, applied| {
-            if !applied {
-                replay.observe_rollout_item(builder, item);
-            } else if matches!(item, RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_))) {
-                replay.prune_rolled_back_owners(builder);
-            }
-        },
-    );
+    let (_, replay) = project_usage(rollout_items, codex_app_server_protocol_types::TurnItemsView::NotLoaded);
     // Resolve against the actual resume view, including its live overlay.
     replay.into_snapshot(response_turns)
+}
+
+/// Resolve against the whole retained structure, not the visible page:
+/// the latest usage may belong to an older, off-page turn.
+pub(super) fn snapshot_without_turns(rollout_items: &[RolloutItem]) -> Option<TokenUsageReplaySnapshot> {
+    let (turns, replay) = project_usage(rollout_items, codex_app_server_protocol_types::TurnItemsView::NotLoaded);
+    replay.into_snapshot(&turns)
 }
 
 pub(super) fn build_turns_with_token_usage_replay(
     rollout_items: &[RolloutItem],
 ) -> (Vec<Turn>, TokenUsageReplay) {
+    project_usage(rollout_items, codex_app_server_protocol_types::TurnItemsView::Full)
+}
+
+fn project_usage(
+    rollout_items: &[RolloutItem],
+    view: codex_app_server_protocol_types::TurnItemsView,
+) -> (Vec<Turn>, TokenUsageReplay) {
     let mut token_usage_replay = TokenUsageReplay::default();
     let turns = codex_app_server_protocol_projection::build_turns_from_rollout_items_with_observer(
         rollout_items.iter().filter(|item| is_persisted_rollout_item(item)),
-        codex_app_server_protocol_types::TurnItemsView::Full,
+        view,
         |builder, item, applied| {
             if !applied {
                 token_usage_replay.observe_rollout_item(builder, item);

@@ -21,6 +21,30 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum_macros::VariantArray)]
+pub enum ModelAttemptOutcome {
+    Success,
+    Failed,
+    Cancelled,
+}
+
+impl ModelAttemptOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        <Self as strum::VariantArray>::VARIANTS
+            .iter()
+            .copied()
+            .find(|outcome| outcome.as_str() == value)
+    }
+}
+
 /// Local or provider input minus the logical prompt categories, clamped only
 /// after subtraction so that large, nearly equal totals retain their difference.
 pub fn prompt_token_residual(input: impl Into<i128>, logical_total: u64) -> i64 {

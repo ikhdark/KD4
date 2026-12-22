@@ -6,13 +6,10 @@ use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::models::format_allow_prefixes;
 use codex_protocol::request_permissions::PermissionGrantScope;
 use codex_protocol::request_permissions::RequestPermissionProfile;
-use codex_protocol::request_permissions::RequestPermissionsArgs;
-use codex_protocol::request_permissions::RequestPermissionsEvent;
 use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
 use codex_sandboxing::policy_transforms::intersect_uri_permission_profiles;
 use codex_sandboxing::policy_transforms::merge_uri_permission_profiles;
 use crate::exec_policy::ExecPolicyUpdateError;
-use crate::state::PendingRequestPermissions;
 use codex_protocol::protocol::ApplyPatchApprovalRequestEvent;
 use codex_protocol::protocol::ExecApprovalRequestEvent;
 use codex_protocol::protocol::NetworkApprovalContext;
@@ -306,118 +303,6 @@ impl Session {
         clippy::await_holding_invalid_type,
         reason = "active turn checks and turn state updates must remain atomic"
     )]
-    pub(crate) async fn request_permissions_for_cwd(
-        self: &Arc<Self>,
-        turn_context: &Arc<TurnContext>,
-        call_id: String,
-        args: RequestPermissionsArgs,
-        cwd: AbsolutePathBuf,
-        cancellation_token: CancellationToken,
-    ) -> Option<RequestPermissionsResponse> {
-        // A dropped requester must make any late response inert, including while the
-        // notification is waiting to acquire the grant storage lock.
-        let cancellation_token = Arc::new(cancellation_token.child_token());
-        let _cancel_on_drop = cancellation_token.as_ref().clone().drop_guard();
-        match turn_context.as_ref().approval_policy.value() {
-            AskForApproval::Never => {
-                return Some(RequestPermissionsResponse {
-                    permissions: RequestPermissionProfile::default(),
-                    scope: PermissionGrantScope::Turn,
-                });
-            }
-            AskForApproval::Granular(granular_config)
-                if !granular_config.allows_request_permissions() =>
-            {
-                return Some(RequestPermissionsResponse {
-                    permissions: RequestPermissionProfile::default(),
-                    scope: PermissionGrantScope::Turn,
-                });
-            }
-            AskForApproval::OnRequest
-            | AskForApproval::UnlessTrusted
-            | AskForApproval::Granular(_) => {}
-        }
-
-        // Bind the request to the workspace captured for this turn, not a
-        // later thread cwd or a workspace still waiting for startup.
-        let Some(environment) = turn_context.environments.primary() else {
-            return Some(RequestPermissionsResponse {
-                permissions: RequestPermissionProfile::default(),
-                scope: PermissionGrantScope::Turn,
-            });
-        };
-        let approval_scope_id = environment.environment.approval_scope_id().to_string();
-        let requested_permissions = args.permissions;
-        let _elicitation = self.services.elicitations.register();
-        let (tx_response, rx_response) = oneshot::channel();
-        let (owner, originating_turn_state, prev_entry) = {
-            let active = self.active_turn.lock().await;
-            let owner = interactive_approval_owner(active.as_ref(), &turn_context.sub_id)?;
-            if cancellation_token.is_cancelled() {
-                return None;
-            }
-            let at = active.as_ref()?;
-            let mut ts = at.turn_state.lock().await;
-            let previous = ts.insert_pending_request_permissions(
-                call_id.clone(),
-                PendingRequestPermissions {
-                    tx_response,
-                    cancellation_token: cancellation_token.clone(),
-                    requested_permissions: requested_permissions.clone(),
-                    cwd: cwd.clone(),
-                    approval_scope_id: approval_scope_id.clone(),
-                },
-            );
-            (owner, Arc::clone(&at.turn_state), previous)
-        };
-        if prev_entry.is_some() {
-            warn!(target: "codex_core::session", "Overwriting existing pending request_permissions for call_id: {call_id}");
-        }
-        drop(prev_entry);
-        {
-            let call_id = call_id.clone();
-            let cancellation_token = Arc::clone(&cancellation_token);
-            // The DropGuard cancels this exact registration even if delivery
-            // or the response wait is interrupted.
-            self.terminal_tasks.spawn(async move {
-                cancellation_token.cancelled().await;
-                originating_turn_state
-                    .lock()
-                    .await
-                    .remove_pending_request_permissions_if_same(&call_id, &cancellation_token);
-            });
-        }
-
-        let event = EventMsg::RequestPermissions(RequestPermissionsEvent {
-            call_id: call_id.clone(),
-            turn_id: turn_context.sub_id.clone(),
-            started_at_ms: now_unix_timestamp_ms(),
-            reason: args.reason,
-            permissions: requested_permissions,
-            cwd: Some(cwd.clone()),
-            cwd_uri: Some(PathUri::from_abs_path(&cwd)),
-        });
-        tokio::select! {
-            biased;
-            _ = owner.cancelled() => return None,
-            _ = cancellation_token.cancelled() => return None,
-            () = self.send_event(turn_context.as_ref(), event) => {}
-        }
-        let _interactive_wait_guard = turn_context
-            .turn_timing_state
-            .begin_interactive_wait(InteractiveWaitKind::Permission);
-        tokio::select! {
-            biased;
-            _ = owner.cancelled() => None,
-            _ = cancellation_token.cancelled() => None,
-            response = rx_response => response.ok(),
-        }
-    }
-
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
-    )]
     pub async fn notify_request_permissions_response(
         &self,
         call_id: &str,
@@ -602,34 +487,6 @@ impl Session {
             state.granted_permissions(approval_scope_id)
         };
         merge_uri_permission_profiles(local.as_ref(), inherited.as_ref())
-    }
-
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
-    )]
-    pub async fn notify_approval(&self, approval_id: &str, decision: ReviewDecision) {
-        let entry = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut() {
-                Some(at) => {
-                    let mut ts = at.turn_state.lock().await;
-                    ts.remove_pending_approval(approval_id)
-                }
-                None => None,
-            }
-        };
-        match entry {
-            Some(pending) => {
-                let (tx_approve, decision) = pending.admit_decision(approval_id, decision);
-                if tx_approve.send(decision).is_err() {
-                    warn!(target: "codex_core::session", approval_id, "approval arrived after its receiver closed");
-                }
-            }
-            None => {
-                warn!(target: "codex_core::session", "No pending approval found for call_id: {approval_id}");
-            }
-        }
     }
 
     #[expect(

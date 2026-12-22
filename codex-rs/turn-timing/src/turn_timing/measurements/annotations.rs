@@ -5,6 +5,12 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use super::{Capture, LIMIT, NANOS_PER_MILLISECOND, REQUEST_ANNOTATION_FIELDS, TurnTimingState, text};
+use super::RecoveryOutcome;
+use crate::turn_timing::labels::{Necessity, WorkKind};
+
+fn lowercase_sha256(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 
 impl Capture {
     fn validate_annotation_capacity(&self, packet: &Value) -> Result<(), String> {
@@ -40,7 +46,7 @@ impl TurnTimingState {
         if let Some(rows) = packet.get("dependencyNodes") {
             let rows = rows.as_array().filter(|rows| rows.len() <= 128)
                 .ok_or("dependencyNodes must contain at most 128 annotations")?;
-            let known = state.model_requests.iter().map(|request| format!("generation-{}", request.generation_index))
+            let known = state.model_requests.iter().map(|request| crate::turn_timing::generation_id(request.generation_index))
                 .chain(state.tool_calls.iter().map(|call| call.execution_id.0.clone())).collect::<BTreeSet<_>>();
             let mut seen = BTreeSet::new();
             for row in rows {
@@ -56,7 +62,7 @@ impl TurnTimingState {
                 for field in ["workIdentity", "inputIdentity"] {
                     if let Some(value) = row.get(field) {
                         let hash = value.as_str().unwrap_or_default();
-                        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
+                        if !lowercase_sha256(hash) {
                             return Err("dependency work/input identities must be lowercase SHA256".into());
                         }
                     }
@@ -68,10 +74,10 @@ impl TurnTimingState {
                     return Err("repeatOf requires a distinct retained native node and work/input identities".into());
                 }
                 if let Some(necessity) = row.get("necessity") {
-                    if !matches!(necessity.as_str(), Some("required" | "unnecessary" | "unknown")) {
+                    let Some(necessity) = necessity.as_str().and_then(Necessity::from_wire) else {
                         return Err("necessity must be required, unnecessary or unknown".into());
-                    }
-                    if necessity != "unknown" && !row["necessityEvidence"].as_array().is_some_and(|refs|
+                    };
+                    if necessity != Necessity::Unknown && !row["necessityEvidence"].as_array().is_some_and(|refs|
                         !refs.is_empty() && refs.len() <= 16 && refs.iter().all(|value| text(Some(value)))) {
                         return Err("necessity assessments require 1..16 evidence references".into());
                     }
@@ -99,11 +105,11 @@ impl TurnTimingState {
                 if !seen.insert(if next { "next".to_owned() } else { id.clone() }) {
                     return Err("duplicate measurement request identity".into());
                 }
-                if let Some(kind) = row.get("workKind")
-                    && !matches!(kind.as_str(), Some("implementation" | "rework" | "other")) {
-                    return Err("workKind must be implementation, rework or other".into());
-                }
-                if row.get("workKind").and_then(Value::as_str) == Some("rework") {
+                let kind = row.get("workKind").map(|kind| {
+                    kind.as_str().and_then(WorkKind::from_wire)
+                        .ok_or("workKind must be implementation, rework or other")
+                }).transpose()?;
+                if kind == Some(WorkKind::Rework) {
                     let revision = row.get("revision").ok_or("rework requires revision evidence")?;
                     let hash = revision.get("artifactSha256").and_then(Value::as_str).unwrap_or_default();
                     let at = revision.get("implementedAtMs").and_then(Value::as_u64);
@@ -115,7 +121,7 @@ impl TurnTimingState {
                     } else {
                         request.dispatch_ns
                     };
-                    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    if !lowercase_sha256(hash)
                         || !text(revision.get("evidenceRef")) || !at.zip(upper_bound)
                             .is_some_and(|(at, bound)| u128::from(at) * NANOS_PER_MILLISECOND <= bound) {
                         return Err(if next {
@@ -172,12 +178,13 @@ impl TurnTimingState {
                     }
                     if event.get("unnecessary").is_some_and(|label| !label.is_boolean())
                         || ((event.get("unnecessary").is_some()
-                            || event.get("necessity").is_some_and(|label| !label.is_null() && label != "unknown"))
+                            || event.get("necessity").is_some_and(|label| !label.is_null() && label != Necessity::Unknown.as_str()))
                             && !text(event.get("necessity_evidence_ref")))
                     {
                         return Err("recovery necessity labels require a boolean unnecessary assessment when supplied and necessity_evidence_ref".into());
                     }
-                    if event["outcome"] == "progress_restored" && !text(event.get("progress_evidence_ref")) {
+                    if event["outcome"].as_str().and_then(RecoveryOutcome::from_wire) == Some(RecoveryOutcome::ProgressRestored)
+                        && !text(event.get("progress_evidence_ref")) {
                         return Err("restored progress requires progress_evidence_ref".into());
                     }
                 }

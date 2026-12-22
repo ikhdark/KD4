@@ -17,6 +17,7 @@ use super::RuntimeEvent;
 use super::RuntimeState;
 use super::StoredValue;
 use super::module_loader::exit_requested;
+use super::receipt_status::BatchStatus;
 use super::value;
 use super::value::value_to_error_text;
 
@@ -258,14 +259,16 @@ pub(super) fn send_result(
             let first_node_line = diagnostic.bytes().filter(|byte| *byte == b'\n').count() + 5;
             let mut summaries = Vec::new();
             let mut summary_bytes = 2;
+            let evidence_complete = |node: &JsonValue| {
+                node.get("_codex_evidence").is_none_or(|metadata| metadata["complete"] != false)
+            };
             for (index, (id, node)) in nodes.into_iter().flat_map(|nodes| nodes.iter()).enumerate() {
                 let summary = serde_json::json!({
                     "node_id": id,
-                    "status": node.get("status").and_then(JsonValue::as_str)
-                        .filter(|status| matches!(*status, "fulfilled" | "rejected" | "skipped")),
+                    "status": node.get("status").and_then(BatchStatus::from_value),
                     "input_index": node.get("input_index").and_then(JsonValue::as_u64),
                     "evidence_line": first_node_line + index,
-                    "evidence_complete": node.get("_codex_evidence").is_none_or(|metadata| metadata["complete"] != false),
+                    "evidence_complete": evidence_complete(node),
                 });
                 summary_bytes += summary.to_string().len() + 1;
                 if summaries.len() >= 16 || summary_bytes > 4096 { break; }
@@ -279,8 +282,7 @@ pub(super) fn send_result(
                 "node_count": nodes.map(serde_json::Map::len),
                 "omitted_node_summaries": omitted_node_summaries,
                 "nodes": summaries,
-                "evidence_complete": nodes.is_some_and(|nodes| nodes.values().all(|node|
-                    node.get("_codex_evidence").is_none_or(|metadata| metadata["complete"] != false))),
+                "evidence_complete": nodes.is_some_and(|nodes| nodes.values().all(evidence_complete)),
                 "retry_safe": false,
             }).to_string();
         }

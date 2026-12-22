@@ -4,8 +4,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::items::HookPromptFragment;
 use codex_protocol::protocol::HookCompletedEvent;
 use codex_protocol::protocol::HookEventName;
-use codex_protocol::protocol::HookOutputEntry;
-use codex_protocol::protocol::HookOutputEntryKind;
 use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::HookRunSummary;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -18,7 +16,6 @@ use crate::engine::ScopedRunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
 use crate::engine::output_parser;
-use crate::engine::output_parser::BlockDecision;
 use crate::engine::output_parser::OutputParseError;
 use crate::schema::NullableString;
 use crate::schema::StopCommandInput;
@@ -118,7 +115,7 @@ pub(crate) async fn run(
                 turn_id: request.turn_id.clone(),
                 transcript_path: NullableString::from_path(request.transcript_path.clone()),
                 cwd: request.cwd.display().to_string(),
-                hook_event_name: "Stop".to_string(),
+                hook_event_name: HookEventName::Stop.into(),
                 model: request.model.clone(),
                 permission_mode: request.permission_mode.clone(),
                 stop_hook_active: request.stop_hook_active,
@@ -150,7 +147,7 @@ pub(crate) async fn run(
                 transcript_path: NullableString::from_path(request.transcript_path.clone()),
                 agent_transcript_path: NullableString::from_path(agent_transcript_path),
                 cwd: request.cwd.display().to_string(),
-                hook_event_name: "SubagentStop".to_string(),
+                hook_event_name: HookEventName::SubagentStop.into(),
                 model: request.model.clone(),
                 permission_mode: request.permission_mode.clone(),
                 stop_hook_active: request.stop_hook_active,
@@ -246,24 +243,12 @@ fn parse_completed(
                         should_stop = true;
                         stop_reason =
                             common::append_stop(&mut entries, parsed.universal.stop_reason);
-                    } else {
-                        match parsed.decision {
-                            BlockDecision::NoDecision(_) => {}
-                            BlockDecision::Invalid(reason) => {
-                                status = common::record_failure(&mut entries, reason);
-                            }
-                            BlockDecision::Block(reason) => {
-                                let reason = reason.trim().to_string();
-                                status = HookRunStatus::Blocked;
-                                should_block = true;
-                                block_reason = Some(reason.clone());
-                                continuation_prompt = Some(reason.clone());
-                                entries.push(HookOutputEntry {
-                                    kind: HookOutputEntryKind::Feedback,
-                                    text: reason,
-                                });
-                            }
-                        }
+                    } else if let Some(reason) =
+                        common::record_block_decision(&mut entries, &mut status, parsed.decision)
+                    {
+                        should_block = true;
+                        block_reason = Some(reason.clone());
+                        continuation_prompt = Some(reason);
                     }
                 }
                 Err(OutputParseError::Empty) => {}
@@ -275,24 +260,14 @@ fn parse_completed(
         Ok(DecisionOutput::Block(reason)) => {
             status = HookRunStatus::Blocked;
             should_block = true;
-            if let Some(reason) = reason {
-                block_reason = Some(reason.clone());
-                continuation_prompt = Some(reason.clone());
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Feedback,
-                    text: reason,
-                });
-            } else {
-                let reason = common::missing_block_feedback(
-                    hook_event_name,
-                    "a continuation prompt",
-                );
-                block_reason = Some(reason.clone());
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: reason,
-                });
-            }
+            continuation_prompt = reason.clone();
+            block_reason = Some(common::record_exit_block(
+                &mut entries,
+                hook_event_name,
+                reason,
+                "a continuation prompt",
+                None,
+            ));
         }
     }
 

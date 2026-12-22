@@ -486,6 +486,7 @@ impl AgentTaskCoordinator {
             .await?;
         // No fallible await after commit: observer cancellation must leave the
         // same provisional identity available to launch rollback and maintenance.
+        self.start_attempt_writes(admitted.attempt.attempt_id);
         self.remember_binding(AgentTaskBinding {
             assignment_id: admitted.assignment.assignment_id,
             attempt_id: admitted.attempt.attempt_id,
@@ -496,13 +497,18 @@ impl AgentTaskCoordinator {
             bound_at: admitted.attempt.created_at,
             updated_at: admitted.attempt.created_at,
         });
+        self.start_task_metrics(&admitted.assignment, admitted.attempt.attempt_id);
+        Ok((admitted, launch_lease))
+    }
+
+    /// Start only for a newly committed local attempt, before publishing its binding.
+    fn start_attempt_writes(&self, attempt_id: AttemptId) {
         self.bindings
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .attempt_writes
-            .insert(admitted.attempt.attempt_id, Default::default());
-        self.start_task_metrics(&admitted.assignment, admitted.attempt.attempt_id);
-        Ok((admitted, launch_lease))
+            .entry(attempt_id)
+            .or_default();
     }
 
     /// Record paths a patch of this attempt wrote. Ignored for an attempt this

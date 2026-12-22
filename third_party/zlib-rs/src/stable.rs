@@ -200,7 +200,7 @@ impl Inflate {
             ReturnCode::Ok => Ok(Status::Ok),
             ReturnCode::StreamEnd => Ok(Status::StreamEnd),
             ReturnCode::NeedDict => Err(InflateError::NeedDict {
-                dict_id: self.inner.adler as u32,
+                dict_id: self.inner.adler,
             }),
             ReturnCode::ErrNo => unreachable!("the rust API does not use files"),
             ReturnCode::StreamError => Err(InflateError::StreamError),
@@ -213,7 +213,7 @@ impl Inflate {
 
     pub fn set_dictionary(&mut self, dictionary: &[u8]) -> Result<u32, InflateError> {
         match crate::inflate::set_dictionary(&mut self.inner, dictionary) {
-            ReturnCode::Ok => Ok(self.inner.adler as u32),
+            ReturnCode::Ok => Ok(self.inner.adler),
             ReturnCode::StreamError => Err(InflateError::StreamError),
             ReturnCode::DataError => Err(InflateError::DataError),
             other => unreachable!("set_dictionary does not return {other:?}"),
@@ -393,7 +393,7 @@ impl Deflate {
     /// Returns the Adler-32 checksum of the dictionary.
     pub fn set_dictionary(&mut self, dictionary: &[u8]) -> Result<u32, DeflateError> {
         match crate::deflate::set_dictionary(&mut self.inner, dictionary) {
-            ReturnCode::Ok => Ok(self.inner.adler as u32),
+            ReturnCode::Ok => Ok(self.inner.adler),
             ReturnCode::StreamError => Err(DeflateError::StreamError),
             other => unreachable!("set_dictionary does not return {other:?}"),
         }

@@ -137,8 +137,9 @@ impl CodeModeArgumentPreflight {
         let validator = validator.as_ref().map_err(|message| {
             ToolFailure::no_effects(ToolFailureCode::Failed, message.clone())
         })?;
-        let focus_read_file_selectors =
-            native_compatibility && tool_name.namespace.is_none() && tool_name.name == "read_file";
+        let native_read = native_compatibility && tool_name.namespace.is_none();
+        let focus_read_file_selectors = native_read && tool_name.name == "read_file";
+        let focus_selectors = focus_read_file_selectors || (native_read && tool_name.name == "read_tool_output");
         let mut tail_selector_errors = None;
         let (diagnostic, focused) = validator
             .as_ref()
@@ -148,7 +149,7 @@ impl CodeModeArgumentPreflight {
                     &compiled.schema,
                     &value,
                     focus_read_file_selectors,
-                    Some(&mut tail_selector_errors),
+                    focus_selectors.then_some(&mut tail_selector_errors),
                 )
             })
             .map_or((None, None), |(failure, focused)| (Some(failure), focused));
@@ -184,7 +185,7 @@ impl CodeModeArgumentPreflight {
                         .map(|index| ToolFieldError {
                             path: format!("/selectors/{index}"),
                             expected: "tail with only optional bounded lines and max_bytes".into(),
-                            correction: "Use the advertised read_file selector and its required fields.".into(),
+                            correction: format!("Use the advertised {} selector and its required fields.", tool_name.name),
                         })
                         .collect();
                     failure.details = Some(serde_json::json!({"selector_branches": details}));
@@ -224,7 +225,7 @@ impl CodeModeArgumentPreflight {
                         .map(|field| format!("${}: {}", field.path, field.expected))
                         .collect::<Vec<_>>()
                         .join("; ");
-                    let guidance = if value["path"].as_str()
+                    let guidance = if focus_read_file_selectors && value["path"].as_str()
                         == Some(codex_code_mode::EXEC_REFERENCE_LOCATOR)
                         && value["selectors"].as_array().is_some_and(|selectors| {
                             matches!(selectors.as_slice(), [selector]
@@ -236,10 +237,10 @@ impl CodeModeArgumentPreflight {
                         "Correct the listed JSON Pointer locations."
                     };
                     failure.message = format!(
-                        "Invalid read_file selector fields for the declared kind: {}. \
+                        "Invalid {} selector fields for the declared kind: {}. \
                         {guidance} \
                         The {SELECTOR_DIAGNOSTIC}",
-                        bounded_preflight_diagnostic(examples)
+                        tool_name.name, bounded_preflight_diagnostic(examples)
                     );
                     failure.field_errors = focused.fields;
                     failure.details = Some(serde_json::json!({

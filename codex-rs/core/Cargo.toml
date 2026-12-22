@@ -38,11 +38,9 @@ codex-conversation = { workspace = true }
 codex-config = { workspace = true }
 codex-runtime-config = { workspace = true }
 codex-core-plugins = { workspace = true }
-codex-core-skills = { workspace = true }
 codex-exec-server = { workspace = true }
 codex-extension-api = { workspace = true }
 codex-features = { workspace = true }
-codex-feedback = { workspace = true }
 codex-file-system = { workspace = true }
 codex-file-watcher = { workspace = true }
 codex-login = { workspace = true }
@@ -86,6 +84,7 @@ indexmap = { workspace = true }
 jsonschema = { workspace = true }
 lru = { workspace = true }
 memchr = { workspace = true }
+pulldown-cmark = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
 regex-lite = { workspace = true }

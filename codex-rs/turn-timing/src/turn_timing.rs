@@ -43,6 +43,7 @@ mod dependency;
 mod detail_archive;
 mod generation;
 mod guards;
+mod labels;
 mod legacy;
 mod measurements;
 mod milestones;
@@ -62,6 +63,7 @@ mod wall_clock;
 use accounting::{CreditBalanceWindow, ModelUsageReceipts};
 use detail_archive::{ArchiveEvent, ArchiveProducer};
 use generation::UndispatchedGeneration;
+pub use labels::{CausalAgentKind, NativeOperationKind, NativeOperationOutcome, ResponseQueueStage, ToolDispatchOutcome};
 use legacy::LegacyProfileState;
 pub use measurements::BudgetDecision;
 pub use measurements::ModelRequestOwnerGuard;
@@ -266,6 +268,26 @@ struct ModelAttemptUsage {
 }
 
 impl ModelRequestTiming {
+    fn owns_generation(&self, index: u32) -> bool {
+        self.generation_owner && self.generation_index == index
+    }
+
+    fn has_attempt(&self, request: &str, attempt: &str) -> bool {
+        self.sampling_request_id.as_deref() == Some(request)
+            && self.physical_attempt_ids.iter().any(|id| id == attempt)
+    }
+
+    fn owns_diagnostics(&self, request: &str, attempt: &str) -> bool {
+        self.sampling_request_id.as_deref() == Some(request)
+            && self.diagnostics_owner_attempt_id.as_deref() == Some(attempt)
+    }
+
+    fn is_retry_source(&self, generation: Option<u32>, source: &codex_api::ResponseAttemptIdentity) -> bool {
+        Some(self.generation_index) == generation
+            && self.sampling_request_id.as_deref() == Some(source.sampling_request_id.as_str())
+            && self.dispatched_attempt_ids.contains(&source.physical_attempt_id)
+    }
+
     fn aggregate_usage(&self) -> impl Iterator<Item = (&TurnTimingProviderTokenUsage, u64)> {
         let legacy = self.token_usage.as_ref().filter(|_| self.token_usage_by_attempt.is_empty())
             .map(|usage| (usage, self.output_tokens));
@@ -592,6 +614,11 @@ impl TurnTimingState {
 }
 
 impl TurnTimingStateInner {
+    fn current_generation_owner_mut(&mut self) -> Option<&mut ModelRequestTiming> {
+        let generation = self.current_generation_index?;
+        self.model_requests.iter_mut().find(|request| request.owns_generation(generation))
+    }
+
     fn start(&mut self, sample: ClockSample) -> i64 {
         if self.started_sample.is_some() || self.completed_snapshot.is_some() {
             self.invalid_transition();
@@ -651,6 +678,17 @@ impl TurnTimingStateInner {
     fn saturated(&mut self) {
         self.counters.saturation_count = self.counters.saturation_count.saturating_add(1);
     }
+}
+
+const GENERATION_PREFIX: &str = "generation-";
+const PENDING_GENERATION: &str = "generation-pending";
+
+fn generation_id(index: u32) -> String {
+    format!("{GENERATION_PREFIX}{index}")
+}
+
+pub(crate) fn sampling_generation_index(id: &codex_protocol::protocol::SamplingGenerationId) -> Option<u32> {
+    id.0.strip_prefix(GENERATION_PREFIX)?.parse().ok()
 }
 
 fn add_saturating(target: &mut u128, value: u128, saturation_count: &mut u32) {

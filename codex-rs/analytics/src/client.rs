@@ -22,8 +22,6 @@ use crate::facts::PluginInstallRequestedInput;
 use crate::facts::PluginInstallSource;
 use crate::facts::PluginState;
 use crate::facts::PluginStateChangedInput;
-use crate::facts::SkillInvocation;
-use crate::facts::SkillInvokedInput;
 use crate::facts::SubAgentThreadStartedInput;
 use crate::facts::TrackEventsContext;
 use crate::facts::TurnCodexErrorFact;
@@ -371,27 +369,6 @@ impl AnalyticsEventsClient {
 
     pub fn disabled() -> Self {
         Self { queue: None }
-    }
-
-    pub fn track_skill_invocations(
-        &self,
-        tracking: TrackEventsContext,
-        invocations: Vec<SkillInvocation>,
-    ) {
-        if invocations.is_empty() {
-            return;
-        }
-        let Some(queue) = self.queue.as_ref() else { return; };
-        let Some(permit) = queue.try_reserve() else { return; };
-        let invocations = bounded_invocations(queue, &tracking, invocations, |item| {
-            item.skill_name.capacity().saturating_add(item.skill_path.capacity())
-                .saturating_add(item.plugin_id.as_ref().map_or(0, String::capacity))
-        });
-        if !invocations.is_empty() {
-            permit.send(AnalyticsFact::Custom(CustomAnalyticsFact::SkillInvoked(
-                SkillInvokedInput { tracking, invocations },
-            )));
-        }
     }
 
     pub fn track_subagent_thread_started(&self, input: SubAgentThreadStartedInput) {

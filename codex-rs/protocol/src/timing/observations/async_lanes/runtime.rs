@@ -16,7 +16,7 @@ use super::super::EventFacts;
 use super::super::Lane;
 use super::super::LaneTarget;
 use super::super::MAX_BYTES;
-use super::super::PreparedRow;
+use super::super::GapReason;
 use super::super::RUNTIME_ASYNC_SUFFIX;
 use super::super::Receipt;
 use super::super::journal_directory;
@@ -201,21 +201,13 @@ fn write_runtime_async_lane(
                     &pending.data,
                     &[],
                 );
-                let written = PreparedRow::new(&facts).and_then(|row| {
-                    lane.write(row, pending.sequence, &pending.receipt, &target, &[])
-                });
-                if written.is_none() {
-                    if !lane.stopped {
-                        let _ = lane.write_handoff_gap(
-                            pending.receipt.at_ns, "row_serialization_failed", &target,
-                        );
-                    }
+                if lane.write_async_row(&facts, pending.sequence, &pending.receipt, &target).is_none() {
                     break;
                 }
             }
             AsyncRead::Loss(first_dropped_at_ns) => {
                 let _ = lane.write_handoff_gap(
-                    first_dropped_at_ns, "runtime_async_handoff_loss", &target,
+                    first_dropped_at_ns, GapReason::RuntimeAsyncHandoffLoss, &target,
                 );
                 break;
             }

@@ -96,6 +96,7 @@ impl ParsedPointerSegment {
 /// Look up a value by a JSON Pointer.
 ///
 /// **NOTE**: A slightly faster version of pointer resolution based on `Value::pointer` from `serde_json`.
+#[must_use]
 pub fn pointer<'a>(document: &'a Value, pointer: &str) -> Option<&'a Value> {
     if pointer.is_empty() {
         return Some(document);

@@ -168,10 +168,12 @@ fn select_logical_artifact(
         && let Ok(bytes) = validated_snapshot_range(snapshot, range)
     {
         let mut individual = individual_response(metadata, true, Vec::new());
-        // The empty envelope says "failed"; adding one complete success says
-        // "complete" (two more bytes), with no comma inside the results array.
-        let envelope_bytes = serde_json::to_vec(&individual)
-            .map_or(0, |bytes| bytes.len().saturating_add(2));
+        // The first complete success replaces the empty envelope's failed
+        // status, with no comma inside the results array.
+        let envelope_bytes = serde_json::to_vec(&individual).map_or(0, |bytes| {
+            bytes.len().saturating_sub(crate::SelectionStatus::Failed.as_str().len())
+                .saturating_add(crate::SelectionStatus::Complete.as_str().len())
+        });
         let available = codex_utils_string::approx_bytes_for_tokens(final_token_ceiling)
             .saturating_sub(envelope_bytes);
         if oversized_json_selection(metadata, snapshot, &selector, available, cancellation).is_none()
@@ -355,7 +357,7 @@ pub(crate) fn select_tool_output_snapshot_indexed(
         canonical_sha256: metadata.canonical_sha256.clone(),
         canonical_bytes: metadata.canonical_bytes,
         retained_bytes: metadata.retained_bytes,
-        capture_complete: metadata.version != 0 && metadata.capture_complete,
+        capture_complete: metadata.authenticity() == crate::HistoricalAuthenticity::Authenticated && metadata.capture_complete,
         complete: false,
         unavailable_ranges: metadata.unavailable_ranges.clone(),
         results: Vec::with_capacity(selectors.len()),
@@ -496,12 +498,7 @@ pub(crate) fn select_tool_output_snapshot_indexed(
         if cost.size(false).tokens() > token_ceiling {
             for index in (0..response.results.len()).rev() {
                 let previous = &response.results[index];
-                if !matches!(
-                    previous.status,
-                    ToolOutputSelectorStatus::Ok
-                        | ToolOutputSelectorStatus::SelectorTooLarge
-                        | ToolOutputSelectorStatus::AggregateOmitted
-                ) {
+                if !previous.status.is_resumable() {
                     continue;
                 }
                 let mut omitted = ToolOutputSelectorResult::state(

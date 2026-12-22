@@ -43,7 +43,6 @@ pub(crate) async fn list_tool_suggest_discoverable_plugins(
                     remote_plugin_id: plugin.remote_plugin_id,
                     name: plugin.name,
                     description: plugin.description,
-                    has_skills: plugin.has_skills,
                     mcp_server_names: plugin.mcp_server_names,
                 })
                 .collect()

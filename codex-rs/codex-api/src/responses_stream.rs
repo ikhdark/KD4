@@ -31,6 +31,7 @@ pub(crate) const REQUEST_ID_HEADER: &str = "x-request-id";
 const TRUSTED_ACCESS_FOR_CYBER_VERIFICATION: &str = "trusted_access_for_cyber";
 
 mod event_decode;
+mod frame_kind;
 mod provider_observation;
 mod response_lifecycle;
 
@@ -40,6 +41,11 @@ use event_decode::parse_usage;
 use event_decode::process_responses_event;
 use event_decode::provider_error;
 use event_decode::retry_after_from_json_headers;
+pub(crate) use frame_kind::FrameKind;
+pub use provider_observation::ProviderPhase;
+pub use provider_observation::ReasoningInputStatus;
+pub use provider_observation::ScopedTokenScope;
+pub use provider_observation::is_service_tier_label;
 use provider_observation::ScopedTokenProgress;
 use provider_observation::ScopedTokenReceipt;
 use provider_observation::TokenObservation;
@@ -185,7 +191,8 @@ pub(crate) struct ResponsesEventInterpreter {
     token_observation: TokenObservation,
 }
 
-fn valid_receipt_identity(id: &str) -> bool {
+/// A bounded provider identity for receipts, not proof of ownership.
+pub fn valid_receipt_identity(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
@@ -193,18 +200,19 @@ fn valid_receipt_identity(id: &str) -> bool {
 #[derive(Deserialize)]
 struct EventKindProbe<'a> {
     #[serde(rename = "type", borrow, default)]
-    kind: Option<std::borrow::Cow<'a, str>>,
+    kind: Option<FrameKind<'a>>,
+}
+
+pub(crate) fn probe_frame_kind(payload: &str) -> Option<FrameKind<'_>> {
+    serde_json::from_str::<EventKindProbe<'_>>(payload).ok()?.kind
 }
 
 // A frame staged before this write cannot describe its response. Keep only
 // connection-wide rate limits and metadata from the initial handshake.
 pub(crate) fn is_connection_sideband(payload: &str, before_first_write: bool) -> bool {
-    let Ok(probe) = serde_json::from_str::<EventKindProbe<'_>>(payload) else {
-        return false;
-    };
-    match probe.kind.as_deref() {
-        Some("codex.rate_limits") => true,
-        Some("response.metadata" | "codex.response.metadata") => before_first_write,
+    match probe_frame_kind(payload) {
+        Some(FrameKind::RateLimits) => true,
+        Some(FrameKind::Metadata | FrameKind::CodexMetadata) => before_first_write,
         _ => false,
     }
 }
@@ -254,7 +262,7 @@ impl ResponsesEventInterpreter {
         map_error: impl FnOnce(&Value, &Self) -> Option<ApiError>,
         observe: Option<impl FnOnce(crate::telemetry::ProviderObservation, bool)>,
         observe_catalog: impl FnOnce(ModelCatalogHint),
-        observe_frame_kind: impl FnOnce(Option<&str>),
+        observe_frame_kind: impl FnOnce(Option<&FrameKind<'_>>),
     ) -> Result<std::vec::Drain<'_, ResponseEvent>, ResponsesEventError> {
         // Retain the allocation across frames, including when a previous frame
         // failed after interpreting metadata. The caller drains events in order.
@@ -264,14 +272,16 @@ impl ResponsesEventInterpreter {
         // A rate-limit frame may contain fields incompatible with the ordinary shape,
         // so only failed deserialization needs a discriminator-only fallback.
         let event = serde_json::from_str::<ResponsesStreamEvent>(payload);
+        let fallback;
         let kind = match &event {
-            Ok(event) => Some(event.kind.clone()),
-            Err(_) => serde_json::from_str::<EventKindProbe<'_>>(payload)
-                .ok()
-                .and_then(|probe| probe.kind),
+            Ok(event) => Some(&event.kind),
+            Err(_) => {
+                fallback = probe_frame_kind(payload);
+                fallback.as_ref()
+            }
         };
-        observe_frame_kind(kind.as_deref());
-        if kind.as_deref() == Some("error") {
+        observe_frame_kind(kind);
+        if matches!(kind, Some(FrameKind::Error)) {
             let value: Value = serde_json::from_str(payload)?;
             if let Some(error) = map_error(&value, self) {
                 return Err(ResponsesEventError::Api(error));
@@ -285,10 +295,10 @@ impl ResponsesEventInterpreter {
         }
         // Unknown extensions may reuse field names with new types. Known events
         // remain strict, especially output items containing executable actions.
-        if event.is_err() && kind.as_deref().is_some_and(|kind| !is_known_event(kind)) {
+        if event.is_err() && kind.is_some_and(|kind| !kind.requires_valid_payload()) {
             return Ok(self.events.drain(..));
         }
-        let is_rate_limit = kind.as_deref() == Some("codex.rate_limits");
+        let is_rate_limit = matches!(kind, Some(FrameKind::RateLimits));
         if is_rate_limit {
             let event: RateLimitStreamEvent = serde_json::from_str(payload)?;
             self.events.extend(
@@ -298,7 +308,7 @@ impl ResponsesEventInterpreter {
         }
 
         let mut event = event?;
-        if event.kind.as_ref() == "responsesapi.websocket_timing"
+        if event.kind == FrameKind::ServerTiming
             && !self.lifecycle.owns_server_timing_observation(&event)
         {
             return Ok(self.events.drain(..));
@@ -320,7 +330,7 @@ impl ResponsesEventInterpreter {
         // Failed/incomplete envelopes are admissible observations even though
         // conversion returns an error. Foreign terminal frames are not.
         let terminal_failure =
-            matches!(event.kind.as_ref(), "response.failed" | "response.incomplete");
+            matches!(event.kind, FrameKind::Failed | FrameKind::Incomplete);
         let mut ownership_admitted = false;
 
         if let Some(response) = event.response.as_ref()
@@ -350,7 +360,7 @@ impl ResponsesEventInterpreter {
         ) {
             self.events.push(ResponseEvent::SafetyBuffering(buffering));
         }
-        let terminal_completion = event.kind == "response.completed";
+        let terminal_completion = event.kind == FrameKind::Completed;
         let completion_usage = if terminal_completion {
             parse_usage(event.response.as_mut().and_then(|response| response.usage.take()))
         } else {
@@ -367,7 +377,7 @@ impl ResponsesEventInterpreter {
             !id.is_empty() && event.response_id.as_deref().is_none_or(|outer| outer == id)
         });
         let raw_scoped_receipt = event.token_receipt.filter(|_| {
-            matches!(event.kind.as_ref(), "response.in_progress" | "response.completed")
+            event.kind.carries_scoped_receipt()
         });
         let scoped_token_receipt = raw_scoped_receipt
             .zip(self.lifecycle.scoped_receipt_owner(&event))
@@ -409,7 +419,7 @@ impl ResponsesEventInterpreter {
         // Only the nested ID can establish request ownership. A top-level ID
         // may label telemetry, but it cannot prove response creation.
         let created_with_response_id = provider_observation.as_ref().is_some_and(|observation| {
-            observation.phase == "created"
+            observation.phase == ProviderPhase::Created.as_str()
                 && observation.response_id.as_deref().is_some_and(|id| {
                     event.response.as_ref().and_then(|response| response.id.as_ref())
                         .and_then(Value::as_str) == Some(id)
@@ -455,15 +465,15 @@ impl ResponsesEventInterpreter {
                 observation.scoped_token_receipt =
                     scoped_token_receipt.and_then(|packet| serde_json::to_value(packet).ok());
                 observation.scoped_token_receipt_invalid = scoped_token_receipt_invalid;
-                if observation.phase != "reasoning_finished" || final_item.is_some() {
+                if observation.phase != ProviderPhase::ReasoningFinished.as_str() || final_item.is_some() {
                     observe(observation, created_with_response_id);
                 } else if observation.safety_buffering {
                     // Keep orthogonal metadata without reporting the replayed item again.
-                    observation.phase = "safety_buffering";
+                    observation.phase = ProviderPhase::SafetyBuffering.as_str();
                     observe(observation, false);
                 }
             } else if ownership_admitted && rejected_completion_diagnostics_owned {
-                observation.phase = "completed_rejected";
+                observation.phase = ProviderPhase::CompletedRejected.as_str();
                 observe(observation, false);
             }
         }
@@ -507,7 +517,7 @@ impl From<serde_json::Error> for ResponsesEventError {
 #[derive(Deserialize, Debug)]
 pub(crate) struct ResponsesStreamEvent<'a> {
     #[serde(rename = "type", borrow)]
-    kind: Cow<'a, str>,
+    kind: FrameKind<'a>,
     headers: Option<Value>,
     metadata: Option<Value>,
     response: Option<ResponseEnvelope>,
@@ -549,45 +559,6 @@ struct ResponseEnvelope {
     headers: Option<Value>,
 }
 
-/// Project provider event names into a fixed diagnostic vocabulary. Unknown
-/// extension types can contain arbitrary content; never retain them verbatim.
-pub(crate) fn diagnostic_event_kind(kind: &str) -> &str {
-    if is_known_event(kind)
-        || matches!(kind, "message" | "response.queued" | "responsesapi.websocket_timing")
-    {
-        kind
-    } else {
-        "unknown"
-    }
-}
-
-fn is_known_event(kind: &str) -> bool {
-    matches!(
-        kind,
-        "error"
-            | "codex.rate_limits"
-            | "response.metadata"
-            | "codex.response.metadata"
-            | "response.created"
-            | "response.in_progress"
-            | "response.compaction.compacting"
-            | "response.failed"
-            | "response.incomplete"
-            | "response.completed"
-            | "response.output_item.done"
-            | "response.output_item.added"
-            | "response.output_text.delta"
-            | "response.refusal.delta"
-            | "response.refusal.done"
-            | "response.custom_tool_call_input.delta"
-            | "response.function_call_arguments.delta"
-            | "response.reasoning_summary_text.delta"
-            | "response.reasoning_summary_text.done"
-            | "response.reasoning_text.delta"
-            | "response.reasoning_summary_part.added"
-    )
-}
-
 pub(crate) fn decode_diagnostic(context: &str, error: &serde_json::Error) -> String {
     format!(
         "{context}: {:?} at line {} column {}",
@@ -610,9 +581,6 @@ pub(crate) struct RateLimitStreamEvent {
 }
 
 impl ResponsesStreamEvent<'_> {
-    pub(crate) fn kind(&self) -> &str {
-        &self.kind
-    }
 
     pub(crate) fn response_model(&self) -> Option<&str> {
         self.response
@@ -627,7 +595,7 @@ impl ResponsesStreamEvent<'_> {
     }
 
     fn catalog_hint(&self) -> Option<ModelCatalogHint> {
-        if !matches!(self.kind(), "codex.response.metadata" | "response.metadata") {
+        if !matches!(self.kind, FrameKind::CodexMetadata | FrameKind::Metadata) {
             return None;
         }
         let headers = self.headers.as_ref()?.as_object()?;
@@ -639,7 +607,7 @@ impl ResponsesStreamEvent<'_> {
     }
 
     fn turn_state(&self) -> Option<String> {
-        (self.kind() == "response.metadata")
+        (self.kind == FrameKind::Metadata)
             .then(|| {
                 self.headers
                     .as_ref()
@@ -649,7 +617,7 @@ impl ResponsesStreamEvent<'_> {
     }
 
     pub(crate) fn model_verifications(&self) -> Option<Vec<ModelVerification>> {
-        (self.kind() == "response.metadata")
+        (self.kind == FrameKind::Metadata)
             .then(|| {
                 self.metadata
                     .as_ref()
@@ -660,7 +628,7 @@ impl ResponsesStreamEvent<'_> {
     }
 
     fn turn_moderation_metadata(&self) -> Option<TurnModerationMetadataEvent> {
-        (self.kind() == "response.metadata")
+        (self.kind == FrameKind::Metadata)
             .then(|| {
                 self.metadata
                     .as_ref()

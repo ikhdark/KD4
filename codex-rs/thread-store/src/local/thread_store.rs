@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use codex_git_utils::RepositoryContext;
@@ -45,6 +46,70 @@ use crate::UpdateProjectParams;
 use crate::UpdateThreadMetadataParams;
 use crate::UpdatedProject;
 
+#[derive(Clone, Copy)]
+enum ProjectionCommit {
+    Pending,
+    Flush,
+}
+
+async fn append_raw(
+    store: &LocalThreadStore,
+    params: AppendThreadItemsParams,
+    commit: ProjectionCommit,
+) -> crate::ThreadStoreResult<()> {
+    let items = codex_rollout::persisted_rollout_items(&params.items);
+    let context = match commit {
+        ProjectionCommit::Pending => "ordered append projection handoff",
+        ProjectionCommit::Flush => "append projection handoff",
+    };
+    append_to_projection(
+        store,
+        params.thread_id,
+        Cow::Owned(items),
+        DiagnosticOriginSource::Unknown,
+        commit,
+        context,
+    )
+    .await
+}
+
+async fn append_to_projection(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+    items: Cow<'_, [RolloutItem]>,
+    origins: DiagnosticOriginSource,
+    commit: ProjectionCommit,
+    context: &'static str,
+) -> crate::ThreadStoreResult<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let (recorder, projection, operation) = projection::live_entry(store, thread_id).await?;
+    let store = store.clone();
+    let items = items.into_owned();
+    // The operation permit bounds this to one admitted worker per thread.
+    // Cancellation may drop the observer, never the queue/projection handoff.
+    tokio::spawn(async move {
+        let _operation = operation;
+        let items = live_writer::append_persisted_items_ordered_with_origins(
+            &store, thread_id, &recorder, items, &origins,
+        )
+        .await?;
+        projection.append_pending(items).await;
+        match commit {
+            ProjectionCommit::Pending => Ok(()),
+            ProjectionCommit::Flush => {
+                live_writer::flush_thread(&store, thread_id, &recorder, false).await?;
+                projection.commit_pending().await
+            }
+        }
+    })
+    .await
+    .map_err(|error| ThreadStoreError::Internal {
+        message: format!("{context} failed: {error}"),
+    })?
+}
+
 impl ThreadStore for LocalThreadStore {
     fn create_thread(&self, params: CreateThreadParams) -> ThreadStoreFuture<'_, ()> {
         Box::pin(async move {
@@ -82,52 +147,11 @@ impl ThreadStore for LocalThreadStore {
     }
 
     fn append_items(&self, params: AppendThreadItemsParams) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(async move {
-            let thread_id = params.thread_id;
-            let persisted_items = codex_rollout::persisted_rollout_items(&params.items);
-            if persisted_items.is_empty() {
-                return Ok(());
-            }
-            let (recorder, projection, _operation) =
-                projection::live_entry(self, thread_id).await?;
-            let store = self.clone();
-            tokio::spawn(async move {
-                let _operation = _operation;
-                let persisted_items =
-                    live_writer::append_persisted_items_ordered(&store, thread_id, &recorder, persisted_items).await?;
-                projection.append_pending(persisted_items).await;
-                live_writer::flush_thread(&store, thread_id, &recorder, false).await?;
-                projection.commit_pending().await
-            })
-            .await
-            .map_err(|error| ThreadStoreError::Internal {
-                message: format!("append projection handoff failed: {error}"),
-            })?
-        })
+        Box::pin(append_raw(self, params, ProjectionCommit::Flush))
     }
 
     fn append_items_ordered(&self, params: AppendThreadItemsParams) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(async move {
-            let thread_id = params.thread_id;
-            let persisted_items = codex_rollout::persisted_rollout_items(&params.items);
-            if persisted_items.is_empty() {
-                return Ok(());
-            }
-            let (recorder, projection, _operation) =
-                projection::live_entry(self, thread_id).await?;
-            let store = self.clone();
-            tokio::spawn(async move {
-                let _operation = _operation;
-                let persisted_items =
-                    live_writer::append_persisted_items_ordered(&store, thread_id, &recorder, persisted_items).await?;
-                projection.append_pending(persisted_items).await;
-                Ok(())
-            })
-            .await
-            .map_err(|error| ThreadStoreError::Internal {
-                message: format!("ordered append projection handoff failed: {error}"),
-            })?
-        })
+        Box::pin(append_raw(self, params, ProjectionCommit::Pending))
     }
 
     fn append_persisted_items<'a>(
@@ -135,27 +159,14 @@ impl ThreadStore for LocalThreadStore {
         thread_id: ThreadId,
         items: &'a [RolloutItem],
     ) -> ThreadStoreFuture<'a, ()> {
-        Box::pin(async move {
-            if items.is_empty() {
-                return Ok(());
-            }
-            let (recorder, projection, _operation) =
-                projection::live_entry(self, thread_id).await?;
-            let store = self.clone();
-            let items = items.to_vec();
-            tokio::spawn(async move {
-                let _operation = _operation;
-                let items =
-                    live_writer::append_persisted_items_ordered(&store, thread_id, &recorder, items).await?;
-                projection.append_pending(items).await;
-                live_writer::flush_thread(&store, thread_id, &recorder, false).await?;
-                projection.commit_pending().await
-            })
-            .await
-            .map_err(|error| ThreadStoreError::Internal {
-                message: format!("persisted append projection handoff failed: {error}"),
-            })?
-        })
+        Box::pin(append_to_projection(
+            self,
+            thread_id,
+            Cow::Borrowed(items),
+            DiagnosticOriginSource::Unknown,
+            ProjectionCommit::Flush,
+            "persisted append projection handoff",
+        ))
     }
 
     fn append_persisted_items_ordered<'a>(
@@ -172,29 +183,14 @@ impl ThreadStore for LocalThreadStore {
         items: &'a [RolloutItem],
         origins: DiagnosticOriginSource,
     ) -> ThreadStoreFuture<'a, ()> {
-        Box::pin(async move {
-            if items.is_empty() {
-                return Ok(());
-            }
-            let (recorder, projection, _operation) =
-                projection::live_entry(self, thread_id).await?;
-            let store = self.clone();
-            let items = items.to_vec();
-            // The operation permit bounds this to one admitted worker per thread.
-            // Cancellation may drop the observer, never the queue/projection handoff.
-            tokio::spawn(async move {
-                let _operation = _operation;
-                let items = live_writer::append_persisted_items_ordered_with_origins(
-                    &store, thread_id, &recorder, items, &origins,
-                ).await?;
-                projection.append_pending(items).await;
-                Ok(())
-            })
-            .await
-            .map_err(|error| ThreadStoreError::Internal {
-                message: format!("append handoff failed: {error}"),
-            })?
-        })
+        Box::pin(append_to_projection(
+            self,
+            thread_id,
+            Cow::Borrowed(items),
+            origins,
+            ProjectionCommit::Pending,
+            "append handoff",
+        ))
     }
 
     fn persist_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()> {

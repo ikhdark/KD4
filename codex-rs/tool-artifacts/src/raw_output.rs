@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::{
     COMMAND_LOG_CEILING_RECOVERY_HINT, MAX_COMMAND_LOG_BYTES, MAX_RAW_OUTPUT_ARTIFACT_BYTES,
-    ToolOutputArtifactId,
+    RetentionLimitReason, RetrievalAvailability, ToolOutputArtifactId,
 };
 
 /// Producer bytes a plain command log did not append after reaching
@@ -128,21 +128,21 @@ impl RawOutputArtifact {
             _ => None,
         };
         let (owner, id, bytes, complete, availability) = match artifact {
-            Some(Self::Empty) => (None, None, Some(0), true, "unavailable"),
+            Some(Self::Empty) => (None, None, Some(0), true, RetrievalAvailability::Unavailable),
             Some(Self::Pending { thread_id, .. }) =>
-                (Some(thread_id.as_str()), None, None, false, "pending"),
+                (Some(thread_id.as_str()), None, None, false, RetrievalAvailability::Pending),
             Some(stored @ Self::Stored { id, path, bytes, finalized, .. }) => (
                 path.parent().and_then(Path::file_name).and_then(|name| name.to_str()),
                 Some(*id), Some(*bytes), stored.capture_finalized_complete(),
-                if *finalized { "available" } else { "pending" },
+                if *finalized { RetrievalAvailability::Available } else { RetrievalAvailability::Pending },
             ),
             Some(Self::Failed { id, owned_path, bytes, .. }) => (
                 owned_path.as_deref().and_then(Path::parent)
                     .and_then(Path::file_name).and_then(|name| name.to_str()),
                 *id, Some(*bytes), false,
-                if id.is_some() { "unknown" } else { "unavailable" },
+                if id.is_some() { RetrievalAvailability::Unknown } else { RetrievalAvailability::Unavailable },
             ),
-            None => (None, None, None, false, "unavailable"),
+            None => (None, None, None, false, RetrievalAvailability::Unavailable),
         };
         let mut reference = serde_json::json!({
             "owner_thread_id": owner,
@@ -309,14 +309,18 @@ impl RawOutputArtifact {
     }
 
     pub fn retention_limit_hit(&self) -> bool {
-        self.retention_limit_reason().is_some()
+        self.retention_limit().is_some()
     }
 
     pub fn retention_limit_reason(&self) -> Option<&'static str> {
+        self.retention_limit().map(RetentionLimitReason::as_str)
+    }
+
+    pub fn retention_limit(&self) -> Option<RetentionLimitReason> {
         match self {
-            Self::Stored { ceiling_gap: Some(_), .. } => Some("per_command_log_ceiling"),
+            Self::Stored { ceiling_gap: Some(_), .. } => Some(RetentionLimitReason::PerCommandLogCeiling),
             Self::Stored { truncated: true, .. } if !self.is_plain_command_log() => {
-                Some("per_artifact_safety_limit")
+                Some(RetentionLimitReason::PerArtifactSafetyLimit)
             }
             Self::Empty | Self::Pending { .. } | Self::Stored { .. } | Self::Failed { .. } => None,
         }

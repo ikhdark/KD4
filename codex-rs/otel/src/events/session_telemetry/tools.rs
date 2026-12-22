@@ -1,7 +1,11 @@
+use super::ABANDONED_OUTCOME;
+use super::ABANDONED_TAGS;
 use super::PendingObservation;
 use super::SessionTelemetry;
 use super::ToolResultOutputStats;
+use super::bool_tag;
 use crate::ToolDecisionSource;
+use crate::events::emission::log_and_trace_event;
 use crate::events::emission::log_event;
 use crate::events::emission::trace_event;
 use crate::metrics::TOOL_CALL_COUNT_METRIC;
@@ -79,6 +83,11 @@ fn tool_result_events_enabled() -> bool {
     )
 }
 
+enum ToolObservation {
+    Finished(bool),
+    Abandoned,
+}
+
 impl SessionTelemetry {
     pub fn tool_decision(
         &self,
@@ -108,23 +117,18 @@ impl SessionTelemetry {
         let initial_duration_ms = initial_duration.as_millis().min(i64::MAX as u128) as i64;
         let escalated_duration_ms =
             escalated_duration.map(|duration| duration.as_millis().min(i64::MAX as u128) as i64);
-        log_event!(
+        log_and_trace_event!(
             self,
-            event.name = "codex.sandbox_outcome",
-            tool_name = %tool_name,
-            call_id = %call_id,
-            outcome = %outcome,
-            initial_duration_ms = initial_duration_ms,
-            escalated_duration_ms = escalated_duration_ms,
-        );
-        trace_event!(
-            self,
-            event.name = "codex.sandbox_outcome",
-            tool_name = %tool_name,
-            call_id = %call_id,
-            outcome = %outcome,
-            initial_duration_ms = initial_duration_ms,
-            escalated_duration_ms = escalated_duration_ms,
+            common: {
+                event.name = "codex.sandbox_outcome",
+                tool_name = %tool_name,
+                call_id = %call_id,
+                outcome = %outcome,
+                initial_duration_ms = initial_duration_ms,
+                escalated_duration_ms = escalated_duration_ms,
+            },
+            log: {},
+            trace: {},
         );
     }
 
@@ -154,24 +158,7 @@ impl SessionTelemetry {
         E: std::fmt::Display,
     {
         let observation = PendingObservation::new(|duration| {
-            if self.metrics.is_some() {
-                let mut tags = Vec::with_capacity(3 + extra_tags.len());
-                tags.extend(extra_tags.iter().copied().filter(|(key, _)| {
-                    !matches!(*key, "tool" | "outcome" | "success")
-                }));
-                tags.extend([
-                    ("tool", tool_name),
-                    ("outcome", "abandoned"),
-                    ("success", "unknown"),
-                ]);
-                self.record_count_and_duration(
-                    TOOL_CALL_COUNT_METRIC,
-                    TOOL_CALL_DURATION_METRIC,
-                    1,
-                    duration,
-                    &tags,
-                );
-            }
+            self.record_tool_result_metrics(tool_name, duration, ToolObservation::Abandoned, extra_tags);
             // An attempted tool whose future was dropped has no result payload.
             // Give that metric observation its own matching terminal event
             // rather than manufacturing an ordinary successful/failed result.
@@ -179,7 +166,7 @@ impl SessionTelemetry {
                 event.name = "codex.tool_abandoned",
                 tool_name = %tool_name,
                 call_id = %call_id,
-                outcome = "abandoned",
+                outcome = ABANDONED_OUTCOME,
                 duration_ms = %duration.as_millis(),
                 result_available = false,
             );
@@ -191,7 +178,7 @@ impl SessionTelemetry {
             Ok(value) => is_success(value),
             Err(_) => false,
         };
-        self.record_tool_result_metrics(tool_name, duration, success, extra_tags);
+        self.record_tool_result_metrics(tool_name, duration, ToolObservation::Finished(success), extra_tags);
         if tool_result_events_enabled() {
             let output: ToolResultOutputStats = match &result {
                 Ok(value) => describe(value).into(),
@@ -216,30 +203,25 @@ impl SessionTelemetry {
             return;
         }
         let output_line_count = error.lines().count() as i64;
-        log_event!(
+        log_and_trace_event!(
             self,
-            event.name = "codex.tool_result",
-            tool_name = %tool_name,
-            duration_ms = %Duration::ZERO.as_millis(),
-            success = %false,
-            output_length = error.len() as i64,
-            output_utf8_bytes = error.len() as i64,
-            length_unit = "utf8_bytes",
-            output_line_count = output_line_count,
-            mcp_server = "",
-            mcp_server_origin = "",
-        );
-        trace_event!(
-            self,
-            event.name = "codex.tool_result",
-            tool_name = %tool_name,
-            duration_ms = %Duration::ZERO.as_millis(),
-            success = %false,
-            output_length = error.len() as i64,
-            output_utf8_bytes = error.len() as i64,
-            length_unit = "utf8_bytes",
-            output_line_count = output_line_count,
-            tool_origin = %"builtin",
+            common: {
+                event.name = "codex.tool_result",
+                tool_name = %tool_name,
+                duration_ms = %Duration::ZERO.as_millis(),
+                success = %false,
+                output_length = error.len() as i64,
+                output_utf8_bytes = error.len() as i64,
+                length_unit = "utf8_bytes",
+                output_line_count = output_line_count,
+            },
+            log: {
+                mcp_server = "",
+                mcp_server_origin = "",
+            },
+            trace: {
+                tool_origin = %"builtin",
+            },
         );
     }
 
@@ -255,7 +237,7 @@ impl SessionTelemetry {
         extra_tags: &[(&str, &str)],
         extra_trace_fields: &[(&str, &str)],
     ) {
-        self.record_tool_result_metrics(tool_name, duration, success, extra_tags);
+        self.record_tool_result_metrics(tool_name, duration, ToolObservation::Finished(success), extra_tags);
         if !tool_result_events_enabled() {
             return;
         }
@@ -276,39 +258,32 @@ impl SessionTelemetry {
         extra_trace_fields: &[(&str, &str)],
     ) {
         let output_line_count = output.line_count as i64;
-        let success_str = if success { "true" } else { "false" };
+        let success_str = bool_tag(success);
         let mcp_server = trace_field_value(extra_trace_fields, "mcp_server").unwrap_or("");
         let mcp_server_origin =
             trace_field_value(extra_trace_fields, "mcp_server_origin").unwrap_or("");
-        log_event!(
+        log_and_trace_event!(
             self,
-            event.name = "codex.tool_result",
-            tool_name = %tool_name,
-            call_id = %call_id,
-            duration_ms = %duration.as_millis(),
-            success = %success_str,
-            arguments_length = arguments.len() as i64,
-            output_length = output.utf8_bytes as i64,
-            output_utf8_bytes = output.utf8_bytes as i64,
-            length_unit = "utf8_bytes",
-            output_line_count = output_line_count,
-            mcp_server = %mcp_server,
-            mcp_server_origin = %mcp_server_origin,
-        );
-        trace_event!(
-            self,
-            event.name = "codex.tool_result",
-            tool_name = %tool_name,
-            call_id = %call_id,
-            duration_ms = %duration.as_millis(),
-            success = %success_str,
-            arguments_length = arguments.len() as i64,
-            output_length = output.utf8_bytes as i64,
-            output_utf8_bytes = output.utf8_bytes as i64,
-            length_unit = "utf8_bytes",
-            output_line_count = output_line_count,
-            tool_origin = if mcp_server.is_empty() { "builtin" } else { "mcp" },
-            mcp_tool = !mcp_server.is_empty(),
+            common: {
+                event.name = "codex.tool_result",
+                tool_name = %tool_name,
+                call_id = %call_id,
+                duration_ms = %duration.as_millis(),
+                success = %success_str,
+                arguments_length = arguments.len() as i64,
+                output_length = output.utf8_bytes as i64,
+                output_utf8_bytes = output.utf8_bytes as i64,
+                length_unit = "utf8_bytes",
+                output_line_count = output_line_count,
+            },
+            log: {
+                mcp_server = %mcp_server,
+                mcp_server_origin = %mcp_server_origin,
+            },
+            trace: {
+                tool_origin = if mcp_server.is_empty() { "builtin" } else { "mcp" },
+                mcp_tool = !mcp_server.is_empty(),
+            },
         );
     }
 
@@ -316,21 +291,22 @@ impl SessionTelemetry {
         &self,
         tool_name: &str,
         duration: Duration,
-        success: bool,
+        observation: ToolObservation,
         extra_tags: &[(&str, &str)],
     ) {
         if self.metrics.is_none() {
             return;
         }
-        let success_str = if success { "true" } else { "false" };
-        let mut tags = Vec::with_capacity(2 + extra_tags.len());
-        tags.extend(
-            extra_tags
-                .iter()
-                .copied()
-                .filter(|(key, _)| !matches!(*key, "tool" | "success")),
-        );
-        tags.extend([("tool", tool_name), ("success", success_str)]);
+        let abandoned = matches!(observation, ToolObservation::Abandoned);
+        let mut tags = Vec::with_capacity(2 + usize::from(abandoned) + extra_tags.len());
+        tags.extend(extra_tags.iter().copied().filter(|(key, _)| {
+            !matches!(*key, "tool" | "success") && !(abandoned && *key == "outcome")
+        }));
+        tags.push(("tool", tool_name));
+        match observation {
+            ToolObservation::Finished(success) => tags.push(("success", bool_tag(success))),
+            ToolObservation::Abandoned => tags.extend(ABANDONED_TAGS),
+        }
         self.record_count_and_duration(
             TOOL_CALL_COUNT_METRIC,
             TOOL_CALL_DURATION_METRIC,

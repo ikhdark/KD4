@@ -57,6 +57,13 @@
       ],
       "description": "A terminal report can be synthetic (for example, when an abort closes a started lifecycle without observing the hook outcome).",
       "properties": {
+        "clientUserMessageId": {
+          "description": "Submission inspected by a UserPromptSubmit hook, when keyed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "completedAt": {
           "description": "Unix wall-clock timestamp in seconds, or null if the completion time is unknown. Use durationMs for elapsed time; the system clock may change.",
           "format": "int64",

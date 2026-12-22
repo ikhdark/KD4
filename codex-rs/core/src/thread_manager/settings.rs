@@ -73,11 +73,38 @@ impl ThreadSettingsReconstruction {
         self,
         mut config: Config,
         history: &InitialHistory,
+        models_manager: &SharedModelsManager,
     ) -> CodexResult<(Config, PersistedThreadSettings)> {
         let mut settings = self.precomputed.unwrap_or_else(|| {
             reduce_persisted_thread_settings(history.get_rollout_items(), self.fallback)
         });
         let mask = self.explicit_overrides;
+        if !mask.reasoning_effort {
+            // An absent saved effort falls back to config, unlike a saved clear.
+            // In that case compare the target with the config's original model,
+            // not the previous thread model (which may already be the target).
+            let inherited = match &settings.reasoning_effort {
+                Some(Some(effort)) if mask.model && settings.model != config.model => {
+                    config.model.as_deref().map(|model| (model, effort))
+                }
+                Some(_) => None,
+                None => {
+                    let model = if mask.model {
+                        config.model.as_deref()
+                    } else {
+                        settings.model.as_deref().or(config.model.as_deref())
+                    };
+                    model.zip(config.model_reasoning_effort.as_ref())
+                        .filter(|(model, _)| config.inherits_reasoning_effort_for_model(model))
+                }
+            };
+            if let Some((model, effort)) = inherited {
+                // Preserve a clear so projection cannot revive an incompatible config default.
+                settings.reasoning_effort = Some(SessionConfiguration::inherited_effort_for_model(
+                    models_manager, &config, model, effort,
+                ).await?);
+            }
+        }
         if mask.cwd
             && !mask.workspace_roots
             && let Some(cwd) = &settings.cwd

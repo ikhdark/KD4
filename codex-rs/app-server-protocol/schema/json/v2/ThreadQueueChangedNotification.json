@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "properties": {
     "revision": {
-      "description": "Committed revision at publication; this is an invalidation, not a queue snapshot. Notifications may coalesce; refresh after reconnect or a lost acknowledgement. A replacement no-op does not advance the revision.",
+      "description": "Committed revision at publication; this is an invalidation, not a queue snapshot. Notifications may coalesce; refresh after reconnect or a lost acknowledgement. A replacement no-op does not advance the revision. An invalidation without a revision may signal changed automatic-start capabilities.",
       "format": "uint64",
       "maximum": 18446744073709551615,
       "minimum": 0,

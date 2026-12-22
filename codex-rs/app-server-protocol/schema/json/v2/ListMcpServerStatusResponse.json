@@ -126,6 +126,13 @@
         "name": {
           "type": "string"
         },
+        "pluginId": {
+          "description": "Winning plugin registration, not an identity supplied by the server.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "resourceErrors": {
           "default": [],
           "description": "Resource discovery or conversion errors. Nonempty means this server's resource inventory is incomplete.",
@@ -145,6 +152,14 @@
             "$ref": "#/definitions/Resource"
           },
           "type": "array"
+        },
+        "serverCapabilities": {
+          "additionalProperties": true,
+          "description": "Capabilities advertised at initialization, including extension settings.",
+          "type": [
+            "object",
+            "null"
+          ]
         },
         "serverInfo": {
           "anyOf": [

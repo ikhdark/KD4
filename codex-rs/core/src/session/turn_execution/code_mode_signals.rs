@@ -14,6 +14,7 @@ use super::CodeModeToolResult;
 use super::SamplingRequestSignalCollector;
 use super::SamplingToolOutcome;
 use super::SamplingToolOutcomeKind;
+use super::WaitOwnerAdapter;
 use super::action_identity::canonical_tool_action;
 use super::action_identity::is_wait_tool;
 use super::action_identity::structured_action_identity_from_canonical;
@@ -133,7 +134,7 @@ impl SamplingRequestSignalCollector {
             return;
         }
         if let Some(observation) = authoritative_wait_observation(
-            "code_mode_cell",
+            WaitOwnerAdapter::CodeModeCell,
             tool_name,
             payload,
             signal,

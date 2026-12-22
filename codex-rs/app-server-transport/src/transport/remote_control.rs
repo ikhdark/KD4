@@ -743,17 +743,8 @@ impl RemoteControlHandle {
         &self,
         connection_status: RemoteControlConnectionStatus,
     ) -> RemoteControlStatusChangedNotification {
-        let mut status_change = None;
-        self.status_tx.send_if_modified(|status| {
-            let next_status =
-                remote_control_status_with_connection_status(status, connection_status);
-            if *status == next_status {
-                return false;
-            }
-
-            status_change = Some((status.clone(), next_status.clone()));
-            *status = next_status;
-            true
+        let status_change = publish_status_change(&self.status_tx, |status| {
+            Some(remote_control_status_with_connection_status(status, connection_status))
         });
         if let Some((previous_status, next_status)) = status_change {
             info!(
@@ -768,6 +759,27 @@ impl RemoteControlHandle {
         }
         self.status()
     }
+}
+
+/// Decide under the watch lock, then log the exact transition outside it.
+/// Lifecycle/selection guards must run inside `next`, not before publication.
+fn publish_status_change(
+    tx: &watch::Sender<RemoteControlStatusChangedNotification>,
+    next: impl FnOnce(&RemoteControlStatusChangedNotification) -> Option<RemoteControlStatusChangedNotification>,
+) -> Option<(RemoteControlStatusChangedNotification, RemoteControlStatusChangedNotification)> {
+    let mut change = None;
+    tx.send_if_modified(|status| {
+        let Some(next) = next(status) else {
+            return false;
+        };
+        if *status == next {
+            return false;
+        }
+        let previous = std::mem::replace(status, next);
+        change = Some((previous, status.clone()));
+        true
+    });
+    change
 }
 
 fn remote_control_status_with_connection_status(

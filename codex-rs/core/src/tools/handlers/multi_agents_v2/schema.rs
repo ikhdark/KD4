@@ -1,12 +1,17 @@
 //! Function contracts shared by the collaboration handlers.
+use codex_agent_task_store::AgentStatusClaim;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
 
 // The bootstrap suggests ordinary outcomes. The receipt tool also accepts
 // violated and abandoned; neither is an ordinary completion template.
-pub(super) const RECEIPT_TEMPLATE_STATUSES: [&str; 4] = ["completed", "needs_main", "blocked", "failed"];
-pub(super) const CRITERION_STATUSES: [&str; 3] = ["passed", "failed", "not_run"];
+pub(super) const RECEIPT_TEMPLATE_STATUSES: [AgentStatusClaim; 4] = [
+    AgentStatusClaim::Completed,
+    AgentStatusClaim::NeedsMain,
+    AgentStatusClaim::Blocked,
+    AgentStatusClaim::Failed,
+];
 
 pub(super) fn function_spec(name: &str, description: &str, parameters: JsonSchema) -> ToolSpec {
     ToolSpec::Function(ResponsesApiTool {

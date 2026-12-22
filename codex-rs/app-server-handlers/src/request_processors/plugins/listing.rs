@@ -93,6 +93,7 @@ fn convert_configured_marketplace_plugin_to_plugin_summary(
         source: marketplace_plugin_source_to_info(plugin.source),
         install_policy: plugin.policy.installation.into(),
         install_policy_source: None,
+        must_show_installation_interstitial: None,
         auth_policy: plugin.policy.authentication.into(),
         availability: PluginAvailability::Available,
         interface: plugin.interface.map(local_plugin_interface_to_info),

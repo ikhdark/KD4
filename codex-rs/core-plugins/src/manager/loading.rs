@@ -1,5 +1,3 @@
-use super::CachedPluginSkillRoots;
-use super::ConfigLayerStackIdentity;
 use super::LoadedPluginsCacheEntry;
 use super::PluginLoadCacheKey;
 use super::PluginsConfigInput;
@@ -9,19 +7,15 @@ use crate::PluginLoadOutcome;
 use crate::app_mcp_routing::apply_app_mcp_routing_policy;
 use crate::loader::PluginHookLoadOutcome;
 use crate::loader::load_plugin_hooks_from_layer_stack;
-use crate::loader::load_plugin_skill_roots_from_layer_stack;
 use crate::loader::load_plugins_from_layer_stack;
 use crate::loader::plugin_load_warnings;
 use codex_config::ConfigLayerStack;
-use codex_core_skills::PluginSkillSnapshots;
 use codex_plugin::PluginId;
-use codex_plugin::PluginSkillRoot;
 use codex_protocol::auth::AuthMode;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Instant;
 use tracing::instrument;
 use tracing::warn;
 
@@ -83,25 +77,6 @@ impl PluginsManager {
             .await
     }
 
-    /// Returns skill snapshots parsed while loading the matching plugin cache entry.
-    pub fn plugin_skill_snapshots_for_config(
-        &self,
-        config: &PluginsConfigInput,
-    ) -> Option<PluginSkillSnapshots> {
-        let key = PluginLoadCacheKey::from_config(config, self.remote_global_catalog_active());
-        // Even a retained clone rejects stale roots when SkillsService consumes it.
-        // Returning None here would lose that fence and let old roots be reparsed
-        // under their previous namespace after a publication raced this lookup.
-        self.loaded_plugins_cache
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entries
-            .iter()
-            .find(|cached| cached.key == key
-                && cached.retry_after.is_none_or(|deadline| Instant::now() < deadline))
-            .map(|cached| cached.plugin_skill_snapshots.clone())
-    }
-
     #[instrument(
         target = "codex_core_plugins::manager",
         name = "plugins_for_config",
@@ -140,15 +115,11 @@ impl PluginsManager {
         }
         drop(_read_leases);
         let cache_generation = self.loaded_plugins_cache_generation();
-        let plugin_skill_snapshots = PluginSkillSnapshots::for_plugin_load();
         let plugins = load_plugins_from_layer_stack(
             &config.config_layer_stack,
             self.remote_installed_plugin_configs().await,
             &self.store,
-            Some(&plugin_skill_snapshots),
-            self.restriction_product,
             remote_global_catalog_active,
-            self.configured_remote_skills_only,
         )
         .await;
         let loaded = match plugins {
@@ -163,7 +134,6 @@ impl PluginsManager {
             cache_key,
             plugins,
             (resolved_auth_mode, outcome.clone()),
-            plugin_skill_snapshots,
             loaded.retryable_failure,
         );
         outcome
@@ -178,23 +148,11 @@ impl PluginsManager {
         &self,
         config_layer_stack: &ConfigLayerStack,
     ) -> PluginLoadOutcome {
-        self.plugins_for_layer_stack_with_skill_snapshots(config_layer_stack, None)
-            .await
-    }
-
-    async fn plugins_for_layer_stack_with_skill_snapshots(
-        &self,
-        config_layer_stack: &ConfigLayerStack,
-        plugin_skill_snapshots: Option<&PluginSkillSnapshots>,
-    ) -> PluginLoadOutcome {
         let plugins = load_plugins_from_layer_stack(
             config_layer_stack,
             self.remote_installed_plugin_configs().await,
             &self.store,
-            plugin_skill_snapshots,
-            self.restriction_product,
             self.remote_global_catalog_active(),
-            self.configured_remote_skills_only,
         )
         .await;
         match plugins {
@@ -217,95 +175,6 @@ impl PluginsManager {
         .await
     }
 
-    /// Resolve plugin skill roots for a config layer stack without touching the plugins cache.
-    pub async fn effective_skill_roots_for_layer_stack(
-        &self,
-        config_layer_stack: &ConfigLayerStack,
-    ) -> Vec<PluginSkillRoot> {
-        let loaded = load_plugin_skill_roots_from_layer_stack(
-            config_layer_stack,
-            self.remote_installed_plugin_configs().await,
-            &self.store,
-            /*plugin_skill_snapshots*/ None,
-            self.restriction_product,
-            self.remote_global_catalog_active(),
-            self.configured_remote_skills_only,
-        ).await;
-        match loaded {
-            Ok(loaded) => self.resolve_loaded_plugins_for_auth(loaded.plugins).effective_plugin_skill_roots(),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    /// Reuse discovery only within the caller's observed skills generation.
-    /// Keep per-cwd roots separate from the main config's capability cache.
-    pub async fn effective_skill_roots_with_snapshots_for_layer_stack(
-        &self,
-        config_layer_stack: &ConfigLayerStack,
-        snapshot_generation: Option<u64>,
-    ) -> (Vec<PluginSkillRoot>, Option<PluginSkillSnapshots>) {
-        let remote_global_catalog_active = self.remote_global_catalog_active();
-        let key = PluginLoadCacheKey {
-            config_layer_stack: ConfigLayerStackIdentity(Arc::new(config_layer_stack.clone())),
-            remote_global_catalog_active,
-        };
-        let _read_leases = self.invalidate_changed_plugin_roots(&key).await;
-        if let Some(cached) = self.cached_skill_roots(&key, snapshot_generation) {
-            return cached;
-        }
-        drop(_read_leases);
-        let load = self.plugin_load_for_key(&key);
-        let Ok(_key_permit) = load.acquire().await else {
-            return (Vec::new(), None);
-        };
-        let Ok(_permit) = self.loaded_plugins_load_semaphore.acquire().await else {
-            warn!(target: "codex_core_plugins::manager", "plugin load semaphore closed");
-            return (Vec::new(), None);
-        };
-        let _read_leases = self.invalidate_changed_plugin_roots(&key).await;
-        if let Some(cached) = self.cached_skill_roots(&key, snapshot_generation) {
-            return cached;
-        }
-        drop(_read_leases);
-        let generation = self.loaded_plugins_cache_generation();
-        let snapshots = PluginSkillSnapshots::for_plugin_load();
-        let loaded = match load_plugin_skill_roots_from_layer_stack(
-            config_layer_stack,
-            self.remote_installed_plugin_configs().await,
-            &self.store,
-            Some(&snapshots),
-            self.restriction_product,
-            remote_global_catalog_active,
-            self.configured_remote_skills_only,
-        ).await {
-            Ok(loaded) => loaded,
-            Err(_) => return (Vec::new(), Some(snapshots)),
-        };
-        let retryable = loaded.retryable_failure
-            || snapshots.had_retryable_read_failures()
-            || loaded.plugins.iter().any(|plugin| plugin.error.is_some());
-        let auth_mode = self.auth_mode();
-        let plugin_roots = loaded.plugins.iter().map(plugin_publication).collect();
-        let roots = resolve_loaded_plugins_for_auth_mode(loaded.plugins, auth_mode)
-            .effective_plugin_skill_roots();
-        if !retryable && let Some(snapshot_generation) = snapshot_generation {
-            let mut cache = self.loaded_plugins_cache.write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cache.generation == generation {
-                cache.skill_roots.retain(|entry| entry.key != key);
-                // A multi-cwd client must not grow discovery state indefinitely.
-                if cache.skill_roots.len() >= 16 {
-                    cache.skill_roots.remove(0);
-                }
-                cache.skill_roots.push(CachedPluginSkillRoots {
-                    key, auth_mode, snapshot_generation,
-                    roots: roots.clone(), plugin_roots, snapshots: snapshots.clone(),
-                });
-            }
-        }
-        (roots, Some(snapshots))
-    }
-
     async fn invalidate_changed_plugin_roots(
         &self,
         key: &PluginLoadCacheKey,
@@ -315,8 +184,6 @@ impl PluginsManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.entries.iter().filter(|entry| entry.key == *key)
                 .flat_map(|entry| entry.plugins.iter().map(plugin_publication))
-                .chain(cache.skill_roots.iter().filter(|entry| entry.key == *key)
-                    .flat_map(|entry| entry.plugin_roots.iter().cloned()))
                 .collect::<HashSet<_>>()
         };
         if plugin_roots.is_empty() {
@@ -351,28 +218,12 @@ impl PluginsManager {
             cache.generation = cache.generation.wrapping_add(1);
             cache.entries.retain(|entry| !entry.plugins.iter()
                 .any(|plugin| stale.contains(&plugin_publication(plugin))));
-            cache.skill_roots.retain(|entry| !entry.plugin_roots.iter()
-                .any(|publication| stale.contains(publication)));
             drop(cache);
             for (name, root, _) in &stale {
                 self.tool_suggest_metadata_cache.invalidate_local_publication(name, root.as_path());
             }
         }
         leases
-    }
-
-    fn cached_skill_roots(
-        &self,
-        key: &PluginLoadCacheKey,
-        snapshot_generation: Option<u64>,
-    ) -> Option<(Vec<PluginSkillRoot>, Option<PluginSkillSnapshots>)> {
-        let snapshot_generation = snapshot_generation?;
-        let auth_mode = self.auth_mode();
-        let cache = self.loaded_plugins_cache.read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.skill_roots.iter().find(|entry| entry.key == *key
-            && entry.snapshot_generation == snapshot_generation && entry.auth_mode == auth_mode)
-            .map(|entry| (entry.roots.clone(), Some(entry.snapshots.clone())))
     }
 
     fn cached_plugin_outcome(&self, key: &PluginLoadCacheKey) -> Option<PluginLoadOutcome> {
@@ -429,7 +280,6 @@ impl PluginsManager {
         key: PluginLoadCacheKey,
         plugins: Vec<LoadedPlugin>,
         (resolved_auth_mode, resolved_outcome): (Option<AuthMode>, PluginLoadOutcome),
-        plugin_skill_snapshots: PluginSkillSnapshots,
         retryable_failure: bool,
     ) {
         let mut cache = match self.loaded_plugins_cache.write() {
@@ -437,7 +287,7 @@ impl PluginsManager {
             Err(err) => err.into_inner(),
         };
         if cache.generation == generation {
-            let retry_after = (retryable_failure || plugin_skill_snapshots.had_retryable_read_failures()
+            let retry_after = (retryable_failure
                 || plugins.iter().any(|plugin| plugin.error.is_some()))
             .then(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
             cache.entries.retain(|cached| cached.key != key);
@@ -449,7 +299,6 @@ impl PluginsManager {
                 plugins,
                 resolved_auth_mode,
                 resolved_outcome,
-                plugin_skill_snapshots,
                 retry_after,
             });
         }

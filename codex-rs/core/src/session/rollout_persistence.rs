@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) mod checkpoint_coverage;
+
 impl Session {
     /// Flush rollout writes and return the final durability-barrier result.
     #[instrument(target = "codex_core::session", name = "session.flush_rollout", level = "trace", skip_all)]
@@ -48,7 +50,6 @@ impl Session {
     }
 
     pub(super) async fn persist_startup_diagnostics(&self) -> std::io::Result<()> {
-        let live_thread = self.live_thread();
         let _writer = self.startup_diagnostics_writer.acquire().await.map_err(std::io::Error::other)?;
         let progress_slot = || self.persisted_startup_diagnostics.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -73,7 +74,7 @@ impl Session {
             .map(serde_json::to_value)
             .collect::<Result<Vec<_>, _>>()
             .map_err(std::io::Error::other)?;
-        live_thread.append_items_ordered(&[RolloutItem::SessionDiagnostics(
+        self.persist_rollout_items_ordered(&[RolloutItem::SessionDiagnostics(
             codex_protocol::protocol::SessionDiagnosticsItem {
                 schema_version: 1,
                 thread_id: self.thread_id,
@@ -82,7 +83,7 @@ impl Session {
                 observations,
                 runtime_journal,
             },
-        )]).await.map_err(std::io::Error::other)?;
+        )]).await?;
         let mut progress = progress_slot();
         progress.0 += count;
         progress.1 |= journal_linked;
@@ -217,14 +218,10 @@ impl Session {
         &self,
         items: &[RolloutItem],
     ) -> std::io::Result<std::io::Result<()>> {
-        let live_thread = self.live_thread();
-        live_thread
-            .append_items_ordered(items)
-            .await
-            .map_err(std::io::Error::other)?;
+        self.persist_rollout_items_ordered(items).await?;
         // Settings persistence may hold the session-state lock. Flush this
         // event's writer directly; the terminal barrier syncs tool artifacts.
-        live_thread
+        self.live_thread()
             .flush_with_metadata_result()
             .await
             .map(|metadata_result| metadata_result.map_err(std::io::Error::other))
@@ -237,12 +234,8 @@ impl Session {
         &self,
         items: &[RolloutItem],
     ) -> std::io::Result<()> {
-        let live_thread = self.live_thread();
-        live_thread
-            .append_items_ordered(items)
-            .await
-            .map_err(std::io::Error::other)?;
-        live_thread
+        self.persist_rollout_items_ordered(items).await?;
+        self.live_thread()
             .flush_durable()
             .await
             .map_err(std::io::Error::other)?;
@@ -298,6 +291,13 @@ impl Session {
                 // Register synchronously before the model client can dispatch or drop
                 // its receipt. Only the publication gate authorizes the prepared
                 // body; shutdown waits for these owners before retiring the writer.
+                if let RetainedRequestEvidence::Full(body) = &capture
+                    && let Some((slot, _)) = &body.dispatch_witness
+                    && let Some(snapshot) = &body.replay_snapshot
+                    && let Some(election) = checkpoint_coverage::election(session, &snapshot.canonical_history)
+                {
+                    let _ = slot.set(election);
+                }
                 let owner = Arc::clone(session);
                 let task = session.request_capture_tasks.spawn(async move {
                     owner.retain_context_replay_capture(capture).await
@@ -350,6 +350,8 @@ impl Session {
             RetainedRequestEvidence::Full(capture) => *capture,
         };
         let publication_gate = capture.publication_gate.take();
+        let witness = capture.dispatch_witness.take();
+        let checkpoint = checkpoint_coverage::pending(self);
         let prepared = capture.replay_snapshot.is_some();
         let stage = if capture.dispatch_overlapped {
             "retained_concurrently_with_transport; joined before the attempt's first response event; dispatch/acceptance require attempt timing"
@@ -361,8 +363,17 @@ impl Session {
             None => self.clone_history().await.sampling_replay_snapshot(),
         };
         let thread_id = self.thread_id.to_string();
-        let item = tokio::task::spawn_blocking(move || -> Result<RolloutItem, serde_json::Error> {
+        let observe_checkpoint = witness.is_some();
+        let mut item = tokio::task::spawn_blocking(move || -> Result<RolloutItem, serde_json::Error> {
             let logical = serde_json::to_string(&capture.logical_request)?;
+            let checkpoint = if observe_checkpoint && prepared && capture.identity.has_sampling_boundary {
+                let input = &capture.logical_request.input;
+                checkpoint_coverage::measure(&snapshot.canonical_history, &snapshot.tool_history_state,
+                    checkpoint.as_deref(), input.iter().cloned().collect(),
+                    input.history_sources().enumerate().map(|(i, source)| (input.history_wire_index(i), source)))
+            } else {
+                None
+            };
             drop(capture.logical_request);
             let transport = serde_json::to_string(&capture.transport_request)?;
             let digest = |text: &str| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()));
@@ -382,6 +393,9 @@ impl Session {
                     "transport_request_sha256":wire_sha,
                     "stage":stage
             });
+            if let Some(coverage) = checkpoint {
+                retained["checkpoint_coverage_v1"] = coverage;
+            }
             // Move the complete fields into the envelope rather than
             // reserializing an already built Value through json!.
             retained["native_snapshot"] = serde_json::to_value(snapshot)?;
@@ -403,6 +417,26 @@ impl Session {
             publication_gate.await.map_err(|_| {
                 CodexErr::Fatal("context replay capture publication was not authorized".into())
             })?;
+        }
+        if let Some((_, finished)) = witness
+            && let RolloutItem::ContextReplay { capture, .. } = &mut item
+            && let Some(coverage) = Arc::make_mut(capture).get_mut("checkpoint_coverage_v1")
+        {
+            // Never hold up dispatch for this observation. A prepared-only
+            // attempt does not consume the checkpoint, even when retried.
+            if let Ok((bytes, first)) = finished.await {
+                let digest = crate::tool_history::sha256(&bytes);
+                let data = Arc::make_mut(capture);
+                let matches = data["transport_request_sha256"] == digest
+                    && data["transport_request_json"].as_str().is_some_and(|text| text.as_bytes() == bytes.as_ref());
+                let coverage = &mut data["checkpoint_coverage_v1"];
+                coverage["dispatch"] = serde_json::json!({
+                    "wire_sha256":digest, "wire_bytes":bytes.len(), "matches_capture":matches,
+                    "first_evidenced_send":first,
+                });
+            } else {
+                coverage["dispatch"] = serde_json::Value::Null;
+            }
         }
         self.persist_rollout_items_ordered(&[item]).await
             .map_err(|error| CodexErr::Fatal(format!("context replay capture persistence failed: {error}")))?;

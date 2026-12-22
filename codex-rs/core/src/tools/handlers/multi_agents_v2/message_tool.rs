@@ -15,7 +15,6 @@ use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::AttemptState;
 use codex_protocol::error::CodexErr;
 use codex_protocol::tool_failure::ToolEffectsState;
-use codex_protocol::tool_failure::ToolExecutionState;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ToolSpec;
@@ -112,26 +111,26 @@ impl SendMessageHandler {
                 invocation,
                 MessageDeliveryMode::QueueOnly,
                 target,
-                args.message,
+                message_content(args.message)?,
                 args.message_id,
                 args.progress,
                 /*fanout_index*/ None,
             )
             .await
-            .map(boxed_tool_output)
+            .map(single_message_output)
             .map_err(|failure| failure.error),
             (None, Some(targets)) if !targets.is_empty() => {
                 let message = message_content(args.message)?;
                 // Each recipient uses the same resolution, session boundary, and queue-only
                 // delivery as a single-recipient call. A failure must not hide other outcomes.
-                let outcomes = futures::future::join_all(targets.into_iter().enumerate().map(
+                let deliveries = futures::future::join_all(targets.into_iter().enumerate().map(
                     |(index, target)| {
                         let recipient_invocation = invocation.clone();
                         let message = message.clone();
                         let message_id = args.message_id.clone();
                         let progress = args.progress.clone();
                         async move {
-                            match handle_message_string_tool(
+                            let delivery = handle_message_string_tool(
                                 recipient_invocation,
                                 MessageDeliveryMode::QueueOnly,
                                 target.clone(),
@@ -140,54 +139,13 @@ impl SendMessageHandler {
                                 progress,
                                 Some(index),
                             )
-                            .await
-                            {
-                                Ok(output) => serde_json::json!({"target": target, "status": "queued", "acknowledgment": serde_json::from_str::<serde_json::Value>(&output.into_text()).ok()}),
-                                Err(failure) => serde_json::json!({
-                                    "target": target, "status": "failed", "error": failure.error.to_string(),
-                                    "admission": if failure.admission_uncertain { "uncertain" } else { "not_admitted" },
-                                    "tool_failure": failure.error.failure(),
-                                }),
-                            }
+                            .await;
+                            (target, delivery)
                         }
                     },
                 ))
                 .await;
-                let success = outcomes.iter().all(|outcome| outcome["status"] == "queued");
-                let accepted = outcomes.iter().filter(|row| row["status"] == "queued")
-                    .map(|row| row["target"].clone()).collect::<Vec<_>>();
-                let failed = outcomes.iter().filter(|row| row["status"] == "failed")
-                    .map(|row| row["target"].clone()).collect::<Vec<_>>();
-                let uncertain = outcomes.iter().filter(|row| row["admission"] == "uncertain")
-                    .map(|row| row["target"].clone()).collect::<Vec<_>>();
-                let effects_unknown = outcomes.iter().any(|row| row["status"] == "failed"
-                    && row["tool_failure"]["effects"] != "none");
-                let mut value = serde_json::json!({
-                    "status": if success { "success" } else if accepted.is_empty() { "failed" } else { "partial_success" },
-                    "accepted_targets": accepted, "failed_targets": failed,
-                    "uncertain_targets": uncertain, "recipients": outcomes,
-                    "retry": "Do not resend accepted recipients. Recover uncertain admissions through their original owner; retry only otherwise authorized, confirmed no-effect refusals.",
-                });
-                if !success {
-                    let mut failure = ToolFailure::new(ToolFailureCode::Failed,
-                        "One or more recipients were not acknowledged; inspect per-recipient admissions.");
-                    failure.execution_state = ToolExecutionState::Completed;
-                    failure.effects = if effects_unknown {
-                        ToolEffectsState::Unknown
-                    } else if !accepted.is_empty() {
-                        ToolEffectsState::Reported
-                    } else {
-                        ToolEffectsState::None
-                    };
-                    failure.details = Some(serde_json::json!({
-                        "accepted_targets": accepted, "failed_targets": failed,
-                        "uncertain_targets": uncertain, "per_recipient_outcomes": "/recipients",
-                    }));
-                    value["tool_failure"] = serde_json::json!(failure);
-                }
-                Ok(boxed_tool_output(codex_tools::JsonToolOutput::with_success(
-                    value, Some(success),
-                ).with_code_mode_failure_as_data()))
+                Ok(batch_message_output(deliveries))
             }
             _ => Err(FunctionCallError::RespondToModel(
                 "Provide exactly one of `target` (or its alias `task_name`) or a non-empty `targets` list."
@@ -236,13 +194,13 @@ impl FollowupTaskHandler {
                 attempt_id: args.attempt_id,
             }),
             args.target,
-            args.message,
+            message_content(args.message)?,
             /*message_id*/ None,
             /*progress*/ None,
             /*fanout_index*/ None,
         )
         .await
-        .map(boxed_tool_output)
+        .map(single_message_output)
         .map_err(|failure| failure.error)
     }
 }
@@ -304,20 +262,113 @@ fn message_refusal(code: ToolFailureCode, message: impl Into<String>) -> Functio
     FunctionCallError::structured(ToolFailure::handler_refusal(code, message, "agent_message"))
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FailedAdmission {
+    NotAdmitted,
+    Uncertain,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RecipientStatus {
+    Queued,
+    Failed,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BatchStatus {
+    Success,
+    PartialSuccess,
+    Failed,
+}
+
 // A routing/rehydration failure can leave runtime effects unknown without
 // uncertainty about the caller's envelope: it never reached mailbox admission.
 struct MessageDeliveryFailure {
     error: FunctionCallError,
-    admission_uncertain: bool,
+    admission: FailedAdmission,
 }
 
 impl From<FunctionCallError> for MessageDeliveryFailure {
     fn from(error: FunctionCallError) -> Self {
         Self {
             error,
-            admission_uncertain: false,
+            admission: FailedAdmission::NotAdmitted,
         }
     }
+}
+
+fn single_message_output(value: JsonValue) -> Box<dyn ToolOutput> {
+    boxed_tool_output(FunctionToolOutput::from_text(value.to_string(), Some(true)))
+}
+
+fn batch_message_output(
+    deliveries: Vec<(String, Result<JsonValue, MessageDeliveryFailure>)>,
+) -> Box<dyn ToolOutput> {
+    let mut accepted = Vec::new();
+    let mut failed = Vec::new();
+    let mut uncertain = Vec::new();
+    let mut effects_unknown = false;
+    let mut outcomes = Vec::with_capacity(deliveries.len());
+    for (target, delivery) in deliveries {
+        match delivery {
+            Ok(acknowledgment) => {
+                outcomes.push(serde_json::json!({
+                    "target": target, "status": RecipientStatus::Queued, "acknowledgment": acknowledgment,
+                }));
+                accepted.push(target);
+            }
+            Err(MessageDeliveryFailure { error, admission }) => {
+                let failure = error.failure();
+                effects_unknown |= failure.effects != ToolEffectsState::None;
+                if admission == FailedAdmission::Uncertain {
+                    uncertain.push(target.clone());
+                }
+                outcomes.push(serde_json::json!({
+                    "target": target, "status": RecipientStatus::Failed, "error": error.to_string(),
+                    "admission": admission, "tool_failure": failure,
+                }));
+                failed.push(target);
+            }
+        }
+    }
+    let status = if failed.is_empty() {
+        BatchStatus::Success
+    } else if accepted.is_empty() {
+        BatchStatus::Failed
+    } else {
+        BatchStatus::PartialSuccess
+    };
+    let mut value = serde_json::json!({
+        "status": status,
+        "accepted_targets": accepted, "failed_targets": failed,
+        "uncertain_targets": uncertain, "recipients": outcomes,
+        "retry": "Do not resend accepted recipients. Recover uncertain admissions through their original owner; retry only otherwise authorized, confirmed no-effect refusals.",
+    });
+    let success = matches!(status, BatchStatus::Success);
+    if !success {
+        let mut failure = ToolFailure::new(
+            ToolFailureCode::Failed,
+            "One or more recipients were not acknowledged; inspect per-recipient admissions.",
+        ).with_completed_execution();
+        failure.effects = if effects_unknown {
+            ToolEffectsState::Unknown
+        } else if !accepted.is_empty() {
+            ToolEffectsState::Reported
+        } else {
+            ToolEffectsState::None
+        };
+        failure.details = Some(serde_json::json!({
+            "accepted_targets": accepted, "failed_targets": failed,
+            "uncertain_targets": uncertain, "per_recipient_outcomes": "/recipients",
+        }));
+        value["tool_failure"] = serde_json::json!(failure);
+    }
+    boxed_tool_output(codex_tools::JsonToolOutput::with_success(
+        value, Some(success),
+    ).with_code_mode_failure_as_data())
 }
 
 /// Handles the shared MultiAgentV2 message flow for both `send_message` and `followup_task`.
@@ -329,8 +380,7 @@ async fn handle_message_string_tool(
     message_id: Option<String>,
     progress: Option<codex_protocol::protocol::AgentProgressSnapshot>,
     fanout_index: Option<usize>,
-) -> Result<FunctionToolOutput, MessageDeliveryFailure> {
-    let message = message_content(message)?;
+) -> Result<JsonValue, MessageDeliveryFailure> {
     if message_id.as_ref().is_some_and(|id| id.trim().is_empty() || id.len() > 256) {
         return Err(message_refusal(
             ToolFailureCode::InvalidInput,
@@ -509,8 +559,12 @@ async fn handle_message_string_tool(
                 if invalid && mode == MessageDeliveryMode::QueueOnly {
                     return Err(message_refusal(ToolFailureCode::InvalidInput, error.to_string()).into());
                 }
-                if !not_admitted || coverage.is_none() {
-                    return Err(MessageDeliveryFailure { error, admission_uncertain: true });
+                if !not_admitted {
+                    return Err(MessageDeliveryFailure { error, admission: FailedAdmission::Uncertain });
+                }
+                if coverage.is_none() {
+                    // Routing failed before admission; retain any uncertainty about runtime effects.
+                    return Err(error.into());
                 }
                 Some((ToolFailureCode::Failed, error.to_string()))
             }
@@ -554,6 +608,10 @@ async fn handle_message_string_tool(
     });
     if let Some(coverage_id) = coverage_id {
         output["coverage_id"] = serde_json::Value::String(coverage_id);
+        output["coverage"] = serde_json::json!({
+            "kind":"delegation_inventory",
+            "settlement":"Native follow-up; not an update_plan.resolve ID. Review the exact attempt and any pending gates."
+        });
     }
-    Ok(FunctionToolOutput::from_text(output.to_string(), Some(true)))
+    Ok(output)
 }

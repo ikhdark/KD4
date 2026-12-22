@@ -1,5 +1,6 @@
 use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
+use codex_mcp::McpConnectionManager;
 use codex_tools::builtin_specs::create_list_mcp_resources_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
@@ -10,6 +11,7 @@ use serde::Deserialize;
 
 use super::list_mcp_resource_templates::list_resource_templates;
 use super::ListResourcesArgs;
+use super::McpResourcePreviewPlan;
 use super::RESOURCES;
 use super::execute_resource_call;
 use super::list_mcp_server_page;
@@ -79,29 +81,23 @@ impl ListMcpResourcesHandler {
                 "stop_after_uri_prefix cannot be combined with page_only".to_string(),
             )));
         }
-        if kind == ResourceListKind::Templates {
-            return list_resource_templates(invocation, args, arguments).await;
-        }
-
         let ToolInvocation {
             session,
             step_context,
             cancellation_token,
             call_id,
+            tool_name,
             ..
         } = invocation;
         let turn = std::sync::Arc::clone(&step_context.turn);
         let manager = step_context.mcp.manager();
 
-        let ListResourcesArgs {
-            server,
-            cursor,
-            page_only,
-        } = args;
-
         let invocation = McpInvocation {
-            server: server.clone().unwrap_or_else(|| "codex".to_string()),
-            tool: Self::TOOL_NAME.to_string(),
+            server: args.server.clone().unwrap_or_else(|| "codex".to_string()),
+            tool: match kind {
+                ResourceListKind::Resources => Self::TOOL_NAME.to_string(),
+                ResourceListKind::Templates => tool_name.name,
+            },
             arguments,
         };
 
@@ -113,49 +109,65 @@ impl ListMcpResourcesHandler {
             invocation,
             cancellation_token,
             async {
-                let (payload, canonical) = if let Some(server_name) = server {
-                    let result = list_mcp_server_page(
-                        cursor,
-                        page_only,
-                        || async {
-                            let collection = if let Some(prefix) = stop_after_uri_prefix.as_deref() {
-                                manager
-                                    .list_resources_through_uri_prefix(&server_name, prefix)
-                                    .await
-                            } else {
-                                manager
-                                    .list_all_resources(|candidate| candidate == server_name)
-                                    .await
-                            };
-                            take_server_result(
-                                collection,
-                                &server_name,
-                                "resources/list",
-                            )
-                        },
-                        |params| async {
-                            manager
-                                .list_resources(&server_name, params)
-                                .await
-                                .map_err(|err| {
-                                    FunctionCallError::RespondToModel(format!(
-                                        "resources/list failed: {err:#}"
-                                    ))
-                                })
-                        },
-                    )
-                    .await?;
-                    RESOURCES.single(&server_name, &result)?
-                } else {
-                    let collection = manager
-                        .list_all_resources(|_| true)
-                        .await;
-                    RESOURCES.all(&collection)?
+                let (payload, canonical) = match kind {
+                    ResourceListKind::Resources => list_resources(manager, args, stop_after_uri_prefix).await?,
+                    ResourceListKind::Templates => list_resource_templates(manager, args).await?,
                 };
                 serialize_function_output(payload, canonical, truncation_policy)
             },
         )
         .await
+    }
+}
+
+async fn list_resources(
+    manager: &McpConnectionManager,
+    args: ListResourcesArgs,
+    stop_after_uri_prefix: Option<String>,
+) -> Result<(McpResourcePreviewPlan, serde_json::Value), FunctionCallError> {
+    let ListResourcesArgs {
+        server,
+        cursor,
+        page_only,
+    } = args;
+    if let Some(server_name) = server {
+        let result = list_mcp_server_page(
+            cursor,
+            page_only,
+            || async {
+                let collection = if let Some(prefix) = stop_after_uri_prefix.as_deref() {
+                    manager
+                        .list_resources_through_uri_prefix(&server_name, prefix)
+                        .await
+                } else {
+                    manager
+                        .list_all_resources(|candidate| candidate == server_name)
+                        .await
+                };
+                take_server_result(
+                    collection,
+                    &server_name,
+                    "resources/list",
+                )
+            },
+            |params| async {
+                manager
+                    .list_resources(&server_name, params)
+                    .await
+                    .map_err(|err| {
+                        FunctionCallError::RespondToModel(format!(
+                            "resources/list failed: {err:#}"
+                        ))
+                    })
+            },
+        )
+        .await?;
+        RESOURCES.single(&server_name, &result)
+    } else {
+        let collection = manager
+            .list_all_resources(|_| true)
+            .await;
+        RESOURCES.all(&collection)
     }
 }
 

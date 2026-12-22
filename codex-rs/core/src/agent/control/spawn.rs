@@ -5,6 +5,7 @@ use crate::context::ContextualUserFragment;
 use crate::context::TaskCapsuleFragment;
 use codex_agent_task_store::AgentTaskBindingDraft;
 use codex_extension_api::ExtensionDataInit;
+use codex_turn_timing::CausalAgentKind;
 
 const AGENT_NAMES: &str = include_str!("../agent_names.txt");
 
@@ -177,10 +178,36 @@ struct PendingSpawnCleanupJob {
     _permit: tokio::sync::SemaphorePermit<'static>,
 }
 
+// Only a confirmed refusal of the initial UserInput can release parent
+// coverage for a bound worker. The same Fatal error variant can represent
+// either a pre-submit failure or a lost rollback result.
+pub(crate) enum TypedSpawnFailure {
+    NotSubmitted(CodexErr),
+    Unconfirmed(CodexErr),
+}
+
+impl From<CodexErr> for TypedSpawnFailure {
+    fn from(error: CodexErr) -> Self {
+        Self::Unconfirmed(error)
+    }
+}
+
+impl TypedSpawnFailure {
+    pub(crate) fn may_have_started(&self) -> bool {
+        matches!(self, Self::Unconfirmed(_))
+    }
+
+    pub(crate) fn into_error(self) -> CodexErr {
+        match self {
+            Self::NotSubmitted(error) | Self::Unconfirmed(error) => error,
+        }
+    }
+}
+
 enum PendingSpawnCleanupAction {
     Rollback {
         error: Box<CodexErr>,
-        result: Option<tokio::sync::oneshot::Sender<CodexErr>>,
+        result: Option<tokio::sync::oneshot::Sender<TypedSpawnFailure>>,
     },
     ConfirmDetach,
 }
@@ -220,16 +247,16 @@ impl PendingSpawnCleanupCustody {
             };
             job.rollback_pending = false;
             drop(rollback);
-            let error = match cleanup {
-                Ok(()) => *error,
-                Err(cleanup) => CodexErr::Fatal(format!(
+            let failure = match cleanup {
+                Ok(()) => TypedSpawnFailure::NotSubmitted(*error),
+                Err(cleanup) => TypedSpawnFailure::Unconfirmed(CodexErr::Fatal(format!(
                     "initial submission to spawned agent {} failed ({error}); cleanup was incomplete: {cleanup}",
                     job.child_thread_id,
-                )),
+                ))),
             };
             if let Some(result) = result {
-                let _ = result.send(error);
-            } else if !matches!(error, CodexErr::TurnAborted) {
+                let _ = result.send(failure);
+            } else if let TypedSpawnFailure::Unconfirmed(error) = failure {
                 warn!(child_thread_id = %job.child_thread_id, %error, "cancelled agent spawn cleanup was incomplete");
             }
         }
@@ -283,17 +310,17 @@ impl PendingSpawnCleanup {
         }
     }
 
-    async fn rollback(mut self, error: CodexErr) -> CodexErr {
+    async fn rollback(mut self, error: CodexErr) -> TypedSpawnFailure {
         let (result, completion) = tokio::sync::oneshot::channel();
         self.dispatch(PendingSpawnCleanupAction::Rollback {
             error: Box::new(error),
             result: Some(result),
         });
         completion.await.unwrap_or_else(|error| {
-            CodexErr::Fatal(format!(
+            TypedSpawnFailure::Unconfirmed(CodexErr::Fatal(format!(
                 "spawn rollback for {} did not report its result: {error}",
                 self.child_thread_id,
-            ))
+            )))
         })
     }
 
@@ -433,7 +460,7 @@ impl AgentControl {
         binding: AgentTaskBindingDraft,
         options: SpawnAgentOptions,
         prepared: ConsumedTypedSpawn,
-    ) -> CodexResult<LiveAgent> {
+    ) -> Result<LiveAgent, TypedSpawnFailure> {
         Box::pin(self.launch_typed_spawn(config, payload, binding, options, prepared)).await
     }
 
@@ -444,7 +471,7 @@ impl AgentControl {
         mut binding: AgentTaskBindingDraft,
         mut options: SpawnAgentOptions,
         ConsumedTypedSpawn(consumed): ConsumedTypedSpawn,
-    ) -> CodexResult<LiveAgent> {
+    ) -> Result<LiveAgent, TypedSpawnFailure> {
         let state = self.upgrade()?;
         let parent = consumed.session_source.parent_thread_id().ok_or_else(|| {
             CodexErr::InvalidRequest("task capsule launch requires a parent thread".into())
@@ -485,7 +512,7 @@ impl AgentControl {
                 "typed task binding path {} does not match spawned agent path {}",
                 binding.agent_path,
                 path.as_deref().unwrap_or("<missing>")
-            )));
+            )).into());
         }
 
         let graph = Self::require_agent_graph(&state)?;
@@ -493,11 +520,9 @@ impl AgentControl {
         let inheritance = SpawnAgentThreadInheritance {
             environments: match &options.captured_environments {
                 Some(captured) => Some(captured.clone()),
-                None => self.inherited_environments_for_source(&state, Some(&session_source)).await,
+                None => self.inherited_environments_for_parent(&state, parent).await,
             },
-            exec_policy: self
-                .inherited_exec_policy_for_source(&state, Some(&session_source), &config)
-                .await,
+            exec_policy: self.inherited_exec_policy_for_parent(&state, parent, &config).await,
         };
 
         // The admitted capsule starts with no conversation history. Parent
@@ -565,9 +590,12 @@ impl AgentControl {
                 ))).await),
             }
         }
-        let snapshot = crate::thread_manager::capture_inherited_user_instructions(
+        let snapshot = match crate::thread_manager::capture_inherited_user_instructions(
             parent, new_thread.thread.codex.session.user_instructions().await,
-        )?;
+        ) {
+            Ok(snapshot) => snapshot,
+            Err(error) => return Err(pending_cleanup.rollback(error).await),
+        };
         match graph.retain_thread_spawn_instruction_snapshot(parent, new_thread.thread_id, &snapshot).await {
             Ok(true) => {}
             result => return Err(pending_cleanup.rollback(CodexErr::Fatal(format!(
@@ -613,10 +641,10 @@ impl AgentControl {
                 // The old generation may have been replaced under the same
                 // ID. Do not run ID-keyed rollback against the replacement.
                 pending_cleanup.dispatch(PendingSpawnCleanupAction::ConfirmDetach);
-                return Err(CodexErr::InvalidRequest(format!(
+                return Err(TypedSpawnFailure::NotSubmitted(CodexErr::InvalidRequest(format!(
                     "agent {} stopped before spawn publication",
                     new_thread.thread_id
-                )));
+                ))));
             }
         };
 
@@ -624,13 +652,20 @@ impl AgentControl {
             text: TaskCapsuleFragment::new(payload).render(),
             text_elements: Vec::new(),
         }];
+        // Initial UserInput has no mailbox ACK. An error here precedes
+        // handoff, so only a confirmed rollback can report NotSubmitted.
         let initial_submission_result = new_thread.thread
             .submit_with_preacquired_execution_guard(input.into(), execution_guard).await;
         if let Err(error) = initial_submission_result {
             return Err(pending_cleanup.rollback(error).await);
         }
         if let Some((turn, execution, at)) = &causal_spawn {
-            turn.record_causal_agent("spawn", &new_thread.thread_id.to_string(), execution, *at);
+            turn.record_causal_agent(
+                CausalAgentKind::Spawn.as_str(),
+                &new_thread.thread_id.to_string(),
+                execution,
+                *at,
+            );
         }
         // Notify only after the initial work is queued and the child becomes path-addressable.
         state

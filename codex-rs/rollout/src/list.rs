@@ -401,19 +401,19 @@ impl ThreadRolloutInventory {
                         ));
                     }
                     let kind = entry.file_type().await?;
+                    // Preserve physical siblings for absence decisions. A plain
+                    // file with a different header must not hide a compressed
+                    // history, nor may a directory silently mask either file.
+                    let name = entry.file_name();
+                    if let Some(id) = name.to_str()
+                        .and_then(compression::parse_rollout_file_name)
+                        .and_then(rollout_filename_uuid)
+                        .and_then(|uuid| requested.get(&uuid).copied())
+                    {
+                        inventory.paths.entry(id).or_default().push(entry.path());
+                    }
                     if kind.is_dir() {
                         stack.push(entry.path());
-                        continue;
-                    }
-                    if !kind.is_file() { continue; }
-                    let Some(file) = compression::RolloutFile::from_path_async(entry.path()).await
-                    else {
-                        continue;
-                    };
-                    let id = rollout_filename_uuid(file.plain_file_name())
-                        .and_then(|uuid| requested.get(&uuid).copied());
-                    if let Some(id) = id {
-                        inventory.paths.entry(id).or_default().push(file.into_path());
                     }
                 }
             }
@@ -441,7 +441,35 @@ impl ThreadRolloutInventory {
     pub async fn take_paths(&mut self, thread_id: ThreadId) -> io::Result<Vec<PathBuf>> {
         let mut paths = Vec::new();
         for path in self.paths.remove(&thread_id).unwrap_or_default() {
-            if read_session_meta_line(&path).await?.meta.id == thread_id {
+            let plain = compression::plain_rollout_path(&path);
+            // Compression or materialization can retire the enumerated spelling
+            // before we take physical locks. Require a surviving ordinary file
+            // and the same owner; disappearance alone never proves absence.
+            match tokio::fs::symlink_metadata(&path).await {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => return Err(io::Error::other("non-regular rollout candidate; absence uncertain")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let current = compression::try_existing_rollout_path(&plain)
+                        .await?
+                        .ok_or(error)?;
+                    if !tokio::fs::symlink_metadata(&current).await?.is_file()
+                        || read_session_meta_line(&current).await?.meta.id != thread_id
+                    {
+                        return Err(io::Error::other("rollout ownership changed during inventory"));
+                    }
+                    paths.push(current);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+            if path != plain && tokio::fs::try_exists(&plain).await? {
+                // As in normal discovery, the plain copy wins. If its header
+                // disagrees we cannot establish who owns the hidden sibling.
+                if read_session_meta_line(&plain).await?.meta.id != thread_id {
+                    return Err(io::Error::other("ambiguous rollout sibling ownership"));
+                }
+                paths.push(plain);
+            } else if read_session_meta_line(&path).await?.meta.id == thread_id {
                 paths.push(path);
             }
         }

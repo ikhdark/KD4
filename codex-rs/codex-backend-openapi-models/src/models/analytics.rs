@@ -101,19 +101,6 @@ pub struct DailyProductSurfaceUsageResponse {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct DailySkillUsageMetricsResponse {
-    pub data: Vec<DailySkillUsageOverview>,
-    pub data_freshness_ts: Option<String>,
-    pub group_by: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct DailySkillUsageOverview {
-    pub date: String,
-    pub skill_usage_overviews: Vec<SkillUsageOverview>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DailyWorkspaceUsageCount {
     pub date: String,
     pub totals: WorkspaceUsageCount,
@@ -196,14 +183,6 @@ pub struct ProductSurfacePremiumUsageValues {
     pub text_output_tokens_by_surface: std::collections::BTreeMap<String, i64>,
     pub text_total_tokens_by_surface: std::collections::BTreeMap<String, i64>,
     pub total_tokens_by_surface: Option<std::collections::BTreeMap<String, i64>>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct SkillUsageOverview {
-    pub skill_name: String,
-    pub display_name: String,
-    pub skill_ids: Vec<String>,
-    pub invocation_counts: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

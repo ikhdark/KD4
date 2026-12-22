@@ -19,81 +19,63 @@ fn recover_response_items(input: Vec<TurnInput>) -> Vec<ResponseItem> {
     }).collect()
 }
 
+#[derive(Clone, Copy)]
+enum Injection {
+    Steering,
+    Internal,
+}
+
 impl Session {
     /// Returns the input if there is no active turn to inject into.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
-    )]
     pub async fn inject_if_running(
         &self,
         input: Vec<ResponseItem>,
     ) -> Result<(), InjectResponseItemsError> {
-        let mut active = self.active_turn.lock().await;
-        match active.as_mut() {
-            // Terminalization has detached the worker and may already have drained its queue.
-            // Let the caller record late context in history instead of losing it on detach.
-            Some(active_turn) if active_turn.task.is_none() && active_turn.terminal.is_some() => {
-                Err(InjectResponseItemsError::NoActiveTurn(input))
-            }
-            Some(active_turn) => {
-                let mut pending_input = input.into_iter().map(TurnInput::ResponseItem).collect();
-                if let Err(error) = self.input_queue.extend_pending_input_for_active_turn_state(
-                    active_turn.turn_state.as_ref(), &mut pending_input,
-                ).await {
-                    return Err(InjectResponseItemsError::PendingInputLimitExceeded {
-                        input: recover_response_items(pending_input),
-                        max_items: error.max_items,
-                        max_bytes: error.max_bytes,
-                    });
-                }
-                Ok(())
-            }
-            None => Err(InjectResponseItemsError::NoActiveTurn(input)),
-        }
+        self.inject_active(input, Injection::Steering).await
     }
 
-    /// Injects model-visible context produced by the active runtime without
-    /// classifying it as user steering or waking owner-held tool execution.
+    // Internal context is model-visible without waking user-steering consumers.
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "active turn checks and turn state updates must remain atomic"
     )]
-    async fn inject_internal_if_running(
+    async fn inject_active(
         &self,
         input: Vec<ResponseItem>,
+        injection: Injection,
     ) -> Result<(), InjectResponseItemsError> {
-        let mut active = self.active_turn.lock().await;
-        match active.as_mut() {
-            // Terminalization has detached the worker and may already have drained its queue.
-            // Let the caller record late context in history instead of losing it on detach.
-            Some(active_turn) if active_turn.task.is_none() && active_turn.terminal.is_some() => {
-                Err(InjectResponseItemsError::NoActiveTurn(input))
+        let active = self.active_turn.lock().await;
+        // Terminalization has detached the worker and may already have drained
+        // its queue. Let the caller record late context in history instead.
+        let Some(turn) = active.as_ref().filter(|turn| {
+            turn.task.is_some() || turn.terminal.is_none()
+        }) else {
+            return Err(InjectResponseItemsError::NoActiveTurn(input));
+        };
+        let state = turn.turn_state.as_ref();
+        let mut pending = Vec::with_capacity(input.len());
+        let admission = match injection {
+            Injection::Steering => {
+                pending.extend(input.into_iter().map(TurnInput::ResponseItem));
+                self.input_queue.extend_pending_input_for_active_turn_state(state, &mut pending).await
             }
-            Some(active_turn) => {
-                let mut pending_input = input.into_iter().map(TurnInput::InternalResponseItem).collect();
-                if let Err(error) = self.input_queue.extend_pending_input_for_turn_state(
-                    active_turn.turn_state.as_ref(), &mut pending_input,
-                ).await {
-                    return Err(InjectResponseItemsError::PendingInputLimitExceeded {
-                        input: recover_response_items(pending_input),
-                        max_items: error.max_items,
-                        max_bytes: error.max_bytes,
-                    });
-                }
-                Ok(())
+            Injection::Internal => {
+                pending.extend(input.into_iter().map(TurnInput::InternalResponseItem));
+                self.input_queue.extend_pending_input_for_turn_state(state, &mut pending).await
             }
-            None => Err(InjectResponseItemsError::NoActiveTurn(input)),
-        }
+        };
+        admission.map_err(|error| InjectResponseItemsError::PendingInputLimitExceeded {
+            input: recover_response_items(pending),
+            max_items: error.max_items,
+            max_bytes: error.max_bytes,
+        })
     }
 
     /// Starts a regular turn with the provided items only if automatic idle work
     /// is allowed for the current session state.
     ///
-    /// This is the shared gate for extension-initiated idle work. It refuses to
-    /// start a turn when user/client-triggered work is queued, any task is still
-    /// active. Active Review tasks are
-    /// covered by the active-task check because Review turns are not steerable.
+    /// This shared gate refuses idle work when a user/client turn is queued
+    /// or any task is still active.
     pub(crate) async fn try_start_turn_if_idle(
         self: &Arc<Self>,
         input: Vec<ResponseItem>,
@@ -263,7 +245,7 @@ impl Session {
         items: Vec<ResponseItem>,
         current_turn_context: Option<&Arc<TurnContext>>,
     ) -> std::io::Result<()> {
-        let items = match self.inject_internal_if_running(items).await {
+        let items = match self.inject_active(items, Injection::Internal).await {
             Ok(()) => return Ok(()),
             Err(InjectResponseItemsError::NoActiveTurn(items)) => items,
             Err(error) => return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, error)),

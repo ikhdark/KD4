@@ -1,3 +1,8 @@
+use codex_tool_artifacts::ArtifactAccess;
+use codex_tool_artifacts::RetentionObservation;
+use codex_tool_artifacts::structured::Format;
+use codex_tool_artifacts::structured::MalformedRows;
+use codex_tool_artifacts::structured::Operator;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
@@ -28,6 +33,17 @@ pub(crate) const SYNTAX_ERROR_HELP: &str = concat!(
     "its qualified identity or range may be wrong. ",
     "Exact source delivery can still be complete.",
 );
+
+macro_rules! search_hydration_help {
+    () => {
+        concat!(
+            "For either reader, search results[].value.hydrated_ranges[] carry text, data_base64 or shared:true. ",
+            "A shared range omits the body; ",
+            "slice its canonical_range bytes from an earlier result’s covering text (top-level or hydrated) in the same response. ",
+        )
+    };
+}
+pub(in super::super) use search_hydration_help;
 
 // Shared literals expand inside concat! so both projections keep their original formatting.
 macro_rules! recovery_help {
@@ -131,6 +147,12 @@ pub(crate) fn file_selector_schema() -> JsonSchema {
     schema
 }
 
+pub(in super::super) fn enum_values<T: serde::Serialize>(
+    values: impl IntoIterator<Item = T>,
+) -> Vec<serde_json::Value> {
+    values.into_iter().map(|value| serde_json::json!(value)).collect()
+}
+
 fn selector_schema(section_help: String) -> JsonSchema {
     let mut variants = vec![
         selector_variant(
@@ -183,17 +205,17 @@ fn selector_schema(section_help: String) -> JsonSchema {
     variants.push(selector_variant(
         "structured",
         BTreeMap::from([
-            ("format".into(), JsonSchema::string_enum(["json", "jsonl", "csv", "tsv"].map(serde_json::Value::from).to_vec(), Some("Input format. JSON selects an array or one object; JSONL uses physical lines (blank lines are malformed); CSV/TSV require unique nonempty headers and return strings. JSON/CSV/TSV are limited to 16 MiB; JSONL streams with an 8 MiB per-line limit.".into()))),
+            ("format".into(), JsonSchema::string_enum(enum_values([Format::Json, Format::Jsonl, Format::Csv, Format::Tsv]), Some("Input format. JSON selects an array or one object; JSONL uses physical lines (blank lines are malformed); CSV/TSV require unique nonempty headers and return strings. JSON/CSV/TSV are limited to 16 MiB; JSONL streams with an 8 MiB per-line limit.".into()))),
             ("fields".into(), bounded_array(JsonSchema::string(None), 0, 64, "RFC 6901 pointers to project; omitted/empty returns whole rows. Projected objects use pointer strings as keys and omit missing fields (explicit null is preserved).".into())),
             ("filters".into(), bounded_array(JsonSchema::object(BTreeMap::from([
                 ("pointer".into(), JsonSchema::string(Some("RFC 6901 pointer within each row; empty selects the row.".into()))),
-                ("op".into(), JsonSchema::string_enum(["eq", "ne", "lt", "le", "gt", "ge", "contains", "exists", "missing"].map(serde_json::Value::from).to_vec(), None)),
+                ("op".into(), JsonSchema::string_enum(enum_values([Operator::Eq, Operator::Ne, Operator::Lt, Operator::Le, Operator::Gt, Operator::Ge, Operator::Contains, Operator::Exists, Operator::Missing]), None)),
                 ("value".into(), JsonSchema { description: Some("Required JSON operand except for exists/missing, where it must be omitted. eq/ne use typed JSON equality; ordering compares strings or numbers without coercion; contains accepts string substrings or array members. Missing fields fail every comparison, including ne. Numbers are ordered exactly as decimals; a numeric operand over 4096 bytes or with an exponent beyond +/-4096 rejects the selector.".into()), ..Default::default() }),
             ]), Some(vec!["pointer".into(), "op".into()]), Some(false.into())), 0, 64, "All predicates must match; applied before projection, after row-range selection.".into())),
             ("start_row".into(), bounded_integer(1, u64::MAX, "One-based input row before filtering; default 1. CSV/TSV exclude the header and count parsed records (quoted newlines stay in one record).".into())),
             ("end_row".into(), bounded_integer(1, u64::MAX, "Inclusive input row; omitted reads to EOF.".into())),
             ("max_rows".into(), bounded_integer(1, 1000, "Maximum returned rows plus reported malformed rows; default 100. Response budgets may shorten a page. complete means this page was delivered; follow continuation until value.rows_exhausted. Counts describe only scanned rows in this page, not the whole source.".into())),
-            ("malformed_rows".into(), JsonSchema::string_enum(["error", "skip", "report"].map(serde_json::Value::from).to_vec(), Some("Default error rejects the current selection with its row number; skip counts malformed rows; report also returns row/error entries. Applies to selected input rows, before filters. Invalid documents/headers and I/O failures always reject; successful sibling selectors survive.".into()))),
+            ("malformed_rows".into(), JsonSchema::string_enum(enum_values([MalformedRows::Error, MalformedRows::Skip, MalformedRows::Report]), Some("Default error rejects the current selection with its row number; skip counts malformed rows; report also returns row/error entries. Applies to selected input rows, before filters. Invalid documents/headers and I/O failures always reject; successful sibling selectors survive.".into()))),
             ("pointer".into(), JsonSchema::string(Some("JSON-only RFC 6901 pointer selecting the input array/object; default root. Must be omitted/empty for JSONL/CSV/TSV.".into()))),
         ]),
         vec!["format"],
@@ -320,7 +342,8 @@ pub(crate) fn create_read_tool_output_tool() -> ToolSpec {
             "An ID alone grants no access. ",
             "Batch known searches or selections in one call to share authenticated snapshot validation. ",
             "With neither selectors nor audit_only, read the bounded first line window. ",
-            "Search results include matching text in results[].value.hydrated_ranges; ",
+            search_hydration_help!(),
+            "Check for a search continuation; ",
             recovery_help!(search),
             "Returns exact text or data_base64 for arbitrary bytes up to max_bytes plus continuation metadata; ",
             "a selected line keeps its terminator (often CRLF on Windows), so trim it when the line itself is the value; ",
@@ -385,13 +408,13 @@ pub(crate) fn create_read_tool_output_tool() -> ToolSpec {
                 "kind":{"const":"evidence_handle_audit"},
                 "artifact_id":{"type":"string"},
                 "owner_thread_id":{"type":["string","null"]},
-                "access":{"enum":["readable","other_thread","unavailable","invalid","writing"]},
+                "access":{"enum":ArtifactAccess::ALL},
                 "reason":{"type":"string"},
                 "content_delivered_by_check":{"const":false},
                 "content_examined_by_check":{"const":false},
                 "identity":{"type":"object","description":"Producer identity and its verification level, not current-source freshness. Command-log origins remain explicitly unverified."},
                 "retention":{"type":"object","properties":{
-                    "observed":{"enum":["retained","unknown"]},
+                    "observed":{"enum":RetentionObservation::ALL},
                     "guarantee":{"const":"point_in_time_only"},"indefinite":{"const":false},
                     "retained_bytes":{"type":"integer","minimum":0},
                     "retained_artifact_complete":{"type":"boolean"},

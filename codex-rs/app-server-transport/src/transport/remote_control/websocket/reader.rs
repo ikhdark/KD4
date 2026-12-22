@@ -2,7 +2,7 @@ use super::LOG_TARGET;
 use super::RemoteControlWebsocket;
 use super::WebsocketState;
 use super::observe_socket;
-use super::websocket_error_class;
+use super::socket_failure_facts;
 use super::decode::InboundDecode;
 use super::decode::InboundDecodeInput;
 use super::decode::InboundEnvelope;
@@ -41,6 +41,21 @@ use tracing::warn;
 /// Large direct envelopes and reassemblies share one transport-owned decoder.
 const INBOUND_DECODE_OFFLOAD_BYTES: usize = 64 * 1024;
 const INBOUND_DECODE_QUIESCE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum SegmentRestartReason {
+    ExpiredSegmentPrefix,
+    SegmentPrefixUnavailable,
+    SameStreamMessageBeforeSegmentSuffix,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DecodeControl {
+    Ping,
+    Pong,
+}
 
 struct ClientDeliveryMetadata {
     cursor: Option<String>,
@@ -158,9 +173,7 @@ impl RemoteControlWebsocket {
             }
         }).await;
         if let Err(err) = result {
-            observe_socket(socket_generation, "mobile_socket_reader_failed",
-                serde_json::json!({"io_error_kind":format!("{:?}", err.kind()),
-                    "websocket_error_class":err.get_ref().and_then(|e| e.downcast_ref::<tungstenite::Error>()).map(websocket_error_class)}));
+            observe_socket(socket_generation, "mobile_socket_reader_failed", socket_failure_facts(&err));
             warn!(target: LOG_TARGET, io_error_kind = ?err.kind(), "remote control websocket reader disconnected, err: {err}");
         } else {
             warn!(target: LOG_TARGET, "remote control websocket reader was stopped");
@@ -221,7 +234,7 @@ impl RemoteControlWebsocket {
                     if state.client_segment_reassembler.has_expired_assembly() {
                         state.client_segment_reassembler.restart_incomplete();
                         observe_socket(socket_generation, "mobile_segment_restart_required",
-                            serde_json::json!({"reason":"expiredSegmentPrefix"}));
+                            serde_json::json!({"reason":SegmentRestartReason::ExpiredSegmentPrefix}));
                         return Err(io::Error::new(ErrorKind::ConnectionAborted, "remote control segment assembly expired; resubscribing"));
                     }
                     continue;
@@ -269,11 +282,11 @@ impl RemoteControlWebsocket {
                                     }
                                     tungstenite::Message::Pong(_) => {
                                         pong_deadline.as_mut().reset(tokio::time::Instant::now() + pong_timeout);
-                                        observe_pending_decode_control(socket_generation, pending_decode_attempt, "pong");
+                                        observe_pending_decode_control(socket_generation, pending_decode_attempt, DecodeControl::Pong);
                                         continue;
                                     }
                                     tungstenite::Message::Ping(_) => {
-                                        observe_pending_decode_control(socket_generation, pending_decode_attempt, "ping");
+                                        observe_pending_decode_control(socket_generation, pending_decode_attempt, DecodeControl::Ping);
                                         continue;
                                     }
                                     tungstenite::Message::Frame(_) => continue,
@@ -408,7 +421,7 @@ impl RemoteControlWebsocket {
                     ClientSegmentObservation::RestartRequired(envelope) => {
                         state.lock().await.client_segment_reassembler.restart_incomplete();
                         observe_socket(socket_generation, "mobile_segment_restart_required",
-                            serde_json::json!({"reason":"segmentPrefixUnavailable", "seq_id":envelope.seq_id}));
+                            serde_json::json!({"reason":SegmentRestartReason::SegmentPrefixUnavailable, "seq_id":envelope.seq_id}));
                         return Err(io::Error::new(ErrorKind::ConnectionAborted, "remote control segment prefix unavailable; resubscribing"));
                     }
                     ClientSegmentObservation::Reject(envelope) => {
@@ -479,7 +492,7 @@ impl RemoteControlWebsocket {
                     // dedupe first and suppress the older operation on replay.
                     state.client_segment_reassembler.restart_incomplete();
                     observe_socket(socket_generation, "mobile_segment_restart_required",
-                        serde_json::json!({"reason":"sameStreamMessageBeforeSegmentSuffix", "seq_id":client_envelope.seq_id}));
+                        serde_json::json!({"reason":SegmentRestartReason::SameStreamMessageBeforeSegmentSuffix, "seq_id":client_envelope.seq_id}));
                     return Err(io::Error::new(ErrorKind::ConnectionAborted, "remote control RPC overtook incomplete stream message; resubscribing"));
                 }
                 if initialize && let Some(stream_id) = client_envelope.stream_id.as_ref()
@@ -615,7 +628,7 @@ fn websocket_read_error(error: tungstenite::Error) -> io::Error {
 fn observe_pending_decode_control(
     socket_generation: Option<uuid::Uuid>,
     decode_attempt: Option<uuid::Uuid>,
-    frame: &'static str,
+    frame: DecodeControl,
 ) {
     if let Some(decode_attempt) = decode_attempt {
         observe_socket(socket_generation, "mobile_reassembled_decode_control", serde_json::json!({

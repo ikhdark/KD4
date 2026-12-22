@@ -11,16 +11,30 @@ use codex_protocol::protocol::TurnTimingProviderTokenUsage;
 use super::ModelRequestTiming;
 use super::public_ns;
 
+fn owners_for_purpose(
+    requests: &[ModelRequestTiming],
+    purpose: TurnTimingGenerationPurpose,
+) -> impl Iterator<Item = &ModelRequestTiming> {
+    requests.iter().filter(move |request| {
+        request.generation_owner && request.generation_purpose == Some(purpose)
+    })
+}
+
+fn selected_generations(
+    requests: &[ModelRequestTiming],
+    includes: impl Fn(&ModelRequestTiming) -> bool,
+) -> BTreeSet<u32> {
+    requests.iter()
+        .filter(|request| request.generation_owner && includes(request))
+        .map(|request| request.generation_index)
+        .collect()
+}
+
 pub(in crate::turn_timing) fn generation_owner_count(
     requests: &[ModelRequestTiming],
     purpose: TurnTimingGenerationPurpose,
 ) -> u32 {
-    requests
-        .iter()
-        .filter(|request| {
-            request.generation_owner
-                && request.generation_purpose == Some(purpose)
-        })
+    owners_for_purpose(requests, purpose)
         .count()
         .try_into()
         .unwrap_or(u32::MAX)
@@ -30,12 +44,7 @@ pub(in crate::turn_timing) fn unique_generation_failure_signature_count(
     requests: &[ModelRequestTiming],
     purpose: TurnTimingGenerationPurpose,
 ) -> u32 {
-    requests
-        .iter()
-        .filter(|request| {
-            request.generation_owner
-                && request.generation_purpose == Some(purpose)
-        })
+    owners_for_purpose(requests, purpose)
         .filter_map(|request| request.failure_fingerprint.as_deref())
         .collect::<BTreeSet<_>>()
         .len()
@@ -45,12 +54,7 @@ pub(in crate::turn_timing) fn unique_generation_failure_signature_count(
 
 pub(in crate::turn_timing) fn wait_generations_with_same_revision_count(requests: &[ModelRequestTiming]) -> u32 {
     let mut seen = BTreeSet::new();
-    requests
-        .iter()
-        .filter(|request| {
-            request.generation_owner
-                && request.generation_purpose == Some(TurnTimingGenerationPurpose::Wait)
-        })
+    owners_for_purpose(requests, TurnTimingGenerationPurpose::Wait)
         .filter_map(|request| request.relevant_state_fingerprint.as_deref())
         .filter(|fingerprint| !seen.insert(*fingerprint))
         .count()
@@ -195,13 +199,7 @@ pub(in crate::turn_timing) fn diagnostic_token_aggregate(
     includes: impl Fn(&ModelRequestTiming) -> bool,
     retained_only: bool,
 ) -> TurnTimingDiagnosticTokenAggregate {
-    let generation_ids = requests
-        .iter()
-        .filter(|request| {
-            request.generation_owner && includes(request)
-        })
-        .map(|request| request.generation_index)
-        .collect::<std::collections::BTreeSet<_>>();
+    let generation_ids = selected_generations(requests, includes);
     let (expected, observed, coverage) = usage_coverage(
         requests
             .iter()
@@ -245,13 +243,7 @@ pub(in crate::turn_timing) fn diagnostic_latency_aggregate(
     includes: impl Fn(&ModelRequestTiming) -> bool,
     saturation_count: &mut u32,
 ) -> TurnTimingDiagnosticLatencyAggregate {
-    let generation_ids = requests
-        .iter()
-        .filter(|request| {
-            request.generation_owner && includes(request)
-        })
-        .map(|request| request.generation_index)
-        .collect::<BTreeSet<_>>();
+    let generation_ids = selected_generations(requests, includes);
     let matching = requests
         .iter()
         .filter(|request| generation_ids.contains(&request.generation_index))

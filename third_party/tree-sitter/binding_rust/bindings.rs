@@ -692,7 +692,7 @@ unsafe extern "C" {
     );
 }
 unsafe extern "C" {
-    #[doc = " Manage the maximum number of pending capture lists this query cursor can use.\n The default does not impose a smaller concurrency limit. Results may be\n incomplete because a pending match was discarded at this limit or a match\n exceeded the TSQueryMatch capture count. This flag is reset on execution."]
+    #[doc = " Manage the maximum number of pending capture lists this query cursor can use.\n The default does not impose a smaller concurrency limit. Results may be\n incomplete because a pending match was discarded at this limit or a match\n exceeded the `TSQueryMatch` capture count. This flag is reset on execution."]
     pub fn ts_query_cursor_did_exceed_match_limit(self_: *const TSQueryCursor) -> bool;
 }
 unsafe extern "C" {

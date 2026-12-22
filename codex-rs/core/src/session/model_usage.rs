@@ -13,6 +13,29 @@ use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TokenUsageInfo;
 use tracing::warn;
 
+#[derive(Clone, Copy)]
+pub(super) enum UsageSource {
+    ProviderMetered,
+    Inherited,
+    LocalEstimate,
+}
+
+impl UsageSource {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::ProviderMetered => "provider_metered",
+            Self::Inherited => "inherited",
+            Self::LocalEstimate => "local_estimate",
+        }
+    }
+
+    pub(super) fn from_wire(value: &str) -> Option<Self> {
+        [Self::ProviderMetered, Self::Inherited, Self::LocalEstimate]
+            .into_iter()
+            .find(|source| source.as_str() == value)
+    }
+}
+
 fn empty_usage_info(model_context_window: Option<i64>) -> TokenUsageInfo {
     TokenUsageInfo {
         total_token_usage: TokenUsage::empty_ledger(),
@@ -184,7 +207,7 @@ impl Session {
         let timing = &turn_context.turn_timing_state;
         for receipt in timing.unpublished_sampling_receipts() {
             let event = TokenCountEvent {
-                usage_source: Some("provider_metered".to_owned()),
+                usage_source: Some(UsageSource::ProviderMetered.as_str().to_owned()),
                 info: None,
                 rate_limits: None,
                 sampling_attempt: Some(receipt.clone()),
@@ -473,7 +496,7 @@ impl Session {
         .await;
         let info = self.state.lock().await.published_token_info();
         Some(TokenCountEvent {
-            usage_source: Some("local_estimate".to_owned()),
+            usage_source: Some(UsageSource::LocalEstimate.as_str().to_owned()),
             info,
             rate_limits: None,
             sampling_attempt: None,
@@ -537,7 +560,7 @@ impl Session {
             info.model_context_window = turn_context.model_context_window();
         }
         self.send_token_count(turn_context, TokenCountEvent {
-            usage_source: sampling_attempt.as_ref().map(|_| "provider_metered".to_owned()),
+            usage_source: sampling_attempt.as_ref().map(|_| UsageSource::ProviderMetered.as_str().to_owned()),
             info,
             rate_limits: None,
             sampling_attempt,

@@ -8,6 +8,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashSet;
 
+pub(super) const TASK_USAGE_ROUTE: &str = "usage/thread_usage/query_v2";
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskUsageThread {
@@ -122,7 +124,7 @@ impl Client {
                 "Expected at most 100 disjoint tasks and 1,000 thread IDs."
             )));
         }
-        Ok(self.route_url("usage/thread_usage/query_v2")?)
+        Ok(self.route_url(TASK_USAGE_ROUTE)?)
     }
 }
 

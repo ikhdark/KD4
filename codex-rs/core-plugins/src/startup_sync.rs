@@ -205,39 +205,29 @@ fn refresh_curated_plugins(
     refresh: &Refresh<'_>,
     http_clients: &RouteAwareClientPool,
 ) -> Result<String, SyncError> {
-    let git_err = match sync_openai_plugins_repo_via_git(refresh, Path::new("git")) {
-        Ok(revision) => {
-            emit_curated_plugins_startup_sync_metric("git", "success");
-            emit_curated_plugins_startup_sync_final_metric("git", "success");
-            return Ok(revision);
-        }
-        Err(err) => err,
+    let git = SyncAttempt::record(
+        SyncTransport::Git,
+        sync_openai_plugins_repo_via_git(refresh, Path::new("git")),
+    );
+    let git_err = match &git.result {
+        Err(err) if err.can_fallback(refresh.deadline) => err,
+        _ => return git.finish(),
     };
-    emit_curated_plugins_startup_sync_metric("git", "failure");
-    if !git_err.can_fallback(refresh.deadline) {
-        emit_curated_plugins_startup_sync_final_metric("git", "failure");
-        return Err(git_err);
-    }
     warn!(
         error = %git_err,
         "git sync failed for curated plugin sync; falling back to GitHub HTTP"
     );
 
-    let http_err = match sync_openai_plugins_repo_via_http(refresh, GITHUB_API_BASE_URL, http_clients) {
-        Ok(revision) => {
-            emit_curated_plugins_startup_sync_metric("http", "success");
-            emit_curated_plugins_startup_sync_final_metric("http", "success");
-            return Ok(revision);
-        }
-        Err(err) => err,
+    let http = SyncAttempt::record(
+        SyncTransport::Http,
+        sync_openai_plugins_repo_via_http(refresh, GITHUB_API_BASE_URL, http_clients),
+    );
+    let http_err = match &http.result {
+        Err(err) if err.can_fallback(refresh.deadline) => err,
+        _ => return http.finish(),
     };
-    emit_curated_plugins_startup_sync_metric("http", "failure");
-    if !http_err.can_fallback(refresh.deadline) {
-        emit_curated_plugins_startup_sync_final_metric("http", "failure");
-        return Err(http_err);
-    }
     if refresh.starting_sha.is_some() {
-        emit_curated_plugins_startup_sync_final_metric("http", "failure");
+        http.record_final();
         warn!(
             error = %http_err,
             "GitHub HTTP sync failed for curated plugin sync; skipping export archive fallback because a local curated plugins snapshot already exists"
@@ -256,11 +246,11 @@ fn refresh_curated_plugins(
     match local_revision {
         Ok(None) => {}
         Ok(Some(revision)) => {
-            emit_curated_plugins_startup_sync_final_metric("http", "failure");
+            http.record_final();
             return Ok(revision);
         }
         Err(err) => {
-            emit_curated_plugins_startup_sync_final_metric("http", "failure");
+            http.record_final();
             return Err(err);
         }
     }
@@ -275,10 +265,7 @@ fn refresh_curated_plugins(
         CURATED_PLUGINS_BACKUP_ARCHIVE_API_URL,
         http_clients,
     );
-    let status = if result.is_ok() { "success" } else { "failure" };
-    emit_curated_plugins_startup_sync_metric("export_archive", status);
-    emit_curated_plugins_startup_sync_final_metric("export_archive", status);
-    result.map_err(|export_err| {
+    SyncAttempt::record(SyncTransport::ExportArchive, result).finish().map_err(|export_err| {
         let detail = format!(
             "git sync failed for curated plugin sync: {git_err}; GitHub HTTP sync failed for curated plugin sync: {http_err}; export archive sync failed for curated plugin sync: {export_err}"
         );
@@ -517,32 +504,51 @@ fn remove_stale_curated_repo_temp_dirs(parent: &Path, deadline: Deadline) {
     }
 }
 
-fn emit_curated_plugins_startup_sync_metric(transport: &'static str, status: &'static str) {
-    emit_curated_plugins_startup_sync_counter(
-        CURATED_PLUGINS_STARTUP_SYNC_METRIC,
-        transport,
-        status,
-    );
+enum SyncTransport {
+    Git,
+    Http,
+    ExportArchive,
 }
 
-fn emit_curated_plugins_startup_sync_final_metric(transport: &'static str, status: &'static str) {
-    emit_curated_plugins_startup_sync_counter(
-        CURATED_PLUGINS_STARTUP_SYNC_FINAL_METRIC,
-        transport,
-        status,
-    );
+/// Both counters describe the transport result, even when a concurrently
+/// published local revision lets the caller recover from an HTTP failure.
+struct SyncAttempt {
+    transport: SyncTransport,
+    result: Result<String, SyncError>,
 }
 
-fn emit_curated_plugins_startup_sync_counter(
-    metric_name: &str,
-    transport: &'static str,
-    status: &'static str,
-) {
-    let Some(metrics) = codex_otel::global() else {
-        return;
-    };
-    let tags = [("transport", transport), ("status", status)];
-    let _ = metrics.counter(metric_name, /*inc*/ 1, &tags);
+impl SyncAttempt {
+    fn record(transport: SyncTransport, result: Result<String, SyncError>) -> Self {
+        let attempt = Self { transport, result };
+        attempt.emit_counter(CURATED_PLUGINS_STARTUP_SYNC_METRIC);
+        attempt
+    }
+
+    fn finish(self) -> Result<String, SyncError> {
+        self.record_final();
+        self.result
+    }
+
+    fn record_final(&self) {
+        self.emit_counter(CURATED_PLUGINS_STARTUP_SYNC_FINAL_METRIC);
+    }
+
+    fn emit_counter(&self, metric_name: &str) {
+        let Some(metrics) = codex_otel::global() else {
+            return;
+        };
+        let transport = match self.transport {
+            SyncTransport::Git => "git",
+            SyncTransport::Http => "http",
+            SyncTransport::ExportArchive => "export_archive",
+        };
+        let status = match &self.result {
+            Ok(_) => "success",
+            Err(_) => "failure",
+        };
+        let tags = [("transport", transport), ("status", status)];
+        let _ = metrics.counter(metric_name, /*inc*/ 1, &tags);
+    }
 }
 
 fn marketplace_manifest_present(repo_path: &Path) -> Result<bool, SyncError> {

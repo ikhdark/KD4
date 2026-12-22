@@ -130,14 +130,6 @@ fn config_lock_for_comparison(
 ) -> ConfigLockfileToml {
     let mut lockfile = lockfile.clone();
     clear_config_lock_debug_controls(&mut lockfile.config);
-    if lockfile
-        .config
-        .skills
-        .as_ref()
-        .is_some_and(|skills| skills.config.is_empty())
-    {
-        lockfile.config.skills = None;
-    }
     if let Some(features) = lockfile.config.features.as_mut() {
         features.retain_supported_entries();
     }

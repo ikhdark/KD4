@@ -1,21 +1,13 @@
 use crate::config::MultiAgentV2Config;
 use crate::context::MultiAgentModeInstructions;
 use crate::session::turn_context::TurnContext;
+use codex_protocol::agent_execution_guidance;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use std::borrow::Cow;
 
 /// Host-owned `read_file` locator for the configured delegation guidance.
 pub(crate) use codex_conversation::MULTI_AGENT_USAGE_HINT_LOCATOR as USAGE_HINT_LOCATOR;
-
-/// Defer assignment mechanics for the built-in root policy. The mode fragment
-/// itself is eager so root can make the delegation decision before reading the guide.
-const DEFERRED_ROOT_USAGE_HINT_TEXT: &str = concat!(
-    "You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals. ",
-    "When delegation is authorized, use `agent_control/spawn` for new assignments and `followup_task` for eligible continuations. ",
-    "Use the advertised namespace and entrypoints. ",
-    "Before spawning, messaging or waiting on agents, read the team guidance with `read_file(path=\"context:multi-agent\")`.",
-);
 
 pub(super) fn usage_hint_text<'a>(
     turn_context: &'a TurnContext,
@@ -25,7 +17,7 @@ pub(super) fn usage_hint_text<'a>(
     let audience = guidance_audience(session_source)?;
     let text = audience.configured_hint(config)?;
     Some(match audience {
-        GuidanceAudience::Root => Cow::Borrowed(DEFERRED_ROOT_USAGE_HINT_TEXT),
+        GuidanceAudience::Root => Cow::Borrowed(agent_execution_guidance::DEFERRED_ROOT_HINT),
         GuidanceAudience::Worker => Cow::Owned(render_usage_hint(text, config)),
     })
 }
@@ -41,13 +33,11 @@ pub(crate) fn full_usage_hint_text(
 }
 
 fn render_usage_hint(text: &str, config: &MultiAgentV2Config) -> String {
-    const CAPACITY_SUFFIX: &str = " concurrent executions including the root, not a count of free slots or a workload budget.";
-    let slots = config.max_concurrent_threads_per_session;
-    let effective = config.child_capacity() + 1;
-    if effective < slots {
-        return format!("{text}\nThe configured limit is {slots}; the runtime supports {effective}{CAPACITY_SUFFIX}");
-    }
-    format!("{text}\nThe configured limit is {slots}{CAPACITY_SUFFIX}")
+    agent_execution_guidance::with_capacity(
+        text,
+        config.max_concurrent_threads_per_session,
+        config.child_capacity() + 1,
+    )
 }
 
 enum GuidanceAudience {

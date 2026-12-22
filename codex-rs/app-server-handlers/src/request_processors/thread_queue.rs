@@ -56,6 +56,7 @@ use tokio_util::sync::CancellationToken;
 const QUEUE_LOG_TARGET: &str = module_path!();
 const LEGACY_QUEUE_VERSION: u32 = 1;
 const QUEUE_VERSION: u32 = 2;
+const GUARDED_QUEUE_VERSION: u32 = 3;
 const MAX_QUEUE_ENTRIES: usize = 100;
 const MAX_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 // Retry identities survive consumption for the latest 100 accepted submissions,
@@ -159,7 +160,16 @@ struct PendingStart {
 struct PendingSteer {
     submission_id: String,
     client_user_message_id: String,
-    turn_id: String,
+    // The persisted lookup key was historically the target turn ID.
+    // Unkeyed transfers instead get their turn ID from the core receipt.
+    #[serde(rename = "turnId")]
+    receipt_scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata_sha256: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -175,6 +185,10 @@ struct AcceptedSubmissionIdentity {
     turn_id: String,
     #[serde(default)]
     steered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steered_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steer_metadata_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -203,13 +217,12 @@ impl AcceptedSubmission {
         let input_sha256 = submission
             .client_user_message_id
             .as_ref()
-            .map(|_| queue_input_sha256(&submission.input))
+            .map(|_| queue_input_sha256(&submission.input, submission.additional_context.as_ref()))
             .transpose()?;
         let original_paths = if input_sha256.is_some() {
             submission.input.iter().enumerate().filter_map(|(index, input)| match input {
                 V2UserInput::LocalImage { path, .. }
-                | V2UserInput::LocalPath { path, .. }
-                | V2UserInput::Skill { path, .. } => Some((index, path.clone())),
+                | V2UserInput::LocalPath { path, .. } => Some((index, path.clone())),
                 _ => None,
             }).collect()
         } else {
@@ -222,6 +235,8 @@ impl AcceptedSubmission {
             original_paths,
             turn_id,
             steered,
+            steered_revision: None,
+            steer_metadata_sha256: None,
         }))
     }
 }
@@ -240,7 +255,10 @@ impl<'de> Deserialize<'de> for AcceptedSubmission {
     }
 }
 
-fn queue_input_sha256(input: &[V2UserInput]) -> Result<String, serde_json::Error> {
+fn queue_input_sha256(
+    input: &[V2UserInput],
+    context: Option<&IndexMap<String, super::AdditionalContextEntry>>,
+) -> Result<String, serde_json::Error> {
     struct DigestWriter(Sha256);
 
     impl std::io::Write for DigestWriter {
@@ -255,7 +273,14 @@ fn queue_input_sha256(input: &[V2UserInput]) -> Result<String, serde_json::Error
     }
 
     let mut writer = DigestWriter(Sha256::new());
-    serde_json::to_writer(&mut writer, input)?;
+    if let Some(context) = context {
+        // Match IndexMap equality even if a retry reordered the source keys.
+        let sorted = context.iter().collect::<std::collections::BTreeMap<_, _>>();
+        serde_json::to_writer(&mut writer, &(input, sorted))?;
+    } else {
+        // Preserve pre-context accepted and replacement receipt identities.
+        serde_json::to_writer(&mut writer, input)?;
+    }
     Ok(hex::encode(writer.0.finalize()))
 }
 
@@ -423,15 +448,21 @@ impl QueueAttemptError {
         }
     }
 
-    fn after_core_admission(mut self) -> Self {
+    fn after_core_admission(mut self, turn_id: &str) -> Self {
+        self.error = super::turn_processor::uncertain_submission(self.error, Some(turn_id));
         self.retryable = false;
         self
     }
 }
 
+enum QueueKickTarget {
+    Current,
+    Exposed(String),
+}
+
 struct QueueKick {
     cancel: Arc<CancellationToken>,
-    requested: bool,
+    requested: Option<QueueKickTarget>,
 }
 
 #[derive(Clone)]
@@ -590,7 +621,7 @@ impl ThreadQueueRequestProcessor {
         {
             let queue = self.load_list_snapshot(id).await?;
             if queue.pending_start.is_none() && queue.pending_steer.is_none() {
-                return queue.page(&params);
+                return queue.page(&params, self.manual_only_submission_ids(id, &queue).await);
             }
         }
         // Recovery can change the revision. Re-read under the write lock
@@ -613,7 +644,7 @@ impl ThreadQueueRequestProcessor {
     ) -> Result<ThreadQueueListResponse, JSONRPCErrorError> {
         let mut queue = self.load(id).await?;
         self.recover(id, &mut queue).await?;
-        queue.page(&params)
+        queue.page(&params, self.manual_only_submission_ids(id, &queue).await)
     }
 }
 

@@ -140,6 +140,12 @@ impl RequestTracker {
         Ok(RequestId::new(id))
     }
 
+    fn id_is_free(&self, id: RequestId) -> bool {
+        !self.pending.contains_key(&id)
+            && !self.initial_responses.contains_key(&id)
+            && !self.unclaimed_executes.contains_key(&id)
+    }
+
     pub(super) fn insert_pending(
         &mut self,
         id: RequestId,
@@ -147,9 +153,7 @@ impl RequestTracker {
         event_tx: &mpsc::Sender<DriverEvent>,
     ) {
         assert!(
-            !self.pending.contains_key(&id)
-                && !self.initial_responses.contains_key(&id)
-                && !self.unclaimed_executes.contains_key(&id),
+            self.id_is_free(id),
             "cannot reuse a live code-mode request ID: {id:?}"
         );
         let timeout = match &pending {
@@ -346,9 +350,7 @@ impl RequestTracker {
 
     pub(super) fn insert_initial_response(&mut self, id: RequestId, response: InitialResponse) {
         assert!(
-            !self.pending.contains_key(&id)
-                && !self.initial_responses.contains_key(&id)
-                && !self.unclaimed_executes.contains_key(&id),
+            self.id_is_free(id),
             "cannot install a duplicate or premature initial response: {id:?}"
         );
         let replaced = self.initial_responses.insert(id, response);

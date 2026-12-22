@@ -161,14 +161,9 @@ impl WorldState {
         section: WorldStateSectionContribution,
         previous_rendering: Option<&Value>,
     ) {
-        let id = section.id();
-        assert!(
-            !self.sections.contains_key(id),
-            "duplicate world-state section ID: {id}"
-        );
-        self.sections.insert(
-            id,
-            std::sync::Arc::new(ExtensionWorldStateSection(section, false, previous_rendering.cloned())),
+        self.add_unique_section(
+            section.id(),
+            ExtensionWorldStateSection(section, false, previous_rendering.cloned()),
         );
     }
 
@@ -180,16 +175,9 @@ impl WorldState {
             return;
         };
         let section = WorldStateSectionContribution::new(id, Value::Null, move |_| Some(fragment.clone()));
-        assert!(
-            !self.sections.contains_key(id),
-            "duplicate world-state section ID: {id}"
-        );
         // A budget omission cannot stand in for withdrawal. The accepted snapshot
         // drops the old body and receipt only together with this required fragment.
-        self.sections.insert(
-            id,
-            std::sync::Arc::new(ExtensionWorldStateSection(section, true, None)),
-        );
+        self.add_unique_section(id, ExtensionWorldStateSection(section, true, None));
     }
 
     pub fn add_preserved_extension_section(
@@ -198,14 +186,7 @@ impl WorldState {
         snapshot: Value,
         rendering: Option<Value>,
     ) {
-        assert!(
-            !self.sections.contains_key(id),
-            "duplicate world-state section ID: {id}"
-        );
-        self.sections.insert(
-            id,
-            std::sync::Arc::new(PreservedWorldStateSection(snapshot, rendering)),
-        );
+        self.add_unique_section(id, PreservedWorldStateSection(snapshot, rendering));
     }
 }
 

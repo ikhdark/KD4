@@ -205,6 +205,7 @@ impl McpRequestProcessor {
 
         let McpServerStatusSnapshot {
             mut server_infos,
+            mut server_capabilities,
             mut tools_by_server,
             mut resources,
             mut resource_templates,
@@ -233,7 +234,13 @@ impl McpRequestProcessor {
             .iter()
             .map(|name| McpServerStatus {
                 name: name.clone(),
+                plugin_id: mcp_config
+                    .mcp_server_catalog
+                    .server(name)
+                    .and_then(|server| server.source().plugin_attribution())
+                    .map(|plugin| plugin.plugin_id().to_owned()),
                 server_info: server_infos.remove(name),
+                server_capabilities: server_capabilities.remove(name),
                 tools: tools_by_server.remove(name).unwrap_or_default(),
                 tool_errors: tool_errors_by_server.remove(name),
                 resources: resources.remove(name).unwrap_or_default(),

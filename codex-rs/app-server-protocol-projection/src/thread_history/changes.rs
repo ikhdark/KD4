@@ -2,7 +2,6 @@
 //!
 //! The parent reducer owns event order, rollback, and the replay state lifetime.
 
-use super::PendingTurn;
 use super::ThreadHistoryBuilder;
 use codex_app_server_protocol_types::SurfacedToolResult;
 use codex_app_server_protocol_types::ThreadItem;
@@ -50,19 +49,6 @@ impl ThreadHistoryChangeSet {
 }
 
 impl ThreadHistoryTurnChange {
-    fn from_pending_turn(turn: &PendingTurn) -> Self {
-        Self {
-            turn_id: turn.id.clone(),
-            status: turn.status.clone(),
-            error: turn.error.clone(),
-            started_at: turn.started_at,
-            completed_at: turn.completed_at,
-            duration_ms: turn.duration_ms,
-            timing: turn.timing.clone(),
-            surfaced_result: turn.surfaced_result.clone(),
-        }
-    }
-
     fn from_turn(turn: &Turn) -> Self {
         Self {
             turn_id: turn.id.clone(),
@@ -87,40 +73,22 @@ pub(super) struct ThreadHistoryChangeAccumulator {
 }
 
 impl ThreadHistoryChangeAccumulator {
-    #[expect(
-        clippy::expect_used,
-        reason = "The accumulator records live turn positions and rollback removes invalid positions before finishing"
-    )]
     pub(super) fn finish(self, builder: &ThreadHistoryBuilder) -> ThreadHistoryChangeSet {
         let changed_items = self
             .changed_items
             .into_iter()
             .map(|(turn_index, item_index)| {
-                let (turn_id, items) = if turn_index == builder.turns.len() {
-                    let turn = builder.current_turn.as_ref().expect("changed current turn");
-                    (&turn.id, &turn.items)
-                } else {
-                    let turn = &builder.turns[turn_index];
-                    (&turn.id, &turn.items)
-                };
+                let turn = builder.turn_at(turn_index);
                 ThreadHistoryItemChange {
-                    turn_id: turn_id.clone(),
-                    item: items[item_index].clone(),
+                    turn_id: turn.id.clone(),
+                    item: turn.items[item_index].clone(),
                 }
             })
             .collect();
         let changed_turns = self
             .changed_turns
             .into_iter()
-            .map(|turn_index| {
-                if turn_index == builder.turns.len() {
-                    ThreadHistoryTurnChange::from_pending_turn(
-                        builder.current_turn.as_ref().expect("changed current turn"),
-                    )
-                } else {
-                    ThreadHistoryTurnChange::from_turn(&builder.turns[turn_index])
-                }
-            })
+            .map(|turn_index| ThreadHistoryTurnChange::from_turn(builder.turn_at(turn_index)))
             .collect();
         ThreadHistoryChangeSet {
             changed_items,

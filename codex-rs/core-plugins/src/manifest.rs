@@ -6,9 +6,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
-use serde::Deserializer;
 use serde_json::Value as JsonValue;
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 const MAX_DEFAULT_PROMPT_COUNT: usize = PLUGIN_STARTER_PROMPT_MAX_COUNT as usize;
@@ -20,9 +18,6 @@ pub type PluginManifestInterface = codex_plugin::manifest::PluginManifestInterfa
 pub type PluginManifestMcpServers =
     codex_plugin::manifest::PluginManifestMcpServers<AbsolutePathBuf>;
 pub type PluginManifestPaths = codex_plugin::manifest::PluginManifestPaths<AbsolutePathBuf>;
-pub type PluginSkillToolExposure = codex_plugin::manifest::PluginSkillToolExposure;
-pub type PluginToolExposure = codex_plugin::manifest::PluginToolExposure;
-pub type PluginToolExposureConfig = codex_plugin::manifest::PluginToolExposureConfig;
 
 pub(crate) type UriPluginManifest = codex_plugin::manifest::PluginManifest<PathUri>;
 
@@ -40,8 +35,6 @@ struct RawPluginManifest {
     // Keep manifest paths as raw strings so we can validate the required `./...` syntax before
     // resolving them under the plugin root.
     #[serde(default)]
-    skills: Option<RawPluginManifestPaths>,
-    #[serde(default)]
     mcp_servers: Option<RawPluginManifestMcpServers>,
     #[serde(default)]
     apps: Option<String>,
@@ -49,34 +42,6 @@ struct RawPluginManifest {
     hooks: Option<RawPluginManifestHooks>,
     #[serde(default)]
     interface: Option<RawPluginManifestInterface>,
-    #[serde(default, deserialize_with = "deserialize_raw_tool_exposure")]
-    tool_exposure: RawToolExposure,
-}
-
-#[derive(Debug, Default)]
-enum RawToolExposure {
-    #[default]
-    Missing,
-    Present(JsonValue),
-}
-
-fn deserialize_raw_tool_exposure<'de, D>(deserializer: D) -> Result<RawToolExposure, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    JsonValue::deserialize(deserializer).map(RawToolExposure::Present)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPluginToolExposure {
-    skills: BTreeMap<String, RawPluginSkillToolExposure>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RawPluginSkillToolExposure {
-    mcp_tools: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -199,14 +164,6 @@ impl<'de> serde::de::Visitor<'de> for PromptVisitor {
     fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
         Ok(RawPluginManifestDefaultPrompt::Invalid("null"))
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum RawPluginManifestPaths {
-    Path(String),
-    Paths(Vec<String>),
-    Invalid(JsonValue),
 }
 
 #[derive(Debug, Deserialize)]
@@ -335,12 +292,10 @@ fn resolve_plugin_manifest_uri(
         version,
         description,
         keywords,
-        skills,
         mcp_servers,
         apps,
         hooks,
         interface,
-        tool_exposure,
     } = manifest;
     let name = plugin_root
         .basename()
@@ -432,90 +387,12 @@ fn resolve_plugin_manifest_uri(
         description,
         keywords,
         paths: codex_plugin::manifest::PluginManifestPaths {
-            skills: resolve_manifest_paths(plugin_root, "skills", skills.as_ref()),
             mcp_servers: resolve_manifest_mcp_servers(plugin_root, mcp_servers),
             apps: resolve_manifest_path(plugin_root, "apps", apps.as_deref()),
             hooks: resolve_manifest_hooks(plugin_root, hooks),
         },
         interface,
-        tool_exposure: parse_tool_exposure(tool_exposure),
     }
-}
-
-fn parse_tool_exposure(raw: RawToolExposure) -> Option<PluginToolExposure> {
-    let RawToolExposure::Present(raw) = raw else {
-        return None;
-    };
-    Some(match serde_json::from_value::<RawPluginToolExposure>(raw) {
-        Ok(raw) => match normalize_tool_exposure(raw) {
-            Ok(config) => PluginToolExposure::Valid(config),
-            Err(message) => PluginToolExposure::Invalid(message),
-        },
-        Err(error) => PluginToolExposure::Invalid(error.to_string()),
-    })
-}
-
-fn normalize_tool_exposure(raw: RawPluginToolExposure) -> Result<PluginToolExposureConfig, String> {
-    if raw.skills.is_empty() {
-        return Err("toolExposure.skills must declare at least one skill".to_string());
-    }
-    let mut skills = BTreeMap::new();
-    for (skill_name, skill) in raw.skills {
-        let skill_name = skill_name.trim();
-        if skill_name.is_empty() {
-            return Err("toolExposure.skills contains an empty skill name".to_string());
-        }
-        if skill.mcp_tools.is_empty() {
-            return Err(format!(
-                "toolExposure.skills.{skill_name}.mcpTools must declare at least one server"
-            ));
-        }
-        let mut mcp_tools = BTreeMap::new();
-        for (server_name, tool_names) in skill.mcp_tools {
-            let server_name = server_name.trim();
-            if server_name.is_empty() {
-                return Err(format!(
-                    "toolExposure.skills.{skill_name}.mcpTools contains an empty server name"
-                ));
-            }
-            let mut tool_names = tool_names
-                .into_iter()
-                .map(|tool_name| tool_name.trim().to_string())
-                .collect::<Vec<_>>();
-            if tool_names.iter().any(String::is_empty) {
-                return Err(format!(
-                    "toolExposure.skills.{skill_name}.mcpTools.{server_name} contains an empty tool name"
-                ));
-            }
-            tool_names.sort_unstable();
-            tool_names.dedup();
-            if tool_names.is_empty() {
-                return Err(format!(
-                    "toolExposure.skills.{skill_name}.mcpTools.{server_name} must declare at least one tool"
-                ));
-            }
-            if mcp_tools
-                .insert(server_name.to_string(), tool_names)
-                .is_some()
-            {
-                return Err(format!(
-                    "toolExposure.skills.{skill_name}.mcpTools contains duplicate server `{server_name}`"
-                ));
-            }
-        }
-        if skills
-            .insert(
-                skill_name.to_string(),
-                PluginSkillToolExposure { mcp_tools },
-            )
-            .is_some()
-        {
-            return Err(format!(
-                "toolExposure.skills contains duplicate skill `{skill_name}`"
-            ));
-        }
-    }
-    Ok(PluginToolExposureConfig { skills })
 }
 
 fn resolve_manifest_hooks(
@@ -673,32 +550,6 @@ fn json_value_type(value: &JsonValue) -> &'static str {
         JsonValue::String(_) => "string",
         JsonValue::Array(_) => "array",
         JsonValue::Object(_) => "object",
-    }
-}
-
-fn resolve_manifest_paths(
-    plugin_root: &PathUri,
-    field: &'static str,
-    paths: Option<&RawPluginManifestPaths>,
-) -> Vec<PathUri> {
-    match paths {
-        Some(RawPluginManifestPaths::Path(path)) => {
-            resolve_manifest_path(plugin_root, field, Some(path))
-                .map(|path| vec![path])
-                .unwrap_or_default()
-        }
-        Some(RawPluginManifestPaths::Paths(paths)) => paths
-            .iter()
-            .filter_map(|path| resolve_manifest_path(plugin_root, field, Some(path)))
-            .collect(),
-        Some(RawPluginManifestPaths::Invalid(value)) => {
-            tracing::warn!(
-                "ignoring {field}: expected a string or string array; found {}",
-                json_value_type(value)
-            );
-            Vec::new()
-        }
-        None => Vec::new(),
     }
 }
 

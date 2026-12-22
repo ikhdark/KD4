@@ -183,7 +183,11 @@ fn record_provider_read(
         receipt["basis"] = serde_json::json!(basis);
     }
     timing.record_native_operation(
-        &entry.execution_id, &entry.call_id, "read", Some(receipt), entry.history.clone(),
+        &entry.execution_id,
+        &entry.call_id,
+        crate::turn_timing::NativeOperationKind::Read.as_str(),
+        Some(receipt),
+        entry.history.clone(),
     );
 }
 

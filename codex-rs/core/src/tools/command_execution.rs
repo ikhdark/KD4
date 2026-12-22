@@ -419,6 +419,7 @@ impl CommandExecutionLedger {
         let process_exited = exit_observed || facts.is_some_and(|facts| facts.command.exited);
         let (artifact_id, bytes, error) = artifact.model_projection();
         let output_reference = RawOutputArtifact::output_reference(Some(artifact));
+        let retention_limit = artifact.retention_limit();
         let mut result = serde_json::json!({
             "output_reference": output_reference,
             "polled_session_id": process_id, "incarnation": incarnation,
@@ -432,8 +433,8 @@ impl CommandExecutionLedger {
             "output_drained": facts.and_then(|facts| facts.command.drained),
             "exit_code": exit_code,
             "output": "", "output_complete": false, "output_reduced": true,
-            "raw_output_artifact_retention_limit_hit": artifact.retention_limit_hit(),
-            "raw_output_artifact_retention_limit_reason": artifact.retention_limit_reason(),
+            "raw_output_artifact_retention_limit_hit": retention_limit.is_some(),
+            "raw_output_artifact_retention_limit_reason": retention_limit,
             "completion_recovered": true,
             "success": command.and_then(CommandOutcome::success),
             "shutdown": command.and_then(|facts| facts.shutdown),
@@ -454,7 +455,10 @@ impl CommandExecutionLedger {
             let mut signal = signal.clone();
             if let Some(facts) = command.filter(|facts| facts.shutdown.is_some() || facts.failure) {
                 signal["collected_command_passed"] = serde_json::json!(facts.validation_passed());
-                signal["outcome"] = if facts.control_succeeded() { "success" } else { "failure" }.into();
+                let outcome = crate::session::turn_execution::SamplingToolOutcomeKind::from_control_success(
+                    facts.control_succeeded(),
+                );
+                signal["outcome"] = outcome.as_str().into();
             }
             result["_sampling_request_signal"] = signal;
         }

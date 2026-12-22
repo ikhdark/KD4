@@ -243,7 +243,7 @@ impl DynamicToolHandler {
                 .with_completed_execution(),
                 &turn,
                 &call_id,
-                "response_failure",
+                DynamicFailurePhase::ResponseFailure,
             );
             Ok(boxed_tool_output(FunctionToolFailureOutput { output, failure }))
         }
@@ -447,11 +447,22 @@ async fn validate_dynamic_response(
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DynamicFailurePhase {
+    OriginatingTurnInactive,
+    ExistingResponseOwner,
+    StartRejected,
+    CancelledBeforeDispatch,
+    ResponseMissingAfterDispatch,
+    ResponseFailure,
+}
+
 fn dynamic_failure_receipt(
     mut failure: ToolFailure,
     turn_context: &TurnContext,
     call_id: &str,
-    phase: &'static str,
+    phase: DynamicFailurePhase,
 ) -> ToolFailure {
     failure.details = Some(serde_json::json!({
         "owner_call_id": format!("{}/{call_id}", turn_context.sub_id),
@@ -503,7 +514,7 @@ async fn request_dynamic_tool(
                     ToolFailureCode::StaleInput,
                     "dynamic tool originating turn is no longer active",
                 ),
-                "originating_turn_inactive",
+                DynamicFailurePhase::OriginatingTurnInactive,
             ));
         };
         let mut ts = at.turn_state.lock().await;
@@ -520,7 +531,7 @@ async fn request_dynamic_tool(
                     ToolFailureCode::UncertainEffects,
                     format!("dynamic tool call id {event_id} is already pending"),
                 ),
-                "existing_response_owner",
+                DynamicFailurePhase::ExistingResponseOwner,
             )
         })?;
         Arc::clone(&at.turn_state)
@@ -587,7 +598,7 @@ async fn request_dynamic_tool(
             let unknown = |message| (
                 DynamicToolCallStatus::Unknown,
                 ToolFailure::new(ToolFailureCode::UncertainEffects, message),
-                "response_missing_after_dispatch",
+                DynamicFailurePhase::ResponseMissingAfterDispatch,
             );
             match outcome {
                 Some(DynamicToolOutcome::Completed(response)) => Ok(response),
@@ -601,7 +612,7 @@ async fn request_dynamic_tool(
                 ToolFailureCode::Failed,
                 "dynamic tool start was rejected by the event channel; not dispatched",
             ),
-            "start_rejected",
+            DynamicFailurePhase::StartRejected,
         )),
         None => Err((
             DynamicToolCallStatus::Cancelled,
@@ -609,7 +620,7 @@ async fn request_dynamic_tool(
                 ToolFailureCode::Cancelled,
                 "dynamic tool call was cancelled before dispatch; not dispatched",
             ),
-            "cancelled_before_dispatch",
+            DynamicFailurePhase::CancelledBeforeDispatch,
         )),
     };
     let response = match outcome {

@@ -126,11 +126,7 @@ impl TurnTimingState {
         }
         let mut state = self.state();
         if let Some(request) = state.model_requests.iter_mut().find(|request| {
-            request.sampling_request_id.as_deref() == Some(sampling_request_id)
-                && request
-                    .physical_attempt_ids
-                    .iter()
-                    .any(|id| id == physical_attempt_id)
+            request.has_attempt(sampling_request_id, physical_attempt_id)
         }) {
             request
                 .request_sha256_by_attempt
@@ -209,11 +205,7 @@ impl TurnTimingState {
         }
         drop(committed_baseline);
         if let Some(request) = state.model_requests.iter_mut().find(|request| {
-            request.sampling_request_id.as_deref() == Some(sampling_request_id)
-                && request
-                    .physical_attempt_ids
-                    .iter()
-                    .any(|id| id == physical_attempt_id)
+            request.has_attempt(sampling_request_id, physical_attempt_id)
         }) {
             request
                 .request_section_sha256_by_attempt
@@ -245,9 +237,7 @@ impl TurnTimingState {
     ) {
         let mut state = self.state();
         if let Some(request) = state.model_requests.iter_mut().find(|request| {
-            request.sampling_request_id.as_deref() == Some(sampling_request_id)
-                && request.diagnostics_owner_attempt_id.as_deref()
-                    == Some(physical_attempt_id)
+            request.owns_diagnostics(sampling_request_id, physical_attempt_id)
         }) {
             request.request_diagnostics_status = TurnTimingRequestDiagnosticsStatus::Unavailable;
         }
@@ -258,7 +248,7 @@ impl TurnTimingState {
             tracing::info!(target: "codex_core::turn_timing",
                 sampling_request_id,
                 physical_attempt_id,
-                request_diagnostics_status = "unavailable",
+                request_diagnostics_status = TurnTimingRequestDiagnosticsStatus::Unavailable.as_str(),
                 "late model request diagnostics"
             );
         }
@@ -282,8 +272,7 @@ impl TurnTimingState {
         let mut retained = false;
         if let Some(summary) = summary
             && let Some(request) = state.model_requests.iter_mut().find(|request| {
-                request.sampling_request_id.as_deref() == Some(sampling_request_id)
-                    && request.physical_attempt_ids.iter().any(|id| id == physical_attempt_id)
+                request.has_attempt(sampling_request_id, physical_attempt_id)
             })
         {
             request.stream_delivery_by_attempt.insert(physical_attempt_id.to_owned(), summary.to_owned());
@@ -323,16 +312,11 @@ impl TurnTimingState {
         stage: &'static str,
         observation: codex_protocol::timing::ResponseQueueTiming,
     ) {
-        if !matches!(stage, "api_to_mapper" | "mapper_to_turn") {
-            return;
-        }
+        let Some(stage) = super::ResponseQueueStage::from_wire(stage) else { return; };
+        let stage = stage.as_str();
         let mut state = self.state();
         if let Some(request) = state.model_requests.iter_mut().find(|request| {
-            request.sampling_request_id.as_deref() == Some(sampling_request_id)
-                && request
-                    .physical_attempt_ids
-                    .iter()
-                    .any(|id| id == physical_attempt_id)
+            request.has_attempt(sampling_request_id, physical_attempt_id)
         }) {
             request
                 .response_queue_timing_by_attempt
@@ -361,9 +345,7 @@ impl TurnTimingState {
         let late_categories = state.completed_snapshot.is_some()
             .then(|| categories.clone());
         if let Some(request) = state.model_requests.iter_mut().find(|request| {
-            request.sampling_request_id.as_deref() == Some(sampling_request_id)
-                && request.diagnostics_owner_attempt_id.as_deref()
-                    == Some(physical_attempt_id)
+            request.owns_diagnostics(sampling_request_id, physical_attempt_id)
         }) {
             request.request_token_categories = Some(categories);
             if request.fixed_prefix_reuse_eligible.is_some() {
@@ -393,9 +375,7 @@ impl TurnTimingState {
     ) {
         let mut state = self.state();
         let Some(request) = state.model_requests.iter_mut().find(|request| {
-            request.sampling_request_id.as_deref() == Some(sampling_request_id)
-                && request.diagnostics_owner_attempt_id.as_deref()
-                    == Some(physical_attempt_id)
+            request.owns_diagnostics(sampling_request_id, physical_attempt_id)
         }) else {
             return;
         };

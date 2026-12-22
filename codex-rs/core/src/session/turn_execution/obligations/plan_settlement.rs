@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::task_disposition::TaskSettlement;
 use crate::tools::context::RequiredToolTerminal;
 
 use super::super::SamplingRequestSignalCollector;
@@ -168,31 +169,28 @@ impl TurnExecutionControl {
                     capture_incomplete: self.validation_log_capture_incomplete,
                 }
             });
-        let (request_state, terminal_action) = if !unmet.is_empty()
+        let settlement = if !unmet.is_empty()
             || validation_uncertainty.is_some()
             || additional_gap.is_some()
         {
-            ("incomplete", "handoff_with_gaps")
+            TaskSettlement::HandoffWithGaps
         } else if self.plan_completed()
             && self.plan.as_ref().is_some_and(|plan| plan.obligations.completed > 0)
         {
             // Only the current input's checklist is accounted for. Neither an
             // inherited checklist nor an empty set of failures proves acceptance.
-            ("checklist_settled", "handoff_checklist_only")
+            TaskSettlement::ChecklistOnly
         } else {
-            ("acceptance_unproven", "handoff_unverified")
+            TaskSettlement::Unverified
         };
         codex_protocol::protocol::TurnCompletionAssessment {
             task_disposition: Some(codex_protocol::protocol::TurnTaskDisposition {
-                schema_version: 1,
                 plan_revision: self.plan.as_ref().map(|plan| plan.revision.clone()),
                 input_revision: Some(self.input_revision.to_string()),
                 mutation_revision,
-                request_state: request_state.into(),
-                artifact_state: "semantic_acceptance_unverified".into(),
-                terminal_action: terminal_action.into(),
-                unmet_obligations: unmet, evidence_refs,
-                authority: "host_declared_plan_and_native_validation; not independent task acceptance".into(),
+                unmet_obligations: unmet,
+                evidence_refs,
+                ..settlement.disposition("host_declared_plan_and_native_validation; not independent task acceptance")
             }),
             validation_uncertainty,
             failed_checks,
@@ -270,15 +268,15 @@ impl TurnExecutionControl {
         );
         if let Some(disposition) = assessment.task_disposition.as_mut() {
             // A failed stop hook can withhold the answer even without a plan.
-            disposition.request_state = "incomplete".into();
             // Keep all unresolved IDs, including siblings of a blocked operation.
             // This receipt never claims every obligation was attempted or blocked.
-            disposition.terminal_action = if let Some(blocked) = blocked {
+            let settlement = if let Some(blocked) = blocked {
                 disposition.evidence_refs.push(format!("native:required_tool:{}", blocked.call_id));
-                "blocked_required_operation"
+                TaskSettlement::RequiredOperationBlocked
             } else {
-                "stopped_with_unresolved_obligations"
-            }.into();
+                TaskSettlement::UnresolvedObligations
+            };
+            settlement.apply(disposition);
         }
         assessment
     }

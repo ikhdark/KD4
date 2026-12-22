@@ -17,7 +17,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use codex_api::ProviderPhase;
 use codex_api::ResponseCreateWsRequest;
+use codex_api::ScopedTokenScope;
+pub use codex_api::is_service_tier_label;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use http::HeaderValue;
 
@@ -75,9 +78,14 @@ struct ProviderObservations {
 }
 
 impl ProviderObservations {
-    fn record_service_tier(&mut self, observation: &mut codex_api::ProviderObservation, now_us: u64) {
-        let phase = match observation.phase {
-            "scoped_output_tokens" => "in_progress",
+    fn record_service_tier(
+        &mut self,
+        phase: ProviderPhase,
+        observation: &mut codex_api::ProviderObservation,
+        now_us: u64,
+    ) {
+        let phase = match phase {
+            ProviderPhase::ScopedOutputTokens => ProviderPhase::InProgress,
             phase => phase,
         };
         let id = observation.response_id.as_deref();
@@ -87,7 +95,7 @@ impl ProviderObservations {
             || id.is_none()
             || self.response_id.as_deref().is_some_and(|previous| Some(previous) != id);
         let tier = observation.response_service_tier.take();
-        if phase == "completed" && !invalid {
+        if phase == ProviderPhase::Completed && !invalid {
             self.completed_response_service_tier = Some(tier.clone());
         }
         if tier.is_none() && !observation.response_service_tier_invalid {
@@ -105,7 +113,7 @@ impl ProviderObservations {
             });
         if !self.response_service_tier_invalid
             && let Some(tier) = tier.as_ref()
-            && (phase == "completed" || self.response_service_tier.is_none())
+            && (phase == ProviderPhase::Completed || self.response_service_tier.is_none())
         {
             self.response_service_tier = Some(tier.clone());
         }
@@ -128,17 +136,11 @@ impl ProviderObservations {
 
 #[derive(Debug, Clone, serde::Serialize)]
 struct ProviderTierObservation {
-    phase: &'static str,
+    phase: ProviderPhase,
     at_us: u64,
     response_id: Option<String>,
     service_tier: Option<String>,
     invalid: bool,
-}
-
-pub fn is_service_tier_label(tier: &str) -> bool {
-    !tier.is_empty()
-        && tier.len() <= 64
-        && tier.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -248,12 +250,13 @@ impl ModelAttemptClock {
     pub(super) fn record_provider_observation(
         &self,
         mut observation: codex_api::ProviderObservation,
+        phase: Option<ProviderPhase>,
     ) {
         if let Some(count) = observation.output_token_receipts {
             let now_us = self.elapsed_us();
             let mut offsets = self.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let receipts = offsets.token_receipts.get_or_insert_with(|| ModelTokenReceipts {
-                version: 1, basis: ModelTokenReceipts::TEXT_LOGPROBS, ..Default::default()
+                version: 1, basis: TokenReceiptBasis::TextLogprobs, ..Default::default()
             });
             receipts.invalid |= receipts.scopes.is_some();
             receipts.record_batch(count, now_us);
@@ -261,44 +264,42 @@ impl ModelAttemptClock {
         }
         // Fixed control vocabulary bounds memory; receipt batches above share
         // this existing clock lock without IO, awaits or nested locks.
-        if !matches!(observation.phase, "created" | "queued" | "in_progress" | "completed"
-            | "completed_rejected" | "failed" | "incomplete" | "reasoning_started"
-            | "reasoning_finished" | "safety_buffering" | "scoped_output_tokens" | "server_timing") {
+        let Some(phase) = phase.filter(|phase| *phase != ProviderPhase::OutputTokens) else {
             return;
-        }
+        };
         let now_us = self.elapsed_us();
         let mut offsets = self.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if observation.scoped_token_receipt_invalid || observation.scoped_token_receipt.is_some() {
             let ModelAttemptOffsets { token_receipts, provider_observations, .. } = &mut *offsets;
             let receipts = token_receipts.get_or_insert_with(|| ModelTokenReceipts {
                 version: 1,
-                basis: ModelTokenReceipts::SCOPED,
+                basis: TokenReceiptBasis::Scoped,
                 ..Default::default()
             });
             receipts.invalid |= observation.scoped_token_receipt_invalid;
             if let Some(packet) = observation.scoped_token_receipt.as_ref() {
                 let expected = provider_observations.as_ref().filter(|evidence| !evidence.invalid)
                     .and_then(|evidence| evidence.response_id.as_deref());
-                receipts.record_scoped(packet, expected, &observation, now_us);
+                receipts.record_scoped(packet, expected, phase, &observation, now_us);
             }
         }
-        if observation.phase == "scoped_output_tokens" {
+        if phase == ProviderPhase::ScopedOutputTokens {
             // An in-progress frame can carry independent tier and token receipts.
             if observation.response_service_tier.is_some() || observation.response_service_tier_invalid {
                 offsets.provider_observations.get_or_insert_with(|| ProviderObservations {
                     version: 1, ..Default::default()
-                }).record_service_tier(&mut observation, now_us);
+                }).record_service_tier(phase, &mut observation, now_us);
             }
             return;
         }
-        if observation.phase == "completed"
+        if phase == ProviderPhase::Completed
             && let Some(receipts) = offsets.token_receipts.as_mut()
             && receipts.scopes.is_none()
         {
             receipts.text_delta_bytes = observation.text_delta_bytes;
             receipts.text_final_bytes = observation.text_final_bytes;
             receipts.text_complete = observation.text_token_receipts_complete && !receipts.invalid
-                && receipts.basis == ModelTokenReceipts::TEXT_LOGPROBS
+                && receipts.basis == TokenReceiptBasis::TextLogprobs
                 && observation.text_delta_bytes > 0
                 && observation.text_delta_bytes == observation.text_final_bytes;
             receipts.reported_output_tokens = observation.reported_output_tokens;
@@ -309,10 +310,10 @@ impl ModelAttemptClock {
             version: 1, ..Default::default()
         });
         evidence.invalid |= observation.invalid_source_fields || now_us == u64::MAX;
-        evidence.record_service_tier(&mut observation, now_us);
+        evidence.record_service_tier(phase, &mut observation, now_us);
         // A locally rejected completion can still carry owned diagnostic data,
         // but only an accepted completion can qualify the attempt's output receipts.
-        if matches!(observation.phase, "completed" | "completed_rejected") {
+        if matches!(phase, ProviderPhase::Completed | ProviderPhase::CompletedRejected) {
             evidence.reasoning_input = observation.reasoning_input;
             evidence.prompt_cache_diagnostics_invalid |= observation.prompt_cache_diagnostics_invalid;
             if let Some(diagnostics) = observation.prompt_cache_diagnostics {
@@ -321,7 +322,7 @@ impl ModelAttemptClock {
                 evidence.prompt_cache_diagnostics.get_or_insert(diagnostics);
             }
         }
-        if observation.phase == "server_timing" {
+        if phase == ProviderPhase::ServerTiming {
             evidence.server_timing_events = evidence.server_timing_events.saturating_add(1);
             evidence.server_timing_invalid |= observation.server_timing_invalid;
             if let Some(timing) = observation.server_timing {
@@ -350,12 +351,12 @@ impl ModelAttemptClock {
             evidence.first_safety_buffering_us.get_or_insert(now_us);
             evidence.invalid |= evidence.safety_buffering_events == u64::MAX;
         }
-        match observation.phase {
-            "reasoning_started" => {
+        match phase {
+            ProviderPhase::ReasoningStarted => {
                 evidence.reasoning_item_spans_invalid |=
                     evidence.reasoning_item_open_us.replace(now_us).is_some();
             }
-            "reasoning_finished" => match evidence.reasoning_item_open_us.take() {
+            ProviderPhase::ReasoningFinished => match evidence.reasoning_item_open_us.take() {
                 Some(started) if started <= now_us => {
                     evidence.reasoning_item_span_us =
                         evidence.reasoning_item_span_us.saturating_add(now_us - started);
@@ -366,7 +367,7 @@ impl ModelAttemptClock {
             },
             _ => {}
         }
-        let phase = evidence.phases.entry(observation.phase).or_default();
+        let phase = evidence.phases.entry(phase.as_str()).or_default();
         if phase.count == 0 {
             phase.first_us = now_us;
         }
@@ -473,7 +474,7 @@ impl ModelAttemptClock {
     /// Keeps the silence that ended the response, otherwise the longest one.
     pub(super) fn record_response_silence(&self, silence: codex_api::ResponseSilence) {
         let mut offsets = self.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if silence.state == "ended_response"
+        if silence.ended_response()
             || offsets.response_silence.as_ref().is_none_or(|kept| silence.silence_us >= kept.silence_us)
         {
             offsets.response_silence = Some(silence);
@@ -528,12 +529,21 @@ impl ModelAttemptClock {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+enum TokenReceiptBasis {
+    #[default]
+    #[serde(rename = "provider_output_text_logprobs")]
+    TextLogprobs,
+    #[serde(rename = "provider_scoped_token_receipts_v1")]
+    Scoped,
+}
+
 /// Complete, provider-identified token receipts, aggregated without token content.
 /// Tokens in one provider batch share the same client receipt timestamp.
 #[derive(Debug, Default, Clone, serde::Serialize)]
 struct ModelTokenReceipts {
     version: u32,
-    basis: &'static str,
+    basis: TokenReceiptBasis,
     token_count: u64,
     first_token_us: Option<u64>,
     last_token_us: Option<u64>,
@@ -561,9 +571,6 @@ struct ModelTokenScopes {
 }
 
 impl ModelTokenReceipts {
-    const SCOPED: &'static str = "provider_scoped_token_receipts_v1";
-    const TEXT_LOGPROBS: &'static str = "provider_output_text_logprobs";
-
     fn record_batch(&mut self, count: u64, now_us: u64) {
         if let Some(previous) = self.last_token_us {
             self.invalid |= now_us < previous;
@@ -580,7 +587,7 @@ impl ModelTokenReceipts {
         if self.token_count > 1 {
             self.max_inter_token_gap_us.get_or_insert(0);
         }
-        let ceiling = if self.basis == Self::SCOPED {
+        let ceiling = if self.basis == TokenReceiptBasis::Scoped {
             codex_api::MAX_SCOPED_RECEIPT_OUTPUT_TOKENS
         } else {
             262_144
@@ -589,12 +596,17 @@ impl ModelTokenReceipts {
             || now_us == u64::MAX || self.inter_token_stall_us == u64::MAX;
     }
 
-    fn record_scoped(&mut self, packet: &serde_json::Value, expected: Option<&str>,
+    fn record_scoped(&mut self, packet: &serde_json::Value, expected: Option<&str>, phase: ProviderPhase,
                      observation: &codex_api::ProviderObservation, now_us: u64) {
-        self.invalid |= self.basis != Self::SCOPED || self.complete;
+        self.invalid |= self.basis != TokenReceiptBasis::Scoped || self.complete;
         let identity = packet.get("response_id").and_then(serde_json::Value::as_str);
         let reference = packet.get("evidence_ref").and_then(serde_json::Value::as_str);
-        let scope = packet.get("scope").and_then(serde_json::Value::as_str);
+        let Some(scope) = packet.get("scope").and_then(serde_json::Value::as_str)
+            .and_then(ScopedTokenScope::from_wire)
+        else {
+            self.invalid = true;
+            return;
+        };
         let count = packet.get("token_count").and_then(serde_json::Value::as_u64);
         let sequence = packet.get("sequence").and_then(serde_json::Value::as_u64);
         let scopes = self.scopes.get_or_insert_with(ModelTokenScopes::default);
@@ -613,25 +625,21 @@ impl ModelTokenReceipts {
         }
         self.invalid |= scopes.response_id != identity || scopes.evidence_ref != reference;
         scopes.next_sequence = scopes.next_sequence.saturating_add(1);
-        if scope == Some("complete") {
+        let Some(index) = scope.index() else {
             let reported = packet.get("scope_counts").cloned()
                 .and_then(|value| serde_json::from_value::<[u64; 3]>(value).ok());
             scopes.reported_counts = reported;
             scopes.reported_reasoning_tokens = observation.reported_reasoning_tokens;
             self.reported_output_tokens = observation.reported_output_tokens;
-            self.complete = !self.invalid && observation.phase == "completed" && count == Some(0)
+            self.complete = !self.invalid && phase == ProviderPhase::Completed && count == Some(0)
                 && reported == Some(scopes.counts)
                 && scopes.reported_reasoning_tokens == Some(scopes.counts[1])
                 && self.reported_output_tokens == Some(self.token_count)
                 && scopes.counts.iter().copied().sum::<u64>() == self.token_count;
             self.invalid |= !self.complete;
             return;
-        }
-        let index = match scope {
-            Some("text") => 0, Some("reasoning") => 1, Some("tool") => 2,
-            _ => { self.invalid = true; return; }
         };
-        if observation.phase != "scoped_output_tokens"
+        if phase != ProviderPhase::ScopedOutputTokens
             || !count.is_some_and(|value| (1..=codex_api::MAX_SCOPED_RECEIPT_OUTPUT_TOKENS).contains(&value))
         {
             self.invalid = true;

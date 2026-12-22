@@ -23,11 +23,27 @@ pub(crate) struct LineMapSource {
     total_lines: usize,
 }
 
+crate::status::artifact_status!(LineMappingStatus {
+    Mapped => "mapped",
+    Ambiguous => "ambiguous",
+    Unmapped => "unmapped",
+});
+
+impl LineMappingStatus {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Mapped => "unique_equal_line_in_ordered_diff",
+            Self::Ambiguous => "duplicate_or_unaligned_equal_text",
+            Self::Unmapped => "deleted_or_replaced",
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct LineMapping {
     before_line: usize,
     after_line: Option<usize>,
-    status: &'static str,
+    status: LineMappingStatus,
     reason: &'static str,
 }
 
@@ -72,7 +88,7 @@ async fn load_source(
     )
     .await?;
     let meta = &snapshot.metadata;
-    if snapshot.historical_authenticity() != "authenticated"
+    if snapshot.authenticity() != crate::HistoricalAuthenticity::Authenticated
         || !meta.coverage_complete()
         || meta.canonical_bytes != meta.retained_bytes
         || meta.canonical_bytes != snapshot.bytes.len() as u64
@@ -166,22 +182,18 @@ pub async fn map_lines(
             let line = old_lines[index];
             let duplicate = old_counts[line] > 1 || new_counts.get(line).copied().unwrap_or(0) > 1;
             let equal = change.tag() == similar::ChangeTag::Equal;
-            let (status, reason, after_line) = if equal && !duplicate {
-                (
-                    "mapped",
-                    "unique_equal_line_in_ordered_diff",
-                    change.new_index().map(|i| i + 1),
-                )
+            let (status, after_line) = if equal && !duplicate {
+                (LineMappingStatus::Mapped, change.new_index().map(|i| i + 1))
             } else if equal || new_counts.contains_key(line) {
-                ("ambiguous", "duplicate_or_unaligned_equal_text", None)
+                (LineMappingStatus::Ambiguous, None)
             } else {
-                ("unmapped", "deleted_or_replaced", None)
+                (LineMappingStatus::Unmapped, None)
             };
             mappings.push(LineMapping {
                 before_line: index + 1,
                 after_line,
                 status,
-                reason,
+                reason: status.reason(),
             });
         }
         check_cancelled(&cancellation)?;

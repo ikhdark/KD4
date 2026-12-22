@@ -3,8 +3,39 @@
 use super::ValidationOperation;
 use super::arguments::option_flags;
 
+pub(super) const NON_CHECK_FLAGS: &[&str] = &[
+    "--help",
+    "-h",
+    "--version",
+    "-v",
+    "--init",
+    "--showConfig",
+    "--listFilesOnly",
+    "--print-config",
+    "--inspect-config",
+    "--env-info",
+    "--find-config-path",
+    "--fix",
+    "--fix-dry-run",
+    "--write",
+    "--dry",
+    "--watch",
+    "--no-check",
+    "--no-list-different",
+];
+
+/// Share the literal compiler boundary without treating arbitrary Node
+/// scripts, runtime flags or wrappers as TypeScript source operands.
+pub fn node_typescript_args(args: &[String]) -> Option<&[String]> {
+    let (script, tail) = args.split_first()?;
+    (!script.starts_with('-') && std::path::Path::new(script).ends_with("node_modules/typescript/bin/tsc"))
+        .then_some(tail)
+}
+
 pub(super) fn operation(binary: &str, args: &[String]) -> Option<ValidationOperation> {
-    let (binary, args) = if binary == "node" {
+    let (binary, args) = if binary == "node" && let Some(tail) = node_typescript_args(args) {
+        ("tsc", tail)
+    } else if binary == "node" {
         // Only the literal script position: flags for eval, preload, syntax
         // checks or the test runner must stay with Node's own parser.
         let (script, tail) = args.split_first()?;
@@ -12,9 +43,7 @@ pub(super) fn operation(binary: &str, args: &[String]) -> Option<ValidationOpera
             return None;
         }
         let script = std::path::Path::new(script);
-        let tool = if script.ends_with("node_modules/typescript/bin/tsc") {
-            "tsc"
-        } else if script.ends_with("node_modules/eslint/bin/eslint.js") {
+        let tool = if script.ends_with("node_modules/eslint/bin/eslint.js") {
             "eslint"
         } else if script.ends_with("node_modules/prettier/bin/prettier.cjs")
             || script.ends_with("node_modules/prettier/bin-prettier.js")
@@ -28,6 +57,10 @@ pub(super) fn operation(binary: &str, args: &[String]) -> Option<ValidationOpera
         (binary, args)
     };
 
+    // TypeScript consumes dash-prefixed option values, even a literal "--".
+    if matches!(binary, "tsc" | "vue-tsc") {
+        return super::typescript::is_check(args).then_some(ValidationOperation::Check);
+    }
     let options = args.split(|arg| arg == "--").next().unwrap_or_default();
     if binary == "git" {
         // A pathspec named --check or an ordinary diff is not a check.
@@ -43,7 +76,6 @@ pub(super) fn operation(binary: &str, args: &[String]) -> Option<ValidationOpera
         .then_some(ValidationOperation::Check);
     }
     let values: &[&str] = match binary {
-        "tsc" | "vue-tsc" => &["--project", "-p", "--target", "-t", "--module", "-m"],
         "eslint" => &[
             "--config",
             "-c",
@@ -64,26 +96,7 @@ pub(super) fn operation(binary: &str, args: &[String]) -> Option<ValidationOpera
     };
     let flags = option_flags(options, values);
     let has = |names: &[&str]| flags.iter().any(|flag| names.contains(flag));
-    if has(&[
-        "--help",
-        "-h",
-        "--version",
-        "-v",
-        "--init",
-        "--showConfig",
-        "--listFilesOnly",
-        "--print-config",
-        "--inspect-config",
-        "--env-info",
-        "--find-config-path",
-        "--fix",
-        "--fix-dry-run",
-        "--write",
-        "--dry",
-        "--watch",
-        "--no-check",
-        "--no-list-different",
-    ]) || options.iter().any(|arg| {
+    if has(NON_CHECK_FLAGS) || options.iter().any(|arg| {
         matches!(
             arg.as_str(),
             "--check=false" | "--list-different=false" | "--noEmit=false"
@@ -92,15 +105,6 @@ pub(super) fn operation(binary: &str, args: &[String]) -> Option<ValidationOpera
         return None;
     }
     match binary {
-        "tsc" | "vue-tsc"
-            if has(&["--noEmit"])
-                && !has(&["-w"])
-                && !options
-                    .windows(2)
-                    .any(|pair| pair[0] == "--noEmit" && pair[1] == "false") =>
-        {
-            Some(ValidationOperation::Check)
-        }
         "eslint" => Some(ValidationOperation::Lint),
         "prettier" if has(&["--check", "-c", "--list-different", "-l"]) && !has(&["-w"]) => {
             Some(ValidationOperation::Lint)

@@ -2,6 +2,8 @@
 //! the same identifier and set constraints as local construction.
 
 use std::collections::BTreeSet;
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::fmt;
 use std::num::NonZeroU32;
 
@@ -10,6 +12,43 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 use serde::de::Error as _;
+/// Bounded duplicate detection, not an allocator or an active-operation registry.
+/// Each channel records IDs at its own admission or completion boundary.
+pub struct RecentIds<Id> {
+    ids: HashSet<Id>,
+    order: VecDeque<Id>,
+}
+
+impl<Id> Default for RecentIds<Id> {
+    fn default() -> Self {
+        Self {
+            ids: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<Id: Clone + Eq + std::hash::Hash> RecentIds<Id> {
+    pub fn contains(&self, id: &Id) -> bool {
+        self.ids.contains(id)
+    }
+
+    /// Rejected duplicates never extend the window.
+    pub fn remember(&mut self, id: Id) -> bool {
+        const LIMIT: usize = 4096;
+        if !self.ids.insert(id.clone()) {
+            return false;
+        }
+        self.order.push_back(id);
+        if self.order.len() > LIMIT
+            && let Some(expired) = self.order.pop_front()
+        {
+            self.ids.remove(&expired);
+        }
+        true
+    }
+}
+
 
 /// Correlates one client operation request with the host's response.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]

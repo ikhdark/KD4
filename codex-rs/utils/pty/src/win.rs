@@ -64,6 +64,7 @@ mod pseudo_console;
 
 pub use conpty::ConPtySystem;
 pub use job::JobCustodyDiagnostic;
+pub use job::JobCustodyPhase;
 pub use job::JobObject;
 pub use job::set_job_custody_sink;
 pub use pseudo_console::PsuedoCon;
@@ -276,11 +277,8 @@ impl ChildKiller for WinChildKiller {
     }
 }
 
-fn terminate_process(process: &Mutex<OwnedHandle>) -> IoResult<()> {
-    let process = process
-        .lock()
-        .map_err(|_| IoError::other("process handle lock poisoned"))?;
-    // SAFETY: The mutex guard keeps the owned process handle live and prevents replacement
+pub(crate) fn terminate_process(process: &impl AsRawHandle) -> IoResult<()> {
+    // SAFETY: both callers retain the owned handle (or its mutex guard)
     // until TerminateProcess returns.
     let terminated = unsafe { TerminateProcess(process.as_raw_handle() as _, 1) };
     if terminated == 0 {
@@ -290,6 +288,21 @@ fn terminate_process(process: &Mutex<OwnedHandle>) -> IoResult<()> {
     }
 }
 
+pub(crate) fn root_fallback_error(
+    transport: &str,
+    job_error: IoError,
+    result: IoResult<()>,
+) -> IoError {
+    // Killing only the root cannot establish that its descendants stopped.
+    let fallback = match result {
+        Ok(()) => "succeeded".to_owned(),
+        Err(error) => format!("also failed: {error}"),
+    };
+    IoError::other(format!(
+        "failed to terminate {transport} job ({job_error}); root process fallback {fallback}"
+    ))
+}
+
 fn terminate_job_or_process(job: &JobObject, process: &Mutex<OwnedHandle>) -> IoResult<()> {
     match job.terminate() {
         Ok(()) => Ok(()),
@@ -297,13 +310,11 @@ fn terminate_job_or_process(job: &JobObject, process: &Mutex<OwnedHandle>) -> Io
             log::warn!(
                 "ConPTY failed to terminate process tree; terminating root process: {job_err}"
             );
-            let fallback = match terminate_process(process) {
-                Ok(()) => "succeeded".to_owned(),
-                Err(err) => format!("also failed: {err}"),
-            };
-            Err(IoError::other(format!(
-                "failed to terminate ConPTY job ({job_err}); root process fallback {fallback}"
-            )))
+            let fallback = process
+                .lock()
+                .map_err(|_| IoError::other("process handle lock poisoned"))
+                .and_then(|handle| terminate_process(&*handle));
+            Err(root_fallback_error("ConPTY", job_err, fallback))
         }
     }
 }

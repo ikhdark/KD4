@@ -53,6 +53,73 @@ pub struct WalkStop {
     pub partially_examined: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WalkStopReason {
+    ExaminationLimit,
+    EntryLimit,
+    ResponseBytes,
+    GitignoreUnavailable,
+    DepthLimit,
+    DirectoryLimit,
+    FrontierLimit,
+}
+
+impl WalkStopReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExaminationLimit => "examination_limit",
+            Self::EntryLimit => "entry_limit",
+            Self::ResponseBytes => "response_bytes",
+            Self::GitignoreUnavailable => "gitignore_unavailable",
+            Self::DepthLimit => "depth_limit",
+            Self::DirectoryLimit => "directory_limit",
+            Self::FrontierLimit => "frontier_limit",
+        }
+    }
+}
+
+impl WalkStop {
+    /// Preserve unknown reasons from other peers without inferring a known cutoff.
+    pub fn known_reason(&self) -> Option<WalkStopReason> {
+        [
+            WalkStopReason::ExaminationLimit,
+            WalkStopReason::EntryLimit,
+            WalkStopReason::ResponseBytes,
+            WalkStopReason::GitignoreUnavailable,
+            WalkStopReason::DepthLimit,
+            WalkStopReason::DirectoryLimit,
+            WalkStopReason::FrontierLimit,
+        ]
+        .into_iter()
+        .find(|reason| reason.as_str() == self.reason)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WalkSkip {
+    DirectorySymlink,
+    NonFileOrDirectory,
+    PatternFilter,
+    Gitignored,
+    HiddenDirectorySubtree,
+    DuplicateDirectorySubtree,
+    InaccessibleOrInvalid,
+}
+
+impl WalkSkip {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectorySymlink => "directory_symlink",
+            Self::NonFileOrDirectory => "non_file_or_directory",
+            Self::PatternFilter => "pattern_filter",
+            Self::Gitignored => "gitignored",
+            Self::HiddenDirectorySubtree => "hidden_directory_subtree",
+            Self::DuplicateDirectorySubtree => "duplicate_directory_subtree",
+            Self::InaccessibleOrInvalid => "inaccessible_or_invalid",
+        }
+    }
+}
+
 /// Totals for eligible descendants observed during the same bounded scan.
 /// The root is excluded. Bytes are logical file sizes counted per path,
 /// not unique objects or allocated storage. Errors/cutoffs make totals partial.
@@ -105,9 +172,9 @@ pub struct WalkOutcome {
     pub applied_filters: Option<WalkFilters>,
 }
 
-pub(crate) fn record_walk_skip(outcome: &mut WalkOutcome, reason: &str) {
+pub(super) fn record_walk_skip(outcome: &mut WalkOutcome, reason: WalkSkip) {
     if let Some(summary) = &mut outcome.summary {
-        *summary.skipped.entry(reason.into()).or_default() += 1;
+        *summary.skipped.entry(reason.as_str().into()).or_default() += 1;
     }
 }
 
@@ -117,7 +184,7 @@ pub(crate) fn record_walk_stop(
     root: &PathUri,
     path: PathUri,
     partially_examined: bool,
-    reason: &str,
+    reason: WalkStopReason,
     effective_limit: usize,
 ) {
     outcome.truncated = true;
@@ -127,7 +194,7 @@ pub(crate) fn record_walk_stop(
     }
     let stop = WalkStop {
         path,
-        reason: reason.into(),
+        reason: reason.as_str().into(),
         effective_limit,
         partially_examined,
     };
@@ -144,7 +211,7 @@ pub(crate) fn record_walk_stop(
 fn frontier_fallback(root: &PathUri) -> WalkStop {
     WalkStop {
         path: root.clone(),
-        reason: "frontier_limit".into(),
+        reason: WalkStopReason::FrontierLimit.as_str().into(),
         effective_limit: MAX_WALK_FRONTIER,
         partially_examined: true,
     }
@@ -157,7 +224,7 @@ pub(crate) fn push_walk_error(
     path: PathUri,
     message: String,
 ) -> bool {
-    record_walk_skip(outcome, "inaccessible_or_invalid");
+    record_walk_skip(outcome, WalkSkip::InaccessibleOrInvalid);
     push_walk_diagnostic(outcome, budget, path, message)
 }
 

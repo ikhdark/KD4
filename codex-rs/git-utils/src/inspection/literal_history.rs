@@ -12,7 +12,7 @@ use super::check_inspection_argv;
 use super::repository_root;
 use crate::historical::read_git;
 use crate::historical::read_git_command;
-use crate::historical::relative_git_path;
+use crate::historical::relative_git_paths;
 use crate::historical::spawn_git_read;
 use crate::historical::valid_oid;
 use crate::operations::GitCommandControl;
@@ -26,12 +26,24 @@ pub struct LiteralHistory {
     commits_truncated: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiteralDirection {
+    Introduced,
+    Removed,
+    Mixed,
+}
+
+impl LiteralDirection {
+    pub const ALL: [Self; 3] = [Self::Introduced, Self::Removed, Self::Mixed];
+}
+
 #[derive(Serialize)]
 struct LiteralHistoryCommit {
     commit_oid: String,
     added_matching_lines: usize,
     removed_matching_lines: usize,
-    direction: &'static str,
+    direction: LiteralDirection,
 }
 
 impl DiffRequest {
@@ -61,11 +73,7 @@ impl DiffRequest {
         if !(1..=100).contains(&max_commits) || !(1..=64).contains(&self.paths.len()) {
             return Err("literal history requires 1..100 commits and 1..64 literal paths".into());
         }
-        let paths = self
-            .paths
-            .iter()
-            .map(|path| relative_git_path(path))
-            .collect::<Result<Vec<_>, _>>()?;
+        let paths = relative_git_paths(&self.paths)?;
         spawn_git_read(move |control| {
             let root = repository_root(&cwd, control)?;
             capture_literal_history(&root, &head, paths, literal, max_commits, control)
@@ -205,9 +213,9 @@ fn capture_literal_history(
         }
         let direction = match (added, removed) {
             (0, 0) => return Err("selected commit had no matching added or deleted lines".into()),
-            (_, 0) => "introduced",
-            (0, _) => "removed",
-            _ => "mixed",
+            (_, 0) => LiteralDirection::Introduced,
+            (0, _) => LiteralDirection::Removed,
+            _ => LiteralDirection::Mixed,
         };
         commits.push(LiteralHistoryCommit {
             commit_oid: commit_oid.to_string(),

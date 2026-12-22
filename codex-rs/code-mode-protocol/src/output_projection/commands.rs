@@ -2,13 +2,23 @@ use codex_protocol::ToolName;
 use serde_json::Value;
 
 use super::exact_byte_selector_key;
+use crate::RetrievalAvailability;
+use crate::command_outcome::ExecutionState;
+
+// A projection may use the declared state without certifying process exit.
+// Checks requiring corroboration must still inspect process_exited separately.
+pub(super) fn exited_without_handle(raw: &Value) -> bool {
+    raw["execution_state"] == ExecutionState::Exited.as_str() && raw["session_id"].is_null()
+}
 
 fn complete_capture(reference: &Value) -> bool {
     reference["capture_complete"] == true && reference["missing_bytes"] == 0
 }
 
-fn available_capture(reference: &Value) -> bool {
-    complete_capture(reference) && reference["retrieval_availability"] == "available"
+/// Capture and retrieval are independent. Neither fact proves artifact identity.
+pub fn available_capture(reference: &Value) -> bool {
+    complete_capture(reference)
+        && reference["retrieval_availability"] == RetrievalAvailability::Available.as_str()
 }
 
 pub(super) fn project_command(
@@ -32,9 +42,8 @@ pub(super) fn project_command(
     }
     // Omit only facts implied by an explicit, matching control field.
     // Contradictions and unknown lifecycle states must remain diagnosable.
-    if object.get("execution_state").and_then(Value::as_str) == Some("exited")
-        && object.get("process_exited") == Some(&Value::Bool(true))
-    {
+    let exited = object.get("execution_state").and_then(Value::as_str) == Some(ExecutionState::Exited.as_str());
+    if exited && object.get("process_exited") == Some(&Value::Bool(true)) {
         projected.shift_remove("process_exited");
     }
     if object.get("output_complete") == Some(&Value::Bool(true))
@@ -48,7 +57,7 @@ pub(super) fn project_command(
         projected.shift_remove("raw_output_artifact_bytes");
         // The same holds for its reference once the exited command's whole,
         // completely captured log is this view. Polls and partial captures keep it.
-        if object.get("execution_state").and_then(Value::as_str) == Some("exited")
+        if exited
             && object.get("session_id").is_none_or(Value::is_null)
             && object.get("streams_complete") == Some(&Value::Bool(true))
             && object.get("output_reference").is_some_and(complete_capture)

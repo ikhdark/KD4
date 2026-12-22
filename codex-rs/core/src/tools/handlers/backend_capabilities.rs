@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use codex_exec_server::CapabilityQuery;
+use codex_exec_server::CapabilitySupport;
 use codex_tools::JsonSchema;
 use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiTool;
@@ -144,7 +145,9 @@ impl ToolExecutor<ToolInvocation> for BackendCapabilitiesHandler {
                     "capabilities":{"type":"object","properties":{
                         "schemaVersion":{"type":"integer"}, "manifest":{"type":["object","null"]},
                         "inventoryComplete":{"type":"boolean"},
-                        "operations":{"type":"object","additionalProperties":{"enum":["supported","unsupported","unknown"]}}
+                        "operations":{"type":"object","additionalProperties":{"enum":[
+                            CapabilitySupport::Supported, CapabilitySupport::Unsupported, CapabilitySupport::Unknown,
+                        ]}}
                     },"required":["schemaVersion","manifest","inventoryComplete","operations"]}
                 },
                 "required":["environment_id","cwd","configuration_revision","advisory_only","capabilities"]

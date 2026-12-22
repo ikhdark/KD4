@@ -4,18 +4,17 @@ use codex_protocol::error::CodexErr;
 use codex_tools::ToolOutputOutcome;
 use crate::agent::task_capabilities::TypedToolClass;
 use crate::scoped_workspace_gate::WORKSPACE_GATE_CALL;
+use crate::session::turn_execution::AuthoritativeWaitDisposition;
 use crate::scoped_workspace_gate::WorkspaceGateCall;
 use crate::tools::context::RequiredToolTerminal;
-use crate::tools::context::RequiredToolTerminalCause;
 use crate::tools::router::ToolCall;
 
 use super::*;
 use super::completion::required_tool_terminal;
-use super::completion::reused_failure_completion;
+use super::completion::reused_failure_diagnosis;
 use super::completion::settles_interrupted_tool_call;
-use super::completion::suppressed_function_response;
 use super::timing::ToolCallTimingGuard;
-use super::timing::tool_dispatch_outcome_label;
+use super::timing::tool_dispatch_outcome;
 use super::workspace_evidence::classify_workspace_call_at_admission_with_scope;
 use super::workspace_evidence::refreshes_native_command_dependencies;
 
@@ -44,13 +43,16 @@ impl ToolCallRuntime {
         }
     }
 
-    /// These handlers already consume steering without aborting their owner.
-    /// Resolve registrations first so configured namespaces keep that behavior.
-    pub(crate) fn tool_yields_on_steering(&self, tool_name: &codex_tools::ToolName) -> bool {
-        let semantic = self.semantic_tool_name(tool_name);
-        crate::tools::code_mode::is_orchestration_tool_name(&semantic)
-            || semantic == codex_tools::ToolName::plain("sleep")
-            || semantic == codex_tools::ToolName::plain("wait_agent")
+    /// Classify the resolved handler, not the public group envelope. Selected
+    /// completion waits observe cancellation, not the ordinary input queue.
+    fn tool_yields_on_steering(semantic: &codex_tools::ToolName, payload: &ToolPayload) -> bool {
+        if semantic == &codex_tools::ToolName::plain("wait_agent") {
+            return matches!(payload, ToolPayload::Function { arguments }
+                if serde_json::from_str::<serde_json::Value>(arguments)
+                    .is_ok_and(|args| args["targets"].is_null()));
+        }
+        crate::tools::code_mode::is_orchestration_tool_name(semantic)
+            || semantic == &codex_tools::ToolName::plain("sleep")
     }
 
     pub(crate) fn take_eager_read_eligibility_with_proof(
@@ -85,13 +87,14 @@ impl ToolCallRuntime {
         eligible
     }
 
-    pub(crate) fn handle_model_tool_call_with_admission(
+    pub(crate) async fn handle_model_tool_call_with_admission(
         self,
         call: ToolCall,
         cancellation_token: CancellationToken,
         timing: Arc<ToolDispatchTiming>,
         admission_hint: Option<(crate::tool_history::WorkspaceCallClassification, bool)>,
-    ) -> impl std::future::Future<Output = Result<ToolCallCompletion, CodexErr>> {
+        authoring_epoch: u64,
+    ) -> Result<ToolCallCompletion, CodexErr> {
         // Admit the exact registered outer control before resolving its operation.
         // A grouped control may select a private member; naming that member
         // directly does not confer the group's authority.
@@ -100,18 +103,11 @@ impl ToolCallRuntime {
         let Some(router) = router.filter(|_| {
             exposure == Some(crate::tools::registry::ToolExposure::DirectModelOnly)
         }) else {
-            return Either::Left(std::future::ready(Ok(
-                self.refuse_model_tool_call_outside_code_mode(call, exposure, timing),
-            )));
+            return Ok(self.refuse_model_tool_call_outside_code_mode(call, exposure, timing));
         };
-        let resolved = router.resolve_tool_call(call.clone());
-        let resolved = match resolved {
+        let resolved = match router.resolve_tool_call(call.clone()) {
             Ok(resolved) => resolved,
-            Err(error) => {
-                return Either::Left(std::future::ready(Ok(
-                    self.reject_unresolved_model_tool_call(call, error, timing),
-                )));
-            }
+            Err(error) => return Ok(self.reject_unresolved_model_tool_call(call, error, timing)),
         };
         // An eager classification of the group envelope is not evidence for
         // the selected operation. Reclassify its original argument contract.
@@ -160,7 +156,9 @@ impl ToolCallRuntime {
             tool_name: call.tool_name.to_string(),
             call_id: call.call_id.clone(),
         };
-        Either::Right(WORKSPACE_GATE_CALL.scope(gate_call, crate::tools::tool_dispatch_trace::scope_tool_blocking_timing(Arc::clone(&timing), async move {
+        let steering = (!Self::tool_yields_on_steering(&semantic_tool_name, &call.payload))
+            .then(|| (Arc::clone(&self.session), cancellation_token.clone()));
+        let execution = WORKSPACE_GATE_CALL.scope(gate_call, crate::tools::tool_dispatch_trace::scope_tool_blocking_timing(Arc::clone(&timing), async move {
             self.ensure_execution_allowed().map_err(|error| CodexErr::Fatal(error.to_string()))?;
             timing.mark_first_poll();
             let _tool_call_timing_guard = tool_call_timing_guard;
@@ -185,17 +183,15 @@ impl ToolCallRuntime {
                 && let Some(registration) = signal_registration.as_ref()
                 && let Some(guard) = registration.suppressed_failure.as_ref()
             {
-                let completion =
-                    reused_failure_completion(&call, &guard.failure_fingerprint);
-                timing.record_outcome("skipped");
-                timing.mark_output_collected();
+                let message = reused_failure_diagnosis(&call.tool_name, &guard.failure_fingerprint);
+                let response = self.suppressed_function_response(call, &timing, message, None);
                 if let Some(signal_collector) = signal_collector.as_ref() {
                     signal_collector.record_suppressed_failure(
                         registration.ordinal,
                         &guard.failure_fingerprint,
                     );
                 }
-                return Ok(completion);
+                return Ok(ToolCallCompletion::nonterminal(response));
             }
 
             // A matching hook can change the wait or require its own effects.
@@ -213,32 +209,26 @@ impl ToolCallRuntime {
                 if snapshot.owner == guard.owner
                     && snapshot.state_revision == guard.state_revision
                 {
-                    let response = suppressed_function_response(
-                        &call.call_id,
+                    let response = self.suppressed_function_response(
+                        call,
+                        &timing,
                         serde_json::json!({
                             "kind": "authoritative_wait_suppression",
-                            "disposition": "blocked",
+                            "disposition": AuthoritativeWaitDisposition::Blocked.as_str(),
                             "owner": guard.owner,
                             "state_revision": guard.state_revision,
                             "reason": "the exact authoritative wait remains blocked at the same owner revision; act on the blocker or report it",
                         })
                         .to_string(),
+                        Some(false),
                     );
-                    timing.record_outcome("skipped");
-                    timing.mark_output_collected();
                     if let Some(signal_collector) = signal_collector.as_ref() {
                         signal_collector
                             .record_suppressed_result(registration.ordinal, &response);
                     }
-                    return Ok(ToolCallCompletion {
-                        failure_detail: None,
-                        settled_for_interruption: false,
-                        pending_continuation_ack: None,
-                        // The owner revision proves this retry is redundant;
-                        // it cannot terminate the caller or its other work.
-                        required_terminal: None,
-                        response,
-                    });
+                    // The owner revision proves this retry is redundant;
+                    // it cannot terminate the caller or its other work.
+                    return Ok(ToolCallCompletion::nonterminal(response));
                 }
                 if let Some(signal_collector) = signal_collector.as_ref() {
                     signal_collector
@@ -266,6 +256,7 @@ impl ToolCallRuntime {
             let evidence_timing = Arc::clone(&timing);
             let dispatch_state = Arc::new(ToolDispatchState::new());
             let future = self.clone().handle_tool_call_with_source_and_timing(
+                &call.call_id,
                 Ok(resolved),
                 ToolCallSource::Direct,
                 cancellation_token,
@@ -301,7 +292,7 @@ impl ToolCallRuntime {
             });
             let (workspace_revision_before, mutation_revision_before) =
                 captured_workspace_baseline.unzip();
-            evidence_timing.record_outcome(tool_dispatch_outcome_label(&result));
+            evidence_timing.record_outcome(tool_dispatch_outcome(&result).as_str());
             evidence_timing.mark_output_collected();
             let fatal = matches!(&result, Err(FunctionCallError::Fatal(_)));
             let mutation_advanced = match (fatal, mutation_revision_before) {
@@ -616,16 +607,26 @@ impl ToolCallRuntime {
                             message: format!(
                                 "required tool `{}` {}: {terminal_reason}",
                                 error_call.tool_name,
-                                match cause {
-                                    RequiredToolTerminalCause::Blocked => "blocked",
-                                    RequiredToolTerminalCause::Failure => "failed",
-                                                            }
+                                cause.label(),
                             ),
                         }),
                     })
                 }
             }
         }))
-        .in_current_span())
+        .in_current_span();
+        let Some((session, cancellation_token)) = steering else {
+            return execution.await;
+        };
+        tokio::pin!(execution);
+        tokio::select! {
+            biased;
+            _ = session.input_queue.wait_for_user_intent_change(authoring_epoch) => {
+                cancellation_token.cancel();
+                // Keep the same owner for completed results and effect/commit cleanup.
+                execution.await
+            }
+            result = &mut execution => result,
+        }
     }
 }

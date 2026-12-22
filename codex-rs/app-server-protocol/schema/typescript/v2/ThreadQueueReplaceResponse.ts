@@ -5,9 +5,10 @@ import type { QueuedSubmission } from "./QueuedSubmission";
 
 export type ThreadQueueReplaceResponse = {
 /**
- * The stored submission. If `omitEchoedInput` was requested and supported,
- * `input` is empty in this acknowledgement only. Use the queue list for
- * the authoritative input.
+ * Acknowledges the replacement. With `operationId`, both the initial reply
+ * and retries omit inherited `additionalContext`. With `omitEchoedInput`
+ * supported and requested, `input` is empty in the reply only. Use the
+ * queue list for the authoritative pending submission.
  */
 queuedSubmission: QueuedSubmission,
 /**

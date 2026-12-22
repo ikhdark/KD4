@@ -1,4 +1,7 @@
 use codex_protocol::ToolName;
+use codex_protocol::tool_failure::ToolEffectsState;
+use codex_protocol::tool_failure::ToolExecutionState;
+use codex_protocol::tool_failure::ToolFailureCode;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -11,6 +14,7 @@ mod receipts;
 mod routine;
 mod structured;
 
+pub use commands::available_capture;
 pub use commands::routine_launch_receipt;
 use routine::RoutineSuccess;
 
@@ -57,13 +61,27 @@ pub fn pack_evidence_sequence(values: &[Value]) -> Option<Value> {
     Some(serde_json::json!({"columns":columns,"rows":rows}))
 }
 
+/// Bare native names only. Callers must verify namespace and ownership first.
+pub fn is_read_name(name: &str) -> bool {
+    matches!(name, "read_file" | "read_tool_output")
+}
+
+/// Bare native names only. Callers must verify namespace and ownership first.
+pub fn is_command_launch_name(name: &str) -> bool {
+    matches!(name, "exec_command" | "cargo_workspace")
+}
+
+/// Include subsequent polls, not just the initial launch.
+pub fn is_command_name(name: &str) -> bool {
+    is_command_launch_name(name) || name == "write_stdin"
+}
+
 fn is_read_tool(tool: &ToolName) -> bool {
-    tool.namespace.is_none() && matches!(tool.name.as_str(), "read_file" | "read_tool_output")
+    tool.namespace.is_none() && is_read_name(&tool.name)
 }
 
 fn is_command_tool(tool: &ToolName) -> bool {
-    tool.namespace.is_none()
-        && matches!(tool.name.as_str(), "exec_command" | "cargo_workspace" | "write_stdin")
+    tool.namespace.is_none() && is_command_name(&tool.name)
 }
 
 /// Display-only envelope projection, never for execution or storage.
@@ -234,8 +252,19 @@ pub fn omit_first_failure_history(projected: &mut serde_json::Map<String, Value>
     history || repeated_reason
 }
 
+// Accept only string tags, not serde's alternate object encoding for enums.
+fn status_is<'a, T: serde::Deserialize<'a> + PartialEq>(value: &'a Value, expected: T) -> bool {
+    value.is_string() && T::deserialize(value).is_ok_and(|actual| actual == expected)
+}
+
+fn failure_without_effects(raw: &Value) -> bool {
+    let failure = &raw["tool_failure"];
+    status_is(&failure["execution_state"], ToolExecutionState::NotStarted)
+        && status_is(&failure["effects"], ToolEffectsState::None)
+}
+
 fn omit_repeated_powershell_reason(failure: &mut Value) -> bool {
-    if failure["code"] != "invalid_syntax"
+    if !status_is(&failure["code"], ToolFailureCode::InvalidSyntax)
         || failure["details"]["handler_refusal"] != "powershell_syntax"
     {
         return false;
@@ -290,7 +319,7 @@ fn first_attempt_history_is_redundant(object: &serde_json::Map<String, Value>) -
     match history.len() {
         11 if policy == "memory_is_not_authorization_or_a_permanent_retry_ban; unchanged_uncertain_attempts_require_owner_recovery_first; changed_state_or_settled_no_effects_transient_failures_allow_reconsideration" => {}
         13 if history.get("recovery_reason").is_some_and(Value::is_null)
-            && history.get("persistence").and_then(Value::as_str) == Some("queued")
+            && history.get("persistence").and_then(Value::as_str) == Some(crate::ToolHistoryPersistence::Queued.as_str())
             && policy == "memory_is_not_authorization_or_a_permanent_retry_ban; unresolved_effects_require_owner_recovery_regardless_of_observed_state; settled_no_effects_transient_failures_allow_reconsideration" => {}
         _ => return false,
     }
@@ -367,9 +396,8 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
         reads::compact_printed_read(tool, raw, complete_read, object);
     }
     if is_command_tool(tool)
-        && raw["execution_state"] == "exited"
+        && commands::exited_without_handle(raw)
         && raw["exit_code"] == 0
-        && raw["session_id"].is_null()
         && raw["error"].is_null()
         && raw["tool_failure"].is_null()
         && let Some(object) = projected.as_object_mut()
@@ -524,7 +552,7 @@ fn take_shared_listing_columns(table: &mut Value, keep: &[&str]) -> Option<Value
 }
 
 fn compact_failed_action_echoes(raw: &Value, printed: &mut serde_json::Map<String, Value>) {
-    if raw["tool_failure"]["execution_state"] != "not_started" || raw["tool_failure"]["effects"] != "none" {
+    if !failure_without_effects(raw) {
         return;
     }
     let actions = raw["tool_failure"]["safe_next_actions"].as_array();

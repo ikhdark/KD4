@@ -56,6 +56,7 @@ pub use crate::transport::TransportTiming;
 pub use crate::transport::TransportTimingHandoff;
 pub use crate::transport::TransportIntervalObservation;
 pub use crate::transport::TransportIntervalObserver;
+pub use crate::transport::TransportIntervalOutcome;
 pub use crate::transport::TransportObserverHealth;
 pub use crate::transport::capture_transport_timing_observed;
 pub use crate::transport::capture_transport_timing_with_health;

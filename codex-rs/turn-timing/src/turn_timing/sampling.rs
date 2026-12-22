@@ -10,6 +10,15 @@ use super::{
     TurnTimingStateInner, u128_to_u64_ms,
 };
 
+impl TurnTimingStateInner {
+    pub(super) fn current_generation_id(&self) -> codex_protocol::protocol::SamplingGenerationId {
+        codex_protocol::protocol::SamplingGenerationId(
+            self.current_generation_index.map(super::generation_id)
+                .unwrap_or_else(|| super::PENDING_GENERATION.to_owned()),
+        )
+    }
+}
+
 /// Only current wait counts and the existing event sink, not an execution history.
 #[derive(Default)]
 pub(super) struct LiveTurnPhase {
@@ -109,10 +118,7 @@ impl TurnTimingState {
     }
 
     pub fn sampling_generation_id(&self) -> String {
-        self.state()
-            .current_generation_index
-            .map(|index| format!("generation-{index}"))
-            .unwrap_or_else(|| "generation-pending".to_string())
+        self.state().current_generation_id().0
     }
 
     pub fn lifecycle_context(&self) -> ToolLifecycleContext {

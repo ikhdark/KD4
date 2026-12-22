@@ -2,11 +2,7 @@ mod escaping;
 mod matching;
 
 use crate::ContextualUserFragment;
-use self::escaping::escape_attr_value_with_byte_budget;
-use self::escaping::escape_text_with_byte_budget;
-use self::escaping::escaped_text_char_len;
-use self::escaping::escaped_text_extra_bytes;
-use self::escaping::push_escaped_text;
+use self::escaping::Escaping;
 use self::matching::matches_explicit_context;
 use self::matching::matches_legacy_external_context;
 
@@ -36,18 +32,14 @@ impl AdditionalContextUserFragment {
 
     /// Render without copying a supplied value before clipping it.
     pub fn render_value(key: &str, value: &str) -> String {
-        let source = escape_attr_value_with_byte_budget(key);
-        let body = escape_text_with_byte_budget(value);
+        let source = Escaping::Attribute.render_bounded(key);
+        let body = Escaping::Text.render_bounded(value);
         external_context_body(&source, &body)
     }
 
     /// Whether rendering this untrusted value would omit source text.
     pub fn value_requires_recovery(value: &str) -> bool {
-        let mut bytes = 0usize;
-        value.chars().any(|ch| {
-            bytes = bytes.saturating_add(escaped_text_char_len(ch));
-            bytes > MAX_ADDITIONAL_CONTEXT_VALUE_BYTES
-        })
+        Escaping::Text.len_if_fits(value, MAX_ADDITIONAL_CONTEXT_VALUE_BYTES).is_none()
     }
 }
 
@@ -89,7 +81,7 @@ impl ContextualUserFragment for AdditionalContextUserFragment {
                 + EXTERNAL_CONTEXT_BODY_START.len()
                 + EXTERNAL_CONTEXT_CLOSE.len(),
         )?;
-        let source = escape_attr_value_with_byte_budget(&self.key);
+        let source = Escaping::Attribute.render_bounded(&self.key);
         let allowance = allowance.checked_sub(source.len())?;
 
         // When clipping, a full-sized retained window can fall short by
@@ -97,13 +89,10 @@ impl ContextualUserFragment for AdditionalContextUserFragment {
         // If the prefix and suffix met, the input would have fit without clipping.
         const MIN_CLIPPED_BYTES: usize = MAX_ADDITIONAL_CONTEXT_VALUE_BYTES - 8;
         if allowance < MIN_CLIPPED_BYTES {
-            let remaining = allowance.checked_sub(self.value.len())?;
-            self.value.bytes().try_fold(remaining, |remaining, byte| {
-                remaining.checked_sub(escaped_text_extra_bytes(byte))
-            })?;
+            Escaping::Text.len_if_fits(&self.value, allowance)?;
         }
 
-        let body = escape_text_with_byte_budget(&self.value);
+        let body = Escaping::Text.render_bounded(&self.value);
         (body.len() <= allowance)
             .then(|| std::borrow::Cow::Owned(external_context_body(&source, &body)))
     }
@@ -122,7 +111,7 @@ impl AdditionalContextDeveloperFragment {
 
     /// Render a complete developer-owned value without copying the source first.
     pub fn render_value(key: &str, value: &str) -> String {
-        let source = escape_attr_value_with_byte_budget(key);
+        let source = Escaping::Attribute.render_bounded(key);
         application_context_body(&source, value, value.len())
     }
 }
@@ -162,15 +151,12 @@ impl ContextualUserFragment for AdditionalContextDeveloperFragment {
         // Every source byte becomes at least one rendered byte. Avoid even the
         // escaping preflight when the original value cannot fit the envelope.
         let overhead = application_context_envelope_bytes();
-        let remaining = max_bytes
-            .checked_sub(overhead)?
-            .checked_sub(self.value.len())?;
-        let source = escape_attr_value_with_byte_budget(&self.key);
-        let remaining = remaining.checked_sub(source.len())?;
-        let unused = self.value.bytes().try_fold(remaining, |remaining, byte| {
-            remaining.checked_sub(escaped_text_extra_bytes(byte))
-        })?;
-        let escaped_bytes = self.value.len() + (remaining - unused);
+        let allowance = max_bytes.checked_sub(overhead)?;
+        if self.value.len() > allowance {
+            return None;
+        }
+        let source = Escaping::Attribute.render_bounded(&self.key);
+        let escaped_bytes = Escaping::Text.len_if_fits(&self.value, allowance.checked_sub(source.len())?)?;
         Some(std::borrow::Cow::Owned(application_context_body(
             &source,
             &self.value,
@@ -194,7 +180,7 @@ fn application_context_body(source: &str, value: &str, escaped_bytes_hint: usize
     rendered.push_str(APPLICATION_CONTEXT_OPEN);
     rendered.push_str(source);
     rendered.push_str(APPLICATION_CONTEXT_BODY_START);
-    push_escaped_text(&mut rendered, value);
+    Escaping::Text.push(&mut rendered, value);
     rendered.push_str(APPLICATION_CONTEXT_CLOSE);
     rendered
 }

@@ -5200,6 +5200,7 @@ macro_rules! server_result_union {
 
                 #[derive(Deserialize)]
                 #[serde(untagged)]
+                #[expect(clippy::enum_variant_names, reason = "Mirror the public ServerResult variants in the untagged deserializer")]
                 enum CompleteResultShape {
                     $($variant($variant),)+
                 }

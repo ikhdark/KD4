@@ -2,6 +2,7 @@
 //! Read-only probes can race cancellation; a reserved attempt stays fenced during cleanup.
 use crate::FunctionCallError;
 use codex_agent_task_store::AssignmentId;
+use codex_agent_task_store::AssignmentKind;
 use codex_agent_task_store::AttemptState;
 use codex_agent_task_store::repository_workspace_id;
 use codex_git_utils::get_git_repo_root;
@@ -51,8 +52,8 @@ impl Drop for AdmittedLaunchGuard {
                     return;
                 }
             }
-            if let (Some(store), Ok(actor)) = (coordinator.store(), coordinator.root_actor()) {
-                if let Err(error) = store
+            if let Ok(actor) = coordinator.root_actor() {
+                if let Err(error) = coordinator
                     .abandon_agent_task_checked(
                         actor,
                         assignment_id,
@@ -113,27 +114,26 @@ pub(super) async fn wait_for_live_spawn_dependency(
         // committed between the read and subscription is therefore not missed.
         let mut cursor = store.current_wake_cursor(&root).await.ok()?;
         let task = coordinator.get_agent_task_authorization(dependency).await.ok()?;
-        if workspace != task.assignment.workspace_id
-            || task.current_attempt.state != AttemptState::Active
-            || task.current_attempt.attempt_id != binding.attempt_id
-        {
+        let still_active = |attempt: &codex_agent_task_store::Attempt| {
+            attempt.state == AttemptState::Active && attempt.attempt_id == binding.attempt_id
+        };
+        if workspace != task.assignment.workspace_id || !still_active(&task.current_attempt) {
             return Some(());
         }
         let mut status = control.subscribe_status(thread).await.ok()?;
-        if matches!(*status.borrow(), AgentStatus::Interrupted | AgentStatus::Shutdown | AgentStatus::NotFound) {
+        let stopped = |status: &AgentStatus| matches!(
+            status, AgentStatus::Interrupted | AgentStatus::Shutdown | AgentStatus::NotFound
+        );
+        if stopped(&status.borrow()) {
             return Some(());
         }
         loop {
             let wake = tokio::select! {
                 read = store.wait_for_wake_events(root.clone(), cursor) => read.ok()?,
-                _ = status.wait_for(|status| matches!(
-                    status, AgentStatus::Interrupted | AgentStatus::Shutdown | AgentStatus::NotFound
-                )) => return Some(()),
+                _ = status.wait_for(stopped) => return Some(()),
             };
             let current = coordinator.get_agent_task_authorization(dependency).await.ok()?;
-            if current.current_attempt.state != AttemptState::Active
-                || current.current_attempt.attempt_id != binding.attempt_id
-            {
+            if !still_active(&current.current_attempt) {
                 return Some(());
             }
             if wake.latest_event_id == cursor {
@@ -152,17 +152,50 @@ pub(super) async fn wait_for_live_spawn_dependency(
     }
 }
 
+pub(super) enum SpawnLifecycle {
+    Attempted,
+    Reserved,
+    ReservationRejected,
+    Retained,
+    ReservationReleased,
+}
+
+impl SpawnLifecycle {
+    pub(super) fn record(self, telemetry: &SessionTelemetry, kind: AssignmentKind) {
+        let outcome = match self {
+            Self::Attempted => "attempted",
+            Self::Reserved => "reserved",
+            Self::ReservationRejected => "reservation_rejected",
+            Self::Retained => "retained",
+            Self::ReservationReleased => "reservation_released",
+        };
+        telemetry.counter(
+            "codex.multi_agent.typed_spawn_lifecycle",
+            1,
+            &[("outcome", outcome), ("assignment_kind", kind.as_str())],
+        );
+    }
+}
+
 pub(super) struct TypedSpawnReservationMetric {
     session_telemetry: SessionTelemetry,
-    kind_label: &'static str,
+    assignment_kind: AssignmentKind,
     retained: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ReservationOutcome {
+    FutureDropped,
+    Reserved,
+    Rejected,
 }
 
 pub(super) struct SpawnReservationObservation<'a> {
     turn: &'a crate::TurnContext,
     call_id: &'a str,
     started: Option<Instant>,
-    pub(super) outcome: &'static str,
+    pub(super) outcome: ReservationOutcome,
 }
 
 impl<'a> SpawnReservationObservation<'a> {
@@ -171,7 +204,7 @@ impl<'a> SpawnReservationObservation<'a> {
             turn,
             call_id,
             started: turn.turn_timing_state.runtime_async_observations_enabled().then(Instant::now),
-            outcome: "future_dropped",
+            outcome: ReservationOutcome::FutureDropped,
         }
     }
 }
@@ -191,32 +224,24 @@ impl Drop for SpawnReservationObservation<'_> {
 }
 
 impl TypedSpawnReservationMetric {
-    pub(super) fn new(session_telemetry: SessionTelemetry, kind_label: &'static str) -> Self {
+    pub(super) fn new(session_telemetry: SessionTelemetry, assignment_kind: AssignmentKind) -> Self {
         Self {
             session_telemetry,
-            kind_label,
+            assignment_kind,
             retained: false,
         }
     }
 
     pub(super) fn mark_retained(&mut self) {
         self.retained = true;
-        self.session_telemetry.counter(
-            "codex.multi_agent.typed_spawn_lifecycle",
-            1,
-            &[("outcome", "retained"), ("assignment_kind", self.kind_label)],
-        );
+        SpawnLifecycle::Retained.record(&self.session_telemetry, self.assignment_kind);
     }
 }
 
 impl Drop for TypedSpawnReservationMetric {
     fn drop(&mut self) {
         if !self.retained {
-            self.session_telemetry.counter(
-                "codex.multi_agent.typed_spawn_lifecycle",
-                1,
-                &[("outcome", "reservation_released"), ("assignment_kind", self.kind_label)],
-            );
+            SpawnLifecycle::ReservationReleased.record(&self.session_telemetry, self.assignment_kind);
         }
     }
 }
@@ -260,13 +285,13 @@ pub(super) async fn await_spawn_read_only<T: Send + 'static>(
     }
 }
 
-pub(super) async fn await_spawn_or_cancel<T>(
+pub(super) async fn await_spawn_or_cancel<T, E: From<CodexErr>>(
     cancellation_token: &CancellationToken,
-    spawn: impl std::future::Future<Output = Result<T, CodexErr>>,
-) -> Result<T, CodexErr> {
+    spawn: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
     tokio::select! {
         biased;
-        _ = cancellation_token.cancelled() => Err(CodexErr::TurnAborted),
+        _ = cancellation_token.cancelled() => Err(CodexErr::TurnAborted.into()),
         result = spawn => result,
     }
 }

@@ -74,7 +74,7 @@ impl ThreadHistoryBuilder {
         }
         match item {
             CoreItem::UserMessage(user) => ThreadItem::UserMessage {
-                id: user.id.clone(), client_id: None, content: Vec::new(),
+                id: user.id.clone(), client_id: None, is_turn_start: None, content: Vec::new(),
             },
             CoreItem::AgentMessage(agent) => ThreadItem::AgentMessage {
                 id: agent.id.clone(), text: String::new(), phase: None,

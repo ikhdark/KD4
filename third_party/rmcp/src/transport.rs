@@ -243,15 +243,16 @@ where
     }
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<R>> {
-        if let Some(sender) = &self.sender {
-            if !sender.is_closed() && !self.termination.is_closed() {
-                if let Some(msg) = self.message.take() {
-                    return Some(msg);
-                }
-                tokio::select! {
-                    _ = self.termination.acquire() => {},
-                    _ = sender.closed() => {},
-                }
+        if let Some(sender) = &self.sender
+            && !sender.is_closed()
+            && !self.termination.is_closed()
+        {
+            if let Some(msg) = self.message.take() {
+                return Some(msg);
+            }
+            tokio::select! {
+                _ = self.termination.acquire() => {},
+                _ = sender.closed() => {},
             }
         }
         self.termination.close();

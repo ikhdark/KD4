@@ -16,6 +16,7 @@ use codex_install_context::is_source_build_version;
 use codex_install_context::version_from_release_tag;
 use serde::Deserialize;
 
+use super::CheckHighlight;
 use super::CheckStatus;
 use super::DoctorCheck;
 use super::installation::NpmCheckContext;
@@ -89,22 +90,22 @@ fn updates_check_from_inputs(
     match latest {
         None => check.details.push("latest version probe: skipped for source build".to_string()),
         Some(Ok(latest_version)) => {
-            let comparison = is_newer_version(&latest_version, current_version);
+            let comparison = match is_newer_version(&latest_version, current_version) {
+                Some(true) => {
+                    check.highlight = Some(CheckHighlight::UpdateAvailable);
+                    "newer version is available"
+                }
+                Some(false) => "current version is not older",
+                None => {
+                    if check.status == CheckStatus::Ok {
+                        check.summary = "update versions could not be compared".to_string();
+                    }
+                    check.status = check.status.max(CheckStatus::Warning);
+                    "version comparison unavailable"
+                }
+            };
             check.details.push(format!("latest version: {latest_version}"));
-            check.details.push(format!(
-                "latest version status: {}",
-                match comparison {
-                    Some(true) => "newer version is available",
-                    Some(false) => "current version is not older",
-                    None => "version comparison unavailable",
-                }
-            ));
-            if comparison.is_none() {
-                if check.status == CheckStatus::Ok {
-                    check.summary = "update versions could not be compared".to_string();
-                }
-                check.status = check.status.max(CheckStatus::Warning);
-            }
+            check.details.push(format!("latest version status: {comparison}"));
         }
         Some(Err(err)) => {
             if check.status == CheckStatus::Ok {

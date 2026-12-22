@@ -157,6 +157,10 @@ pub struct HookOutputEntry {
 #[serde(rename_all = "snake_case")]
 pub struct HookRunSummary {
     pub id: String,
+    /// Submission inspected by a UserPromptSubmit hook, when keyed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub client_user_message_id: Option<String>,
     pub event_name: HookEventName,
     pub handler_type: HookHandlerType,
     pub execution_mode: HookExecutionMode,
@@ -245,15 +249,6 @@ pub enum ReviewTarget {
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
     Custom { instructions: String },
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-/// Review request sent to the review session.
-pub struct ReviewRequest {
-    pub target: ReviewTarget,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub user_facing_hint: Option<String>,
 }
 
 /// Structured review result produced by a child review session.

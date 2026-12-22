@@ -1,6 +1,7 @@
 //! Bounded byte comparison of retained evidence, not model-visible previews.
 //! Reuses the snapshot owner's authentication and thread confinement.
 
+use super::HistoricalAuthenticity;
 use super::ReadToolOutputError;
 use super::ToolOutputSelector;
 use super::ToolOutputSelectorResult;
@@ -37,7 +38,7 @@ pub(crate) struct ComparisonSource {
     canonical_bytes: u64,
     retained_bytes: u64,
     capture_complete: bool,
-    historical_authenticity: &'static str,
+    historical_authenticity: HistoricalAuthenticity,
     available_prefix_bytes: u64,
 }
 
@@ -71,17 +72,19 @@ impl Input {
             metadata.retained_bytes, |range| range.start.min(metadata.retained_bytes),
         );
         prefix.truncate(available as usize);
+        let historical_authenticity = metadata.authenticity();
+        let authenticated = historical_authenticity == HistoricalAuthenticity::Authenticated;
         Self {
-            exact_prefix: metadata.version != 0 && metadata.capture_complete,
+            exact_prefix: authenticated && metadata.capture_complete,
             source: ComparisonSource {
                 artifact_id: metadata.artifact_id.clone(),
                 canonical_sha256: Some(metadata.canonical_sha256.clone()),
                 canonical_bytes: metadata.canonical_bytes,
                 retained_bytes: metadata.retained_bytes,
-                capture_complete: metadata.version != 0
+                capture_complete: authenticated
                     && metadata.coverage_complete()
                     && metadata.canonical_bytes == metadata.retained_bytes,
-                historical_authenticity: if metadata.version == 0 { "unverified" } else { "authenticated" },
+                historical_authenticity,
                 available_prefix_bytes: available,
             },
             prefix,
@@ -95,6 +98,18 @@ pub(crate) struct DifferenceRange {
     end: u64,
 }
 
+crate::status::artifact_status!(ComparisonVerdict {
+    Equal => "equal",
+    Different => "different",
+    Inconclusive => "inconclusive",
+});
+
+crate::status::artifact_status!(ComparisonLimitation {
+    IncompleteCapture => "incomplete_capture",
+    UnverifiedOrigin => "unverified_origin",
+    ComparisonLimit => "comparison_limit",
+});
+
 #[derive(Serialize)]
 pub struct ArtifactComparison {
     pub verdict: &'static str,
@@ -106,7 +121,7 @@ pub struct ArtifactComparison {
     difference_ranges: Vec<DifferenceRange>,
     difference_ranges_complete: bool,
     length_difference: bool,
-    limitations: Vec<&'static str>,
+    limitations: Vec<ComparisonLimitation>,
 }
 
 async fn load_input(
@@ -175,7 +190,7 @@ async fn load_input(
                 retained_bytes: output.retained_bytes,
                 capture_complete: output.retained_artifact_complete,
                 // The command-log reader does not authenticate producer-time identity.
-                historical_authenticity: "unverified",
+                historical_authenticity: HistoricalAuthenticity::Unverified,
                 available_prefix_bytes: output.retained_bytes,
             },
             prefix,
@@ -318,8 +333,8 @@ pub async fn compare_artifacts(
     if cancellation.is_cancelled() {
         return Err(cancelled());
     }
-    let authenticated = left.source.historical_authenticity == "authenticated"
-        && right.source.historical_authenticity == "authenticated";
+    let authenticated = left.source.historical_authenticity == HistoricalAuthenticity::Authenticated
+        && right.source.historical_authenticity == HistoricalAuthenticity::Authenticated;
     let captures_complete = left.source.capture_complete && right.source.capture_complete;
     let length_difference = authenticated
         && captures_complete
@@ -331,26 +346,26 @@ pub async fn compare_artifacts(
     // prefixes are producer bytes; an unlocated omission stays inconclusive.
     let mismatch_evidence = different > 0 && left.exact_prefix && right.exact_prefix;
     let verdict = if authenticated && (mismatch_evidence || length_difference) {
-        "different"
+        ComparisonVerdict::Different
     } else if authenticated && comparison_complete {
-        "equal"
+        ComparisonVerdict::Equal
     } else {
-        "inconclusive"
+        ComparisonVerdict::Inconclusive
     };
     let mut limitations = Vec::new();
     if !captures_complete {
-        limitations.push("incomplete_capture");
+        limitations.push(ComparisonLimitation::IncompleteCapture);
     }
     if !authenticated {
-        limitations.push("unverified_origin");
+        limitations.push(ComparisonLimitation::UnverifiedOrigin);
     }
     if left.source.available_prefix_bytes > max_bytes as u64
         || right.source.available_prefix_bytes > max_bytes as u64
     {
-        limitations.push("comparison_limit");
+        limitations.push(ComparisonLimitation::ComparisonLimit);
     }
     Ok(ArtifactComparison {
-        verdict,
+        verdict: verdict.as_str(),
         left: left.source,
         right: right.source,
         compared_bytes: compared as u64,

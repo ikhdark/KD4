@@ -12,7 +12,7 @@ use crate::{
     paths::{LazyLocation, Location, RefTracker},
     regex::{RegexEngine, RegexError},
     unfinished_matches::{self, MatchAssumptions, MatchSite},
-    Draft, Json, Node, NodeIdentity, SerdeJson, ValidationError, ValidationOptions,
+    Draft, Json, NodeIdentity, SerdeJson, ValidationError, ValidationOptions,
 };
 use ahash::AHashMap;
 use referencing::Uri;
@@ -865,9 +865,7 @@ impl<F: Json> Validator<F> {
                 annotations.observe(&arena, &root);
                 ControlFlow::<std::convert::Infallible>::Continue(())
             },
-        ) else {
-            unreachable!("the observer always continues");
-        };
+        );
         let complete = matches!(&end, unfinished_matches::RecoveryEnd::Complete(_));
         let errors = errors.finish(end, |path| unfinished_matches::native_instance_at::<F>(instance, path));
 

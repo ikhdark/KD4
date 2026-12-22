@@ -1,3 +1,4 @@
+use crate::request_processors::outcome::{PhaseOutcome, finish_phase};
 use super::ParsedThreadId;
 use super::ThreadRequestProcessor;
 use super::pages::build_thread_resume_initial_turns_page;
@@ -116,7 +117,7 @@ impl ThreadRequestProcessor {
                     // Each attempt reloads history and config with the original
                     // overrides; never retry a policy denial or an accepted resume.
                     warn!(target: "codex_app_server_handlers::request_processors::thread_processor", attempt = config_attempt, "configuration changed during thread/resume; retrying admission");
-                    record_resume_restart(diagnostic_operation, "configuration_generation_changed");
+                    record_resume_restart(diagnostic_operation, ResumeRestart::ConfigurationGenerationChanged);
                     config_attempt += 1;
                 }
                 Err(error) if !retried_after_parent && params.history.is_none() => {
@@ -134,7 +135,7 @@ impl ThreadRequestProcessor {
                             return Err(error);
                         }
                     }
-                    record_resume_restart(diagnostic_operation, "parent_runtime_now_available");
+                    record_resume_restart(diagnostic_operation, ResumeRestart::ParentRuntimeNowAvailable);
                     retried_after_parent = true;
                 }
                 result => return result,
@@ -176,7 +177,7 @@ impl ThreadRequestProcessor {
             .thread_list_state_permit
             .acquire_resume(resume_identity)
             .await;
-        finish_resume_phase(admission, "acquired");
+        finish_phase(admission, PhaseOutcome::Acquired);
         let live_probe = request_phase_observation(diagnostic_operation, "thread_resume_live_probe");
         let live_result = self
             .resume_running_thread(
@@ -188,7 +189,7 @@ impl ThreadRequestProcessor {
                 prepared_thread_id,
             )
             .await;
-        finish_resume_phase(live_probe, if live_result.is_ok() { "returned" } else { "error" });
+        finish_phase(live_probe, PhaseOutcome::Returned.for_result(&live_result));
         match live_result {
             Ok(RunningThreadResumeResult::Handled) => return Ok(()),
             Ok(RunningThreadResumeResult::NotRunning) => {}
@@ -236,7 +237,7 @@ impl ThreadRequestProcessor {
                     Ok((thread_history, Some(stored_thread)))
                 })
         };
-        finish_resume_phase(history_load, if resume_result.is_ok() { "loaded" } else { "error" });
+        finish_phase(history_load, PhaseOutcome::Loaded.for_result(&resume_result));
         let (thread_history, mut resume_source_thread) = match resume_result {
             Ok(value) => value,
             Err(error) => {
@@ -294,7 +295,7 @@ impl ThreadRequestProcessor {
             )
             .await
             .map_config_load_error();
-        finish_resume_phase(config_phase, if config.is_ok() { "loaded" } else { "error" });
+        finish_phase(config_phase, PhaseOutcome::Loaded.for_result(&config));
         let config = config?;
 
         let response_history_build = request_phase_observation(diagnostic_operation, "thread_resume_history_projection");
@@ -308,15 +309,24 @@ impl ThreadRequestProcessor {
         {
             let page = initial_turns_page.clone();
             tokio::task::spawn_blocking(move || {
-                prepare_resume_response_history(thread_history, include_turns, page.as_ref())
+                let prepared = prepare_resume_response_history(thread_history, include_turns, page.as_ref())?;
+                let paged_usage = if !include_turns && page.is_some() {
+                    crate::request_processors::token_usage_replay::snapshot_without_turns(
+                        prepared.0.get_rollout_items(),
+                    )
+                } else {
+                    None
+                };
+                Ok((prepared, paged_usage))
             })
             .await
             .map_err(|error| internal_error(format!("thread resume history projection failed: {error}")))
             .and_then(std::convert::identity)
         } else {
             prepare_resume_response_history(thread_history, include_turns, None)
+                .map(|prepared| (prepared, None))
         };
-        let (thread_history, mut response_history, mut prepared_initial_turns_page) =
+        let ((thread_history, mut response_history, mut prepared_initial_turns_page), paged_usage) =
             match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -339,10 +349,10 @@ impl ThreadRequestProcessor {
                 };
         }
 
-        finish_resume_phase(response_history_build, "prepared");
+        finish_phase(response_history_build, PhaseOutcome::Prepared);
         let advisory_fence = request_phase_observation(diagnostic_operation, "thread_resume_state_reacquire");
         _thread_list_state_permit.reacquire_state().await;
-        finish_resume_phase(advisory_fence, "acquired");
+        finish_phase(advisory_fence, PhaseOutcome::Acquired);
         if let Some(source) = resume_source_thread.as_ref() {
             let current = self
                 .read_stored_thread_for_resume(&parsed_thread_id, path.as_ref(), false)
@@ -368,7 +378,7 @@ impl ThreadRequestProcessor {
                     error.data = Some(serde_json::json!({"reason": "threadChanged"}));
                     return Err(error);
                 }
-                record_resume_restart(diagnostic_operation, "stored_thread_revalidation_changed");
+                record_resume_restart(diagnostic_operation, ResumeRestart::StoredThreadRevalidationChanged);
                 continue 'resume;
             }
             resume_source_thread = Some(current);
@@ -395,7 +405,7 @@ impl ThreadRequestProcessor {
             ),
         )
         .await;
-        finish_resume_phase(activation_phase, if activation_result.is_ok() { "returned" } else { "error" });
+        finish_phase(activation_phase, PhaseOutcome::Returned.for_result(&activation_result));
         match activation_result {
             Ok(NewThread {
                 thread_id,
@@ -442,7 +452,7 @@ impl ThreadRequestProcessor {
                             // The live owner may have retired an idle cache for
                             // overrides. Restart cold preparation with fresh history;
                             // leaving this iteration releases its list-state permit.
-                            record_resume_restart(diagnostic_operation, "borrowed_runtime_not_available");
+                            record_resume_restart(diagnostic_operation, ResumeRestart::BorrowedRuntimeNotAvailable);
                             params = live_params;
                             continue 'resume;
                         }
@@ -502,7 +512,7 @@ impl ThreadRequestProcessor {
                         include_turns,
                     )
                     .await;
-                finish_resume_phase(response_projection, if response_thread.is_ok() { "loaded" } else { "error" });
+                finish_phase(response_projection, PhaseOutcome::Loaded.for_result(&response_thread));
                 let (mut thread, token_usage_snapshot) = match response_thread {
                     Ok(thread) => thread,
                     Err(message) => {
@@ -608,9 +618,7 @@ impl ThreadRequestProcessor {
                                 thread_originator,
                             )
                             .await;
-                        // `excludeTurns` is explicitly the cheap resume path, so avoid
-                        // rebuilding history only to attribute a replayed usage update.
-                        if let Some(token_usage_snapshot) = token_usage_snapshot {
+                        if let Some(token_usage_snapshot) = token_usage_snapshot.or(paged_usage) {
                             // The client needs restored usage before it starts another turn.
                             // Sending after the response preserves JSON-RPC request ordering while
                             // still filling the status line before the next turn lifecycle begins.
@@ -649,16 +657,29 @@ impl ThreadRequestProcessor {
     }
 }
 
-fn record_resume_restart(operation: Option<&str>, reason: &str) {
-    if let Some(operation) = operation {
-        let _ = codex_protocol::timing::observations::record(
-            "thread_resume_restart", "", "", operation, serde_json::json!({ "reason": reason }),
-        );
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResumeRestart {
+    ConfigurationGenerationChanged,
+    ParentRuntimeNowAvailable,
+    StoredThreadRevalidationChanged,
+    BorrowedRuntimeNotAvailable,
+}
+
+impl ResumeRestart {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConfigurationGenerationChanged => "configuration_generation_changed",
+            Self::ParentRuntimeNowAvailable => "parent_runtime_now_available",
+            Self::StoredThreadRevalidationChanged => "stored_thread_revalidation_changed",
+            Self::BorrowedRuntimeNotAvailable => "borrowed_runtime_not_available",
+        }
     }
 }
 
-fn finish_resume_phase(phase: Option<codex_protocol::timing::observations::Span>, outcome: &str) {
-    if let Some(phase) = phase {
-        phase.finish(outcome, serde_json::Value::Null);
+fn record_resume_restart(operation: Option<&str>, reason: ResumeRestart) {
+    if let Some(operation) = operation {
+        let _ = codex_protocol::timing::observations::record(
+            "thread_resume_restart", "", "", operation, serde_json::json!({ "reason": reason.as_str() }),
+        );
     }
 }

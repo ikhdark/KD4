@@ -21,6 +21,7 @@ use crate::apply_patch;
 use crate::apply_patch::convert_apply_patch_to_protocol;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnEnvironment;
+use crate::tool_history::EvidenceAttribution;
 use crate::tools::context::ApplyPatchToolOutput;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
@@ -53,6 +54,40 @@ use codex_utils_path_uri::PathUri;
 /// selected environment filesystem.
 #[derive(Default)]
 pub struct ApplyPatchHandler;
+
+/// An empty snapshot withdraws only the provisional item. Keep ownership
+/// through admission, including early returns and cancellation, until the
+/// real file-change lifecycle has started.
+pub(super) struct PatchPreview {
+    session: Arc<Session>,
+    turn_id: String,
+    call_id: String,
+    started: bool,
+}
+
+impl PatchPreview {
+    fn publish(&self, changes: HashMap<PathBuf, FileChange>) {
+        self.session.try_send_live_event(Event {
+            id: self.turn_id.clone(),
+            msg: EventMsg::PatchApplyUpdated(PatchApplyUpdatedEvent {
+                call_id: self.call_id.clone(),
+                changes,
+            }),
+        });
+    }
+
+    fn started(mut self) {
+        self.started = true;
+    }
+}
+
+impl Drop for PatchPreview {
+    fn drop(&mut self) {
+        if !self.started {
+            self.publish(HashMap::new());
+        }
+    }
+}
 
 fn convert_apply_patch_hunks_to_protocol(hunks: &[Hunk]) -> HashMap<PathBuf, FileChange> {
     let mut changes = HashMap::new();
@@ -184,7 +219,8 @@ async fn read_snapshot_note(
         let Some(read) = latest["source_sha256"].as_str() else {
             continue;
         };
-        if latest["observation_recency"] != "recorded" || latest["source_attribution"] != "recorded"
+        if latest["observation_recency"] != EvidenceAttribution::Recorded.as_str()
+            || latest["source_attribution"] != EvidenceAttribution::Recorded.as_str()
         {
             continue;
         }
@@ -426,18 +462,21 @@ impl ApplyPatchHandler {
             // Code Mode provides the complete native argument after evaluation.
             // Preview its parsed hunks before verification or mutation; never
             // parse the outer script or replay a patch just to emit progress.
-            if !cancellation_token.is_cancelled()
+            let preview = if !cancellation_token.is_cancelled()
                 && !args.hunks.is_empty()
                 && args.patch.len() <= codex_mcp::event_queue::MAX_EVENT_BYTES
             {
-                session.try_send_live_event(Event {
-                    id: turn.sub_id.clone(),
-                    msg: EventMsg::PatchApplyUpdated(PatchApplyUpdatedEvent {
-                        call_id: call_id.clone(),
-                        changes: convert_apply_patch_hunks_to_protocol(&args.hunks),
-                    }),
-                });
-            }
+                let preview = PatchPreview {
+                    session: Arc::clone(&session),
+                    turn_id: turn.sub_id.clone(),
+                    call_id: call_id.clone(),
+                    started: false,
+                };
+                preview.publish(convert_apply_patch_hunks_to_protocol(&args.hunks));
+                Some(preview)
+            } else {
+                None
+            };
             let fs = turn_environment.environment.get_filesystem();
             let sandbox = codex_file_system::FileSystemSandboxContext::default();
             // Dependency tracking is advisory. A patch that no single checkout
@@ -565,7 +604,7 @@ impl ApplyPatchHandler {
                         permissions_preapproved: effective_additional_permissions
                             .permissions_preapproved,
                     };
-                    run_owned_patch(req, refusal_ctx, Some(tracker), emitter, reconciliation).await
+                    run_owned_patch(req, refusal_ctx, Some(tracker), emitter, reconciliation, preview).await
                 }
                 Err(parse_error) => {
                     if !failure_was_reused

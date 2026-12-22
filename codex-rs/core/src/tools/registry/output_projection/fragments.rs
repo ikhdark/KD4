@@ -13,6 +13,11 @@ use codex_utils_output_truncation::approx_token_count;
 use codex_utils_output_truncation::truncate_text_to_token_ceiling;
 
 use super::ProjectionSelectionFacts;
+use super::ProjectionSelectionMode;
+
+fn fragment_id(index: usize, fragment: &ToolOutputProjectionFragment) -> String {
+    fragment.id.clone().unwrap_or_else(|| format!("fragment:{index}"))
+}
 
 pub(super) fn canonical_projection_sections(
     canonical: &CanonicalToolResult,
@@ -46,10 +51,7 @@ pub(super) fn canonical_projection_sections(
         .iter()
         .enumerate()
         .filter_map(|(index, fragment)| {
-            let id = fragment
-                .id
-                .clone()
-                .unwrap_or_else(|| format!("fragment:{index}"));
+            let id = fragment_id(index, fragment);
             let range = declared_ranges.get(id.as_str()).copied().or_else(|| {
                 let bytes = &canonical.bytes[cursor..];
                 if fragment.text.is_empty() || bytes.len() > search_budget {
@@ -217,26 +219,34 @@ fn unique_projection_fragments(
     fragments.iter().enumerate().filter(|(_, fragment)| seen.insert(*fragment)).collect()
 }
 
-pub(super) fn full_typed_fragment_facts(fragments: &[ToolOutputProjectionFragment]) -> ProjectionSelectionFacts {
-    let unique = unique_projection_fragments(fragments);
-    let id_for = |(index, fragment): &(usize, &ToolOutputProjectionFragment)| {
-        fragment.id.clone().unwrap_or_else(|| format!("fragment:{index}"))
-    };
-    let selected_ids = PROJECTION_FRAGMENT_KIND_ORDER.into_iter().flat_map(|kind| {
-        unique.iter().filter(move |(_, fragment)| fragment.kind == kind && !fragment.text.is_empty())
-    }).map(id_for).collect::<Vec<_>>();
-    let selected_id_set = selected_ids.iter().collect::<HashSet<_>>();
-    let omitted_inline_ids = unique.iter().map(id_for)
-        .filter(|id| !selected_id_set.contains(id)).collect();
+fn typed_fragment_facts(
+    available_fragments: usize,
+    unique: &[(usize, &ToolOutputProjectionFragment)],
+    selected_ids: Vec<String>,
+    partial_ids: Vec<String>,
+) -> ProjectionSelectionFacts {
+    let selected = selected_ids.iter().collect::<HashSet<_>>();
+    let omitted_inline_ids = unique.iter()
+        .map(|(index, fragment)| fragment_id(*index, fragment))
+        .filter(|id| !selected.contains(id))
+        .collect();
     ProjectionSelectionFacts {
-        mode: "typed_fragments",
-        available_fragments: fragments.len(),
+        mode: ProjectionSelectionMode::TypedFragments,
+        available_fragments,
         selected_fragments: selected_ids.len(),
-        exact_duplicates_removed: fragments.len().saturating_sub(unique.len()),
+        exact_duplicates_removed: available_fragments.saturating_sub(unique.len()),
         selected_ids,
         omitted_inline_ids,
-        partial_ids: Vec::new(),
+        partial_ids,
     }
+}
+
+pub(super) fn full_typed_fragment_facts(fragments: &[ToolOutputProjectionFragment]) -> ProjectionSelectionFacts {
+    let unique = unique_projection_fragments(fragments);
+    let selected_ids = PROJECTION_FRAGMENT_KIND_ORDER.into_iter().flat_map(|kind| {
+        unique.iter().filter(move |(_, fragment)| fragment.kind == kind && !fragment.text.is_empty())
+    }).map(|(index, fragment)| fragment_id(*index, fragment)).collect();
+    typed_fragment_facts(fragments.len(), &unique, selected_ids, Vec::new())
 }
 
 pub(super) fn select_typed_projection_fragments(
@@ -244,11 +254,6 @@ pub(super) fn select_typed_projection_fragments(
     token_limit: usize,
 ) -> (String, ProjectionSelectionFacts) {
     let unique = unique_projection_fragments(fragments);
-    let exact_duplicates_removed = fragments.len().saturating_sub(unique.len());
-    let active_kinds = PROJECTION_FRAGMENT_KIND_ORDER
-        .iter()
-        .filter(|kind| unique.iter().any(|(_, fragment)| fragment.kind == **kind))
-        .count();
     let active_headings = PROJECTION_FRAGMENT_KIND_ORDER
         .iter()
         .filter(|kind| unique.iter().any(|(_, fragment)| fragment.kind == **kind))
@@ -260,7 +265,7 @@ pub(super) fn select_typed_projection_fragments(
     let headings_tokens = approx_token_count(&active_headings.join("\n\n"));
     let section_budget = token_limit
         .saturating_sub(headings_tokens)
-        .checked_div(active_kinds.max(1))
+        .checked_div(active_headings.len().max(1))
         .unwrap_or(0);
     let demands = PROJECTION_FRAGMENT_KIND_ORDER.map(|kind| {
         unique
@@ -279,7 +284,6 @@ pub(super) fn select_typed_projection_fragments(
         spare -= extra;
     }
     let mut sections = Vec::new();
-    let mut selected_fragments = 0;
     let mut selected_ids = Vec::new();
     let mut partial_ids = Vec::new();
 
@@ -340,7 +344,7 @@ pub(super) fn select_typed_projection_fragments(
                 continue;
             }
             remaining_budget = remaining_budget.saturating_sub(approx_token_count(&bounded));
-            let id = fragment.id.clone().unwrap_or_else(|| format!("fragment:{index}"));
+            let id = fragment_id(index, fragment);
             let original: &str = &fragment.text;
             if bounded.as_str() != original {
                 partial_ids.push(id.clone());
@@ -351,7 +355,6 @@ pub(super) fn select_typed_projection_fragments(
         if bounded_fragments.is_empty() {
             continue;
         }
-        selected_fragments += bounded_fragments.len();
         sections.push(format!(
             "{}\n{}",
             fragment_section_heading(kind),
@@ -367,23 +370,9 @@ pub(super) fn select_typed_projection_fragments(
             token_limit.saturating_sub(selected_tokens - token_limit),
         );
     }
-    let selected_id_set = selected_ids.iter().collect::<HashSet<_>>();
-    let omitted_inline_ids = unique
-        .iter()
-        .map(|(index, fragment)| fragment.id.clone().unwrap_or_else(|| format!("fragment:{index}")))
-        .filter(|id| !selected_id_set.contains(id))
-        .collect();
     (
         selected_text,
-        ProjectionSelectionFacts {
-            mode: "typed_fragments",
-            available_fragments: fragments.len(),
-            selected_fragments,
-            exact_duplicates_removed,
-            selected_ids,
-            omitted_inline_ids,
-            partial_ids,
-        },
+        typed_fragment_facts(fragments.len(), &unique, selected_ids, partial_ids),
     )
 }
 

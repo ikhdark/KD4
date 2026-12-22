@@ -17,7 +17,7 @@ impl DeliveryObservation {
     pub(super) fn new(client: &ClientId, stream: &StreamId, seq_id: u64, segment_id: Option<usize>) -> Option<Self> {
         if !codex_protocol::timing::observations::enabled() { return None; }
         let bytes = serde_json::to_vec(&(client, stream)).ok()?;
-        Some(Self { stream_key: Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect(), seq_id, segment_id, message_observation_id: None })
+        Some(Self { stream_key: digest_key(&bytes), seq_id, segment_id, message_observation_id: None })
     }
 
     pub(super) fn with_message_id(mut self, id: Option<uuid::Uuid>) -> Self {
@@ -37,10 +37,14 @@ impl DeliveryObservation {
     }
 }
 
+fn digest_key(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// v1 is a digest of the serialized, typed JSON-RPC ID, including string quotes.
 pub fn rpc_request_key_v1(id: &RequestId) -> String {
     let bytes = serde_json::to_vec(id).unwrap_or_default();
-    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    digest_key(&bytes)
 }
 
 pub(super) fn response_observation(message: &OutgoingMessage) -> serde_json::Value {
@@ -60,9 +64,7 @@ pub(super) fn response_observation(message: &OutgoingMessage) -> serde_json::Val
                 N::ItemCompleted(n) => (Some(&n.thread_id), Some(&n.turn_id)),
                 _ => (None, None),
             };
-            let key = |id: &str| -> String {
-                Sha256::digest(id.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
-            };
+            let key = |id: &str| digest_key(id.as_bytes());
             return serde_json::json!({
                 "message_kind":"notification", "message_category":notification.to_string(),
                 "thread_key_sha256":thread.map(key), "turn_key_sha256":turn.map(key),

@@ -9,6 +9,8 @@ use codex_protocol::protocol::{
 use serde_json::Value;
 
 use super::{NS_PER_MS, Span, ns};
+use crate::turn_timing::{ToolDispatchOutcome, labels::AttemptRetention};
+use codex_protocol::timing::ModelAttemptOutcome;
 
 type Unique<'a, K, V> = HashMap<K, Option<&'a V>>;
 
@@ -184,10 +186,10 @@ impl<'a> Inputs<'a> {
     // A cancelled/interrupted dispatch owner can close its own work envelope;
     // a cessation is never a result release or evidence of success.
     pub(in crate::turn_timing) fn tool_owner_end(&self, call: &TurnTimingToolCall) -> Option<u64> {
-        let outcome = call.outcome.as_deref()?;
+        let outcome = call.outcome.as_deref().and_then(ToolDispatchOutcome::from_wire)?;
         let typed_owner_cut = match call.source {
-            TurnTimingToolCallSource::Direct => matches!(outcome, "cancelled" | "interrupted"),
-            TurnTimingToolCallSource::CodeMode => outcome == "interrupted",
+            TurnTimingToolCallSource::Direct => matches!(outcome, ToolDispatchOutcome::Cancelled | ToolDispatchOutcome::Interrupted),
+            TurnTimingToolCallSource::CodeMode => outcome == ToolDispatchOutcome::Interrupted,
         };
         if !typed_owner_cut
             || call.delivered_at_ms.is_some() || call.output_model_visible_at_ms.is_some()
@@ -195,7 +197,7 @@ impl<'a> Inputs<'a> {
         let row = self.tools.get(call.execution_id.0.as_str()).copied().flatten()?;
         if row["basis"] != "tool_dispatch_owner_exit" || row["deliveredAtOwnerExit"] != false
             || row["acceptedMs"].as_u64() != call.accepted_at_ms
-            || row["outcome"].as_str() != Some(outcome)
+            || row["outcome"].as_str() != Some(outcome.as_str())
         { return None; }
         row["ownerEndMs"].as_u64()
     }
@@ -225,10 +227,11 @@ impl<'a> Inputs<'a> {
                 return None;
             }
             let start = attempt_endpoint(&row["start_time"])?;
-            let (end, owner_end) = match attempt_endpoint(&row["end_time"]) {
-                Some(end) if row["retention_status"] == "complete"
-                    && matches!(row["outcome"].as_str(), Some("success" | "failed" | "cancelled")) => (end, false),
-                None if row["end_time"].is_null() && row["retention_status"] == "incomplete"
+            let retention = row["retention_status"].as_str().and_then(AttemptRetention::from_wire);
+            let (end, owner_end) = match (attempt_endpoint(&row["end_time"]), retention) {
+                (Some(end), Some(AttemptRetention::Complete))
+                    if row["outcome"].as_str().and_then(ModelAttemptOutcome::from_wire).is_some() => (end, false),
+                (None, Some(AttemptRetention::Incomplete)) if row["end_time"].is_null()
                     && index + 1 == ids.len() && request.completed_ms.is_none() =>
                     (request_end?, true),
                 _ => return None,

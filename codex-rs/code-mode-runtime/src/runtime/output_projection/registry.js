@@ -171,7 +171,7 @@
       if (!display) return target;
       const raw = stringify(target);
       const compact = stringify(display);
-      if (compact.length < raw.length) {
+      if (!target.complete || compact.length < raw.length) {
         const original = parse(raw);
         defineProperty(original, name, {value:parse(stringify(value))});
         hasReviewDisplays = true;

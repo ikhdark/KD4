@@ -47,6 +47,7 @@ pub fn rg_search_no_match_eligible(command: &[String], shell_wrapper_is_owned: b
 pub enum ExitOne {
     NoMatch,
     Differences,
+    GitNoIndex,
     FormatCheck,
 }
 
@@ -56,14 +57,23 @@ pub fn exit_one_candidate(argv: &[String], image: &str) -> Option<ExitOne> {
     let name = Path::new(argv.first()?).file_name()?.to_str()?.to_ascii_lowercase();
     let name = name.strip_suffix(".exe").unwrap_or(&name);
     if !image.eq_ignore_ascii_case(&format!("{name}.exe")) { return None; }
-    let args = &argv[1..];
+    let mut args = &argv[1..];
+    if name == "git" {
+        // Only skip globals that cannot consume a value or change the exit contract.
+        while let [global, rest @ ..] = args
+            && matches!(global.as_str(), "--no-optional-locks" | "--no-pager" | "-P")
+        {
+            args = rest;
+        }
+    }
     let first = args.first()?.as_str();
     let has = |flag: &str| args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| arg == flag);
     match name {
-        "git" if first == "diff" && (has("--no-index") || has("--exit-code") || has("--quiet")) =>
+        "git" if first == "diff" && has("--no-index") => Some(ExitOne::GitNoIndex),
+        "git" if first == "diff" && (has("--exit-code") || has("--quiet")) =>
             Some(ExitOne::Differences),
         "diff" | "cmp" | "fc" if args.len() >= 2 => Some(ExitOne::Differences),
-        "git" if first == "grep" && args.len() >= 2 => Some(ExitOne::NoMatch),
+        "git" if matches!(first, "grep" | "check-ignore") && args.len() >= 2 => Some(ExitOne::NoMatch),
         "grep" | "findstr" => Some(ExitOne::NoMatch),
         "rustfmt" if has("--check") => Some(ExitOne::FormatCheck),
         "cargo" if first == "fmt" && args.iter().any(|arg| arg == "--check") => Some(ExitOne::FormatCheck),
@@ -466,6 +476,14 @@ impl<'a> RgArgumentRoles<'a> {
         unresolved
     }
 
+    fn input_file_or_stdin(&mut self, value: Option<&'a str>) {
+        if value == Some("-") {
+            self.uses_stdin = true;
+        } else {
+            self.input_files.extend(value);
+        }
+    }
+
     fn option(&mut self, flag: &str, value: Option<&'a str>) {
         // Classify only options seen by the argument parser, never option
         // values, patterns or paths after --. Unknown formats fail closed for
@@ -528,22 +546,14 @@ impl<'a> RgArgumentRoles<'a> {
             "-e" | "--regexp" => self.explicit_pattern = true,
             "-f" | "--file" => {
                 self.explicit_pattern = true;
-                if value == Some("-") {
-                    self.uses_stdin = true;
-                } else {
-                    self.input_files.extend(value);
-                }
+                self.input_file_or_stdin(value);
             }
             "--in" | "--in0" => {
                 // The list itself is an input; its entries are additional
                 // operands, not covered by the literal argv dependency set.
                 self.has_path_list = true;
                 self.hidden_advice_has_unmodeled_filters = true;
-                if value == Some("-") {
-                    self.uses_stdin = true;
-                } else {
-                    self.input_files.extend(value);
-                }
+                self.input_file_or_stdin(value);
             }
             "--ignore-file" => {
                 self.input_files.extend(value);

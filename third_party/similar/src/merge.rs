@@ -313,9 +313,11 @@ impl<'base, 'ours, 'theirs, T: DiffableStr + ?Sized> TextMerge<'base, 'ours, 'th
         let separator = if !range.is_empty()
             && side.get(range.end - 1).is_some_and(|line| !line.ends_with_newline())
         {
-            let bytes = (!other_range.is_empty())
-                .then(|| other.get(other_range.end - 1).unwrap().as_bytes())
-                .unwrap_or_default();
+            let bytes = if other_range.is_empty() {
+                &[][..]
+            } else {
+                other.get(other_range.end - 1).unwrap().as_bytes()
+            };
             Some(if bytes.ends_with(b"\r\n") {
                 "\r\n"
             } else if bytes.ends_with(b"\r") {

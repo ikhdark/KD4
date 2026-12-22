@@ -12,7 +12,7 @@ use crate::classification::literal_pathspec_batch;
 use crate::historical::git_diagnostic;
 use crate::historical::read_git_command;
 use crate::historical::read_git_command_with_input;
-use crate::historical::relative_git_path;
+use crate::historical::relative_git_paths;
 use crate::historical::spawn_git_read;
 use crate::historical::valid_oid;
 use crate::inspection::MAX_INSPECTION_ENTRIES;
@@ -32,15 +32,57 @@ pub struct ConflictStage {
     pub oid: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictMarkerKind {
+    Start,
+    Base,
+    Separator,
+    End,
+}
+
+impl ConflictMarkerKind {
+    pub const ALL: [Self; 4] = [
+        Self::Start,
+        Self::Base,
+        Self::Separator,
+        Self::End,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictMarkerScanStatus {
+    Complete,
+    Binary,
+    Missing,
+    NotRegularFile,
+    Unreadable,
+    ByteLimit,
+    BudgetLimit,
+}
+
+impl ConflictMarkerScanStatus {
+    pub const ALL: [Self; 7] = [
+        Self::Complete,
+        Self::Binary,
+        Self::Missing,
+        Self::NotRegularFile,
+        Self::Unreadable,
+        Self::ByteLimit,
+        Self::BudgetLimit,
+    ];
+}
+
 #[derive(Serialize)]
 pub struct ConflictMarker {
     pub line: usize,
-    pub kind: &'static str,
+    pub kind: ConflictMarkerKind,
 }
 
 #[derive(Serialize)]
 pub struct ConflictMarkerScan {
-    pub status: &'static str,
+    pub status: ConflictMarkerScanStatus,
     pub marker_size: usize,
     pub bytes_scanned: usize,
     pub markers: Vec<ConflictMarker>,
@@ -52,7 +94,7 @@ pub struct ConflictMarkerScan {
 }
 
 impl ConflictMarkerScan {
-    fn new(status: &'static str, marker_size: usize) -> Self {
+    fn new(status: ConflictMarkerScanStatus, marker_size: usize) -> Self {
         Self {
             status,
             marker_size,
@@ -106,10 +148,7 @@ pub async fn inspect_conflicts(
             "Git conflicts requires max_files/max_markers 1..1000 and at most 64 paths".into(),
         );
     }
-    let paths = paths
-        .iter()
-        .map(|path| relative_git_path(path))
-        .collect::<Result<Vec<_>, _>>()?;
+    let paths = relative_git_paths(&paths)?;
     spawn_git_read(move |control| {
         let root = repository_root(&cwd, control)?;
         let (mut entries, mut warnings) = read_unmerged(&root, &paths, control)?;
@@ -134,7 +173,7 @@ pub async fn inspect_conflicts(
                     control,
                 ),
                 Err(_) => {
-                    let mut scan = ConflictMarkerScan::new("unreadable", 7);
+                    let mut scan = ConflictMarkerScan::new(ConflictMarkerScanStatus::Unreadable, 7);
                     scan.error = Some(
                         "Cannot read conflict-marker-size attributes; see marker_size_error".into(),
                     );
@@ -250,7 +289,7 @@ fn parse_unmerged(bytes: &[u8]) -> Result<Vec<GitConflict>, String> {
             GitConflict {
                 path,
                 stages,
-                marker_scan: ConflictMarkerScan::new("unreadable", 7),
+                marker_scan: ConflictMarkerScan::new(ConflictMarkerScanStatus::Unreadable, 7),
             }
         })
         .collect())
@@ -317,7 +356,7 @@ fn scan_markers(
     budget: &mut usize,
     control: &GitCommandControl,
 ) -> ConflictMarkerScan {
-    let mut scan = ConflictMarkerScan::new("complete", marker_size);
+    let mut scan = ConflictMarkerScan::new(ConflictMarkerScanStatus::Complete, marker_size);
     // Do not intentionally follow symlinks/junctions or open special files.
     let mut absolute = root.to_path_buf();
     let components = Path::new(path).components().collect::<Vec<_>>();
@@ -325,7 +364,7 @@ fn scan_markers(
         if !matches!(component, Component::Normal(_))
             || component.as_os_str().to_string_lossy().contains(':')
         {
-            scan.status = "not_regular_file";
+            scan.status = ConflictMarkerScanStatus::NotRegularFile;
             return scan;
         }
         absolute.push(component);
@@ -338,14 +377,14 @@ fn scan_markers(
                         metadata.is_dir()
                     }) => {}
             Ok(_) => {
-                scan.status = "not_regular_file";
+                scan.status = ConflictMarkerScanStatus::NotRegularFile;
                 return scan;
             }
             Err(error) => {
                 scan.status = if error.kind() == std::io::ErrorKind::NotFound {
-                    "missing"
+                    ConflictMarkerScanStatus::Missing
                 } else {
-                    "unreadable"
+                    ConflictMarkerScanStatus::Unreadable
                 };
                 scan.error = Some(error.to_string());
                 return scan;
@@ -353,7 +392,7 @@ fn scan_markers(
         }
     }
     if *budget == 0 {
-        scan.status = "budget_limit";
+        scan.status = ConflictMarkerScanStatus::BudgetLimit;
         return scan;
     }
     let limit = (CAPTURE_LIMIT + 1).min(*budget);
@@ -375,29 +414,29 @@ fn scan_markers(
     scan.bytes_scanned = bytes.len().min(CAPTURE_LIMIT);
     match read {
         Err(error) => {
-            scan.status = "unreadable";
+            scan.status = ConflictMarkerScanStatus::Unreadable;
             scan.error = Some(error.to_string());
             return scan;
         }
         Ok(false) => {
             scan.status = if limit > CAPTURE_LIMIT {
-                "byte_limit"
+                ConflictMarkerScanStatus::ByteLimit
             } else {
-                "budget_limit"
+                ConflictMarkerScanStatus::BudgetLimit
             }
         }
         Ok(true) => {}
     }
     bytes.truncate(CAPTURE_LIMIT);
     if bytes.contains(&0) {
-        scan.status = "binary";
+        scan.status = ConflictMarkerScanStatus::Binary;
         return scan;
     }
     let mut offset = 0;
     for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
         // An incomplete last line cannot certify a complete marker delimiter.
         offset += line.len() + 1;
-        if scan.status != "complete" && offset > bytes.len() {
+        if scan.status != ConflictMarkerScanStatus::Complete && offset > bytes.len() {
             break;
         }
         let line = if index == 0 {
@@ -410,10 +449,10 @@ fn scan_markers(
             continue;
         };
         let kind = match first {
-            b'<' => "start",
-            b'|' => "base",
-            b'=' => "separator",
-            b'>' => "end",
+            b'<' => ConflictMarkerKind::Start,
+            b'|' => ConflictMarkerKind::Base,
+            b'=' => ConflictMarkerKind::Separator,
+            b'>' => ConflictMarkerKind::End,
             _ => continue,
         };
         let width = line.iter().take_while(|byte| *byte == first).count();

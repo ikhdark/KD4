@@ -545,7 +545,7 @@ impl Session {
                     call_id: Some(call_id),
                     execution,
                     ..
-                } if execution == "client" => Some(call_id.as_str()),
+                } if execution == codex_protocol::models::CLIENT_TOOL_EXECUTION => Some(call_id.as_str()),
                 _ => None,
             })
             .collect::<HashSet<_>>();

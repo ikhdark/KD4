@@ -1,7 +1,6 @@
 use super::*;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use codex_code_mode::CancellationCause;
-use codex_core_skills::HostSkillsSnapshot;
 use codex_model_provider::SharedModelProvider;
 use codex_protocol::ThreadId;
 use codex_protocol::openai_models::ModelInfo;
@@ -17,22 +16,6 @@ mod reasoning_effort;
 
 pub(crate) use output_schema::PreparedOutputSchema;
 pub(crate) use reasoning_effort::LateReasoningEffort;
-
-#[derive(Clone, Debug)]
-pub(crate) struct TurnSkillsContext {
-    pub(crate) snapshot: HostSkillsSnapshot,
-    pub(crate) implicit_invocation_seen_skills: Arc<Mutex<HashSet<String>>>,
-}
-
-impl TurnSkillsContext {
-    pub(crate) fn new(snapshot: HostSkillsSnapshot) -> Self {
-        Self {
-            snapshot,
-            implicit_invocation_seen_skills: Arc::new(Mutex::new(HashSet::new())),
-        }
-    }
-}
-
 
 pub(crate) struct TurnEnvironmentLifecycle {
     cancellation: CancellationToken,
@@ -242,7 +225,6 @@ pub struct TurnContext {
     /// Shared by model variants of this turn; tool dispatch and ordered delivery
     /// access it without entering the synchronous extension type map.
     pub(crate) pending_post_tool_contexts: Arc<Mutex<HashMap<String, PendingToolContext>>>,
-    pub(crate) turn_skills: TurnSkillsContext,
     pub(crate) turn_timing_state: Arc<TurnTimingState>,
     pub(crate) tool_call_acceptance: Arc<crate::state::ToolCallAcceptanceGate>,
     /// Shared across tool calls and model switches; never reset by test failures or edits.
@@ -481,10 +463,6 @@ impl TurnContext {
 
     pub(crate) fn network_sandbox_policy(&self) -> NetworkSandboxPolicy {
         self.permission_profile.network_sandbox_policy()
-    }
-
-    pub(crate) fn sandbox_policy(&self) -> SandboxPolicy {
-        SandboxPolicy::DangerFullAccess
     }
 
     pub(crate) fn model_context_window(&self) -> Option<i64> {

@@ -43,6 +43,39 @@ const MAX_CONCURRENT_BACKFILL_READS: usize = 8;
 /// How much a killed worker can lose. Short processes must still add up to full coverage.
 const BACKFILL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
+enum BackfillMetricStatus {
+    Upserted,
+    Failed,
+    Success,
+    PartialFailure,
+}
+
+impl BackfillMetricStatus {
+    fn tag(self) -> (&'static str, &'static str) {
+        let value = match self {
+            Self::Upserted => "upserted",
+            Self::Failed => "failed",
+            Self::Success => "success",
+            Self::PartialFailure => "partial_failure",
+        };
+        ("status", value)
+    }
+}
+
+fn finish_backfill_timer(timer: codex_otel::Timer, stats: Option<&BackfillStats>) {
+    let tag = stats.map(|stats| {
+        match (stats.failed, stats.upserted) {
+            (0, _) => BackfillMetricStatus::Success,
+            (_, 0) => BackfillMetricStatus::Failed,
+            _ => BackfillMetricStatus::PartialFailure,
+        }
+        .tag()
+    });
+    if let Err(error) = timer.finish(tag.as_slice()) {
+        tracing::error!(target: super::LOG_TARGET, %error, "backfill duration metric failed");
+    }
+}
+
 // Revoke coverage and remember the read from the same classification. A
 // transient I/O error proves no gap and must not become a reusable outcome.
 fn observed_outcome(
@@ -97,9 +130,7 @@ pub(crate) async fn backfill_sessions_until(
     let finish_early = |timer: Option<codex_otel::Timer>| async move {
         if let Some(timer) = timer {
             let _ = tokio::task::spawn_blocking(move || {
-                if let Err(error) = timer.finish(&[]) {
-                    tracing::error!(target: super::LOG_TARGET, %error, "backfill duration metric failed");
-                }
+                finish_backfill_timer(timer, None);
             })
             .await;
         }
@@ -575,28 +606,15 @@ pub(crate) async fn backfill_sessions_until(
         // off the executor that drives embedded archive/startup backfill.
         let _ = tokio::task::spawn_blocking(move || {
             if let Some(metric_client) = metric_client {
-                let _ = metric_client.counter(
-                    DB_METRIC_BACKFILL,
-                    stats.upserted as i64,
-                    &[("status", "upserted")],
-                );
-                let _ = metric_client.counter(
-                    DB_METRIC_BACKFILL,
-                    stats.failed as i64,
-                    &[("status", "failed")],
-                );
+                for (status, count) in [
+                    (BackfillMetricStatus::Upserted, stats.upserted),
+                    (BackfillMetricStatus::Failed, stats.failed),
+                ] {
+                    let _ = metric_client.counter(DB_METRIC_BACKFILL, count as i64, &[status.tag()]);
+                }
             }
             if let Some(timer) = timer {
-                let status = if stats.failed == 0 {
-                    "success"
-                } else if stats.upserted == 0 {
-                    "failed"
-                } else {
-                    "partial_failure"
-                };
-                if let Err(error) = timer.finish(&[("status", status)]) {
-                    tracing::error!(target: super::LOG_TARGET, %error, "backfill duration metric failed");
-                }
+                finish_backfill_timer(timer, Some(&stats));
             }
         })
         .await;

@@ -430,7 +430,6 @@ impl PluginsManager {
                     remote_plugin_id: Some(plugin.remote_plugin_id),
                     name: plugin.display_name,
                     description: None,
-                    has_skills: false,
                     mcp_server_names: Vec::new(),
                 }
             })

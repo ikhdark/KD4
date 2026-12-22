@@ -6,8 +6,11 @@ use super::RequestError;
 use http::Method;
 use serde::Deserialize;
 
+pub(super) const PROFILE_ROUTE: &str = "profiles/me";
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct TokenUsageProfile {
+    pub metadata: Option<ProfileMetadata>,
     pub stats: TokenUsageProfileStats,
 }
 
@@ -46,6 +49,12 @@ pub struct ProfileMetadata {
     pub stats_error: Option<String>,
 }
 
+impl ProfileMetadata {
+    pub fn has_stats_error(&self) -> bool {
+        self.stats_error.as_deref().is_some_and(|error| !error.trim().is_empty())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ProfileStats {
     #[serde(flatten)]
@@ -53,8 +62,6 @@ pub struct ProfileStats {
     pub fast_mode_usage_percentage: Option<serde_json::Number>,
     pub most_used_reasoning_effort: Option<String>,
     pub most_used_reasoning_effort_percentage: Option<serde_json::Number>,
-    pub unique_skills_used: Option<u64>,
-    pub total_skills_used: Option<u64>,
     pub total_threads: Option<u64>,
     pub top_invocations: Option<Vec<ProfileInvocation>>,
 }
@@ -64,7 +71,6 @@ pub struct ProfileInvocation {
     #[serde(rename = "type")]
     pub kind: ProfileInvocationKind,
     pub plugin_name: Option<String>,
-    pub skill_name: Option<String>,
     pub usage_count: Option<u64>,
 }
 
@@ -72,14 +78,13 @@ pub struct ProfileInvocation {
 #[serde(rename_all = "snake_case")]
 pub enum ProfileInvocationKind {
     Plugin,
-    Skill,
     #[serde(other)]
     Unknown,
 }
 
 impl Client {
     pub async fn get_token_usage_profile(&self) -> anyhow::Result<TokenUsageProfile> {
-        let url = self.route_url("profiles/me")?;
+        let url = self.route_url(PROFILE_ROUTE)?;
         let url = url.as_str();
         let req = self.request(Method::GET, url).headers(self.headers()?);
         let (body, ct) = self.exec_request(req, "GET", url).await?;
@@ -88,7 +93,7 @@ impl Client {
 
     /// Read the full profile using the same route as account token usage.
     pub async fn get_account_profile(&self) -> Result<AccountProfile, RequestError> {
-        let url = self.route_url("profiles/me")?;
+        let url = self.route_url(PROFILE_ROUTE)?;
         let url = url.as_str();
         let request = self.request(Method::GET, url).headers(self.headers()?);
         let (body, _) = self.exec_request_detailed(request, "GET", url).await?;

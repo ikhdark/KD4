@@ -100,7 +100,7 @@ impl Predicate {
             Self::Not { not } => not.prepare(paths, patterns)?,
             Self::Regex { pointer, regex } => {
                 if regex.len() > 1024 || patterns.len() >= 8 {
-                    return Err("regex budget exceeded".into());
+                    return Err("Use at most eight regex filters of at most 1024 bytes each, or use an exact in filter".into());
                 }
                 patterns.insert(
                     regex.clone(),
@@ -108,7 +108,7 @@ impl Predicate {
                         .size_limit(MIB)
                         .dfa_size_limit(MIB)
                         .build()
-                        .map_err(err)?,
+                        .map_err(|error| format!("Invalid Rust regex (1 MiB compile limit, no lookaround or backreferences): {error}. Simplify or use an exact in filter."))?,
                 );
                 paths.insert(pointer.clone());
             }
@@ -148,7 +148,7 @@ impl Predicate {
                     return Ok(false);
                 };
                 if s.len() > crate::ARTIFACT_REGEX_MAX_SEARCH_BYTES {
-                    return Err("regex field too large".into());
+                    return Err(format!("Regex field exceeds {} bytes; choose a smaller field or an exact in filter", crate::ARTIFACT_REGEX_MAX_SEARCH_BYTES));
                 }
                 Ok(patterns[regex].is_match(s))
             }
@@ -270,7 +270,10 @@ impl Source {
                 Ok((Box::new(f.take(m.len())), m.len()))
             }
             Self::Artifact(a) => {
-                if !a.metadata.capture_complete || a.metadata.version == 0 {
+                if !a.metadata.coverage_complete()
+                    || a.metadata.canonical_bytes != a.bytes.len() as u64
+                    || a.authenticity() != crate::HistoricalAuthenticity::Authenticated
+                {
                     return Err("incomplete or unauthenticated artifact".into());
                 }
                 Ok((Box::new(&a.bytes[..]), a.bytes.len() as u64))
@@ -282,6 +285,7 @@ impl Source {
 impl Query {
     pub const DEFAULT_ROW_LIMIT: usize = 20;
     pub const MAX_ROW_LIMIT: usize = 1000;
+    const MAX_SCALAR_BYTES: usize = 8192;
 
     pub fn requested_row_limit(&self) -> Option<usize> {
         self.limit
@@ -308,10 +312,11 @@ impl Query {
                     other,
                     n,
                 } => {
-                    if matches!(op, Scalar::NumSub | Scalar::Coalesce) != other.is_some()
-                        || n.is_some_and(|n| n > 8192)
-                    {
-                        return Err("check other/n projection operands".into());
+                    if matches!(op, Scalar::NumSub | Scalar::Coalesce) != other.is_some() {
+                        return Err("Only num_sub and coalesce require an other pointer; omit it for other projections".into());
+                    }
+                    if n.is_some_and(|n| n > 8192) {
+                        return Err("prefix n must be at most 8192 characters".into());
                     }
                     paths.insert(pointer.clone());
                     paths.extend(other.clone());
@@ -326,18 +331,27 @@ impl Query {
         if paths
             .iter()
             .any(|p| !crate::structured::valid_pointer(p) || p.matches('/').count() > 32)
-            || self.select.len() > 32
-            || paths.len() > 96
-            || limit > Self::MAX_ROW_LIMIT
-            || self.top_k.as_ref().is_some_and(|t| t.k == 0 || t.k > 100)
-            || by
-                .iter()
-                .chain(&measures)
-                .chain(self.top_k.iter().map(|t| &t.field))
-                .any(|s| !self.select.contains_key(s))
-            || measures.iter().collect::<BTreeSet<_>>().len() != measures.len()
         {
-            return Err("invalid pointer, field alias or query limits".into());
+            return Err("Use RFC 6901 pointers up to 32 levels deep; escape ~ as ~0 and / as ~1 in keys".into());
+        }
+        if self.select.len() > 32 || paths.len() > 96 {
+            return Err("Use at most 32 select aliases and 96 distinct query pointers".into());
+        }
+        if limit > Self::MAX_ROW_LIMIT {
+            return Err(format!("limit must be 0..={}; filter rows or use group_by for counts", Self::MAX_ROW_LIMIT));
+        }
+        if self.top_k.as_ref().is_some_and(|t| t.k == 0 || t.k > 100) {
+            return Err("top_k.k must be 1..=100".into());
+        }
+        if by.iter()
+            .chain(&measures)
+            .chain(self.top_k.iter().map(|t| &t.field))
+            .any(|s| !self.select.contains_key(s))
+        {
+            return Err("group_by, measures and top_k.field must name select aliases, not pointers".into());
+        }
+        if measures.iter().collect::<BTreeSet<_>>().len() != measures.len() {
+            return Err("measures must contain distinct select aliases".into());
         }
         let mut groups = BTreeMap::<String, Group>::new();
         let mut pins = json!({});
@@ -487,10 +501,12 @@ impl Query {
                 record_line = line;
                 record_start = offset;
                 if self.format == Format::Json {
-                    if done {
+                    // A final whitespace run after ']' is part of the pin.
+                    // Revisit the boundary check once after hashing it.
+                    if done && buf.is_empty() {
                         break;
                     }
-                    if delimiter == b'[' {
+                    if done || delimiter == b'[' {
                         buf.clear();
                         continue;
                     }
@@ -583,8 +599,18 @@ impl Query {
                 let mut fields = Fields::new();
                 for (alias, expr) in &self.select {
                     let v = project(expr, &row)?;
-                    if v.is_object() || v.is_array() || v.as_str().is_some_and(|s| s.len() > 8192) {
-                        return Err(format!("project smaller scalar for {alias}"));
+                    if v.is_object() || v.is_array() {
+                        return Err(format!(
+                            "select alias {alias} at line {first} returned a container; point to a scalar field or array element"
+                        ));
+                    }
+                    if let Some(s) = v.as_str()
+                        && s.len() > Self::MAX_SCALAR_BYTES
+                    {
+                        return Err(format!(
+                            "select alias {alias} at line {first} returned {} UTF-8 bytes (maximum {}); use {{op:'prefix',pointer,n:160}} for a preview or {{op:'byte_len',pointer}} for the size",
+                            s.len(), Self::MAX_SCALAR_BYTES
+                        ));
                     }
                     fields.insert(alias.clone(), v);
                 }
@@ -674,7 +700,7 @@ impl Query {
             "source_sha256":hex::encode(Sha256::digest(include_bytes!("structured_query.rs"))),
             "id":uuid::Uuid::now_v7().to_string(),
             "files":sources.len(), "bytes":bytes, "reduced_rows":matched,
-            "status":"exercised_but_unverified"
+            "status":codex_protocol::artifact::FeatureStatus::ExercisedButUnverified
         });
         let result = json!({"feature_evidence":evidence,"derived":true,"pins":pins,"scanned":scanned,"matched":matched,"pairs":pairs,"malformed":malformed,"errors":errors,"rows_omitted":matched-rows.len(),"rows":rows,"groups":stats,"top":top});
         if result.to_string().len() > MIB {
@@ -702,5 +728,11 @@ pub async fn snapshot(
         }),
     )
     .await
-    .map_err(|error| error.for_model())
+    .map_err(|error| match error {
+        crate::ReadToolOutputError::Expired => format!(
+            "{} Query requires an authenticated snapshot; for command logs use read_tool_output with a structured selector.",
+            error.for_model()
+        ),
+        _ => error.for_model(),
+    })
 }

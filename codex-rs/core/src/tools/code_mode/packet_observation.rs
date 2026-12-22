@@ -49,7 +49,7 @@ impl CellDispatchLease {
             }
         };
         if let WaitOutcome::LiveCell(response) = &outcome
-            && (observation_failed || !super::runtime_response::runtime_response_is_terminal(response))
+            && (observation_failed || !response.is_terminal())
         {
             self.state.keep_open.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -82,9 +82,7 @@ impl CodeModeService {
         }).map(str::to_owned);
         // A fast cell can already have been sealed by a concurrent observer.
         // Never shadow its receipt with an empty packet in the active map.
-        if let Some(metrics) = self.packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        if let Some(metrics) = self.lock_packets()
             .metrics_mut(cell_id.as_str())
         {
             metrics.parent_call_id = Some(call_id.to_string());
@@ -95,10 +93,7 @@ impl CodeModeService {
     pub(super) fn seal_completed_cells(&self) {
         for cell_id in self.dispatch_broker.take_closed_cells() {
             // Move the packet and its parent together under the admission guard.
-            let mut admission = self
-                .packet_admission
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut admission = self.lock_packets();
             if let Some(packet) = admission.cells.remove(cell_id.as_str()) {
                 admission.terminal_cells.insert(cell_id.to_string(), packet);
             }
@@ -108,17 +103,12 @@ impl CodeModeService {
     // This transfers observation custody only. The broker/runtime remain closed
     // and cannot dispatch new actions on behalf of a terminal receipt.
     pub(super) fn restore_terminal_packet(&self, cell_id: &str) {
-        self.packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.lock_packets()
             .restore_terminal(cell_id);
     }
 
     pub(crate) fn record_output_budget(&self, cell_id: &CellId, budget: Option<usize>, explicit: bool) {
-        let mut admission = self
-            .packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut admission = self.lock_packets();
         admission.restore_terminal(cell_id.as_str());
         if let Some(metrics) = admission.cells.get_mut(cell_id.as_str())
             && budget.is_some()
@@ -131,10 +121,7 @@ impl CodeModeService {
     /// Gives a `cell_recovery` read's `tokens` room beyond the cell's own
     /// budget, up to the exec ceiling. Kept for the cell like a pragma.
     pub(crate) fn raise_output_budget(&self, cell_id: &str, tokens: usize) {
-        if let Some(metrics) = self
-            .packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        if let Some(metrics) = self.lock_packets()
             .cells
             .get_mut(cell_id)
         {
@@ -152,10 +139,7 @@ impl CodeModeService {
     /// Attributes a completed in-cell `read_tool_output` recovery to the
     /// cell's next delivered packet. A closed packet is not recreated.
     pub(crate) fn record_packet_tool_output_recovery(&self, cell_id: &str) {
-        if let Some(metrics) = self
-            .packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        if let Some(metrics) = self.lock_packets()
             .cells
             .get_mut(cell_id)
         {
@@ -165,16 +149,12 @@ impl CodeModeService {
     }
 
     pub(crate) fn output_budget(&self, cell_id: &str) -> Option<usize> {
-        let admission = self.packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let admission = self.lock_packets();
         admission.metrics(cell_id).and_then(|metrics| metrics.output_budget)
     }
 
     pub(crate) fn cell_parent_call_id(&self, cell_id: &CellId) -> Option<String> {
-        self.packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.lock_packets()
             .metrics(cell_id.as_str())
             .and_then(|metrics| metrics.parent_call_id.clone())
     }
@@ -184,10 +164,7 @@ impl CodeModeService {
         // Only registration creates packet state. Accepted child operations
         // keep their own cleanup owner, but cannot recreate a closed packet.
         {
-            let mut admission = self
-                .packet_admission
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut admission = self.lock_packets();
             if let Some(metrics) = admission.cells.remove(cell_id.as_str()).or_else(|| admission.terminal_cells.remove(cell_id.as_str()))
                 && !metrics.delivery_retired
                 && !metrics.delivery_recovery.is_empty()
@@ -230,10 +207,7 @@ impl CodeModeService {
     async fn flush_packet_retention(&self, cell_id: &CellId) {
         // Snapshot without removing the tail: cancellation of a wait must not
         // break ordering, and a live cell may enqueue more work during a yield.
-        let tail = self
-            .packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let tail = self.lock_packets()
             .metrics(cell_id.as_str())
             .and_then(|metrics| metrics.retention_tail.clone());
         if let Some(tail) = tail {
@@ -260,23 +234,27 @@ impl CodeModeService {
         }
     }
 
+    pub(super) fn record_input_refusal(&self, cell_id: &CellId) {
+        if let Some(metrics) = self.lock_packets().metrics_mut(cell_id.as_str()) {
+            metrics.input_change_refusals += 1;
+            metrics.delivery_blocked = true;
+        }
+    }
+
     pub(super) fn finish_packet(&self, cell_id: &str, retain_terminal: bool) -> CodeModePacketReceipt {
-        let mut admission = self
-            .packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut admission = self.lock_packets();
         admission.restore_terminal(cell_id);
         // Piggyback meaningful transitions on an already-requested packet.
         // No polling task, notification, model wakeup, or guessed queue rank.
         let mut unsettled_nested_calls = Vec::new();
         let mut nested_call_transitions = Vec::new();
         if let Some(metrics) = admission.cells.get_mut(cell_id) {
-            for pending in metrics.pending_call_identities.values_mut() {
+            for pending in metrics.pending_calls.values_mut() {
                 let observation = pending.dispatch.execution_observation();
                 let mut entry = pending.identity.clone();
                 entry["execution"] = observation.clone();
                 if pending.native_read_without_hooks {
-                    entry["effects"] = "none".into();
+                    entry["effects"] = serde_json::json!(codex_protocol::tool_failure::ToolEffectsState::None);
                 }
                 if pending.last_observation.as_ref() != Some(&observation) {
                     nested_call_transitions.push(entry.clone());
@@ -309,13 +287,20 @@ impl CodeModeService {
                 {
                     packet.recovery_metadata_bytes
                 } else {
-                    packet.pending_recovery_metadata.values().sum()
+                    packet.pending_calls.values().map(|call| call.metadata_bytes).sum()
                 };
-                metrics.pending_recovery_metadata =
-                    std::mem::take(&mut packet.pending_recovery_metadata);
-                // Unsettled calls stay named until they settle; the receipt
-                // keeps a snapshot for a terminal response to report.
-                metrics.pending_call_identities = packet.pending_call_identities.clone();
+                metrics.pending_calls = std::mem::take(&mut packet.pending_calls);
+                // A result may be recorded before its callback can publish the
+                // preview. Keep both with the same packet, including the inline
+                // charge, across yields or interrupted observation.
+                if retain_terminal {
+                    for (&ordinal, call) in &metrics.pending_calls {
+                        if let Some(entry) = packet.nested_recovery.remove(&ordinal) {
+                            metrics.inline_recovery_bytes += call.inline_bytes;
+                            metrics.nested_recovery.insert(ordinal, entry);
+                        }
+                    }
+                }
                 metrics.retention_tail = packet.retention_tail.take();
                 metrics.archive_tail = packet.archive_tail.take();
                 metrics.archive_pending = packet.archive_pending.take();
@@ -345,6 +330,14 @@ impl CodeModeService {
             });
         let owner_observed = metrics.is_some();
         let mut metrics = metrics.unwrap_or_default();
+        if metrics.input_change_refusals != 0 {
+            metrics.post_tool_use_feedback.push(super::FunctionCallOutputContentItem::InputText {
+                text: format!(
+                    "Input changed. Calls stopped before dispatch: {}. Preserve prior results; reconcile the new input before resuming unfinished work in a new cell.",
+                    metrics.input_change_refusals,
+                ),
+            });
+        }
         metrics
             .nested_results
             .sort_unstable_by_key(|result| result.ordinal);

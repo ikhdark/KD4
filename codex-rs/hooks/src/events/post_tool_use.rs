@@ -186,7 +186,7 @@ fn command_input_json(request: PostToolUseRequest) -> Result<String, serde_json:
         agent_type: subagent.agent_type,
         transcript_path: crate::schema::NullableString::from_path(request.transcript_path),
         cwd: common::command_input_cwd(request.cwd.as_path(), request.tool_cwd.as_ref()),
-        hook_event_name: "PostToolUse".to_string(),
+        hook_event_name: HookEventName::PostToolUse.into(),
         model: request.model,
         permission_mode: request.permission_mode,
         tool_name: request.tool_name,
@@ -257,20 +257,11 @@ fn parse_completed(
                     }
                     // A valid independent block still takes effect. Do not
                     // apply the unsupported output options or context.
-                    match parsed.decision {
-                        BlockDecision::NoDecision(_) => {}
-                        BlockDecision::Invalid(reason) => {
-                            status = common::record_failure(&mut entries, reason);
-                        }
-                        BlockDecision::Block(reason) => {
-                            status = HookRunStatus::Blocked;
-                            should_block = true;
-                            entries.push(HookOutputEntry {
-                                kind: HookOutputEntryKind::Feedback,
-                                text: reason.clone(),
-                            });
-                            feedback_messages_for_model.push(reason);
-                        }
+                    if let Some(reason) =
+                        common::record_block_decision(&mut entries, &mut status, parsed.decision)
+                    {
+                        should_block = true;
+                        feedback_messages_for_model.push(reason);
                     }
                 }
             }
@@ -282,23 +273,13 @@ fn parse_completed(
         Ok(DecisionOutput::Block(reason)) => {
             status = HookRunStatus::Blocked;
             should_block = true;
-            if let Some(reason) = reason {
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Feedback,
-                    text: reason.clone(),
-                });
-                feedback_messages_for_model.push(reason);
-            } else {
-                let reason = common::missing_block_feedback(
-                    HookEventName::PostToolUse,
-                    "feedback",
-                );
-                feedback_messages_for_model.push(reason.clone());
-                entries.push(HookOutputEntry {
-                    kind: HookOutputEntryKind::Error,
-                    text: reason,
-                });
-            }
+            feedback_messages_for_model.push(common::record_exit_block(
+                &mut entries,
+                handler.event_name,
+                reason,
+                "feedback",
+                None,
+            ));
         }
     }
 

@@ -75,12 +75,7 @@ impl TurnTimingState {
         let mut state = self.state();
         let sample = self.clock.sample();
         state.advance(sample.time.monotonic_ns);
-        if let Some(generation_index) = state.current_generation_index
-            && let Some(request) = state.model_requests.iter_mut().find(|request| {
-                request.generation_index == generation_index
-                    && request.generation_owner
-            })
-        {
+        if let Some(request) = state.current_generation_owner_mut() {
             request.model_emitted_tool_call_count =
                 request.model_emitted_tool_call_count.saturating_add(1);
         }
@@ -92,12 +87,7 @@ impl TurnTimingState {
         let mut state = self.state();
         let sample = self.clock.sample();
         state.advance(sample.time.monotonic_ns);
-        if let Some(generation_index) = state.current_generation_index
-            && let Some(request) = state.model_requests.iter_mut().find(|request| {
-                request.generation_index == generation_index
-                    && request.generation_owner
-            })
-        {
+        if let Some(request) = state.current_generation_owner_mut() {
             request.executor_admitted_tool_call_count =
                 request.executor_admitted_tool_call_count.saturating_add(1);
             request.executor_active_tool_call_count =
@@ -112,12 +102,7 @@ impl TurnTimingState {
         let mut state = self.state();
         let sample = self.clock.sample();
         state.advance(sample.time.monotonic_ns);
-        if let Some(generation_index) = state.current_generation_index
-            && let Some(request) = state.model_requests.iter_mut().find(|request| {
-                request.generation_index == generation_index
-                    && request.generation_owner
-            })
-        {
+        if let Some(request) = state.current_generation_owner_mut() {
             request.executor_active_tool_call_count =
                 request.executor_active_tool_call_count.saturating_sub(1);
         }
@@ -210,11 +195,11 @@ impl TurnTimingState {
         // nested Code Mode call's generation is merely current at dispatch.
         // The per-call detail cap below does not bound dependency evidence.
         let dropped_dependency = if source == TurnTimingToolCallSource::Direct
-            && timing.sampling_generation_id.0 != "generation-pending"
+            && timing.sampling_generation_id.0 != crate::turn_timing::PENDING_GENERATION
             && let Some(evidence) = state.activity_timeline.blocking.as_mut()
         {
             blocking::record_dependency(evidence, timing.execution_id.0.clone(),
-                timing.sampling_generation_id.0.clone(), "emitted_by")
+                timing.sampling_generation_id.0.clone(), crate::turn_timing::labels::DependencyRelation::EmittedBy)
         } else { None };
         if let Some(edge) = dropped_dependency {
             state.archive_record(&mut archive, true, || ArchiveEvent::Dependency { edge });
@@ -278,11 +263,7 @@ impl TurnTimingState {
                     .map(|(accepted, queued)| accepted.saturating_add(queued))
             })
             .or(legacy_first_poll_at_ms);
-        let generation_index = timing
-            .sampling_generation_id
-            .0
-            .strip_prefix("generation-")
-            .and_then(|index| index.parse::<u32>().ok())
+        let generation_index = crate::turn_timing::sampling_generation_index(&timing.sampling_generation_id)
             .filter(|index| {
                 state
                     .model_requests

@@ -1,6 +1,7 @@
 //! Validate the sequential item contract before correlation fields are erased.
 //! Unsupported overlapping lifecycles fail closed rather than mislabeling deltas.
 
+use super::FrameKind;
 use super::ResponsesEventError;
 use super::ResponsesStreamEvent;
 use super::parse_required_response_item;
@@ -136,7 +137,7 @@ impl ItemIdentity {
 
 impl ResponseLifecycle {
     pub(super) fn owns_compaction_progress(&self, event: &ResponsesStreamEvent<'_>) -> bool {
-        if event.kind != "response.compaction.compacting" {
+        if event.kind != FrameKind::Compacting {
             return false;
         }
         // The documented event carries item_id/output_index, not response_id.
@@ -154,7 +155,7 @@ impl ResponseLifecycle {
         &self,
         event: &'a ResponsesStreamEvent<'_>,
     ) -> Option<&'a str> {
-        if !matches!(event.kind.as_ref(), "response.in_progress" | "response.completed") {
+        if !event.kind.carries_scoped_receipt() {
             return None;
         }
         let nested = event
@@ -327,7 +328,7 @@ impl ResponseLifecycle {
         let mut identity = ItemIdentity::from_event(&event);
         self.validate_ownership(&event, identity.as_ref())?;
         *ownership_admitted = true;
-        if matches!(event.kind.as_ref(), "response.output_item.added" | "response.output_item.done")
+        if matches!(event.kind, FrameKind::ItemAdded | FrameKind::ItemDone)
             && event.item.as_ref().and_then(|item| item.get("id"))
             .is_some_and(|id| !id.is_null() && !id.is_string())
         {
@@ -336,24 +337,24 @@ impl ResponseLifecycle {
         if !self.connection.responses.is_empty()
             && self.response_id.is_none()
             && matches!(
-                event.kind.as_ref(),
-                "response.output_item.added"
-                    | "response.output_item.done"
-                    | "response.output_text.delta"
-                    | "response.refusal.delta"
-                    | "response.refusal.done"
-                    | "response.function_call_arguments.delta"
-                    | "response.custom_tool_call_input.delta"
-                    | "response.reasoning_text.delta"
-                    | "response.reasoning_summary_text.delta"
+                event.kind,
+                FrameKind::ItemAdded
+                    | FrameKind::ItemDone
+                    | FrameKind::OutputTextDelta
+                    | FrameKind::RefusalDelta
+                    | FrameKind::RefusalDone
+                    | FrameKind::ArgumentsDelta
+                    | FrameKind::CustomInputDelta
+                    | FrameKind::ReasoningTextDelta
+                    | FrameKind::SummaryTextDelta
             )
         {
             return Err(invalid(
                 "reused connection received output before response.created",
             ));
         }
-        match event.kind.as_ref() {
-            "response.created" => {
+        match event.kind {
+            FrameKind::Created => {
                 if self.response_id.is_some() || self.active.is_some() || !self.admitted.is_empty()
                 {
                     return Err(invalid("response.created after response output started"));
@@ -365,7 +366,7 @@ impl ResponseLifecycle {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
             }
-            "response.output_item.added" => {
+            FrameKind::ItemAdded => {
                 if self.active.is_some() {
                     return Err(invalid("overlapping output items are not supported"));
                 }
@@ -376,7 +377,7 @@ impl ResponseLifecycle {
                     return Err(invalid("output item started again after finalization"));
                 }
             }
-            "response.completed" => {
+            FrameKind::Completed => {
                 if self.active.is_some() {
                     return Err(invalid("response.completed with an unfinished output item"));
                 }
@@ -395,7 +396,7 @@ impl ResponseLifecycle {
                         }
                         for (item, admitted) in snapshot.into_iter().zip(&self.admitted) {
                             let mut item = parse_required_response_item(
-                                "response.output_item.done",
+                                FrameKind::ItemDone,
                                 Some(item),
                             )?;
                             // An omitted/null ID is compatible only in this ordered
@@ -412,11 +413,7 @@ impl ResponseLifecycle {
                     }
                 }
             }
-            kind if super::is_known_event(kind)
-                && (kind.ends_with(".delta")
-                    || kind == "response.refusal.done"
-                    || kind.starts_with("response.reasoning_summary_")) =>
-            {
+            ref kind if kind.fragment_owner().is_some() => {
                 if event.summary_index.is_some_and(|index| index < 0)
                     || event.content_index.is_some_and(|index| index < 0)
                 {
@@ -424,14 +421,7 @@ impl ResponseLifecycle {
                 }
                 let remaining_bytes = MAX_RETAINED_WIRE_BYTES.saturating_sub(self.retained_bytes());
                 if let Some(active) = &mut self.active {
-                    let expected_kind = match kind {
-                        "response.output_text.delta" | "response.refusal.delta" | "response.refusal.done" => Some("message"),
-                        "response.function_call_arguments.delta" => Some("function_call"),
-                        "response.custom_tool_call_input.delta" => Some("custom_tool_call"),
-                        kind if kind.starts_with("response.reasoning_") => Some("reasoning"),
-                        _ => None,
-                    };
-                    if expected_kind.is_some_and(|kind| active.kind != kind)
+                    if kind.fragment_owner().is_some_and(|owner| active.kind != owner)
                         || matches!((&event.item_id, &active.id), (Some(a), Some(b)) if a != b)
                         || matches!((&event.call_id, &active.call_id), (Some(a), Some(b)) if a != b)
                         || matches!((event.output_index, active.output_index), (Some(a), Some(b)) if a != b)
@@ -472,17 +462,17 @@ impl ResponseLifecycle {
             }
             _ => {}
         }
-        let fragment_key = match event.kind.as_ref() {
-            "response.output_text.delta" => Some((FragmentKind::OutputText, event.content_index.unwrap_or(0) as u64)),
-            "response.refusal.delta" => Some((FragmentKind::Refusal, event.content_index.unwrap_or(0) as u64)),
-            "response.function_call_arguments.delta" => Some((FragmentKind::FunctionArguments, 0)),
-            "response.custom_tool_call_input.delta" => Some((FragmentKind::CustomInput, 0)),
-            "response.reasoning_text.delta" => event.content_index.map(|index| (FragmentKind::ReasoningText, index as u64)),
-            "response.reasoning_summary_text.delta" => event.summary_index.map(|index| (FragmentKind::ReasoningSummary, index as u64)),
+        let fragment_key = match event.kind {
+            FrameKind::OutputTextDelta => Some((FragmentKind::OutputText, event.content_index.unwrap_or(0) as u64)),
+            FrameKind::RefusalDelta => Some((FragmentKind::Refusal, event.content_index.unwrap_or(0) as u64)),
+            FrameKind::ArgumentsDelta => Some((FragmentKind::FunctionArguments, 0)),
+            FrameKind::CustomInputDelta => Some((FragmentKind::CustomInput, 0)),
+            FrameKind::ReasoningTextDelta => event.content_index.map(|index| (FragmentKind::ReasoningText, index as u64)),
+            FrameKind::SummaryTextDelta => event.summary_index.map(|index| (FragmentKind::ReasoningSummary, index as u64)),
             _ => None,
         };
         let touches_finalized = fragment_key.is_some_and(|key| self.finalized_fragments.contains(&key))
-            || (event.kind == "response.reasoning_summary_part.added"
+            || (event.kind == FrameKind::SummaryPartAdded
                 && event.summary_index.is_some_and(|index| {
                     self.finalized_fragments.contains(&(FragmentKind::ReasoningSummary, index as u64))
                 }));
@@ -492,11 +482,11 @@ impl ResponseLifecycle {
         if let (Some(key), Some(delta)) = (fragment_key, event.delta.as_deref()) {
             self.append_fragment(key, delta)?;
         }
-        let finalized = match event.kind.as_ref() {
-            "response.refusal.done" => event.refusal.as_deref().or(event.text.as_deref()).map(|text| {
+        let finalized = match event.kind {
+            FrameKind::RefusalDone => event.refusal.as_deref().or(event.text.as_deref()).map(|text| {
                 ((FragmentKind::Refusal, event.content_index.unwrap_or(0) as u64), text)
             }),
-            "response.reasoning_summary_text.done" => event.summary_index.zip(event.text.as_deref())
+            FrameKind::SummaryTextDone => event.summary_index.zip(event.text.as_deref())
                 .map(|(index, text)| ((FragmentKind::ReasoningSummary, index as u64), text)),
             _ => None,
         };
@@ -518,7 +508,7 @@ impl ResponseLifecycle {
                 return Ok(None);
             }
         }
-        if event.kind == "response.output_item.done"
+        if event.kind == FrameKind::ItemDone
             && let (Some(active), Some(done)) = (&self.active, identity.as_mut())
             && active.matches(done)
             && !done.keys().any(|key| self.identities.contains_key(&key))

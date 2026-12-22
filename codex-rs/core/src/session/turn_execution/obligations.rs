@@ -475,7 +475,7 @@ pub(crate) async fn report_blocked_prerequisite(
             "obligation_ids": current_ids,
             "plan_revision": plan.revision,
         },
-        "request_state": "incomplete",
+        "request_state": crate::task_disposition::TaskSettlement::MissingPrerequisite.request_state(),
     });
     receipts.report = Some(BlockedPrerequisite {
         missing,

@@ -2,7 +2,7 @@
 Modules for generating completions for various shells.
 */
 
-static ENCODINGS: &'static str = include_str!("encodings.sh");
+static ENCODINGS: &str = include_str!("encodings.sh");
 
 /// Describe both ordinary `--no-*` flags and inverses of negative flags.
 fn negation_doc(long: &str) -> String {

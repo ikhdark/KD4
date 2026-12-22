@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 use crate::events::common::SubagentHookContext;
+use crate::events::session_start::SessionStartSource;
 
 // Option<Value> normally conflates an absent field with explicit JSON null.
 // Reserved permission fields must retain both as distinct protocol states.
@@ -290,7 +291,7 @@ pub(crate) struct PreToolUseCommandInput {
     pub transcript_path: NullableString,
     pub cwd: String,
     #[schemars(schema_with = "pre_tool_use_hook_event_name_schema")]
-    pub hook_event_name: String,
+    pub hook_event_name: HookEventNameWire,
     pub model: String,
     #[schemars(schema_with = "permission_mode_schema")]
     pub permission_mode: String,
@@ -322,7 +323,7 @@ pub(crate) struct PermissionRequestCommandInput {
     pub transcript_path: NullableString,
     pub cwd: String,
     #[schemars(schema_with = "permission_request_hook_event_name_schema")]
-    pub hook_event_name: String,
+    pub hook_event_name: HookEventNameWire,
     pub model: String,
     #[schemars(schema_with = "permission_mode_schema")]
     pub permission_mode: String,
@@ -349,7 +350,7 @@ pub(crate) struct PostToolUseCommandInput {
     pub transcript_path: NullableString,
     pub cwd: String,
     #[schemars(schema_with = "post_tool_use_hook_event_name_schema")]
-    pub hook_event_name: String,
+    pub hook_event_name: HookEventNameWire,
     pub model: String,
     #[schemars(schema_with = "permission_mode_schema")]
     pub permission_mode: String,
@@ -378,7 +379,7 @@ pub(crate) struct PreCompactCommandInput {
     pub transcript_path: NullableString,
     pub cwd: String,
     #[schemars(schema_with = "pre_compact_hook_event_name_schema")]
-    pub hook_event_name: String,
+    pub hook_event_name: HookEventNameWire,
     pub model: String,
     #[schemars(schema_with = "compaction_trigger_schema")]
     pub trigger: String,
@@ -398,7 +399,7 @@ pub(crate) struct PostCompactCommandInput {
     pub transcript_path: NullableString,
     pub cwd: String,
     #[schemars(schema_with = "post_compact_hook_event_name_schema")]
-    pub hook_event_name: String,
+    pub hook_event_name: HookEventNameWire,
     pub model: String,
     #[schemars(schema_with = "compaction_trigger_schema")]
     pub trigger: String,
@@ -522,12 +523,12 @@ pub(crate) struct SessionStartCommandInput {
     pub transcript_path: NullableString,
     pub cwd: String,
     #[schemars(schema_with = "session_start_hook_event_name_schema")]
-    pub hook_event_name: String,
+    pub hook_event_name: HookEventNameWire,
     pub model: String,
     #[schemars(schema_with = "permission_mode_schema")]
     pub permission_mode: String,
     #[schemars(schema_with = "session_start_source_schema")]
-    pub source: String,
+    pub source: &'static str,
 }
 
 impl SessionStartCommandInput {
@@ -537,16 +538,16 @@ impl SessionStartCommandInput {
         cwd: impl Into<String>,
         model: impl Into<String>,
         permission_mode: impl Into<String>,
-        source: impl Into<String>,
+        source: SessionStartSource,
     ) -> Self {
         Self {
             session_id: session_id.into(),
             transcript_path: NullableString::from_path(transcript_path),
             cwd: cwd.into(),
-            hook_event_name: "SessionStart".to_string(),
+            hook_event_name: HookEventName::SessionStart.into(),
             model: model.into(),
             permission_mode: permission_mode.into(),
-            source: source.into(),
+            source: source.as_str(),
         }
     }
 }
@@ -561,7 +562,7 @@ pub(crate) struct SubagentStartCommandInput {
     pub transcript_path: NullableString,
     pub cwd: String,
     #[schemars(schema_with = "subagent_start_hook_event_name_schema")]
-    pub hook_event_name: String,
+    pub hook_event_name: HookEventNameWire,
     pub model: String,
     #[schemars(schema_with = "permission_mode_schema")]
     pub permission_mode: String,
@@ -583,7 +584,7 @@ pub(crate) struct UserPromptSubmitCommandInput {
     pub transcript_path: NullableString,
     pub cwd: String,
     #[schemars(schema_with = "user_prompt_submit_hook_event_name_schema")]
-    pub hook_event_name: String,
+    pub hook_event_name: HookEventNameWire,
     pub model: String,
     #[schemars(schema_with = "permission_mode_schema")]
     pub permission_mode: String,
@@ -600,7 +601,7 @@ pub(crate) struct StopCommandInput {
     pub transcript_path: NullableString,
     pub cwd: String,
     #[schemars(schema_with = "stop_hook_event_name_schema")]
-    pub hook_event_name: String,
+    pub hook_event_name: HookEventNameWire,
     pub model: String,
     #[schemars(schema_with = "permission_mode_schema")]
     pub permission_mode: String,
@@ -619,7 +620,7 @@ pub(crate) struct SubagentStopCommandInput {
     pub agent_transcript_path: NullableString,
     pub cwd: String,
     #[schemars(schema_with = "subagent_stop_hook_event_name_schema")]
-    pub hook_event_name: String,
+    pub hook_event_name: HookEventNameWire,
     pub model: String,
     #[schemars(schema_with = "permission_mode_schema")]
     pub permission_mode: String,
@@ -639,54 +640,54 @@ pub(crate) struct InterruptCommandInput {
     pub transcript_path: NullableString,
     pub cwd: String,
     #[schemars(schema_with = "interrupt_hook_event_name_schema")]
-    pub hook_event_name: String,
+    pub hook_event_name: HookEventNameWire,
     pub model: String,
     #[schemars(schema_with = "permission_mode_schema")]
     pub permission_mode: String,
 }
 
 fn session_start_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    string_const_schema("SessionStart")
+    hook_event_name_schema(HookEventName::SessionStart)
 }
 
 fn post_tool_use_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    string_const_schema("PostToolUse")
+    hook_event_name_schema(HookEventName::PostToolUse)
 }
 
 fn pre_compact_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    string_const_schema("PreCompact")
+    hook_event_name_schema(HookEventName::PreCompact)
 }
 
 fn post_compact_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    string_const_schema("PostCompact")
+    hook_event_name_schema(HookEventName::PostCompact)
 }
 
 fn pre_tool_use_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    string_const_schema("PreToolUse")
+    hook_event_name_schema(HookEventName::PreToolUse)
 }
 
 fn permission_request_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    string_const_schema("PermissionRequest")
+    hook_event_name_schema(HookEventName::PermissionRequest)
 }
 
 fn user_prompt_submit_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    string_const_schema("UserPromptSubmit")
+    hook_event_name_schema(HookEventName::UserPromptSubmit)
 }
 
 fn subagent_start_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    string_const_schema("SubagentStart")
+    hook_event_name_schema(HookEventName::SubagentStart)
 }
 
 fn subagent_stop_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    string_const_schema("SubagentStop")
+    hook_event_name_schema(HookEventName::SubagentStop)
 }
 
 fn stop_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    string_const_schema("Stop")
+    hook_event_name_schema(HookEventName::Stop)
 }
 
 fn interrupt_hook_event_name_schema(_gen: &mut SchemaGenerator) -> Schema {
-    string_const_schema("Interrupt")
+    hook_event_name_schema(HookEventName::Interrupt)
 }
 
 fn permission_mode_schema(_gen: &mut SchemaGenerator) -> Schema {
@@ -700,14 +701,20 @@ fn permission_mode_schema(_gen: &mut SchemaGenerator) -> Schema {
 }
 
 fn session_start_source_schema(_gen: &mut SchemaGenerator) -> Schema {
-    string_enum_schema(&["startup", "resume", "clear", "compact"])
+    string_enum_schema(&[
+        SessionStartSource::Startup.as_str(),
+        SessionStartSource::Resume.as_str(),
+        SessionStartSource::Clear.as_str(),
+        SessionStartSource::Compact.as_str(),
+    ])
 }
 
 fn compaction_trigger_schema(_gen: &mut SchemaGenerator) -> Schema {
     string_enum_schema(&["manual", "auto"])
 }
 
-fn string_const_schema(value: &str) -> Schema {
+fn hook_event_name_schema(event: HookEventName) -> Schema {
+    let value = event.as_pascal_case_label();
     let mut schema = SchemaObject {
         instance_type: Some(InstanceType::String.into()),
         ..Default::default()

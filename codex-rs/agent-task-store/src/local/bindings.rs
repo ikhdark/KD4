@@ -191,13 +191,14 @@ impl LocalAgentTaskStore {
              JOIN assignments ON assignments.assignment_id = agent_task_bindings.assignment_id
              WHERE agent_task_bindings.root_session_id = ?
                AND CASE WHEN json_valid(assignments.body_json) THEN json_extract(assignments.body_json, '$.assignment_record_version') = ? ELSE 0 END
-             ORDER BY CASE WHEN attempts.state = '\"active\"' THEN 0 ELSE 1 END,
+             ORDER BY CASE WHEN attempts.state = ? THEN 0 ELSE 1 END,
                       julianday(json_extract(agent_task_bindings.updated_at, '$')) DESC, agent_path,
                       agent_task_bindings.assignment_id
              LIMIT ?",
         )
         .bind(root_session_id)
         .bind(ASSIGNMENT_RECORD_VERSION)
+        .bind(encode(&AttemptState::Active)?)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;

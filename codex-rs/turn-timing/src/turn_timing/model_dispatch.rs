@@ -6,6 +6,7 @@ use codex_protocol::protocol::TurnTimingAttemptKind;
 use codex_protocol::protocol::TurnTimingGenerationDisposition;
 use codex_protocol::protocol::TurnTimingGenerationPurpose;
 use codex_protocol::protocol::TurnTimingGenerationReason;
+use super::labels::DependencyRelation;
 
 use super::{
     ArchiveEvent, ArchiveProducer, GuardKind, MAX_MODEL_REQUEST_PHYSICAL_ATTEMPT_IDS,
@@ -197,9 +198,7 @@ impl TurnTimingState {
         }
         let generation_index = state.current_generation_index;
         if let Some(request) = state.model_requests.last_mut()
-            && Some(request.generation_index) == generation_index
-            && request.sampling_request_id.as_deref() == Some(source.sampling_request_id.as_str())
-            && request.dispatched_attempt_ids.contains(&source.physical_attempt_id)
+            && request.is_retry_source(generation_index, source)
         {
             request.retry_source_response_created_ids.insert(source.physical_attempt_id.clone());
         }
@@ -217,8 +216,7 @@ impl TurnTimingState {
         let mut archive = ArchiveProducer::default();
         let mut state = self.state();
         if !state.model_requests.last().is_some_and(|request| {
-            request.sampling_request_id.as_deref() == Some(sampling_request_id)
-                && request.physical_attempt_ids.iter().any(|id| id == physical_attempt_id)
+            request.has_attempt(sampling_request_id, physical_attempt_id)
         }) {
             state.invalid_transition();
             return;
@@ -238,7 +236,7 @@ impl TurnTimingState {
         request.dispatched_attempt_count = request.dispatched_attempt_count.saturating_add(1);
         let first_dispatch = request.dispatch_ns.is_none();
         let generation_index = request.generation_index;
-        let resumed_generation_id = format!("generation-{}", request.generation_index);
+        let resumed_generation_id = super::generation_id(request.generation_index);
         state.prior_dispatched_usage_identity = state.latest_dispatched_usage_identity.replace((
             sampling_request_id.to_owned(),
             physical_attempt_id.to_owned(),
@@ -250,7 +248,7 @@ impl TurnTimingState {
         let previous_generation = first_dispatch.then(|| state.model_requests.iter().rev().skip(1)
             .find(|request| request.completed_ns.is_some()
                 || (request.generation_index != generation_index && request.dispatch_ns.is_some()))
-            .map(|request| format!("generation-{}", request.generation_index))).flatten();
+            .map(|request| super::generation_id(request.generation_index))).flatten();
         let sample = self.clock.sample();
         state.retry_decisions.finish(sample.time.monotonic_ns, Some(retries::RetryExecution {
             generation_index: Some(generation_index),
@@ -322,10 +320,10 @@ impl TurnTimingState {
         if let Some(evidence) = state.activity_timeline.blocking.as_mut() {
             if let Some(previous) = previous_generation {
                 dropped_dependencies.extend(blocking::record_dependency(evidence,
-                    resumed_generation_id.clone(), previous, "continues_generation"));
+                    resumed_generation_id.clone(), previous, DependencyRelation::ContinuesGeneration));
             }
             for execution_id in consumed_tools {
-                dropped_dependencies.extend(blocking::record_dependency(evidence, resumed_generation_id.clone(), execution_id, "consumes_tool_result"));
+                dropped_dependencies.extend(blocking::record_dependency(evidence, resumed_generation_id.clone(), execution_id, DependencyRelation::ConsumesToolResult));
             }
             evidence.dropped_dependencies =
                 evidence.dropped_dependencies.saturating_add(unrecorded_consumptions);
@@ -377,7 +375,7 @@ impl TurnTimingState {
         if self.runtime_async_observations_enabled() {
             self.observe_runtime_queued("model_dispatched", physical_attempt_id, serde_json::json!({
                 "sampling_request_id":sampling_request_id, "physical_attempt_id":physical_attempt_id,
-                "generation_id":format!("generation-{generation_index}"), "internal_retry":internal_retry,
+                "generation_id":resumed_generation_id, "internal_retry":internal_retry,
                 "owner_at_ns":sample.time.monotonic_ns}));
         }
     }

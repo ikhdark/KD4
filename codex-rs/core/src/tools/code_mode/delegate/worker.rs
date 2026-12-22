@@ -6,9 +6,9 @@ use std::time::Instant;
 use codex_code_mode::CellId;
 use codex_code_mode::CodeModeNestedToolCall;
 use codex_code_mode::NestedCancellation;
+use codex_code_mode::NestedTransportOutcome;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
@@ -21,12 +21,38 @@ use super::super::call_nested_tool;
 use super::CellDispatchState;
 use super::CodeModeDispatchBroker;
 use super::DispatchMessage;
+use super::LaunchQueue;
 use super::dispatch_state;
 use super::nested_tool_failure;
 use crate::session::step_context::StepContext;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::parallel::ToolCallRuntime;
+use crate::tools::parallel::input_change_refusal;
 use crate::tools::parallel::is_ordinary_turn_interruption;
+
+enum DispatchProgress {
+    ReadinessGate,
+    GateCancelled,
+    GateTimedOut,
+    ScopeRefused,
+    ChildExecution,
+    ChildReturned(NestedTransportOutcome),
+    ResponseEnqueue(NestedTransportOutcome),
+}
+
+impl DispatchProgress {
+    fn labels(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::ReadinessGate => ("readiness_gate", "abandoned"),
+            Self::GateCancelled => ("readiness_gate", "gate_cancelled"),
+            Self::GateTimedOut => ("readiness_gate", "gate_timed_out"),
+            Self::ScopeRefused => ("environment_gate", "scope_refused"),
+            Self::ChildExecution => ("child_execution", "abandoned"),
+            Self::ChildReturned(outcome) => ("child_execution", outcome.as_str()),
+            Self::ResponseEnqueue(outcome) => ("response_enqueue", outcome.as_str()),
+        }
+    }
+}
 
 /// One terminal observation per dequeued invocation, including gate refusal,
 /// cancellation, task abort and unwinding before a child starts.
@@ -37,21 +63,21 @@ struct NestedDispatchObservation {
     call_id: String,
     tool_name: String,
     enqueued_at: Instant,
-    phase: &'static str,
-    outcome: &'static str,
+    progress: DispatchProgress,
 }
 
 impl Drop for NestedDispatchObservation {
     fn drop(&mut self) {
+        let (phase, outcome) = self.progress.labels();
         if let Some(journal) = self.journal.take() {
-            journal.finish(self.outcome, serde_json::json!({"phase":self.phase,
+            journal.finish(outcome, serde_json::json!({"phase":phase,
                 "shared_ns":codex_code_mode::shared_monotonic_now()}));
         }
         info!(target: super::DISPATCH_TRACE_TARGET, {
             event.name = "codex.code_mode_nested_tool.attempt_terminal",
             turn_id = %self.turn_id, runtime_cell_id = %self.cell_id,
             runtime_tool_call_id = %self.call_id, tool_name = %self.tool_name,
-            phase = self.phase, transport_outcome = self.outcome,
+            phase, transport_outcome = outcome,
             total_ms = duration_ms(self.enqueued_at.elapsed()),
         }, "nested dispatch attempt reached its terminal boundary");
     }
@@ -156,7 +182,7 @@ impl CodeModeDispatchBroker {
                         invocation,
                         cancellation,
                         enqueued_at,
-                        response_tx,
+                        mut response_tx,
                     } => {
                         let invocation = *invocation;
                         let host = Arc::clone(&host);
@@ -180,8 +206,7 @@ impl CodeModeDispatchBroker {
                                 call_id: runtime_tool_call_id.clone(),
                                 tool_name: tool_name.to_string(),
                                 enqueued_at,
-                                phase: "readiness_gate",
-                                outcome: "abandoned",
+                                progress: DispatchProgress::ReadinessGate,
                             };
                             info!(target: super::DISPATCH_TRACE_TARGET, {
                                 event.name = "codex.code_mode_nested_tool.dispatch",
@@ -201,22 +226,36 @@ impl CodeModeDispatchBroker {
                             )
                             .await;
                             if !ready {
-                                observation.outcome = "gate_cancelled";
+                                observation.progress = DispatchProgress::GateCancelled;
                                 let _ = response_tx.send((
                                     Err(super::nested_tool_cancelled(&cell_id, /*admitted*/ false)),
                                     None,
                                 ));
                                 return;
                             }
-                            let scope_matches = cells
+                            let launch_bound = host.tool_runtime.native_name(&tool_name)
+                                .filter(|name| codex_code_mode::is_command_launch_name(name))
+                                .and_then(|_| crate::unified_exec::nested_poll_bound(invocation.nested_deadline))
+                                .filter(|bound| *bound > tokio::time::Instant::now());
+                            let binding = cells
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .get(&cell_id)
-                                .and_then(|cell| cell.environment_scope.as_ref())
-                                .is_none_or(|scope| scope == &environment_scope);
+                                .filter(|cell| !cell.terminal)
+                                .map(|cell| (
+                                    cell.environment_scope.as_ref().is_none_or(|scope| scope == &environment_scope),
+                                    cell.user_intent_epoch,
+                                    cell.plan_sampling.clone(),
+                                    Arc::clone(&cell.launches),
+                                    launch_bound.map(|bound| (bound, cell.ready.subscribe())),
+                                ));
+                            let Some((scope_matches, authoring_epoch, authoring_plan, launches, launch)) = binding else {
+                                observation.progress = DispatchProgress::GateCancelled;
+                                let _ = response_tx.send((Err(super::nested_tool_cancelled(&cell_id, false)), None));
+                                return;
+                            };
                             if !scope_matches {
-                                observation.phase = "environment_gate";
-                                observation.outcome = "scope_refused";
+                                observation.progress = DispatchProgress::ScopeRefused;
                                 let message = "code mode cell execution directory or scope changed; start a new cell for the current scope";
                                 host.exec.report_failure(&observation.tool_name, &runtime_tool_call_id, cell_id.as_str(), message);
                                 let _ = response_tx.send((Err(nested_tool_failure(
@@ -224,11 +263,59 @@ impl CodeModeDispatchBroker {
                                     ToolFailureCode::StaleInput,
                                     message,
                                     /*admitted*/ false,
-                                )), None));
+                                ).model_message()), None));
                                 return;
                             }
+                            let mut launch_turn = None;
+                            if let Some((bound, mut ready)) = launch {
+                                let input = &host.exec.session.input_queue;
+                                let wait = launches.enter(&host.exec, &cell_id);
+                                tokio::select! {
+                                    biased;
+                                    _ = response_tx.closed() => return,
+                                    _ = cancellation_token.cancelled() => {
+                                        observation.progress = DispatchProgress::GateCancelled;
+                                        let _ = response_tx.send((Err(super::nested_tool_cancelled(&cell_id, false)), None));
+                                        return;
+                                    }
+                                    _ = ready.wait_for(|open| !*open) => {
+                                        observation.progress = DispatchProgress::GateCancelled;
+                                        let _ = response_tx.send((Err(super::nested_tool_cancelled(&cell_id, false)), None));
+                                        return;
+                                    }
+                                    // Fall through to the existing typed steering refusal.
+                                    _ = input.wait_for_user_intent_change(authoring_epoch) => {}
+                                    result = tokio::time::timeout_at(bound, wait) => {
+                                        if let Ok(turn) = result && tokio::time::Instant::now() < bound {
+                                            launch_turn = Some(turn);
+                                        } else {
+                                            observation.progress = DispatchProgress::GateTimedOut;
+                                        }
+                                    }
+                                }
+                                // Drop the readiness watch borrow before async failure accounting.
+                                if matches!(observation.progress, DispatchProgress::GateTimedOut) {
+                                    let message = "Code Mode command launch admission reached its nested deadline return margin; execution did not start";
+                                    let mut failure = nested_tool_failure(&cell_id, ToolFailureCode::TimedOut, message, false);
+                                    failure.dispatch_state = Some(codex_protocol::tool_failure::ToolDispatchState::NotAdmitted);
+                                    // Block even a caught timeout before returning it to JS. No packet
+                                    // ordinal, workspace observation or tool execution was admitted.
+                                    let service = &host.exec.session.services.code_mode_service;
+                                    if let Some(metrics) = service.lock_packets().metrics_mut(cell_id.as_str()) {
+                                        metrics.delivery_blocked = true;
+                                    }
+                                    let call_id = format!("{PUBLIC_TOOL_NAME}-{}-{runtime_tool_call_id}", cell_id.as_str());
+                                    host.tool_runtime.record_code_mode_failure(
+                                        (cell_id.as_str(), &call_id, false), &tool_name,
+                                        None, None, message, Some(&failure),
+                                    ).await;
+                                    host.exec.report_failure(&observation.tool_name, &runtime_tool_call_id, cell_id.as_str(), message);
+                                    let _ = response_tx.send((Err(failure.model_message()), None));
+                                    return;
+                                }
+                            }
                             let child_started_at = Instant::now();
-                            observation.phase = "child_execution";
+                            observation.progress = DispatchProgress::ChildExecution;
                             info!(target: super::DISPATCH_TRACE_TARGET, {
                                 event.name = "codex.code_mode_nested_tool.child_start",
                                 turn_id = %host.exec.turn.sub_id,
@@ -240,12 +327,6 @@ impl CodeModeDispatchBroker {
                                 ),
                             }, "code mode nested tool child started"
                             );
-                            let (authoring_epoch, authoring_plan) = cells
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .get(&cell_id)
-                                .map(|cell| (cell.user_intent_epoch, cell.plan_sampling.clone()))
-                                .unwrap_or((u64::MAX, None));
                             let mut release_on_handoff = false;
                             let response = {
                                 let invocation = invoke_with_user_intent(
@@ -253,6 +334,8 @@ impl CodeModeDispatchBroker {
                                     &cell_id,
                                     &observation,
                                     authoring_epoch,
+                                    launch_turn,
+                                    &cancellation_token,
                                     host.invoke_tool(
                                         invocation,
                                         cancellation,
@@ -275,13 +358,11 @@ impl CodeModeDispatchBroker {
                                     }
                                 }
                             };
+                            launches.changed.notify_one();
                             let child_completed_at = Instant::now();
-                            let status = if response.is_ok() {
-                                "transport_completed"
-                            } else {
-                                "transport_failed"
-                            };
-                            observation.outcome = status;
+                            let outcome = NestedTransportOutcome::from_result(&response);
+                            let status = outcome.as_str();
+                            observation.progress = DispatchProgress::ChildReturned(outcome);
                             info!(target: super::DISPATCH_TRACE_TARGET, {
                                 event.name = "codex.code_mode_nested_tool.child_end",
                                 turn_id = %host.exec.turn.sub_id,
@@ -299,7 +380,7 @@ impl CodeModeDispatchBroker {
                                 .then(|| Arc::clone(&host.exec.turn.turn_timing_state));
                             let response_delivered = response_tx.send((response, timing)).is_ok();
                             let delivered_at = Instant::now();
-                            observation.phase = "response_enqueue";
+                            observation.progress = DispatchProgress::ResponseEnqueue(outcome);
                             info!(target: super::DISPATCH_TRACE_TARGET, {
                                 event.name = "codex.code_mode_nested_tool",
                                 turn_id = %host.exec.turn.sub_id,
@@ -360,11 +441,23 @@ fn duration_ms(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+impl LaunchQueue {
+    async fn enter(&self, exec: &ExecContext, cell_id: &CellId) -> tokio::sync::MutexGuard<'_, ()> {
+        let head = self.head.lock().await;
+        while exec.session.services.code_mode_service.launch_backpressured(cell_id) {
+            self.changed.notified().await;
+        }
+        head
+    }
+}
+
 async fn invoke_with_user_intent(
     exec: &ExecContext,
     cell_id: &CellId,
     observation: &NestedDispatchObservation,
     authoring_epoch: u64,
+    mut launch_turn: Option<tokio::sync::MutexGuard<'_, ()>>,
+    cancellation: &CancellationToken,
     invocation: impl std::future::Future<Output = Result<JsonValue, String>>,
 ) -> Result<JsonValue, String> {
     tokio::pin!(invocation);
@@ -374,21 +467,25 @@ async fn invoke_with_user_intent(
             return std::future::Future::poll(invocation.as_mut(), cx);
         }
         match exec.session.input_queue.admit_code_mode_tool(authoring_epoch, || {
+            if cancellation.is_cancelled() {
+                return std::task::Poll::Ready(Err(super::nested_tool_cancelled(cell_id, false)));
+            }
             admitted = true;
-            std::future::Future::poll(invocation.as_mut(), cx)
+            let first_poll = std::future::Future::poll(invocation.as_mut(), cx);
+            drop(launch_turn.take());
+            first_poll
         }) {
             Ok(result) => result,
             Err(current_epoch) => {
-                // Refused before admission: the call never started.
-                let mut failure = ToolFailure::no_effects(
-                    ToolFailureCode::StaleInput,
-                    "User intent changed; author a new cell after incorporating the accepted input.",
+                // No tool entered the packet. Keep the per-callback refusal,
+                // but report steering once with the cell, not as failed tools.
+                exec.session.services.code_mode_service.record_input_refusal(cell_id);
+                let failure = input_change_refusal(
+                    cell_id.as_str(),
+                    authoring_epoch,
+                    current_epoch,
+                    Some(&observation.call_id),
                 );
-                failure.details = Some(serde_json::json!({
-                    "cell_id": cell_id.as_str(), "authoring_epoch": authoring_epoch,
-                    "current_epoch": current_epoch,
-                }));
-                exec.report_failure(&observation.tool_name, &observation.call_id, cell_id.as_str(), &failure.message);
                 std::task::Poll::Ready(Err(failure.model_message()))
             }
         }

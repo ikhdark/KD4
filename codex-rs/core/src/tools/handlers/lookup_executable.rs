@@ -8,7 +8,6 @@ use codex_exec_server::executable_lookup_name_error;
 use codex_exec_server::is_ambiguous_executable_path;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
-use codex_protocol::tool_failure::ToolFieldError;
 use codex_tools::JsonSchema;
 use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiTool;
@@ -28,6 +27,27 @@ use crate::tools::registry::ToolExecutor;
 
 pub(crate) struct LookupExecutableHandler;
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum LookupStatus {
+    Found,
+    Missing,
+    Inaccessible,
+    Unsupported,
+    Invalid,
+    Unknown,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum LookupFailure {
+    Cancelled,
+    ExecutorLookupFailed,
+    EnvironmentUnavailable,
+    BatchResultCountMismatch,
+    AllMatchCensusUnavailable,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Arguments {
@@ -43,21 +63,23 @@ fn lookup_input_failure(
     correction: &str,
     message: &str,
 ) -> FunctionCallError {
-    let mut failure =
-        ToolFailure::handler_refusal(ToolFailureCode::InvalidInput, message, "lookup_arguments");
-    failure.field_errors.push(ToolFieldError {
-        path: path.into(),
-        expected: expected.into(),
-        correction: correction.into(),
-    });
-    FunctionCallError::structured(failure)
+    FunctionCallError::structured(ToolFailure::invalid_field_refusal(
+        message,
+        "lookup_arguments",
+        path,
+        expected,
+        correction,
+    ))
 }
 
-fn lookup_failure(
-    code: ToolFailureCode,
-    reason: &str,
-    message: impl Into<String>,
-) -> FunctionCallError {
+fn lookup_failure(reason: LookupFailure, message: impl Into<String>) -> FunctionCallError {
+    let code = match reason {
+        LookupFailure::Cancelled => ToolFailureCode::Cancelled,
+        LookupFailure::ExecutorLookupFailed
+        | LookupFailure::EnvironmentUnavailable
+        | LookupFailure::BatchResultCountMismatch
+        | LookupFailure::AllMatchCensusUnavailable => ToolFailureCode::Failed,
+    };
     let mut failure = ToolFailure::no_effects(code, message).with_completed_execution();
     failure.details = Some(json!({"lookup_failure_reason": reason}));
     FunctionCallError::structured(failure)
@@ -70,10 +92,10 @@ async fn execute_lookup<T>(
     tokio::select! {
         biased;
         _ = invocation.cancellation_token.cancelled() => Err(lookup_failure(
-            ToolFailureCode::Cancelled, "cancelled", "executable lookup cancelled",
+            LookupFailure::Cancelled, "executable lookup cancelled",
         )),
         result = request => result.map_err(|error| lookup_failure(
-            ToolFailureCode::Failed, "executor_lookup_failed", error.to_string(),
+            LookupFailure::ExecutorLookupFailed, error.to_string(),
         )),
     }
 }
@@ -118,7 +140,14 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                             "properties":{
                                 "name":{"type":"string"}, "found":{"type":["boolean","null"]},
                                 "path":{"type":["string","null"]}, "error":{"type":["string","null"]},
-                                "status":{"enum":["found","missing","inaccessible","unsupported","invalid","unknown"]}
+                                "status":{"enum":[
+                                    LookupStatus::Found,
+                                    LookupStatus::Missing,
+                                    LookupStatus::Inaccessible,
+                                    LookupStatus::Unsupported,
+                                    LookupStatus::Invalid,
+                                    LookupStatus::Unknown,
+                                ]}
                             }, "required":["name","found","path","status","error"]
                         }}
                     }, "required":["environment_id","cwd","availability_only","results"]
@@ -190,11 +219,10 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
             )
             .await
             .map_err(|error| lookup_failure(
-                ToolFailureCode::Failed, "environment_unavailable", error.to_string(),
+                LookupFailure::EnvironmentUnavailable, error.to_string(),
             ))?
             .ok_or_else(|| lookup_failure(
-                ToolFailureCode::Failed,
-                "environment_unavailable",
+                LookupFailure::EnvironmentUnavailable,
                 "lookup_executable requires a selected execution environment",
             ))?;
             if let Some(names) = args.names {
@@ -209,20 +237,19 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                 .await?;
                 if results.len() != names.len() {
                     return Err(lookup_failure(
-                        ToolFailureCode::Failed,
-                        "batch_result_count_mismatch",
+                        LookupFailure::BatchResultCountMismatch,
                         "executable batch result count mismatch",
                     ));
                 }
                 let results = names.into_iter().zip(results).map(|(name, result)| {
                     use codex_file_system::FileSystemLookupResult as R;
                     let (found, path, status, error) = match result {
-                        R::Resolved { path } => (Some(true), Some(path.inferred_native_path_string()), "found", None),
-                        R::Missing => (Some(false), None, "missing", None),
-                        R::Inaccessible { error } => (None, None, "inaccessible", Some(error)),
-                        R::Unsupported { error } => (None, None, "unsupported", Some(error)),
-                        R::Invalid { error } => (None, None, "invalid", Some(error)),
-                        R::Unknown { error } => (None, None, "unknown", Some(error)),
+                        R::Resolved { path } => (Some(true), Some(path.inferred_native_path_string()), LookupStatus::Found, None),
+                        R::Missing => (Some(false), None, LookupStatus::Missing, None),
+                        R::Inaccessible { error } => (None, None, LookupStatus::Inaccessible, Some(error)),
+                        R::Unsupported { error } => (None, None, LookupStatus::Unsupported, Some(error)),
+                        R::Invalid { error } => (None, None, LookupStatus::Invalid, Some(error)),
+                        R::Unknown { error } => (None, None, LookupStatus::Unknown, Some(error)),
                     };
                     json!({"name":name,"found":found,"path":path,"status":status,"error":error})
                 }).collect::<Vec<_>>();
@@ -251,8 +278,7 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
             });
             if args.all_matches {
                 let paths = response.matches.ok_or_else(|| lookup_failure(
-                    ToolFailureCode::Failed,
-                    "all_match_census_unavailable",
+                    LookupFailure::AllMatchCensusUnavailable,
                     "selected executor did not report an all-match census",
                 ))?;
                 result["shadowed"] = json!(paths.len() > 1);

@@ -140,7 +140,7 @@ fn record_coordination_timing(
         operation,
         phase,
         elapsed_ms,
-        sqlite_contention = contention.map(|(family, _)| family),
+        sqlite_contention = contention.map(|(family, _)| family.as_str()),
         sqlite_extended_code = contention.map(|(_, code)| code),
         "agent-task coordination timing"
     );
@@ -150,7 +150,7 @@ fn record_coordination_timing(
             operation,
             phase,
             elapsed_ms,
-            sqlite_contention,
+            sqlite_contention = sqlite_contention.as_str(),
             sqlite_extended_code,
             "agent-task SQLite contention"
         );
@@ -400,8 +400,10 @@ async fn source_sensitive_write<'a, T>(
 fn source_promotion_error(error: StoreError) -> StoreError {
     match error {
         StoreError::Sql(error)
-            if crate::error::sqlite_contention(&error)
-                .is_some_and(|(family, _)| family == "busy") =>
+            if matches!(
+                crate::error::sqlite_contention(&error),
+                Some((crate::error::SqliteContention::Busy, _))
+            ) =>
         {
             StoreError::SourceSnapshotContention(error)
         }
@@ -586,6 +588,22 @@ async fn require_loaded_active_current_attempt_tx(
     Ok(())
 }
 
+// Unlike attempts.state, workspace_actors.state is unquoted SQLite text.
+#[derive(Clone, Copy)]
+enum WorkspaceActorState {
+    Active,
+    Terminal,
+}
+
+impl WorkspaceActorState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+
 pub(crate) async fn heartbeat_typed_workspace_actor_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     workspace_id: &str,
@@ -609,7 +627,7 @@ pub(crate) async fn heartbeat_typed_workspace_actor_tx(
     let progress_at = progress.then(|| encode(&now)).transpose()?;
     let updated = sqlx::query(
         "UPDATE workspace_actors
-         SET state = 'active', lease_expires_at = ?,
+         SET state = ?, lease_expires_at = ?,
              last_progress_at = COALESCE(?, last_progress_at),
              nudge_sent_at = CASE WHEN ? IS NULL THEN nudge_sent_at ELSE NULL END
          WHERE workspace_id = ?
@@ -618,7 +636,7 @@ pub(crate) async fn heartbeat_typed_workspace_actor_tx(
            AND kind = ?
            AND assignment_id = ?
            AND attempt_id = ?
-           AND state <> 'terminal'
+           AND state <> ?
            AND EXISTS (
                SELECT 1
                FROM agent_task_bindings bindings
@@ -647,6 +665,7 @@ pub(crate) async fn heartbeat_typed_workspace_actor_tx(
                           ELSE 0 END
            )",
     )
+    .bind(WorkspaceActorState::Active.as_str())
     .bind(encode(&lease_expires_at)?)
     .bind(&progress_at)
     .bind(&progress_at)
@@ -656,6 +675,7 @@ pub(crate) async fn heartbeat_typed_workspace_actor_tx(
     .bind(encode(&crate::WorkspaceActorKind::Typed)?)
     .bind(binding.assignment_id.to_string())
     .bind(binding.attempt_id.to_string())
+    .bind(WorkspaceActorState::Terminal.as_str())
     .bind(binding.assignment_id.to_string())
     .bind(binding.attempt_id.to_string())
     .bind(&binding.root_session_id)
@@ -710,14 +730,40 @@ fn attempt_from_row(attempt_id: AttemptId, row: &sqlx::sqlite::SqliteRow) -> Sto
     })
 }
 
+async fn record_actor_progress_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment_id: AssignmentId,
+    attempt_id: AttemptId,
+    created_at: chrono::DateTime<Utc>,
+) -> StoreResult<()> {
+    let workspace_id = assignment_workspace_id_tx(transaction, assignment_id).await?;
+    sqlx::query(
+        "UPDATE workspace_actors SET last_progress_at = ?, state = ?,
+             nudge_sent_at = NULL, lease_expires_at = ?
+         WHERE workspace_id = ? AND attempt_id = ?",
+    )
+    .bind(encode(&created_at)?)
+    .bind(WorkspaceActorState::Active.as_str())
+    .bind(encode(
+        &(created_at
+            + chrono::Duration::seconds(crate::DEFAULT_WORKSPACE_LEASE_SECONDS)),
+    )?)
+    .bind(workspace_id)
+    .bind(attempt_id.to_string())
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
 async fn finish_task_actor(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment_id: AssignmentId,
 ) -> StoreResult<()> {
     sqlx::query(
-        "UPDATE workspace_actors SET state = 'terminal', last_progress_at = ?,
+        "UPDATE workspace_actors SET state = ?, last_progress_at = ?,
          lease_expires_at = NULL WHERE assignment_id = ?",
     )
+    .bind(WorkspaceActorState::Terminal.as_str())
     .bind(encode(&Utc::now())?)
     .bind(assignment_id.to_string())
     .execute(&mut **transaction)

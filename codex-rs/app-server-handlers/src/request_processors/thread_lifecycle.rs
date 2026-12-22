@@ -28,7 +28,6 @@ use super::Result;
 use super::RolloutItem;
 use super::ServerNotification;
 use super::ServerRequestResolvedNotification;
-use super::SkillsWatcher;
 use super::Thread;
 use super::ThreadClosedNotification;
 use super::ThreadId;
@@ -106,7 +105,6 @@ pub(super) struct ListenerTaskContext {
     pub(super) pending_thread_unloads: Arc<PendingThreadUnloads>,
     pub(super) thread_watch_manager: ThreadWatchManager,
     pub(super) thread_list_state_permit: Arc<ThreadListState>,
-    pub(super) skills_watcher: Arc<SkillsWatcher>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -244,15 +242,6 @@ pub(super) async fn ensure_listener_task_running(
             return Ok(());
         }
     }
-    let config = conversation.config().await;
-    let watch_registration = listener_task_context
-        .skills_watcher
-        .register_thread_config(
-            config.as_ref(),
-            listener_task_context.thread_manager.as_ref(),
-        )
-        .await
-        .map_err(|err| internal_error(format!("failed to register skills watcher: {err}")))?;
     let thread_settings_baseline =
         thread_settings_from_config_snapshot(&conversation.config_snapshot().await);
     let (mut listener_command_rx, listener_generation) = {
@@ -263,7 +252,6 @@ pub(super) async fn ensure_listener_task_running(
         thread_state.set_listener(
             listener_cancellation.clone(),
             &conversation,
-            watch_registration,
             thread_settings_baseline,
         )
     };

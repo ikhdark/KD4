@@ -4,6 +4,7 @@ use codex_exec_server::WalkFilters;
 use codex_exec_server::WalkOptions;
 use codex_file_system::ExecutorFileSystem;
 use codex_file_system::FileSystemSandboxContext;
+use codex_file_system::WalkStopReason;
 use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
@@ -78,7 +79,8 @@ fn bounded_listing_json(value: &mut serde_json::Value) -> Result<String, Functio
         _ => Vec::new(),
     };
     // A synthetic root marker is not itself a displaced walk stop.
-    let known = frontier.iter().filter(|row| row["reason"] != "frontier_limit").count();
+    let actual_stop = |row: &serde_json::Value| row["reason"] != WalkStopReason::FrontierLimit.as_str();
+    let known = frontier.iter().filter(|row| actual_stop(row)).count();
     let frontier_count = value.get("unexplored_omitted")
         .map_or(Some(0), serde_json::Value::as_u64)
         .map(|prior| prior.saturating_add(known as u64));
@@ -93,10 +95,10 @@ fn bounded_listing_json(value: &mut serde_json::Value) -> Result<String, Functio
     let root = value["path"].clone();
     value["unexplored"] = json!([{
         "path": root,
-        "reason": "response_bytes",
+        "reason": WalkStopReason::ResponseBytes.as_str(),
         "effectiveLimit": limit,
         "partiallyExamined": true,
-        "recovery": walk_recovery("response_bytes", limit, true),
+        "recovery": walk_recovery(Some(WalkStopReason::ResponseBytes), limit, true),
     }]);
     value["recovery_guidance"] = json!("The rendered listing reached its byte limit. Re-list smaller subtrees or narrow the output; cutoffs do not provide a stable cursor.");
 
@@ -123,8 +125,8 @@ fn bounded_listing_json(value: &mut serde_json::Value) -> Result<String, Functio
         }
         for (key, item) in [("unexplored", next_frontier), ("errors", next_error)] {
             if let Some(item) = item {
-                let actual_stop = key == "unexplored" && item["reason"] != "frontier_limit";
-                if append_listing_row(&mut value[key], item, &mut remaining) && actual_stop {
+                let count_stop = key == "unexplored" && actual_stop(&item);
+                if append_listing_row(&mut value[key], item, &mut remaining) && count_stop {
                     kept_frontier += 1_u64;
                 }
             }
@@ -158,18 +160,33 @@ fn append_listing_row(
     true
 }
 
-fn walk_recovery(reason: &str, limit: usize, partially_examined: bool) -> &'static str {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WalkRecovery {
+    PartitionScope,
+    RetryAfterResolvingGitignoreError,
+    StartAtSubtree,
+    RetryWithHigherMaxEntries,
+    ReduceOutputOrUseAlternateEnumerator,
+    UseAlternateEnumerator,
+}
+
+fn walk_recovery(
+    reason: Option<WalkStopReason>,
+    limit: usize,
+    partially_examined: bool,
+) -> WalkRecovery {
     match (reason, partially_examined) {
-        ("frontier_limit", _) => "partition_scope",
-        ("gitignore_unavailable", _) => "retry_after_resolving_gitignore_error",
-        (_, false) => "start_at_subtree",
-        ("entry_limit", true) if limit < MAX_ENTRIES => "retry_with_higher_max_entries",
-        ("response_bytes", true) => "reduce_output_or_use_alternate_enumerator",
-        _ => "use_alternate_enumerator",
+        (Some(WalkStopReason::FrontierLimit), _) => WalkRecovery::PartitionScope,
+        (Some(WalkStopReason::GitignoreUnavailable), _) => WalkRecovery::RetryAfterResolvingGitignoreError,
+        (_, false) => WalkRecovery::StartAtSubtree,
+        (Some(WalkStopReason::EntryLimit), true) if limit < MAX_ENTRIES => WalkRecovery::RetryWithHigherMaxEntries,
+        (Some(WalkStopReason::ResponseBytes), true) => WalkRecovery::ReduceOutputOrUseAlternateEnumerator,
+        _ => WalkRecovery::UseAlternateEnumerator,
     }
 }
 
-#[derive(Default, Deserialize, PartialEq)]
+#[derive(Default, Deserialize, serde::Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum PathStyle {
     #[default]
@@ -320,7 +337,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                         {
                             return Ok(boxed_tool_output(JsonToolOutput::new(json!({
                                 "path":path.inferred_native_path_string(), "environment_id":environment_id,
-                                "exists":false, "status":"not_found", "entries":[], "total_entries":0,
+                                "exists":false, "status":codex_protocol::artifact::PathStatus::NotFound, "entries":[], "total_entries":0,
                                 "complete":true, "truncated":false, "errors":[],
                             }))));
                         }
@@ -440,7 +457,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 "unexplored": outcome.unexplored.iter().map(|stop| json!({
                     "path": display_path(&stop.path, stop.path.inferred_native_path_string()), "reason": stop.reason,
                     "effectiveLimit": stop.effective_limit, "partiallyExamined": stop.partially_examined,
-                    "recovery": walk_recovery(&stop.reason, stop.effective_limit, stop.partially_examined),
+                    "recovery": walk_recovery(stop.known_reason(), stop.effective_limit, stop.partially_examined),
                 })).collect::<Vec<_>>(),
                 "continuation_policy": "Cutoffs are re-examination scopes, not stable pages. A partially examined directory has no offset.",
                 "complete": complete,

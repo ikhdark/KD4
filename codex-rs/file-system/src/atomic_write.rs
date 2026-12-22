@@ -286,15 +286,7 @@ fn stage_and_replace_with_metadata(
         None => std::fs::metadata(write_path),
     };
     let permissions = match metadata {
-        Ok(metadata) => {
-            if metadata.permissions().readonly() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "destination is read-only",
-                ));
-            }
-            Some(metadata.permissions())
-        }
+        Ok(metadata) => Some(crate::file_security::writable_permissions(&metadata)?),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };

@@ -105,14 +105,6 @@ pub(crate) fn hydrate_record(
     hydrate_record_with_limit(path, line, enroll, decode_value, u64::MAX, timing)
 }
 
-pub(crate) fn hydrate_line_bounded(
-    path: &Path,
-    line: String,
-    max_bytes: u64,
-) -> io::Result<String> {
-    hydrate_line_with_limit(path, line, false, max_bytes)
-}
-
 fn hydrate_line_with_limit(
     path: &Path,
     line: String,

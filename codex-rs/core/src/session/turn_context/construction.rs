@@ -106,7 +106,6 @@ impl Session {
         environments: TurnEnvironmentSnapshot,
         git_metadata_source: Option<GitWorkspaceMetadataSource>,
         sub_id: String,
-        skills_snapshot: HostSkillsSnapshot,
     ) -> TurnContext {
         let configured_reasoning_effort =
             session_configuration.model_reasoning_effort.clone();
@@ -132,7 +131,6 @@ impl Session {
         ));
         let (current_date, timezone) = local_time_context();
         let extension_data = Arc::new(codex_extension_api::ExtensionData::new(sub_id.clone()));
-        extension_data.insert(skills_snapshot.clone());
         let base_instructions = Arc::new(BaseInstructions {
             text: model_info.base_instructions.clone(),
         });
@@ -181,7 +179,6 @@ impl Session {
             turn_metadata_state,
             extension_data,
             pending_post_tool_contexts: Arc::new(Mutex::new(HashMap::new())),
-            turn_skills: TurnSkillsContext::new(skills_snapshot),
             turn_timing_state: Arc::new(TurnTimingState::default()),
             tool_call_acceptance: Arc::new(crate::state::ToolCallAcceptanceGate::default()),
             full_suite_budget: Arc::default(),
@@ -214,12 +211,7 @@ impl Session {
         {
             Ok(configuration) => Ok(configuration),
             Err(err) => {
-                let message = match err {
-                    codex_config::ConstraintError::UpdateRejected { reason } => {
-                        format!("managed network policy update failed: {reason}")
-                    }
-                    err => err.to_string(),
-                };
+                let message = err.to_string();
                 self.send_event_raw(Event {
                     id: sub_id.to_string(),
                     msg: EventMsg::Error(ErrorEvent {
@@ -304,24 +296,12 @@ impl Session {
             &session_configuration, cwd.clone(), previous_config.as_ref(),
         );
         drop(previous_config);
-        // Keep the plugin/skill dependency chain independent of the catalog,
-        // but resolve model metadata and picker entries from one catalog snapshot.
         let models_config = per_turn_config.to_models_manager_config();
-        let (selection, skills_snapshot) = tokio::try_join!(
-            self.services.models_manager.get_model_info_and_available_models(
+        let selection = self.services.models_manager.get_model_info_and_available_models(
                 session_configuration.model.as_str(),
                 &models_config,
                 per_turn_config.http_client_factory(),
-            ),
-            async {
-                Ok(load_skills_snapshot(
-                    &per_turn_config,
-                    &self.services.plugins_manager,
-                    &self.services.skills_service,
-                    &turn_environments,
-                ).await)
-            },
-        )?;
+        ).await?;
         let model_info = selection.model_info;
         let available_models = selection.available_models;
         self.services
@@ -373,7 +353,6 @@ impl Session {
             turn_environments,
             git_metadata_source,
             sub_id,
-            skills_snapshot,
         );
         if let Some(final_schema) = final_output_json_schema {
             turn_context.final_output_json_schema = final_schema;

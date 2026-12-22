@@ -1,4 +1,5 @@
 use super::QueueKick;
+use super::QueueKickTarget;
 use super::QueueOrigin;
 use super::QueueOrigins;
 use super::QueueRetirement;
@@ -10,29 +11,41 @@ use indexmap::IndexSet;
 use tokio_util::sync::CancellationToken;
 
 impl QueueOrigins {
-    pub(super) fn begin_kick_wait(&mut self, id: ThreadId) -> Option<Arc<CancellationToken>> {
+    pub(super) fn begin_kick_wait(
+        &mut self,
+        id: ThreadId,
+        target: QueueKickTarget,
+    ) -> Option<(Arc<CancellationToken>, QueueKickTarget)> {
         if !self.submissions.contains_key(&id) || self.pause_fences.contains_key(&id) {
             return None;
         }
         if let Some(kick) = self.kick_waiters.get_mut(&id) {
-            kick.requested = true;
+            // Head changes are registered in admission order. Keep the latest
+            // one, but never narrow a pending add or completion wake.
+            if !matches!(kick.requested, Some(QueueKickTarget::Current)) {
+                kick.requested = Some(target);
+            }
             return None;
         }
         let cancel = Arc::new(CancellationToken::new());
-        self.kick_waiters.insert(id, QueueKick { cancel: Arc::clone(&cancel), requested: false });
-        Some(cancel)
+        self.kick_waiters.insert(id, QueueKick { cancel: Arc::clone(&cancel), requested: None });
+        Some((cancel, target))
     }
 
-    pub(super) fn finish_kick_attempt(&mut self, id: ThreadId, cancel: &Arc<CancellationToken>) -> bool {
+    pub(super) fn finish_kick_attempt(
+        &mut self,
+        id: ThreadId,
+        cancel: &Arc<CancellationToken>,
+    ) -> Option<QueueKickTarget> {
         if let Some(kick) = self.kick_waiters.get_mut(&id)
             && Arc::ptr_eq(&kick.cancel, cancel)
         {
-            if std::mem::take(&mut kick.requested) {
-                return true;
+            if let Some(target) = kick.requested.take() {
+                return Some(target);
             }
             self.kick_waiters.remove(&id);
         }
-        false
+        None
     }
 
     pub(super) fn cancel_kick_wait(&mut self, id: ThreadId) {
@@ -97,13 +110,15 @@ impl QueueOrigins {
         self.unindex(origin.request_id.connection_id, id, submission_id);
     }
 
-    pub(super) fn clear_thread(&mut self, id: ThreadId) {
+    pub(super) fn clear_thread(&mut self, id: ThreadId) -> bool {
         self.cancel_kick_wait(id);
-        if let Some(submissions) = self.submissions.remove(&id) {
-            for (submission_id, origin) in submissions {
-                self.unindex(origin.request_id.connection_id, id, &submission_id);
-            }
+        let Some(submissions) = self.submissions.remove(&id) else {
+            return false;
+        };
+        for (submission_id, origin) in submissions {
+            self.unindex(origin.request_id.connection_id, id, &submission_id);
         }
+        true
     }
 
     pub(super) fn finish_retirement(&mut self, id: ThreadId) {
@@ -115,25 +130,29 @@ impl QueueOrigins {
         }
     }
 
-    fn retire_thread_connection(&mut self, id: ThreadId, connection_id: ConnectionId) {
+    fn retire_thread_connection(&mut self, id: ThreadId, connection_id: ConnectionId) -> bool {
         let Some(threads) = self.by_connection.get_mut(&connection_id) else {
-            return;
+            return false;
         };
         let Some(submission_ids) = threads.swap_remove(&id) else {
-            return;
+            return false;
         };
         if threads.is_empty() {
             self.by_connection.remove(&connection_id);
         }
         self.remove_indexed_submissions(id, submission_ids);
+        true
     }
 
-    fn retire_connection(&mut self, connection_id: ConnectionId) {
+    fn retire_connection(&mut self, connection_id: ConnectionId) -> Vec<ThreadId> {
+        let mut changed = Vec::new();
         if let Some(threads) = self.by_connection.remove(&connection_id) {
             for (id, submission_ids) in threads {
                 self.remove_indexed_submissions(id, submission_ids);
+                changed.push(id);
             }
         }
+        changed
     }
 
     // The corresponding reverse bucket has already been detached.
@@ -150,7 +169,50 @@ impl QueueOrigins {
     }
 }
 
+// Keep the explicit starter indexed for disconnect, retirement and early
+// input events, without lending its capability to an automatic start. The
+// prior submission origin remains independently revocable until admission.
+pub(super) struct ManualStartOrigin<'a> {
+    processor: &'a ThreadQueueRequestProcessor,
+    id: ThreadId,
+    key: String,
+}
+
+impl ManualStartOrigin<'_> {
+    pub(super) fn commit(self, submission_id: &str) {
+        let mut origins = self.processor.origins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let origin = origins.submissions.get(&self.id).and_then(|entries| entries.get(&self.key)).cloned();
+        if let Some(origin) = origin {
+            origins.insert(self.id, submission_id.to_owned(), origin);
+        } else {
+            // The explicit owner retired during submission. Recovery must
+            // not resume the queue on the old owner's behalf.
+            origins.remove(self.id, submission_id);
+        }
+    }
+}
+
+impl Drop for ManualStartOrigin<'_> {
+    fn drop(&mut self) {
+        self.processor.remove_origin(self.id, &self.key);
+    }
+}
+
 impl ThreadQueueRequestProcessor {
+    pub(super) async fn reserve_manual_origin(
+        &self,
+        id: ThreadId,
+        submission_id: &str,
+        origin: QueueOrigin,
+    ) -> Option<ManualStartOrigin<'_>> {
+        // Submission IDs are UUIDs; this key is never a runnable entry.
+        let key = format!("start:{submission_id}");
+        if !self.insert_origin(id, key.clone(), origin).await {
+            return None;
+        }
+        Some(ManualStartOrigin { processor: self, id, key })
+    }
+
     pub(super) fn origin(&self, id: ThreadId, submission_id: &str) -> Option<QueueOrigin> {
         self.origins.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .submissions.get(&id)?.get(submission_id).cloned()
@@ -179,18 +241,33 @@ impl ThreadQueueRequestProcessor {
         self.origins.lock().unwrap_or_else(std::sync::PoisonError::into_inner).submissions.contains_key(&id)
     }
 
+    pub(super) async fn manual_only_submission_ids(&self, id: ThreadId, queue: &super::Queue) -> Vec<String> {
+        let connections = self.thread_state_manager.subscribed_connection_ids(id).await;
+        let origins = self.origins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let submissions = origins.submissions.get(&id);
+        queue.submissions.iter()
+            .filter(|item| submissions.and_then(|entries| entries.get(&item.id))
+                .is_none_or(|origin| !connections.contains(&origin.request_id.connection_id)))
+            .map(|item| item.id.clone())
+            .collect()
+    }
+
     pub(in crate::request_processors) async fn retire_thread_connection(&self, id: ThreadId, connection_id: ConnectionId) {
         let _guard = self.lock(id).await.ok();
-        self.origins
+        let changed = self.origins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retire_thread_connection(id, connection_id);
+        if changed {
+            self.origins_changed(vec![id]);
+        }
     }
 
     pub(in crate::request_processors) async fn retire_connection(&self, connection_id: ConnectionId) {
-        self.origins
+        let changed = self.origins
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retire_connection(connection_id);
+        self.origins_changed(changed);
     }
 }

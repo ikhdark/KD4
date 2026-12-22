@@ -184,7 +184,6 @@ fn granular_instructions(granular_config: GranularApprovalConfig, exec_policy: &
     let categories = [
         (command_approvals_allowed, "ordinary command and patch approvals (sandbox_approval; not an execution sandbox)"),
         (granular_config.allows_rules_approval(), "`rules` (independent of command approval hints)"),
-        (granular_config.allows_skill_approval(), "`skill_approval`"),
         (
             granular_config.allows_mcp_elicitations(),
             "`mcp_elicitations`",

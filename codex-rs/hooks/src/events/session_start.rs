@@ -126,7 +126,7 @@ pub(crate) async fn run(
                 request.cwd.display().to_string(),
                 request.model.clone(),
                 request.permission_mode.clone(),
-                source.as_str().to_string(),
+                source,
             )) {
                 Ok(input_json) => input_json,
                 Err(error) => {
@@ -151,7 +151,7 @@ pub(crate) async fn run(
                 turn_id: subagent_turn_id.clone(),
                 transcript_path: NullableString::from_path(request.transcript_path.clone()),
                 cwd: request.cwd.display().to_string(),
-                hook_event_name: "SubagentStart".to_string(),
+                hook_event_name: HookEventName::SubagentStart.into(),
                 model: request.model.clone(),
                 permission_mode: request.permission_mode.clone(),
                 agent_id,

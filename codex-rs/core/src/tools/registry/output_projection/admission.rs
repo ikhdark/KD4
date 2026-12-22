@@ -8,8 +8,6 @@ use codex_tools::ToolOutputDiagnosticClass;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputProjectionFragmentKind;
 use codex_tools::ToolOutputProjectionMetadata;
-use codex_utils_output_truncation::OutputDiagnosticClass;
-use codex_utils_output_truncation::OutputOutcome;
 use codex_utils_output_truncation::approx_token_count;
 use codex_utils_output_truncation::resolve_projected_output_limits;
 use serde_json::Value;
@@ -220,17 +218,8 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
     if spillable_text.is_empty() && preserved_content.is_empty() && metadata.fragments.is_empty() {
         return None;
     }
-    let outcome = match metadata.outcome {
-        ToolOutputOutcome::Success => OutputOutcome::Success,
-        ToolOutputOutcome::Failure => OutputOutcome::Failure,
-        ToolOutputOutcome::TimedOut => OutputOutcome::TimedOut,
-        ToolOutputOutcome::Yielded => OutputOutcome::Success,
-        ToolOutputOutcome::Skipped => OutputOutcome::Skipped,
-    };
-    let diagnostic_class = match metadata.diagnostic_class {
-        ToolOutputDiagnosticClass::Normal => OutputDiagnosticClass::Normal,
-        ToolOutputDiagnosticClass::HighSignal => OutputDiagnosticClass::HighSignal,
-    };
+    let outcome = metadata.outcome.for_output_limit();
+    let diagnostic_class = metadata.diagnostic_class;
     let requested_limit = metadata.requested_limit;
     // A cell's producer limit is a soft text request. Recovery controls
     // also need the same configured/context ceiling as the exec or wait.
@@ -345,7 +334,7 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
             (
                 None,
                 ProjectionSelectionFacts {
-                    mode: "inline_continuation_carrier",
+                    mode: super::ProjectionSelectionMode::InlineContinuationCarrier,
                     available_fragments: metadata.fragments.len(),
                     selected_fragments: metadata.fragments.len(),
                     exact_duplicates_removed: 0,
@@ -362,7 +351,7 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
             (
                 None,
                 ProjectionSelectionFacts {
-                    mode: "generic_fallback",
+                    mode: super::ProjectionSelectionMode::GenericFallback,
                     available_fragments: 0,
                     selected_fragments: 0,
                     exact_duplicates_removed: 0,

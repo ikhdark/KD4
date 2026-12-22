@@ -10,16 +10,27 @@ use std::path::Path;
 use tracing::warn;
 use uuid::Uuid;
 
+enum ArchiveRequirement<'a> {
+    Any,
+    ArchivedOnly,
+    Expired { cutoff: i64, indexed_path: &'a Path },
+}
+
 impl StateRuntime {
     /// Check the committed SQLite deletion witness for this exact owner.
     /// Missing metadata rows alone do not prove that a delete committed.
     pub async fn is_thread_owner_deleted(&self, id: ThreadId) -> anyhow::Result<bool> {
+        // A cancelled caller may have handed COMMIT to a SQLite worker that
+        // still owns the writer reservation. A WAL reader could otherwise see
+        // a premature negative witness and restore already-deleted history.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let deleted = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM deleted_thread_owners WHERE thread_id = ?)",
         )
         .bind(id.to_string())
-        .fetch_one(self.pool.as_ref())
+        .fetch_one(&mut *tx)
         .await?;
+        tx.rollback().await?;
         Ok(deleted)
     }
 
@@ -83,7 +94,7 @@ impl StateRuntime {
     /// after that transaction commits, so a primary failure leaves the complete retry graph and
     /// auxiliary records intact. Auxiliary cleanup is best-effort after the logical delete.
     pub async fn delete_threads_strict(&self, thread_ids: &[ThreadId]) -> anyhow::Result<u64> {
-        self.delete_threads_with_boundary(thread_ids, None, None).await
+        self.delete_threads_with_boundary(thread_ids, None, ArchiveRequirement::Any).await
     }
 
     /// Validate the selected subtree under the same writer reservation as deletion.
@@ -93,7 +104,16 @@ impl StateRuntime {
         root: ThreadId,
         thread_ids: &[ThreadId],
     ) -> anyhow::Result<u64> {
-        self.delete_threads_with_boundary(thread_ids, Some(root), None).await
+        self.delete_threads_with_boundary(thread_ids, Some(root), ArchiveRequirement::Any).await
+    }
+
+    /// Reject restored or missing members under the same writer reservation as deletion.
+    pub async fn delete_archived_thread_subtree_strict(
+        &self,
+        root: ThreadId,
+        thread_ids: &[ThreadId],
+    ) -> anyhow::Result<u64> {
+        self.delete_threads_with_boundary(thread_ids, Some(root), ArchiveRequirement::ArchivedOnly).await
     }
 
     /// Explicit restore/import authorization only; ordinary metadata inference
@@ -140,14 +160,14 @@ impl StateRuntime {
     }
 
     pub async fn delete_expired_archive(&self, id: ThreadId, cutoff: i64, indexed_path: &Path) -> anyhow::Result<u64> {
-        self.delete_threads_with_boundary(&[id], Some(id), Some((cutoff, indexed_path))).await
+        self.delete_threads_with_boundary(&[id], Some(id), ArchiveRequirement::Expired { cutoff, indexed_path }).await
     }
 
     async fn delete_threads_with_boundary(
         &self,
         thread_ids: &[ThreadId],
         root: Option<ThreadId>,
-        archive_cutoff: Option<(i64, &Path)>,
+        archive_requirement: ArchiveRequirement<'_>,
     ) -> anyhow::Result<u64> {
         if thread_ids.is_empty() {
             return Ok(0);
@@ -160,10 +180,34 @@ impl StateRuntime {
         let thread_ids_json = serde_json::to_string(&thread_id_strings)?;
         let mut durable = self.acquire_extra_durability_connection().await?;
         let mut tx = durable.connection.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some((cutoff, indexed_path)) = archive_cutoff {
-            let eligible: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM threads WHERE id=? AND archived=1 AND archive_observed_at<=? AND archived_at<=? AND rollout_path=?)")
-                .bind(thread_ids[0].to_string()).bind(cutoff).bind(cutoff).bind(indexed_path.to_string_lossy().as_ref()).fetch_one(&mut *tx).await?;
-            anyhow::ensure!(eligible, "archive retention eligibility changed");
+        // Only the index recovery owner can settle a pending move. Deleting
+        // its last endpoint would leave coverage blocked with no way to recover.
+        let moving: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pending_indexed_rollout_moves
+             WHERE thread_id IN (SELECT value FROM json_each(?)))",
+        )
+        .bind(&thread_ids_json)
+        .fetch_one(&mut *tx)
+        .await?;
+        anyhow::ensure!(!moving, "rollout move pending; retry deletion after recovery");
+        match archive_requirement {
+            ArchiveRequirement::Any => {}
+            ArchiveRequirement::ArchivedOnly => {
+                let changed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM json_each(?) selected
+                     LEFT JOIN threads ON threads.id = selected.value
+                     WHERE threads.archived IS NOT 1)",
+                )
+                .bind(&thread_ids_json)
+                .fetch_one(&mut *tx)
+                .await?;
+                anyhow::ensure!(!changed, "thread subtree is no longer fully archived");
+            }
+            ArchiveRequirement::Expired { cutoff, indexed_path } => {
+                let eligible: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM threads WHERE id=? AND archived=1 AND archive_observed_at<=? AND archived_at<=? AND rollout_path=?)")
+                    .bind(thread_ids[0].to_string()).bind(cutoff).bind(cutoff).bind(indexed_path.to_string_lossy().as_ref()).fetch_one(&mut *tx).await?;
+                anyhow::ensure!(eligible, "archive retention eligibility changed");
+            }
         }
         if let Some(root) = root {
             anyhow::ensure!(

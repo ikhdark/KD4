@@ -162,7 +162,7 @@ enum StartupBegin {
         accepted: Arc<AtomicBool>,
     },
     Accepted,
-    Unconfirmed { observed: bool, message: String },
+    Unconfirmed { kind: AppendFailureKind, message: String },
 }
 
 struct PendingStartupCompletion {
@@ -186,9 +186,15 @@ pub(super) enum PendingProcessOwner {
     BackgroundAppend(BackgroundAppendPending),
     BackgroundAppendFailure {
         owner: TerminalAppendOwner,
-        was_observed: bool,
+        kind: AppendFailureKind,
         message: String,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AppendFailureKind {
+    Failed,
+    Unknown,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -454,8 +460,8 @@ impl UnifiedExecProcessManager {
             timing: active_tool_dispatch_timing(),
         });
         startup.deliver_begin(&context.session).await;
-        if let StartupBegin::Unconfirmed { observed, message } = &startup.begin {
-            let observed = *observed;
+        if let StartupBegin::Unconfirmed { kind, message } = &startup.begin {
+            let kind = *kind;
             let message = message.clone();
             let append = {
                 let mut owners = registration
@@ -464,7 +470,7 @@ impl UnifiedExecProcessManager {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 registration.register_startup_append(&mut owners, &process)
             };
-            append.settle(Some((observed, message.clone())));
+            append.settle(Some((kind, message.clone())));
             registration.pending_startup_completion = None;
             return Err(UnifiedExecError::process_failed(message));
         }

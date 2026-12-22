@@ -123,17 +123,11 @@ impl SessionTask for RegularTask {
                                         assessment.verification_gaps.push(gap);
                                     }
                                 }
-                                let disposition = assessment.task_disposition.get_or_insert_with(||
-                                    codex_protocol::protocol::TurnTaskDisposition {
-                                        schema_version: 1, plan_revision: None, input_revision: None,
-                                        mutation_revision: 0, request_state: String::new(),
-                                        artifact_state: "semantic_acceptance_unverified".into(),
-                                        terminal_action: String::new(), unmet_obligations: Vec::new(),
-                                        evidence_refs: Vec::new(), authority: "live plan publication guard".into(),
-                                    });
+                                let disposition = crate::task_disposition::TaskSettlement::UnresolvedObligations.record(
+                                    &mut assessment.task_disposition,
+                                    "live plan publication guard",
+                                );
                                 disposition.plan_revision = Some(plan.revision.clone());
-                                disposition.request_state = "incomplete".into();
-                                disposition.terminal_action = "stopped_with_unresolved_obligations".into();
                                 disposition.unmet_obligations.clone_from(&plan.obligations.unresolved);
                                 crate::session::turn::emit_status_affecting_turn_error(
                                     &sess, &ctx, "stopped_incomplete",
@@ -223,7 +217,6 @@ impl SessionTask for RegularTask {
                             Box::pin(crate::compact::inline::compact_at_boundary(
                                 &sess,
                                 &ctx,
-                                &[],
                                 client_session,
                                 &cancellation_token,
                             ))

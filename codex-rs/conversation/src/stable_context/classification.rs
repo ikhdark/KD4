@@ -9,8 +9,6 @@ use super::REPOSITORY_OPEN_TAG;
 use super::ROOT_COORDINATOR_PREFIX;
 use super::ROOT_ORCHESTRATION_CLOSE_TAG;
 use super::ROOT_ORCHESTRATION_OPEN_TAG;
-use super::SKILL_CATALOG_REMOVED;
-use super::SKILL_USAGE_REMOVED;
 use super::StableContextKind;
 use super::StableContextSlot;
 use super::SUBAGENTS_REMOVED;
@@ -18,10 +16,6 @@ use codex_context_fragments::user_context;
 use codex_context_fragments::user_context::Markers;
 use codex_protocol::protocol::APPS_INSTRUCTIONS_CLOSE_TAG;
 use codex_protocol::protocol::APPS_INSTRUCTIONS_OPEN_TAG;
-use codex_protocol::protocol::ENVIRONMENT_SKILLS_INSTRUCTIONS_CLOSE_TAG;
-use codex_protocol::protocol::ENVIRONMENT_SKILLS_INSTRUCTIONS_OPEN_TAG;
-use codex_protocol::protocol::EXTENSION_SKILLS_INSTRUCTIONS_CLOSE_TAG;
-use codex_protocol::protocol::EXTENSION_SKILLS_INSTRUCTIONS_OPEN_TAG;
 use codex_protocol::protocol::MULTI_AGENT_MODE_CLOSE_TAG;
 use codex_protocol::protocol::MULTI_AGENT_MODE_OPEN_TAG;
 use codex_protocol::protocol::PLUGINS_INSTRUCTIONS_CLOSE_TAG;
@@ -30,10 +24,79 @@ use crate::context::ContextualUserFragment;
 use crate::context::ModelSwitchInstructions;
 use crate::context::PermissionsInstructions;
 use crate::context::PersonalitySpecInstructions;
-use crate::context::SkillsUsageInstructions;
 use crate::context::UserInstructions;
 use crate::context::desktop_instructions;
 use crate::context::world_state::EnvironmentTimeState;
+
+pub(super) fn retired_selection(text: &str) -> bool {
+    marked(text, "<skill>", "</skill>")
+}
+
+// Match complete legacy host fragments, never substrings in ordinary prose.
+pub(super) fn retired_instructions(text: &str) -> bool {
+    const RETIRED: &[Markers] = &[
+        ("<skills_instructions>", "</skills_instructions>"),
+        ("<skills_usage_instructions>", "</skills_usage_instructions>"),
+        ("<extension_skills_instructions>", "</extension_skills_instructions>"),
+        ("<environment_skills_instructions>", "</environment_skills_instructions>"),
+        ("<environment_skills_discovery>", "</environment_skills_discovery>"),
+        ("<environment_skills_partial>", "</environment_skills_partial>"),
+        ("<skill_dependency_availability>", "</skill_dependency_availability>"),
+    ];
+    retired_selection(text) || matches!(
+        text.trim(),
+        r#"<skills_instructions state="removed" />"# | r#"<skills_usage_instructions state="removed" />"#
+    ) || RETIRED.iter().any(|&(open, close)| marked(text, open, close))
+}
+
+pub(super) fn retired_developer_notice(text: &str) -> bool {
+    if text == "Selected skill resolution is incomplete. No selected skill instructions from this attempt were admitted. Do not substitute a host-only match for an unresolved or ambiguous merged selection; discover and read the intended source before following it." {
+        return true;
+    }
+    // The skills extension supplied a developer capability. Match exactly
+    // one host-rendered contribution, not a quote in another source's body.
+    let Some(rest) = text.strip_prefix("<turn_context_contribution index=\"") else {
+        return false;
+    };
+    let Some((index, body)) = rest.split_once("\">\nCurrent contribution for this source; replaces earlier values with the same index.\n") else {
+        return false;
+    };
+    index.parse::<usize>().is_ok_and(|n| n.to_string() == index)
+        && body.strip_suffix("\n</turn_context_contribution>").is_some_and(|body| {
+            body.starts_with("<extension_skills_instructions>")
+                && body.ends_with("</extension_skills_instructions>")
+        })
+}
+
+// Explicit plugin hints were standalone developer fragments. Keep unrelated
+// capabilities byte-for-byte; a skill-only hint has no remaining instruction.
+pub(super) fn retired_plugin_hint(text: &str) -> Option<std::ops::Range<usize>> {
+    fn inline(value: &str) -> bool {
+        !value.contains(['`', '\u{2028}', '\u{2029}']) && !value.chars().any(char::is_control)
+    }
+    let (heading, rest) = text.split_once('\n')?;
+    let label = heading.strip_prefix("Capabilities from the `")?.strip_suffix("` plugin:")?;
+    let (hint, capabilities) = rest.split_once('\n')?;
+    if !inline(label) || !(hint == "- This plugin supplies skills in the active skills catalog."
+        || hint.strip_prefix("- Skills from this plugin are prefixed with `")
+            .and_then(|value| value.strip_suffix(":`.")).is_some_and(inline))
+    {
+        return None;
+    }
+    let capabilities = capabilities.strip_suffix("Use relevant plugin capabilities only when available and authorized.")?;
+    if capabilities.is_empty() {
+        return Some(0..text.len());
+    }
+    let servers = capabilities.strip_suffix("- This plugin declares app connectors. Check the current app catalog for availability and authorization; the declaration alone grants neither.\n")
+        .unwrap_or(capabilities);
+    if !servers.is_empty() {
+        let names = servers.strip_prefix("- MCP servers from this plugin available in this session: `")?.strip_suffix("`.\n")?;
+        if !names.split("`, `").all(inline) {
+            return None;
+        }
+    }
+    Some(heading.len() + 1..heading.len() + hint.len() + 2)
+}
 
 const USER_WRAPPERS: &[(Markers, StableContextSlot)] = &[
     (user_context::ENVIRONMENT, StableContextSlot::Environment),
@@ -42,22 +105,9 @@ const USER_WRAPPERS: &[(Markers, StableContextSlot)] = &[
     (user_context::RECOMMENDED_PLUGINS, StableContextSlot::RecommendedPlugins),
 ];
 
-const CATALOG_WRAPPERS: &[(Markers, StableContextSlot)] = &[
-    (user_context::SKILLS, StableContextSlot::SkillCatalog),
-    (
-        (EXTENSION_SKILLS_INSTRUCTIONS_OPEN_TAG, EXTENSION_SKILLS_INSTRUCTIONS_CLOSE_TAG),
-        StableContextSlot::ExtensionSkillCatalog,
-    ),
-    (
-        (ENVIRONMENT_SKILLS_INSTRUCTIONS_OPEN_TAG, ENVIRONMENT_SKILLS_INSTRUCTIONS_CLOSE_TAG),
-        StableContextSlot::EnvironmentSkillCatalog,
-    ),
-];
-
 fn developer_wrappers() -> impl Iterator<Item = (Markers, StableContextSlot)> {
     [
         ((ROOT_ORCHESTRATION_OPEN_TAG, ROOT_ORCHESTRATION_CLOSE_TAG), StableContextSlot::RootCoordinator),
-        (SkillsUsageInstructions::type_markers(), StableContextSlot::SkillUsage),
         ((APPS_INSTRUCTIONS_OPEN_TAG, APPS_INSTRUCTIONS_CLOSE_TAG), StableContextSlot::Apps),
         ((PLUGINS_INSTRUCTIONS_OPEN_TAG, PLUGINS_INSTRUCTIONS_CLOSE_TAG), StableContextSlot::Plugins),
         (PermissionsInstructions::type_markers(), StableContextSlot::Permissions),
@@ -142,11 +192,6 @@ pub(super) fn classify_stable_text(role: &str, text: &str) -> Option<StableTextC
             StableContextSlot::Repository,
         ));
     }
-    if matches!(role, "system" | "developer" | "user") && marked(text, user_context::SKILL.0, user_context::SKILL.1) {
-        return Some(StableTextClassification::inline(
-            StableContextSlot::SelectedSkill,
-        ));
-    }
     if role == "user" {
         // Time uses the stricter single-fragment grammar, unlike the legacy envelopes.
         if EnvironmentTimeState::matches_text(text) {
@@ -158,30 +203,10 @@ pub(super) fn classify_stable_text(role: &str, text: &str) -> Option<StableTextC
             }
         }
     }
-    // Catalog authority changed from policy to discovery data. Recognize old
-    // developer records only to retire them when the new user catalog arrives.
-    if matches!(role, "user" | "developer") {
-        for &((open, close), slot) in CATALOG_WRAPPERS {
-            if marked(text, open, close) {
-                return Some(StableTextClassification::inline(slot));
-            }
-        }
-    }
     if role != "developer" {
         return None;
     }
     let trimmed = text.trim();
-    for (marker, slot) in [
-        (SKILL_CATALOG_REMOVED, StableContextSlot::SkillCatalog),
-        (SKILL_USAGE_REMOVED, StableContextSlot::SkillUsage),
-    ] {
-        if trimmed == marker {
-            return Some(StableTextClassification {
-                slot,
-                payload: StablePayload::Removed,
-            });
-        }
-    }
     if marked(text, REPOSITORY_OBSERVATION.0, REPOSITORY_OBSERVATION.1) {
         return Some(StableTextClassification::inline(
             StableContextSlot::RepositoryObservation,
@@ -259,13 +284,11 @@ pub(super) fn known_open_marker_kind(text: &str) -> Option<StableContextKind> {
     let text = text.trim_start();
     USER_WRAPPERS
         .iter()
-        .chain(CATALOG_WRAPPERS)
         .copied()
         .chain(developer_wrappers())
         .map(|((open, _), slot)| (open, slot.kind()))
         .chain([
             (REPOSITORY_OPEN_TAG, StableContextKind::Repository),
-            (user_context::SKILL.0, StableContextKind::SelectedSkill),
             (user_context::ENVIRONMENT_TIME.0, StableContextKind::Environment),
             (REPOSITORY_OBSERVATION.0, StableContextKind::RepositoryObservation),
             ("<configured_developer_instructions", StableContextKind::DeveloperInstructions),

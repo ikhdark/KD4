@@ -334,7 +334,7 @@ impl Glob {
         if self.opts.case_insensitive {
             return None;
         }
-        let start = match *self.tokens.get(0)? {
+        let start = match *self.tokens.first()? {
             Token::RecursivePrefix => 1,
             _ => 0,
         };
@@ -444,7 +444,7 @@ impl Glob {
             return None;
         }
         let mut lit = String::new();
-        let (start, entire) = match *self.tokens.get(0)? {
+        let (start, entire) = match *self.tokens.first()? {
             Token::RecursivePrefix => {
                 // We only care if this follows a path component if the next
                 // token is a literal.
@@ -488,7 +488,7 @@ impl Glob {
     /// doesn't *always* match when a file path has a basename of `foo`. e.g.,
     /// `foo` doesn't match `abc/foo`.
     fn basename_tokens(&self) -> Option<&[Token]> {
-        let start = match *self.tokens.get(0)? {
+        let start = match *self.tokens.first()? {
             Token::RecursivePrefix => 1,
             _ => {
                 // With nothing to gobble up the parent portion of a path,
@@ -570,7 +570,7 @@ impl<'a> GlobBuilder<'a> {
     /// Parses and builds the pattern.
     pub fn build(&self) -> Result<Glob, Error> {
         let mut p = Parser {
-            glob: &self.glob,
+            glob: self.glob,
             alternates_stack: Vec::new(),
             alternate_left: Vec::new(),
             branches: vec![Tokens::default()],
@@ -1005,7 +1005,8 @@ impl<'a> Parser<'a> {
 
     fn push_token(&mut self, tok: Token) -> Result<(), Error> {
         if let Some(ref mut pat) = self.branches.last_mut() {
-            return Ok(pat.push(tok));
+            pat.push(tok);
+            return Ok(());
         }
         Err(self.error(ErrorKind::UnopenedAlternates))
     }
@@ -1020,7 +1021,7 @@ impl<'a> Parser<'a> {
     fn have_tokens(&self) -> Result<bool, Error> {
         match self.branches.last() {
             None => Err(self.error(ErrorKind::UnopenedAlternates)),
-            Some(ref pat) => Ok(!pat.is_empty()),
+            Some(pat) => Ok(!pat.is_empty()),
         }
     }
 
@@ -1031,7 +1032,8 @@ impl<'a> Parser<'a> {
         if self.alternates_stack.is_empty() {
             self.push_token(Token::Literal(','))
         } else {
-            Ok(self.branches.push(Tokens::default()))
+            self.branches.push(Tokens::default());
+            Ok(())
         }
     }
 
@@ -1159,7 +1161,7 @@ impl<'a> Parser<'a> {
         let mut in_range = false;
         loop {
             let Some(c) = self.bump() else {
-                return if self.opts.allow_unclosed_class == true {
+                return if self.opts.allow_unclosed_class {
                     self.chars = saved_chars;
                     self.cur = saved_cur;
                     self.prev = saved_prev;

@@ -172,7 +172,7 @@ fn authoritative_wait_terminal_surface(
                 return None;
             }
             Some(SurfacedToolResult {
-                adapter: result.adapter.clone(),
+                adapter: result.adapter.as_str().to_owned(),
                 value: result.value.clone(),
                 source_call_id: result.source_call_id.clone(),
                 canonical_message: result.surfaceable_message.clone(),

@@ -1,5 +1,6 @@
 //! Project only permitted usage fields, retaining missing values and wire precision.
 
+use super::FailureStage;
 use crate::analytics_models;
 use crate::client::chatgpt_turn_cost::decode_thread_estimate;
 use crate::client::plan_history;
@@ -147,13 +148,13 @@ pub(super) fn project_daily_usage(
     body: &str,
     start_date: &str,
     end_date: &str,
-) -> Result<Value, &'static str> {
+) -> Result<Value, FailureStage> {
     // Validate the consumer contract first, then project the validated wire payload
     // to preserve original credited precision and missing versus explicit null.
     serde_json::from_str::<analytics_models::DailyProductSurfaceUsageResponse>(body)
-        .map_err(|_| "response_validation")?;
-    let mut value: Value = serde_json::from_str(body).map_err(|_| "response_projection")?;
-    let root = value.as_object_mut().ok_or("response_projection")?;
+        .map_err(|_| FailureStage::ResponseValidation)?;
+    let mut value: Value = serde_json::from_str(body).map_err(|_| FailureStage::ResponseProjection)?;
+    let root = value.as_object_mut().ok_or(FailureStage::ResponseProjection)?;
     root.retain(|key, _| {
         matches!(key.as_str(), "data" | "units" | "data_freshness_ts" | "group_by" | "breakdown_by")
     });
@@ -163,9 +164,9 @@ pub(super) fn project_daily_usage(
         dimensions.iter_mut().for_each(restrict_label);
     }
 
-    let rows = root.get_mut("data").and_then(Value::as_array_mut).ok_or("response_projection")?;
+    let rows = root.get_mut("data").and_then(Value::as_array_mut).ok_or(FailureStage::ResponseProjection)?;
     for row in rows.iter_mut() {
-        let row = row.as_object_mut().ok_or("response_projection")?;
+        let row = row.as_object_mut().ok_or(FailureStage::ResponseProjection)?;
         row.retain(|key, _| {
             matches!(key.as_str(), "date" | "product_surface_usage_values" | "premium_usage_values" | "models" | "groups" | "attribution")
         });
@@ -186,7 +187,7 @@ pub(super) fn project_daily_usage(
                 continue;
             };
             for group in groups {
-                let group = group.as_object_mut().ok_or("response_projection")?;
+                let group = group.as_object_mut().ok_or(FailureStage::ResponseProjection)?;
                 let labels: &[&str] = match category {
                     "models" => &["model", "speed"],
                     "attribution" => &["thread_source", "turn_trigger", "model", "surface"],
@@ -233,11 +234,11 @@ pub(super) fn project_daily_usage(
     Ok(value)
 }
 
-pub(super) fn project_credit_events(body: &str) -> Result<Value, &'static str> {
+pub(super) fn project_credit_events(body: &str) -> Result<Value, FailureStage> {
     let typed: analytics_models::CreditUsageEventsResponse =
-        serde_json::from_str(body).map_err(|_| "response_validation")?;
-    let raw: Value = serde_json::from_str(body).map_err(|_| "response_projection")?;
-    let rows = raw.get("data").and_then(Value::as_array).ok_or("response_projection")?;
+        serde_json::from_str(body).map_err(|_| FailureStage::ResponseValidation)?;
+    let raw: Value = serde_json::from_str(body).map_err(|_| FailureStage::ResponseProjection)?;
+    let rows = raw.get("data").and_then(Value::as_array).ok_or(FailureStage::ResponseProjection)?;
     // These are balance event rows, not a daily-range result or a weekly limit denominator.
     // Report identifier presence, not the identifier or a claim of event uniqueness.
     let events = typed.data.iter().zip(rows).map(|(event, row)| {
@@ -251,9 +252,12 @@ pub(super) fn project_credit_events(body: &str) -> Result<Value, &'static str> {
     Ok(json!({"reported_rows": events.len(), "data": events}))
 }
 
-pub(super) fn project_profile(body: &str) -> Result<Value, &'static str> {
+pub(super) fn project_profile(body: &str) -> Result<Value, FailureStage> {
     let profile: profile::AccountProfile =
-        serde_json::from_str(body).map_err(|_| "response_validation")?;
+        serde_json::from_str(body).map_err(|_| FailureStage::ResponseValidation)?;
+    if profile.metadata.as_ref().is_some_and(|metadata| metadata.has_stats_error()) {
+        return Err(FailureStage::ResponseValidation);
+    }
     let stats_as_of = profile.metadata.and_then(|metadata| metadata.stats_as_of)
         .filter(|value| safe_usage_date_or_time(value));
     let daily_usage_buckets = profile.stats.tokens.daily_usage_buckets.map(|buckets| {
@@ -272,7 +276,7 @@ pub(super) fn project_thread_estimate(
     body: &str,
     thread_id: &str,
     turn_id: &str,
-) -> Result<Value, &'static str> {
+) -> Result<Value, FailureStage> {
     let thread = decode_thread_estimate(body, thread_id, turn_id)?;
     let turn = thread.as_ref().and_then(|thread| thread.turns.first());
     Ok(json!({
@@ -292,13 +296,7 @@ pub(super) fn project_history(history: plan_history::PlanLimitHistory) -> serde_
     let periods: Vec<_> = history.periods.into_iter().map(|period| {
         let breakdowns = period.breakdowns.map(|breakdowns| breakdowns.into_iter().map(|b| {
             json!({
-                "dimension": match b.dimension {
-                    PlanLimitDimension::ThreadSource => "thread_source",
-                    PlanLimitDimension::TurnTrigger => "turn_trigger",
-                    PlanLimitDimension::Model => "model",
-                    PlanLimitDimension::Surface => "surface",
-                    PlanLimitDimension::Unknown => "unknown",
-                },
+                "dimension": b.dimension,
                 "reported_rows": b.rows.len(),
                 "rows": b.rows.iter().map(|row| json!({
                     "key": (b.dimension != PlanLimitDimension::Unknown)
@@ -331,9 +329,9 @@ pub(super) fn project_history(history: plan_history::PlanLimitHistory) -> serde_
 pub(super) fn project_rate_limit_capture(
     body: &str,
     pricing_chooser: bool,
-) -> Result<Value, &'static str> {
-    let payload: Value = serde_json::from_str(body).map_err(|_| "response_validation")?;
-    let root = payload.as_object().ok_or("response_validation")?;
+) -> Result<Value, FailureStage> {
+    let payload: Value = serde_json::from_str(body).map_err(|_| FailureStage::ResponseValidation)?;
+    let root = payload.as_object().ok_or(FailureStage::ResponseValidation)?;
     let mut quotas = serde_json::Map::new();
     if let Some(plan) = root.get("plan_type").and_then(|value| {
         serde_json::from_value::<crate::types::PlanType>(value.clone()).ok()

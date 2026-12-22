@@ -16,7 +16,7 @@ struct RemoteInstalledPluginsCacheRefreshRequest {
     auth: Option<CodexAuth>,
     generation: u64,
     notify: RemoteInstalledPluginsCacheRefreshNotify,
-    // App-server attaches side effects such as skills metadata invalidation and MCP refreshes when
+    // App-server attaches side effects such as plugin metadata invalidation and MCP refreshes when
     // remote installed state changes.
     on_effective_plugins_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
 }

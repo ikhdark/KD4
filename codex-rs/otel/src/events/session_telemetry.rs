@@ -41,6 +41,16 @@ pub struct ToolResultOutputStats {
     pub line_count: usize,
 }
 
+const ABANDONED_OUTCOME: &str = "abandoned";
+const ABANDONED_TAGS: [(&str, &str); 2] = [
+    ("outcome", ABANDONED_OUTCOME),
+    ("success", "unknown"),
+];
+
+fn bool_tag(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
+}
+
 struct PendingObservation<F: FnOnce(Duration)> {
     started: Instant,
     abandoned: Option<F>,
@@ -191,18 +201,19 @@ impl SessionTelemetry {
         self
     }
 
-    pub fn with_metrics(mut self, metrics: MetricsClient) -> Self {
-        self.metrics = Some(metrics);
-        self.metrics_use_metadata_tags = true;
+    fn replace_metrics(mut self, metrics: Option<MetricsClient>, use_metadata_tags: bool) -> Self {
+        self.metrics = metrics;
+        self.metrics_use_metadata_tags = use_metadata_tags;
         self.metrics_base.take();
         self
     }
 
-    pub fn with_metrics_without_metadata_tags(mut self, metrics: MetricsClient) -> Self {
-        self.metrics = Some(metrics);
-        self.metrics_use_metadata_tags = false;
-        self.metrics_base.take();
-        self
+    pub fn with_metrics(self, metrics: MetricsClient) -> Self {
+        self.replace_metrics(Some(metrics), true)
+    }
+
+    pub fn with_metrics_without_metadata_tags(self, metrics: MetricsClient) -> Self {
+        self.replace_metrics(Some(metrics), false)
     }
 
     pub fn with_metrics_config(self, config: MetricsConfig) -> MetricsResult<Self> {
@@ -210,22 +221,25 @@ impl SessionTelemetry {
         Ok(self.with_metrics(metrics))
     }
 
-    pub fn with_provider_metrics(mut self, provider: &OtelProvider) -> Self {
-        self.metrics = provider.metrics().cloned();
-        self.metrics_use_metadata_tags = true;
-        self.metrics_base.take();
-        self
+    pub fn with_provider_metrics(self, provider: &OtelProvider) -> Self {
+        self.replace_metrics(provider.metrics().cloned(), true)
+    }
+
+    fn record_metric(
+        &self,
+        tags: &[(&str, &str)],
+        record: impl FnOnce(&MetricsClient, MetricTags<'_>) -> MetricsResult<()>,
+    ) -> MetricsResult<()> {
+        let Some(metrics) = &self.metrics else {
+            return Ok(());
+        };
+        record(metrics, self.metric_tags(metrics, tags)?)
     }
 
     pub fn counter(&self, name: &str, inc: i64, tags: &[(&str, &str)]) {
-        let res: MetricsResult<()> = (|| {
-            let Some(metrics) = &self.metrics else {
-                return Ok(());
-            };
-
-            let tags = self.metric_tags(metrics, tags)?;
+        let res = self.record_metric(tags, |metrics, tags| {
             metrics.counter_with_tags(name, inc, tags)
-        })();
+        });
 
         if let Err(e) = res {
             tracing::warn!("metrics counter [{name}] failed: {e}");
@@ -234,14 +248,9 @@ impl SessionTelemetry {
 
     /// Record through the floating-point histogram; large integers may round.
     pub fn histogram(&self, name: &str, value: i64, tags: &[(&str, &str)]) {
-        let res: MetricsResult<()> = (|| {
-            let Some(metrics) = &self.metrics else {
-                return Ok(());
-            };
-
-            let tags = self.metric_tags(metrics, tags)?;
+        let res = self.record_metric(tags, |metrics, tags| {
             metrics.histogram_with_tags(name, value, tags)
-        })();
+        });
 
         if let Err(e) = res {
             tracing::warn!("metrics histogram [{name}] failed: {e}");
@@ -249,14 +258,9 @@ impl SessionTelemetry {
     }
 
     pub fn record_duration(&self, name: &str, duration: Duration, tags: &[(&str, &str)]) {
-        let res: MetricsResult<()> = (|| {
-            let Some(metrics) = &self.metrics else {
-                return Ok(());
-            };
-
-            let tags = self.metric_tags(metrics, tags)?;
+        let res = self.record_metric(tags, |metrics, tags| {
             metrics.record_duration_with_tags(name, duration, tags)
-        })();
+        });
 
         if let Err(e) = res {
             tracing::warn!("metrics duration [{name}] failed: {e}");
@@ -271,14 +275,9 @@ impl SessionTelemetry {
         duration: Duration,
         tags: &[(&str, &str)],
     ) {
-        let res: MetricsResult<()> = (|| {
-            let Some(metrics) = &self.metrics else {
-                return Ok(());
-            };
-
-            let tags = self.metric_tags(metrics, tags)?;
+        let res = self.record_metric(tags, |metrics, tags| {
             metrics.record_count_and_duration_with_tags(count_name, duration_name, inc, duration, tags)
-        })();
+        });
 
         if let Err(e) = res {
             tracing::warn!("paired metrics [{count_name}, {duration_name}] failed: {e}");
@@ -360,7 +359,7 @@ impl SessionTelemetry {
         user_confirmed: bool,
         completed: bool,
     ) {
-        let completed_tag = if completed { "true" } else { "false" };
+        let completed_tag = bool_tag(completed);
         self.counter(
             PLUGIN_INSTALL_SUGGESTION_METRIC,
             /*inc*/ 1,

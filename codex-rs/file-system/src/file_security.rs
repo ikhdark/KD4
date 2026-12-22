@@ -5,6 +5,17 @@ use std::io;
 use std::io::Write;
 use std::path::Path;
 
+pub(crate) fn writable_permissions(metadata: &std::fs::Metadata) -> io::Result<std::fs::Permissions> {
+    let permissions = metadata.permissions();
+    if permissions.readonly() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "destination is read-only",
+        ));
+    }
+    Ok(permissions)
+}
+
 // std::fs::Permissions carries only the read-only flag on Windows. Preserve
 // ownership and the DACL too, before any replacement can make the new file live.
 // Inability to read or install the descriptor is a failure, not permission to

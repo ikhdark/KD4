@@ -21,7 +21,7 @@ use std::{borrow::Cow, collections::BTreeMap, marker::PhantomData};
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{const_string, model::ConstString};
+use crate::const_string;
 
 // =============================================================================
 // CONST TYPES FOR JSON SCHEMA TYPE FIELD

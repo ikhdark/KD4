@@ -18,8 +18,6 @@ use std::sync::Weak;
 
 use super::ExecContext;
 use super::PUBLIC_TOOL_NAME;
-use super::delivery::attach_delivery_decision;
-use super::delivery::attach_sealed_receipt_handoff;
 use super::is_exec_tool_name;
 use super::packet_observation::CellDispatchLease;
 use super::runtime_response::emit_failed_code_mode_cell_item;
@@ -88,7 +86,7 @@ fn nested_tool_timeout_override(
         return None;
     }
     let timeout_ms = match name {
-        "exec_command" | "cargo_workspace" => crate::unified_exec::MAX_INITIAL_YIELD_TIME_MS,
+        name if codex_code_mode::is_command_launch_name(name) => crate::unified_exec::MAX_INITIAL_YIELD_TIME_MS,
         "manage_process" => terminal_poll_ms,
         // A status watch adds its requested notification period to this allowance.
         "inspect_git" => codex_git_utils::WATCH_CAPTURE_ALLOWANCE.as_millis() as u64,
@@ -394,17 +392,9 @@ impl CodeModeExecuteHandler {
             .code_mode_service
             .record_output_budget(
                 &cell_id,
-                Some(
-                    max_output_tokens
-                        .unwrap_or(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
-                        .min(
-                            exec.turn
-                                .config
-                                .tool_output_token_limit
-                                .unwrap_or(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL),
-                        )
-                        .min(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL),
-                ),
+                Some(max_output_tokens
+                    .unwrap_or(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
+                    .min(exec.packet_output_limit())),
                 max_output_tokens.is_some(),
             );
         // Establish cleanup ownership before opening dispatch.
@@ -436,16 +426,7 @@ impl CodeModeExecuteHandler {
         // Early returns before observing the cell release both the dispatch
         // gate and outer-call ownership. Live or uncertain observations instead
         // transfer that lease to a later wait.
-        let turn_state = exec
-            .session
-            .input_queue
-            .turn_state_for_sub_id(&exec.session.active_turn, &exec.turn.sub_id)
-            .await;
-        let (activity_rx, pending_activity) = exec
-            .session
-            .input_queue
-            .subscribe_code_mode_activity(turn_state.as_deref(), false)
-            .await;
+        let (turn_state, activity_rx, pending_activity) = exec.subscribe_cell_activity().await;
         if args.deliver {
             // A first nested checked_status_v1 must see the delivery intent
             // before it checks plan closure, even if subscription had to wait.
@@ -494,12 +475,7 @@ impl CodeModeExecuteHandler {
         }
         let mut response = RuntimeResponse::from(outcome);
         if !initial_output.is_empty() {
-            let tail = match &mut response {
-                codex_code_mode::RuntimeResponse::Yielded { content_items, .. }
-                | codex_code_mode::RuntimeResponse::ExplicitYield { content_items, .. }
-                | codex_code_mode::RuntimeResponse::Terminated { content_items, .. }
-                | codex_code_mode::RuntimeResponse::Result { content_items, .. } => content_items,
-            };
+            let tail = response.content_items_mut();
             initial_output.append(tail);
             *tail = initial_output;
         }
@@ -548,8 +524,7 @@ impl CodeModeExecuteHandler {
         if !retention_settled {
             super::runtime_response::attach_pending_retention(&mut output, &cell_id, &call_id);
         }
-        attach_delivery_decision(&exec, &call_id, &cell_id, &mut output, delivery);
-        attach_sealed_receipt_handoff(&mut output, &exec.turn);
+        super::delivery::attach_delivery(&exec, &call_id, &cell_id, &mut output, delivery);
         // Packaging and retention may overlap presentation, but accepted
         // finalization still joins every required lifecycle publication.
         let packaging_elapsed = packaging_started.elapsed();

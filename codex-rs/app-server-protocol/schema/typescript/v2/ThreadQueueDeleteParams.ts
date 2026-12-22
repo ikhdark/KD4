@@ -6,4 +6,9 @@ export type ThreadQueueDeleteParams = { threadId: string, queuedSubmissionId: st
 /**
  * When present, require this snapshot revision before making a new change.
  */
-expectedRevision?: number | null, };
+expectedRevision?: number | null,
+/**
+ * For a standalone delete with expectedRevision, recheck automatic start
+ * of the newly exposed head. Omit for clear, edit, and transfer operations.
+ */
+wakeNext?: boolean | null, };

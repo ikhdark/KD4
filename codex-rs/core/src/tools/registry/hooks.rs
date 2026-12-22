@@ -136,7 +136,7 @@ impl ToolRegistry {
             },
         )
         .await?;
-        record_lifecycle_phase(&invocation, "pre_hooks", started);
+        record_lifecycle_phase(&invocation, super::LifecyclePhase::PreHooks, started);
         match result {
             PreToolUseHookResult::Blocked(message) => Err(
                 FunctionCallError::permission_denied_before_execution(

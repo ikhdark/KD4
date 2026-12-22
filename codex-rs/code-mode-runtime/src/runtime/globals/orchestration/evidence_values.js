@@ -149,10 +149,10 @@
     const message = field(detail, "message");
     const dispatch = field(detail, "dispatch_state");
     const details = field(detail, "details");
-    if (execution_state !== "not_started" || effects !== "none" ||
+    if (execution_state !== ToolExecutionState.NotStarted || effects !== ToolEffectsState.None ||
         typeof code !== "string" || !code || typeof retry_safe !== "boolean" ||
         (message && typeof message.value !== "string") ||
-        (dispatch && dispatch.value !== "not_admitted") ||
+        (dispatch && dispatch.value !== ToolDispatchState.NotAdmitted) ||
         (details && !jsonData(details.value)) ||
         !arrayData(live_operations) || live_operations.length !== 0 || !denseArray(live_operations) ||
         !stringArray(safe_next_actions) ||

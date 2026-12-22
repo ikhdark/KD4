@@ -167,7 +167,7 @@ impl LocalAgentTaskStore {
             sqlx::query(
                 "UPDATE workspace_actors
                      SET last_progress_at = ?, nudge_sent_at = NULL, lease_expires_at = ?
-                     WHERE workspace_id = ? AND attempt_id = ? AND state <> 'terminal'",
+                     WHERE workspace_id = ? AND attempt_id = ? AND state <> ?",
             )
             .bind(encode(&progress_at)?)
             .bind(encode(
@@ -175,6 +175,7 @@ impl LocalAgentTaskStore {
             )?)
             .bind(workspace_id)
             .bind(attempt.attempt_id.to_string())
+            .bind(WorkspaceActorState::Terminal.as_str())
             .execute(&mut *transaction)
             .await?;
         }
@@ -346,7 +347,7 @@ impl LocalAgentTaskStore {
             let call_id = format!("inspection:{}:{call_id}", start.attempt_id);
             let result = crate::SourceInspectionResult {
                 version: 1,
-                kind: "source_inspection".into(),
+                kind: crate::CriterionEvidenceKind::SourceInspection.as_str().into(),
                 call_id: call_id.clone(),
                 path: start.path.clone(),
                 source_sha256,
@@ -505,7 +506,7 @@ pub(crate) fn verified_evidence_kind(
         serde_json::from_value::<crate::SourceInspectionResult>(value.clone()).ok()
     }) {
         return (inspection.version == 1
-            && inspection.kind == "source_inspection"
+            && inspection.kind == crate::CriterionEvidenceKind::SourceInspection.as_str()
             && inspection.call_id == call.call_id
             && crate::inspection_path(&call.command_summary) == Some(inspection.path.as_str())
             && inspection.source_sha256.len() == 64

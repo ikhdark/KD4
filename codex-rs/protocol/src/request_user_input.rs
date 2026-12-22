@@ -154,7 +154,7 @@ pub struct RequestUserInputAnswer {
     pub selected_option_index: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS, strum_macros::VariantArray)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestUserInputDisposition {
     Answered,
@@ -162,6 +162,10 @@ pub enum RequestUserInputDisposition {
     Skipped,
     Interrupted,
     TransportError,
+}
+
+impl RequestUserInputDisposition {
+    pub const ALL: &'static [Self] = <Self as strum::VariantArray>::VARIANTS;
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]

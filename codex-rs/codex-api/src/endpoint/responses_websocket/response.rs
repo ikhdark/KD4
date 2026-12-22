@@ -10,6 +10,7 @@ use super::silence::SilenceMonitor;
 use crate::error::ApiError;
 use crate::response_event_channel::ResponseEventSender;
 use crate::responses::ResponseEvent;
+use crate::responses_stream::FrameKind;
 use crate::responses_stream::ResponsesEventError;
 use crate::responses_stream::ResponsesEventInterpreter;
 use crate::responses_stream::ResponsesStreamMetadata;
@@ -208,7 +209,7 @@ pub(super) async fn run_websocket_response_stream(
                         // They fence replay, but do not extend the progress deadline.
                         lifecycle_started |= matches!(
                             kind,
-                            Some("response.created" | "response.queued" | "response.in_progress")
+                            Some(FrameKind::Created | FrameKind::Queued | FrameKind::InProgress)
                         );
                         if let Some(silence) = silence.as_mut() {
                             silence.retain_frame_type(kind);

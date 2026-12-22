@@ -197,6 +197,7 @@ impl ClientInitializeError {
 }
 
 /// Helper function to get the next message from the stream
+#[expect(clippy::result_large_err, reason = "Preserve the typed initialization error without boxing the public result")]
 async fn expect_next_message<T>(
     transport: &mut T,
     context: &str,
@@ -230,6 +231,7 @@ enum PreInitPing {
 /// A server ping is answered only with `PreInitPing::Answer`. The discover
 /// wait, including Auto's timeout-bounded probe, leaves it unanswered:
 /// 2026-07-28 has no ping, and a cancelled send could leave a partial frame.
+#[expect(clippy::result_large_err, reason = "Preserve the typed initialization error without boxing the public result")]
 async fn expect_response<T, S>(
     transport: &mut T,
     context: &str,
@@ -846,6 +848,7 @@ impl<S: Service<RoleClient>> ServiceExt<RoleClient> for S {
     }
 }
 
+#[expect(clippy::result_large_err, reason = "Preserve the typed initialization error without boxing the public result")]
 pub async fn serve_client<S, T, E, A>(
     service: S,
     transport: T,
@@ -864,6 +867,7 @@ where
     .await
 }
 
+#[expect(clippy::result_large_err, reason = "Preserve the typed initialization error without boxing the public result")]
 pub async fn serve_client_with_ct<S, T, E, A>(
     service: S,
     transport: T,
@@ -878,6 +882,7 @@ where
         .await
 }
 
+#[expect(clippy::result_large_err, reason = "Preserve the typed initialization error without boxing the public result")]
 pub async fn serve_client_with_lifecycle<S, T, E, A>(
     service: S,
     transport: T,
@@ -891,6 +896,7 @@ where
     serve_client_with_lifecycle_and_ct(service, transport, lifecycle, Default::default()).await
 }
 
+#[expect(clippy::result_large_err, reason = "Preserve the typed initialization error without boxing the public result")]
 pub async fn serve_client_with_lifecycle_and_ct<S, T, E, A>(
     service: S,
     transport: T,
@@ -916,6 +922,7 @@ where
     }
 }
 
+#[expect(clippy::result_large_err, reason = "Preserve the typed initialization error without boxing the public result")]
 async fn serve_client_with_ct_inner<S, T>(
     service: S,
     transport: T,
@@ -1047,6 +1054,7 @@ enum DiscoverOutcome {
     Legacy(Box<ClientInitializeError>),
 }
 
+#[expect(clippy::result_large_err, reason = "Preserve the typed initialization error without boxing the public result")]
 async fn legacy_startup<S, T>(
     service: &S,
     transport: &mut T,
@@ -1124,6 +1132,7 @@ where
     Ok(())
 }
 
+#[expect(clippy::result_large_err, reason = "Preserve the typed initialization error without boxing the public result")]
 async fn discover_startup<S, T>(
     service: &S,
     transport: &mut T,

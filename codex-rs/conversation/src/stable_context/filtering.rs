@@ -10,12 +10,11 @@ use super::mark_trusted_stable_context_item;
 use super::MULTI_AGENT_USAGE_HINT_PRESENT_MARKER;
 use super::MULTI_AGENT_USAGE_HINT_REMOVED_MARKER;
 use super::PERMISSIONS_REMOVED;
-use super::SKILL_CATALOG_REMOVED;
-use super::SKILL_USAGE_REMOVED;
 use super::StableContextKind;
 use super::StableContextSlot;
 use super::SUBAGENTS_REMOVED;
 use super::turn_contribution_removal;
+use codex_protocol::agent_execution_guidance;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::MULTI_AGENT_MODE_OPEN_TAG;
@@ -335,8 +334,6 @@ pub fn retractable_markers(history: &[ResponseItem]) -> Vec<&'static str> {
     let mut slots = [
         (StableContextSlot::DeveloperInstructions, DEVELOPER_INSTRUCTIONS_REMOVED_MARKER, None),
         (StableContextSlot::MultiAgentUsageHint, MULTI_AGENT_USAGE_HINT_REMOVED_MARKER, None),
-        (StableContextSlot::SkillCatalog, SKILL_CATALOG_REMOVED, None),
-        (StableContextSlot::SkillUsage, SKILL_USAGE_REMOVED, None),
     ];
     for item in history.iter().rev() {
         if slots.iter().all(|(_, _, present)| present.is_some()) {
@@ -456,12 +453,8 @@ pub fn configured_developer_instructions_sections(text: Option<&str>) -> Vec<Str
 
 pub fn multi_agent_usage_hint_sections(text: Option<&str>) -> Vec<String> {
     stable_identity_sections(
-        text.map(|text| {
-            format!(
-                "{text}\n\nTool availability does not authorize spawning agents. The delegation policy and applicable task restrictions govern whether delegation is allowed."
-            )
-        })
-        .as_deref(),
+        text.map(agent_execution_guidance::with_authority_notice)
+            .as_deref(),
         MULTI_AGENT_USAGE_HINT_PRESENT_MARKER,
         MULTI_AGENT_USAGE_HINT_REMOVED_MARKER,
     )

@@ -8,14 +8,11 @@ use std::time::Duration;
 use std::time::Instant;
 
 use codex_api::ApiError;
+use codex_api::ProviderPhase;
 use codex_api::ResponsesApiRequest;
 use codex_api::TransportError;
 use codex_api::WebsocketTelemetry;
-use codex_feedback::FeedbackRequestTags;
-use codex_feedback::emit_feedback_request_tags_with_auth_env;
-use codex_login::auth_env_telemetry::AuthEnvTelemetry;
 use codex_otel::SessionTelemetry;
-use codex_response_debug_context::extract_response_debug_context_from_api_error;
 use codex_response_debug_context::telemetry_api_error_message;
 use codex_turn_timing::TurnTimingState;
 use tokio_tungstenite::tungstenite::Error;
@@ -23,8 +20,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::client_common::ResponseAttemptIdentity;
 use super::attempt::ModelAttemptClock;
-use super::auth_recovery::AuthRequestTelemetryContext;
-use super::{ModelClientSession, RESPONSES_ENDPOINT, WebsocketSession, new_sampling_request_id};
+use super::{ModelClientSession, WebsocketSession, new_sampling_request_id};
 
 pub(super) fn session_telemetry_for_request(
     session_telemetry: &SessionTelemetry,
@@ -129,7 +125,7 @@ impl ModelClientSession {
             .map(|(timing, identity)| {
                 Arc::new(move |observation: codex_http_client::TransportIntervalObservation| {
                     if let Some(timing) = timing.upgrade() {
-                        if observation.phase == "websocket_warm_transport_acquire" {
+                        if observation.is_warm_websocket_acquisition() {
                             // Acquiring an established lower transport is not a DNS,
                             // TCP, or TLS interval. The WebSocket upgrade still follows.
                             timing.record_transport_phase(
@@ -168,16 +164,8 @@ impl ModelClientSession {
     /// Builds telemetry for the Responses API WebSocket transport.
     pub(super) fn build_websocket_telemetry(
         session_telemetry: &SessionTelemetry,
-        auth_context: AuthRequestTelemetryContext,
-        auth_env_telemetry: AuthEnvTelemetry,
     ) -> Arc<dyn WebsocketTelemetry> {
-        let telemetry = Arc::new(ApiTelemetry::new(
-            session_telemetry.clone(),
-            auth_context,
-            auth_env_telemetry,
-        ));
-        let websocket_telemetry: Arc<dyn WebsocketTelemetry> = telemetry;
-        websocket_telemetry
+        Arc::new(ApiTelemetry::new(session_telemetry.clone()))
     }
 }
 
@@ -194,25 +182,17 @@ pub(super) struct ApiTelemetry {
     first_response_event: AtomicBool,
     websocket_poll_count: AtomicU64,
     session_telemetry: SessionTelemetry,
-    auth_context: AuthRequestTelemetryContext,
-    auth_env_telemetry: AuthEnvTelemetry,
     pub(super) logical_request_id: String,
 }
 
 impl ApiTelemetry {
-    pub(super) fn new(
-        session_telemetry: SessionTelemetry,
-        auth_context: AuthRequestTelemetryContext,
-        auth_env_telemetry: AuthEnvTelemetry,
-    ) -> Self {
+    pub(super) fn new(session_telemetry: SessionTelemetry) -> Self {
         Self {
             websocket_response: None,
             websocket_response_timing: None,
             first_response_event: AtomicBool::new(false),
             websocket_poll_count: AtomicU64::new(0),
             session_telemetry,
-            auth_context,
-            auth_env_telemetry,
             logical_request_id: new_sampling_request_id(),
         }
     }
@@ -223,12 +203,14 @@ impl WebsocketTelemetry for ApiTelemetry {
         if let Some((_, clock)) = &self.websocket_response {
             // Admitted control frames need not produce a relayed ResponseEvent.
             // Do not treat replayable item observations as fresh ingress.
-            if matches!(observation.phase,
-                "queued" | "in_progress" | "scoped_output_tokens" | "server_timing" | "failed" | "incomplete"
-            ) {
+            let phase = ProviderPhase::from_wire(observation.phase);
+            if matches!(phase, Some(
+                ProviderPhase::Queued | ProviderPhase::InProgress | ProviderPhase::ScopedOutputTokens
+                | ProviderPhase::ServerTiming | ProviderPhase::Failed | ProviderPhase::Incomplete
+            )) {
                 self.on_response_event();
             }
-            clock.record_provider_observation(observation);
+            clock.record_provider_observation(observation, phase);
         }
     }
 
@@ -318,40 +300,10 @@ impl WebsocketTelemetry for ApiTelemetry {
             "websocket request observation"
         );
         let error_message = error.map(telemetry_api_error_message);
-        let status = error.and_then(api_error_http_status);
-        let debug = error
-            .map(extract_response_debug_context_from_api_error)
-            .unwrap_or_default();
         self.session_telemetry.record_websocket_request(
             duration,
             error_message.as_deref(),
             connection_reused,
-        );
-        emit_feedback_request_tags_with_auth_env(
-            &FeedbackRequestTags {
-                endpoint: RESPONSES_ENDPOINT,
-                auth_header_attached: self.auth_context.auth_header_attached,
-                auth_header_name: self.auth_context.auth_header_name,
-                auth_mode: self.auth_context.auth_mode,
-                auth_retry_after_unauthorized: Some(self.auth_context.retry_after_unauthorized),
-                auth_recovery_mode: self.auth_context.recovery_mode,
-                auth_recovery_phase: self.auth_context.recovery_phase,
-                auth_connection_reused: Some(connection_reused),
-                auth_request_id: debug.request_id.as_deref(),
-                auth_cf_ray: debug.cf_ray.as_deref(),
-                auth_error: debug.auth_error.as_deref(),
-                auth_error_code: debug.auth_error_code.as_deref(),
-                auth_recovery_followup_success: self
-                    .auth_context
-                    .retry_after_unauthorized
-                    .then_some(error.is_none()),
-                auth_recovery_followup_status: self
-                    .auth_context
-                    .retry_after_unauthorized
-                    .then_some(status)
-                    .flatten(),
-            },
-            &self.auth_env_telemetry,
         );
     }
 

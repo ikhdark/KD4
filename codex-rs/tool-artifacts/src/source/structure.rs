@@ -9,11 +9,13 @@ use serde::Serialize;
 use super::code_sections;
 use super::code_sections::CodeItem;
 use super::{markdown_sections, toml_sections};
-use super::structural_metrics::{self, Observation};
+use super::structural_metrics::{self, CacheRejection, Limit, Mode, Observation, Operation};
 use crate::ReadToolOutputError;
 use crate::ToolOutputSelector;
 
 mod symbol_lookup;
+
+pub const INVALID_SELECTOR_STATUS: &str = "invalid_selector";
 
 use symbol_lookup::{SymbolRequest, excerpt, lookup_candidates, resolve_item};
 
@@ -76,7 +78,7 @@ fn parsed_source(path: &str, source: &str, sha256: &str, deadline: Instant, metr
         .iter().find(|entry| entry.path == path && entry.sha256 == sha256)
         .map(|entry| entry.items.clone())
     {
-        metrics.mode = Some("cache".into());
+        metrics.mode = Some(Mode::Cache.label().into());
         metrics.cache_hit = Some(true);
         return Some((items, true));
     }
@@ -110,9 +112,9 @@ fn parsed_source(path: &str, source: &str, sha256: &str, deadline: Instant, metr
     let items: std::sync::Arc<[CodeItem]> = items.into();
     // Timeout/failure and recovered syntax must never become a complete hit.
     if !complete {
-        metrics.cache_rejection = Some("recovery".into());
+        metrics.cache_rejection = Some(CacheRejection::Recovery.label().into());
     } else if bytes > PARSED_SOURCE_CACHE_BYTES {
-        metrics.cache_rejection = Some("index_size".into());
+        metrics.cache_rejection = Some(CacheRejection::IndexSize.label().into());
     } else {
         let mut displaced = Vec::new();
         let mut cache = PARSED_SOURCES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -217,7 +219,7 @@ pub fn resolve_batch(
     ));
     let source = needs_items.then(|| std::str::from_utf8(&canonical.bytes).ok()).flatten();
     let mut metrics = if needs_items {
-        structural_metrics::request(path, &canonical.sha256, canonical.bytes.len(), "select")
+        structural_metrics::request(path, &canonical.sha256, canonical.bytes.len(), Operation::Select)
     } else {
         Observation::default()
     };
@@ -244,11 +246,11 @@ pub fn resolve_batch(
         }
     } else if needs_sections && toml_sections::supported(path) {
         if canonical.bytes.len() > toml_sections::MAX_BYTES {
-            metrics.limit = Some("toml_bytes".into());
+            metrics.limit = Some(Limit::TomlBytes.label().into());
         } else if needs_outline || selectors.iter().any(|selector| matches!(selector,
             FileSelector::Exact(ToolOutputSelector::Section { .. })))
         {
-            metrics.mode = Some("toml".into());
+            metrics.mode = Some(Mode::Toml.label().into());
             if let Some(sections) = source.and_then(|source|
                 toml_sections::sections(source, &canonical.sha256, deadline, needs_outline))
             {
@@ -263,7 +265,7 @@ pub fn resolve_batch(
     {
         canonical.sections = sections;
         has_markdown = true;
-        metrics.mode = Some("markdown".into());
+        metrics.mode = Some(Mode::Markdown.label().into());
         sections_ready = true;
         outline_ready = needs_outline;
     }
@@ -311,9 +313,9 @@ pub fn resolve_batch(
         } else {
             let exceeded = |limit: &str| format!("{limit}; use ordinary search or lines.");
             let reason = match metrics.limit.as_deref() {
-                Some("outline_bytes") => exceeded("Structural index exceeded its 8 MiB metadata budget"),
+                Some(limit) if limit == Limit::OutlineBytes.label() => exceeded("Structural index exceeded its 8 MiB metadata budget"),
                 _ if Instant::now() >= deadline => exceeded("Structural selection exceeded its two-second deadline"),
-                _ if metrics.mode.as_deref() == Some("toml") && !has_toml =>
+                _ if metrics.mode.as_deref() == Some(Mode::Toml.label()) && !has_toml =>
                     "TOML table index unavailable; check syntax or use ordinary search or lines.".into(),
                 _ => PARSE_LIMIT_MESSAGE.into(),
             };
@@ -387,7 +389,7 @@ pub fn resolve_batch(
                     selector_excerpt = true;
                 }
                 let mut failure = serde_json::json!({"selector_index":index, "selector":echoed,
-                    "status":"invalid_selector", "complete":false,
+                    "status":INVALID_SELECTOR_STATUS, "complete":false,
                     "message":"Structural lookup failed; use the original selector index to retry.",
                     "source_sha256":canonical.sha256, "candidates":[],
                     "omitted_candidates":candidate_count,
@@ -453,7 +455,7 @@ pub(crate) fn deferred_sections(
     if markdown {
         return markdown_sections::sections(path, source, sha256, deadline, include_outline);
     }
-    let mut metrics = structural_metrics::request(path, sha256, snapshot.len(), "deferred");
+    let mut metrics = structural_metrics::request(path, sha256, snapshot.len(), Operation::Deferred);
     let result = (|| {
         let (items, complete) = parsed_source(path, source, sha256, deadline, &mut metrics)?;
         let mut sections = code_sections::item_sections(&items, complete, deadline)?;

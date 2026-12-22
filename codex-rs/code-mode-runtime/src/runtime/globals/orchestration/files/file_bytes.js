@@ -1,4 +1,5 @@
 function installFileBytes({owned, nativeCall, patchHash, fileOptions}) {
+  const FileWaitStatus = Object.freeze({Matched: "matched"});
   // A live byte-range read has a revision and file size, not a snapshot SHA.
   // Ask past EOF for the empty file: the native selector itself must be nonempty.
   const rawByteLimit = 64 * 1024;
@@ -13,10 +14,10 @@ function installFileBytes({owned, nativeCall, patchHash, fileOptions}) {
     capability("read_file")({ path, encoding: "hex", selectors: [{kind:"bytes", start:0, end}] });
   const coversRawHex = (r, size) => {
     const row = r.results?.[0];
-    return r.read_mode === "byte_ranges" && r.selector_coordinate_space === "source_bytes" &&
+    return r.read_mode === ReadMode.ByteRanges && r.selector_coordinate_space === "source_bytes" &&
       r.complete === true && Number.isSafeInteger(size) && size >= 0 && size <= rawByteLimit &&
-      Number.isSafeInteger(r.file_bytes) && r.file_bytes >= size && r.results?.length === 1 && row?.status === "ok" &&
-      row.complete === true && row.canonical_range?.start === 0 && row.canonical_range?.end === size &&
+      Number.isSafeInteger(r.file_bytes) && r.file_bytes >= size && r.results?.length === 1 && row != null &&
+      selectorComplete(row) && row.canonical_range?.start === 0 && row.canonical_range?.end === size &&
       row.exact_bytes === size && typeof row.data_hex === "string" && row.data_hex.length === size * 2;
   };
   const completeRawHex = (r, size) => r.file_bytes === size && coversRawHex(r, size);
@@ -79,11 +80,11 @@ function installFileBytes({owned, nativeCall, patchHash, fileOptions}) {
       const observed = await Promise.allSettled(names.map(async path => {
         const result = await capability("inspect_files")({operation: "wait",
           arguments: {path, condition: "absent", timeout_ms}});
-        if (result.path !== path || result.status !== "matched")
+        if (result.path !== path || result.status !== FileWaitStatus.Matched)
           throw Object.assign(new Error("absence not established for " + path + ": " + result.status), { evidence: result });
         return result;
       }));
-      const failed = observed.flatMap((r, i) => r.status === "rejected" ? [i] : []);
+      const failed = observed.flatMap((r, i) => r.status === BatchStatus.Rejected ? [i] : []);
       if (failed.length)
         throw Object.assign(new Error("absence not established: " + failed.map(i => names[i]).join(", ")),
           { evidence: observed });

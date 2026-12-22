@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use codex_tool_artifacts::capture::RawOutputArtifactTask;
-use codex_tool_artifacts::{RawOutputArtifact, ToolOutputArtifactId};
+use codex_tool_artifacts::{RawOutputArtifact, RetrievalAvailability, ToolOutputArtifactId};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -381,7 +381,7 @@ impl Writer {
             "output_reference": reference,
             "ordering": "sequence; disk order may differ",
         });
-        if reference["retrieval_availability"] == "available"
+        if reference["retrieval_availability"] == RetrievalAvailability::Available.as_str()
             && reference["retained_bytes"].as_u64() == Some(self.bytes)
         {
             receipt["sha256"] = hex::encode(self.digest.finalize()).into();
@@ -604,22 +604,22 @@ impl SealedArchive {
         }
         let (reason, shared, pending) = match observation {
             Some(Ok((mut progress, shared))) => {
-                let reason = match tokio::time::timeout(
+                let (reason, timed_out) = match tokio::time::timeout(
                     TERMINAL_OBSERVATION,
                     progress.wait_for(|status| matches!(status, WriterProgress::Finished(_))),
                 )
                 .await
                 {
-                    Ok(Ok(_)) => None,
-                    Ok(Err(_)) => Some("archive finalization worker failed"),
-                    Err(_) => Some("archive observation timed out"),
+                    Ok(Ok(_)) => (None, false),
+                    Ok(Err(_)) => (Some("archive finalization worker failed"), false),
+                    Err(_) => (Some("archive observation timed out"), true),
                 };
                 // Finished takes precedence over a pending lookup key even at
                 // the timeout boundary.
                 let progress = progress.borrow();
                 match &*progress {
                     WriterProgress::Finished(receipt) => return Some(receipt.clone()),
-                    WriterProgress::Pending(id) if reason == Some("archive observation timed out") => {
+                    WriterProgress::Pending(id) if timed_out => {
                         (reason, Some(shared), Some(*id))
                     }
                     _ => (reason, Some(shared), None),
@@ -648,7 +648,7 @@ impl SealedArchive {
             receipt["pending_retrieval"] = json!({
                 "artifact_id": id.to_string(),
                 "owner_thread_id": owner_thread_id,
-                "availability": "pending",
+                "availability": RetrievalAvailability::Pending.as_str(),
             });
         }
         Some(receipt)

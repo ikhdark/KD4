@@ -23,7 +23,6 @@ use crate::types::Notice;
 use crate::types::OtelConfigToml;
 use crate::types::PluginConfig;
 use crate::types::ShellEnvironmentPolicyToml;
-use crate::types::SkillsConfig;
 use crate::types::ToolSuggestConfig;
 use crate::types::Tui;
 use crate::types::UriBasedFileOpener;
@@ -156,7 +155,9 @@ pub struct ConfigToml {
 
     /// Optional override of model selection.
     pub model: Option<String>,
-    /// Review model override used by the `/review` feature.
+    // Accept existing configurations without advertising the retired option.
+    #[serde(skip_serializing)]
+    #[schemars(skip)]
     pub review_model: Option<String>,
 
     /// Controls whether the model's auto-compaction limit applies to the full
@@ -308,8 +309,10 @@ pub struct ConfigToml {
     /// Agent-related settings (thread limits, etc.).
     pub agents: Option<AgentsToml>,
 
-    /// User-level skill configuration selected by skill name or local SKILL.md path.
-    pub skills: Option<SkillsConfig>,
+    // Ignore legacy entries without advertising them in the configuration schema.
+    #[serde(skip_serializing)]
+    #[schemars(skip)]
+    pub skills: Option<toml::Value>,
 
     /// Lifecycle hooks configured inline in TOML plus user-level overrides.
     pub hooks: Option<HooksToml>,
@@ -346,8 +349,9 @@ pub struct ConfigToml {
     /// metrics exporters are controlled separately.
     pub analytics: Option<AnalyticsConfigToml>,
 
-    /// Feedback collection settings. Set `enabled = false` under `[feedback]` to
-    /// disable feedback collection (enabled by default).
+    // Accept legacy [feedback] settings without enabling collection or advertising them.
+    #[serde(skip_serializing)]
+    #[schemars(skip)]
     pub feedback: Option<FeedbackConfigToml>,
 
     /// Settings for app-specific controls.

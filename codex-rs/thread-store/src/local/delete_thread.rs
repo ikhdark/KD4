@@ -1,7 +1,7 @@
 //! Local hard-delete support for persisted threads.
 //!
 //! Local rollout removal can be staged so callers that also own SQLite state have one logical
-//! commit point. Staged files are restored on drop until the caller commits the deletion.
+//! commit point. An interrupted database decision leaves its stage for tombstone recovery.
 
 mod recovery;
 mod staging;
@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
+use codex_rollout::DeleteStageKind;
 use codex_rollout::SESSIONS_SUBDIR;
 use codex_rollout::remove_threads_name_entries;
 
@@ -150,16 +151,6 @@ fn retire_auxiliary_storage(home: &Path, id: codex_protocol::ThreadId) -> std::i
 }
 
 const AUXILIARY_RETIREMENT_PENDING: &str = ".auxiliary-retirement.pending";
-const SQLITE_BACKED_STAGING: &str = "sqlite-backed";
-const SQLITE_LESS_STAGING: &str = "sqlite-less";
-const COMMITTED_STAGING: &str = "committed";
-const STAGING_KINDS: [&str; 5] = [
-    "indexed",
-    "unindexed",
-    SQLITE_BACKED_STAGING,
-    SQLITE_LESS_STAGING,
-    COMMITTED_STAGING,
-];
 
 async fn require_sqlite_absent(store: &LocalThreadStore) -> ThreadStoreResult<()> {
     let path = codex_state::state_db_path(&store.config.sqlite_home);
@@ -207,6 +198,13 @@ pub struct StagedThreadDelete<'a> {
     files: StagingCustody,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteDecision {
+    Restore,
+    AwaitDatabase,
+    Committed,
+}
+
 // This guard owns every filesystem mutation, including while a blocking worker
 // runs after its async caller is cancelled.
 #[derive(Debug)]
@@ -214,7 +212,7 @@ struct StagedRolloutFiles {
     staged_files: Vec<StagedRolloutFile>,
     staging_dir: Option<tempfile::TempDir>,
     owner_lock: Option<std::fs::File>,
-    committed: bool,
+    decision: DeleteDecision,
     // Retained through rollback/commit, including detached filesystem work.
     _writer_leases: Vec<std::sync::Arc<std::fs::File>>,
     _publication_orders: Vec<Arc<tokio::sync::OwnedMutexGuard<()>>>,
@@ -254,6 +252,23 @@ impl StagedThreadDelete<'_> {
         self.found_thread_ids.contains(&thread_id)
     }
 
+    /// Check actual aliases under the held move and writer fences. A stale
+    /// archive row must never authorize deletion of an active rollout.
+    pub async fn verify_archived_only(&self) -> ThreadStoreResult<()> {
+        let archive = tokio::fs::canonicalize(&self.store.config.codex_home)
+            .await
+            .map_err(delete_recovery_error)?
+            .join(ARCHIVED_SESSIONS_SUBDIR);
+        let files = self.files.files.as_ref()
+            .ok_or_else(|| delete_recovery_error("missing staged deletion custody"))?;
+        if files.staged_files.iter().any(|file| file.original_path.parent() != Some(archive.as_path())) {
+            return Err(ThreadStoreError::InvalidRequest {
+                message: "thread subtree contains an active rollout".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Wait for restoration before reporting an explicit pre-commit failure.
     pub async fn rollback(mut self) {
         if let Some(worker) = self.files.release()
@@ -263,18 +278,30 @@ impl StagedThreadDelete<'_> {
         }
     }
 
-    fn record_database_commit(&mut self) {
+    /// A cancelled SQLite future may already have committed on its worker.
+    /// Only an observed failure permits immediate restoration in that window.
+    pub async fn database_decision<T, E>(
+        &mut self,
+        operation: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
         if let Some(files) = &mut self.files.files {
-            files.record_commit();
+            files.decision = DeleteDecision::AwaitDatabase;
         }
+        let result = operation.await;
+        if let Some(files) = &mut self.files.files {
+            match &result {
+                Ok(_) => files.record_commit(),
+                Err(_) => files.decision = DeleteDecision::Restore,
+            }
+        }
+        result
     }
 
     /// Finish an authoritative database deletion, or establish the batch's
     /// filesystem commit before retiring any auxiliary storage.
     pub async fn commit(mut self, database_committed: bool) -> ThreadStoreResult<()> {
-        if database_committed {
-            // Even a queued worker must not restore after a database commit.
-            self.record_database_commit();
+        if database_committed && let Some(files) = &mut self.files.files {
+            files.record_commit();
         }
         let home = self.store.config.codex_home.clone();
         let ids = self.thread_ids.clone();
@@ -292,8 +319,8 @@ impl StagedThreadDelete<'_> {
                 // witness for the whole batch. On failure, drop restores the
                 // still-uncommitted files before the worker returns.
                 std::fs::rename(
-                    directory.join(SQLITE_LESS_STAGING),
-                    directory.join(COMMITTED_STAGING),
+                    directory.join(DeleteStageKind::SqliteLess.directory_name()),
+                    directory.join(DeleteStageKind::Committed.directory_name()),
                 )
                 .map_err(delete_recovery_error)?;
                 files.record_commit();
@@ -303,8 +330,8 @@ impl StagedThreadDelete<'_> {
                 let result = mark_storage_retired(&home, id)
                     .and_then(|()| retire_auxiliary_storage(&home, id)).and_then(|()| {
                     if let Some(directory) = &staging {
-                        for kind in STAGING_KINDS {
-                            let pending = directory.join(kind).join(id.to_string()).join(AUXILIARY_RETIREMENT_PENDING);
+                        for kind in DeleteStageKind::ALL {
+                            let pending = directory.join(kind.directory_name()).join(id.to_string()).join(AUXILIARY_RETIREMENT_PENDING);
                             match std::fs::remove_file(pending) {
                                 Ok(()) => {}
                                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -370,7 +397,7 @@ impl StagedThreadDelete<'_> {
 
 impl StagedRolloutFiles {
     fn record_commit(&mut self) {
-        self.committed = true;
+        self.decision = DeleteDecision::Committed;
         self.retirement_pending = true;
         // Only the commit witness or a possible rollback needs to exclude
         // moves. .owner and the thread-specific guards still own cleanup.
@@ -410,15 +437,25 @@ fn restore_staged_rollout(stage: &Path, original: &Path) -> std::io::Result<()> 
 
 impl Drop for StagedRolloutFiles {
     fn drop(&mut self) {
-        let restored = self.committed || self.restore();
-        if self.committed && let Some(directory) = self.staging_dir.as_ref() {
+        let restored = match self.decision {
+            DeleteDecision::Restore => self.restore(),
+            DeleteDecision::AwaitDatabase => {
+                if let Some(directory) = self.staging_dir.take() {
+                    let retained = directory.keep();
+                    tracing::warn!(path = %retained.display(), "database deletion outcome pending recovery");
+                }
+                false
+            }
+            DeleteDecision::Committed => true,
+        };
+        if self.decision == DeleteDecision::Committed && let Some(directory) = self.staging_dir.as_ref() {
             // Keep .owner locked until the committed artifacts are gone or
             // durably left for a later owner. Only the empty shell can race a
             // recovery pass after we release .owner on Windows.
             if !self.retirement_pending {
-                for kind in [SQLITE_BACKED_STAGING, COMMITTED_STAGING] {
+                for kind in [DeleteStageKind::SqliteBacked, DeleteStageKind::Committed] {
                     if let Err(err) = remove_finished_stage_path(std::fs::remove_dir_all(
-                        directory.path().join(kind),
+                        directory.path().join(kind.directory_name()),
                     )) {
                         self.retirement_pending = true;
                         tracing::warn!(%err, "committed rollout stage cleanup deferred");
@@ -439,7 +476,7 @@ impl Drop for StagedRolloutFiles {
         self._rollout_locks.clear();
         self._moves.take();
         for pause in self.recorder_pauses.drain(..) {
-            if self.committed {
+            if self.decision == DeleteDecision::Committed {
                 pause.commit();
             } else if !restored {
                 pause.restore_failed();
@@ -549,12 +586,12 @@ pub(super) async fn delete_thread(
 }
 
 async fn commit_thread_delete(
-    staged: StagedThreadDelete<'_>,
+    mut staged: StagedThreadDelete<'_>,
     thread_id: codex_protocol::ThreadId,
 ) -> ThreadStoreResult<()> {
     // Recovery already ran before staging acquired rollout-moves.lock.
     if let Some(state_db) = staged.store.state_db.as_ref()
-        && let Err(err) = state_db.delete_thread(thread_id).await
+        && let Err(err) = staged.database_decision(state_db.delete_thread(thread_id)).await
     {
         staged.rollback().await;
         return Err(ThreadStoreError::Internal {
@@ -618,18 +655,9 @@ fn preflight_rollout_file(
     thread_id: codex_protocol::ThreadId,
 ) -> ThreadStoreResult<()> {
     let plain_path = codex_rollout::plain_rollout_path(rollout_path);
-    for path in [plain_path.clone(), plain_path.with_extension("jsonl.zst")] {
-        if !path
-            .try_exists()
-            .map_err(|err| ThreadStoreError::Internal {
-                message: format!(
-                    "failed to inspect rollout file `{}` before deletion: {err}",
-                    path.display()
-                ),
-            })?
-        {
-            continue;
-        }
+    for path in codex_rollout::rollout_files_for_deletion(&plain_path)
+        .map_err(delete_recovery_error)?
+    {
         let checked_path = checked_rollout_path(codex_home, path.as_path(), thread_id)?;
         if checked_path
             .try_exists()

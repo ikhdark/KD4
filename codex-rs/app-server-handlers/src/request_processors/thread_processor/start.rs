@@ -310,25 +310,6 @@ impl ThreadRequestProcessor {
         config_manager
             .validate_policy_generation(policy_generation)
             .map_config_load_error()?;
-        // Cover the thread's skill roots before Session::new loads skills. Edits
-        // made before a watcher covers a root are unobservable, so a snapshot taken
-        // earlier cannot be certified and the listener's own registration would
-        // discard it, rescanning on the first turn. Holding this lease across session
-        // creation makes the listener's registration find the roots already covered.
-        // It drops when this attempt returns, after the listener holds its own. A
-        // failure here is reported again by that registration.
-        let _skills_watch_lease = listener_task_context
-            .skills_watcher
-            .register_thread_config(
-                &config,
-                listener_task_context.thread_manager.as_ref(),
-            )
-            .await
-            .unwrap_or_else(|err| {
-                tracing::debug!(target: "codex_app_server_handlers::request_processors::thread_processor", "skills watcher pre-registration failed: {err}");
-                Default::default()
-            });
-        phases.mark("skills_watch");
         // Match project deletion's publication owner. Validate again under it,
         // since config loading may have overlapped deletion after initial validation.
         let project_permit = if let Some(id) = project_id.as_ref() {

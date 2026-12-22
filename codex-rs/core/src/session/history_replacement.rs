@@ -1,21 +1,50 @@
 use super::*;
+use crate::rollout::truncation::rollback_target_turn_id;
 use codex_protocol::protocol::CompactedItem;
+use codex_protocol::protocol::ThreadRolledBackEvent;
 
 impl Session {
     pub(crate) async fn commit_rollback_history(
         self: &Arc<Self>,
         turn_context: &Arc<TurnContext>,
-        replay_items: Vec<RolloutItem>,
-        rollback_msg: EventMsg,
+        rollback: ThreadRolledBackEvent,
+        expected_turn_id: Option<&str>,
         task_start_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> std::io::Result<()> {
+        // Fence retained input and mail commits as well as new turn starts.
+        // Validate the exact prefix that will be replayed, before appending anything.
+        let commit_permit = Arc::clone(&self.durable_history_commit_gate)
+            .acquire_owned()
+            .await
+            .map_err(|_| std::io::Error::other("durable history commit gate is closed"))?;
+        let live_thread = self.live_thread();
+        live_thread.flush().await.map_err(|err| {
+            std::io::Error::other(format!("failed to flush thread persistence for rollback replay: {err}"))
+        })?;
+        let mut replay_items = live_thread
+            .load_history(/*include_archived*/ false)
+            .await
+            .map_err(|err| {
+                std::io::Error::other(format!("failed to load thread history for rollback replay: {err}"))
+            })?
+            .items;
+        if let Some(expected) = expected_turn_id
+            && (expected.is_empty()
+                || rollback_target_turn_id(&replay_items, rollback.num_turns) != Some(expected))
+        {
+            return Err(std::io::Error::other(
+                "Cannot confirm expectedTurnId at the rollback boundary. Refresh the thread before retrying.",
+            ));
+        }
+        let rollback_msg = EventMsg::ThreadRolledBack(rollback);
+        replay_items.push(RolloutItem::EventMsg(rollback_msg.clone()));
+
         let session = Arc::clone(self);
         let turn_context = Arc::clone(turn_context);
         let in_flight = DurableHistoryCommitInFlight::begin(&session);
         tokio::spawn(async move {
             let _in_flight = in_flight;
-            let _commit_permit = session.durable_history_commit_gate.acquire().await
-                .map_err(|_| std::io::Error::other("durable history commit gate is closed"))?;
+            let _commit_permit = commit_permit;
             let persistence = async {
                 session.persist_rollout_items_ordered(&[RolloutItem::EventMsg(rollback_msg)]).await?;
                 session.live_thread().flush_durable().await.map_err(std::io::Error::other)?;
@@ -203,6 +232,7 @@ impl Session {
                 })?;
             {
                 let mut state = session.state.lock().await;
+                super::rollout_persistence::checkpoint_coverage::install(&session, &items, false);
                 state.replace_history(items, None);
                 state.restore_auto_compact_window(window_number, window_ids);
                 if let (Some(turn_context_item), Some(snapshot)) =

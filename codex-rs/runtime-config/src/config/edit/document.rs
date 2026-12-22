@@ -1,34 +1,19 @@
-use anyhow::Context;
 use codex_config::new_implicit_table;
 use codex_config::types::ToolSuggestDisabledTool;
 use codex_protocol::config_types::ServiceTier;
-use codex_utils_absolute_path::AbsolutePathBuf;
-use std::collections::HashMap;
 use std::collections::HashSet;
-use std::path::Path;
-use std::path::PathBuf;
-use toml_edit::ArrayOfTables;
 use toml_edit::DocumentMut;
 use toml_edit::Item as TomlItem;
 use toml_edit::Table as TomlTable;
 use toml_edit::value;
 
 use super::ConfigEdit;
-use super::config_base_dir;
 use super::toml_values;
 
 const NOTICE_TABLE_KEY: &str = "notice";
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum SkillConfigSelector {
-    Name(String),
-    Path(PathBuf),
-}
-
-pub(super) struct ConfigDocument<'a> {
+pub(super) struct ConfigDocument {
     pub(super) doc: DocumentMut,
-    skill_paths: SkillConfigPaths<'a>,
-    skill_index: Option<HashMap<SkillConfigSelector, Vec<usize>>>,
     disabled_tool_index: Option<HashSet<ToolSuggestDisabledTool>>,
 }
 
@@ -38,28 +23,16 @@ enum TraversalMode {
     Existing,
 }
 
-impl<'a> ConfigDocument<'a> {
-    pub(super) fn new(doc: DocumentMut, config_path: &'a Path) -> Self {
+impl ConfigDocument {
+    pub(super) fn new(doc: DocumentMut) -> Self {
         Self {
             doc,
-            skill_index: None,
             disabled_tool_index: None,
-            skill_paths: SkillConfigPaths {
-                config_path,
-                base_dir: None,
-                normalized: HashMap::new(),
-            },
         }
     }
 
     pub(super) fn apply(&mut self, edit: &ConfigEdit) -> anyhow::Result<bool> {
-        if !matches!(
-            edit,
-            ConfigEdit::AddToolSuggestDisabledTool(_)
-                | ConfigEdit::SetSkillConfig { .. }
-                | ConfigEdit::SetSkillConfigByName { .. }
-        ) {
-            self.skill_index = None;
+        if !matches!(edit, ConfigEdit::AddToolSuggestDisabledTool(_)) {
             self.disabled_tool_index = None;
         }
         match edit {
@@ -107,12 +80,6 @@ impl<'a> ConfigDocument<'a> {
             }
             ConfigEdit::AddToolSuggestDisabledTool(disabled_tool) => {
                 Ok(self.add_tool_suggest_disabled_tool(disabled_tool))
-            }
-            ConfigEdit::SetSkillConfig { path, enabled } => {
-                self.set_skill_config(SkillConfigSelector::Path(path.clone()), *enabled)
-            }
-            ConfigEdit::SetSkillConfigByName { name, enabled } => {
-                self.set_skill_config(SkillConfigSelector::Name(name.clone()), *enabled)
             }
             ConfigEdit::SetFeatureEnabled { key, enabled } => {
                 let segments = ["features".to_string(), key.clone()];
@@ -228,109 +195,6 @@ impl<'a> ConfigDocument<'a> {
         true
     }
 
-    fn set_skill_config(
-        &mut self,
-        selector: SkillConfigSelector,
-        enabled: bool,
-    ) -> anyhow::Result<bool> {
-        let selector = match selector {
-            SkillConfigSelector::Name(name) => SkillConfigSelector::Name(name.trim().to_string()),
-            SkillConfigSelector::Path(path) => {
-                SkillConfigSelector::Path(self.skill_paths.normalize(&path)?.to_path_buf())
-            }
-        };
-        if matches!(&selector, SkillConfigSelector::Name(name) if name.is_empty()) {
-            return Ok(false);
-        }
-        let mut mutated = false;
-
-        {
-            let root = self.doc.as_table_mut();
-            let skills_item = match root.get_mut("skills") {
-                Some(item) => item,
-                None => {
-                    root.insert("skills", TomlItem::Table(new_implicit_table()));
-                    let Some(item) = root.get_mut("skills") else {
-                        return Ok(false);
-                    };
-                    item
-                }
-            };
-
-            if toml_values::ensure_table_for_write(skills_item).is_none() {
-                *skills_item = TomlItem::Table(new_implicit_table());
-            }
-            let Some(skills_table) = skills_item.as_table_mut() else {
-                return Ok(false);
-            };
-
-            let config_item = match skills_table.get_mut("config") {
-                Some(item) => item,
-                None => {
-                    skills_table.insert("config", TomlItem::ArrayOfTables(ArrayOfTables::new()));
-                    let Some(item) = skills_table.get_mut("config") else {
-                        return Ok(false);
-                    };
-                    item
-                }
-            };
-
-            if !matches!(config_item, TomlItem::ArrayOfTables(_)) {
-                // TOML also permits arrays of inline tables. Normalize that
-                // representation without discarding unrelated skill entries.
-                let Some(array) = config_item.as_array() else {
-                    return Ok(false);
-                };
-                let mut tables = ArrayOfTables::new();
-                for entry in array.iter() {
-                    let Some(table) = entry.as_inline_table() else {
-                        return Ok(false);
-                    };
-                    tables.push(table.clone().into_table());
-                }
-                *config_item = TomlItem::ArrayOfTables(tables);
-            }
-
-            let TomlItem::ArrayOfTables(overrides) = config_item else {
-                return Ok(false);
-            };
-
-            let index = if let Some(index) = &mut self.skill_index {
-                index
-            } else {
-                let mut index: HashMap<SkillConfigSelector, Vec<usize>> = HashMap::new();
-                for (position, table) in overrides.iter().enumerate() {
-                    if let Some(selector) = read_skill_config_selector(table, &mut self.skill_paths)? {
-                        index.entry(selector).or_default().push(position);
-                    }
-                }
-                self.skill_index.insert(index)
-            };
-            let existing_indices = index.entry(selector.clone()).or_default();
-
-            if existing_indices.is_empty() {
-                let mut entry = TomlTable::new();
-                entry.set_implicit(false);
-                write_skill_config_selector(&mut entry, &selector)?;
-                entry["enabled"] = value(enabled);
-                existing_indices.push(overrides.len());
-                overrides.push(entry);
-                mutated = true;
-            } else {
-                for &mut position in existing_indices {
-                    if let Some(table) = overrides.get_mut(position)
-                        && table.get("enabled").and_then(TomlItem::as_bool) != Some(enabled)
-                    {
-                        table["enabled"] = value(enabled);
-                        mutated = true;
-                    }
-                }
-            }
-        }
-
-        Ok(mutated)
-    }
-
     fn insert(&mut self, segments: &[String], value: TomlItem) -> bool {
         let Some((last, parents)) = segments.split_last() else {
             return false;
@@ -413,72 +277,4 @@ impl<'a> ConfigDocument<'a> {
             _ => {}
         }
     }
-}
-
-// A write batch may edit several skills. Cache filesystem normalization by
-// spelling for the lifetime of this locked edit, never across writes.
-struct SkillConfigPaths<'a> {
-    config_path: &'a Path,
-    base_dir: Option<AbsolutePathBuf>,
-    normalized: HashMap<PathBuf, PathBuf>,
-}
-
-impl SkillConfigPaths<'_> {
-    fn normalize(&mut self, path: &Path) -> anyhow::Result<&Path> {
-        if !self.normalized.contains_key(path) {
-            // Use the path by which the loader sees the config, not the writer's
-            // symlink-resolved target. This also handles missing skill files.
-            let base_dir = match &self.base_dir {
-                Some(base_dir) => base_dir,
-                None => self.base_dir.insert(config_base_dir(self.config_path)?),
-            };
-            let resolved = AbsolutePathBuf::resolve_path_against_base(path, base_dir);
-            let normalized =
-                dunce::canonicalize(resolved.as_path()).unwrap_or_else(|_| resolved.into_path_buf());
-            self.normalized.insert(path.to_path_buf(), normalized);
-        }
-        Ok(&self.normalized[path])
-    }
-}
-
-fn read_skill_config_selector(
-    table: &TomlTable,
-    paths: &mut SkillConfigPaths<'_>,
-) -> anyhow::Result<Option<SkillConfigSelector>> {
-    let path = table.get("path").and_then(TomlItem::as_str);
-    let name = table
-        .get("name")
-        .and_then(TomlItem::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty());
-
-    match (path, name) {
-        (Some(path), None) => Ok(Some(SkillConfigSelector::Path(
-            paths.normalize(Path::new(path))?.to_owned(),
-        ))),
-        (None, Some(name)) => Ok(Some(SkillConfigSelector::Name(name.to_owned()))),
-        _ => Ok(None),
-    }
-}
-
-fn write_skill_config_selector(table: &mut TomlTable, selector: &SkillConfigSelector) -> anyhow::Result<()> {
-    match selector {
-        SkillConfigSelector::Name(name) => {
-            table.remove("path");
-            table["name"] = value(name.clone());
-        }
-        SkillConfigSelector::Path(path) => {
-            table.remove("name");
-            // Keep existing relative selectors portable with the config file.
-            if !table
-                .get("path")
-                .and_then(TomlItem::as_str)
-                .is_some_and(|stored| Path::new(stored).is_relative())
-            {
-                let path = path.to_str().context("skill path cannot be represented in TOML")?;
-                table["path"] = value(path);
-            }
-        }
-    }
-    Ok(())
 }

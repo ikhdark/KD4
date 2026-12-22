@@ -58,4 +58,4 @@ excludeTurns?: boolean,
  * Set `excludeTurns: true` to avoid also populating the full `thread.turns` list;
  * requesting a page does not implicitly exclude that list.
  */
-initialTurnsPage?: ThreadResumeInitialTurnsPageParams | null} & { history?: Array<Exclude<ResponseItem, { type: "other" }>> | null };
+initialTurnsPage?: ThreadResumeInitialTurnsPageParams | null} & { history?: Array<Exclude<ResponseItem, { type: "other" }>> | null } & { sandbox?: "danger-full-access" | null, sandboxPolicy?: {"type":"dangerFullAccess"} | null, approvalsReviewer?: "user" | null };

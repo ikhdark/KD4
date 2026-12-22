@@ -260,7 +260,8 @@ impl Builder {
             all: first(&["ALL_PROXY", "all_proxy"]),
             https: first(&["HTTPS_PROXY", "https_proxy"]),
             no: first(&["NO_PROXY", "no_proxy"]),
-            ..Self::default()
+            #[cfg(all(feature = "client-proxy-system", windows))]
+            system: Default::default(),
         }
     }
 
@@ -478,7 +479,8 @@ impl NoProxy {
             all,
             ips: IpMatcher(ips),
             domains: DomainMatcher(domains),
-            ..NoProxy::default()
+            #[cfg(all(feature = "client-proxy-system", windows))]
+            windows: Default::default(),
         }
     }
 
@@ -543,12 +545,12 @@ impl DomainMatcher {
         for d in &self.0 {
             if d.eq_ignore_ascii_case(domain)
                 || d.strip_prefix('.')
-                    .map_or(false, |s| s.eq_ignore_ascii_case(domain))
+                    .is_some_and(|s| s.eq_ignore_ascii_case(domain))
             {
                 return true;
             } else if domain
                 .get(domain_len.saturating_sub(d.len())..)
-                .map_or(false, |s| s.eq_ignore_ascii_case(d))
+                .is_some_and(|s| s.eq_ignore_ascii_case(d))
             {
                 if d.starts_with('.') {
                     // If the first character of d is a dot, that means the first character of domain

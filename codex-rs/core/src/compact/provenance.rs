@@ -21,7 +21,7 @@ fn is_summary(item: &ResponseItem) -> bool {
     matches!(item, ResponseItem::Compaction { .. })
 }
 
-fn provenance(item: &ResponseItem) -> Option<CompactionProvenance> {
+pub(crate) fn provenance(item: &ResponseItem) -> Option<CompactionProvenance> {
     if !crate::stable_context::is_trusted_stable_context_item(item) {
         return None;
     }

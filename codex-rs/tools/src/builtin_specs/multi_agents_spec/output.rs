@@ -1,3 +1,9 @@
+use super::AgentAcceptance;
+use super::ChildCompletionReason;
+use super::CompletedAgentStatus;
+use super::CompletionMode;
+use codex_protocol::protocol::AgentStatus;
+use codex_protocol::protocol::TurnExecutionStopCause;
 use serde_json::Value;
 use serde_json::json;
 
@@ -6,7 +12,10 @@ fn agent_status_output_schema() -> Value {
         "oneOf": [
             {
                 "type": "string",
-                "enum": ["pending_init", "running", "interrupted", "shutdown", "not_found"]
+                "enum": [
+                    AgentStatus::PendingInit, AgentStatus::Running, AgentStatus::Interrupted,
+                    AgentStatus::Shutdown, AgentStatus::NotFound
+                ]
             },
             {
                 "type": "object",
@@ -52,7 +61,7 @@ fn agent_status_output_schema() -> Value {
                         "type": "object",
                         "properties": {
                             "last_agent_message": {"type": ["string", "null"]},
-                            "stop_cause": {"type": "string", "enum": ["subagent_context_budget"]}
+                            "stop_cause": {"type": "string", "enum": [TurnExecutionStopCause::SubagentContextBudget]}
                         },
                         "required": ["last_agent_message", "stop_cause"],
                         "additionalProperties": false
@@ -95,6 +104,15 @@ pub(super) fn spawn_agent_output_schema_v2(hide_agent_metadata: bool) -> Value {
             "attempt_id": {"type": "string", "description": "Exact initial attempt of the spawned assignment."},
             "integration_plan": integration_plan,
             "coverage_id": {"type": "string", "description": "Parent-owned plan inventory ID for the dispatch; worker admission does not resolve it."},
+            "coverage": {
+                "type": "object",
+                "properties": {
+                    "kind": {"const": "delegation_inventory"},
+                    "settlement": {"type": "string"}
+                },
+                "required": ["kind", "settlement"],
+                "additionalProperties": false
+            },
             "effective_capabilities": {"type": "object", "description": "Launch-time backend/model/workspace and inherited restriction snapshot; configuration_revision binds its identity. Advisory only, never a permission grant."},
             "overlap_warnings": {
                 "type": "array",
@@ -149,7 +167,9 @@ pub(super) fn list_agents_output_schema() -> Value {
                             "description": "Last known lifecycle status, not task acceptance. Status-only mode and the inline report budget can replace completed bodies with distinct status strings; use completed_report_recovery for exact full recovery.",
                             "oneOf": [
                                 agent_status_output_schema(),
-                                { "type": "string", "enum": ["completed", "completed_with_surface"] }
+                                { "type": "string", "enum": [
+                                    CompletedAgentStatus::Completed, CompletedAgentStatus::CompletedWithSurface
+                                ] }
                             ]
                         },
                         "last_task_message": {
@@ -338,8 +358,12 @@ pub(super) fn wait_output_schema_v2() -> Value {
                 "type": "object",
                 "description": "Selected-child result: reason completed/cancelled/timed_out, mode any/ready/all, terminal outcomes with optional whole receipt and exact attempt recovery, pending bindings (or unresolved_targets during setup), acceptance:not_evaluated. Completed is lifecycle only.",
                 "properties": {
-                    "reason": {"enum": ["completed", "cancelled", "timed_out"]},
-                    "mode": {"enum": ["any", "ready", "all"]},
+                    "reason": {"enum": [
+                        ChildCompletionReason::Completed,
+                        ChildCompletionReason::Cancelled,
+                        ChildCompletionReason::TimedOut
+                    ]},
+                    "mode": {"enum": CompletionMode::ALL},
                     "outcomes": {
                         "type": "array",
                         "items": {
@@ -399,7 +423,7 @@ pub(super) fn wait_output_schema_v2() -> Value {
                     },
                     "pending": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
                     "unresolved_targets": {"type": "array", "items": {"type": "string"}},
-                    "acceptance": {"const": "not_evaluated"}
+                    "acceptance": {"const": AgentAcceptance::NotEvaluated}
                 },
                 "oneOf": [
                     {
@@ -410,7 +434,7 @@ pub(super) fn wait_output_schema_v2() -> Value {
                     {
                         "type": "object",
                         "properties": {
-                            "reason": {"enum": ["cancelled", "timed_out"]},
+                            "reason": {"enum": [ChildCompletionReason::Cancelled, ChildCompletionReason::TimedOut]},
                             "outcomes": {"type": "array", "maxItems": 0},
                             "pending": {"type": "null"}
                         },

@@ -70,17 +70,7 @@ impl JsonToolOutput {
     }
 
     pub fn new(value: JsonValue) -> Self {
-        Self {
-            value,
-            model_value: None,
-            canonical_artifact_required: false,
-            sampling_signal: None,
-            success: Some(true),
-            outcome: None,
-            skip_disposition: None,
-            serialized: Arc::new(OnceLock::new()),
-            code_mode_failure_as_data: false,
-        }
+        Self::with_success(value, Some(true))
     }
 
     pub fn with_success(value: JsonValue, success: Option<bool>) -> Self {
@@ -99,15 +89,8 @@ impl JsonToolOutput {
 
     pub fn skipped(value: JsonValue) -> Self {
         Self {
-            value,
-            model_value: None,
-            canonical_artifact_required: false,
-            sampling_signal: None,
-            success: Some(false),
             outcome: Some(ToolOutputOutcome::Skipped),
-            skip_disposition: None,
-            serialized: Arc::new(OnceLock::new()),
-            code_mode_failure_as_data: false,
+            ..Self::with_success(value, Some(false))
         }
     }
 
@@ -116,15 +99,8 @@ impl JsonToolOutput {
         disposition: ToolOutputSkipDisposition,
     ) -> Self {
         Self {
-            value,
-            model_value: None,
-            canonical_artifact_required: false,
-            sampling_signal: None,
-            success: Some(false),
-            outcome: Some(ToolOutputOutcome::Skipped),
             skip_disposition: Some(disposition),
-            serialized: Arc::new(OnceLock::new()),
-            code_mode_failure_as_data: false,
+            ..Self::skipped(value)
         }
     }
 
@@ -162,21 +138,22 @@ impl JsonToolOutput {
 
 impl ToolOutputProjectionMetadata {
     pub fn from_json(value: &JsonValue, success: bool, requested_limit: Option<usize>) -> Self {
-        Self::from_json_with_serialized(value, success, requested_limit, Arc::from(value.to_string()))
+        Self::from_json_with_serialized(
+            value,
+            ToolOutputOutcome::from_success(success),
+            requested_limit,
+            Arc::from(value.to_string()),
+        )
     }
 
     fn from_json_with_serialized(
         value: &JsonValue,
-        success: bool,
+        outcome: ToolOutputOutcome,
         requested_limit: Option<usize>,
         serialized: Arc<str>,
     ) -> Self {
         Self {
-            outcome: if success {
-                ToolOutputOutcome::Success
-            } else {
-                ToolOutputOutcome::Failure
-            },
+            outcome,
             diagnostic_class: ToolOutputDiagnosticClass::Normal,
             fragments: Vec::new(),
             spillable_text: vec![serialized],
@@ -228,13 +205,8 @@ impl ToolOutput for JsonToolOutput {
     }
 
     fn outcome_for_logging(&self) -> ToolOutputOutcome {
-        self.outcome.unwrap_or_else(|| {
-            if self.success.unwrap_or(true) {
-                ToolOutputOutcome::Success
-            } else {
-                ToolOutputOutcome::Failure
-            }
-        })
+        self.outcome
+            .unwrap_or_else(|| ToolOutputOutcome::from_success(self.success_for_logging()))
     }
 
     fn outcome_context(&self) -> ToolOutputOutcomeContext {
@@ -272,14 +244,12 @@ impl ToolOutput for JsonToolOutput {
     }
 
     fn projection_metadata(&self) -> Option<ToolOutputProjectionMetadata> {
-        let mut metadata = ToolOutputProjectionMetadata::from_json_with_serialized(
+        Some(ToolOutputProjectionMetadata::from_json_with_serialized(
             &self.value,
-            self.success.unwrap_or(true),
+            self.outcome_for_logging(),
             None,
             Arc::clone(self.serialized()),
-        );
-        metadata.outcome = self.outcome_for_logging();
-        Some(metadata)
+        ))
     }
 
     fn canonical_result(&self, _payload: &ToolPayload) -> Option<CanonicalToolResult> {

@@ -383,17 +383,6 @@ async fn repair_resume_discovery_metadata(
     }
 }
 
-pub(super) async fn append_persisted_items_ordered(
-    store: &LocalThreadStore,
-    thread_id: ThreadId,
-    expected: &RolloutRecorder,
-    items: Vec<RolloutItem>,
-) -> ThreadStoreResult<Vec<RolloutItem>> {
-    append_persisted_items_ordered_with_origins(
-        store, thread_id, expected, items, &codex_rollout::DiagnosticOriginSource::Unknown,
-    ).await
-}
-
 pub(super) async fn append_persisted_items_ordered_with_origins(
     store: &LocalThreadStore,
     thread_id: ThreadId,

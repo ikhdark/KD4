@@ -26,7 +26,9 @@ impl TopCli {
         // Keep `-c` values from every level; plain clap parsing would keep only
         // the deepest subcommand's values.
         let command = CliConfigOverrides::scope_to_each_command_level(Self::command());
-        let matches = command.get_matches_from(args);
+        let args: Vec<_> = args.into_iter().collect();
+        let matches = command.get_matches_from(&args);
+        Cli::validate_command(&matches, &args).unwrap_or_else(|error| error.exit());
         let top = Self::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
         let mut inner = top.inner;
         inner.config_overrides = CliConfigOverrides::from_command_levels(&matches);

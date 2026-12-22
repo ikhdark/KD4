@@ -9,6 +9,7 @@ use codex_code_mode_protocol::WaitRequest;
 use codex_code_mode_protocol::host::ClientToHost;
 use codex_code_mode_protocol::host::EncodedFrame;
 use codex_code_mode_protocol::host::HostRequest;
+use codex_code_mode_protocol::host::LifecycleStage;
 use codex_code_mode_protocol::host::WireWaitRequest;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -22,6 +23,7 @@ use super::messages::DeliveredExecute;
 use super::messages::DriverCommand;
 use super::messages::PendingRequest;
 use super::messages::RemoteSession;
+use super::messages::observer_gone;
 
 impl ConnectionDriver {
     pub(super) fn handle_command(&mut self, command: DriverCommand) -> bool {
@@ -122,7 +124,7 @@ impl ConnectionDriver {
             }
         };
         let cancellation = CancellableRequest::new(caller_cancellation);
-        tracing::debug!(?request_id, session_id = ?session.id, stage = "open_queued",
+        tracing::debug!(?request_id, session_id = ?session.id, stage = LifecycleStage::OpenQueued.as_str(),
             "code-mode host lifecycle");
         self.requests.insert_pending(
             request_id,
@@ -160,7 +162,7 @@ impl ConnectionDriver {
             ));
             return true;
         }
-        if caller_cancellation.is_cancelled() || response_tx.is_closed() {
+        if observer_gone(&caller_cancellation, &response_tx) {
             let _ = response_tx.send(Err(super::REQUEST_CANCELLED.to_string()));
             return true;
         }
@@ -231,7 +233,7 @@ impl ConnectionDriver {
                 return true;
             }
         };
-        if caller_cancellation.is_cancelled() || response_tx.is_closed() {
+        if observer_gone(&caller_cancellation, &response_tx) {
             let _ = response_tx.send(Err(super::REQUEST_CANCELLED.to_string()));
             return true;
         }
@@ -300,7 +302,7 @@ impl ConnectionDriver {
                 return true;
             }
         };
-        if caller_cancellation.is_cancelled() || response_tx.is_closed() {
+        if observer_gone(&caller_cancellation, &response_tx) {
             let _ = response_tx.send(Err(super::REQUEST_CANCELLED.to_string()));
             return true;
         }

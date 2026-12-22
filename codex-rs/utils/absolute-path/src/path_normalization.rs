@@ -29,10 +29,29 @@ pub fn normalize_for_native_workdir(path: impl AsRef<Path>) -> PathBuf {
     normalize_path_for_platform(path.as_ref()).into_owned()
 }
 
+fn must_preserve_namespace(path: &Path) -> bool {
+    // dunce checks only the final extension for DOS devices. A verbatim
+    // component such as NUL.tools.exe must not become an ordinary device.
+    path.to_str().is_some_and(|raw| {
+        raw.starts_with(r"\\?\") && normalize_windows_device_path(raw).is_none()
+    })
+}
+
+pub(super) fn canonicalize_native(path: &Path) -> std::io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    if !must_preserve_namespace(&canonical) {
+        let simplified = dunce::simplified(&canonical);
+        if simplified != canonical {
+            return Ok(simplified.to_path_buf());
+        }
+    }
+    Ok(canonical)
+}
+
 pub(super) fn normalize_path_for_platform(path: &Path) -> Cow<'_, Path> {
-    // dunce handles drive aliases, but deliberately leaves VerbatimUNC alone.
-    // Reuse its filename/device/length checks for the UNC components before
-    // removing that namespace; unsafe or non-Unicode paths stay verbatim.
+    if must_preserve_namespace(path) {
+        return Cow::Borrowed(path);
+    }
     #[cfg(windows)]
     if matches!(path.components().next(),
         Some(std::path::Component::Prefix(prefix))
@@ -118,6 +137,26 @@ fn is_windows_drive_absolute_path(path: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/')
+}
+
+/// Check literal operands without treating the question mark in a Windows
+/// verbatim drive or UNC prefix as a glob. Never rewrite the actual operand.
+pub fn has_path_wildcards(path: &str) -> bool {
+    #[cfg(windows)]
+    if let Some(tail) = path.strip_prefix(r"\\?\")
+        // Verbatim paths never translate '/' into a separator. In particular,
+        // it cannot form part of a server or share name in a UNC prefix.
+        && !tail.contains('/')
+        && (is_windows_drive_absolute_path(tail)
+            || tail.strip_prefix(r"UNC\").is_some_and(|unc| {
+                let mut parts = unc.split('\\');
+                let anchor = |part: &str| !matches!(part, "" | "." | "..");
+                parts.next().is_some_and(anchor) && parts.next().is_some_and(anchor)
+            }))
+    {
+        return tail.contains(['*', '?']);
+    }
+    path.contains(['*', '?'])
 }
 
 /// Return whether `path` is absolute according to Windows path syntax.

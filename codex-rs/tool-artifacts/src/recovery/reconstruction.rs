@@ -1,7 +1,6 @@
 //! Reconstruct exact selections and advance uncovered search context from recovery pages.
 use base64::Engine as _;
 
-use super::ContinuationStopReason;
 use crate::{ToolOutputSelector, ToolOutputSelectorResult, ToolOutputSelectorStatus};
 
 fn final_page(page: &ToolOutputSelectorResult) -> bool {
@@ -215,16 +214,6 @@ pub(super) fn shortened_search_cursor(owner: &ToolOutputSelectorResult) -> Optio
     let returned = usize::try_from(value["matches_returned"].as_u64()?).ok()?;
     *max_results = (*max_results).min(total).saturating_sub(returned);
     (*max_results > 0).then_some(cursor)
-}
-
-pub(super) fn selector_stop_reason(status: ToolOutputSelectorStatus) -> Option<ContinuationStopReason> {
-    match status {
-        ToolOutputSelectorStatus::Invalid => Some(ContinuationStopReason::InvalidSelector),
-        ToolOutputSelectorStatus::NotFound => Some(ContinuationStopReason::SelectorNotFound),
-        ToolOutputSelectorStatus::Ok
-        | ToolOutputSelectorStatus::SelectorTooLarge
-        | ToolOutputSelectorStatus::AggregateOmitted => None,
-    }
 }
 
 pub(super) fn next_owner_continuation(

@@ -29,7 +29,6 @@ pub struct DiscoverablePluginInfo {
     pub remote_plugin_id: Option<String>,
     pub name: String,
     pub description: Option<String>,
-    pub has_skills: bool,
     pub mcp_server_names: Vec<String>,
 }
 
@@ -44,7 +43,6 @@ pub struct RequestPluginInstallEntry {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
-    pub has_skills: bool,
     pub mcp_server_names: Vec<String>,
 }
 
@@ -62,7 +60,6 @@ pub fn collect_request_plugin_install_entries(
                 id: plugin.id.clone(),
                 name: plugin.name.clone(),
                 description: plugin.description.clone(),
-                has_skills: plugin.has_skills,
                 mcp_server_names: plugin.mcp_server_names.clone(),
         })
         .collect()

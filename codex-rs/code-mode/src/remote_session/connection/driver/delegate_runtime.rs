@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::time::Instant;
 
@@ -19,6 +18,7 @@ use codex_code_mode_protocol::host::DelegateRequest;
 use codex_code_mode_protocol::host::DelegateRequestId;
 use codex_code_mode_protocol::host::DelegateResponse;
 use codex_code_mode_protocol::host::EncodedFrame;
+use codex_code_mode_protocol::host::RecentIds;
 use codex_code_mode_protocol::host::SessionId;
 use codex_code_mode_protocol::host::WireCellId;
 use codex_code_mode_protocol::host::WireResult;
@@ -34,7 +34,6 @@ use super::session_registry::CellOwner;
 use super::session_registry::DelegateTarget;
 use super::session_registry::RetiredSession;
 
-const MAX_RECENT_DELEGATE_REQUEST_IDS: usize = 4096;
 const DELEGATE_CANCELLATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -89,8 +88,7 @@ pub(super) struct DelegateRuntime {
     calls: HashMap<DelegateRequestId, DelegateCall>,
     calls_by_cell: HashMap<CellKey, HashSet<DelegateRequestId>>,
     pending_pauses: BTreeMap<(Instant, DelegateRequestId), bool>,
-    seen_requests: HashSet<DelegateRequestId>,
-    request_order: VecDeque<DelegateRequestId>,
+    seen_requests: RecentIds<DelegateRequestId>,
     event_tx: mpsc::Sender<DriverEvent>,
 }
 
@@ -100,8 +98,7 @@ impl DelegateRuntime {
             calls: HashMap::new(),
             calls_by_cell: HashMap::new(),
             pending_pauses: BTreeMap::new(),
-            seen_requests: HashSet::new(),
-            request_order: VecDeque::new(),
+            seen_requests: RecentIds::default(),
             event_tx,
         }
     }
@@ -113,10 +110,9 @@ impl DelegateRuntime {
         request: DelegateRequest,
         timeout_pause: bool,
     ) -> Result<(), String> {
-        if self.calls.contains_key(&id) || self.seen_requests.contains(&id) {
+        if self.calls.contains_key(&id) || !self.seen_requests.remember(id) {
             return Err(format!("duplicate code-mode delegate request ID {id:?}"));
         }
-        self.remember_request(id);
         let cancellation = NestedCancellation::new(CancellationToken::new());
         let task_request = match request {
             DelegateRequest::InvokeTool { invocation } => {
@@ -301,16 +297,6 @@ impl DelegateRuntime {
         call.pause_pending_at = None;
         call.pause_sent = paused;
         Some((id, paused))
-    }
-
-    fn remember_request(&mut self, id: DelegateRequestId) {
-        self.seen_requests.insert(id);
-        self.request_order.push_back(id);
-        while self.request_order.len() > MAX_RECENT_DELEGATE_REQUEST_IDS {
-            if let Some(expired) = self.request_order.pop_front() {
-                self.seen_requests.remove(&expired);
-            }
-        }
     }
 }
 

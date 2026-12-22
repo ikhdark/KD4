@@ -60,6 +60,15 @@ struct RemoteControlEnrollmentAuthContext<'a, 'b> {
     recovery: &'a mut RemoteControlAuthContext<'b>,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ConnectCancellation {
+    Shutdown,
+    StateChannelClosed,
+    Disabled,
+    EnrollmentSelectionChanged,
+}
+
 pub(super) enum ConnectOutcome {
     Connected(Box<WebSocketConnection>, Option<uuid::Uuid>),
     Disabled,
@@ -162,7 +171,7 @@ impl RemoteControlWebsocket {
             let mut disabled_rx = self.desired_state_rx.clone();
             let socket_generation = codex_protocol::timing::observations::enabled().then(uuid::Uuid::now_v7);
             observe_socket(socket_generation, "mobile_socket_connect_attempt", serde_json::json!({}));
-            let cancel_attempt = |reason| {
+            let cancel_attempt = |reason: ConnectCancellation| {
                 if socket_generation.is_some() {
                     observe_socket(
                         socket_generation,
@@ -173,15 +182,15 @@ impl RemoteControlWebsocket {
             };
             let connect_result = tokio::select! {
                 _ = shutdown_token.cancelled() => {
-                    cancel_attempt("shutdown");
+                    cancel_attempt(ConnectCancellation::Shutdown);
                     return ConnectOutcome::Shutdown;
                 }
                 changed = disabled_rx.wait_for(|state| !state.is_enabled()) => {
                     if changed.is_err() {
-                        cancel_attempt("state_channel_closed");
+                        cancel_attempt(ConnectCancellation::StateChannelClosed);
                         return ConnectOutcome::Shutdown;
                     }
-                    cancel_attempt("disabled");
+                    cancel_attempt(ConnectCancellation::Disabled);
                     return ConnectOutcome::Disabled;
                 }
                 connect_result = async {
@@ -206,14 +215,14 @@ impl RemoteControlWebsocket {
                         self.retire_transport().await;
                     }
                     if !self.desired_state_rx.borrow().is_enabled() {
-                        cancel_attempt("disabled");
+                        cancel_attempt(ConnectCancellation::Disabled);
                         return ConnectOutcome::Disabled;
                     }
                     self.auth_recovery = self.auth_manager.unauthorized_recovery();
                     if !self.current_enrollment.if_selected(&enrollment, || {
                         self.status_publisher.publish_connected(&enrollment);
                     }) {
-                        cancel_attempt("enrollment_selection_changed");
+                        cancel_attempt(ConnectCancellation::EnrollmentSelectionChanged);
                         continue;
                     }
                     self.transport_enrollment = Some(enrollment.clone());
@@ -232,7 +241,7 @@ impl RemoteControlWebsocket {
                 }
                 Err(err) => {
                     if !self.desired_state_rx.borrow().is_enabled() {
-                        cancel_attempt("disabled");
+                        cancel_attempt(ConnectCancellation::Disabled);
                         return ConnectOutcome::Disabled;
                     }
                     if take_repaired_retry(&err, &mut repaired_retry_available) {

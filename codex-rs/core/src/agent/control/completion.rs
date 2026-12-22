@@ -5,17 +5,24 @@
 //! loss). A follow-up cannot overwrite the terminal result being awaited.
 
 use super::AgentControl;
+use crate::agent::status::append_receipt_list;
+use crate::agent::status::append_receipt_next_action;
+use crate::session::turn_execution::WaitOwnerAdapter;
 use codex_agent_task_store::AgentReceipt;
 use codex_agent_task_store::AgentTaskBinding;
 use codex_agent_task_store::Attempt;
 use codex_agent_task_store::AttemptState;
+use codex_agent_task_store::CriterionStatus;
 use codex_agent_task_store::StoreError;
 use codex_agent_task_store::StoreResult;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
 use codex_protocol::timing::observations;
+pub(crate) use codex_tools::builtin_specs::AgentAcceptance as Acceptance;
+pub(crate) use codex_tools::builtin_specs::ChildCompletionReason as CompletionReason;
+pub(crate) use codex_tools::builtin_specs::CompletionMode;
+use codex_turn_timing::CausalAgentKind;
 use futures::StreamExt;
-use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
@@ -29,13 +36,43 @@ const ATTEMPT_READS_BUFFERED: usize = 64;
 // Share one budget across the selected set, never a partial receipt.
 const INLINE_RECEIPT_BYTES: usize = 12 * 1024;
 
+/// The parent-facing result of a sealed receipt. The receipt is the hand-off:
+/// every audited worker spent one more request only restating it in prose.
+pub(crate) fn receipt_handoff(receipt: &AgentReceipt) -> String {
+    let mut text = format!(
+        "Receipt sealed with status {}. {}",
+        receipt.status.as_str(),
+        receipt.summary.trim()
+    );
+    let open = receipt
+        .criterion_results
+        .iter()
+        .filter(|result| result.status != CriterionStatus::Passed)
+        .map(|result| format!("{} {}", result.criterion_id, result.status.as_str()))
+        .collect::<Vec<_>>();
+    append_receipt_list(&mut text, "\nCriteria not passed: ", open.iter().map(String::as_str));
+    append_receipt_list(
+        &mut text,
+        "\nChanged: ",
+        receipt.declared_changes.iter().map(|change| change.path.as_str()),
+    );
+    append_receipt_list(&mut text, "\nBlockers: ", receipt.blockers.iter().map(String::as_str));
+    append_receipt_list(&mut text, "\nRisks: ", receipt.risks.iter().map(String::as_str));
+    append_receipt_next_action(&mut text, receipt.next_action.as_deref());
+    text
+}
+
 /// The same exact-attempt snapshot for agent_task/get and automatic handoff.
 /// Neither path asserts current gate state or workspace freshness.
 #[derive(Debug, Serialize)]
 pub(crate) struct AgentAttemptResult {
     attempt: Attempt,
     receipt: Option<AgentReceipt>,
-    acceptance: &'static str,
+    acceptance: Acceptance,
+    // Only automatic delivery has an observed terminal event. Never change
+    // the serialized, exact-attempt agent_task/get contract.
+    #[serde(skip)]
+    pub(crate) projected_from: Option<codex_protocol::protocol::AgentStatus>,
 }
 
 fn receipt_matches_binding(receipt: &AgentReceipt, binding: &AgentTaskBinding) -> bool {
@@ -44,7 +81,20 @@ fn receipt_matches_binding(receipt: &AgentReceipt, binding: &AgentTaskBinding) -
 
 impl AgentAttemptResult {
     pub(crate) fn new(attempt: Attempt, receipt: Option<AgentReceipt>) -> Self {
-        Self { attempt, receipt, acceptance: "not_evaluated" }
+        Self { attempt, receipt, projected_from: None, acceptance: Acceptance::NotEvaluated }
+    }
+
+    pub(crate) fn is_generated_report(&self, status: &codex_protocol::protocol::AgentStatus) -> bool {
+        use codex_protocol::protocol::AgentStatus;
+        let message = match status {
+            AgentStatus::Completed(Some(message)) => message,
+            AgentStatus::CompletedWithSurface {
+                last_agent_message: Some(message),
+                surfaced_result,
+            } if surfaced_result.adapter == WaitOwnerAdapter::AgentReceipt.as_str() => message,
+            _ => return false,
+        };
+        self.receipt.as_ref().is_some_and(|receipt| receipt_handoff(receipt) == *message)
     }
 
     pub(crate) fn inline(&self, binding: &AgentTaskBinding) -> Option<String> {
@@ -65,23 +115,14 @@ impl AgentAttemptResult {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum CompletionMode {
-    #[default]
-    Any,
-    Ready,
-    All,
-}
-
 #[derive(Debug, Serialize)]
 pub(crate) struct ChildCompletionWait {
-    pub(crate) reason: &'static str,
+    pub(crate) reason: CompletionReason,
     mode: CompletionMode,
     outcomes: Vec<Value>,
     pending: Vec<AgentTaskBinding>,
     // A sealed producer receipt is not an integration/review verdict.
-    acceptance: &'static str,
+    acceptance: Acceptance,
 }
 
 impl AgentControl {
@@ -132,11 +173,11 @@ impl AgentControl {
             ));
         }
         let mut result = ChildCompletionWait {
-            reason: "completed",
+            reason: CompletionReason::Completed,
             mode,
             outcomes: Vec::new(),
             pending,
-            acceptance: "not_evaluated",
+            acceptance: Acceptance::NotEvaluated,
         };
         // The exact-attempt read already supplies the sealed receipt. Bound
         // serialization before allocating a JSON value for a large handoff.
@@ -211,7 +252,12 @@ impl AgentControl {
                         && let Some(turn) = timing.turn_timing_state()
                     {
                         let execution = &timing.execution_id().0;
-                        turn.record_causal_agent("join", child, execution, turn.monotonic_offset_ms());
+                        turn.record_causal_agent(
+                            CausalAgentKind::Join.as_str(),
+                            child,
+                            execution,
+                            turn.monotonic_offset_ms(),
+                        );
                         if observations::terminal_enabled()
                             && let Ok(child_thread_id) = ThreadId::try_from(child)
                         {
@@ -306,8 +352,8 @@ impl AgentControl {
         };
         tokio::select! {
             biased;
-            _ = cancellation.cancelled() => result.reason = "cancelled",
-            _ = timeout => result.reason = "timed_out",
+            _ = cancellation.cancelled() => result.reason = CompletionReason::Cancelled,
+            _ = timeout => result.reason = CompletionReason::TimedOut,
             outcome = work => outcome?,
         }
         let mut completed = completed.into_iter();

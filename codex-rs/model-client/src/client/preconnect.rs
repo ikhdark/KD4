@@ -5,10 +5,7 @@ use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 use std::time::Instant;
 
-use codex_api::ApiError;
-use codex_api::map_api_error;
 use codex_login::AuthManager;
-use codex_login::CodexAuth;
 use codex_model_provider_info::WEBSOCKET_CONNECT_TIMEOUT;
 use codex_otel::SessionTelemetry;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
@@ -25,9 +22,7 @@ use crate::attestation::AttestationContext;
 use crate::client_common::Prompt;
 use crate::responses_metadata::CodexResponsesMetadata;
 use super::auth_recovery::AuthRequestTelemetryContext;
-use super::auth_recovery::PendingUnauthorizedRetry;
-use super::auth_recovery::handle_unauthorized;
-use super::auth_recovery::is_recoverable_authentication_failure;
+use super::auth_recovery::recover_connection_error;
 use super::transport::{
     build_routing_hint_header, websocket_connection_expiring, websocket_setup_fingerprint,
 };
@@ -40,6 +35,47 @@ const SPAWNED_AGENT_ATTESTATION_WAIT: Duration = Duration::from_millis(100);
 /// A startup dial usually lands within this long of the first turn. Past it the connect
 /// timeout is what remains (15 s by default), so the turn starts a dial of its own.
 const STARTUP_DIAL_HEDGE: Duration = Duration::from_millis(400);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreconnectKind {
+    Turn,
+    /// Dispatch adopts a backoff prewarm only if the task is already finished.
+    Backoff,
+}
+
+pub(super) struct PendingPreconnect {
+    kind: PreconnectKind,
+    task: AbortOnDropHandle<Result<Option<WebsocketSession>>>,
+}
+
+enum StartupDialOutcome {
+    NoStartupDial,
+    Disabled,
+    PreconnectNotNeeded,
+    AwaitingStartup,
+    Hedging,
+    FreshAfterHedge,
+    Adopted { hedged: bool },
+    Failed { hedged: bool },
+    JoinFailed { hedged: bool },
+}
+
+impl StartupDialOutcome {
+    fn record(self, timing: &codex_turn_timing::TurnTimingState) {
+        let (outcome, hedged) = match self {
+            Self::NoStartupDial => ("no_startup_dial", false),
+            Self::Disabled => ("startup_disabled", false),
+            Self::PreconnectNotNeeded => ("preconnect_not_needed", false),
+            Self::AwaitingStartup => ("awaiting_startup", false),
+            Self::Hedging => ("hedging", true),
+            Self::FreshAfterHedge => ("fresh_after_hedge", true),
+            Self::Adopted { hedged } => ("startup_adopted", hedged),
+            Self::Failed { hedged } => ("startup_failed", hedged),
+            Self::JoinFailed { hedged } => ("startup_join_failed", hedged),
+        };
+        timing.record_startup_dial_outcome(outcome, hedged);
+    }
+}
 
 impl ModelClientSession {
     #[allow(clippy::too_many_arguments)]
@@ -137,27 +173,16 @@ impl ModelClientSession {
         responses_metadata: &CodexResponsesMetadata,
     ) {
         if let Some(timing) = &self.turn_timing {
-            timing.record_startup_dial_outcome(
-                if self.client.startup_attestation_ready_hint() {
-                    "no_startup_dial"
-                } else {
-                    "startup_disabled"
-                },
-                false,
-            );
+            let outcome = if self.client.startup_attestation_ready_hint() {
+                StartupDialOutcome::NoStartupDial
+            } else {
+                StartupDialOutcome::Disabled
+            };
+            outcome.record(timing);
         }
-        if !self.ready_for_websocket_preconnect().await {
-            return;
-        }
-        let dial = self.websocket_preconnect_dial(
-            model_info,
-            service_tier,
-            session_telemetry,
-            responses_metadata,
-        );
-        self.pending_websocket_preconnect =
-            Some(AbortOnDropHandle::new(tokio::spawn(dial.in_current_span())));
-        self.pending_websocket_preconnect_opportunistic = false;
+        self.start_preconnect(
+            PreconnectKind::Turn, model_info, service_tier, session_telemetry, responses_metadata,
+        ).await;
     }
 
     /// Dials the replacement socket while the retry owner waits out the backoff that
@@ -173,6 +198,19 @@ impl ModelClientSession {
         session_telemetry: &SessionTelemetry,
         responses_metadata: &CodexResponsesMetadata,
     ) {
+        self.start_preconnect(
+            PreconnectKind::Backoff, model_info, service_tier, session_telemetry, responses_metadata,
+        ).await;
+    }
+
+    async fn start_preconnect(
+        &mut self,
+        kind: PreconnectKind,
+        model_info: &ModelInfo,
+        service_tier: Option<String>,
+        session_telemetry: &SessionTelemetry,
+        responses_metadata: &CodexResponsesMetadata,
+    ) {
         if !self.ready_for_websocket_preconnect().await {
             return;
         }
@@ -182,9 +220,10 @@ impl ModelClientSession {
             session_telemetry,
             responses_metadata,
         );
-        self.pending_websocket_preconnect =
-            Some(AbortOnDropHandle::new(tokio::spawn(dial.in_current_span())));
-        self.pending_websocket_preconnect_opportunistic = true;
+        self.pending_websocket_preconnect = Some(PendingPreconnect {
+            kind,
+            task: AbortOnDropHandle::new(tokio::spawn(dial.in_current_span())),
+        });
     }
 
     async fn ready_for_websocket_preconnect(&mut self) -> bool {
@@ -232,11 +271,7 @@ impl ModelClientSession {
                 .await;
             if result.as_ref().err().is_some_and(|error| {
                 Self::has_pending_websocket_retry_advice(error)
-                    || match error {
-                        CodexErr::ConnectionFailed(_) | CodexErr::RequestTimeout => true,
-                        CodexErr::UnexpectedStatus(error) => error.status.is_server_error(),
-                        _ => false,
-                    }
+                    || Self::is_transient_dial_failure(error)
             }) {
                 *failure_setup
                     .lock()
@@ -256,11 +291,15 @@ impl ModelClientSession {
 
     fn is_ordinary_startup_dial_failure(error: &CodexErr) -> bool {
         !Self::has_pending_websocket_retry_advice(error)
-            && match error {
-                CodexErr::ConnectionFailed(_) | CodexErr::RequestTimeout => true,
-                CodexErr::UnexpectedStatus(error) => error.status.is_server_error(),
-                _ => false,
-            }
+            && Self::is_transient_dial_failure(error)
+    }
+
+    fn is_transient_dial_failure(error: &CodexErr) -> bool {
+        match error {
+            CodexErr::ConnectionFailed(_) | CodexErr::RequestTimeout => true,
+            CodexErr::UnexpectedStatus(error) => error.status.is_server_error(),
+            _ => false,
+        }
     }
 
     pub fn startup_websocket_preconnect_failure(
@@ -288,12 +327,12 @@ impl ModelClientSession {
     ) {
         if !self.ready_for_websocket_preconnect().await {
             if let Some(timing) = &self.turn_timing {
-                timing.record_startup_dial_outcome("preconnect_not_needed", false);
+                StartupDialOutcome::PreconnectNotNeeded.record(timing);
             }
             return;
         }
         if let Some(timing) = &self.turn_timing {
-            timing.record_startup_dial_outcome("awaiting_startup", false);
+            StartupDialOutcome::AwaitingStartup.record(timing);
         }
         let fresh_dial = self.websocket_preconnect_dial(
             model_info,
@@ -306,8 +345,7 @@ impl ModelClientSession {
         let dial_budget = STARTUP_DIAL_HEDGE.saturating_add(
             WEBSOCKET_CONNECT_TIMEOUT,
         );
-        self.pending_websocket_preconnect_opportunistic = false;
-        self.pending_websocket_preconnect = Some(AbortOnDropHandle::new(tokio::spawn(
+        let task = AbortOnDropHandle::new(tokio::spawn(
             async move {
                 let deadline = tokio::time::Instant::now() + dial_budget;
                 let fresh_dial = async {
@@ -324,7 +362,7 @@ impl ModelClientSession {
                     Err(_) => {
                         hedged = true;
                         if let Some(timing) = &turn_timing {
-                            timing.record_startup_dial_outcome("hedging", true);
+                            StartupDialOutcome::Hedging.record(timing);
                         }
                         tokio::select! {
                             startup = &mut startup_dial => startup,
@@ -333,7 +371,7 @@ impl ModelClientSession {
                                     || fresh.as_ref().is_err_and(|error| !Self::is_ordinary_startup_dial_failure(error))
                                 {
                                     if let Some(timing) = &turn_timing {
-                                        timing.record_startup_dial_outcome("fresh_after_hedge", true);
+                                        StartupDialOutcome::FreshAfterHedge.record(timing);
                                     }
                                     return fresh;
                                 }
@@ -357,14 +395,14 @@ impl ModelClientSession {
                             observation.claimed();
                         }
                         if let Some(timing) = &turn_timing {
-                            timing.record_startup_dial_outcome("startup_adopted", hedged);
+                            StartupDialOutcome::Adopted { hedged }.record(timing);
                             timing.record_ready_startup_prewarm();
                         }
                         Ok(Some(adopted.into_transport_only()))
                     }
                     Ok(Err(StartupWebsocketPreconnectFailure { error, setup })) => {
                         if let Some(timing) = &turn_timing {
-                            timing.record_startup_dial_outcome("startup_failed", hedged);
+                            StartupDialOutcome::Failed { hedged }.record(timing);
                         }
                         if let (Some(failure_setup), Some(setup)) = (failure_setup, setup)
                             && Self::has_pending_websocket_retry_advice(&error)
@@ -384,7 +422,7 @@ impl ModelClientSession {
                     }
                     Err(error) => {
                         if let Some(timing) = &turn_timing {
-                            timing.record_startup_dial_outcome("startup_join_failed", hedged);
+                            StartupDialOutcome::JoinFailed { hedged }.record(timing);
                         }
                         warn!(target: "codex_core::client", "startup websocket preconnect join failed; dialing again: {error}");
                         match fresh_failure {
@@ -395,14 +433,18 @@ impl ModelClientSession {
                 }
             }
             .in_current_span(),
-        )));
+        ));
+        self.pending_websocket_preconnect = Some(PendingPreconnect {
+            kind: PreconnectKind::Turn,
+            task,
+        });
     }
 
     pub(super) async fn finish_websocket_preconnect(&mut self) -> Result<()> {
-        let opportunistic = std::mem::take(&mut self.pending_websocket_preconnect_opportunistic);
-        let Some(task) = self.pending_websocket_preconnect.take() else {
+        let Some(PendingPreconnect { kind, task }) = self.pending_websocket_preconnect.take() else {
             return Ok(());
         };
+        let opportunistic = kind == PreconnectKind::Backoff;
         // A startup-prewarm claim may have won while preparation was running. Its socket
         // already serves this dispatch: never wait for, or fail on, the redundant dial.
         if self.websocket_session.connection.is_some() {
@@ -476,7 +518,7 @@ impl ModelClientSession {
         let mut auth_recovery = auth_manager
             .as_ref()
             .map(AuthManager::unauthorized_recovery);
-        let mut pending_retry = PendingUnauthorizedRetry::default();
+        let mut pending_retry = None;
         loop {
             let client_setup = self.client.current_client_setup().await?;
             if startup {
@@ -504,7 +546,6 @@ impl ModelClientSession {
             let request_auth_for_recovery = Arc::clone(&client_setup.api_auth);
             let request_auth_snapshot = client_setup.auth.clone();
             let auth_context = AuthRequestTelemetryContext::new(
-                client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
                 pending_retry,
             );
@@ -533,22 +574,16 @@ impl ModelClientSession {
                 .await
             {
                 Ok(_) => return Ok(true),
-                Err(ApiError::Transport(unauthorized_transport))
-                    if is_recoverable_authentication_failure(&unauthorized_transport) =>
-                {
-                    pending_retry = PendingUnauthorizedRetry::from_recovery(
-                        handle_unauthorized(
-                            unauthorized_transport,
-                            &mut auth_recovery,
-                            &request_auth_for_recovery,
-                            request_auth_snapshot.as_ref(),
-                            session_telemetry,
-                            self.turn_timing.as_deref().map(|timing| (timing, None)),
-                        )
-                        .await?,
-                    );
+                Err(error) => {
+                    pending_retry = Some(recover_connection_error(
+                        error,
+                        &mut auth_recovery,
+                        &request_auth_for_recovery,
+                        request_auth_snapshot.as_ref(),
+                        session_telemetry,
+                        self.turn_timing.as_deref().map(|timing| (timing, None)),
+                    ).await?);
                 }
-                Err(err) => return Err(map_api_error(err)),
             }
         }
     }

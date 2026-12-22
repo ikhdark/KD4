@@ -7,6 +7,7 @@ use codex_utils_path_uri::PathUriParseError;
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::AppliedPatchDelta;
 use crate::ParseError;
 use crate::PatchByteIdentity;
 use crate::SourceHashRef;
@@ -210,5 +211,37 @@ pub struct IoError {
 impl PartialEq for IoError {
     fn eq(&self, other: &Self) -> bool {
         self.context == other.context && self.source.to_string() == other.source.to_string()
+    }
+}
+
+/// A failed patch application together with the textual mutations that were
+/// definitely committed before the failure was observed.
+#[derive(Debug, Error)]
+#[error("{error}")]
+pub struct ApplyPatchFailure {
+    #[source]
+    error: ApplyPatchError,
+    // Boxed so every `Result<AppliedPatchDelta, ApplyPatchFailure>` stays small.
+    delta: Box<AppliedPatchDelta>,
+}
+
+impl ApplyPatchFailure {
+    pub(super) fn new(error: ApplyPatchError, delta: AppliedPatchDelta) -> Self {
+        Self {
+            error,
+            delta: Box::new(delta),
+        }
+    }
+
+    pub(super) fn without_delta(error: ApplyPatchError) -> Self {
+        Self::new(error, AppliedPatchDelta::empty())
+    }
+
+    pub fn delta(&self) -> &AppliedPatchDelta {
+        &self.delta
+    }
+
+    pub fn into_parts(self) -> (ApplyPatchError, AppliedPatchDelta) {
+        (self.error, *self.delta)
     }
 }

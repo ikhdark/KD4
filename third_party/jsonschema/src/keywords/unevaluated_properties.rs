@@ -211,7 +211,7 @@ impl<F: Json> PropertyValidators<F> {
                 }
             }
         }
-        node.ref_.map_or(true, |target| {
+        node.ref_.is_none_or(|target| {
             Self::collect_static(graph, target, false, out, visited)
         })
     }

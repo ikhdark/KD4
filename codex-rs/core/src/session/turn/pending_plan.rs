@@ -1,15 +1,11 @@
 //! Stabilize pending-turn plans and report failures before persistence or model dispatch.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 
 use codex_analytics::TrackEventsContext;
 use codex_analytics::build_track_events_context;
 use codex_async_utils::OrCancelExt;
-use codex_core_skills::injection::InjectedHostSkillPrompts;
-use codex_core_skills::injection::PlannedSkillInjections;
-use codex_core_skills::injection::plan_skill_injections_with_resolved;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ContentItem;
@@ -22,14 +18,7 @@ use tracing::Instrument;
 use tracing::trace_span;
 use tracing::warn;
 
-use crate::apply_skill_injection_observability;
 use crate::client::ModelClientSession;
-use crate::collect_explicit_skill_mentions;
-use crate::mcp_skill_dependencies::McpDependencyEffectOutcome;
-use crate::mcp_skill_dependencies::PlannedMcpDependencyEffect;
-use crate::mcp_skill_dependencies::apply_mcp_dependency_effect;
-use crate::mcp_skill_dependencies::inventory_contains_expected;
-use crate::mcp_skill_dependencies::plan_mcp_dependencies;
 use crate::plugins::collect_explicit_plugin_mentions;
 use crate::plugins::PluginCapabilitySummary;
 use crate::plugins::build_plugin_injections;
@@ -43,12 +32,10 @@ use crate::stable_context::filter_unchanged_stable_context_items;
 use crate::stable_context::mark_trusted_stable_context_item;
 use crate::tools::ToolRouter;
 
-use super::ContextNoticeUpdate;
 use super::context_maintenance::PendingInputMaintenance;
 use super::context_maintenance::ProjectedPromptPressure;
 use super::context_maintenance::run_history_pre_sampling_compact;
 use super::context_maintenance::run_pending_input_pre_sampling_compact;
-use super::context_notice_item_if_changed;
 use crate::tasks::TurnTaskResult;
 use super::input::record_inspected_inputs;
 use super::planning_failure_with_timing;
@@ -57,7 +44,6 @@ use super::tool_surface::built_tools_for_pending_turn;
 mod context_items;
 mod prompt_pressure;
 
-use context_items::build_bounded_skill_context_items;
 use context_items::build_extension_turn_input_items;
 use context_items::build_recommended_plugin_items;
 use prompt_pressure::estimate_pending_additional_context_tokens;
@@ -81,9 +67,7 @@ pub(super) struct PendingTurnPlan {
     pending_body_floor_tokens: i64,
     pending_body_growth_tokens: i64,
     pub(super) pending_soft_limit_waiver: bool,
-    mcp_dependency_effect: Option<PlannedMcpDependencyEffect>,
     warnings: Vec<String>,
-    pub(super) skill_plan: PlannedSkillInjections,
     tracking: TrackEventsContext,
     mentioned_plugins: Vec<PluginCapabilitySummary>,
 }
@@ -175,11 +159,6 @@ async fn build_pure_pending_turn_plan(
         ))
     );
     let extension_injection_items = extension_injection_items?;
-    if let Some(unresolved) = turn_context.extension_data
-        .get::<codex_core_skills::injection::UnresolvedSkillSelections>()
-    {
-        return Err(CodexErr::Fatal(unresolved.0.join("; ")));
-    }
     // Start MCP inventory only when a mentioned plugin can consume it.
     let mentioned_plugins =
         collect_explicit_plugin_mentions(&user_input, loaded_plugins.capability_summaries());
@@ -229,75 +208,15 @@ async fn build_pure_pending_turn_plan(
     )
     .await;
     let mcp_tools = mcp_tools?;
-    let skills_outcome = turn_context.turn_skills.snapshot.outcome();
-    let injected_host_skill_prompts = turn_context
-        .extension_data
-        .get::<InjectedHostSkillPrompts>();
-    let mentioned_skills = injected_host_skill_prompts
-        .as_ref()
-        .map(|prompts| Ok(prompts.selected.clone()))
-        .unwrap_or_else(|| {
-            collect_explicit_skill_mentions(
-                &user_input,
-                &skills_outcome.skills,
-                &skills_outcome.disabled_paths,
-                &Default::default(),
-            )
-        }).map_err(|unresolved| CodexErr::Fatal(unresolved.join("; ")))?;
-    let dependency_skills = injected_host_skill_prompts
-        .as_ref()
-        .map(|prompts| prompts.admitted_skills())
-        .unwrap_or_else(|| mentioned_skills.clone());
-    // Once SK is resolved, inventory-effect planning and pure skill materialization
-    // are independent and remain side-effect free.
-    let (planned_mcp, skill_plan) = tokio::join!(
-        time_planning_step("mcp_dependencies", || plan_mcp_dependencies(
-            sess,
-            &dependency_skills,
-            &step_context.mcp.config().mcp_server_catalog,
-        )),
-        time_planning_step("skill_injections", || plan_skill_injections_with_resolved(
-            &mentioned_skills,
-            Some(skills_outcome),
-            injected_host_skill_prompts.as_deref()
-        ))
-    );
     let plugin_items = build_plugin_injections(
         &mentioned_plugins,
         mcp_tools,
         &step_context.mcp.config().mcp_server_catalog,
-        &loaded_plugins,
-        skills_outcome,
     );
-    let mut injection_items =
-        build_bounded_skill_context_items(skill_plan.legacy_delivery_items());
-    injection_items.extend(recommended_plugin_items);
+    let mut injection_items = recommended_plugin_items;
     injection_items.extend(plugin_items);
     injection_items.extend(extension_injection_items);
     let history = sess.clone_history().await;
-    let dependency_notice = if planned_mcp.model_notices.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "Current selected-skill dependency availability; replaces earlier notices in this section.\n{}",
-            codex_utils_string::xml_text(&planned_mcp.model_notices.join("\n")),
-        )
-    };
-    let mut dependency_notice_item = context_notice_item_if_changed(
-        history.raw_items(),
-        "skill_dependency_availability",
-        ContextNoticeUpdate::Upsert(&dependency_notice),
-    );
-    if dependency_notice_item.is_some() && dependency_notice.is_empty() {
-        dependency_notice_item = context_notice_item_if_changed(
-            history.raw_items(),
-            "skill_dependency_availability",
-            ContextNoticeUpdate::Upsert("Earlier selected-skill disabled-dependency notices no longer apply to the current selection. This does not enable any server."),
-        );
-    }
-    if let Some(notice) = dependency_notice_item {
-        injection_items.push(notice);
-    }
     for item in &mut injection_items {
         mark_trusted_stable_context_item(item);
     }
@@ -312,7 +231,6 @@ async fn build_pure_pending_turn_plan(
         time_planning_step("tool_router", || built_tools_for_pending_turn(
             sess.as_ref(),
             &step_context,
-            &skill_plan.invocations,
             planning_generation,
             cancellation_token,
         )),
@@ -323,9 +241,7 @@ async fn build_pure_pending_turn_plan(
     if sess.services.planning_generation() != planning_generation {
         return Ok(PendingTurnPlanBuild::Stale);
     }
-    let mut warnings = planned_mcp.warnings;
-    warnings.extend(first_router.planning_warnings().iter().cloned());
-    warnings.extend(skill_plan.injections.warnings.iter().cloned());
+    let warnings = first_router.planning_warnings().to_vec();
     let initial_context = !sess.has_reference_context_item().await;
     let mut pending_token_estimate = estimate_pending_tokens(
         input,
@@ -361,9 +277,7 @@ async fn build_pure_pending_turn_plan(
         pending_body_growth_tokens: pending_token_estimate.body_growth_tokens,
         pending_soft_limit_waiver: false,
         injection_items,
-        mcp_dependency_effect: planned_mcp.effect,
         warnings,
-        skill_plan,
         tracking,
         mentioned_plugins,
     })))
@@ -376,7 +290,6 @@ pub(super) fn stabilize_pending_turn_plan<'a>(
     input: &'a [TurnInput],
     client_session: &'a mut ModelClientSession,
     planning_iterations: &'a mut usize,
-    completed_mcp_effect: &'a mut Option<(String, Option<HashSet<String>>)>,
     completed_model_transition: &'a mut Option<(PreviousTurnSettings, PreviousTurnSettings)>,
     cancellation_token: &'a CancellationToken,
 ) -> impl std::future::Future<Output = CodexResult<PendingTurnPlan>> + 'a {
@@ -414,17 +327,6 @@ pub(super) fn stabilize_pending_turn_plan<'a>(
                     .turn_timing_state
                     .record_planning_invalidation();
                 continue;
-            }
-
-            if let Some((effect_id, Some(expected_inventory_keys))) = completed_mcp_effect
-                && !inventory_contains_expected(sess, expected_inventory_keys).await
-            {
-                return Err(planning_failure_with_timing(
-                    turn_context,
-                    format!(
-                        "completed inventory effect `{effect_id}` is missing its expected model-visible state"
-                    ),
-                ));
             }
 
             // Capture guidance and the tool catalog on the same ready local
@@ -492,7 +394,6 @@ pub(super) fn stabilize_pending_turn_plan<'a>(
                     turn_context,
                     client_session,
                     Arc::clone(&plan.step_context),
-                    &plan.skill_plan.invocations,
                     plan.projected_prompt_pressure,
                     plan.pending_body_floor_tokens,
                     plan.pending_body_growth_tokens,
@@ -512,52 +413,6 @@ pub(super) fn stabilize_pending_turn_plan<'a>(
             }
 
             plan.pending_soft_limit_waiver = maintenance == PendingInputMaintenance::DeferSoftLimit;
-
-            if let Some(effect) = plan.mcp_dependency_effect.as_ref()
-                && !mcp_dependency_effect_is_completed(completed_mcp_effect.as_ref(), &effect.id)
-            {
-                let outcome = time_planning_step("mcp_effect", || {
-                    apply_mcp_dependency_effect(sess, turn_context, cancellation_token, effect)
-                })
-                .await
-                .map_err(|err| {
-                    if cancellation_token.is_cancelled() {
-                        CodexErr::TurnAborted
-                    } else {
-                        planning_failure_with_timing(
-                            turn_context,
-                            format!("effect `{}` failed: {err}", effect.id),
-                        )
-                    }
-                })?;
-                let expected_inventory_keys = match outcome {
-                    McpDependencyEffectOutcome::Skipped => None,
-                    McpDependencyEffectOutcome::InventoryChanged {
-                        expected_inventory_keys,
-                    } => Some(expected_inventory_keys),
-                };
-                let inventory_changed = expected_inventory_keys.is_some();
-                *completed_mcp_effect = Some((effect.id.clone(), expected_inventory_keys));
-                turn_context
-                    .turn_timing_state
-                    .record_planning_semantic_effect();
-                if inventory_changed {
-                    last_retry_reason = "MCP dependency installation changed the inventory";
-                    // Rebuild the plan, not the provider's accepted history. The rebuilt
-                    // request still has to prove the same wire properties and inherited
-                    // input prefix before it can use previous_response_id.
-                    turn_context
-                        .turn_timing_state
-                        .record_planning_invalidation();
-                    require_newer_planning_generation(
-                        &effect.id,
-                        plan.planning_generation,
-                        sess.services.planning_generation(),
-                    )
-                    .map_err(|message| planning_failure_with_timing(turn_context, message))?;
-                    continue;
-                }
-            }
 
             if sess.services.planning_generation() != plan.planning_generation {
                 last_retry_reason = "planning generation changed before committing the plan";
@@ -594,26 +449,6 @@ fn advance_pending_turn_plan_iteration(
     Ok(())
 }
 
-fn mcp_dependency_effect_is_completed(
-    completed_effect: Option<&(String, Option<HashSet<String>>)>,
-    effect_id: &str,
-) -> bool {
-    completed_effect.is_some_and(|(completed_id, _)| completed_id == effect_id)
-}
-
-fn require_newer_planning_generation(
-    effect_id: &str,
-    before_generation: u64,
-    after_generation: u64,
-) -> Result<(), String> {
-    if after_generation <= before_generation {
-        return Err(format!(
-            "inventory effect `{effect_id}` completed at planning generation {before_generation}, but the next observable generation {after_generation} did not advance"
-        ));
-    }
-    Ok(())
-}
-
 pub(super) async fn commit_pending_turn_plan_effects(
     sess: &Session,
     turn_context: &TurnContext,
@@ -627,18 +462,6 @@ pub(super) async fn commit_pending_turn_plan_effects(
             }),
         )
         .await;
-        turn_context
-            .turn_timing_state
-            .record_planning_semantic_effect();
-    }
-
-    if !plan.skill_plan.invocations.is_empty() || !plan.skill_plan.metrics.is_empty() {
-        apply_skill_injection_observability(
-            &plan.skill_plan,
-            Some(&turn_context.session_telemetry),
-            &sess.services.analytics_events_client,
-            plan.tracking.clone(),
-        );
         turn_context
             .turn_timing_state
             .record_planning_semantic_effect();
@@ -681,15 +504,7 @@ pub(super) async fn finish_pending_turn_planning_failure(
         return Err(err);
     }
 
-    let error = err.to_codex_protocol_error();
-    sess.track_turn_codex_error(turn_context.as_ref(), &err);
-    sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone())
-        .await;
-    sess.send_event(
-        turn_context.as_ref(),
-        EventMsg::Error(err.to_error_event(/*message_prefix*/ None)),
-    )
-    .await;
+    sess.report_turn_codex_error(turn_context, &err).await;
     tracing::error!(target: "codex_core::session::turn", "Pending-turn planning failed before persistence or model send: {err}");
     // Planning never drained the queue, so input that is still pending would
     // re-enter this task and repeat the same failure without bound.

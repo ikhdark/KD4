@@ -3,6 +3,9 @@
 
 use std::sync::Arc;
 
+use codex_code_mode::command_outcome::{CommandResult, ExecutionState};
+use codex_protocol::artifact::PathStatus;
+use codex_protocol::artifact::ReadMode;
 use codex_protocol::items::DynamicToolCallItem;
 use codex_protocol::items::DynamicToolCallStatus;
 use codex_protocol::items::TurnItem;
@@ -58,6 +61,26 @@ impl ExecContext {
     }
 }
 
+// Preserve the full receipt, but don't let a warning preamble consume
+// the failure item's entire display budget.
+fn bounded_stderr(stderr: &str) -> String {
+    let mut preview = bounded_failed_cell_error(stderr);
+    if preview.len() < stderr.len() {
+        let mut offset = 0;
+        for line in stderr.split_inclusive('\n') {
+            if codex_command_analysis::shell_output_summary::is_critical_output_line(line) {
+                if offset > 0 {
+                    preview = bounded_failed_cell_error(&stderr[offset..]);
+                    preview.insert_str(0, "…\n");
+                }
+                break;
+            }
+            offset += line.len();
+        }
+    }
+    preview
+}
+
 /// Take only diagnostic fields from the producer, before retention can
 /// replace the native result with an artifact reference. Never serialize
 /// payloads, recovery handles, successful read bodies or operation history.
@@ -77,9 +100,26 @@ pub(super) fn nested_diagnostic(result: &Value) -> String {
     .filter_map(Value::as_str)
     .find(|s| !s.trim().is_empty())
     .or_else(|| {
-        result["results"].as_array()?.iter()
-            .find(|row| row["complete"] == false || row["status"] == "error")?
-            .get("text")?.as_str()
+        // A gate refusal is synthetic: no process produced this output.
+        (result["did_run"] == false
+            && result["execution_state"] == ExecutionState::NotStarted.as_str()
+            && result["kind"] == crate::tools::parallel::WORKSPACE_GATE_TIMEOUT_KIND)
+            .then(|| result["output"].as_str()).flatten()
+    })
+    .or_else(|| {
+        // Structural lookups can reject one selector while delivering its
+        // siblings. A partial selector's text is payload, not a diagnostic.
+        let failed = || ["selector_errors", "results"].into_iter()
+            .filter_map(|key| result[key].as_array())
+            .flatten()
+            .filter(|row| row["complete"] == false || row["status"] == PathStatus::Error.as_str());
+        failed().find_map(|row| row["message"].as_str().filter(|s| !s.trim().is_empty()))
+            .or_else(|| failed().find_map(|row| {
+                if row.get("selector").is_some() {
+                    return None;
+                }
+                row["error"].as_str().or_else(|| row["text"].as_str())
+            }))
     });
     let mut parts = Vec::new();
     if let Some(code) = failure["code"].as_str() {
@@ -88,7 +128,31 @@ pub(super) fn nested_diagnostic(result: &Value) -> String {
     if let Some(exit) = result["exit_code"].as_i64() {
         parts.push(format!("Exit {exit}"));
     }
+    // A warning on stderr is not the cause of a formatter's diff exit.
+    // Show the owner's verdict without copying source lines into the UI.
+    if result["outcome"].as_str().and_then(CommandResult::from_wire)
+        == Some(CommandResult::FormatDifferences)
+    {
+        parts.push("Formatting differences found; see the command diff".to_string());
+    }
     if let Some(reason) = reason {
+        parts.push(if result["stderr"].as_str() == Some(reason) {
+            bounded_stderr(reason)
+        } else {
+            bounded_failed_cell_error(reason)
+        });
+    } else if result["exit_code"].as_i64().is_some_and(|code| code != 0)
+        && result["streams_complete"] == true
+        && result["stderr"] == ""
+        && let Some(bytes) = result["produced_stdout_bytes"].as_u64()
+    {
+        parts.push(format!("No stderr diagnostic; {bytes} bytes on stdout"));
+    } else if result["read_mode"] == ReadMode::UnsupportedText.as_str()
+        && let Some(reason) = result["classification"]["reason"].as_str().filter(|s| !s.trim().is_empty())
+    {
+        // Withheld text has no selector rows. Show the decoder's reason,
+        // not the unreadable bytes or the recovery recipe.
+        parts.push("Text withheld".to_string());
         parts.push(bounded_failed_cell_error(reason));
     }
     if parts.is_empty() {

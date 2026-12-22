@@ -1,6 +1,9 @@
 use super::*;
 use crate::LogEntry;
 use crate::LogQuery;
+use crate::telemetry::LogOperation;
+use crate::telemetry::LogPhase;
+use crate::telemetry::LogRetentionEvent;
 use std::collections::BTreeSet;
 
 mod queries;
@@ -203,7 +206,7 @@ enum RetentionBatchResult {
 }
 
 impl StateRuntime {
-    pub(crate) fn record_log_retention_event(&self, event: &'static str) {
+    pub(crate) fn record_log_retention_event(&self, event: LogRetentionEvent) {
         crate::telemetry::record_log_retention_event(self.db_telemetry.as_deref(), event);
     }
 
@@ -231,8 +234,8 @@ impl StateRuntime {
         let connection_result = pool.acquire().await.map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
             self.db_telemetry.as_deref(),
-            "insert",
-            "pool_acquire",
+            LogOperation::Insert,
+            LogPhase::PoolAcquire,
             started.elapsed(),
             &connection_result,
         );
@@ -245,8 +248,8 @@ impl StateRuntime {
             let result = self.pool.acquire().await.map_err(anyhow::Error::from);
             crate::telemetry::record_log_phase(
                 self.db_telemetry.as_deref(),
-                "insert",
-                "fence_pool_acquire",
+                LogOperation::Insert,
+                LogPhase::FencePoolAcquire,
                 started.elapsed(),
                 &result,
             );
@@ -262,8 +265,8 @@ impl StateRuntime {
             .await.map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
             self.db_telemetry.as_deref(),
-            "insert",
-            "transaction_begin",
+            LogOperation::Insert,
+            LogPhase::TransactionBegin,
             started.elapsed(),
             &transaction_result,
         );
@@ -291,7 +294,7 @@ impl StateRuntime {
             builder.push_values(entries, |mut row, entry| {
                 let feedback_log_body = entry.feedback_log_body.as_ref().or(entry.message.as_ref());
                 // Keep about 10 MiB of reader-visible log content per partition.
-                // Both `query_logs` and `/feedback` read the persisted
+                // `query_logs` reads the persisted
                 // `feedback_log_body`, while `LogEntry.message` is only a write-time
                 // fallback for callers that still populate the old field.
                 let estimated_bytes = feedback_log_body.map_or(0, String::len) as i64
@@ -319,8 +322,8 @@ impl StateRuntime {
                 .map_err(anyhow::Error::from);
             crate::telemetry::record_log_phase(
                 self.db_telemetry.as_deref(),
-                "insert",
-                "execute",
+                LogOperation::Insert,
+                LogPhase::Execute,
                 started.elapsed(),
                 &insert_result,
             );
@@ -330,8 +333,8 @@ impl StateRuntime {
         let commit_result = tx.commit().await.map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
             self.db_telemetry.as_deref(),
-            "insert",
-            "commit",
+            LogOperation::Insert,
+            LogPhase::Commit,
             started.elapsed(),
             &commit_result,
         );
@@ -385,8 +388,8 @@ impl StateRuntime {
                 .await;
                 crate::telemetry::record_log_phase(
                     self.db_telemetry.as_deref(),
-                    "retention",
-                    "decision",
+                    LogOperation::Retention,
+                    LogPhase::Decision,
                     started.elapsed(),
                     &result,
                 );
@@ -435,8 +438,8 @@ impl StateRuntime {
                 .await;
                 crate::telemetry::record_log_phase(
                     self.db_telemetry.as_deref(),
-                    "retention",
-                    "decision",
+                    LogOperation::Retention,
+                    LogPhase::Decision,
                     started.elapsed(),
                     &plan,
                 );
@@ -464,8 +467,8 @@ impl StateRuntime {
                         .await;
                     crate::telemetry::record_log_phase(
                         self.db_telemetry.as_deref(),
-                        "retention",
-                        "decision",
+                        LogOperation::Retention,
+                        LogPhase::Decision,
                         started.elapsed(),
                         &result,
                     );
@@ -574,8 +577,8 @@ impl StateRuntime {
         let connection_result = pool.acquire().await.map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
             self.db_telemetry.as_deref(),
-            "retention",
-            "pool_acquire",
+            LogOperation::Retention,
+            LogPhase::PoolAcquire,
             started.elapsed(),
             &connection_result,
         );
@@ -588,8 +591,8 @@ impl StateRuntime {
             .map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
             self.db_telemetry.as_deref(),
-            "retention",
-            "transaction_begin",
+            LogOperation::Retention,
+            LogPhase::TransactionBegin,
             started.elapsed(),
             &transaction_result,
         );
@@ -610,8 +613,8 @@ impl StateRuntime {
         };
         crate::telemetry::record_log_phase(
             self.db_telemetry.as_deref(),
-            "retention",
-            "deletion",
+            LogOperation::Retention,
+            LogPhase::Deletion,
             started.elapsed(),
             &deletion_result,
         );
@@ -620,8 +623,8 @@ impl StateRuntime {
         let commit_result = tx.commit().await.map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
             self.db_telemetry.as_deref(),
-            "retention",
-            "commit",
+            LogOperation::Retention,
+            LogPhase::Commit,
             started.elapsed(),
             &commit_result,
         );
@@ -655,8 +658,8 @@ impl StateRuntime {
         .await;
         crate::telemetry::record_log_phase(
             self.db_telemetry.as_deref(),
-            "retention",
-            "vacuum",
+            LogOperation::Retention,
+            LogPhase::Vacuum,
             started.elapsed(),
             &result,
         );

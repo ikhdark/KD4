@@ -5,6 +5,7 @@ pub use self::hints::CatalogHintTarget;
 use self::hints::HintQueue;
 use self::hints::RefreshReason;
 use self::refresh_failure::ModelsRefreshFailure;
+use super::cache::CacheWriteOutcome;
 use super::cache::ModelsCacheManager;
 use crate::ModelsManagerConfig;
 pub use crate::cache::ModelsCacheIdentity;
@@ -731,14 +732,17 @@ impl OpenAiModelsManager {
         version: String,
         write_basis: &crate::cache::CacheWriteBasis,
     ) -> Option<crate::cache::PendingCacheWrite> {
-        let (outcome, write) = self
-            .cache_manager
+        match self.cache_manager
             .persist_cache_for_identity_outcome(models, etag, version, &scope.identity, write_basis)
-            .await;
-        if outcome == crate::cache::CacheWriteOutcome::RevisionConflict {
-            self.mark_memory_unconfirmed(scope).await;
+            .await
+        {
+            CacheWriteOutcome::Written(write) => Some(write),
+            CacheWriteOutcome::RevisionConflict => {
+                self.mark_memory_unconfirmed(scope).await;
+                None
+            }
+            CacheWriteOutcome::IdentityChanged | CacheWriteOutcome::IoFailure => None,
         }
-        write
     }
 
     async fn renew_catalog(

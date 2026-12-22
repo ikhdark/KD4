@@ -21,6 +21,31 @@ use super::MINIMUM_RAW_TOKENS;
 use super::MINIMUM_RELATIVE_SAVINGS_PERCENT;
 use super::MINIMUM_SAVED_TOKENS;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PressureRetirementReason {
+    TargetSatisfied,
+    ReusedCallId,
+    AlreadyRetired,
+    NonTextOutput,
+    NotConsumed,
+    ActiveGeneration,
+    UnresolvedFailure,
+    RepresentationChanged,
+    BeforeCandidateCut,
+    SelectionLimit,
+    InsufficientReclaimForLastSlot,
+    Selected,
+    NoSmallerRecoveryPin,
+    UntrackedOutput,
+}
+
+impl PressureRetirementReason {
+    pub fn matches(self, value: &serde_json::Value) -> bool {
+        value.is_string() && <Self as serde::Deserialize>::deserialize(value).ok() == Some(self)
+    }
+}
+
 #[derive(Default)]
 struct RetirementCaptureHashes {
     output_text: BTreeMap<usize, String>,
@@ -152,6 +177,8 @@ impl ToolHistoryState {
         latest_suffix: bool,
         mut hashes: Option<&mut RetirementCaptureHashes>,
     ) -> (Vec<String>, u64, serde_json::Value) {
+        use PressureRetirementReason as Reason;
+
         let reused = crate::tool_occurrence::reused_call_ids(items);
         let retired = items
             .iter()
@@ -193,7 +220,7 @@ impl ToolHistoryState {
             let candidate = self.candidates.get(call_id);
             let mut rewrite = None;
             let mut resolution_call_id = None;
-            let reason = if saved >= target_tokens { "target_satisfied" }
+            let reason = if saved >= target_tokens { Reason::TargetSatisfied }
                 else if let Some(candidate) = candidate {
                     let mut representation_changed = || {
                         let expected = &candidate.derived.bounded_model_output_sha256;
@@ -203,33 +230,33 @@ impl ToolHistoryState {
                             None => sha256(output.as_bytes()) != *expected,
                         }
                     };
-                    if reused.contains(call_id) { "reused_call_id" }
-                    else if retired.contains(call_id) { "already_retired" }
-                    else if has_non_text_output(item) { "non_text_output" }
-                    else if candidate.consumed_by_generation.is_none() { "not_consumed" }
-                    else if candidate.consumed_by_generation.as_ref().is_some_and(|generation| kept.contains(&generation)) { "active_generation" }
+                    if reused.contains(call_id) { Reason::ReusedCallId }
+                    else if retired.contains(call_id) { Reason::AlreadyRetired }
+                    else if has_non_text_output(item) { Reason::NonTextOutput }
+                    else if candidate.consumed_by_generation.is_none() { Reason::NotConsumed }
+                    else if candidate.consumed_by_generation.as_ref().is_some_and(|generation| kept.contains(&generation)) { Reason::ActiveGeneration }
                     else if !candidate.successful && {
                         resolution_call_id = self.failure_resolution(candidate, &resolutions).map(|resolved| resolved.call_id.as_str());
                         resolution_call_id.is_none()
-                    } { "unresolved_failure" }
-                    else if representation_changed() { "representation_changed" }
-                    else if exclude == Some(call_id) { "before_candidate_cut" }
+                    } { Reason::UnresolvedFailure }
+                    else if representation_changed() { Reason::RepresentationChanged }
+                    else if exclude == Some(call_id) { Reason::BeforeCandidateCut }
                     else if let Some(replacement) = self.checkpoint_rewrite(candidate, pairs[index].map(|call| (call, &items[call]))) {
                         let reclaim = replacement.saved_tokens_estimate;
                         rewrite = Some(replacement);
                         // Collect every eligible pair before choosing a suffix.
                         if latest_suffix || selected.len() >= max_calls {
-                            "selection_limit"
+                            Reason::SelectionLimit
                         } else if selected.len() == max_calls - 1 && reclaim < target_tokens - saved {
-                            "insufficient_reclaim_for_last_slot"
+                            Reason::InsufficientReclaimForLastSlot
                         } else {
                             saved = saved.saturating_add(reclaim);
                             selected.push(call_id.to_owned());
-                            "selected"
+                            Reason::Selected
                         }
-                    } else { "no_smaller_recovery_pin" }
-                } else { "untracked_output" };
-            if (capture && (observed < 1024 || reason == "selected"))
+                    } else { Reason::NoSmallerRecoveryPin }
+                } else { Reason::UntrackedOutput };
+            if (capture && (observed < 1024 || reason == Reason::Selected))
                 || (bounded && rewrite.is_some())
             {
                 rows.push((item, call_id, output.len(), candidate, rewrite, resolution_call_id, reason, index));
@@ -258,7 +285,7 @@ impl ToolHistoryState {
                 let mut indices = best.into_iter().map(|(_, index)| index).collect::<Vec<_>>();
                 indices.sort_unstable();
                 for index in indices {
-                    rows[index].6 = "selected";
+                    rows[index].6 = Reason::Selected;
                     selected.push(rows[index].1.to_owned());
                 }
             }
@@ -285,10 +312,10 @@ impl ToolHistoryState {
                 selected.clear();
                 for (index, row) in rows.iter_mut().enumerate() {
                     if alternative_rows.contains(&index) {
-                        row.6 = "selected";
+                        row.6 = Reason::Selected;
                         selected.push(row.1.to_owned());
-                    } else if row.6 == "selected" {
-                        row.6 = "selection_limit";
+                    } else if row.6 == Reason::Selected {
+                        row.6 = Reason::SelectionLimit;
                     }
                 }
             }
@@ -296,7 +323,7 @@ impl ToolHistoryState {
         let decisions = if capture {
             let mut decisions = Vec::new();
             for (item, call_id, output_bytes, candidate, rewrite, resolution_call_id, reason, index) in rows {
-                if decisions.len() >= 1024 && reason != "selected" {
+                if decisions.len() >= 1024 && reason != Reason::Selected {
                     continue;
                 }
                 let output_item_sha256 = match &mut hashes {
@@ -323,7 +350,7 @@ impl ToolHistoryState {
                         "source_dependencies_current":candidate.source_dependencies_current,
                         "source_dependencies":candidate.source_dependencies,
                     })),
-                    "lifecycle":candidate.zip(rewrite.as_ref()).filter(|_| reason == "selected").map(|(candidate, rewrite)| serde_json::json!({
+                    "lifecycle":candidate.zip(rewrite.as_ref()).filter(|_| reason == Reason::Selected).map(|(candidate, rewrite)| serde_json::json!({
                         "eligibility_rule":"consumed_exact_text_with_smaller_complete_recovery_pair_v2",
                         "consumed_by_generation":candidate.consumed_by_generation,
                         "successful":candidate.successful,

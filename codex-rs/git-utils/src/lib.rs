@@ -1,5 +1,5 @@
-//! Working-tree observations are advisory. Use `status` for index and worktree views,
-//! `inspection` for read-only comparisons and `review` to bind a review to its source.
+//! Working-tree observations are advisory. Use `status` for index and worktree views
+//! and `inspection` for read-only comparisons.
 
 mod apply;
 mod blame;
@@ -14,7 +14,6 @@ mod historical;
 mod info;
 mod inspection;
 mod operations;
-mod review;
 mod status;
 mod working_tree;
 mod workspace_metadata;
@@ -34,6 +33,7 @@ pub use apply::apply_git_patch_async;
 pub use apply::extract_paths_from_patch;
 pub use apply::parse_git_apply_output;
 pub use apply::unescape_c_bytes;
+pub use blame::BlameAttribution;
 pub use blame::BlameResult;
 pub use blame::BlameSource;
 pub use blame::MAX_BLAME_LINES;
@@ -46,9 +46,12 @@ pub use classification::PathClassifications;
 pub use classification::PathLabel;
 pub use classification::classify_paths;
 pub use codex_protocol::protocol::GitSha;
+pub use conflicts::ConflictMarkerKind;
+pub use conflicts::ConflictMarkerScanStatus;
 pub use conflicts::GitConflicts;
 pub use conflicts::inspect_conflicts;
 pub use diff_source::DiffSourceRequest;
+pub use diff_source::SourceUnavailableReason;
 pub use errors::GitToolingError;
 pub use executable::git_executable;
 pub use executable::git_executable_async;
@@ -83,12 +86,14 @@ pub use info::resolve_root_git_project_for_trust;
 pub use info::resolve_root_git_project_for_trust_from_checkout;
 pub use inspection::CommitRangeSummary;
 pub use inspection::DiffComparison;
+pub use inspection::DiffEndpointKind;
 pub use inspection::DiffInspection;
 pub use inspection::DiffRequest;
+pub use inspection::LiteralDirection;
+pub use inspection::PatchEncoding;
 pub use inspection::RangeTraversal;
 pub use inspection::inspect_diff;
 pub use inspection::summarize_commit_range;
-pub use review::ReviewSourceScope;
 pub use status::GitStatus;
 pub use status::GitStatusEntry;
 pub use status::GitStatusView;

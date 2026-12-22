@@ -38,7 +38,7 @@ use crate::{
 
 #[cfg(not(feature = "smallvec"))]
 use alloc::vec::Vec;
-use std::fmt::{self, Debug, Display, Write};
+use std::fmt::{self, Debug, Display};
 use tracing_core::{
     field::{self, Field, Visit},
     span, Event, Level, Subscriber,

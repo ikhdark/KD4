@@ -384,6 +384,20 @@ pub trait ExecutorFileSystem: Send + Sync {
         })
     }
 
+    /// Stable snapshot with opened-source identity, rejecting links in every
+    /// path component. Backends without pinned opens must not fall back.
+    fn read_file_bounded_no_follow<'a>(
+        &'a self,
+        path: &'a PathUri,
+        max_bytes: usize,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<std::path::PathBuf>)>> {
+        Box::pin(async move {
+            let _ = (path, max_bytes, sandbox);
+            Err(io::Error::new(io::ErrorKind::Unsupported, "no-follow reads unsupported"))
+        })
+    }
+
     /// Performs the default bounded read using two [`Self::read_file_stream`] passes.
     ///
     /// Overrides can use this when a backend lacks a native bounded read.

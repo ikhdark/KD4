@@ -216,6 +216,17 @@ fn write_stdin_is_poll(arguments: &serde_json::Value) -> bool {
             .is_none_or(|close| close.as_bool() == Some(false))
 }
 
+// Only known host-owned sources bypass workspace observation. Unknown locators
+// remain conservative even when they start with "context:".
+fn is_non_workspace_locator(path: &str) -> bool {
+    path.starts_with("context:unsettled-tools/")
+        || path == crate::RESUME_STATE_LOCATOR
+        || path == crate::context::desktop_instructions::LOCATOR
+        || path == crate::context::IMAGE_WORKFLOW_LOCATOR
+        || path == crate::MULTI_AGENT_USAGE_HINT_LOCATOR
+        || path == crate::TURN_DIFF_LOCATOR
+}
+
 fn workspace_call_observes_from_arguments(
     tool_identity: &str,
     arguments: Option<&serde_json::Value>,
@@ -233,15 +244,7 @@ fn workspace_call_observes_from_arguments(
         return !arguments
             .get("path")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|path| {
-                path.starts_with(codex_core_skills::SKILL_CATALOG_LOCATOR_PREFIX)
-                    || path.starts_with("context:unsettled-tools/")
-                    || path == crate::RESUME_STATE_LOCATOR
-                    || path == crate::context::desktop_instructions::LOCATOR
-                    || path == crate::context::IMAGE_WORKFLOW_LOCATOR
-                    || path == crate::MULTI_AGENT_USAGE_HINT_LOCATOR
-                    || path == crate::TURN_DIFF_LOCATOR
-            });
+            .is_some_and(is_non_workspace_locator);
     }
     let Some((command, _)) = dependency_command(arguments) else {
         return true;
@@ -310,14 +313,7 @@ fn source_dependencies_from_arguments(
         else {
             return BTreeSet::new();
         };
-        if path.starts_with(codex_core_skills::SKILL_CATALOG_LOCATOR_PREFIX)
-            || path.starts_with("context:unsettled-tools/")
-            || path == crate::RESUME_STATE_LOCATOR
-            || path == crate::context::desktop_instructions::LOCATOR
-            || path == crate::context::IMAGE_WORKFLOW_LOCATOR
-            || path == crate::MULTI_AGENT_USAGE_HINT_LOCATOR
-            || path == crate::TURN_DIFF_LOCATOR
-        {
+        if is_non_workspace_locator(path) {
             return BTreeSet::new();
         }
         // A selected environment can have a different cwd or path convention.
@@ -336,15 +332,17 @@ fn source_dependencies_from_arguments(
                 // A missing exploratory Rust path may consult declarations
                 // and a sibling crate. Reserve their scope before dispatch;
                 // ordinary reads keep their single-file dependency.
+                let intent = arguments.get("intent").and_then(|v| v.as_str())
+                    .and_then(codex_protocol::artifact::ReadIntent::from_wire);
                 if tool_identity == "read_file"
                     && path.as_path().extension().is_some_and(|ext| ext == "rs")
                     && path.as_path().starts_with(cwd)
-                    && arguments.get("intent").and_then(|v| v.as_str()) != Some("exact")
+                    && codex_protocol::artifact::ReadIntent::permits_module_lookup(intent)
                     && arguments.get("force_fresh").and_then(serde_json::Value::as_bool) != Some(true)
                     && ["if_source_hash", "if_file_revision", "revision", "encoding"].iter()
                         .all(|key| arguments.get(*key).is_none_or(serde_json::Value::is_null))
                     && match arguments.get("selectors").and_then(|v| v.as_array()) {
-                        None => arguments.get("intent").and_then(|v| v.as_str()) == Some("browse"),
+                        None => intent == Some(codex_protocol::artifact::ReadIntent::Browse),
                         Some(items) => !items.is_empty() && items.iter().all(|item| {
                             match item.get("kind").and_then(|kind| kind.as_str()) {
                                 Some("symbol" | "outline") => true,
@@ -429,19 +427,17 @@ fn source_dependencies_from_arguments(
     dependencies_for_command(&command, cwd, source_scope_complete)
 }
 
+fn workspace_path(cwd: &Path, path: impl Into<PathBuf>) -> PathBuf {
+    let path = path.into();
+    if path.is_absolute() { path } else { cwd.join(path) }
+}
+
 fn workspace_cwd_from_arguments(arguments: &serde_json::Value, default_cwd: &Path) -> PathBuf {
     arguments
         .get("workdir")
         .or_else(|| arguments.get("cwd"))
         .and_then(serde_json::Value::as_str)
-        .map(PathBuf::from)
-        .map(|path| {
-            if path.is_absolute() {
-                path
-            } else {
-                default_cwd.join(path)
-            }
-        })
+        .map(|path| workspace_path(default_cwd, path))
         .unwrap_or_else(|| default_cwd.to_path_buf())
 }
 

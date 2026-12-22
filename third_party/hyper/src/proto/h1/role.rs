@@ -115,7 +115,7 @@ fn skip_empty_lines(mut bytes: &[u8]) -> &[u8] {
 // more scratch entries than could fit in the data in this parsing attempt.
 // The shortest possible header is three bytes (a name, colon, and LF).
 fn header_scratch_capacity(configured: usize, bytes: usize) -> usize {
-    configured.min((bytes / 3).max(DEFAULT_MAX_HEADERS))
+    configured.min((bytes.div_euclid(3)).max(DEFAULT_MAX_HEADERS))
 }
 
 #[cfg(feature = "server")]
@@ -244,8 +244,8 @@ fn valid_host(host: &HeaderValue, target: &http::Uri, method: &Method) -> bool {
         let mut bytes = hostname.bytes();
         while let Some(byte) = bytes.next() {
             if byte == b'%' {
-                if !bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
-                    || !bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
+                if !matches!(bytes.next(), Some(b) if b.is_ascii_hexdigit())
+                    || !matches!(bytes.next(), Some(b) if b.is_ascii_hexdigit())
                 {
                     return false;
                 }
@@ -254,11 +254,11 @@ fn valid_host(host: &HeaderValue, target: &http::Uri, method: &Method) -> bool {
             }
         }
     }
-    host.get(hostname.len()..).is_some_and(|suffix| {
-        suffix.is_empty() || suffix.strip_prefix(':').is_some_and(|port| {
-            port.bytes().all(|b| b.is_ascii_digit())
-        })
-    })
+    match host.get(hostname.len()..) {
+        Some("") => true,
+        Some(suffix) => matches!(suffix.strip_prefix(':'), Some(port) if port.bytes().all(|b| b.is_ascii_digit())),
+        None => false,
+    }
 }
 
 #[cfg(feature = "server")]
@@ -393,7 +393,7 @@ impl Http1Transaction for Server {
         let mut saw_connection_close = false;
         let mut saw_host = false;
 
-        headers.try_reserve(headers_len).map_err(|_| Parse::TooLarge)?;
+        headers.try_reserve(headers_len).map_err(|_err| Parse::TooLarge)?;
 
         for header in &headers_indices[..headers_len] {
             // SAFETY: array is valid up to `headers_len`
@@ -488,7 +488,7 @@ impl Http1Transaction for Server {
                 header_order.append(&name);
             }
 
-            headers.try_append(name, value).map_err(|_| Parse::TooLarge)?;
+            headers.try_append(name, value).map_err(|_err| Parse::TooLarge)?;
         }
 
         if is_http_11 && !saw_host {
@@ -861,21 +861,16 @@ impl Server {
                     if !Server::can_have_content_length(method, status) {
                         continue;
                     }
-                    if !metadata_only || reset_content {
-                        if body.is_none() {
-                            // Never retain an application length when there
-                            // is no payload. Write implicit framing below.
-                            continue;
-                        }
+                    if (!metadata_only || reset_content) && body.is_none() {
+                        // Never retain an application length when there
+                        // is no payload. Write implicit framing below.
+                        continue;
                     }
 
-                    let len = match headers::content_length_parse(&value) {
-                        Some(len) => len,
-                        None => {
-                            warn!("illegal Content-Length value: {:?}", value);
-                            rewind(dst);
-                            return Err(crate::Error::new_user_header());
-                        }
+                    let Some(len) = headers::content_length_parse(&value) else {
+                        warn!("illegal Content-Length value: {:?}", value);
+                        rewind(dst);
+                        return Err(crate::Error::new_user_header());
                     };
 
                     if !metadata_only {
@@ -1267,7 +1262,7 @@ impl Http1Transaction for Client {
 
             headers
                 .try_reserve(headers_len)
-                .map_err(|_| Parse::TooLarge)?;
+                .map_err(|_err| Parse::TooLarge)?;
             for header in &headers_indices[..headers_len] {
                 // SAFETY: array is valid up to `headers_len`
                 let header = unsafe { header.assume_init_ref() };
@@ -1298,7 +1293,7 @@ impl Http1Transaction for Client {
 
                 headers
                     .try_append(name, value)
-                    .map_err(|_| Parse::TooLarge)?;
+                    .map_err(|_err| Parse::TooLarge)?;
             }
 
             // https://tools.ietf.org/html/rfc7230#section-3.3.3
@@ -1784,8 +1779,8 @@ fn title_case(dst: &mut Vec<u8>, name: &[u8]) {
     }
 }
 
-pub(crate) fn write_headers_title_case<'a>(
-    headers: impl IntoIterator<Item = (&'a HeaderName, &'a HeaderValue)>,
+pub(crate) fn write_headers_title_case<'header>(
+    headers: impl IntoIterator<Item = (&'header HeaderName, &'header HeaderValue)>,
     dst: &mut Vec<u8>,
 ) {
     for (name, value) in headers {
@@ -1796,8 +1791,8 @@ pub(crate) fn write_headers_title_case<'a>(
     }
 }
 
-pub(crate) fn write_headers<'a>(
-    headers: impl IntoIterator<Item = (&'a HeaderName, &'a HeaderValue)>,
+pub(crate) fn write_headers<'header>(
+    headers: impl IntoIterator<Item = (&'header HeaderName, &'header HeaderValue)>,
     dst: &mut Vec<u8>,
 ) {
     for (name, value) in headers {

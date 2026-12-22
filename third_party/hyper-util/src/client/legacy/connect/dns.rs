@@ -146,6 +146,12 @@ impl GaiResolver {
     }
 }
 
+impl Default for GaiResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Service<Name> for GaiResolver {
     type Response = GaiAddrs;
     type Error = io::Error;

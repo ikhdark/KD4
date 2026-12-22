@@ -52,7 +52,6 @@ use super::PathBuf;
 use super::PendingThreadUnloads;
 use super::Personality;
 use super::Result;
-use super::SkillsWatcher;
 use super::StateDbHandle;
 use super::StoreReadThreadParams;
 use super::TaskTracker;
@@ -120,7 +119,6 @@ pub(crate) struct ThreadRequestProcessor {
     pub(super) state_db: Option<StateDbHandle>,
     pub(super) log_db: Option<LogDbLayer>,
     pub(crate) background_tasks: TaskTracker,
-    pub(super) skills_watcher: Arc<SkillsWatcher>,
     pub(super) initial_config_warnings: Arc<Vec<ConfigWarningNotification>>,
     pub(crate) thread_queue_processor: Option<ThreadQueueRequestProcessor>,
     fallback_history_projections: Arc<Mutex<VecDeque<FallbackHistoryProjection>>>,
@@ -186,7 +184,6 @@ impl ThreadRequestProcessor {
         thread_list_state_permit: Arc<ThreadListState>,
         state_db: Option<StateDbHandle>,
         log_db: Option<LogDbLayer>,
-        skills_watcher: Arc<SkillsWatcher>,
         initial_config_warnings: Vec<ConfigWarningNotification>,
     ) -> Self {
         let background_tasks = TaskTracker::new();
@@ -204,7 +201,6 @@ impl ThreadRequestProcessor {
             state_db,
             log_db,
             background_tasks,
-            skills_watcher,
             initial_config_warnings: Arc::new(initial_config_warnings),
             thread_queue_processor: None,
             fallback_history_projections: Arc::default(),

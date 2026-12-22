@@ -1,3 +1,8 @@
+use codex_agent_task_store::CriterionEvidenceKind;
+use codex_tool_artifacts::HistoricalAuthenticity;
+use codex_tool_artifacts::SelectionStatus;
+use codex_tool_artifacts::ToolOutputSelectorStatus;
+use codex_tool_artifacts::recovery::ContinuationStopReason;
 use codex_tools::JsonSchema;
 use serde_json::Number;
 
@@ -23,13 +28,13 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
         "type": "object",
         "properties": {
             "artifact_id": {"type": "string"},
-            "source_thread_id": {"type": "string", "description": "Verified descendant artifact owner; retain this argument on subsequent selections/continuations."},
+            "source_thread_id": {"type": "string", "description": "Explicit self or verified descendant artifact owner; retain this argument on subsequent selections/continuations."},
             "canonical_sha256": {"type": ["string", "null"], "description": "Canonical snapshot digest, or null when the raw command log reader cannot supply a digest. A raw command log remains historically unverified even when it has a digest."},
-            "historical_authenticity": {"type": "string", "enum": ["authenticated", "unverified"], "description": "Whether retained bytes match a producer-time digest. Independent of complete delivery, full capture, or current workspace freshness. Missing legacy receipts are unverified."},
+            "historical_authenticity": {"type": "string", "enum": HistoricalAuthenticity::ALL, "description": "Whether retained bytes match a producer-time digest. Independent of complete delivery, full capture, or current workspace freshness. Missing legacy receipts are unverified."},
             "canonical_bytes": {"type": "integer", "minimum": 0},
             "retained_bytes": {"type": "integer", "minimum": 0},
             "complete": {"type": "boolean"},
-            "selection_status": {"type": "string", "enum": ["complete", "partial", "failed"], "description": "Requested-page delivery, not transport success or whole-file coverage. Partial and failed batches retain all successful siblings."},
+            "selection_status": {"type": "string", "enum": SelectionStatus::ALL, "description": "Requested-page delivery, not transport success or whole-file coverage. Partial and failed batches retain all successful siblings."},
             "retained_artifact_complete": {"type": "boolean", "description": "All canonical snapshot bytes are retained (decoded UTF-8 for UTF-16 read_file sources). This does not imply original encoded bytes are retained or the requested selection was delivered."},
             "delivered_selection_complete": {"type": "boolean", "description": "All requested selectors were delivered completely; legacy complete has the same meaning."},
             "criterion_evidence": {
@@ -38,7 +43,7 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                 "properties": {
                     "call_id": {"type": "string"}, "workspace_id": {"type": "string"},
                     "evidence_epoch": {"type": "integer", "minimum": 0},
-                    "kind": {"const": "source_inspection"}
+                    "kind": {"const": CriterionEvidenceKind::SourceInspection}
                 },
                 "required": ["call_id", "workspace_id", "evidence_epoch", "kind"],
                 "additionalProperties": false
@@ -50,10 +55,7 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                 "type": "object",
                 "properties": {
                     "version": {"type": "integer", "enum": [1]},
-                    "reason": {"type": "string", "enum": [
-                        "budget", "page_limit", "cancelled", "identity_drift", "incomplete_owner_result",
-                        "enrichment_unavailable", "invalid_selector", "selector_not_found", "page_read_error", "repeated_selector", "no_progress"
-                    ]},
+                    "reason": {"type": "string", "enum": ContinuationStopReason::ALL},
                     "selector": {"anyOf": [{"$ref": "#/$defs/selector"}, {"type": "null"}]},
                     "resumable": {"type": "boolean"},
                     "remaining_selectors": {"type": "array", "items": {"$ref": "#/$defs/selector"}, "description": "Exact unfinished selections across all original owners, excluding delivered fragments. Keep artifact_id and source_thread_id; never rerun the producer. A search cursor for a new page is not automatically widened into this selection."},
@@ -78,7 +80,7 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                 "type": "object",
                 "properties": {
                     "selector": {"$ref": "#/$defs/selector"},
-                    "status": {"type": "string", "enum": ["ok", "selector_too_large", "aggregate_omitted", "not_found", "invalid"]},
+                    "status": {"type": "string", "enum": ToolOutputSelectorStatus::ALL},
                     "complete": {"type": "boolean"},
                     "exact_bytes": {"type": "integer", "minimum": 0},
                     "canonical_range": {"$ref": "#/$defs/range"},

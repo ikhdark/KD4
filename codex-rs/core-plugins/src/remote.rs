@@ -8,7 +8,6 @@ use codex_app_server_protocol::PluginInstallPolicySource;
 use codex_app_server_protocol::PluginInterface;
 use codex_app_server_protocol::PluginRemoteErrorData;
 use codex_app_server_protocol::PluginRemoteErrorReason;
-use codex_app_server_protocol::SkillInterface;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
@@ -47,7 +46,6 @@ use catalog::sort_remote_installed_plugins_by_marketplace;
 pub use plugin::fetch_remote_plugin_detail;
 pub use plugin::fetch_remote_plugin_detail_with_download_urls;
 pub use plugin::fetch_remote_plugin_share_context;
-pub use plugin::fetch_remote_plugin_skill_detail;
 pub use plugin::install_remote_plugin;
 pub use plugin::resolve_remote_plugin_uninstall_target;
 pub use plugin::uninstall_remote_plugin;
@@ -204,6 +202,7 @@ pub struct RemoteInstalledPlugin {
     pub enabled: bool,
     pub install_policy: PluginInstallPolicy,
     pub install_policy_source: Option<PluginInstallPolicySource>,
+    pub must_show_installation_interstitial: Option<bool>,
     pub auth_policy: PluginAuthPolicy,
     pub availability: PluginAvailability,
     pub interface: Option<PluginInterface>,
@@ -222,6 +221,7 @@ pub struct RemotePluginSummary {
     pub enabled: bool,
     pub install_policy: PluginInstallPolicy,
     pub install_policy_source: Option<PluginInstallPolicySource>,
+    pub must_show_installation_interstitial: Option<bool>,
     pub auth_policy: PluginAuthPolicy,
     pub availability: PluginAvailability,
     pub interface: Option<PluginInterface>,
@@ -255,7 +255,6 @@ pub struct RemotePluginDetail {
     pub release_version: Option<String>,
     pub bundle_download_url: Option<String>,
     pub app_manifest: Option<JsonValue>,
-    pub skills: Vec<RemotePluginSkill>,
     pub app_ids: Vec<String>,
     pub app_templates: Vec<RemoteAppTemplate>,
     pub mcp_servers: Vec<String>,
@@ -281,27 +280,12 @@ pub enum RemoteAppTemplateUnavailableReason {
     NoActiveWorkspace,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct RemotePluginSkill {
-    pub name: String,
-    pub description: String,
-    pub short_description: Option<String>,
-    pub interface: Option<SkillInterface>,
-    pub enabled: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RemotePluginSkillDetail {
-    pub contents: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteDiscoverablePlugin {
     pub config_id: String,
     pub remote_plugin_id: String,
     pub name: String,
     pub description: Option<String>,
-    pub has_skills: bool,
     pub app_ids: Vec<String>,
     pub install_policy: PluginInstallPolicy,
     pub availability: PluginAvailability,
@@ -407,10 +391,6 @@ pub enum RemotePluginCatalogError {
     )]
     UnexpectedPluginId { expected: String, actual: String },
 
-    #[error(
-        "remote plugin skill response returned unexpected skill name: expected `{expected}`, got `{actual}`"
-    )]
-    UnexpectedSkillName { expected: String, actual: String },
 
     #[error(
         "remote plugin mutation returned unexpected enabled state for `{plugin_id}`: expected {expected_enabled}, got {actual_enabled}"
@@ -471,7 +451,6 @@ impl RemotePluginCatalogError {
             Self::InvalidRequestPathSegment { .. } => "remote_catalog_invalid_request_path_segment",
             Self::UnknownMarketplace { .. } => "remote_catalog_unknown_marketplace",
             Self::UnexpectedPluginId { .. } => "remote_catalog_unexpected_plugin_id",
-            Self::UnexpectedSkillName { .. } => "remote_catalog_unexpected_skill_name",
             Self::UnexpectedEnabledState { .. } => "remote_catalog_unexpected_enabled_state",
             Self::InvalidPluginPath { .. } => "remote_catalog_invalid_plugin_path",
             Self::PluginShareCheckoutNotAvailable { .. } => {
@@ -518,7 +497,6 @@ impl RemotePluginCatalogError {
             Self::Decode { .. }
             | Self::UnexpectedStatus { .. }
             | Self::UnexpectedPluginId { .. }
-            | Self::UnexpectedSkillName { .. }
             | Self::UnexpectedEnabledState { .. }
             | Self::MissingUploadEtag
             | Self::ListingTooLarge
@@ -572,18 +550,6 @@ impl RemotePluginScope {
             Self::Workspace => REMOTE_WORKSPACE_MARKETPLACE_DISPLAY_NAME,
         }
     }
-
-    fn from_marketplace_name(name: &str) -> Option<Self> {
-        match name {
-            REMOTE_GLOBAL_MARKETPLACE_NAME => Some(Self::Global),
-            REMOTE_CREATED_BY_ME_MARKETPLACE_NAME => Some(Self::User),
-            REMOTE_WORKSPACE_MARKETPLACE_NAME
-            | REMOTE_WORKSPACE_SHARED_WITH_ME_MARKETPLACE_NAME
-            | REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_NAME
-            | REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_NAME => Some(Self::Workspace),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -591,28 +557,20 @@ struct RemotePluginPagination {
     next_page_token: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-struct RemotePluginSkillInterfaceResponse {
-    display_name: Option<String>,
-    short_description: Option<String>,
-    brand_color: Option<String>,
-    default_prompt: Option<String>,
-    icon_small_url: Option<String>,
-    icon_large_url: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-struct RemotePluginSkillResponse {
-    name: String,
-    description: String,
-    interface: Option<RemotePluginSkillInterfaceResponse>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct RemotePluginSkillDetailResponse {
-    plugin_id: String,
-    name: String,
-    skill_md_contents: Option<String>,
+impl RemotePluginPagination {
+    fn checked_next_token(
+        self,
+        seen: &mut HashSet<String>,
+    ) -> Result<Option<String>, RemotePluginCatalogError> {
+        if let Some(token) = &self.next_page_token
+            && !seen.insert(token.clone())
+        {
+            return Err(RemotePluginCatalogError::UnexpectedResponse(
+                "remote plugin catalog returned a repeated pagination token".to_string(),
+            ));
+        }
+        Ok(self.next_page_token)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -653,8 +611,6 @@ struct RemotePluginReleaseResponse {
     #[serde(default)]
     keywords: Vec<String>,
     interface: RemotePluginReleaseInterfaceResponse,
-    #[serde(default)]
-    skills: Vec<RemotePluginSkillResponse>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mcp_servers: Vec<RemotePluginMcpServerResponse>,
 }
@@ -741,6 +697,8 @@ struct RemotePluginDirectoryItem {
     share_principals: Option<Vec<RemotePluginDirectorySharePrincipal>>,
     installation_policy: PluginInstallPolicy,
     installation_policy_source: Option<RemotePluginInstallPolicySource>,
+    #[serde(default)]
+    must_show_installation_interstitial: Option<bool>,
     authentication_policy: PluginAuthPolicy,
     #[serde(rename = "status", default)]
     availability: RemotePluginStatus,
@@ -787,8 +745,6 @@ struct RemotePluginInstalledItem {
     #[serde(flatten)]
     plugin: RemotePluginDirectoryItem,
     enabled: bool,
-    #[serde(default)]
-    disabled_skill_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -815,6 +771,18 @@ pub struct RemotePluginInstallResult {
     pub app_ids_needing_auth: Option<Vec<String>>,
 }
 
+fn remote_plugin_config_id(
+    plugin: &RemotePluginDirectoryItem,
+) -> Result<PluginId, RemotePluginCatalogError> {
+    let marketplace_name = remote_plugin_canonical_marketplace_name(plugin)?;
+    PluginId::new(plugin.name.clone(), marketplace_name.to_string()).map_err(|err| {
+        RemotePluginCatalogError::UnexpectedResponse(format!(
+            "invalid remote plugin config id for `{}` in `{marketplace_name}`: {err}",
+            plugin.name
+        ))
+    })
+}
+
 fn build_remote_plugin_summary(
     plugin: &RemotePluginDirectoryItem,
     installed_plugin: Option<&RemotePluginInstalledItem>,
@@ -824,14 +792,7 @@ fn build_remote_plugin_summary(
             "remote plugin summary did not include a valid remote plugin id".to_string(),
         ));
     }
-    let marketplace_name = remote_plugin_canonical_marketplace_name(plugin)?;
-    let plugin_id =
-        PluginId::new(plugin.name.clone(), marketplace_name.to_string()).map_err(|err| {
-            RemotePluginCatalogError::UnexpectedResponse(format!(
-                "invalid remote plugin config id for `{}` in `{marketplace_name}`: {err}",
-                plugin.name
-            ))
-        })?;
+    let plugin_id = remote_plugin_config_id(plugin)?;
     Ok(RemotePluginSummary {
         id: plugin_id.as_key(),
         remote_plugin_id: plugin.id.clone(),
@@ -846,6 +807,7 @@ fn build_remote_plugin_summary(
         install_policy_source: plugin
             .installation_policy_source
             .and_then(RemotePluginInstallPolicySource::into_protocol),
+        must_show_installation_interstitial: plugin.must_show_installation_interstitial,
         auth_policy: plugin.authentication_policy,
         availability: plugin.availability.into_protocol(),
         interface: remote_plugin_interface_to_info(plugin),
@@ -887,9 +849,6 @@ fn remote_installed_plugin_to_cache_entry(
     installed_plugin: &RemotePluginInstalledItem,
 ) -> Result<RemoteInstalledPlugin, RemotePluginCatalogError> {
     let plugin = &installed_plugin.plugin;
-    // Remote per-skill disabled state (`disabled_skill_names`) is intentionally
-    // not projected into skills/list yet; local skills.config remains the
-    // supported source for skill enablement.
     Ok(RemoteInstalledPlugin {
         marketplace_name: remote_plugin_canonical_marketplace_name(plugin)?.to_string(),
         id: plugin.id.clone(),
@@ -900,6 +859,7 @@ fn remote_installed_plugin_to_cache_entry(
         install_policy_source: plugin
             .installation_policy_source
             .and_then(RemotePluginInstallPolicySource::into_protocol),
+        must_show_installation_interstitial: plugin.must_show_installation_interstitial,
         auth_policy: plugin.authentication_policy,
         availability: plugin.availability.into_protocol(),
         interface: remote_plugin_interface_to_info(plugin),

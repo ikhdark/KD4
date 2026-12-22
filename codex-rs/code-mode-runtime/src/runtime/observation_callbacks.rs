@@ -130,15 +130,21 @@ fn graph_node_index(value: v8::Local<'_, v8::Value>) -> Option<u8> {
     u8::try_from(v8::Local::<v8::Uint32>::try_from(value).ok()?.value()).ok()
 }
 
-// The private V8 tag carries an index for causal lookup but preserves the
-// original trace operation for scalar IDs, including IDs containing ':' or '/'.
-pub(super) fn graph_trace_operation(context: &str) -> Option<String> {
+pub(super) fn graph_tag(context: &str) -> Option<(&str, &str, Option<&str>)> {
     let (graph, node) = context.split_once('/')?;
     if !graph.starts_with("graph-") {
         return None;
     }
-    Some(match node.split_once(':') {
-        Some((_, name)) => format!("{graph}:{name}"),
+    let (index, name) = node.split_once(':').map_or((node, None), |(index, name)| (index, Some(name)));
+    Some((graph, index, name))
+}
+
+// The private V8 tag carries an index for causal lookup but preserves the
+// original trace operation for scalar IDs, including IDs containing ':' or '/'.
+pub(super) fn graph_trace_operation(context: &str) -> Option<String> {
+    let (graph, _, name) = graph_tag(context)?;
+    Some(match name {
+        Some(name) => format!("{graph}:{name}"),
         None => context.to_owned(),
     })
 }

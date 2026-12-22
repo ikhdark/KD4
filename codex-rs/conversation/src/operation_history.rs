@@ -6,8 +6,27 @@ pub(crate) use journal::OperationAttempts;
 use std::borrow::Cow;
 use std::sync::Arc;
 use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode};
+use codex_tools::ToolOutputOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Older and future journal labels round-trip without counting as a known outcome.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(untagged, from = "String")]
+enum AttemptOutcome {
+    Known(ToolOutputOutcome),
+    Other(String),
+}
+
+impl From<String> for AttemptOutcome {
+    fn from(label: String) -> Self {
+        let wire = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&label);
+        match ToolOutputOutcome::deserialize(wire) {
+            Ok(outcome) => Self::Known(outcome),
+            Err(_) => Self::Other(label),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OperationAttempt {
@@ -24,7 +43,7 @@ pub struct OperationAttempt {
     backend: Value,
     configuration_revision: String,
     observed_state_revision: String,
-    outcome: String,
+    outcome: AttemptOutcome,
     failure_code: Option<ToolFailureCode>,
     fingerprint: Option<String>,
     original_failure: Option<ToolFailure>,
@@ -133,7 +152,7 @@ impl OperationAttempt {
             input_revision: input.input_revision, effective_input_known: input.effective_input_known,
             parameters: input.parameters, backend: input.backend,
             configuration_revision: input.configuration_revision, observed_state_revision: input.observed_state_revision,
-            outcome: "unknown".into(), failure_code: None, fingerprint: None,
+            outcome: AttemptOutcome::Other("unknown".into()), failure_code: None, fingerprint: None,
             original_failure: None,
             owner_failure_preview: None,
             archived_original: None,
@@ -146,18 +165,16 @@ impl OperationAttempt {
         }
     }
 
-    pub fn settle_outcome(&mut self, outcome: codex_tools::ToolOutputOutcome, failure: Option<ToolFailure>) {
-        self.outcome = match outcome {
-            codex_tools::ToolOutputOutcome::Success => "success",
-            codex_tools::ToolOutputOutcome::Failure => "failure",
-            codex_tools::ToolOutputOutcome::TimedOut => "timed_out",
-            codex_tools::ToolOutputOutcome::Skipped => "skipped",
-            codex_tools::ToolOutputOutcome::Yielded => "yielded",
-        }.into();
+    pub fn settle_outcome(&mut self, outcome: ToolOutputOutcome, failure: Option<ToolFailure>) {
+        self.outcome = AttemptOutcome::Known(outcome);
         if let Some(failure) = failure { self.record_failure(failure); }
     }
     fn unsuccessful(&self) -> bool {
-        matches!(self.outcome.as_str(), "failure" | "timed_out")
+        match self.outcome {
+            AttemptOutcome::Known(ToolOutputOutcome::Failure | ToolOutputOutcome::TimedOut) => true,
+            AttemptOutcome::Known(ToolOutputOutcome::Success | ToolOutputOutcome::Skipped | ToolOutputOutcome::Yielded)
+            | AttemptOutcome::Other(_) => false,
+        }
     }
 
     pub fn mark_requested_input(&mut self) {

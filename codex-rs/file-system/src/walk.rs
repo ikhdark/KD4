@@ -18,6 +18,8 @@ use crate::WalkOutcome;
 use crate::WalkSummary;
 use filters::PreparedWalkFilters;
 use response::WalkResponseBudget;
+use response::WalkSkip;
+use response::WalkStopReason;
 use response::push_walk_diagnostic;
 use response::push_walk_error;
 use response::record_walk_skip;
@@ -113,9 +115,9 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
     // sparse match set cannot make the walk unbounded on a huge tree.
     let matching_files_only = options.filters.has_file_includes();
     let (examination_limit, examination_reason) = if matching_files_only {
-        (MAX_WALK_ENTRIES, "examination_limit")
+        (MAX_WALK_ENTRIES, WalkStopReason::ExaminationLimit)
     } else {
-        (options.max_entries, "entry_limit")
+        (options.max_entries, WalkStopReason::EntryLimit)
     };
     let filters = PreparedWalkFilters::new(&options.filters);
     let mut name_chars = Vec::new();
@@ -165,7 +167,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                         queue,
                         directory,
                         true,
-                        ("response_bytes", MAX_WALK_RESPONSE_BYTES),
+                        RESPONSE_BYTES_STOP,
                     ));
                 }
                 continue;
@@ -234,7 +236,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                                 queue,
                                 directory,
                                 false,
-                                ("response_bytes", MAX_WALK_RESPONSE_BYTES),
+                                RESPONSE_BYTES_STOP,
                             ));
                         }
                         record_walk_stop(
@@ -243,7 +245,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                             root,
                             directory,
                             false,
-                            "gitignore_unavailable",
+                            WalkStopReason::GitignoreUnavailable,
                             0,
                         );
                         continue;
@@ -258,7 +260,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                             queue,
                             directory,
                             false,
-                            ("response_bytes", MAX_WALK_RESPONSE_BYTES),
+                            RESPONSE_BYTES_STOP,
                         ));
                     }
                 }
@@ -356,7 +358,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                             queue,
                             directory.clone(),
                             true,
-                            ("response_bytes", MAX_WALK_RESPONSE_BYTES),
+                            RESPONSE_BYTES_STOP,
                         ));
                     }
                     continue;
@@ -374,14 +376,14 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                             queue,
                             directory.clone(),
                             true,
-                            ("response_bytes", MAX_WALK_RESPONSE_BYTES),
+                            RESPONSE_BYTES_STOP,
                         ));
                     }
                     continue;
                 }
             };
             if metadata.is_symlink && metadata.is_directory && !options.follow_directory_symlinks {
-                record_walk_skip(&mut outcome, "directory_symlink");
+                record_walk_skip(&mut outcome, WalkSkip::DirectorySymlink);
                 continue;
             }
 
@@ -390,7 +392,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
             } else if metadata.is_file {
                 WalkEntryKind::File
             } else {
-                record_walk_skip(&mut outcome, "non_file_or_directory");
+                record_walk_skip(&mut outcome, WalkSkip::NonFileOrDirectory);
                 continue;
             };
             // File filters cannot prune directories needed for coverage. Only
@@ -443,7 +445,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                     })
                 })
             {
-                record_walk_skip(&mut outcome, "pattern_filter");
+                record_walk_skip(&mut outcome, WalkSkip::PatternFilter);
                 continue;
             }
             if (!name_is_lossless && (needs_text_match || options.apply_gitignore))
@@ -458,7 +460,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                         queue,
                         directory.clone(),
                         true,
-                        ("response_bytes", MAX_WALK_RESPONSE_BYTES),
+                        RESPONSE_BYTES_STOP,
                     ));
                 }
                 continue;
@@ -468,7 +470,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                 .is_some_and(|rules| rules.is_ignored(&path, kind == WalkEntryKind::Directory))
             {
                 outcome.gitignored_entries += 1;
-                record_walk_skip(&mut outcome, "gitignored");
+                record_walk_skip(&mut outcome, WalkSkip::Gitignored);
                 continue;
             }
             if needs_text_match {
@@ -488,7 +490,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                     || (kind == WalkEntryKind::Directory
                         && filters.excludes_directory(&name_chars, &path_segments))
                 {
-                    record_walk_skip(&mut outcome, "pattern_filter");
+                    record_walk_skip(&mut outcome, WalkSkip::PatternFilter);
                     continue;
                 }
             }
@@ -505,7 +507,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                         queue,
                         directory.clone(),
                         true,
-                        ("entry_limit", options.max_entries),
+                        (WalkStopReason::EntryLimit, options.max_entries),
                     ));
                 }
                 if let Some(summary) = &mut outcome.summary
@@ -535,7 +537,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                             queue,
                             directory.clone(),
                             true,
-                            ("response_bytes", MAX_WALK_RESPONSE_BYTES),
+                            RESPONSE_BYTES_STOP,
                         ));
                     }
                 }
@@ -567,7 +569,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                             queue,
                             directory.clone(),
                             true,
-                            ("response_bytes", MAX_WALK_RESPONSE_BYTES),
+                            RESPONSE_BYTES_STOP,
                         ));
                     }
                     outcome.entries.push(entry);
@@ -579,7 +581,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                     summary.directories += 1;
                 }
                 if options.prune_hidden_directories && file_name.starts_with('.') {
-                    record_walk_skip(&mut outcome, "hidden_directory_subtree");
+                    record_walk_skip(&mut outcome, WalkSkip::HiddenDirectorySubtree);
                     continue;
                 }
                 let directory_identity = if options.follow_directory_symlinks {
@@ -599,7 +601,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                                     queue,
                                     directory.clone(),
                                     true,
-                                    ("response_bytes", MAX_WALK_RESPONSE_BYTES),
+                                    RESPONSE_BYTES_STOP,
                                 ));
                             }
                             continue;
@@ -610,7 +612,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                 };
                 let child_ancestry = if let Some(ancestry) = &ancestry {
                     if ancestry.contains(&directory_identity) {
-                        record_walk_skip(&mut outcome, "duplicate_directory_subtree");
+                        record_walk_skip(&mut outcome, WalkSkip::DuplicateDirectorySubtree);
                         continue;
                     }
                     Some(Arc::new(WalkAncestry {
@@ -619,16 +621,16 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                     }))
                 } else {
                     if !visited_directories.insert(directory_identity) {
-                        record_walk_skip(&mut outcome, "duplicate_directory_subtree");
+                        record_walk_skip(&mut outcome, WalkSkip::DuplicateDirectorySubtree);
                         continue;
                     }
                     None
                 };
                 if depth == options.max_depth || directory_count == options.max_directories {
                     let (reason, limit) = if depth == options.max_depth {
-                        ("depth_limit", options.max_depth)
+                        (WalkStopReason::DepthLimit, options.max_depth)
                     } else {
-                        ("directory_limit", options.max_directories)
+                        (WalkStopReason::DirectoryLimit, options.max_directories)
                     };
                     record_walk_stop(&mut outcome, &mut response_budget, root, path, false, reason, limit);
                 } else {
@@ -662,6 +664,9 @@ impl WalkAncestry {
 
 type WalkQueue = VecDeque<(PathUri, usize, Option<String>, Option<Arc<WalkAncestry>>)>;
 
+const RESPONSE_BYTES_STOP: (WalkStopReason, usize) =
+    (WalkStopReason::ResponseBytes, MAX_WALK_RESPONSE_BYTES);
+
 fn finish_stopped_walk(
     mut outcome: WalkOutcome,
     budget: &mut WalkResponseBudget,
@@ -669,7 +674,7 @@ fn finish_stopped_walk(
     queue: WalkQueue,
     directory: PathUri,
     partially_examined: bool,
-    (reason, limit): (&str, usize),
+    (reason, limit): (WalkStopReason, usize),
 ) -> WalkOutcome {
     record_walk_stop(&mut outcome, budget, root, directory, partially_examined, reason, limit);
     for (path, _, _, _) in queue {

@@ -112,12 +112,7 @@ impl StdioDelivery {
                     }
                 };
                 if encoded_bytes > STDIO_DELIVERY_BYTES {
-                    let (message_kind, request_id) = match &message.message {
-                        OutgoingMessage::Response(response) => ("response", Some(&response.id)),
-                        OutgoingMessage::Error(error) => ("error", Some(&error.id)),
-                        OutgoingMessage::Request(_) => ("request", None),
-                        OutgoingMessage::AppServerNotification(_) => ("notification", None),
-                    };
+                    let (message_kind, request_id) = frame_identity(&message.message);
                     warn!(
                         target: super::TRANSPORT_TARGET,
                         ?connection_id,
@@ -236,7 +231,7 @@ impl StdioDelivery {
         let oversized_credit = if size > STDIO_DELIVERY_BYTES {
             let charge = if remote_preview {
                 if size > probe_limit {
-                    warn_stdio_rejected_frame(connection_id, &message.message, size, probe_limit, "remote_frame_limit");
+                    warn_stdio_rejected_frame(connection_id, &message.message, size, probe_limit, FrameRejection::RemoteFrameLimit);
                     return false;
                 }
                 size as u32
@@ -251,7 +246,7 @@ impl StdioDelivery {
                         &message.message,
                         size,
                         probe_limit,
-                        "oversized_frame_credit",
+                        FrameRejection::OversizedFrameCredit,
                     );
                     let OutgoingMessage::Response(response) = message.message else {
                         return false;
@@ -301,7 +296,7 @@ impl StdioDelivery {
                             &message.message,
                             size,
                             probe_limit,
-                            "payload_byte_credit",
+                            FrameRejection::PayloadByteCredit,
                         );
                         return false;
                     };
@@ -341,7 +336,7 @@ impl StdioDelivery {
                             &message.message,
                             size,
                             probe_limit,
-                            "node_byte_credit",
+                            FrameRejection::NodeByteCredit,
                         );
                         return false;
                     };
@@ -371,19 +366,42 @@ impl StdioDelivery {
     }
 }
 
+fn frame_identity(message: &OutgoingMessage) -> (&'static str, Option<&RequestId>) {
+    match message {
+        OutgoingMessage::Response(response) => ("response", Some(&response.id)),
+        OutgoingMessage::Error(error) => ("error", Some(&error.id)),
+        OutgoingMessage::Request(_) => ("request", None),
+        OutgoingMessage::AppServerNotification(_) => ("notification", None),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameRejection {
+    RemoteFrameLimit,
+    OversizedFrameCredit,
+    PayloadByteCredit,
+    NodeByteCredit,
+}
+
+impl FrameRejection {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::RemoteFrameLimit => "remote_frame_limit",
+            Self::OversizedFrameCredit => "oversized_frame_credit",
+            Self::PayloadByteCredit => "payload_byte_credit",
+            Self::NodeByteCredit => "node_byte_credit",
+        }
+    }
+}
+
 fn warn_stdio_rejected_frame(
     connection_id: ConnectionId,
     message: &OutgoingMessage,
     size_probe: usize,
     size_probe_limit: usize,
-    reason: &'static str,
+    reason: FrameRejection,
 ) {
-    let (message_kind, request_id) = match message {
-        OutgoingMessage::Response(response) => ("response", Some(&response.id)),
-        OutgoingMessage::Error(error) => ("error", Some(&error.id)),
-        OutgoingMessage::Request(_) => ("request", None),
-        OutgoingMessage::AppServerNotification(_) => ("notification", None),
-    };
+    let (message_kind, request_id) = frame_identity(message);
     let request_id = request_id.filter(|id| match id {
         RequestId::Integer(_) => true,
         RequestId::String(id) => id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_graphic()),
@@ -395,7 +413,7 @@ fn warn_stdio_rejected_frame(
         ?request_id,
         measured_bytes = ?(size_probe != usize::MAX).then_some(size_probe),
         size_probe_limit,
-        reason,
+        reason = reason.as_str(),
         "stdio staging credit refused outgoing frame"
     );
 }

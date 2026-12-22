@@ -9,6 +9,12 @@ use super::REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE;
 use super::RefreshTokenError;
 use super::ReloadOutcome;
 
+enum RecoveryAvailability {
+    MissingAuth,
+    Exhausted,
+    Ready,
+}
+
 enum UnauthorizedRecoveryStep {
     Reload,
     RefreshToken,
@@ -56,20 +62,28 @@ impl UnauthorizedRecovery {
         }
     }
 
+    fn availability(&self) -> RecoveryAvailability {
+        if self.manager.auth_cached().is_none() {
+            return RecoveryAvailability::MissingAuth;
+        }
+        match self.step {
+            UnauthorizedRecoveryStep::Done => RecoveryAvailability::Exhausted,
+            UnauthorizedRecoveryStep::Reload | UnauthorizedRecoveryStep::RefreshToken => {
+                RecoveryAvailability::Ready
+            }
+        }
+    }
+
     pub fn has_next(&self) -> bool {
-        self.manager.auth_cached().is_some() && !matches!(self.step, UnauthorizedRecoveryStep::Done)
+        matches!(self.availability(), RecoveryAvailability::Ready)
     }
 
     pub fn unavailable_reason(&self) -> &'static str {
-        if self.manager.auth_cached().is_none() {
-            return "not_chatgpt_auth";
+        match self.availability() {
+            RecoveryAvailability::MissingAuth => "not_chatgpt_auth",
+            RecoveryAvailability::Exhausted => "recovery_exhausted",
+            RecoveryAvailability::Ready => "ready",
         }
-
-        if matches!(self.step, UnauthorizedRecoveryStep::Done) {
-            return "recovery_exhausted";
-        }
-
-        "ready"
     }
 
     pub fn mode_name(&self) -> &'static str {

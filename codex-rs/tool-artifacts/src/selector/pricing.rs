@@ -66,8 +66,8 @@ pub(crate) fn selector_envelope_cost(
 ) -> TokenCountEstimate {
     let status = super::selection_status_from_outcomes(complete, any_success, all_complete);
     envelopes[usize::from(complete)]
-        .subtract_delimited(TokenCountEstimate::new("failed"))
-        .add_delimited(TokenCountEstimate::new(status))
+        .subtract_delimited(TokenCountEstimate::new(crate::SelectionStatus::Failed.as_str()))
+        .add_delimited(TokenCountEstimate::new(status.as_str()))
 }
 
 impl SelectorResponseCost {

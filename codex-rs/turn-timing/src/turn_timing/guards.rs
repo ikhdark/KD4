@@ -339,10 +339,7 @@ impl TurnTimingStateInner {
                     count.get_mut().0 = remaining;
                     if remaining == 0 {
                         let (_, elapsed_ns) = count.remove();
-                        if let Some(request) = self.model_requests.iter_mut().find(|request| {
-                            request.generation_index == origin
-                                && request.generation_owner
-                        }) {
+                        if let Some(request) = self.model_requests.iter_mut().find(|request| request.owns_generation(origin)) {
                             add_saturating(
                                 &mut request.tool_active_union_ns,
                                 elapsed_ns,
@@ -403,8 +400,8 @@ impl TurnTimingStateInner {
         *counter = counter.saturating_add(1);
     }
 
-    fn increment_local_activity(&mut self, phase: TurnLocalPhase) {
-        let counter = match phase {
+    fn local_activity_counter(&mut self, phase: TurnLocalPhase) -> &mut u32 {
+        match phase {
             TurnLocalPhase::Preparation => &mut self.activity.preparation,
             TurnLocalPhase::Planning => &mut self.activity.planning,
             TurnLocalPhase::HistorySnapshot => &mut self.activity.history_snapshot,
@@ -418,26 +415,15 @@ impl TurnTimingStateInner {
             TurnLocalPhase::StartupPrewarmWait => &mut self.activity.startup_prewarm_wait,
             TurnLocalPhase::ExecutorReadinessWait => &mut self.activity.executor_readiness_wait,
             TurnLocalPhase::TransportReadiness => &mut self.activity.transport_readiness,
-        };
+        }
+    }
+
+    fn increment_local_activity(&mut self, phase: TurnLocalPhase) {
+        let counter = self.local_activity_counter(phase);
         *counter = counter.saturating_add(1);
     }
 
     fn decrement_local_activity(&mut self, phase: TurnLocalPhase) -> bool {
-        let counter = match phase {
-            TurnLocalPhase::Preparation => &mut self.activity.preparation,
-            TurnLocalPhase::Planning => &mut self.activity.planning,
-            TurnLocalPhase::HistorySnapshot => &mut self.activity.history_snapshot,
-            TurnLocalPhase::Normalization => &mut self.activity.normalization,
-            TurnLocalPhase::PromptConstruction => &mut self.activity.prompt_construction,
-            TurnLocalPhase::RequestTransformation => &mut self.activity.request_transformation,
-            TurnLocalPhase::Compaction => &mut self.activity.compaction,
-            TurnLocalPhase::Persistence => &mut self.activity.persistence,
-            TurnLocalPhase::Serialization => &mut self.activity.serialization,
-            TurnLocalPhase::RouterBuild => &mut self.activity.router_build,
-            TurnLocalPhase::StartupPrewarmWait => &mut self.activity.startup_prewarm_wait,
-            TurnLocalPhase::ExecutorReadinessWait => &mut self.activity.executor_readiness_wait,
-            TurnLocalPhase::TransportReadiness => &mut self.activity.transport_readiness,
-        };
-        decrement(counter)
+        decrement(self.local_activity_counter(phase))
     }
 }

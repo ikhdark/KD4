@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use codex_git_utils::ConflictMarkerKind;
+use codex_git_utils::ConflictMarkerScanStatus;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolName;
@@ -44,9 +46,9 @@ impl ToolExecutor<ToolInvocation> for GitConflictsHandler {
         let stage = json!({"type":"object","additionalProperties":false,"properties":{
             "stage":{"type":"integer","enum":[1,2,3]},"mode":string,"oid":string},"required":["stage","mode","oid"]});
         let marker = json!({"type":"object","additionalProperties":false,"properties":{
-            "line":{"type":"integer","minimum":1},"kind":{"type":"string","enum":["start","base","separator","end"]}},"required":["line","kind"]});
+            "line":{"type":"integer","minimum":1},"kind":{"type":"string","enum":ConflictMarkerKind::ALL}},"required":["line","kind"]});
         let scan = json!({"type":"object","additionalProperties":false,"properties":{
-            "status":{"type":"string","enum":["complete","binary","missing","not_regular_file","unreadable","byte_limit","budget_limit"]},
+            "status":{"type":"string","enum":ConflictMarkerScanStatus::ALL},
             "marker_size":{"type":"integer","minimum":1},"bytes_scanned":integer,"markers":{"type":"array","items":marker},
             "markers_truncated":{"type":"boolean"},"markers_omitted":integer,"error":{"type":["string","null"]}},
             "required":["status","marker_size","bytes_scanned","markers","markers_truncated","error"]});

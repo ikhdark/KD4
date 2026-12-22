@@ -23,6 +23,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::auth::PreparedAuthCommit;
+use crate::auth::error::oauth_error_category;
 use crate::callback_params::LoginCallbackResult;
 use crate::callback_params::login_callback_result_from_state;
 use crate::default_client::originator;
@@ -39,7 +40,6 @@ use crate::pkce::generate_pkce;
 use crate::success_page::LoginSuccessRedirect;
 use crate::success_page::compose_success_url;
 use crate::token_exchange::exchange_code_for_tokens;
-use crate::token_exchange::oauth_error_category;
 use base64::Engine;
 use http::HeaderValue;
 use http::Response;
@@ -202,21 +202,11 @@ fn start_login_server(
             let result = loop {
                 tokio::select! {
                     biased;
-                    _ = shutdown_notify.notified() => {
-                        break Err(io::Error::new(io::ErrorKind::Interrupted, "Login cancelled"));
-                    }
-                    _ = wait_for_display_deadline(display_deadline) => {
-                        break callback_result.ok_or_else(|| io::Error::other("Login was not completed"));
-                    }
+                    exit = wait_for_login_exit(&shutdown_notify, display_deadline, callback_result) => break exit,
                     Some(req) = incoming.recv() => {
                         let response = tokio::select! {
                             biased;
-                            _ = shutdown_notify.notified() => {
-                                break Err(io::Error::new(io::ErrorKind::Interrupted, "Login cancelled"));
-                            }
-                            _ = wait_for_display_deadline(display_deadline) => {
-                                break callback_result.ok_or_else(|| io::Error::other("Login was not completed"));
-                            }
+                            exit = wait_for_login_exit(&shutdown_notify, display_deadline, callback_result) => break exit,
                             response = process_request(
                                 &req.url,
                                 &opts,
@@ -245,21 +235,14 @@ fn start_login_server(
                                 (response, (!local).then_some(Ok(result)), local)
                             }
                             HandledRequest::ResponseAndExit { response, result } => {
-                                let result = result.and_then(|()| {
-                                    callback_result.ok_or_else(|| io::Error::other("Login was not completed"))
-                                });
+                                let result = result.and_then(|()| completed_login(callback_result));
                                 (response, Some(result), false)
                             }
                         };
 
                         let delivered = tokio::select! {
                             biased;
-                            _ = shutdown_notify.notified() => {
-                                break Err(io::Error::new(io::ErrorKind::Interrupted, "Login cancelled"));
-                            }
-                            _ = wait_for_display_deadline(display_deadline) => {
-                                break callback_result.ok_or_else(|| io::Error::other("Login was not completed"));
-                            }
+                            exit = wait_for_login_exit(&shutdown_notify, display_deadline, callback_result) => break exit,
                             result = req.send(response) => result,
                         };
                         if let Err(err) = delivered {
@@ -267,7 +250,7 @@ fn start_login_server(
                             // A committed login does not need to wait for /success
                             // when the local redirect could not be written.
                             if local_redirect {
-                                break callback_result.ok_or_else(|| io::Error::other("Login was not completed"));
+                                break completed_login(callback_result);
                             }
                         }
                         if let Some(result) = exit {
@@ -328,6 +311,22 @@ fn start_login_server(
             admission,
         }),
     })
+}
+
+fn completed_login(result: Option<LoginCallbackResult>) -> io::Result<LoginCallbackResult> {
+    result.ok_or_else(|| io::Error::other("Login was not completed"))
+}
+
+async fn wait_for_login_exit(
+    shutdown: &tokio::sync::Notify,
+    deadline: Option<Instant>,
+    result: Option<LoginCallbackResult>,
+) -> io::Result<LoginCallbackResult> {
+    tokio::select! {
+        biased;
+        _ = shutdown.notified() => Err(io::Error::new(io::ErrorKind::Interrupted, "Login cancelled")),
+        _ = wait_for_display_deadline(deadline) => completed_login(result),
+    }
 }
 
 async fn wait_for_display_deadline(deadline: Option<Instant>) {

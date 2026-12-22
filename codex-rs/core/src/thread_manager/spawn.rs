@@ -26,6 +26,7 @@ impl ThreadManagerState {
             InitialHistory::New,
             DiagnosticOrigins::new(),
             Arc::clone(&self.auth_manager),
+            Arc::clone(&self.models_manager),
             agent_control,
             session_source,
             parent_thread_id,
@@ -96,7 +97,7 @@ impl ThreadManagerState {
         let _resume_guard = self.acquire_resume_lease(&initial_history).await;
         // Restore the child's persisted identity and settings, not the sender's.
         let (config, persisted) = ThreadSettingsReconstruction::default()
-            .apply_to(config, &initial_history)
+            .apply_to(config, &initial_history, &self.models_manager)
             .await?;
         if !tokio::fs::metadata(config.cwd.as_path())
             .await
@@ -114,6 +115,7 @@ impl ThreadManagerState {
             initial_history,
             DiagnosticOrigins::new(),
             Arc::clone(&self.auth_manager),
+            Arc::clone(&self.models_manager),
             agent_control,
             session_source,
             parent_thread_id,
@@ -141,6 +143,7 @@ impl ThreadManagerState {
         initial_history: InitialHistory,
         fork_origins: DiagnosticOrigins,
         auth_manager: Arc<AuthManager>,
+        models_manager: SharedModelsManager,
         mut agent_control: AgentControl,
         mut session_source: SessionSource,
         mut parent_thread_id: Option<ThreadId>,
@@ -269,13 +272,6 @@ impl ThreadManagerState {
                 forked_from_thread_id,
             )
             .await;
-        // Explicit resume auth may differ from the manager's startup auth.
-        // Resolve model metadata with the same account as inference.
-        let models_manager = if Arc::ptr_eq(&auth_manager, &self.auth_manager) {
-            Arc::clone(&self.models_manager)
-        } else {
-            build_models_manager(&config, Arc::clone(&auth_manager))
-        };
         let CodexSpawnOk {
             codex, thread_id, ..
         } = Box::pin(Codex::spawn_with_fork_origins(CodexSpawnArgs {
@@ -285,7 +281,6 @@ impl ThreadManagerState {
             auth_manager,
             models_manager,
             environment_manager: Arc::clone(&self.environment_manager),
-            skills_service: Arc::clone(&self.skills_service),
             plugins_manager: Arc::clone(&self.plugins_manager),
             mcp_manager: Arc::clone(&self.mcp_manager),
             code_mode_session_provider: Arc::clone(&self.code_mode_session_provider),

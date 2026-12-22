@@ -41,9 +41,7 @@ use super::attempt::ModelStreamDeliveryObserver;
 use super::attempt::finish_failed_model_attempt;
 use super::attempt::map_response_stream;
 use super::auth_recovery::AuthRequestTelemetryContext;
-use super::auth_recovery::PendingUnauthorizedRetry;
-use super::auth_recovery::handle_unauthorized;
-use super::auth_recovery::is_recoverable_authentication_failure;
+use super::auth_recovery::recover_connection_error;
 use super::request_measurements::SelectedInputRepresentation;
 use super::request_measurements::SelectedOutputTools;
 use super::retained_capture::RetainedRequestCapture;
@@ -112,7 +110,7 @@ impl ModelClientSession {
         let mut auth_recovery = auth_manager
             .as_ref()
             .map(AuthManager::unauthorized_recovery);
-        let mut pending_retry = PendingUnauthorizedRetry::default();
+        let mut pending_retry = None;
         loop {
             // `generate=false` warmup is transport setup rather than a sampling attempt.
             let attempt_clock = (!warmup).then(ModelAttemptClock::new);
@@ -165,7 +163,6 @@ impl ModelClientSession {
                 self.client.attach_cache_comparison(&client_setup, model_info, &mut request)
             };
             let request_auth_context = AuthRequestTelemetryContext::new(
-                client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
                 pending_retry,
             );
@@ -225,7 +222,7 @@ impl ModelClientSession {
                 api_auth: Arc::clone(&client_setup.api_auth),
                 include_attestation: client_setup.include_attestation,
                 responses_metadata,
-                auth_context: request_auth_context.clone(),
+                auth_context: request_auth_context,
                 preconnect: false,
                 progress_deadline: prompt.stream_progress_timeout,
             }));
@@ -261,23 +258,17 @@ impl ModelClientSession {
             }
             match connection_result {
                 Ok(_) => {}
-                Err(ApiError::Transport(unauthorized_transport))
-                    if is_recoverable_authentication_failure(&unauthorized_transport) =>
-                {
-                    pending_retry = PendingUnauthorizedRetry::from_recovery(
-                        handle_unauthorized(
-                            unauthorized_transport,
-                            &mut auth_recovery,
-                            &request_auth_for_recovery,
-                            request_auth_snapshot.as_ref(),
-                            session_telemetry,
-                            self.turn_timing.as_deref().map(|timing| (timing, None)),
-                        )
-                        .await?,
-                    );
+                Err(error) => {
+                    pending_retry = Some(recover_connection_error(
+                        error,
+                        &mut auth_recovery,
+                        &request_auth_for_recovery,
+                        request_auth_snapshot.as_ref(),
+                        session_telemetry,
+                        self.turn_timing.as_deref().map(|timing| (timing, None)),
+                    ).await?);
                     continue;
                 }
-                Err(err) => return Err(map_api_error(err)),
             }
 
             // Keep inherited affinity separate from freshly issued turn state:
@@ -405,7 +396,7 @@ impl ModelClientSession {
                 if let Some(last) = &state.last_cache_receipt {
                     let idle = last.completed.elapsed();
                     let forecast = last.forecast(dispatch.incremental && dispatch.connection == last.connection);
-                    trace!(target: "codex_core::client", forecast, ?idle, prior_input = ?last.input,
+                    trace!(target: "codex_core::client", forecast = forecast.as_str(), ?idle, prior_input = ?last.input,
                         prior_cached = ?last.cached, prior_incremental = last.incremental,
                         responses = last.responses, idle_cache_risk = idle.as_secs() >= 240
                             && last.input.is_some_and(|n| n >= 96_000), "cache forecast");
@@ -477,6 +468,8 @@ impl ModelClientSession {
             // Keep replay capture and transmitted metadata byte-identical.
             stamp_ws_stream_request_preparation_ms(&mut ws_request);
             let mut pending_capture = None;
+            let dispatched_request = Arc::new(OnceLock::<bytes::Bytes>::new());
+            let mut dispatch_finished = None;
             if !warmup && let Some(identity) = attempt_identity.as_ref() {
                 pending_capture = self.client.retain_or_overlap_request_capture(
                     RetainedRequestCapture {
@@ -491,6 +484,17 @@ impl ModelClientSession {
                         replay_snapshot: prompt.replay_snapshot.clone(),
                         dispatch_overlapped: false,
                         publication_gate: None,
+                        dispatch_witness: prompt.replay_snapshot.as_ref().and_then(|snapshot| {
+                            if attempt_prepared.is_none() || !snapshot.canonical_history.iter()
+                                .any(|item| matches!(item, codex_protocol::models::ResponseItem::Compaction { .. }))
+                            {
+                                return None;
+                            }
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            let election = Arc::new(OnceLock::<Arc<AtomicBool>>::new());
+                            dispatch_finished = Some((Arc::clone(&election), tx));
+                            Some((election, rx))
+                        }),
                     },
                     self.turn_timing.as_ref(),
                 ).await?;
@@ -504,8 +508,8 @@ impl ModelClientSession {
             let established_clock = attempt_clock.clone();
             let send_started = Arc::new(AtomicBool::new(false));
             let send_started_for_callback = Arc::clone(&send_started);
-            let dispatched_request = Arc::new(OnceLock::new());
             let dispatched_request_for_callback = Arc::clone(&dispatched_request);
+            let witnessed_request = Arc::clone(&dispatched_request);
             let measurement_dispatch = Arc::new(StdMutex::new(None));
             let measurement_dispatch_for_callback = Arc::clone(&measurement_dispatch);
             let measurement_owner = Arc::clone(&self.prompt_context_measurements);
@@ -522,11 +526,7 @@ impl ModelClientSession {
                     .as_ref()
                     .zip(attempt_clock.as_ref())
                     .map(|(identity, clock)| {
-                        let mut telemetry = ApiTelemetry::new(
-                            request_session_telemetry.clone(),
-                            request_auth_context,
-                            self.client.state.auth_env_telemetry.clone(),
-                        );
+                        let mut telemetry = ApiTelemetry::new(request_session_telemetry.clone());
                         telemetry.logical_request_id = logical_transport_id
                             .clone()
                             .unwrap_or_else(new_sampling_request_id);
@@ -578,6 +578,13 @@ impl ModelClientSession {
                     move || {
                         if let Some(clock) = established_clock {
                             clock.mark_stream_established();
+                        }
+                        // Entering the transport can still result in a proven non-send.
+                        if let Some((election, tx)) = dispatch_finished
+                            && let Some(bytes) = witnessed_request.get()
+                        {
+                            let first = election.get().map(|sent| !sent.swap(true, Ordering::AcqRel));
+                            let _ = tx.send((bytes.clone(), first));
                         }
                     },
                     Some(Arc::new(move || {

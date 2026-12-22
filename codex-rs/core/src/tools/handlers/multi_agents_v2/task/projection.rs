@@ -64,15 +64,19 @@ fn bounded_receipt_projection_with_proof_limit(
     let mut passed = 0_usize;
     let mut failed = 0_usize;
     let mut executions = 0_usize;
+    let mut not_run = 0_usize;
     let mut inspections = 0_usize;
     let mut passed_without_execution = 0_usize;
     let mut passed_without_evidence = 0_usize;
     let mut execution_refs = Vec::new();
     let mut inspection_refs = Vec::new();
     for result in &receipt.criterion_results {
+        match result.status {
+            CriterionStatus::Passed => passed += 1,
+            CriterionStatus::Failed => failed += 1,
+            CriterionStatus::NotRun => not_run += 1,
+        }
         let reported_pass = result.status == CriterionStatus::Passed;
-        passed += usize::from(reported_pass);
-        failed += usize::from(result.status == CriterionStatus::Failed);
         let Some(reference) = &result.evidence_ref else {
             passed_without_evidence += usize::from(reported_pass);
             passed_without_execution += usize::from(reported_pass);
@@ -115,7 +119,7 @@ fn bounded_receipt_projection_with_proof_limit(
             "reported_passed_without_execution_reference": passed_without_execution,
             "reported_passed_without_evidence_reference": passed_without_evidence,
             "failed": failed,
-            "not_run": receipt.criterion_results.len().saturating_sub(passed + failed),
+            "not_run": not_run,
         },
         "criterion_execution_references": execution_refs,
         "criterion_source_inspection_references": inspection_refs,

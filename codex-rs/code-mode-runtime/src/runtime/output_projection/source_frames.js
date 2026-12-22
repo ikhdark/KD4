@@ -115,7 +115,7 @@
       if (!value || typeof value !== 'object') return [];
       if (value.canonical_range && (typeof value.text === 'string' || value.data_base64)) return [value];
       if (Array.isArray(value.results)) return bodies(value.results);
-      return value.selector?.kind === 'search' && value.status === 'ok'
+      return value.selector?.kind === 'search' && value.status === SelectorStatus.Ok
         ? bodies(value.value?.hydrated_ranges || []) : [];
     };
     const local = bodies(fragment);
@@ -183,7 +183,7 @@
           arguments: {artifact_id: source.artifact_id,
             selectors: [{kind: 'bytes', start: range.start, end: range.end}]}}};
       }
-      if (item.selector?.kind === 'search' && item.status === 'ok' && item.value?.hydrated_ranges)
+      if (item.selector?.kind === 'search' && item.status === SelectorStatus.Ok && item.value?.hydrated_ranges)
         return {...item, value: {...item.value, hydrated_ranges: resolve(item.value.hydrated_ranges)}};
       return item;
     };
@@ -244,7 +244,7 @@
           && typeof source.path === 'string' && source.path.length > 0
           && typeof source.environment_id === 'string' && typeof source.artifact_id === 'string'
           && typeof source.source_sha256 === 'string' && /^[0-9a-f]{64}$/.test(source.source_sha256)
-          && original.every(row => row.selector?.kind === 'lines' && row.status === 'ok'
+          && original.every(row => row.selector?.kind === 'lines' && row.status === SelectorStatus.Ok
             && row.complete === true && row.canonical_range && !row.continuation)) {
         const {selector, canonical_range, complete, text_lines, ...scope} = raw.texts[0].source;
         for (const {source: label} of raw.texts)

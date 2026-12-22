@@ -354,11 +354,11 @@ pub fn canonical_number(raw: &str) -> Option<Cow<'_, str>> {
 
     let significant = &digits[..significant_len];
     let unsigned_len = if shift >= 0 {
-        point as usize
+        usize::try_from(point).ok()?
     } else if point > 0 {
         significant.len() + 1
     } else {
-        2 + (-shift) as usize
+        2 + usize::try_from(-shift).ok()?
     };
     let mut output = String::with_capacity(unsigned_len + usize::from(negative));
     if negative {
@@ -366,15 +366,15 @@ pub fn canonical_number(raw: &str) -> Option<Cow<'_, str>> {
     }
     if shift >= 0 {
         push_digits(&mut output, significant);
-        output.extend(std::iter::repeat_n('0', shift as usize));
+        output.extend(std::iter::repeat_n('0', usize::try_from(shift).ok()?));
     } else if point > 0 {
-        let point = point as usize;
+        let point = usize::try_from(point).ok()?;
         push_digits(&mut output, &significant[..point]);
         output.push('.');
         push_digits(&mut output, &significant[point..]);
     } else {
         output.push_str("0.");
-        output.extend(std::iter::repeat_n('0', (-point) as usize));
+        output.extend(std::iter::repeat_n('0', usize::try_from(-point).ok()?));
         push_digits(&mut output, significant);
     }
     Some(Cow::Owned(output))

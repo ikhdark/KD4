@@ -249,6 +249,7 @@ static MAX_LEVEL: AtomicUsize = AtomicUsize::new(LevelFilter::OFF_USIZE);
 impl<'a> Metadata<'a> {
     /// Construct new metadata for a span or event, with a name, target, level, field
     /// names, and optional source code location.
+    #[expect(clippy::too_many_arguments, reason = "The const metadata constructor is called by exported tracing macros")]
     pub const fn new(
         name: &'static str,
         target: &'a str,

@@ -5,6 +5,8 @@ use serde_json::Value as JsonValue;
 use super::ExecCommandToolOutput;
 use super::ToolOutput;
 
+pub(super) use codex_code_mode::command_outcome::RecoveryScope;
+
 impl ExecCommandToolOutput {
     pub(crate) fn output_drained(&self) -> Option<bool> {
         match (self.process_output.as_ref(), self.session_capabilities) {
@@ -98,7 +100,7 @@ impl ExecCommandToolOutput {
             .then_some(crate::tools::command_output_artifact::MAX_COMMAND_LOG_BYTES)
     }
 
-    pub(super) fn recovery_scope(&self, selectors: &[JsonValue]) -> Option<&'static str> {
+    pub(super) fn recovery_scope(&self, selectors: &[JsonValue]) -> Option<RecoveryScope> {
         let artifact = self.raw_output_artifact.as_ref()?;
         let [selector] = selectors else { return None; };
         if selector["kind"] == "bytes"
@@ -106,15 +108,15 @@ impl ExecCommandToolOutput {
             && selector["end"].as_u64() == Self::live_log_bound(artifact).or(artifact.retained_bytes())
         {
             return Some(if artifact.is_plain_command_log() {
-                "retained_command_log"
+                RecoveryScope::RetainedCommandLog
             } else {
-                "retained_artifact_may_overlap_display"
+                RecoveryScope::RetainedArtifactMayOverlapDisplay
             });
         }
         if self.output_ranges.as_ref().is_some_and(|ranges| ranges.gap.is_some())
             && selector["kind"] == "bytes"
         {
-            return Some("collector_scope_may_overlap_display");
+            return Some(RecoveryScope::CollectorScopeMayOverlapDisplay);
         }
         None
     }

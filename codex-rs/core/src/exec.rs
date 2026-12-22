@@ -558,7 +558,7 @@ async fn exec(
                 if let Some(timing) = timing {
                     timing.mark_exec_process_exited();
                 }
-                root_observation.cleanup_observed("root_reaped; descendants_unknown");
+                root_observation.root_reaped();
                 tracing::debug!(lifecycle_id, %root_status, "uncontained exec root reaped");
             },
         );
@@ -579,7 +579,7 @@ async fn exec(
     )
     .await;
     if result.is_ok() {
-        observation.cleanup_observed("root_reaped; descendants_unknown");
+        observation.root_reaped();
     }
     result
 }

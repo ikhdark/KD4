@@ -1,15 +1,20 @@
 use std::collections::BTreeMap;
 
+use codex_tool_artifacts::source::ranges::ByteEncoding;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
 
 use crate::tools::handlers::read_tool_output_spec::ITEM_LANGUAGES;
+use crate::tools::handlers::read_tool_output_spec::enum_values;
 use crate::tools::handlers::read_tool_output_spec::file_selector_schema;
+use crate::tools::handlers::read_tool_output_spec::search_hydration_help;
 use crate::tools::handlers::read_tool_output_spec::selection_batch;
 
 use super::DEFAULT_FILE_READ_TOKEN_CEILING;
 use super::MAX_FILE_MIB;
+
+use super::arguments::ReadIntent;
 
 mod output;
 
@@ -18,6 +23,7 @@ const MODULE_BROWSE_HELP: &str = concat!(
     "unclassified whole files stay exact. ",
     "Symbols, outline and zero-offset searches imply browsing. ",
     "Use intent:exact for path-specific reads, edits and verification. ",
+    "intent:confined reads a cwd-relative snapshot without following links or using replay; not for inspection credit. ",
     "A missing .rs may resolve to one declared owner: path and resolved_path identify the source; ",
     "requested_path and module_resolution explain the substitution. ",
     "Never use a substituted snapshot as edit or proof input.",
@@ -79,8 +85,6 @@ pub(crate) fn eager_read_file_description() -> String {
             "larger filesystem files take bytes, tail, lines and literal search without enclosing via revision-guarded live ranges. ",
             "Use read_file with if_file_revision for live continuations and missing_context, not read_tool_output. ",
             "For original bytes pass encoding:\"hex\" or \"base64\" beside path, not inside the bytes selector. ",
-            "For host skills use skill:<name> or an exact skill:catalog locator; ",
-            "incomplete discovery requires an exact locator. ",
             "For raw filesystem bytes use `resolve_tool(\"read_file\").section(\"raw_byte_ranges\")`; ",
             "for paging, UTF-16, HTML and unsupported text see `section(\"details\")`.\n\n",
             "Live byte results preserve selector_index, including duplicates. ",
@@ -88,6 +92,7 @@ pub(crate) fn eager_read_file_description() -> String {
             "A print keeps the full source_sha256 and omits what only restates success, so no complete or status means a complete selection, and file_complete distinguishes whole-file from bounded reads; ",
             "follow continuation only when provided. ",
             "Script values keep every field: path, total_lines, source_sha256, canonical_bytes, complete, file_complete, retained_artifact_complete, results[]{{selector,status,complete,canonical_range,exact_bytes,text|value|data_hex|data_base64}} and, when partial, artifact_id, continuation and page_selectors. ",
+            search_hydration_help!(),
             "A UTF-8 byte selection without an explicit encoding returns text and its byte length in exact_bytes. ",
             "Explicit hex/base64 uses read_mode:byte_ranges: file_revision guards later raw pages; ",
             "it is not source_sha256 and cannot bind a raw prefix to a text or structured snapshot. ",
@@ -113,7 +118,12 @@ pub(super) fn create_read_file_tool() -> ToolSpec {
                 "batch known ranges here. ",
                 "On text snapshots, tail selects the last lines within a byte limit; ",
                 "check value.requested_lines_complete. ",
-                "Other selectors: search returns text in results[].value.hydrated_ranges (enclosing:true adds enclosing {ITEM_LANGUAGES} items), json_pointer a complete JSON value, structured projects/filters JSON, JSONL, CSV or TSV rows, {{\"kind\":\"section\",\"id\":\"outline\"}} lists items, symbol and enclosing share its parser with qualified names (Type::method or Class.method) to disambiguate. ",
+                search_hydration_help!(),
+                "Search with enclosing:true adds enclosing {ITEM_LANGUAGES} items. ",
+                "Other selectors: json_pointer returns a complete JSON value, ",
+                "structured projects/filters JSON, JSONL, CSV or TSV rows, ",
+                "{{\"kind\":\"section\",\"id\":\"outline\"}} lists items, ",
+                "symbol and enclosing share its parser with qualified names (Type::method or Class.method) to disambiguate. ",
                 "Oversized selections return child_selectors.",
             ),
             ITEM_LANGUAGES = ITEM_LANGUAGES,
@@ -129,7 +139,8 @@ pub(super) fn create_read_file_tool() -> ToolSpec {
                 "Unsupported display text is withheld before selection: read_mode:unsupported_text returns file_bytes and classification (kind/confidence/reason, not proof of binary). ",
                 "On eligible UTF-8 control-byte refusals, literal_positions reports exact non-overlapping counts and bounded original-byte offsets for requested plain literals without returning text or granting inspection credit. ",
                 "A small likely-binary file may have a complete immutable artifact_id and canonical_bytes for read_tool_output byte recovery; ",
-                "otherwise use the bounded 256-byte hex/base64 binary_recovery recipes. ",
+                "otherwise use the bounded 256-byte hex/base64 binary_recovery recipes only when supplied. ",
+                "Confined reads never offer live byte recovery; do not remove confinement to retry. ",
                 "Invalid UTF-8 alone is unknown encoding, not proven binary; ",
                 "BOM-marked UTF-16 is decoded before control-character classification. ",
                 "Original-byte pages encode unsupported text as data_base64 with per-result classification applying only to that range. ",
@@ -161,7 +172,7 @@ pub(super) fn create_read_file_tool() -> ToolSpec {
                 file_help!(known_code),
                 ". ",
                 file_help!(preview),
-                "Host-owned skill/context guidance keeps its existing delivery budget. ",
+                "Host-owned context guidance keeps its existing delivery budget. ",
                 "Default HTML outside the workspace may be rendered as text: hashes, ranges and recovery then describe that text; ",
                 "use explicit selectors for exact original markup. ",
                 file_help!(recovery),
@@ -174,8 +185,6 @@ pub(super) fn create_read_file_tool() -> ToolSpec {
                 ", not the entire recovered result. ",
                 "Omit revision for current contents; ",
                 "revision reads resolve immutable Git objects and reuse the same selectors and snapshots. ",
-                "Pass a skill: locator to read its SKILL.md; ",
-                "skills use their own provider.\n\n",
                 "For raw binary inspection of any current file size, set top-level encoding:hex or encoding:base64 with explicit zero-based half-open bytes selectors (each selector has kind, start and end). ",
                 "This uses read_mode:byte_ranges, returning data_hex or data_base64 and exact canonical_range offsets, never decoded text. ",
                 "Use file_revision as if_file_revision for later raw pages; ",
@@ -203,9 +212,9 @@ pub(super) fn create_read_file_tool() -> ToolSpec {
         strict: false,
         defer_loading: None,
         parameters: JsonSchema::object(BTreeMap::from([
-            ("path".to_string(), JsonSchema::string(Some("File path, relative to the environment cwd or absolute, `skill:<name>` or a catalog `skill:` locator, `skill:catalog` for enabled skill metadata, `context:desktop` for Desktop guidance, `context:imagegen` for the configured raster workflow, `context:workflow-evidence` for diagnostic/evidence-role and metric-attribution guidance, `context:exec-reference` for the Code Mode helper and native-contract index, `context:resume-state` for a read-only durable-operation/process/artifact inventory, or the `context:unsettled-tools/<offset>` recovery_path from a resume notice. Unfiltered full-access recovery includes /work_graph: recent historical endpoint digests, discontinuities, open plan IDs and validation status. Resume inventory supports conjunctive resume_filter selection by parent_cell_id, call_id, artifact_id, numeric session_id or unresolved_only; selected terminal metadata remains visible. It defaults to a bounded /outstanding summary (recent_terminal_operations lists up to four latest recorded terminal handles when unfiltered; check exit, drain and artifact separately); its full immutable inventory stays in this read's retained artifact. Recover exact JSON pointers or structured pages through read_tool_output, not another inventory call. Counts include omitted history; this grants no live control authority.".to_string()))),
-            ("intent".to_string(), JsonSchema { enum_values: Some(vec!["browse".into(), "exact".into()]), ..JsonSchema::string(Some(MODULE_BROWSE_HELP.into())) }),
-            ("encoding".to_string(), JsonSchema { enum_values: Some(vec!["hex".into(), "base64".into()]), ..JsonSchema::string(Some("Explicit raw-byte output for filesystem bytes-only selectors at any file size. hex returns lowercase data_hex; base64 returns standard padded data_base64. No text decoding or execution. Uses bounded live ranges, not whole-file snapshots; cannot combine with revision or if_source_hash.".into())) }.allow_null()),
+            ("path".to_string(), JsonSchema::string(Some("File path, relative to the environment cwd or absolute, `context:desktop` for Desktop guidance, `context:imagegen` for the configured raster workflow, `context:workflow-evidence` for diagnostic/evidence-role and metric-attribution guidance, `context:exec-reference` for the Code Mode helper and native-contract index, `context:resume-state` for a read-only durable-operation/process/artifact inventory, or the `context:unsettled-tools/<offset>` recovery_path from a resume notice. Unfiltered full-access recovery includes /work_graph: recent historical endpoint digests, discontinuities, open plan IDs and validation status. Resume inventory supports conjunctive resume_filter selection by parent_cell_id, call_id, artifact_id, numeric session_id or unresolved_only; selected terminal metadata remains visible. It defaults to a bounded /outstanding summary (recent_terminal_operations lists up to four latest recorded terminal handles when unfiltered; check exit, drain and artifact separately); its full immutable inventory stays in this read's retained artifact. Recover exact JSON pointers or structured pages through read_tool_output, not another inventory call. Counts include omitted history; this grants no live control authority.".to_string()))),
+            ("intent".to_string(), JsonSchema { enum_values: Some(enum_values(ReadIntent::ALL)), ..JsonSchema::string(Some(MODULE_BROWSE_HELP.into())) }),
+            ("encoding".to_string(), JsonSchema { enum_values: Some(enum_values(ByteEncoding::ALL)), ..JsonSchema::string(Some("Explicit raw-byte output for filesystem bytes-only selectors at any file size. hex returns lowercase data_hex; base64 returns standard padded data_base64. No text decoding or execution. Uses bounded live ranges, not whole-file snapshots; cannot combine with revision or if_source_hash.".into())) }.allow_null()),
             ("revision".to_string(), JsonSchema::string(Some("Read an exact Git blob at this commit revision instead of the workspace. Path is repository-root-relative (repository selected by environment cwd). Resolves once to immutable commit_oid/blob_oid in git_source; reuse returned commit_oid as revision to pin later selectors, or recover the retained snapshot. All source selectors and the 8 MiB UTF-8 limit apply. Local environments with full disk read access only; no fetching, filters, text conversion or replacement objects. Historical path/URI are distinct from workspace evidence. Omit for current contents.".into())).allow_null()),
             ("if_file_revision".to_string(), JsonSchema::string(Some("Opaque file_revision from a live filesystem byte-range read at any file size. Requires live filesystem selectors (bytes, lines, tail or non-enclosing literal search) and refuses changed file identity or metadata. Not a hash, snapshot, or if_source_hash freshness shortcut. Cannot combine with revision or if_source_hash.".into())).allow_null()),
             ("if_source_hash".to_string(), JsonSchema { pattern: Some("^[0-9a-fA-F]{12,64}$".into()), ..JsonSchema::string(Some("Optional source_sha256 from a previous read, whole or a 12–64 character hexadecimal prefix: on a match returns unchanged:true without content or retention. Reacquire current contents through the same authorized owner and compare the whole selected representation, not just requested ranges. On a match and complete selector resolution, return unchanged:true without content or retention; invalid, missing or partial selections keep their normal results. Omit when you need content (including a new selection); a match is not evidence that you previously acquired these selectors. Default rendered HTML and explicit exact markup have different identities.".to_string())) }.allow_null()),

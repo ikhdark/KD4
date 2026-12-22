@@ -151,12 +151,60 @@ impl SessionConfiguration {
         }
     }
 
+    pub(crate) async fn inherited_effort_for_model(
+        models_manager: &SharedModelsManager,
+        config: &Config,
+        model: &str,
+        effort: &ReasoningEffortConfig,
+    ) -> CodexResult<Option<ReasoningEffortConfig>> {
+        let info = models_manager
+            .get_model_info(model, &config.to_models_manager_config(), config.http_client_factory())
+            .await?;
+        Ok(Self::compatible_inherited_effort(&info, effort))
+    }
+
+    /// Validate the wire value, but retain the picker selection (including Ultra)
+    /// when it is compatible with the new model.
+    pub(in crate::session) fn compatible_inherited_effort(
+        info: &ModelInfo,
+        effort: &ReasoningEffortConfig,
+    ) -> Option<ReasoningEffortConfig> {
+        let wire = crate::client::request_effort_for_model(info, Some(effort.clone()));
+        crate::client::validate_request_effort_for_model(info, wire.as_ref())
+            .is_ok()
+            .then(|| effort.clone())
+    }
+
+    pub(in crate::session) async fn resolve_model_switch(
+        &self,
+        models_manager: &SharedModelsManager,
+        updates: &mut SessionSettingsUpdate,
+    ) -> ConstraintResult<()> {
+        if let Some(model) = &updates.model
+            && model != &self.model
+            && updates.reasoning_effort.is_none()
+            && let Some(effort) = &self.model_reasoning_effort
+        {
+            let inherited = Self::inherited_effort_for_model(
+                models_manager,
+                &self.original_config_do_not_use,
+                model,
+                effort,
+            )
+            .await
+            .map_err(|error| codex_config::ConstraintError::UpdateRejected {
+                reason: error.to_string(),
+            })?;
+            updates.reasoning_effort = Some(inherited);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn apply_async(
         &self,
-        updates: &SessionSettingsUpdate,
+        updates: SessionSettingsUpdate,
     ) -> ConstraintResult<Self> {
         let configuration = self.clone();
-        let updates = updates.clone();
         tokio::task::spawn_blocking(move || configuration.apply(&updates))
             .await
             .map_err(|error| codex_config::ConstraintError::UpdateRejected {

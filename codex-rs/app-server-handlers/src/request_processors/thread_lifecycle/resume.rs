@@ -127,6 +127,7 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
             resume_turns = state.resume_turns_snapshot(usize::MAX, SortDirection::Asc, TurnItemsView::Full)
                 .map(|page| page.turns);
         } else if let Some(params) = pending.initial_turns_page.as_ref() {
+            listener_usage = state.listener_usage().or_else(|| state.indexed_usage());
             indexed_initial_page = state.resume_turns_snapshot(
                 crate::request_processors::thread_processor::thread_page_size(params.limit),
                 params.sort_direction.unwrap_or(SortDirection::Desc),
@@ -201,7 +202,8 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
             }
         }
     } else {
-        (thread, None, history_items, active_turn)
+        let usage = listener_usage.map(|(turn_id, info)| TokenUsageReplaySnapshot { turn_id, info });
+        (thread, usage, history_items, active_turn)
     };
 
     let thread_status = thread_watch_manager

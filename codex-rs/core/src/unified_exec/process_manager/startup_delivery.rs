@@ -11,11 +11,11 @@ impl PendingStartupCompletion {
             self.begin = match append.await {
                 Ok(Ok(())) => StartupBegin::Persisted,
                 Ok(Err(error)) => StartupBegin::Unconfirmed {
-                    observed: true,
+                    kind: AppendFailureKind::Failed,
                     message: format!("startup Begin rollout append failed: {error}"),
                 },
                 Err(error) => StartupBegin::Unconfirmed {
-                    observed: false,
+                    kind: AppendFailureKind::Unknown,
                     message: format!("startup Begin rollout append outcome is unknown: {error}"),
                 },
             };
@@ -54,7 +54,7 @@ impl PendingStartupCompletion {
                     StartupBegin::Accepted
                 }
                 Err(_) => StartupBegin::Unconfirmed {
-                    observed: false,
+                    kind: AppendFailureKind::Unknown,
                     message: "startup Begin dispatch panicked before its outcome was observed".into(),
                 },
             };
@@ -70,8 +70,8 @@ impl PendingStartupCompletion {
         self.deliver_begin(&session).await;
         match self.begin {
             StartupBegin::Accepted => {}
-            StartupBegin::Unconfirmed { observed, message } => {
-                append.settle(Some((observed, message)));
+            StartupBegin::Unconfirmed { kind, message } => {
+                append.settle(Some((kind, message)));
                 return;
             }
             StartupBegin::LiveOnly
@@ -145,6 +145,11 @@ pub(super) fn start_direct_completion(
     let session = Arc::clone(&context.session);
     let turn = Arc::clone(&context.turn);
     let call_id = context.call_id.clone();
+    // An exited direct reply can beat the durable End when the relay drain
+    // exceeds its deadline. Queue the observation before returning custody.
+    if drain_relay && let Some(environment) = process.environment.get() {
+        crate::tools::handlers::workspace::compilation::schedule(&turn, &session, &call_id, environment);
+    }
     let command = request.command_for_safety.clone();
     let process_id = request.process_id.to_string();
     let tty = request.tty;

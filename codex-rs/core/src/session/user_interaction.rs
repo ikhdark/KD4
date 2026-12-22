@@ -7,19 +7,6 @@ use crate::state::UserInputOutcome;
 use codex_protocol::protocol::RequestUserInputEvent;
 
 impl Session {
-    pub async fn request_user_input(
-        &self,
-        turn_context: &TurnContext,
-        call_id: String,
-        args: RequestUserInputArgs,
-    ) -> Option<RequestUserInputResponse> {
-        // Approval prompts must wait for an actual answer.
-        self.request_user_input_with_outcome(turn_context, call_id, args, None)
-            .await
-            .ok()
-            .flatten()
-    }
-
     pub(crate) async fn request_user_input_with_outcome(
         &self,
         turn_context: &TurnContext,

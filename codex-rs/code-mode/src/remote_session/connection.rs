@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use codex_code_mode_protocol::host::FramedReader;
 use codex_code_mode_protocol::host::FramedWriter;
+use codex_code_mode_protocol::host::LifecycleStage;
 use codex_code_mode_protocol::host::MAX_IN_FLIGHT_REQUESTS;
 use codex_code_mode_protocol::host::MAX_PENDING_DELEGATE_REQUESTS;
 use codex_utils_pty::ManagedRootProcess;
@@ -111,9 +112,7 @@ impl HostProcessGuard {
 
     fn record_reaped(mut self) {
         if let Some(owned) = self.owned.take() {
-            owned
-                .observation
-                .cleanup_observed("root_reaped; descendants_unknown");
+            owned.observation.root_reaped();
         }
     }
 }
@@ -204,7 +203,7 @@ impl Connection {
 
         let host_process_id = host.child.id();
         tracing::debug!(?host_process_id, host_program = %host_program.display(),
-            stage = "spawned", "code-mode host lifecycle");
+            stage = LifecycleStage::Spawned.as_str(), "code-mode host lifecycle");
         if let Some(stderr) = host.child.stderr.take() {
             tokio::spawn(async move {
                 drain_host_stderr(stderr, host_process_id).await;
@@ -240,7 +239,7 @@ impl Connection {
             }
         };
 
-        tracing::debug!(?host_process_id, stage = "handshake_ready",
+        tracing::debug!(?host_process_id, stage = LifecycleStage::HandshakeReady.as_str(),
             "code-mode host lifecycle");
         let (command_tx, command_rx) = mpsc::channel(IPC_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(IPC_CHANNEL_CAPACITY);

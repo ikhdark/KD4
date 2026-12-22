@@ -221,14 +221,17 @@ impl LiveThread {
         // uncertain batch or acknowledge metadata derived from a partial prefix.
         metadata_sync.history_observation_uncertain = true;
         metadata_sync.append_ordering_uncertain = true;
-        if barrier == AppendBarrier::Compaction {
-            self.thread_store.commit_checkpoint(
-                self.thread_id, items.to_vec(), &origins, &self.compaction_uncertain,
-            ).await?;
-        } else {
-            self.thread_store
-                .append_persisted_items_ordered_with_origins(self.thread_id, items.as_slice(), origins)
-                .await?;
+        match barrier {
+            AppendBarrier::Compaction => {
+                self.thread_store.commit_checkpoint(
+                    self.thread_id, items.to_vec(), &origins, &self.compaction_uncertain,
+                ).await?;
+            }
+            AppendBarrier::Ordered | AppendBarrier::Flush => {
+                self.thread_store
+                    .append_persisted_items_ordered_with_origins(self.thread_id, items.as_slice(), origins)
+                    .await?;
+            }
         }
         metadata_sync.append_ordering_uncertain = false;
         // Commit measurements in canonical acceptance order, not arrival order.
@@ -243,32 +246,25 @@ impl LiveThread {
             metadata_sync.observe_appended_items(items.as_slice(), git_origin);
             metadata_sync.history_observation_uncertain = false;
         }
-        if barrier == AppendBarrier::Compaction {
-            // The checkpoint is now canonical. A metadata failure must not leave
-            // the live owner on the previous window. Retain settlement for retry.
-            let settlement = async {
-                self.settle_uncertain_history_after_barrier(&mut metadata_sync)
-                    .await?;
-                let update = metadata_sync.take_due_pending_update_for_existing_history();
-                self.apply_pending_metadata_update(&mut metadata_sync, update).await
+        match barrier {
+            AppendBarrier::Ordered => {}
+            AppendBarrier::Compaction => {
+                // The checkpoint is now canonical. A metadata failure must not leave
+                // the live owner on the previous window. Retain settlement for retry.
+                if let Err(error) = self.settle_due_metadata_after_barrier(&mut metadata_sync).await {
+                    warn!(
+                        target: "codex_thread_store::live_thread",
+                        %error, thread_id = %self.thread_id, "compaction durable; metadata settlement pending"
+                    );
+                }
+                self.compaction_uncertain.store(false, Ordering::Release);
             }
-            .await;
-            if let Err(error) = settlement {
-                warn!(
-                    target: "codex_thread_store::live_thread",
-                    %error, thread_id = %self.thread_id, "compaction durable; metadata settlement pending"
-                );
+            AppendBarrier::Flush => {
+                // Acceptance and durability are separate: a failed barrier retains
+                // observations for recovery without resubmitting the batch.
+                self.thread_store.flush_thread(self.thread_id).await?;
+                self.settle_due_metadata_after_barrier(&mut metadata_sync).await?;
             }
-            self.compaction_uncertain.store(false, Ordering::Release);
-        } else if barrier == AppendBarrier::Flush {
-            // Acceptance and durability are separate: a failed barrier retains
-            // observations for recovery without resubmitting the batch.
-            self.thread_store.flush_thread(self.thread_id).await?;
-            self.settle_uncertain_history_after_barrier(&mut metadata_sync)
-                .await?;
-            let update = metadata_sync.take_due_pending_update_for_existing_history();
-            self.apply_pending_metadata_update(&mut metadata_sync, update)
-                .await?;
         }
         Ok(())
     }

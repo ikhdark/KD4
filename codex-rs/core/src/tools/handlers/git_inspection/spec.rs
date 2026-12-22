@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 
+use codex_git_utils::{DiffComparison, LiteralDirection, PatchEncoding, RangeTraversal};
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
 use serde_json::json;
 
 use super::DEFAULT_MAX_COMMITS;
+use super::LayerEncoding;
 use super::default_limits;
 
 pub(super) fn create_git_inspection_tool() -> ToolSpec {
@@ -25,9 +27,9 @@ pub(super) fn create_git_inspection_tool() -> ToolSpec {
         ("max_patch_bytes".to_string(), bounded(0, 131_072, format!("Maximum returned patch text bytes; default {default_patch}, or 0 with source_ranges. Hex patches carry half as many raw bytes. 0 does not return a patch; without source_ranges it captures metadata only. A truncated patch is an exact prefix and may end mid-hunk."))),
         ("max_files".to_string(), bounded(1, 1000, format!("Maximum file records returned; default {default_files}. Totals cover the full selected endpoint diff, even if records/patch are truncated."))),
     ]);
-    properties.insert("traversal".to_string(), JsonSchema::string_enum(vec![json!("all_parents"), json!("first_parent")], Some("Default all_parents. History only: selects base..head reachability traversal; merges included once, no per-commit diffs/statistics are summed.".into())));
+    properties.insert("traversal".to_string(), JsonSchema::string_enum(RangeTraversal::ALL.map(|value| json!(value)).into(), Some("Default all_parents. History only: selects base..head reachability traversal; merges included once, no per-commit diffs/statistics are summed.".into())));
     properties.insert("max_commits".to_string(), bounded(1, 1000, format!("History only: maximum topologically ordered commit records returned; default {DEFAULT_MAX_COMMITS}. total_commits is separate.")));
-    properties.insert("comparison".to_string(), JsonSchema::string_enum(vec![json!("staged"), json!("unstaged"), json!("revisions")], Some("Required. staged: captured HEAD (or unborn empty tree) to live index; unstaged: live index to working tree; revisions: explicit base/head commit trees. Never combines staged and unstaged.".into())));
+    properties.insert("comparison".to_string(), JsonSchema::string_enum(DiffComparison::ALL.map(|value| json!(value)).into(), Some("Required. staged: captured HEAD (or unborn empty tree) to live index; unstaged: live index to working tree; revisions: explicit base/head commit trees. Never combines staged and unstaged.".into())));
     properties.insert("literal_history".to_string(), JsonSchema::string(Some("Opt-in Git text patch history for one case-sensitive literal of 1–256 UTF-8 bytes, no CR/LF/NUL. Requires comparison:revisions, head and 1–64 literal paths, without base or diff/history options other than max_commits (1–100, default 50). Counts added and deleted matching lines, not occurrences or context. Uses Git path-limited history, no merge diffs or rename following; refuses ambiguous or shallow history.".into())));
     properties.insert("include_history".to_string(), JsonSchema::boolean(Some("Default false. With comparison:revisions and explicit base/head, also summarize base..head commits, ancestry/merge bases and shallow-history uncertainty. Returns the commit-range result with endpoint_diff separate from reachability history; paths limit only that diff. Enables traversal/max_commits, excludes source_ranges, and defaults max_patch_bytes/max_files to 8192/30 instead of 16384/50. Reversions can have commits but no endpoint changes; statistics are never summed across commits.".into())));
     properties.insert("use_merge_base".to_string(), JsonSchema::boolean(Some("Default false. For revisions without include_history, compare the sole common ancestor tree to the captured head tree. Returns the original requested base as merge_base_selection.requested_base; from identifies the ancestor. Shallow, unrelated, ambiguous or unavailable ancestry is refused; no fetches.".into())));
@@ -38,7 +40,7 @@ pub(super) fn create_git_inspection_tool() -> ToolSpec {
         ("if_diff_sha256".into(), JsonSchema::string(Some("Optional diff_sha256 from a previous patch-bearing inspect_git/diff with identical paths/context. Metadata-only identities cannot guard source ranges. Refuse stale coordinates if any captured content, endpoint commit or metadata differs. Omit only when requesting newly resolved hunks rather than reusing prior coordinates.".into()))),
     ]), None, Some(false.into())));
     properties.insert("layer_view".into(), JsonSchema::boolean(Some("Default false. Opt in to the exact file layer observation using comparison:staged and one paths entry instead of diff options. Returns exact UTF-8 text or hex and SHA-256 as read (including CRLF); committed and index layers include Git OID/mode. Missing layers are null. Regular files only, up to 4096 bytes per layer. Non-atomic; observation checks may refuse detected changes. Git administrative/nested paths and unmerged entries are refused.".into())));
-    properties.insert("layer_encoding".into(), JsonSchema::string_enum(vec![json!("utf8_or_hex"), json!("hex")], Some("Layer view only. Default utf8_or_hex: data_encoding identifies lossless data_utf8 or data_hex. Request hex to keep data_hex for all layers.".into())));
+    properties.insert("layer_encoding".into(), JsonSchema::string_enum(vec![json!(LayerEncoding::Utf8OrHex), json!(LayerEncoding::Hex)], Some("Layer view only. Default utf8_or_hex: data_encoding identifies lossless data_utf8 or data_hex. Request hex to keep data_hex for all layers.".into())));
     properties.insert("compact_layer_contents".into(), JsonSchema::boolean(Some("Layer view only. Default false. Put each exact body once in layer_contents; each non-null layer links to its body with a zero-based content_index and retains its own identity and byte count. layer_encoding still controls body encoding.".into())));
     properties.insert("if_layer_sha256".into(), JsonSchema::string(Some("Optional observation_sha256 from a prior layer_view of the same exact path. Refuse a changed observation; this is not an atomic snapshot token.".into())));
     let purpose = "Inspect one explicit Git comparison: staged, unstaged, or two immutable revisions. For staged with exactly one literal path, layer_view:true is a separate non-atomic observation of committed, index and raw worktree contents, including untracked or missing layers. For revisions, use_merge_base:true selects the sole common ancestor instead of the supplied base as the left diff endpoint; it cannot be combined with include_history. For revisions, include_history:true also returns the base..head commit-range summary with endpoint_diff separate from commit history; traversal/max_commits apply only to history. Otherwise optional source_ranges resolves hunks into exact old/new source text and line ranges with configurable context from the SAME Git capture, binding each side to its path/mode/blob OID, including deletions and renames. Zero line_count denotes an anchor, not a source line. Working-tree blob IDs identify captured normalized content, not stored/recoverable objects or current raw bytes. diff_sha256 binds the full capture even when returned patch/files are truncated. A metadata_only capture has null total_patch_bytes and patch_truncated and cannot guard source ranges. Use source_ranges.if_diff_sha256 with matching paths/context and a patch-bearing capture to reject stale coordinates. Binary/non-UTF-8/non-regular source ranges remain explicitly unavailable; pure renames/mode changes have no source hunks. Coverage is only changed lines with context, never complete behavioral review or read_file history/retention credit. Returns comparison endpoints, status/modes/raw OIDs, rename similarity, binary flags and exact Git patch hunks; never reconstructs diffs from turn patch tracking.";
@@ -59,11 +61,11 @@ pub(super) fn create_git_inspection_tool() -> ToolSpec {
 fn layer_output_schema() -> serde_json::Value {
     let string = json!({"type":"string"});
     let payload = json!({"type":"object","additionalProperties":false,"properties":{
-        "data_encoding":{"type":"string","enum":["utf8","hex"]},
+        "data_encoding":{"type":"string","enum":PatchEncoding::ALL},
         "data_hex":string,"data_utf8":string
     },"required":["data_encoding"],"oneOf":[
-        {"properties":{"data_encoding":{"const":"utf8"},"data_hex":false},"required":["data_utf8"]},
-        {"properties":{"data_encoding":{"const":"hex"},"data_utf8":false},"required":["data_hex"]}
+        {"properties":{"data_encoding":{"const":PatchEncoding::Utf8},"data_hex":false},"required":["data_utf8"]},
+        {"properties":{"data_encoding":{"const":PatchEncoding::Hex},"data_utf8":false},"required":["data_hex"]}
     ]});
     let layer = |blob, compact| {
         let mut layer = if compact {
@@ -115,7 +117,7 @@ fn literal_history_schema() -> serde_json::Value {
         "commits_truncated":{"type":"boolean"},
         "commits":{"type":"array","items":{"type":"object","additionalProperties":false,
             "properties":{"commit_oid":string,"added_matching_lines":count,"removed_matching_lines":count,
-                "direction":{"type":"string","enum":["introduced","removed","mixed"]}},
+                "direction":{"type":"string","enum":LiteralDirection::ALL}},
             "required":["commit_oid","added_matching_lines","removed_matching_lines","direction"]}}},
         "required":["environment_id","head_commit_oid","literal","paths","commits","commits_truncated"]})
 }
@@ -135,12 +137,12 @@ fn output_schema(range: bool) -> serde_json::Value {
         "binary":boolean,"additions":{"type":["integer","null"]},"deletions":{"type":["integer","null"]}},
         "required":["status","old_path","new_path","old_mode","new_mode","old_oid","new_oid","similarity_percent","binary","additions","deletions"]});
     let mut diff = json!({"type":"object","additionalProperties":false,"properties":{
-        "repository_root":string,"comparison":{"type":"string","enum":["staged","unstaged","revisions"]},
+        "repository_root":string,"comparison":{"type":"string","enum":DiffComparison::ALL},
         "from":endpoint,"to":endpoint,"paths":strings,"unmatched_paths":strings,"git_args":strings,"filter_policy":string,"path_selection":{"type":"string","enum":["post_rename"]},
         "untracked_included":boolean,"coherent_snapshot_verified":boolean,
         "total_files":integer,"files":{"type":"array","items":file},"files_truncated":boolean,
         "additions":integer,"deletions":integer,"binary_files":integer,"patch":string,
-        "patch_encoding":{"type":"string","enum":["utf8","hex"]},
+        "patch_encoding":{"type":"string","enum":PatchEncoding::ALL},
         "total_patch_bytes":{"type":["integer","null"],"minimum":0},
         "returned_patch_bytes":integer,"patch_truncated":{"type":["boolean","null"]},"warnings":string,
         "capture_kind":{"const":"metadata_only"},
@@ -177,7 +179,7 @@ fn output_schema(range: bool) -> serde_json::Value {
     }
     json!({"type":"object","additionalProperties":false,"properties":{
         "environment_id":string,"endpoint_diff":diff,"capture_limit_guidance":strings,
-        "traversal":{"type":"string","enum":["all_parents","first_parent"]},
+        "traversal":{"type":"string","enum":RangeTraversal::ALL},
         "selection":string,"merge_handling":string,"merge_bases":strings,
         "base_is_ancestor":{"type":["boolean","null"]},"head_is_ancestor":{"type":["boolean","null"]},
         "history_complete":boolean,"total_commits":integer,"commits_truncated":boolean,"statistics_scope":string,

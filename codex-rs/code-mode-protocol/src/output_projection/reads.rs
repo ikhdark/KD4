@@ -1,4 +1,5 @@
 use codex_protocol::ToolName;
+use codex_protocol::artifact::{ClassificationKind, ReadMode, SelectionStatus, ToolOutputSelectorStatus};
 use serde_json::Value;
 
 use super::exact_byte_selector_key;
@@ -7,6 +8,58 @@ use super::receipts;
 use super::structured::compact_structured_row;
 use super::unique_indices;
 use super::unique_match;
+
+// Project only facts the wire envelope establishes. A successful search
+// can carry useful metadata even without a complete selection.
+#[derive(PartialEq, Eq)]
+enum SelectorDelivery {
+    Complete,
+    OkWithoutCompletion,
+    Unverified,
+}
+
+impl SelectorDelivery {
+    fn of(row: &Value) -> Self {
+        if row["status"] != ToolOutputSelectorStatus::Ok.as_str() {
+            Self::Unverified
+        } else if row["complete"] == true {
+            Self::Complete
+        } else {
+            Self::OkWithoutCompletion
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum ReadPresentation {
+    LiveBytes,
+    UnsupportedBinary,
+    MissingFile,
+    Other,
+}
+
+impl ReadPresentation {
+    fn of(raw: &Value) -> Self {
+        match raw["read_mode"].as_str().and_then(ReadMode::from_wire) {
+            Some(ReadMode::ByteRanges) => Self::LiveBytes,
+            Some(ReadMode::UnsupportedText)
+                if raw["classification"]["kind"] == ClassificationKind::LikelyBinary.as_str() =>
+            {
+                Self::UnsupportedBinary
+            }
+            Some(ReadMode::NotFound) => Self::MissingFile,
+            _ => Self::Other,
+        }
+    }
+}
+
+fn omit_delivery_alias(object: &mut serde_json::Map<String, Value>) {
+    if object.get("complete").is_some_and(Value::is_boolean)
+        && object.get("delivered_selection_complete") == object.get("complete")
+    {
+        object.shift_remove("delivered_selection_complete");
+    }
+}
 
 pub(super) fn project_read(
     tool: &ToolName,
@@ -23,11 +76,9 @@ pub(super) fn project_read(
     {
         projected.shift_remove("canonical_sha256");
     }
-    if tool.name == "read_file"
-        && object.get("complete").is_some_and(Value::is_boolean)
-        && object.get("delivered_selection_complete") == object.get("complete")
-    {
-        projected.shift_remove("delivered_selection_complete");
+    let presentation = ReadPresentation::of(raw);
+    if tool.name == "read_file" {
+        omit_delivery_alias(projected);
     }
     if object.get("artifact_id") == Some(&Value::Null) {
         projected.shift_remove("artifact_id");
@@ -35,8 +86,7 @@ pub(super) fn project_read(
     // Explicit live-file byte recipes remain available to scripts. Don't
     // print both those and an exact immutable binary recovery route.
     if tool.name == "read_file"
-        && raw["read_mode"] == "unsupported_text"
-        && raw["classification"]["kind"] == "likely_binary"
+        && presentation == ReadPresentation::UnsupportedBinary
         && raw["retained_artifact_complete"] == true
         && raw["artifact_id"].is_string()
         && raw["file_bytes"].as_u64().is_some_and(|size| {
@@ -68,14 +118,14 @@ pub(super) fn project_read(
         }
     }
     if object.get("complete") == Some(&Value::Bool(true))
-        && object.get("selection_status").and_then(Value::as_str) == Some("complete")
+        && object.get("selection_status").and_then(Value::as_str) == Some(SelectionStatus::Complete.as_str())
     {
         projected.shift_remove("selection_status");
     }
     // Inline-only reads have no recovery handle. Keep failure diagnostics,
     // partial retention and every live artifact's controls explicit.
     if tool.name == "read_file"
-        && object.get("read_mode").and_then(Value::as_str) != Some("byte_ranges")
+        && presentation != ReadPresentation::LiveBytes
         && object.get("artifact_id").is_none_or(Value::is_null)
         && object.get("retained_bytes").and_then(Value::as_u64) == Some(0)
         && object.get("retained_artifact_complete") == Some(&Value::Bool(false))
@@ -88,10 +138,13 @@ pub(super) fn project_read(
     // direct tool responses must still satisfy their advertised schema.
     if let Some(results) = projected.get_mut("results").and_then(Value::as_array_mut) {
         for result in results {
+            let delivery = SelectorDelivery::of(result);
             let Some(result) = result.as_object_mut() else {
                 continue;
             };
-            project_search_metadata(result);
+            if delivery != SelectorDelivery::Unverified {
+                project_search_metadata(result);
+            }
             if let (Some(start), Some(end), Some(bytes)) = (
                 result
                     .get("canonical_range")
@@ -106,10 +159,7 @@ pub(super) fn project_read(
             }
             // A completed drain no longer needs a traversal plan. Keep its
             // diagnostic message, selector and exact range for provenance.
-            if result.get("status").and_then(Value::as_str) == Some("ok")
-                && result.get("complete") == Some(&Value::Bool(true))
-                && !result.contains_key("continuation")
-            {
+            if delivery == SelectorDelivery::Complete && !result.contains_key("continuation") {
                 result.shift_remove("subdivision_plan");
             }
         }
@@ -133,7 +183,7 @@ pub(super) fn compact_printed_read(
     // Print exact aliases once, without changing native/direct receipts.
     // Only omit an alias when its matching primary field remains visible.
     if tool.name == "read_file"
-        && raw["read_mode"] == "not_found"
+        && ReadPresentation::of(raw) == ReadPresentation::MissingFile
         && let Some(note) = object.get("delivery_note").and_then(Value::as_str)
         && object.get("results").and_then(|rows| rows[0]["text"].as_str()) == Some(note)
     {
@@ -145,11 +195,7 @@ pub(super) fn compact_printed_read(
     {
         object.shift_remove("retained_bytes");
     }
-    if object.get("complete").is_some_and(Value::is_boolean)
-        && object.get("delivered_selection_complete") == object.get("complete")
-    {
-        object.shift_remove("delivered_selection_complete");
-    }
+    omit_delivery_alias(object);
     if tool.name == "read_file"
         && let Some(recovery) = object.get_mut("recovery").and_then(Value::as_object_mut)
         && recovery.get("remaining_selectors").is_some_and(Value::is_array)
@@ -206,7 +252,7 @@ pub(super) fn compact_selector_bindings(raw: &Value, projected: &mut Value) {
         };
         let Some(index) = index else { continue; };
         let result = &results[index];
-        if result["status"] != "ok" || result["complete"] != true
+        if SelectorDelivery::of(result) != SelectorDelivery::Complete
             || !(result.get("text").is_some_and(Value::is_string)
                 || result.get("data_base64").is_some_and(Value::is_string))
         {
@@ -413,7 +459,7 @@ pub(super) fn is_complete_read(tool: &ToolName, raw: &Value) -> bool {
         && raw.get("tool_failure").is_none()
         && raw["results"].as_array().is_some_and(|rows| {
             !rows.is_empty()
-                && rows.iter().all(|row| row["status"] == "ok" && row["complete"] == true)
+                && rows.iter().all(|row| SelectorDelivery::of(row) == SelectorDelivery::Complete)
         })
 }
 
@@ -440,6 +486,7 @@ fn compact_complete_read(raw: &Value, printed: &mut serde_json::Map<String, Valu
     // restated success, and an omitted field would read as success here.
     let whole_source = raw["file_complete"] == true
         && raw["results"].as_array().is_some_and(|rows| rows.len() == 1);
+    let live_bytes = ReadPresentation::of(raw) == ReadPresentation::LiveBytes;
     let Some(rows) = printed.get_mut("results").and_then(Value::as_array_mut) else {
         return;
     };
@@ -463,7 +510,7 @@ fn compact_complete_read(raw: &Value, printed: &mut serde_json::Map<String, Valu
         }
         // For the lone whole-file text slice the UTF-8 text itself supplies
         // both offsets. A raw encoded byte read still keeps the byte selector.
-        if raw["read_mode"] != "byte_ranges"
+        if !live_bytes
             && whole_source && range_is_alias && start == 0
             && raw["canonical_bytes"].as_u64() == Some(end)
             && row.get("text").and_then(Value::as_str)
@@ -516,11 +563,7 @@ fn compact_outline_row(row: &mut serde_json::Map<String, Value>) {
 /// Search coordinates and hydrated evidence remain inline. Only omit aliases
 /// derivable from that same result, never a recovery path for missing context.
 fn project_search_metadata(result: &mut serde_json::Map<String, Value>) {
-    if result.get("status").and_then(Value::as_str) != Some("ok")
-        || result
-            .get("selector")
-            .and_then(|selector| selector["kind"].as_str())
-            != Some("search")
+    if result.get("selector").and_then(|selector| selector["kind"].as_str()) != Some("search")
     {
         return;
     }

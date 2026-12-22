@@ -214,7 +214,7 @@ impl ToolOrchestrator {
                     ToolFailureCode::RequiredOperationBlocked,
                     "managed network proxy support was removed; network policy amendments cannot be enforced",
                 );
-                failure.details = Some(serde_json::json!({"unavailable": "network_policy_amendment"}));
+                failure.details = Some(serde_json::json!({"unavailable": crate::tools::registry::ToolUnavailableReason::NetworkPolicyAmendment}));
                 Err(ToolError::ApprovalRefused(Box::new(failure)))
             }
         }

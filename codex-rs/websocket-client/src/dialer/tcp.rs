@@ -15,6 +15,7 @@ use tokio::time::Instant;
 use tokio::time::sleep_until;
 
 use crate::TcpNodelay;
+use super::DialPhase;
 use super::observe_dial_interval;
 use super::resolver::resolve_host;
 
@@ -94,8 +95,7 @@ pub(super) async fn connect_tcp(
     let resolver_observer = observer.filter(|_| address.parse::<SocketAddr>().is_err());
     let mut addresses = observe_dial_interval(
         resolver_observer,
-        "dns_lookup",
-        "websocket_host_resolver",
+        DialPhase::DnsLookup,
         resolve_host(address.clone()),
     )
     .await?;
@@ -103,8 +103,7 @@ pub(super) async fn connect_tcp(
     // This is the elapsed Happy Eyeballs dial, not each parallel socket's RTT.
     let stream = observe_dial_interval(
         observer,
-        "tcp_connect",
-        "websocket_happy_eyeballs_dial",
+        DialPhase::TcpConnect,
         connect_happy_eyeballs(addresses, TcpStream::connect),
     )
     .await?;

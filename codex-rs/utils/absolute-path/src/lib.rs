@@ -14,6 +14,7 @@ use ts_rs::TS;
 mod absolutize;
 mod path_normalization;
 
+pub use path_normalization::has_path_wildcards;
 pub use path_normalization::is_windows_absolute_path;
 pub use path_normalization::normalize_for_native_workdir;
 pub use path_normalization::normalize_for_path_comparison;
@@ -147,7 +148,7 @@ impl AbsolutePathBuf {
     }
 
     pub fn canonicalize(&self) -> std::io::Result<Self> {
-        dunce::canonicalize(&self.0).map(Self)
+        path_normalization::canonicalize_native(&self.0).map(Self)
     }
 
     pub fn parent(&self) -> Option<Self> {
@@ -225,7 +226,7 @@ fn canonicalize_with_symlink_policy(
         absolutize::path_with_process_base(expanded.as_ref(), &std::env::current_dir()?)?
     };
     let logical = absolutize::absolutize_from(&input, Path::new("/"));
-    let canonical = match dunce::canonicalize(&input) {
+    let canonical = match path_normalization::canonicalize_native(&input) {
         Ok(canonical) => canonical,
         Err(error) if require_existing => return Err(error),
         Err(_) => {

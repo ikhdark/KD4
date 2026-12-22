@@ -2,11 +2,7 @@
 use super::*;
 
 pub(super) fn requires_main(gate: &AgentGate) -> bool {
-    matches!(gate.kind, GateKind::Review | GateKind::Verification)
-        && matches!(
-            gate.status,
-            GateStatus::Failed | GateStatus::ChangesRequested | GateStatus::Violated
-        )
+    GateKind::ATTEMPT_SCOPED.contains(&gate.kind) && GateStatus::REJECTED.contains(&gate.status)
 }
 
 /// Also fences stored completed attempts from before violated review and
@@ -15,16 +11,18 @@ pub(super) async fn has_negative_verdict_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     attempt_id: AttemptId,
 ) -> StoreResult<bool> {
+    let [review, verification] = GateKind::ATTEMPT_SCOPED;
+    let [failed, changes_requested, violated] = GateStatus::REJECTED;
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM gate_verdicts
          WHERE attempt_id = ? AND kind IN (?, ?) AND status IN (?, ?, ?))",
     )
     .bind(attempt_id.to_string())
-    .bind(encode(&GateKind::Review)?)
-    .bind(encode(&GateKind::Verification)?)
-    .bind(encode(&GateStatus::Failed)?)
-    .bind(encode(&GateStatus::ChangesRequested)?)
-    .bind(encode(&GateStatus::Violated)?)
+    .bind(encode(&review)?)
+    .bind(encode(&verification)?)
+    .bind(encode(&failed)?)
+    .bind(encode(&changes_requested)?)
+    .bind(encode(&violated)?)
     .fetch_one(&mut **transaction)
     .await?)
 }
@@ -70,7 +68,7 @@ impl LocalAgentTaskStore {
                     "SELECT body_json FROM gate_verdicts WHERE attempt_id = ? AND kind = ?",
                 ).bind(attempt.attempt_id.to_string()).bind(encode(&kind)?)
                     .fetch_optional(&mut *transaction).await?;
-                if !matches!(kind, GateKind::Review | GateKind::Verification)
+                if !GateKind::ATTEMPT_SCOPED.contains(&kind)
                     || current_verdict.as_deref() == Some(existing_json.as_str()) {
                     return Err(StoreError::GateAlreadySealed { gate: kind.to_string() });
                 }
@@ -313,13 +311,14 @@ pub(super) async fn pending_gate_count(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment_id: AssignmentId,
 ) -> StoreResult<i64> {
+    let [review, verification] = GateKind::WAIVABLE;
     Ok(sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM gates WHERE assignment_id = ? AND status = ? AND kind NOT IN (?, ?)",
     )
     .bind(assignment_id.to_string())
     .bind(encode(&GateStatus::Pending)?)
-    .bind(encode(&GateKind::Review)?)
-    .bind(encode(&GateKind::Verification)?)
+    .bind(encode(&review)?)
+    .bind(encode(&verification)?)
     .fetch_one(&mut **transaction)
     .await?)
 }

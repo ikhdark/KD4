@@ -1,6 +1,7 @@
 // Bounded composition over the admitted tools. Projections retain their
 // owner evidence; they neither grant authority nor turn a miss into success.
 function installBatchWorkflows(walkStructured) {
+  const WindowStatus = Object.freeze({Complete: "complete", Clipped: "clipped"});
   const define = (name, value) => Object.defineProperty(globalThis, name, { value });
   const check = (condition, message, evidence) => {
     if (!condition) throw Object.assign(new TypeError(message), { evidence });
@@ -34,20 +35,16 @@ function installBatchWorkflows(walkStructured) {
     // ancestors. Snapshot every target before the first asynchronous probe.
     check(Array.isArray(targets) && targets.length, "expected nonempty guidance file targets");
     const files = Array.from(targets);
-    const firstIndex = new Map();
-    for (const [i, target] of files.entries()) {
+    // A file can occur once per range in a source batch. Preserve those
+    // positions in chains; dirs already shares every ancestor probe.
+    for (const [i, target] of files.entries())
       check(string(target), "nested_guidance: expected a nonempty file path at targets[" + i + "]");
-      if (firstIndex.has(target))
-        throw new TypeError("nested_guidance: targets[" + i + "] duplicates targets[" +
-          firstIndex.get(target) + "]; pass each file path once");
-      firstIndex.set(target, i);
-    }
     const absolute = /^[a-zA-Z]:[\\/]/;
     let prefix;
     if (files.some(target => absolute.test(target))) {
       const boundary = await capability("inspect_files")({ operation: "paths", arguments: { paths: [root] } });
       const entry = boundary.results?.[0];
-      check(boundary.results?.length === 1 && entry?.path === root && entry.status === "resolved" &&
+      check(boundary.results?.length === 1 && entry?.path === root && entry.status === PathStatus.Resolved &&
         string(entry.absolute_path) && absolute.test(entry.absolute_path),
         "could not establish the guidance root", boundary);
       prefix = entry.absolute_path.replaceAll("\\", "/").replace(/\/$/, "") + "/";
@@ -90,8 +87,8 @@ function installBatchWorkflows(walkStructured) {
     for (const [dir, list] of dirs) {
       for (const path of list) {
         const status = statuses.get(path);
-        if (status === "not_found") continue;
-        check(status === "resolved", "guidance discovery blocked: " + path, probes);
+        if (status === PathStatus.NotFound) continue;
+        check(status === PathStatus.Resolved, "guidance discovery blocked: " + path, probes);
         selected.set(dir, path);
         break;
       }
@@ -217,7 +214,7 @@ function installBatchWorkflows(walkStructured) {
       options && !options.summary_only, "expected a listing scope and 1–1000 results");
     const listing = await capability("inspect_files")({ operation: "list",
       arguments: { ...options, include_metadata: true } });
-    check(listing.exists !== false && listing.status !== "not_found", "listing root not found", listing);
+    check(listing.exists !== false && listing.status !== PathStatus.NotFound, "listing root not found", listing);
     check(listing.complete === true && listing.truncated === false && !listing.errors?.length,
       "cannot rank an incomplete listing", listing);
     const files = listing.entries.filter(e => e.kind === "file");
@@ -280,10 +277,10 @@ function installBatchWorkflows(walkStructured) {
     let page = first, start = requested.start_byte ?? 0;
     for (;;) {
       const part = page.results?.[0], value = part?.value;
-      check(page.complete === true && page.results?.length === 1 && part?.status === "ok" &&
-        part.complete === true && part.selector?.kind === "search" && value?.coverage_complete === true &&
+      check(page.complete === true && page.results?.length === 1 && part != null &&
+        selectorComplete(part) && part.selector?.kind === "search" && value?.coverage_complete === true &&
         value.start_byte === start && Array.isArray(value.matches) && Array.isArray(value.hydrated_ranges) &&
-        value.matches_returned === value.matches.length, "incomplete search page", pages);
+        value.matches_returned === value.matches.length, fileReadFailure(page, "incomplete search page"), pages);
       for (const match of value.matches) matches.push(match);
       for (const range of value.hydrated_ranges) hydrated_ranges.push(range);
       const next = part.continuation;
@@ -292,7 +289,7 @@ function installBatchWorkflows(walkStructured) {
         Number.isSafeInteger(next.start_byte) && next.start_byte > start &&
         pages.length < 64 && first.retained_artifact_complete === true && string(artifact_id) &&
         string(canonical_sha256) && Number.isSafeInteger(canonical_bytes),
-        "unavailable, stalled or excessive search continuation", pages);
+        fileReadFailure(page, "unavailable, stalled or excessive search continuation"), pages);
       start = next.start_byte;
       try {
         page = await capability("read_tool_output")({ artifact_id, selectors: [next], max_bytes: 1024 * 1024 });
@@ -301,8 +298,9 @@ function installBatchWorkflows(walkStructured) {
       }
       pages.push(page);
       check(sameSnapshotPage(page, artifact_id, canonical_sha256, canonical_bytes) &&
-        page.historical_authenticity === "authenticated" &&
-        page.delivered_selection_complete === true, "search snapshot changed", pages);
+        page.historical_authenticity === Authenticity.Authenticated, "search snapshot changed", pages);
+      check(page.delivered_selection_complete === true,
+        fileReadFailure(page, "incomplete retained search page"), pages);
     }
     return { path, source_sha256: first.source_sha256, pages, matches, hydrated_ranges,
       match_count: matches.length, start_byte: requested.start_byte ?? 0, search_exhausted: true };
@@ -331,18 +329,18 @@ function installBatchWorkflows(walkStructured) {
     const byPath = new Map(rows.map(row => [row.path, row]));
     const windows = order.map(([path, i]) => {
       const row = byPath.get(path);
-      if (row.status === "rejected") return { path, status: row.status, reason: row.reason };
+      if (row.status === BatchStatus.Rejected) return { path, status: row.status, reason: row.reason };
       const window = row.value.line_windows[i];
-      return { path, status: window.requested_end === undefined ? "complete" : "clipped",
+      return { path, status: window.requested_end === undefined ? WindowStatus.Complete : WindowStatus.Clipped,
         source_sha256: row.value.initial.source_sha256, ...window };
     });
-    return { rows, windows, complete: windows.every(w => w.status === "complete") };
+    return { rows, windows, complete: windows.every(w => w.status === WindowStatus.Complete) };
   });
 
   define("json_columns", async function json_columns(paths, pointers) {
     const inputs = distinct(paths, 32);
     const fields = distinct(pointers, 64);
-    check(fields.every(p => p.startsWith("/") && !/~(?:[^01]|$)/.test(p)) &&
+    check(fields.every(p => p !== "" && jsonPointer(p)) &&
       inputs.length * fields.length <= 64, "expected up to 64 non-root JSON selections total");
     const selectors = fields.map(pointer => ({ kind: "json_pointer", pointer }));
     const rows = await read_files(inputs, {
@@ -350,18 +348,18 @@ function installBatchWorkflows(walkStructured) {
     });
     const files = rows.map(row => {
       const { path } = row;
-      if (row.status === "rejected") return { path, status: row.status, reason: row.reason };
+      if (row.status === BatchStatus.Rejected) return { path, status: row.status, reason: row.reason };
       const receipt = row.value.initial;
       const parts = new Map(receipt.results.map(part => [part.selector.pointer, part]));
       const values = fields.map(pointer => {
         const part = parts.get(pointer);
-        check(part?.status === "ok" && part.complete === true && Object.hasOwn(part, "value"),
+        check(part != null && selectorComplete(part) && Object.hasOwn(part, "value"),
           "incomplete JSON projection", rows);
         return part.value;
       });
       return { path, status: row.status, source_sha256: receipt.source_sha256, values };
     });
-    return { rows, fields, files, complete: files.every(f => f.status === "fulfilled") };
+    return { rows, fields, files, complete: files.every(f => f.status === BatchStatus.Fulfilled) };
   });
 
   // These operations use exact delivered strings, not fresh source or proof.

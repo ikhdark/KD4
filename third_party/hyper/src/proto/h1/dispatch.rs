@@ -441,7 +441,7 @@ where
     ) -> Poll<crate::Result<()>> {
         loop {
             #[cfg(feature = "client")]
-            if self.upload_timer.as_mut().is_some_and(|timer| timer.expired(cx)) {
+            if self.upload_timer.as_mut().map_or(false, |timer| timer.expired(cx)) {
                 return Poll::Ready(Err(crate::Error::new_body_write(crate::error::TimedOut)));
             }
             if budget.exhausted() {

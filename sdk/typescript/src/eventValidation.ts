@@ -1,4 +1,20 @@
 import type { ThreadEvent } from "./events";
+import {
+  agentStatuses,
+  agentStopCause,
+  cellStatuses,
+  collabTools,
+  commandStreams,
+  declinableStatuses,
+  finalMessageOrigins,
+  inProgress,
+  messagePhases,
+  patchChangeKinds,
+  toolStatuses,
+  turnFailureDispositions,
+  wireInProgress,
+  wireToolStatuses,
+} from "./itemStatuses";
 
 type ObjectValue = Record<string, unknown>;
 const object = (value: unknown): value is ObjectValue =>
@@ -67,15 +83,12 @@ const surfaced = (value: unknown) =>
 function validItemFields(value: ObjectValue): boolean | "unknown" {
   switch (value.type) {
     case "context_compaction":
-      return oneOf(value.status, ["inProgress", "completed", "failed", "cancelled", "unknown"]);
+      return oneOf(value.status, wireToolStatuses);
     case "agent_message":
       return (
         text(value.text) &&
         optionalText(value.interruption) &&
-        (value.phase === undefined ||
-          value.phase === "commentary" ||
-          value.phase === "partial_answer" ||
-          value.phase === "final_answer")
+        (value.phase === undefined || oneOf(value.phase, messagePhases))
       );
     case "plan":
     case "reasoning":
@@ -96,14 +109,14 @@ function validItemFields(value: ObjectValue): boolean | "unknown" {
         commandOutputMetadata(value.output_metadata) &&
         (value.exit_code === null ||
           (typeof value.exit_code === "number" && Number.isSafeInteger(value.exit_code))) &&
-        oneOf(value.status, ["in_progress", "completed", "failed", "declined"])
+        oneOf(value.status, declinableStatuses)
       );
     case "code_mode_cell":
       return (
         identity(value.call_id) &&
         identity(value.cell_id) &&
         text(value.error) &&
-        oneOf(value.status, ["in_progress", "yielded", "completed", "failed", "terminated", "cancelled", "unknown"])
+        oneOf(value.status, cellStatuses)
       );
     case "code_mode_tool_call":
       return (
@@ -112,7 +125,7 @@ function validItemFields(value: ObjectValue): boolean | "unknown" {
         identity(value.parent_cell_id) &&
         identity(value.runtime_tool_call_id) &&
         identity(value.tool) &&
-        oneOf(value.status, ["inProgress", "completed", "failed", "cancelled", "unknown"]) &&
+        oneOf(value.status, wireToolStatuses) &&
         (value.success === null || typeof value.success === "boolean") &&
         (value.error === null || text(value.error)) &&
         (value.duration_ms === null || count(value.duration_ms)) &&
@@ -127,7 +140,7 @@ function validItemFields(value: ObjectValue): boolean | "unknown" {
       );
     case "file_change":
       return (
-        oneOf(value.status, ["in_progress", "completed", "failed", "declined"]) &&
+        oneOf(value.status, declinableStatuses) &&
         (value.effects === undefined ||
           (object(value.effects) &&
             typeof value.effects.exact === "boolean" &&
@@ -142,14 +155,14 @@ function validItemFields(value: ObjectValue): boolean | "unknown" {
         Array.isArray(value.changes) &&
         value.changes.every(
           (change) =>
-            object(change) && text(change.path) && oneOf(change.kind, ["add", "delete", "update"]),
+            object(change) && text(change.path) && oneOf(change.kind, patchChangeKinds),
         )
       );
     case "mcp_tool_call":
       return (
         text(value.server) &&
         text(value.tool) &&
-        oneOf(value.status, ["in_progress", "completed", "failed"]) &&
+        oneOf(value.status, toolStatuses) &&
         (value.error === null || error(value.error)) &&
         (value.result === null || (object(value.result) && Array.isArray(value.result.content)))
       );
@@ -163,22 +176,14 @@ function validItemFields(value: ObjectValue): boolean | "unknown" {
         Object.values(value.agents_states).every(
           (state) =>
             object(state) &&
-            oneOf(state.status, [
-              "pending_init",
-              "running",
-              "interrupted",
-              "completed",
-              "errored",
-              "shutdown",
-              "not_found",
-            ]) &&
+            oneOf(state.status, agentStatuses) &&
             nullableText(state.message) &&
-            (state.stop_cause === undefined || state.stop_cause === "subagent_context_budget") &&
+            (state.stop_cause === undefined || state.stop_cause === agentStopCause) &&
             surfaced(state.surfaced_result) &&
             optionalText(state.last_agent_message),
         ) &&
-        oneOf(value.tool, ["spawn_agent", "send_input", "resume_agent", "wait", "close_agent"]) &&
-        oneOf(value.status, ["in_progress", "completed", "failed"])
+        oneOf(value.tool, collabTools) &&
+        oneOf(value.status, toolStatuses)
       );
     case "web_search":
       return (
@@ -240,8 +245,7 @@ export function validateThreadEvent(value: unknown): ThreadEvent {
         valid =
           error(value.error) &&
           (value.usage === undefined || usage(value.usage)) &&
-          (value.disposition === undefined ||
-            oneOf(value.disposition, ["failed", "interrupted", "transport_lost"]));
+          (value.disposition === undefined || oneOf(value.disposition, turnFailureDispositions));
         break;
       case "error":
         valid = error(value);
@@ -262,11 +266,11 @@ export function validateThreadEvent(value: unknown): ThreadEvent {
           valid = verdict;
           // DynamicToolCallStatus is imported from app-server v2 by exec and
           // uses camelCase on the wire. Keep the SDK's established spelling.
-          if (valid && item.type === "code_mode_tool_call" && item.status === "inProgress") {
+          if (valid && item.type === "code_mode_tool_call" && item.status === wireInProgress) {
             return {
               ...value,
               type: value.type,
-              item: { ...item, status: "in_progress" },
+              item: { ...item, status: inProgress },
             } as ThreadEvent;
           }
           if (valid && item.type === "web_search") {
@@ -303,7 +307,7 @@ export function validateThreadEvent(value: unknown): ThreadEvent {
           case "command_output":
             valid &&=
               text(value.delta) &&
-              (value.stream === null || oneOf(value.stream, ["stdout", "stderr"])) &&
+              (value.stream === null || oneOf(value.stream, commandStreams)) &&
               (value.decoding_lossy === null || typeof value.decoding_lossy === "boolean") &&
               typeof value.truncated === "boolean";
             break;
@@ -338,7 +342,7 @@ export function validateThreadEvent(value: unknown): ThreadEvent {
                 identity(answer.message.itemId) &&
                 text(answer.message.text) &&
                 identity(answer.message.completionAttemptId) &&
-                oneOf(answer.message.origin, ["assistant_final", "legacy_unphased", "plan"])));
+                oneOf(answer.message.origin, finalMessageOrigins)));
         }
       }
     }

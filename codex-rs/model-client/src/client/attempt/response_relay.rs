@@ -12,7 +12,7 @@ use codex_protocol::ResponseItemId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::TokenUsage;
-use codex_response_debug_context::extract_response_debug_context_from_api_error;
+use codex_turn_timing::ResponseQueueStage;
 use codex_turn_timing::response_event_records_actionable_output;
 use codex_turn_timing::response_event_records_model_output;
 use codex_turn_timing::response_event_records_visible_output;
@@ -31,7 +31,6 @@ use crate::client::LastResponse;
 use crate::client::request_measurements::SelectedOutputTools;
 use crate::client_common::ResponseEvent;
 use crate::client_common::ResponseStream;
-use crate::feedback_tags;
 
 const RESPONSE_STREAM_CHANNEL_CAPACITY: usize = 1600;
 
@@ -43,21 +42,16 @@ pub(in crate::client) fn map_response_stream(
     cache_comparison: Option<CacheComparisonCompletion>,
     retain_ancestry: bool,
 ) -> (ResponseStream, Option<oneshot::Receiver<LastResponse>>) {
-    let codex_api::ResponseStream {
-        mut rx_event,
-        upstream_request_id,
-    } = api_stream;
+    let codex_api::ResponseStream { mut rx_event, .. } = api_stream;
     if let Some(attempt) = attempt.as_ref() {
-        attempt.observe_response_queue(&mut rx_event, "api_to_mapper");
+        attempt.observe_response_queue(&mut rx_event, ResponseQueueStage::ApiToMapper);
     }
     let api_stream = futures::stream::poll_fn(move |cx| rx_event.poll_recv_charged(cx))
     .inspect(move |event| {
         // Publish only admitted completions. This brief existing-owner lock has
         // no awaits/nested locks and does not wait for optional diagnostics.
         if let Ok(ResponseEvent::Completed { response_id, token_usage, .. }) = event.event()
-            && !response_id.is_empty() && response_id.len() <= 256
-            && response_id.bytes().all(|byte| byte.is_ascii_alphanumeric()
-                || matches!(byte, b'_' | b'-' | b'.'))
+            && codex_api::valid_receipt_identity(response_id)
             && let Some(dispatch) = cache_comparison.as_ref()
         {
             let mut state = dispatch.owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -74,7 +68,6 @@ pub(in crate::client) fn map_response_stream(
         }
     });
     map_response_events(
-        upstream_request_id,
         api_stream,
         session_telemetry,
         attempt,
@@ -84,7 +77,6 @@ pub(in crate::client) fn map_response_stream(
 }
 
 fn map_response_events<S>(
-    upstream_request_id: Option<String>,
     api_stream: S,
     session_telemetry: SessionTelemetry,
     mut attempt: Option<ModelAttemptState>,
@@ -104,7 +96,7 @@ where
     let (tx_event, mut rx_event) =
         codex_api::response_event_channel::response_event_channel(RESPONSE_STREAM_CHANNEL_CAPACITY);
     if let Some(attempt) = attempt.as_ref() {
-        attempt.observe_response_queue(&mut rx_event, "mapper_to_turn");
+        attempt.observe_response_queue(&mut rx_event, ResponseQueueStage::MapperToTurn);
     }
     let (tx_last_response, rx_last_response) = if retain_ancestry {
         let (tx, rx) = oneshot::channel();
@@ -141,10 +133,6 @@ where
             let mut first_visible_output_recorded = false;
             let mut response_accepted = false;
             let mut api_stream = api_stream;
-            let upstream_request_id = upstream_request_id.as_deref();
-            if let Some(upstream_request_id) = upstream_request_id {
-                feedback_tags!(last_model_request_id = upstream_request_id);
-            }
             loop {
                 let event = tokio::select! {
                     _ = consumer_dropped.cancelled() => {
@@ -247,7 +235,6 @@ where
                     }) => {
                         let response_id = response_id.clone();
                         let token_usage = token_usage.clone();
-                        feedback_tags!(last_model_response_id = &response_id);
                         if let Some(clock) = attempt_clock.as_ref() {
                             clock.mark_completed();
                         }
@@ -335,13 +322,6 @@ where
                         let Err(err) = event.into_event() else { unreachable!() };
                         if let Some(clock) = attempt_clock.as_ref() {
                             clock.mark_completed();
-                        }
-                        let response_debug_context =
-                            extract_response_debug_context_from_api_error(&err);
-                        let upstream_request_id =
-                            upstream_request_id.or(response_debug_context.request_id.as_deref());
-                        if let Some(upstream_request_id) = upstream_request_id {
-                            feedback_tags!(last_model_request_id = upstream_request_id);
                         }
                         let mut mapped = map_api_error(err);
                         // A throttling frame before any response began refuses the

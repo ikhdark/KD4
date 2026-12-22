@@ -399,7 +399,7 @@ impl ToolRouter {
                 execution,
                 arguments,
                 ..
-            } if execution == "client" => {
+            } if execution == codex_protocol::models::CLIENT_TOOL_EXECUTION => {
                 let arguments: SearchToolCallParams =
                     match serde::Deserialize::deserialize(arguments) {
                         Ok(arguments) => arguments,

@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::SelectionStatus;
 use crate::{
     ARTIFACT_SEARCH_DEFAULT_MAX_RESULTS, ARTIFACT_TAIL_DEFAULT_BYTES, ARTIFACT_TAIL_DEFAULT_LINES,
     structured,
@@ -107,15 +108,7 @@ const fn artifact_search_default_context_lines() -> usize {
     codex_command_analysis::shell_output_summary::FOCUS_CONTEXT_LINES
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolOutputSelectorStatus {
-    Ok,
-    SelectorTooLarge,
-    AggregateOmitted,
-    NotFound,
-    Invalid,
-}
+pub use codex_protocol::artifact::ToolOutputSelectorStatus;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ByteSubdivisionPlan {
@@ -151,6 +144,14 @@ pub struct ToolOutputSelectorResult {
 }
 
 impl ToolOutputSelectorResult {
+    pub fn row_status(row: &Value) -> Option<ToolOutputSelectorStatus> {
+        row["status"].as_str().and_then(ToolOutputSelectorStatus::from_wire)
+    }
+
+    pub fn is_complete_row(row: &Value) -> bool {
+        Self::row_status(row) == Some(ToolOutputSelectorStatus::Ok) && row["complete"] == true
+    }
+
     pub(super) fn state(selector: ToolOutputSelector, status: ToolOutputSelectorStatus) -> Self {
         let continuation =
             (status == ToolOutputSelectorStatus::AggregateOmitted).then(|| selector.clone());
@@ -194,24 +195,28 @@ pub(super) fn selection_status_from_outcomes(
     complete: bool,
     any_success: bool,
     all_complete: bool,
-) -> &'static str {
+) -> SelectionStatus {
     if !any_success {
-        "failed"
+        SelectionStatus::Failed
     } else if complete && all_complete {
-        "complete"
+        SelectionStatus::Complete
     } else {
-        "partial"
+        SelectionStatus::Partial
     }
 }
 
 impl ReadToolOutputResult {
     /// Requested-page delivery, independent of transport and whole-file coverage.
-    pub fn selection_status(&self) -> &'static str {
+    pub fn selection_outcome(&self) -> SelectionStatus {
         selection_status_from_outcomes(
             self.complete,
             self.results.iter().any(|result| result.status == ToolOutputSelectorStatus::Ok),
             self.complete && self.results.iter().all(ToolOutputSelectorResult::is_complete),
         )
+    }
+
+    pub fn selection_status(&self) -> &'static str {
+        self.selection_outcome().as_str()
     }
 
     /// Exact bytes delivered in this response, including hydrated search context.

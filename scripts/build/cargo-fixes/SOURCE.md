@@ -40,8 +40,8 @@ reopened.
 The publisher's local skip key binds the selected Cargo launcher bytes and,
 for the dispatcher, the adjacent payload and locator bytes. This is separate
 from the version probe. A different overlay build can report the same pin.
-Local input inventory also includes the staged bundled-skill tree; this does
-not make it a frozen dependency closure or authorize automatic publication.
+Local input inventory is not a frozen dependency closure and does not
+authorize automatic publication.
 
 The runtime write policy independently checks the archive digest and the
 complete file contents before admitting a single create-only native patch

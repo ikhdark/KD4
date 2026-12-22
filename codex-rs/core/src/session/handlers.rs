@@ -5,9 +5,6 @@ use crate::session::PendingApproval;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
-use crate::config::Config;
-use crate::review_prompts::resolve_review_request;
-use crate::session::spawn_review_thread;
 use crate::tasks::CompactTask;
 use crate::tasks::UserShellCommandMode;
 use crate::tasks::UserShellCommandTask;
@@ -20,8 +17,6 @@ use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::McpServerRefreshConfig;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
-use codex_protocol::protocol::ReviewRequest;
-use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::ThreadRolledBackEvent;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::WarningEvent;
@@ -331,12 +326,11 @@ pub async fn reload_user_config(sess: &Arc<Session>) {
     sess.reload_user_config_layer().await;
 }
 
-async fn cancel_queued_preparation(
+async fn cancel_preparation(
     sess: &Session,
     id: String,
-    emit_aborted: bool,
     reason: TurnAbortReason,
-) {
+) -> Event {
     let _permit_cleanup = sess
         .services
         .agent_control
@@ -350,18 +344,15 @@ async fn cancel_queued_preparation(
     {
         let _ = admission.send(Err(CodexErr::TurnAborted));
     }
-    if emit_aborted {
-        sess.send_event_raw(Event {
-            id: id.clone(),
-            msg: EventMsg::TurnAborted(codex_protocol::protocol::TurnAbortedEvent {
-                turn_id: Some(id),
-                reason,
-                completed_at: None,
-                duration_ms: None,
-                timing: None,
-            }),
-        })
-        .await;
+    Event {
+        id: id.clone(),
+        msg: EventMsg::TurnAborted(codex_protocol::protocol::TurnAbortedEvent {
+            turn_id: Some(id),
+            reason,
+            completed_at: None,
+            duration_ms: None,
+            timing: None,
+        }),
     }
 }
 
@@ -398,11 +389,17 @@ async fn compact(
             warn!(%error, turn_id = %sub_id, "manual compaction was not installed");
             TurnAbortReason::InternalError
         };
-        cancel_queued_preparation(sess, sub_id, true, reason).await;
+        let event = cancel_preparation(sess, sub_id, reason).await;
+        sess.send_event_raw(event).await;
     }
 }
 
-pub async fn thread_rollback(sess: &Arc<Session>, sub_id: String, num_turns: u32) {
+pub async fn thread_rollback(
+    sess: &Arc<Session>,
+    sub_id: String,
+    num_turns: u32,
+    expected_turn_id: Option<&str>,
+) {
     if num_turns == 0 {
         sess.send_event_raw(Event {
             id: sub_id,
@@ -439,48 +436,12 @@ pub async fn thread_rollback(sess: &Arc<Session>, sub_id: String, num_turns: u32
     else {
         return;
     };
-    let live_thread = sess.live_thread();
-    if let Err(err) = live_thread.flush().await {
-        drop(task_start_permit);
-        sess.send_event_raw(Event {
-            id: turn_context.sub_id.clone(),
-            msg: EventMsg::Error(ErrorEvent {
-                message: format!("failed to flush thread persistence for rollback replay: {err}"),
-                codex_error_info: Some(CodexErrorInfo::ThreadRollbackFailed),
-            }),
-        })
-        .await;
-        return;
-    }
-
-    let stored_history = match live_thread.load_history(/*include_archived*/ false).await {
-        Ok(history) => history,
-        Err(err) => {
-            drop(task_start_permit);
-            sess.send_event_raw(Event {
-                id: turn_context.sub_id.clone(),
-                msg: EventMsg::Error(ErrorEvent {
-                    message: format!("failed to load thread history for rollback replay: {err}"),
-                    codex_error_info: Some(CodexErrorInfo::ThreadRollbackFailed),
-                }),
-            })
-            .await;
-            return;
-        }
-    };
-
     let rollback_event = ThreadRolledBackEvent { num_turns };
-    let rollback_msg = EventMsg::ThreadRolledBack(rollback_event.clone());
-    let replay_items = stored_history
-        .items
-        .into_iter()
-        .chain(std::iter::once(RolloutItem::EventMsg(rollback_msg.clone())))
-        .collect::<Vec<_>>();
     if let Err(err) = sess
         .commit_rollback_history(
             &turn_context,
-            replay_items,
-            rollback_msg.clone(),
+            rollback_event.clone(),
+            expected_turn_id,
             task_start_permit,
         )
         .await
@@ -499,7 +460,7 @@ pub async fn thread_rollback(sess: &Arc<Session>, sub_id: String, num_turns: u32
     }
     sess.deliver_event_raw(Event {
         id: turn_context.sub_id.clone(),
-        msg: rollback_msg,
+        msg: EventMsg::ThreadRolledBack(rollback_event),
     })
     .await;
 }
@@ -523,61 +484,6 @@ async fn default_turn_or_report(
             })
             .await;
             None
-        }
-    }
-}
-
-pub async fn review(
-    sess: &Arc<Session>,
-    config: &Arc<Config>,
-    sub_id: String,
-    review_request: ReviewRequest,
-) {
-    let Some(turn_context) =
-        default_turn_or_report(sess, sub_id.clone(), CodexErrorInfo::Other).await
-    else {
-        return;
-    };
-    sess.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
-        .await;
-    sess.refresh_mcp_servers_if_requested(&turn_context).await;
-    let cwd = turn_context.cwd().clone();
-    // Base-branch resolution runs Git and reads repository metadata. The worker owns
-    // only its inputs, so dropping this handler cannot start a review after cancellation.
-    let resolved =
-        tokio::task::spawn_blocking(move || resolve_review_request(review_request, &cwd))
-            .await
-            .map_err(|error| anyhow::anyhow!("review request resolution task failed: {error}"))
-            .and_then(|result| result);
-    match resolved {
-        Ok(resolved) => {
-            // Review model selection has no fallback; report a failure instead of
-            // leaving the client waiting for a review that never starts.
-            if let Err(err) = spawn_review_thread(
-                Arc::clone(sess),
-                Arc::clone(config),
-                turn_context.clone(),
-                sub_id,
-                resolved,
-            )
-            .await
-            {
-                sess.send_event(
-                    &turn_context,
-                    EventMsg::Error(err.to_error_event(Some("review could not start".to_string()))),
-                )
-                .await;
-            }
-        }
-        Err(err) => {
-            let event = Event {
-                id: sub_id,
-                msg: EventMsg::Error(ErrorEvent {
-                    message: err.to_string(),
-                    codex_error_info: Some(CodexErrorInfo::Other),
-                }),
-            };
-            sess.send_event(&turn_context, event.msg).await;
         }
     }
 }

@@ -78,6 +78,10 @@ const MAX_WORKER_PROOFS: usize = codex_agent_task_store::LocalAgentTaskStore::MA
 const VALIDATION_RECEIPT_CONCURRENCY: usize = 2;
 
 impl PlanToolOutput {
+    fn all_steps_completed(&self) -> bool {
+        self.current_plan.plan.iter().all(|step| step.status == StepStatus::Completed)
+    }
+
     fn response_result(&self, direct_inventory_summary: Option<&DirectInventorySelection>) -> JsonValue {
         // Project both lookup paths from the same owner, even on a compact
         // request that falls back to a structural display result.
@@ -87,6 +91,7 @@ impl PlanToolOutput {
             let response = serde_json::json!({
                 "receipt": STATUS_RECEIPT, "effect": self.effect.as_str(),
                 "revision": self.revision,
+                "pinned_requirements": self.lineage.pinned_requirement_states(),
                 "completion_authority": crate::plan_store::checklist_completion_authority(),
             });
             (response, self.lineage.obligation_summary(&self.current_plan))
@@ -102,9 +107,7 @@ impl PlanToolOutput {
         if response["obligations"].is_object() {
             response["obligations"]["items"] = serde_json::json!(obligations.unresolved);
         }
-        if !obligations.unresolved.is_empty()
-            && self.current_plan.plan.iter().all(|step| step.status == StepStatus::Completed)
-        {
+        if !obligations.unresolved.is_empty() && self.all_steps_completed() {
             response["pending"] = serde_json::json!(
                 self.lineage.pending_with_followups(&obligations.unresolved, self.followups.as_ref())
             );
@@ -575,7 +578,7 @@ impl PlanHandler {
 
         // Observe once for both output forms, after releasing the plan and
         // proof guards. A failed observation cannot undo a published update.
-        if output.current_plan.plan.iter().all(|step| step.status == StepStatus::Completed) {
+        if output.all_steps_completed() {
             let open = output.lineage.obligation_summary(&output.current_plan).unresolved;
             let ids = crate::plan_store::PlanLineage::delegation_ids(&open);
             let coordinator = observer.services.agent_control.task_coordinator();
@@ -603,7 +606,9 @@ impl CoreToolRuntime for PlanHandler {
         result: Option<&JsonValue>,
         error: Option<&str>,
     ) -> crate::tools::context::ToolEffectRecovery {
-        if let Some(observation) = result.filter(|value| value["effect"] == "already_satisfied") {
+        if let Some(observation) =
+            result.filter(|value| value["effect"] == PlanUpdateEffect::AlreadySatisfied.as_str())
+        {
             return crate::tools::context::ToolEffectRecovery {
                 committed_effects: Vec::new(),
                 uncertain_effects: Vec::new(),

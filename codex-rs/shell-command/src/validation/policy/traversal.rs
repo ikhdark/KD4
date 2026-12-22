@@ -265,17 +265,10 @@ fn policy_argv_inner(
             return interactive_policy(policy);
         }
     }
-    if let Some(runner) = runners.iter().find(|runner| runner.matches(program, args)) {
-        if let Some(separator) = &runner.passthrough_after
-            && let Some((program, args)) = args.iter().position(|arg| arg == separator).and_then(|index| args[index + 1..].split_first())
-        {
-            return policy_argv(program, args, runners, depth + 1, leaves);
-        }
-        if let Some(skip) = runner.passthrough_args
-            && let Some((program, args)) = args.get(skip..).and_then(|args| args.split_first())
-        {
-            return policy_argv(program, args, runners, depth + 1, leaves);
-        }
+    if let Some(runner) = runners.iter().find(|runner| runner.matches(program, args))
+        && let Some((program, args)) = runner.forwarded_args(args).and_then(|child| child.split_first())
+    {
+        return policy_argv(program, args, runners, depth + 1, leaves);
     }
     let mut canonical_args = args.to_vec();
     if matches!(binary.as_str(), "cargo" | "cargo-real") && let Ok(Some(index)) = cargo_subcommand_index(args) {
@@ -439,15 +432,13 @@ fn policy_just(args: &[String], runners: &[RepositoryRunner], depth: usize, leav
     if let Some(child) = just_lane_child(tail) && let Some((program, args)) = child.split_first() {
         let policy = policy_argv(program, args, runners, depth + 1, leaves);
         let owned_lane = !changed_owner && owner.is_some_and(|runner| {
-                runner.admission_runner.as_deref() == Some("rust_build_status")
-                && runner.passthrough_args == Some(2)
-            });
+            runner.is_rust_build_status() && runner.passthrough_args == Some(2)
+        });
         return policy.through_lane(owned_lane);
     }
     if !changed_owner && recipe == "check-lane"
         && owner.is_some_and(|runner| {
-            runner.admission_runner.as_deref() == Some("rust_build_status")
-            && runner.operations.contains(&ValidationOperation::Check)
+            runner.is_rust_build_status() && runner.operations.contains(&ValidationOperation::Check)
         })
         && tail.get(1).is_some_and(|package| literal_package_selector(package)) {
         let child = [vec!["check".to_owned(), "-p".to_owned(), tail[1].clone()], tail[2..].to_vec(),
@@ -510,12 +501,22 @@ fn policy_repository_script(script: &str, args: &[String], runners: &[Repository
 ) -> Option<ValidationPolicyClassification> {
     use ValidationPolicyClassification as Policy;
     let script = script.replace('\\', "/");
-    let kind = if script.ends_with("scripts/build/rust_test_runner.py") { 0 }
-        else if script.ends_with("scripts/build/rust_build_status.py") { 1 }
-        else if script.ends_with("scripts/maintenance/root_maintenance.py") { 2 }
-        else if script.ends_with("scripts/maintenance/format.py") {
-            return Some(if args.iter().any(|arg| arg == "--check") { Policy::Checks } else { Policy::Tooling });
-        } else { return None; };
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Script {
+        TestRunner,
+        BuildStatus,
+        Maintenance,
+    }
+    if script.ends_with("scripts/maintenance/format.py") {
+        return Some(if args.iter().any(|arg| arg == "--check") { Policy::Checks } else { Policy::Tooling });
+    }
+    let (kind, canonical_path) = [
+        (Script::TestRunner, "scripts/build/rust_test_runner.py"),
+        (Script::BuildStatus, "scripts/build/rust_build_status.py"),
+        (Script::Maintenance, "scripts/maintenance/root_maintenance.py"),
+    ]
+    .into_iter()
+    .find(|(_, path)| script.ends_with(*path))?;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         if matches!(arg.as_str(), "--help" | "-h") { return Some(Policy::ReadOnly); }
@@ -525,36 +526,29 @@ fn policy_repository_script(script: &str, args: &[String], runners: &[Repository
         index += if arg.contains('=') { 1 } else { 2 };
     }
     let command = args.get(index)?.as_str();
-    if kind == 1 && command == "run-lane" {
+    if kind == Script::BuildStatus && command == "run-lane" {
         let policy = args.iter().position(|arg| arg == "--")
             .and_then(|index| args[index + 1..].split_first())
             .map_or(Policy::Opaque, |(program, args)| {
                 policy_argv(program, args, runners, depth + 1, leaves)
             });
         let invocation = std::iter::once(script).chain(args.iter().cloned()).collect::<Vec<_>>();
-        let owned_lane = runners.iter().any(|runner| {
-                runner.admission_runner.as_deref() == Some("rust_build_status")
-                    && runner.passthrough_after.as_deref() == Some("--")
-                    && runner.matches("python", &invocation)
-            });
+        let owned_lane = runners.iter().any(|runner| runner.matches_rust_run_lane("python", &invocation));
         return Some(policy.through_lane(owned_lane));
     }
-    let script = match kind {
-        0 => "scripts/build/rust_test_runner.py",
-        1 => "scripts/build/rust_build_status.py",
-        _ => "scripts/maintenance/root_maintenance.py",
-    };
     if args.get(index + 1).is_some_and(|arg| matches!(arg.as_str(), "--help" | "-h")) {
         return Some(Policy::ReadOnly);
     }
-    leaves.push(std::iter::once(script.to_owned()).chain(args.iter().cloned()).collect(),
+    leaves.push(std::iter::once(canonical_path.to_owned()).chain(args.iter().cloned()).collect(),
     );
     Some(match (kind, command) {
-        (0, "plan" | "plan-batch" | "list-targets" | "gates-for" | "required-for") | (1, "lanes" | "doctor" | "disk") => Policy::ReadOnly,
-        (0, "run-target" | "run-gate" | "rerun-inventory" | "check-gates") | (2, "test-python") => {
+        (Script::TestRunner, "plan" | "plan-batch" | "list-targets" | "gates-for" | "required-for")
+        | (Script::BuildStatus, "lanes" | "doctor" | "disk") => Policy::ReadOnly,
+        (Script::TestRunner, "run-target" | "run-gate" | "rerun-inventory" | "check-gates")
+        | (Script::Maintenance, "test-python") => {
             Policy::Tests
         }
-        (0, "check-manifest") | (2, "lint-python" | "audit-scripts") => Policy::Checks,
+        (Script::TestRunner, "check-manifest") | (Script::Maintenance, "lint-python" | "audit-scripts") => Policy::Checks,
         _ => Policy::Opaque,
     })
 }

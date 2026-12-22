@@ -65,7 +65,7 @@ impl Session {
         })
         .await;
         result.map_err(|_| codex_protocol::error::CodexErr::Fatal(
-            "Extension terminal reconciliation failed or exceeded its deadline; staged goals remain unaccepted.".into()))?;
+            "Extension terminal reconciliation failed or exceeded its deadline; staged terminal outcomes remain unaccepted.".into()))?;
         Ok(feedback)
     }
 

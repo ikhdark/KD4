@@ -134,8 +134,8 @@
             if (part.omitted) {
               // Optional fields follow JSON object semantics. Keep essential
               // settlement slots actionable with explicit, non-budget causes.
-              if (!(key === 'status' || (key === 'value' && status === 'fulfilled') ||
-                    (key === 'reason' && status === 'rejected'))) continue;
+              if (!(key === 'status' || (key === 'value' && status === BatchStatus.Fulfilled) ||
+                    (key === 'reason' && status === BatchStatus.Rejected))) continue;
               part.reason = typeof field.value === 'function' || typeof field.value === 'symbol'
                 ? 'unsupported_value' : 'json_undefined';
             }
@@ -278,7 +278,7 @@
     // Project only the bounded message of a caught error with the native
     // duplicate-reason rule. Keep the original failure and recovery fields.
     const errorEvidenceUnavailable = '[error evidence unavailable]';
-    const syntaxMessage = code === 'invalid_syntax' && typeof message === 'string' &&
+    const syntaxMessage = code === ToolFailureCode.InvalidSyntax && typeof message === 'string' &&
       message.length <= remaining && details && typeof details === 'object' &&
       !isProxy(details) && descriptor(details, 'handler_refusal')?.value === 'powershell_syntax'
       ? projectTool(stringify({tool_failure: {code, message, details: {handler_refusal: 'powershell_syntax'}}}),

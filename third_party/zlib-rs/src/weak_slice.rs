@@ -26,6 +26,7 @@ impl<'a, T> WeakSliceMut<'a, T> {
         }
     }
 
+    #[cfg(feature = "__internal-api")]
     pub(crate) fn into_raw_parts(self) -> (*mut T, usize) {
         (self.ptr, self.len)
     }
@@ -89,6 +90,7 @@ impl<'a, T, const N: usize> WeakArrayMut<'a, T, N> {
         unsafe { core::slice::from_raw_parts_mut(self.ptr.cast(), N) }
     }
 
+    #[cfg(feature = "__internal-api")]
     pub(crate) fn as_ptr(&self) -> *const [T; N] {
         self.ptr
     }

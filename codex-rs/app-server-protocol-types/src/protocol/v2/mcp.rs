@@ -55,7 +55,17 @@ pub enum McpServerStatusDetail {
 #[ts(export_to = "v2/")]
 pub struct McpServerStatus {
     pub name: String,
+    /// Winning plugin registration, not an identity supplied by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub plugin_id: Option<String>,
     pub server_info: Option<McpServerInfo>,
+    /// Capabilities advertised at initialization, including extension settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(with = "Option<BTreeMap<String, JsonValue>>")]
+    #[ts(as = "Option<BTreeMap<String, JsonValue>>")]
+    pub server_capabilities: Option<JsonValue>,
     pub tools: std::collections::HashMap<String, McpTool>,
     /// Local conversion errors for this server's tool inventory, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]

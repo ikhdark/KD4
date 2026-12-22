@@ -11,11 +11,6 @@ fn event_channel() -> (async_channel::Sender<Event>, async_channel::Receiver<Eve
 }
 
 impl Codex {
-    /// Spawn a new [`Codex`] and initialize the session.
-    pub(crate) async fn spawn(args: CodexSpawnArgs) -> CodexResult<CodexSpawnOk> {
-        Self::spawn_with_fork_origins(args, DiagnosticOrigins::new()).await
-    }
-
     pub(crate) async fn spawn_with_fork_origins(
         args: CodexSpawnArgs,
         fork_origins: DiagnosticOrigins,
@@ -54,7 +49,6 @@ impl Codex {
             auth_manager,
             models_manager,
             environment_manager,
-            skills_service,
             plugins_manager,
             mcp_manager,
             code_mode_session_provider,
@@ -118,7 +112,6 @@ impl Codex {
                 .map_err(CodexErr::InvalidRequest)?;
             dynamic_tools
         };
-        let config = Arc::new(config);
         let model = models_manager
             .get_default_model(&config.model, config.http_client_factory())
             .await?;
@@ -133,6 +126,18 @@ impl Codex {
                 config.http_client_factory(),
             )
             .await?;
+        // Fresh root threads have no reconstruction step. Resolve inherited
+        // defaults against the same catalog entry used for session startup.
+        if matches!(&conversation_history, InitialHistory::New | InitialHistory::Cleared)
+            && !session_source.is_non_root_agent()
+            && config.model.is_some()
+            && let Some(effort) = &config.model_reasoning_effort
+            && config.inherits_reasoning_effort_for_model(&model)
+        {
+            config.model_reasoning_effort =
+                SessionConfiguration::compatible_inherited_effort(&model_info, effort);
+        }
+        let config = Arc::new(config);
         let base_instructions = model_info.base_instructions.clone();
 
         // Resume and fork echo the picker selection, not Ultra's internal
@@ -225,7 +230,6 @@ impl Codex {
             conversation_history,
             fork_origins,
             initial_service_tier_warning,
-            skills_service,
             plugins_manager,
             mcp_manager.clone(),
             code_mode_session_provider,
@@ -257,7 +261,7 @@ impl Codex {
         // This task will run until Op::Shutdown is received.
         let session_for_loop = Arc::clone(&session);
         let session_loop_handle = tokio::spawn(async move {
-            submission_loop(Arc::clone(&session_for_loop), config, rx_sub)
+            submission_loop(Arc::clone(&session_for_loop), rx_sub)
                 .instrument(info_span!(target: "codex_core::session", "session_loop", thread_id = %thread_id))
                 .await;
             session_for_loop.terminal_tasks.close();
@@ -266,7 +270,7 @@ impl Codex {
             .submission_loop_termination
             .get_or_init(|| session_loop_termination_from_handle(session_loop_handle))
             .clone();
-        // Keep the full completion used by delegates and admission waiters,
+        // Keep the full completion used by admission waiters,
         // while direct shutdown only observes the submission loop.
         let terminal_tasks = session.terminal_tasks.clone();
         let session_loop_termination = async move {

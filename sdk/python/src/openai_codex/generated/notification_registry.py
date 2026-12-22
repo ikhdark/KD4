@@ -39,13 +39,10 @@ from .v2_all import ReasoningSummaryTextDeltaNotification
 from .v2_all import ReasoningTextDeltaNotification
 from .v2_all import RemoteControlStatusChangedNotification
 from .v2_all import ServerRequestResolvedNotification
-from .v2_all import SkillsChangedNotification
 from .v2_all import TerminalInteractionNotification
 from .v2_all import ThreadArchivedNotification
 from .v2_all import ThreadClosedNotification
 from .v2_all import ThreadDeletedNotification
-from .v2_all import ThreadGoalClearedNotification
-from .v2_all import ThreadGoalUpdatedNotification
 from .v2_all import ThreadNameUpdatedNotification
 from .v2_all import ThreadProjectUpdatedNotification
 from .v2_all import ThreadQueueChangedNotification
@@ -95,13 +92,10 @@ GeneratedNotificationPayload: TypeAlias = (
     | ReasoningTextDeltaNotification
     | RemoteControlStatusChangedNotification
     | ServerRequestResolvedNotification
-    | SkillsChangedNotification
     | TerminalInteractionNotification
     | ThreadArchivedNotification
     | ThreadClosedNotification
     | ThreadDeletedNotification
-    | ThreadGoalClearedNotification
-    | ThreadGoalUpdatedNotification
     | ThreadNameUpdatedNotification
     | ThreadProjectUpdatedNotification
     | ThreadQueueChangedNotification
@@ -153,12 +147,9 @@ NOTIFICATION_MODELS: dict[str, type[BaseModel]] = {
     "project/changed": ProjectChangedNotification,
     "remoteControl/status/changed": RemoteControlStatusChangedNotification,
     "serverRequest/resolved": ServerRequestResolvedNotification,
-    "skills/changed": SkillsChangedNotification,
     "thread/archived": ThreadArchivedNotification,
     "thread/closed": ThreadClosedNotification,
     "thread/deleted": ThreadDeletedNotification,
-    "thread/goal/cleared": ThreadGoalClearedNotification,
-    "thread/goal/updated": ThreadGoalUpdatedNotification,
     "thread/name/updated": ThreadNameUpdatedNotification,
     "thread/project/updated": ThreadProjectUpdatedNotification,
     "thread/queue/changed": ThreadQueueChangedNotification,
@@ -193,7 +184,6 @@ DIRECT_TURN_ID_NOTIFICATION_TYPES: tuple[type[BaseModel], ...] = (
     ReasoningSummaryTextDeltaNotification,
     ReasoningTextDeltaNotification,
     TerminalInteractionNotification,
-    ThreadGoalUpdatedNotification,
     ThreadTokenUsageUpdatedNotification,
     TurnDiffUpdatedNotification,
     TurnModerationMetadataNotification,

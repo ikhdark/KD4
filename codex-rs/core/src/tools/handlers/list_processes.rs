@@ -161,7 +161,7 @@ impl ToolExecutor<ToolInvocation> for ListProcessesHandler {
                         .case_insensitive(true)
                         .size_limit(1 << 20)
                         .build()
-                        .map_err(|error| refuse(format!("invalid command_line_regex: {error}")))
+                        .map_err(|error| refuse(format!("invalid command_line_regex: {error}. Use a case-insensitive Rust regex (1 MiB compile limit; no lookaround or backreferences), or filter by names or pids.")))
                 })
                 .transpose()?;
             let include_command_line = args.include_command_line.unwrap_or(command_line.is_some());

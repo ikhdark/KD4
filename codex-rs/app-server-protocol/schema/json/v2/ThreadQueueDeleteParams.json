@@ -18,6 +18,13 @@
     "threadId": {
       "minLength": 1,
       "type": "string"
+    },
+    "wakeNext": {
+      "description": "For a standalone delete with expectedRevision, recheck automatic start of the newly exposed head. Omit for clear, edit, and transfer operations.",
+      "type": [
+        "boolean",
+        "null"
+      ]
     }
   },
   "required": [

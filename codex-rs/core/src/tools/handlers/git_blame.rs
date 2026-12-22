@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use codex_git_utils::BlameAttribution;
 use codex_git_utils::BlameSource;
 use codex_git_utils::MAX_BLAME_LINES;
 use codex_tools::JsonSchema;
@@ -22,20 +23,13 @@ use crate::tools::registry::ToolExecutor;
 pub(crate) struct GitBlameHandler;
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Source {
-    Revision,
-    WorkingTree,
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Arguments {
     path: String,
     start: usize,
     end: usize,
     revision: Option<String>,
-    source: Option<Source>,
+    source: Option<BlameSource>,
 }
 
 impl ToolExecutor<ToolInvocation> for GitBlameHandler {
@@ -62,16 +56,16 @@ impl ToolExecutor<ToolInvocation> for GitBlameHandler {
                 ("start".into(), JsonSchema { minimum: Some(1.into()), ..JsonSchema::integer(Some("First line, inclusive, one-based.".into())) }),
                 ("end".into(), JsonSchema { minimum: Some(1.into()), ..JsonSchema::integer(Some("Last line, inclusive; at most 200 requested lines.".into())) }),
                 ("revision".into(), JsonSchema::string(Some("Commit revision resolved once; default HEAD, including the working-tree baseline.".into()))),
-                ("source".into(), JsonSchema { enum_values: Some(vec!["revision".into(), "working_tree".into()]), ..JsonSchema::string(Some("Default revision; working_tree explicitly opts into captured uncommitted bytes.".into())) }),
+                ("source".into(), JsonSchema { enum_values: Some(BlameSource::ALL.map(|source| json!(source)).into()), ..JsonSchema::string(Some("Default revision; working_tree explicitly opts into captured uncommitted bytes.".into())) }),
             ]), Some(vec!["path".into(), "start".into(), "end".into()]), Some(false.into())),
             output_schema: Some(crate::tools::context::exact_or_retained_output_schema(json!({"type":"object","additionalProperties":false,"properties":{
                 "environment_id":{"type":"string"},"repository_root":nullable_string,"path":{"type":"string"},"revision":{"type":"string"},
-                "source":{"type":"string","enum":["revision","working_tree"]},
+                "source":{"type":"string","enum":BlameSource::ALL},
                 "commit_oid":nullable_string,"blob_oid":nullable_string,"range":range,
                 "range_complete":{"type":"boolean"},"history_complete":{"type":"boolean"},
                 "unavailable_reason":nullable_string,
                 "groups":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{
-                    "range":range,"attribution":{"type":"string","enum":["committed","working_tree","unavailable_history"]},
+                    "range":range,"attribution":{"type":"string","enum":BlameAttribution::ALL},
                     "commit_oid":nullable_string,"original_path":nullable_string,
                     "original_start":{"type":["integer","null"],"minimum":1},"boundary":{"type":"boolean"}
                 },"required":["range","attribution","commit_oid","original_start","original_path","boundary"]}}
@@ -94,10 +88,7 @@ impl ToolExecutor<ToolInvocation> for GitBlameHandler {
                 )));
             }
             let (environment, cwd) = prepare_git_read(&invocation, GitRead::Blame).await?;
-            let source = match args.source.unwrap_or(Source::Revision) {
-                Source::Revision => BlameSource::Revision,
-                Source::WorkingTree => BlameSource::WorkingTree,
-            };
+            let source = args.source.unwrap_or(BlameSource::Revision);
             let result = tokio::select! {
                 _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("git_blame cancelled".into())),
                 result = codex_git_utils::blame_range(cwd, args.path,

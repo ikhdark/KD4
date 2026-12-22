@@ -3,6 +3,7 @@ use codex_protocol::request_user_input::MAX_QUESTION_HEADER_CHARS;
 use codex_protocol::request_user_input::MAX_QUESTION_OPTIONS;
 use codex_protocol::request_user_input::MIN_QUESTION_OPTIONS;
 use codex_protocol::request_user_input::RequestUserInputArgs;
+use codex_protocol::request_user_input::RequestUserInputDisposition;
 use codex_protocol::validation::nonblank_text_schema_pattern;
 use crate::JsonSchema;
 use crate::ResponsesApiTool;
@@ -11,6 +12,15 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 pub const REQUEST_USER_INPUT_TOOL_NAME: &str = "request_user_input";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactHandoffStatus {
+    Selected,
+    Dismissed,
+    ArtifactStateChanged,
+    NoStructuredSelection,
+}
 
 pub fn create_request_user_input_tool() -> ToolSpec {
     let option_props = BTreeMap::from([
@@ -220,7 +230,7 @@ pub fn create_request_user_input_tool() -> ToolSpec {
                 },
                 "disposition": {
                     "type": "string",
-                    "enum": ["answered", "timed_out", "skipped", "interrupted", "transport_error"],
+                    "enum": RequestUserInputDisposition::ALL,
                     "description": "How the request ended. Timed-out answers are automatic defaults, not user approval. Legacy clients may omit this field."
                 },
                 "artifact_handoff": {
@@ -229,7 +239,7 @@ pub fn create_request_user_input_tool() -> ToolSpec {
                         {
                             "type": "object",
                             "properties": {
-                                "status": { "const": "selected" },
+                                "status": { "const": ArtifactHandoffStatus::Selected },
                                 "path": { "type": "string", "minLength": 1 },
                                 "sha256": { "type": "string", "pattern": "^[0-9A-Fa-f]{64}$" },
                                 "size": { "type": "integer", "minimum": 0 }
@@ -240,7 +250,11 @@ pub fn create_request_user_input_tool() -> ToolSpec {
                         {
                             "type": "object",
                             "properties": {
-                                "status": { "enum": ["dismissed", "artifact_state_changed", "no_structured_selection"] }
+                                "status": { "enum": [
+                                    ArtifactHandoffStatus::Dismissed,
+                                    ArtifactHandoffStatus::ArtifactStateChanged,
+                                    ArtifactHandoffStatus::NoStructuredSelection
+                                ] }
                             },
                             "required": ["status"],
                             "additionalProperties": false

@@ -15,12 +15,12 @@ const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 mod timing;
 
-// Preserve the transport target used by feedback and state log filters.
+// Preserve the transport target used by state log filters.
 const TRACE_TARGET: &str = module_path!();
 
 use timing::record_response_header_time;
 pub use timing::{
-    TransportIntervalObservation, TransportIntervalObserver, TransportObserverHealth,
+    TransportIntervalObservation, TransportIntervalObserver, TransportIntervalOutcome, TransportObserverHealth,
     TransportTiming, TransportTimingHandoff, capture_transport_timing,
     capture_transport_timing_observed, capture_transport_timing_with_health,
     current_transport_interval_observer, current_transport_timing, observe_transport_interval,

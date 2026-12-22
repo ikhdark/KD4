@@ -4,6 +4,7 @@ use codex_git_utils::DiffComparison;
 use codex_git_utils::DiffInspection;
 use codex_git_utils::DiffRequest;
 use codex_git_utils::DiffSourceRequest;
+use codex_git_utils::PatchEncoding;
 use codex_git_utils::RangeTraversal;
 use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
@@ -136,7 +137,7 @@ struct Arguments {
     max_commits: Option<usize>,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum LayerEncoding {
     #[default]
@@ -376,10 +377,10 @@ fn encode_layer_body(
     };
     if let Some(text) = utf8 {
         content.remove("data_hex");
-        content.insert("data_encoding".into(), json!("utf8"));
+        content.insert("data_encoding".into(), json!(PatchEncoding::Utf8));
         content.insert("data_utf8".into(), json!(text));
     } else {
-        content.insert("data_encoding".into(), json!("hex"));
+        content.insert("data_encoding".into(), json!(PatchEncoding::Hex));
     }
 }
 

@@ -15,3 +15,7 @@ impl<D: Digest> std::io::Write for DigestWriter<'_, D> {
         Ok(())
     }
 }
+
+pub(crate) fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}

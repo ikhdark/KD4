@@ -8,7 +8,6 @@ use super::REPOSITORY_CLOSE_TAG;
 use super::REPOSITORY_REMOVAL_NOTICE;
 use super::StableContextDisposition;
 use super::StableContextEdits;
-use super::StableContextKind;
 use super::StableContextSlot;
 use super::unprojected_component;
 use codex_protocol::models::ContentItem;
@@ -29,13 +28,8 @@ pub(super) fn project_items(
     PositionedStableComponents,
     Option<PositionedStableComponents>,
 ) {
-    let selected_skill_indexes =
-        current_selected_skill_indexes(items, occurrences, latest_real_user, retain_task_state_history);
     let mut latest_by_slot = HashMap::<StableContextSlot, SlotOccurrences>::new();
     for (index, occurrence) in occurrences.iter().enumerate() {
-        if occurrence.slot == StableContextSlot::SelectedSkill {
-            continue;
-        }
         latest_by_slot
             .entry(occurrence.slot)
             .and_modify(|summary| {
@@ -78,14 +72,6 @@ pub(super) fn project_items(
                 .get(&StableContextSlot::Repository)
                 .is_none_or(|repository| observation.latest > repository.latest)
         });
-    let developer_instructions_removed = latest_by_slot
-        .get(&StableContextSlot::DeveloperInstructions)
-        .map(|summary| &occurrences[summary.latest])
-        .is_some_and(|occurrence| occurrence.explicitly_removed);
-    let multi_agent_usage_hint_removed = latest_by_slot
-        .get(&StableContextSlot::MultiAgentUsageHint)
-        .map(|summary| &occurrences[summary.latest])
-        .is_some_and(|occurrence| occurrence.explicitly_removed);
     let recommended_plugins_current = latest_by_slot
         .get(&StableContextSlot::RecommendedPlugins)
         .map(|summary| &occurrences[summary.latest])
@@ -93,29 +79,27 @@ pub(super) fn project_items(
             latest_real_user.is_none()
                 || occurrence_matches_latest_user_turn(items, occurrence, latest_real_user)
         });
+    // Payload removal takes precedence over a turn or observation gate.
+    // History may retain an inactive occurrence, but it is never current.
+    let exclusion = |occurrence: &Occurrence| {
+        let slot = occurrence.slot;
+        if occurrence.explicitly_removed || (slot == StableContextSlot::Repository && repository_removed) {
+            Some(StableContextDisposition::Removed)
+        } else if (slot == StableContextSlot::RecommendedPlugins && !recommended_plugins_current)
+            || (slot == StableContextSlot::RepositoryObservation && !repository_observation_current)
+        {
+            Some(StableContextDisposition::Gated)
+        } else {
+            None
+        }
+    };
 
     let mut keep = HashSet::<(usize, usize)>::new();
-    for (slot, summary) in &latest_by_slot {
+    for summary in latest_by_slot.values() {
         let occurrence = &occurrences[summary.latest];
-        let should_keep = !occurrence.explicitly_removed
-            && match slot {
-                StableContextSlot::TurnContribution(_) => !occurrence.explicitly_removed,
-                StableContextSlot::Repository => !repository_removed,
-                StableContextSlot::RepositoryObservation => repository_observation_current,
-                StableContextSlot::DeveloperInstructions => !developer_instructions_removed,
-                StableContextSlot::MultiAgentUsageHint => !multi_agent_usage_hint_removed,
-                StableContextSlot::SkillUsage => !occurrence.explicitly_removed,
-                slot if slot.is_skill_catalog() => !occurrence.explicitly_removed,
-                StableContextSlot::RecommendedPlugins => recommended_plugins_current,
-                _ => true,
-            };
-        if should_keep {
-            keep.insert((occurrence.item_index, occurrence.content_index));
+        if exclusion(occurrence).is_none() {
+            keep.insert(occurrence.position());
         }
-    }
-    for occurrence_index in &selected_skill_indexes {
-        let occurrence = &occurrences[*occurrence_index];
-        keep.insert((occurrence.item_index, occurrence.content_index));
     }
     if retain_task_state_history {
         // Sent replacement/retraction messages change effective authority, not
@@ -124,8 +108,7 @@ pub(super) fn project_items(
         keep.extend(
             occurrences
                 .iter()
-                .filter(|occurrence| occurrence.slot != StableContextSlot::SelectedSkill)
-                .map(|occurrence| (occurrence.item_index, occurrence.content_index)),
+                .map(|occurrence| occurrence.position()),
         );
     }
 
@@ -143,17 +126,9 @@ pub(super) fn project_items(
         (!removals.is_empty()).then_some(StableContextEdits::DropHistoryParts(removals))
     } else if preserve_history {
         let occurrence_content = occurrence_content_keys(occurrences);
-        let retained_content = occurrences
-            .iter()
-            .filter(|occurrence| keep.contains(&(occurrence.item_index, occurrence.content_index)))
-            .flat_map(|occurrence| {
-                std::iter::once((occurrence.item_index, occurrence.content_index)).chain(
-                    occurrence
-                        .payload_content_index
-                        .map(|index| (occurrence.item_index, index)),
-                )
-            })
-            .collect::<HashSet<_>>();
+        let retained_content = occurrence_content_keys(
+            occurrences.iter().filter(|occurrence| keep.contains(&occurrence.position())),
+        );
         Some(StableContextEdits::Replacement(
             items
                 .iter()
@@ -183,7 +158,7 @@ pub(super) fn project_items(
         let mut reusable = Vec::<(StableContextSlot, usize, ResponseItem)>::new();
         let mut volatile = Vec::<(StableContextSlot, usize, ResponseItem)>::new();
         for (occurrence_index, occurrence) in occurrences.iter().enumerate() {
-            let key = (occurrence.item_index, occurrence.content_index);
+            let key = occurrence.position();
             if !keep.contains(&key) {
                 continue;
             }
@@ -277,7 +252,7 @@ pub(super) fn project_items(
     }
     // History-preserving sampling removes only classified occurrences.
     // Measure retained sections from the original scan; deleting an unrelated
-    // skill does not change the remaining section's role, payload or order.
+    // item does not change the remaining section's role, payload or order.
     let measured_components = retain_task_state_history
         .then(|| analyze_unprojected(items, occurrences, true));
     let measured_component = |index: usize| {
@@ -289,43 +264,18 @@ pub(super) fn project_items(
     let mut components = Vec::new();
     for (slot, summary) in latest_by_slot {
         let occurrence = &occurrences[summary.latest];
-        let removed = occurrence.explicitly_removed
-            || (slot == StableContextSlot::Repository && repository_removed)
-            || (slot == StableContextSlot::DeveloperInstructions && developer_instructions_removed)
-            || (slot == StableContextSlot::MultiAgentUsageHint && multi_agent_usage_hint_removed);
-        let gated = (slot == StableContextSlot::RecommendedPlugins && !recommended_plugins_current)
-            || (slot == StableContextSlot::RepositoryObservation
-                && !repository_observation_current);
+        let excluded = exclusion(occurrence);
         let mut component = measured_component(summary.latest);
-        component.active = !removed && !gated;
-        component.disposition = if removed {
-            StableContextDisposition::Removed
-        } else if gated {
-            StableContextDisposition::Gated
-        } else if summary.replaced {
+        component.active = excluded.is_none();
+        component.disposition = excluded.unwrap_or(if summary.replaced {
             StableContextDisposition::Replaced
         } else {
             StableContextDisposition::Unchanged
-        };
+        });
         component.identity.semantic_id = semantic_id(
             slot.kind(),
             &[
                 slot.semantic_key().as_bytes(),
-                occurrence.role(items).as_bytes(),
-                occurrence.payload_state_key(),
-                &component.identity.content_hash,
-            ],
-        );
-        components.push((occurrence.position(), component));
-    }
-    for occurrence_index in selected_skill_indexes {
-        let occurrence = &occurrences[occurrence_index];
-        let mut component = measured_component(occurrence_index);
-        component.disposition = StableContextDisposition::Unchanged;
-        component.identity.semantic_id = semantic_id(
-            StableContextKind::SelectedSkill,
-            &[
-                occurrence.turn_id(items).unwrap_or_default().as_bytes(),
                 occurrence.role(items).as_bytes(),
                 occurrence.payload_state_key(),
                 &component.identity.content_hash,
@@ -379,84 +329,19 @@ struct SlotOccurrences {
     replaced: bool,
 }
 
-fn occurrence_content_keys(occurrences: &[Occurrence]) -> HashSet<(usize, usize)> {
+fn occurrence_content_keys<'a>(
+    occurrences: impl IntoIterator<Item = &'a Occurrence>,
+) -> HashSet<(usize, usize)> {
     occurrences
-        .iter()
+        .into_iter()
         .flat_map(|occurrence| {
-            std::iter::once((occurrence.item_index, occurrence.content_index)).chain(
+            std::iter::once(occurrence.position()).chain(
                 occurrence
                     .payload_content_index
                     .map(|content_index| (occurrence.item_index, content_index)),
             )
         })
         .collect()
-}
-
-fn current_selected_skill_indexes(
-    items: &[ResponseItem],
-    occurrences: &[Occurrence],
-    latest_real_user: Option<usize>,
-    preserve_revisions: bool,
-) -> Vec<usize> {
-    // An interruption or turn-ID change is not task completion. Share the
-    // conservative completion boundary with sampling and compaction; legacy
-    // histories without accepted completion evidence retain their skills.
-    let completed = crate::context_manager::completed_turn_boundary(items);
-    let user_turn_id = latest_real_user.and_then(|index| items[index].turn_id());
-    let mut selected = occurrences
-        .iter()
-        .enumerate()
-        .filter(|(_, occurrence)| occurrence.slot == StableContextSlot::SelectedSkill)
-        .filter(|(_, occurrence)| {
-            completed.is_none_or(|boundary| occurrence.item_index >= boundary)
-                || user_turn_id.is_some_and(|turn_id| occurrence.turn_id(items) == Some(turn_id))
-        })
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    if selected.len() > 1 {
-        let mut seen = HashSet::new();
-        let mut latest = HashMap::new();
-        let identity = |index: usize| {
-            let occurrence = &occurrences[index];
-            let ResponseItem::Message { role, .. } = &items[occurrence.item_index] else { return None; };
-            // Only an owner-stamped, reserved message identity confers revision
-            // authority. Skill contents or user-supplied lookalike tags cannot.
-            let id = items[occurrence.item_index].id()?;
-            let (source, revision) = id.as_str()
-                .strip_prefix("msg_sctx_skill_revision_v1_")?.split_once('_')?;
-            // ResponseItemId::new appends a unique suffix to the stamped
-            // prefix. Keep accepting legacy unsuffixed identities as well.
-            let revision = match revision.split_once('_') {
-                Some((revision, suffix)) if uuid::Uuid::parse_str(suffix).is_ok() => revision,
-                None => revision,
-                _ => return None,
-            };
-            (source.len() == 24 && revision.len() == 64
-                && source.bytes().chain(revision.bytes()).all(|byte| byte.is_ascii_hexdigit()))
-                .then_some((role.as_str(), source))
-        };
-        if !preserve_revisions {
-            for &index in &selected {
-                if let Some(owner) = identity(index) { latest.insert(owner, index); }
-            }
-        }
-        let mut delivered = HashMap::new();
-        selected.retain(|&index| {
-            let occurrence = &occurrences[index];
-            let ResponseItem::Message { role, .. } = &items[occurrence.item_index] else {
-                return false;
-            };
-            if let Some(owner) = identity(index) {
-                if !preserve_revisions { return latest.get(&owner) == Some(&index); }
-                // Consecutive equal reads deduplicate; v1 -> v2 -> v1 is a new
-                // authoritative selection, not a duplicate of its first body.
-                return delivered.insert(owner, occurrence.text(items)) != Some(occurrence.text(items));
-            }
-            // Legacy/foreign fragments without an owner identity stay independent.
-            seen.insert((role.as_str(), occurrence.text(items)))
-        });
-    }
-    selected
 }
 
 fn occurrence_matches_latest_user_turn(

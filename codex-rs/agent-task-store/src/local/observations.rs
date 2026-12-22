@@ -125,22 +125,12 @@ impl LocalAgentTaskStore {
         )
         .await?;
         if kind.is_meaningful_progress() {
-            let workspace_id =
-                assignment_workspace_id_tx(&mut transaction, assignment.assignment_id).await?;
-            sqlx::query(
-                "UPDATE workspace_actors
-                 SET last_progress_at = ?, state = 'active', nudge_sent_at = NULL,
-                     lease_expires_at = ?
-                 WHERE workspace_id = ? AND attempt_id = ?",
+            record_actor_progress_tx(
+                &mut transaction,
+                assignment.assignment_id,
+                attempt_id,
+                observation.created_at,
             )
-            .bind(encode(&observation.created_at)?)
-            .bind(encode(
-                &(observation.created_at
-                    + chrono::Duration::seconds(crate::DEFAULT_WORKSPACE_LEASE_SECONDS)),
-            )?)
-            .bind(workspace_id)
-            .bind(attempt_id.to_string())
-            .execute(&mut *transaction)
             .await?;
         }
         transaction.commit().await?;

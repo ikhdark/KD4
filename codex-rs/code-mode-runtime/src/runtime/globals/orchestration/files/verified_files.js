@@ -1,10 +1,23 @@
 function installVerifiedFiles({
   owned, nativeCall, patchPath, patchHash, publishedPathKey, apply, exactTextAdd,
 }, {smallBytes, verifyBytes, rawByteLimit, rawIdentity}) {
+  const ReadbackStatus = Object.freeze({NotRead: "not_read", Verified: "verified", Unverified: "unverified"});
+  const summarizeReadbacks = (files, settled, message) => settled.map((result, i) => {
+    const path = files[i].path;
+    if (result.status === BatchStatus.Fulfilled)
+      return {path, status: ReadbackStatus.Verified, readback_sha256: result.value.readback_sha256,
+        readback: result.value};
+    const {reason} = result;
+    return {path, status: ReadbackStatus.Unverified, error: message(reason),
+      ...(reason?.mismatch ? {mismatch: reason.mismatch} : {}),
+      evidence: reason?.evidence ?? reason?.tool_failure ?? reason};
+  });
+  const verified = row => row.status === ReadbackStatus.Verified;
+
   Object.defineProperty(globalThis, "verify_published_bytes", {
     value: owned(async (helper, patch, expected) => {
       const noReads = () => Array.isArray(expected) && expected.length <= 32
-        ? Array.from(expected, row => ({ path: Array.isArray(row) ? row[0] : undefined, status: "not_read" }))
+        ? Array.from(expected, row => ({ path: Array.isArray(row) ? row[0] : undefined, status: ReadbackStatus.NotRead }))
         : [];
       const fail = (message, details, cause) => Object.assign(new Error(message, { cause }),
         { evidence: { patch, ...details } });
@@ -15,8 +28,7 @@ function installVerifiedFiles({
       } catch (cause) {
         throw fail("an unmodified native apply_patch receipt is required", { readbacks: noReads() }, cause);
       }
-      if (patch.historical_receipt === true || patch.success !== true || patch.changes_exact !== true ||
-          patch.outcome !== "committed" || !Array.isArray(patch.changes) ||
+      if (patch.historical_receipt === true || !exactCommit(patch) || !Array.isArray(patch.changes) ||
           typeof patch.environment_id !== "string" || !patch.environment_id)
         throw fail("publication was not confirmed by an exact committed patch; do not retry", {
           provenance, readbacks: noReads(),
@@ -46,8 +58,8 @@ function installVerifiedFiles({
         const path = change?.path;
         const key = publishedPathKey(path);
         const write = change?.write_receipt;
-        if (key === undefined || change.outcome !== "committed" || change.move_path !== null ||
-            (change.kind !== "add" && change.kind !== "update") || !patchHash(write?.sha256) ||
+        if (key === undefined || change.outcome !== PatchOutcome.Committed || change.move_path !== null ||
+            (change.kind !== PatchChangeKind.Add && change.kind !== PatchChangeKind.Update) || !patchHash(write?.sha256) ||
             !Number.isSafeInteger(write.bytes) || write.bytes < 0) {
           pathIssues.push({ index, path, error: "not an exact committed add or update with written bytes" });
           continue;
@@ -61,7 +73,7 @@ function installVerifiedFiles({
           pathIssues.push({ index, path: file.path, error: "declared path has no matching native change" });
       if (pathIssues.length)
         throw fail("committed patch paths do not match the declared files; no readbacks attempted", {
-          provenance, pathIssues, readbacks: files.map(({ path }) => ({ path, status: "not_read" })),
+          provenance, pathIssues, readbacks: files.map(({ path }) => ({ path, status: ReadbackStatus.NotRead })),
         });
 
       // The caller awaited the patch. Each branch reads the matched native
@@ -75,14 +87,9 @@ function installVerifiedFiles({
           throw Object.assign(new Error("readback bytes differ from the committed write receipt"), { evidence: readback });
         return readback;
       }));
-      const readbacks = settled.map((result, i) => result.status === "fulfilled"
-        ? { path: files[i].path, status: "verified", readback_sha256: result.value.readback_sha256,
-            readback: result.value }
-        : { path: files[i].path, status: "unverified",
-            error: result.reason?.tool_failure?.message ?? result.reason?.message ?? String(result.reason),
-            ...(result.reason?.mismatch ? { mismatch: result.reason.mismatch } : {}),
-            evidence: result.reason?.evidence ?? result.reason?.tool_failure ?? result.reason });
-      if (readbacks.some(row => row.status !== "verified"))
+      const readbacks = summarizeReadbacks(files, settled, reason =>
+        reason?.tool_failure?.message ?? reason?.message ?? String(reason));
+      if (!readbacks.every(verified))
         throw fail("patch committed; publication readbacks incomplete; do not retry", { provenance, readbacks });
       return { patch, readbacks };
     }, "verify_published_bytes"),
@@ -93,7 +100,7 @@ function installVerifiedFiles({
         throw new TypeError("expected a patch-safe path and well-formed UTF-8 text");
       const bytes = smallBytes(content);
       const patch = await nativeCall(helper, 0, () => apply(exactTextAdd(path, content)));
-      if (patch.success !== true || patch.changes_exact !== true || patch.outcome !== "committed")
+      if (!exactCommit(patch))
         throw Object.assign(new Error("create was not confirmed; do not retry"), { evidence: patch });
       try {
         return { patch, readback: await verifyBytes(path, bytes, helper, 0) };
@@ -117,7 +124,7 @@ function installVerifiedFiles({
       const fail = (message, cause, extra) => Object.assign(new Error(message, { cause }), {
         evidence: { selection, ...extra },
       });
-      if (selection?.retained_artifact_complete !== true || row?.status !== "ok" || row.complete !== true ||
+      if (selection?.retained_artifact_complete !== true || row == null || !selectorComplete(row) ||
           !["lines", "bytes"].includes(row.selector?.kind) ||
           !Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(end) || end < start ||
           end > selection.canonical_bytes || typeof content !== "string" || !content.isWellFormed() ||
@@ -136,8 +143,8 @@ function installVerifiedFiles({
 
       const patch = await nativeCall(helper, 0, () => apply(exactTextAdd(path, content)));
       const change = patch.changes?.[0];
-      if (patch.success !== true || patch.changes_exact !== true || patch.outcome !== "committed" ||
-          patch.changes?.length !== 1 || change?.kind !== "add" || change.outcome !== "committed" ||
+      if (!exactCommit(patch) ||
+          patch.changes?.length !== 1 || change?.kind !== PatchChangeKind.Add || change.outcome !== PatchOutcome.Committed ||
           publishedPathKey(change.path) === undefined ||
           typeof patch.environment_id !== "string" || !patch.environment_id ||
           change.write_receipt?.bytes !== bytes.length || !patchHash(change.write_receipt.sha256))
@@ -155,12 +162,12 @@ function installVerifiedFiles({
             selectors: [{ kind: "bytes", start: offset, end: Math.max(1, limit) }],
           }));
           const page = readback.results?.[0];
-          if (readback.complete !== true || readback.read_mode !== "byte_ranges" ||
+          if (readback.complete !== true || readback.read_mode !== ReadMode.ByteRanges ||
               readback.selector_coordinate_space !== "source_bytes" ||
               readback.environment_id !== patch.environment_id || readback.path !== change.path ||
               readback.file_bytes !== bytes.length || typeof readback.file_revision !== "string" ||
               !readback.file_revision || (revision !== undefined && revision !== readback.file_revision) ||
-              readback.results?.length !== 1 || page?.status !== "ok" || page.complete !== true ||
+              readback.results?.length !== 1 || page == null || !selectorComplete(page) ||
               page.canonical_range?.start !== offset || page.canonical_range?.end !== limit ||
               page.exact_bytes !== limit - offset || page.data_hex !== expected)
             throw new Error("raw readback did not match the written span");
@@ -201,19 +208,14 @@ function installVerifiedFiles({
         return { path, bytes, hunk: exactTextAdd(path, content) };
       });
       const patch = await nativeCall(helper, 0, () => apply(files.map(file => file.hunk).join("")));
-      if (patch.success !== true || patch.changes_exact !== true || patch.outcome !== "committed")
+      if (!exactCommit(patch))
         throw Object.assign(new Error("batch create was not confirmed; do not retry"), { evidence: patch });
       if (helper !== undefined) observeHelper("helper_fork_after_patch", helper);
       const settled = await Promise.allSettled(
         files.map((file, branch) => verifyBytes(file.path, file.bytes, helper, branch)),
       );
-      const readbacks = settled.map((result, i) => result.status === "fulfilled"
-        ? { path: files[i].path, status: "verified", readback_sha256: result.value.readback_sha256,
-            readback: result.value }
-        : { path: files[i].path, status: "unverified", error: result.reason?.message ?? String(result.reason),
-            ...(result.reason?.mismatch ? { mismatch: result.reason.mismatch } : {}),
-            evidence: result.reason?.evidence ?? result.reason?.tool_failure ?? result.reason });
-      if (readbacks.some(row => row.status !== "verified"))
+      const readbacks = summarizeReadbacks(files, settled, reason => reason?.message ?? String(reason));
+      if (!readbacks.every(verified))
         throw Object.assign(new Error("batch committed; readbacks incomplete"), { evidence: { patch, readbacks } });
       return { patch, readbacks };
     }, "create_verified_texts"),

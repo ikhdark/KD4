@@ -43,7 +43,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use toml::Value as TomlValue;
 
-mod agent_execution_guidance;
 pub mod edit;
 mod loading;
 mod managed_features;
@@ -152,9 +151,6 @@ pub struct Config {
     /// `default` means the user explicitly selected standard routing.
     pub service_tier: Option<String>,
 
-    /// Model used specifically for review sessions.
-    pub review_model: Option<String>,
-
     /// Controls whether the model's auto-compaction limit applies to the full
     /// active context or only tokens after the carried compaction-window prefix.
     pub model_auto_compact_token_limit_scope: AutoCompactTokenLimitScope,
@@ -197,8 +193,6 @@ pub struct Config {
     pub include_permissions_instructions: bool,
 
 
-    /// Whether to inject the skills catalog user block and skill-usage developer guidance.
-    pub include_skill_instructions: bool,
 
     /// Whether to inject the `<environment_context>` user block.
     pub include_environment_context: bool,
@@ -410,10 +404,6 @@ pub struct Config {
     /// Voluntarily left as Optional because the default value might depend on the client.
     pub analytics_enabled: Option<bool>,
 
-    /// When `false`, disables feedback collection across Codex product surfaces.
-    /// Defaults to `true`.
-    pub feedback_enabled: bool,
-
     /// Configured discoverable tools for tool suggestions.
     pub tool_suggest: ToolSuggestConfig,
 
@@ -539,23 +529,6 @@ impl Config {
             self.chatgpt_base_url.clone(),
             self.http_client_factory(),
         )
-    }
-
-    pub fn bundled_skills_enabled(&self) -> bool {
-        true
-    }
-
-    /// Shared by the image extension and the host-owned workflow reader.
-    pub fn image_workflow_assets(&self) -> Option<PathBuf> {
-        (self.include_skill_instructions && self.bundled_skills_enabled()).then(|| {
-            // This is a prompt locator, not the native image save root.
-            let home = if self.isolated_exec_inputs() {
-                PathBuf::from("..").join("home")
-            } else {
-                self.codex_home.to_path_buf()
-            };
-            home.join("skills").join(".system").join("imagegen")
-        })
     }
 }
 

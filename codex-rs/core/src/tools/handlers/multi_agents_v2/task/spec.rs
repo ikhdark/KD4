@@ -1,8 +1,11 @@
+use codex_agent_task_store::AgentStatusClaim;
+use codex_agent_task_store::CriterionEvidenceKind;
+use codex_agent_task_store::CriterionStatus;
+use codex_agent_task_store::GateKind;
+use codex_agent_task_store::GateStatus;
 use codex_tools::JsonSchema;
 use codex_tools::ToolSpec;
 
-use super::super::schema::CRITERION_STATUSES;
-use super::super::schema::RECEIPT_TEMPLATE_STATUSES;
 use super::super::schema::function_spec;
 use super::super::schema::object_schema;
 use super::ABANDON_AGENT_TASK_TOOL;
@@ -67,7 +70,7 @@ pub(super) fn submit_agent_receipt_spec() -> ToolSpec {
             (
                 "status",
                 enum_schema(
-                    CRITERION_STATUSES,
+                    CriterionStatus::ALL.iter().map(|status| status.as_str()),
                     "Result for this acceptance criterion.",
                 ),
             ),
@@ -87,7 +90,7 @@ pub(super) fn submit_agent_receipt_spec() -> ToolSpec {
                         maximum: Some(u64::MAX.into()),
                         ..JsonSchema::integer(Some("Omit to use the validation call's recorded end_epoch.".into()))
                     }.allow_null()),
-                    ("kind", enum_schema(["validation_execution", "source_inspection"], "Omit to use the recorded producer kind. Source inspection proves a complete hash-bound read, not semantic correctness; execution alone does not establish test coverage or deployment.").allow_null()),
+                    ("kind", enum_schema(CriterionEvidenceKind::ALL.iter().map(|kind| kind.as_str()), "Omit to use the recorded producer kind. Source inspection proves a complete hash-bound read, not semantic correctness; execution alone does not establish test coverage or deployment.").allow_null()),
                 ], &["call_id"]).allow_null(),
             ),
         ],
@@ -117,7 +120,7 @@ pub(super) fn submit_agent_receipt_spec() -> ToolSpec {
                 (
                     "status",
                     enum_schema(
-                        RECEIPT_TEMPLATE_STATUSES.into_iter().chain(["violated", "abandoned"]),
+                        AgentStatusClaim::ALL.iter().map(|status| status.as_str()),
                         "Agent's terminal status claim.",
                     ),
                 ),
@@ -177,20 +180,16 @@ pub(super) fn set_agent_gate_spec() -> ToolSpec {
                 (
                     "gate",
                     enum_schema(
-                        ["risk", "review", "verification", "mutation", "ownership"],
+                        GateKind::ALL.iter().map(|gate| gate.as_str()),
                         "Gate kind to evaluate.",
                     ),
                 ),
                 (
                     "status",
                     enum_schema(
-                        [
-                            "pending",
-                            "passed",
-                            "changes_requested",
-                            "failed",
-                            "violated",
-                        ],
+                        GateStatus::ALL.iter().copied()
+                            .filter(|status| *status != GateStatus::Waived)
+                            .map(GateStatus::as_str),
                         "Gate verdict. Waived is intentionally unavailable here.",
                     ),
                 ),
@@ -276,7 +275,10 @@ pub(super) fn waive_agent_gate_spec() -> ToolSpec {
                 ("assignment_id", assignment_id_schema()),
                 (
                     "gate",
-                    enum_schema(["review", "verification"], "Pending soft gate to waive."),
+                    enum_schema(
+                        GateKind::ALL.iter().copied().filter(|gate| gate.is_waivable()).map(GateKind::as_str),
+                        "Pending soft gate to waive.",
+                    ),
                 ),
                 (
                     "reason",

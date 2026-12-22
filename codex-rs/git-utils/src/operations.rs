@@ -112,11 +112,6 @@ pub(crate) fn ensure_git_repository_with_control(
 ///
 /// A quiet revision lookup can also fail on a broken ref, so confirm an
 /// actual missing branch before treating it as unborn.
-pub(crate) fn resolve_head(path: &Path) -> Result<Option<String>, GitToolingError> {
-    resolve_head_with_control(path, &GitCommandControl::new())
-}
-
-/// Controlled variant retains the same distinction between unborn HEAD and fatal Git errors.
 pub(crate) fn resolve_head_with_control(
     path: &Path,
     control: &GitCommandControl,
@@ -154,10 +149,6 @@ pub(crate) fn resolve_head_with_control(
         }
         Err(other) => Err(other),
     }
-}
-
-pub(crate) fn resolve_repository_root(path: &Path) -> Result<PathBuf, GitToolingError> {
-    resolve_repository_root_with_control(path, &GitCommandControl::new())
 }
 
 pub(crate) fn resolve_repository_root_with_control(

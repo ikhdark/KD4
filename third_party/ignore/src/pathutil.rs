@@ -27,10 +27,10 @@ pub(crate) fn is_hidden_path(dent: &Path) -> bool {
         use std::os::windows::fs::MetadataExt;
         use winapi_util::file;
 
-        if let Ok(md) = path.metadata() {
-            if file::is_hidden(md.file_attributes() as u64) {
-                return true;
-            }
+        if let Ok(md) = path.metadata()
+            && file::is_hidden(md.file_attributes() as u64)
+        {
+            return true;
         }
         is_hidden_path_only(path)
     }
@@ -67,10 +67,10 @@ pub(crate) fn is_hidden_entry(dent: &DirEntry) -> bool {
         // This looks like we're doing an extra stat call, but on Windows, the
         // directory traverser reuses the metadata retrieved from each directory
         // entry and stores it on the DirEntry itself. So this is "free."
-        if let Ok(md) = dent.metadata() {
-            if file::is_hidden(md.file_attributes() as u64) {
-                return true;
-            }
+        if let Ok(md) = dent.metadata()
+            && file::is_hidden(md.file_attributes() as u64)
+        {
+            return true;
         }
         is_hidden_path_only(dent.path())
     }
@@ -142,9 +142,9 @@ pub(crate) fn is_file_name<P: AsRef<Path>>(path: P) -> bool {
 ///
 /// If the path terminates in `.`, `..`, or consists solely of a root of
 /// prefix, this will return `None`.
-pub(crate) fn file_name<'a, P: AsRef<Path> + ?Sized>(
-    path: &'a P,
-) -> Option<&'a OsStr> {
+pub(crate) fn file_name<P: AsRef<Path> + ?Sized>(
+    path: &P,
+) -> Option<&OsStr> {
     #[cfg(unix)]
     fn imp(path: &Path) -> Option<&OsStr> {
         use std::os::unix::ffi::OsStrExt;

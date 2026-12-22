@@ -57,6 +57,7 @@ impl ThreadManager {
             options.initial_history,
             diagnostic_origins,
             Arc::clone(&self.state.auth_manager),
+            Arc::clone(&self.state.models_manager),
             agent_control,
             session_source,
             /*parent_thread_id*/ None,
@@ -148,7 +149,16 @@ impl ThreadManager {
         reconstruction: ThreadSettingsReconstruction,
     ) -> CodexResult<NewThread> {
         let _resume_guard = self.state.acquire_resume_lease(&initial_history).await;
-        let (config, persisted_settings) = reconstruction.apply_to(config, &initial_history).await?;
+        // Explicit resume auth may differ from the manager's startup auth.
+        // Use the same catalog for settings reconstruction and inference.
+        let models_manager = if Arc::ptr_eq(&auth_manager, &self.state.auth_manager) {
+            Arc::clone(&self.state.models_manager)
+        } else {
+            build_models_manager(&config, Arc::clone(&auth_manager))
+        };
+        let (config, persisted_settings) = reconstruction
+            .apply_to(config, &initial_history, &models_manager)
+            .await?;
         let agent_control = self.agent_control(&config);
         let (session_source, thread_source) = initial_history
             .get_resumed_session_sources()
@@ -158,6 +168,7 @@ impl ThreadManager {
             initial_history,
             DiagnosticOrigins::new(),
             auth_manager,
+            models_manager,
             agent_control,
             session_source,
             /*parent_thread_id*/ None,
@@ -304,7 +315,9 @@ impl ThreadManager {
         };
         let history =
             fork_history_from_snapshot(snapshot, history, interrupted_marker, &mut fork_origins);
-        let (config, persisted_settings) = reconstruction.apply_to(config, &history).await?;
+        let (config, persisted_settings) = reconstruction
+            .apply_to(config, &history, &self.state.models_manager)
+            .await?;
         let options = StartThreadOptions {
             initial_history: history,
             thread_source,

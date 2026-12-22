@@ -56,7 +56,7 @@ impl ManagedRootProcess {
         use winapi::um::winnt::PROCESS_SET_QUOTA;
         use winapi::um::winnt::PROCESS_TERMINATE;
 
-        self.admission.observe(RootCustody::Attaching, "attach_started");
+        self.admission.observe(RootCustody::Attaching);
         // SAFETY: OpenProcess takes only scalar arguments; a successful non-null result is a
         // new owned process handle.
         let access = PROCESS_SET_QUOTA | PROCESS_TERMINATE;
@@ -74,7 +74,7 @@ impl ManagedRootProcess {
         // handle returned by OpenProcess.
         let process = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
         self.job.assign_process(raw.cast())?;
-        self.admission.observe(RootCustody::Contained, "contained");
+        self.admission.observe(RootCustody::Contained);
         Ok(process)
     }
 
@@ -132,7 +132,7 @@ impl ManagedRootProcess {
     #[cfg(windows)]
     pub(crate) fn replay_job(&self) -> Arc<crate::JobObject> {
         let job = Arc::clone(&self.job);
-        self.admission.observe(RootCustody::ReplayControlCloned, "replay_control_cloned");
+        self.admission.observe(RootCustody::ReplayControlCloned);
         job
     }
 
@@ -143,7 +143,7 @@ impl ManagedRootProcess {
 
     #[cfg(windows)]
     pub(crate) fn mark_conpty_contained(&self) {
-        self.admission.observe(RootCustody::Contained, "contained");
+        self.admission.observe(RootCustody::Contained);
     }
 
     #[cfg(windows)]
@@ -151,7 +151,7 @@ impl ManagedRootProcess {
         use portable_pty::Child;
         use winapi::um::processthreadsapi::TerminateProcess;
 
-        self.admission.observe(RootCustody::CleanupWait, "cleanup_wait");
+        self.admission.observe(RootCustody::CleanupWait);
         let owner = Arc::clone(self);
         let mut root_reaped = false;
         let mut job_empty = false;
@@ -172,7 +172,7 @@ impl ManagedRootProcess {
                 }
                 if !root_reaped && let Some(_status) = child.try_wait()? {
                     root_reaped = true;
-                    owner.admission.observe(RootCustody::RootExited, "root_exited");
+                    owner.admission.observe(RootCustody::RootExited);
                 }
                 if root_reaped && job_empty {
                     Ok(())
@@ -260,7 +260,7 @@ impl ManagedRootProcess {
         observation: Option<crate::process_observation::ObservedProcess>,
         on_root_exit: Option<Box<dyn FnOnce(std::process::ExitStatus) + Send>>,
     ) -> impl Future<Output = io::Result<()>> {
-        self.admission.observe(RootCustody::CleanupWait, "cleanup_wait");
+        self.admission.observe(RootCustody::CleanupWait);
         let (finished, completion) = tokio::sync::oneshot::channel();
         let mut finished = Some(finished);
         let mut owner = Some(self);
@@ -311,9 +311,9 @@ impl ManagedRootProcess {
                     match child.try_wait() {
                         Ok(Some(status)) => {
                             root_reaped = true;
-                            managed.admission.observe(RootCustody::RootExited, "root_exited");
+                            managed.admission.observe(RootCustody::RootExited);
                             if let Some(observation) = &observation {
-                                observation.cleanup_observed("root_reaped; descendants_unknown");
+                                observation.root_reaped();
                             }
                             if let Some((observer, finished)) = on_root_exit.take() {
                                 // An arbitrary observer must not hold admission
@@ -347,7 +347,7 @@ impl ManagedRootProcess {
                     }
                     Ok(())
                 } else {
-                    managed.admission.observe(RootCustody::CleanupReconciliation, "cleanup_reconciliation");
+                    managed.admission.observe(RootCustody::CleanupReconciliation);
                     Err(io::Error::from(io::ErrorKind::WouldBlock))
                 }
             },
@@ -384,7 +384,7 @@ impl ManagedRootProcess {
     #[cfg(windows)]
     pub fn preserve_descendants(&self) -> io::Result<()> {
         // Callers take this path only after obtaining the root's exit status.
-        self.admission.observe(RootCustody::RootExited, "root_exited");
+        self.admission.observe(RootCustody::RootExited);
         self.job.preserve_descendants_or_reconcile()
     }
 }

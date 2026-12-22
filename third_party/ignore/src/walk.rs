@@ -163,18 +163,14 @@ impl DirEntryInner {
     }
 
     fn is_stdin(&self) -> bool {
-        match *self {
-            DirEntryInner::Stdin => true,
-            _ => false,
-        }
+        matches!(*self, DirEntryInner::Stdin)
     }
 
     fn metadata(&self) -> Result<Metadata, Error> {
         use self::DirEntryInner::*;
         match *self {
             Stdin => {
-                let err = Error::Io(io::Error::new(
-                    io::ErrorKind::Other,
+                let err = Error::Io(io::Error::other(
                     "<stdin> has no metadata",
                 ));
                 Err(err.with_path("<stdin>"))
@@ -292,7 +288,7 @@ impl DirEntryRaw {
         } else {
             Ok(self.metadata.clone())
         }
-        .map_err(|err| Error::Io(io::Error::from(err)).with_path(&self.path))
+        .map_err(|err| Error::Io(err).with_path(&self.path))
     }
 
     #[cfg(not(windows))]
@@ -490,32 +486,32 @@ impl DirEntryRaw {
 /// the rules assume a default configuration.
 ///
 /// * First, glob overrides are checked. If a path matches a glob override,
-/// then matching stops. The path is then only skipped if the glob that matched
-/// the path is an ignore glob. (An override glob is a whitelist glob unless it
-/// starts with a `!`, in which case it is an ignore glob.)
+///   then matching stops. The path is then only skipped if the glob that matched
+///   the path is an ignore glob. (An override glob is a whitelist glob unless it
+///   starts with a `!`, in which case it is an ignore glob.)
 /// * Second, ignore files are checked. Ignore files currently only come from
-/// git ignore files (`.gitignore`, `.git/info/exclude` and the configured
-/// global gitignore file), plain `.ignore` files, which have the same format
-/// as gitignore files, or explicitly added ignore files. The precedence order
-/// is: `.ignore`, `.gitignore`, `.git/info/exclude`, global gitignore and
-/// finally explicitly added ignore files. Note that precedence between
-/// different types of ignore files is not impacted by the directory hierarchy;
-/// any `.ignore` file overrides all `.gitignore` files. Within each precedence
-/// level, more nested ignore files have a higher precedence than less nested
-/// ignore files.
+///   git ignore files (`.gitignore`, `.git/info/exclude` and the configured
+///   global gitignore file), plain `.ignore` files, which have the same format
+///   as gitignore files, or explicitly added ignore files. The precedence order
+///   is: `.ignore`, `.gitignore`, `.git/info/exclude`, global gitignore and
+///   finally explicitly added ignore files. Note that precedence between
+///   different types of ignore files is not impacted by the directory hierarchy;
+///   any `.ignore` file overrides all `.gitignore` files. Within each precedence
+///   level, more nested ignore files have a higher precedence than less nested
+///   ignore files.
 /// * Third, if the previous step yields an ignore match, then all matching
-/// is stopped and the path is skipped. If it yields a whitelist match, then
-/// matching continues. A whitelist match can be overridden by a later matcher.
+///   is stopped and the path is skipped. If it yields a whitelist match, then
+///   matching continues. A whitelist match can be overridden by a later matcher.
 /// * Fourth, unless the path is a directory, the file type matcher is run on
-/// the path. As above, if it yields an ignore match, then all matching is
-/// stopped and the path is skipped. If it yields a whitelist match, then
-/// matching continues.
+///   the path. As above, if it yields an ignore match, then all matching is
+///   stopped and the path is skipped. If it yields a whitelist match, then
+///   matching continues.
 /// * Fifth, if the path hasn't been whitelisted and it is hidden, then the
-/// path is skipped.
+///   path is skipped.
 /// * Sixth, unless the path is a directory, the size of the file is compared
-/// against the max filesize limit. If it exceeds the limit, it is skipped.
+///   against the max filesize limit. If it exceeds the limit, it is skipped.
 /// * Seventh, if the path has made it this far then it is yielded in the
-/// iterator.
+///   iterator.
 #[derive(Clone)]
 pub struct WalkBuilder {
     paths: Vec<PathBuf>,
@@ -543,10 +539,12 @@ pub struct WalkBuilder {
         OnceLock<Result<PathBuf, Arc<std::io::Error>>>,
 }
 
+type Comparator<T> = Arc<dyn Fn(&T, &T) -> Ordering + Send + Sync>;
+
 #[derive(Clone)]
 enum Sorter {
-    ByName(Arc<dyn Fn(&OsStr, &OsStr) -> Ordering + Send + Sync + 'static>),
-    ByPath(Arc<dyn Fn(&Path, &Path) -> Ordering + Send + Sync + 'static>),
+    ByName(Comparator<OsStr>),
+    ByPath(Comparator<Path>),
 }
 
 #[derive(Clone)]
@@ -611,6 +609,7 @@ impl WalkBuilder {
     ///
     /// Note that if the iterator is empty, this is the same as
     /// `WalkBuilder::empty`.
+    #[expect(clippy::should_implement_trait, reason = "Retain the public two-parameter constructor, including explicit generic calls")]
     pub fn from_iter<P: AsRef<Path>, I: IntoIterator<Item = P>>(
         paths: I,
     ) -> WalkBuilder {
@@ -1201,6 +1200,7 @@ impl Walk {
     ///
     /// Note that if the provided iterator is empty, then `Walk` is guaranteed
     /// to yield zero entries.
+    #[expect(clippy::should_implement_trait, reason = "Retain the public two-parameter constructor, including explicit generic calls")]
     pub fn from_iter<P: AsRef<Path>, I: IntoIterator<Item = P>>(
         paths: I,
     ) -> Walk {
@@ -1235,24 +1235,14 @@ impl Walk {
         if should_skip_entry(&self.ig, ent) {
             return Ok(true);
         }
-        if let Some(ref stdout) = self.skip {
-            if path_equals(ent, stdout)? {
-                return Ok(true);
-            }
+        if let Some(ref stdout) = self.skip && path_equals(ent, stdout)? {
+            return Ok(true);
         }
-        if self.max_filesize.is_some() && !ent.is_dir() {
-            if skip_filesize(
-                self.max_filesize.unwrap(),
-                ent.path(),
-                &ent.metadata().ok(),
-            ) {
-                return Ok(true);
-            }
+        if skip_filesize(self.max_filesize, ent) {
+            return Ok(true);
         }
-        if let Some(Filter(filter)) = &self.filter {
-            if !filter(ent) {
-                return Ok(true);
-            }
+        if let Some(Filter(filter)) = &self.filter && !filter(ent) {
+            return Ok(true);
         }
         Ok(false)
     }
@@ -1460,8 +1450,8 @@ pub trait ParallelVisitorBuilder<'s> {
     fn build(&mut self) -> Box<dyn ParallelVisitor + 's>;
 }
 
-impl<'a, 's, P: ParallelVisitorBuilder<'s>> ParallelVisitorBuilder<'s>
-    for &'a mut P
+impl<'s, P: ParallelVisitorBuilder<'s>> ParallelVisitorBuilder<'s>
+    for &mut P
 {
     fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
         (**self).build()
@@ -1559,12 +1549,12 @@ impl WalkParallel {
         let mut stack = vec![];
         {
             let mut visitor = builder.build();
-            if self.paths.len() > 0 {
-                if let Some(err) = self.ig_root.initialization_error() {
-                    let fatal = err.is_ignore_reader_failure();
-                    if visitor.visit(Err(err)) == WalkState::Quit || fatal {
-                        return;
-                    }
+            if self.paths.len() > 0
+                && let Some(err) = self.ig_root.initialization_error()
+            {
+                let fatal = err.is_ignore_reader_failure();
+                if visitor.visit(Err(err)) == WalkState::Quit || fatal {
+                    return;
                 }
             }
             let mut paths = Vec::new().into_iter();
@@ -1657,6 +1647,7 @@ impl WalkParallel {
 }
 
 /// Message is the set of instructions that a worker knows how to process.
+#[expect(clippy::large_enum_variant, reason = "Avoid an extra allocation for every queued directory entry")]
 enum Message {
     /// A work item corresponds to a directory that should be descended into.
     /// Work items for entries that should be skipped or ignored should not
@@ -1688,7 +1679,7 @@ impl Work {
 
     /// Returns true if and only if this work item is a symlink.
     fn is_symlink(&self) -> bool {
-        self.dent.file_type().map_or(false, |ft| ft.is_symlink())
+        self.dent.file_type().is_some_and(|ft| ft.is_symlink())
     }
 
     /// Adds ignore rules for parent directories.
@@ -1985,7 +1976,7 @@ impl<'s> Worker<'s> {
                 return self.visitor.visit(Err(err));
             }
         };
-        let is_symlink = dent.file_type().map_or(false, |ft| ft.is_symlink());
+        let is_symlink = dent.file_type().is_some_and(|ft| ft.is_symlink());
         if self.follow_links && is_symlink {
             let path = dent.path().to_path_buf();
             dent = match DirEntryRaw::from_path(depth, path, true) {
@@ -1999,10 +1990,10 @@ impl<'s> Worker<'s> {
                     return self.visitor.visit(Err(err));
                 }
             };
-            if dent.is_dir() {
-                if let Err(err) = check_symlink_loop(ig, dent.path(), depth) {
-                    return self.visitor.visit(Err(err));
-                }
+            if dent.is_dir()
+                && let Err(err) = check_symlink_loop(ig, dent.path(), depth)
+            {
+                return self.visitor.visit(Err(err));
             }
         }
         // N.B. See analogous call in the single-threaded implementation about
@@ -2019,23 +2010,13 @@ impl<'s> Worker<'s> {
                 return WalkState::Continue;
             }
         }
-        let should_skip_filesize =
-            if self.max_filesize.is_some() && !dent.is_dir() {
-                skip_filesize(
-                    self.max_filesize.unwrap(),
-                    dent.path(),
-                    &dent.metadata().ok(),
-                )
-            } else {
-                false
-            };
-        if should_skip_filesize {
+        if skip_filesize(self.max_filesize, &dent) {
             return WalkState::Continue;
         }
-        if let Some(Filter(predicate)) = &self.filter {
-            if self.is_quit_now() || !predicate(&dent) {
-                return WalkState::Continue;
-            }
+        if let Some(Filter(predicate)) = &self.filter
+            && (self.is_quit_now() || !predicate(&dent))
+        {
+            return WalkState::Continue;
         }
         if !self.is_quit_now() {
             self.send(Work { dent, ignore: ig.clone(), root_device });
@@ -2174,28 +2155,16 @@ fn check_symlink_loop(
     Ok(())
 }
 
-// Before calling this function, make sure that you ensure that is really
-// necessary as the arguments imply a file stat.
-fn skip_filesize(
-    max_filesize: u64,
-    path: &Path,
-    ent: &Option<Metadata>,
-) -> bool {
-    let filesize = match *ent {
-        Some(ref md) => Some(md.len()),
-        None => None,
-    };
-
-    if let Some(fs) = filesize {
-        if fs > max_filesize {
-            log::debug!("ignoring {}: {} bytes", path.display(), fs);
-            true
-        } else {
-            false
-        }
-    } else {
-        false
+fn skip_filesize(max_filesize: Option<u64>, ent: &DirEntry) -> bool {
+    if let Some(limit) = max_filesize
+        && !ent.is_dir()
+        && let Ok(metadata) = ent.metadata()
+        && metadata.len() > limit
+    {
+        log::debug!("ignoring {}: {} bytes", ent.path().display(), metadata.len());
+        return true;
     }
+    false
 }
 
 fn should_skip_entry(ig: &Ignore, dent: &DirEntry) -> bool {
@@ -2284,7 +2253,7 @@ fn walkdir_is_dir(dent: &walkdir::DirEntry) -> bool {
     if !dent.file_type().is_symlink() || dent.depth() > 0 {
         return false;
     }
-    dent.path().metadata().ok().map_or(false, |md| md.file_type().is_dir())
+    dent.path().metadata().ok().is_some_and(|md| md.file_type().is_dir())
 }
 
 /// Returns true if and only if the given path is on the same device as the

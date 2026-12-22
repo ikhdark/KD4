@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::agent::control::SpawnAgentOptions;
+use crate::agent::control::completion::Acceptance;
 use crate::agent::next_thread_spawn_depth;
-use crate::agent::task_metrics::assignment_kind_label;
 use codex_tools::builtin_specs::SpawnAgentToolOptions;
 use codex_tools::builtin_specs::create_spawn_agent_tool_v2;
 use codex_agent_task_store::AcceptanceCriterion;
@@ -37,6 +37,8 @@ mod launch;
 const SPAWN_TRACE_TARGET: &str = module_path!();
 
 use launch::AdmittedLaunchGuard;
+use launch::ReservationOutcome;
+use launch::SpawnLifecycle;
 use launch::SpawnReservationObservation;
 use launch::TypedSpawnReservationMetric;
 use launch::await_spawn_or_cancel;
@@ -272,12 +274,7 @@ async fn spawn_agent_with_coverage(
     // Reject known execution saturation, then reserve registry identity and V2
     // residency before durable assignment preparation. Acquire the execution
     // permit only when the prepared runtime is about to receive initial input.
-    let kind_label = assignment_kind_label(assignment_kind);
-    turn.session_telemetry.counter(
-        "codex.multi_agent.typed_spawn_lifecycle",
-        1,
-        &[("outcome", "attempted"), ("assignment_kind", kind_label)],
-    );
+    SpawnLifecycle::Attempted.record(&turn.session_telemetry, assignment_kind);
     let reservation = {
         let mut observation = SpawnReservationObservation::new(&turn, &call_id);
         let result = session
@@ -285,27 +282,20 @@ async fn spawn_agent_with_coverage(
             .agent_control
             .prepare_typed_spawn(spawn_source.clone(), Some(session.thread_id))
             .await;
-        observation.outcome = if result.is_ok() { "reserved" } else { "rejected" };
+        observation.outcome = if result.is_ok() {
+            ReservationOutcome::Reserved
+        } else {
+            ReservationOutcome::Rejected
+        };
         result
     };
     let prepared_typed_spawn = match reservation {
         Ok(prepared) => {
-            turn.session_telemetry.counter(
-                "codex.multi_agent.typed_spawn_lifecycle",
-                1,
-                &[("outcome", "reserved"), ("assignment_kind", kind_label)],
-            );
+            SpawnLifecycle::Reserved.record(&turn.session_telemetry, assignment_kind);
             prepared
         }
         Err(error) => {
-            turn.session_telemetry.counter(
-                "codex.multi_agent.typed_spawn_lifecycle",
-                1,
-                &[
-                    ("outcome", "reservation_rejected"),
-                    ("assignment_kind", kind_label),
-                ],
-            );
+            SpawnLifecycle::ReservationRejected.record(&turn.session_telemetry, assignment_kind);
             let capacity_refused = matches!(&error, CodexErr::AgentLimitReached { .. });
             let error = match collab_spawn_error(error) {
                 FunctionCallError::RespondToModel(message) if capacity_refused => {
@@ -327,7 +317,7 @@ async fn spawn_agent_with_coverage(
     };
     let mut typed_reservation_metric = TypedSpawnReservationMetric::new(
         turn.session_telemetry.clone(),
-        kind_label,
+        assignment_kind,
     );
     let consumed_typed_spawn;
     let mut admitted_launch_guard;
@@ -434,7 +424,7 @@ async fn spawn_agent_with_coverage(
         {
             Ok(payload) => payload,
             Err(error) => {
-                let assignment_abandoned = match store
+                let assignment_abandoned = match coordinator
                     .abandon_agent_task_checked(
                         TaskActor::RootSession(assignment.root_session_id.clone()),
                         assignment.assignment_id,
@@ -453,38 +443,37 @@ async fn spawn_agent_with_coverage(
                         false
                     }
                 };
-                let binding_cleanup = if assignment_abandoned {
+                let cleanup = if assignment_abandoned {
                     match coordinator
                         .remove_agent_task_binding(assignment.assignment_id, attempt.attempt_id)
                         .await
                     {
-                        Ok(true) => "removed",
-                        Ok(false) => "already_absent",
+                        Ok(true) => CapsuleCleanup::Removed,
+                        Ok(false) => CapsuleCleanup::AlreadyAbsent,
                         Err(cleanup_error) => {
                             tracing::warn!(
                                 assignment_id = %assignment.assignment_id,
                                 %cleanup_error,
                                 "failed to remove binding after TaskCapsule failure"
                             );
-                            "unconfirmed"
+                            CapsuleCleanup::BindingUnconfirmed
                         }
                     }
                 } else {
-                    "unconfirmed"
+                    CapsuleCleanup::AbandonmentUnconfirmed
                 };
                 coordinator
                     .maybe_emit_terminal_metrics(assignment.assignment_id, &turn.session_telemetry)
                     .await;
                 // Keep rollback armed only when settlement still needs recovery.
-                if binding_cleanup != "unconfirmed" {
+                if matches!(cleanup, CapsuleCleanup::Removed | CapsuleCleanup::AlreadyAbsent) {
                     drop(admitted_launch_guard.launch_lease.take());
                 }
                 return Err(prelaunch_capsule_failure(
                     error,
                     assignment.assignment_id,
                     attempt.attempt_id,
-                    assignment_abandoned,
-                    binding_cleanup,
+                    cleanup,
                 ));
             }
         };
@@ -545,7 +534,7 @@ async fn spawn_agent_with_coverage(
     .await;
     let spawned_agent = match spawned_agent {
         Ok(spawned_agent) => spawned_agent,
-        Err(error) => {
+        Err(failure) => {
             let assignment_id = typed_task.0.assignment_id;
             let attempt_id = typed_task.1.attempt_id;
             let control = session.services.agent_control.clone();
@@ -553,14 +542,11 @@ async fn spawn_agent_with_coverage(
                 .filter(|binding| binding.attempt_id == attempt_id)
                 .and_then(|binding| binding.thread_id)
                 .and_then(|id| ThreadId::from_string(&id).ok());
-            // A bound thread is not proof of initial input. Capacity and
-            // validation can refuse before submission, and initial UserInput
-            // has no mailbox ACK to lose: a closed intake did not accept it.
-            // Cancellation can race post-submission metadata; cleanup/owner
-            // failures likewise cannot prove refusal for a bound child.
-            coverage.child_started = child_thread_id.is_some() && !matches!(&error,
-                CodexErr::AgentLimitReached { .. } | CodexErr::InvalidRequest(_)
-                | CodexErr::ThreadNotFound(_) | CodexErr::InternalAgentDied);
+            // A binding does not prove submission. Only the launch owner can
+            // distinguish a confirmed refusal from an incomplete rollback or
+            // cancellation racing post-submission metadata.
+            coverage.child_started = child_thread_id.is_some() && failure.may_have_started();
+            let error = failure.into_error();
             let telemetry = turn.session_telemetry.clone();
             let failure_reason = error.to_string();
             let cleanup = async move {
@@ -575,8 +561,8 @@ async fn spawn_agent_with_coverage(
                 }
                 {
                     let coordinator = control.task_coordinator();
-                    if let Some(store) = coordinator.store() {
-                        if let Err(rollback_error) = store
+                    if coordinator.store().is_some() {
+                        if let Err(rollback_error) = coordinator
                             .abandon_agent_task_checked(
                                 TaskActor::RootSession(control.session_id().to_string()),
                                 assignment_id,
@@ -666,7 +652,7 @@ async fn spawn_agent_with_coverage(
     turn.session_telemetry.counter(
         "codex.multi_agent.spawn",
         /*inc*/ 1,
-        &[("assignment_kind", kind_label), ("version", "v2")],
+        &[("assignment_kind", assignment_kind.as_str()), ("version", "v2")],
     );
     let task_name = String::from(new_agent_path);
     let assignment_id = typed_task.0.assignment_id.to_string();
@@ -674,7 +660,7 @@ async fn spawn_agent_with_coverage(
     let integration_plan = typed_task.0.integration_plan;
     effective_capabilities["task_contract"] = serde_json::json!({
         "typed_prohibitions": typed_task.0.prohibited_changes.len(),
-        "acceptance": "unverified_until_evidence_assessed",
+        "acceptance": Acceptance::UnverifiedUntilEvidenceAssessed,
         "source_identity": "see_saved_task_capsule",
     });
 
@@ -790,19 +776,6 @@ impl TypedAssignmentArgs {
     }
 }
 
-/// A correctable argument refusal raised before the first spawn effect
-/// (capacity reservation, task-store work, capsule capture or thread launch).
-/// Refusals after this boundary must account for prior effects.
-/// `kind` names the refusing check; the handler-refusal marker keeps a direct
-/// call's own reason instead of a schema re-explanation (registry.rs).
-fn pre_effect_refusal(kind: &str, message: impl Into<String>) -> FunctionCallError {
-    FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::handler_refusal(
-        codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-        message,
-        kind,
-    ))
-}
-
 /// A session or environment capability refusal raised before the first
 /// spawn effect. Different arguments cannot make the spawn available.
 fn pre_effect_capability_refusal(message: impl Into<String>) -> FunctionCallError {
@@ -827,19 +800,32 @@ fn pre_effect_settings_refusal(error: FunctionCallError) -> FunctionCallError {
     ))
 }
 
+#[derive(Clone, Copy)]
+enum CapsuleCleanup {
+    AbandonmentUnconfirmed,
+    BindingUnconfirmed,
+    Removed,
+    AlreadyAbsent,
+}
+
 fn prelaunch_capsule_failure(
     error: StoreError,
     assignment_id: AssignmentId,
     attempt_id: codex_agent_task_store::AttemptId,
-    assignment_abandoned: bool,
-    binding_cleanup: &'static str,
+    cleanup: CapsuleCleanup,
 ) -> FunctionCallError {
     use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode};
 
-    let (assignment_cleanup, cleanup_message) = if assignment_abandoned {
-        ("abandoned", "Assignment abandonment committed.")
-    } else {
-        ("unconfirmed", "Assignment abandonment could not be confirmed.")
+    let binding_cleanup = match cleanup {
+        CapsuleCleanup::AbandonmentUnconfirmed | CapsuleCleanup::BindingUnconfirmed => "unconfirmed",
+        CapsuleCleanup::Removed => "removed",
+        CapsuleCleanup::AlreadyAbsent => "already_absent",
+    };
+    let (assignment_cleanup, cleanup_message) = match cleanup {
+        CapsuleCleanup::AbandonmentUnconfirmed =>
+            ("unconfirmed", "Assignment abandonment could not be confirmed."),
+        CapsuleCleanup::BindingUnconfirmed | CapsuleCleanup::Removed | CapsuleCleanup::AlreadyAbsent =>
+            ("abandoned", "Assignment abandonment committed."),
     };
     let detail = typed_task_store_error_message(error);
     let mut failure = ToolFailure::new(
@@ -868,16 +854,14 @@ fn typed_task_store_error(error: StoreError) -> FunctionCallError {
 }
 
 fn typed_task_store_error_message(error: StoreError) -> String {
-    let storage_failure = task_store_failure_kind(&error).is_some();
-    let detail = task_store_error_detail("spawn_agent", error);
-    if storage_failure {
+    if let Some(detail) = task_store_failure_detail("spawn_agent", &error) {
         // Name the next action once: a vague failure cost a generation per
         // retry and per re-planned batch of spawns in the audited sessions.
         format!(
             "agent_control/spawn: no new agent was returned: {detail}. Report that delegation was unavailable. Continue locally only if the user's requirements permit solo work; required delegation remains an unmet obligation. Do not claim subagents were used or automatically replay the spawn."
         )
     } else {
-        format!("agent_control/spawn: {detail}")
+        format!("agent_control/spawn: {error}")
     }
 }
 

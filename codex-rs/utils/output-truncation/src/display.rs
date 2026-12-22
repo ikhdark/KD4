@@ -66,33 +66,52 @@ impl NewlineAnchors {
     }
 
     fn omission(self, content: &str, (start, end): (usize, usize)) -> OmittedLineSpan {
-        let bytes = content.as_bytes();
-        let follows_newline = |seam: usize| seam > 0 && bytes[seam - 1] == b'\n';
-        OmittedLineSpan {
-            first: self.count_before(content, start) + 1,
-            last: self.count_before(content, end) + 1 - usize::from(follows_newline(end)),
-            partial: (start > 0 && !follows_newline(start))
-                || (end < bytes.len() && end > 0 && !follows_newline(end)),
-        }
+        OmittedLineSpan::from_counts(
+            content,
+            (start, end),
+            self.count_before(content, start),
+            self.count_before(content, end),
+            0,
+        )
     }
 }
 
-fn count_newlines(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|&&byte| byte == b'\n').count()
+pub(super) fn count_newlines(input: impl AsRef<[u8]>) -> usize {
+    input.as_ref().iter().filter(|&&byte| byte == b'\n').count()
 }
 
 /// 1-based inclusive lines touched by an omitted byte range.
-struct OmittedLineSpan {
-    first: usize,
-    last: usize,
+pub(super) struct OmittedLineSpan {
+    pub(super) first: usize,
+    pub(super) last: usize,
     partial: bool,
 }
 
 impl OmittedLineSpan {
-    fn marker(&self, total: usize) -> String {
+    // Both truncators know the newline counts at the cut. Keep their distinct
+    // incremental counting strategies, but use one rule for line coordinates.
+    pub(super) fn from_counts(
+        content: &str,
+        (start, end): (usize, usize),
+        before_start: usize,
+        before_end: usize,
+        line_offset: usize,
+    ) -> Self {
+        let bytes = content.as_bytes();
+        let follows_newline = |seam: usize| seam > 0 && bytes[seam - 1] == b'\n';
+        Self {
+            first: before_start + 1 + line_offset,
+            last: before_end + 1 + line_offset - usize::from(follows_newline(end)),
+            partial: (start > 0 && !follows_newline(start))
+                || (end < bytes.len() && end > 0 && !follows_newline(end)),
+        }
+    }
+
+    pub(super) fn marker(&self, total: usize, artifact_id: Option<&str>) -> String {
         let Self { first, last, partial } = self;
+        let (separator, id) = artifact_id.map_or(("", ""), |id| ("; artifact_id=", id));
         format!(
-            "\n[omitted lines {first}-{last} of {total}{}]\n",
+            "\n[omitted lines {first}-{last} of {total}{}{separator}{id}]\n",
             if *partial { "; boundary lines partially retained" } else { "" },
         )
     }
@@ -276,7 +295,7 @@ fn truncate_over_budget_lines_with_markers(
         let markers = source_lines.filter(|_| line_markers).map(|lines| {
             let spans = gaps.map(|gap| lines.omission(content, gap));
             let total = lines.line_count(content);
-            ([spans[0].marker(total), spans[1].marker(total)], spans)
+            ([spans[0].marker(total, None), spans[1].marker(total, None)], spans)
         });
         let [before, after] = markers.as_ref().map_or([BEFORE_MIDDLE, AFTER_MIDDLE], |(text, _)| {
             [text[0].as_str(), text[1].as_str()]

@@ -208,11 +208,7 @@ impl ToolDispatchTiming {
     }
 
     pub fn sampling_generation_index(&self) -> Option<u32> {
-        self.sampling_generation_id
-            .0
-            .strip_prefix("generation-")?
-            .parse()
-            .ok()
+        crate::turn_timing::sampling_generation_index(&self.sampling_generation_id)
     }
 
     pub fn turn_timing_state(&self) -> Option<Arc<TurnTimingState>> {

@@ -85,7 +85,7 @@ pub(super) const FLAGS: &[&dyn Flag] = &[
     &In0,
     &IncludeZero,
     &InvertMatch,
-    &JSON,
+    &Json,
     &LineBuffered,
     &LineNumber,
     &LineNumberNo,
@@ -1992,7 +1992,7 @@ https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda
         });
         static BORROWED: LazyLock<Vec<&'static str>> =
             LazyLock::new(|| CHOICES.iter().map(|name| &**name).collect());
-        &*BORROWED
+        &BORROWED
     }
 
     fn update(&self, v: FlagValue, args: &mut LowArgs) -> anyhow::Result<()> {
@@ -2359,9 +2359,9 @@ matching lines.
 
 /// --json
 #[derive(Debug)]
-struct JSON;
+struct Json;
 
-impl Flag for JSON {
+impl Flag for Json {
     fn is_switch(&self) -> bool {
         true
     }
@@ -2435,8 +2435,8 @@ A more complete description of the JSON format used can be found here:
     fn update(&self, v: FlagValue, args: &mut LowArgs) -> anyhow::Result<()> {
         args.json = v.unwrap_switch();
         if args.json {
-            args.update_mode(Mode::Search(SearchMode::JSON));
-        } else if matches!(args.mode, Mode::Search(SearchMode::JSON)) {
+            args.update_mode(Mode::Search(SearchMode::Json));
+        } else if matches!(args.mode, Mode::Search(SearchMode::Json)) {
             // --no-json only reverts to the default mode if the mode is
             // JSON, otherwise it's a no-op.
             args.update_mode(Mode::Search(SearchMode::Standard));

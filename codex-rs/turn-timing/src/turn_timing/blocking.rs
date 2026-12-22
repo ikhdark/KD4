@@ -10,6 +10,7 @@ use codex_protocol::timing::TurnTimingDependencyEdge;
 
 use super::TurnTimingState;
 use super::detail_archive::{ArchiveEvent, ArchiveProducer};
+use super::labels::DependencyRelation;
 
 const MAX_BLOCKING_INTERVALS: usize = 2_048;
 const MAX_DEPENDENCIES: usize = 8_192;
@@ -18,9 +19,9 @@ pub(super) fn record_dependency(
     evidence: &mut TurnTimingBlockingEvidence,
     dependent: String,
     prerequisite: String,
-    relation: &str,
+    relation: DependencyRelation,
 ) -> Option<TurnTimingDependencyEdge> {
-    let edge = TurnTimingDependencyEdge { dependent, prerequisite, relation: relation.to_string() };
+    let edge = TurnTimingDependencyEdge { dependent, prerequisite, relation: relation.as_str().to_owned() };
     if evidence.dependencies.len() < MAX_DEPENDENCIES {
         evidence.dependencies.push(edge);
         None
@@ -140,7 +141,7 @@ impl TurnTimingState {
                                         evidence,
                                         dependent.to_string(),
                                         prerequisite.to_string(),
-                                        "awaits",
+                                        DependencyRelation::Awaits,
                                     );
                                 }
                                 guard.index = Some(index);
@@ -154,7 +155,7 @@ impl TurnTimingState {
                                     dropped_edge = Some(TurnTimingDependencyEdge {
                                         dependent: dependent.into(),
                                         prerequisite: prerequisite.into(),
-                                        relation: "awaits".into(),
+                                        relation: DependencyRelation::Awaits.as_str().into(),
                                     });
                                 }
                                 let interval = TurnTimingBlockingInterval {

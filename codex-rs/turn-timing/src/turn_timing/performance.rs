@@ -2,10 +2,18 @@
 //! Process accounting includes concurrent turns in this process, not children,
 //! Desktop renderers, session-exclusive CPU, or evidence of contention.
 use super::*;
+use super::labels::ConnectorIntervalPhase;
 use codex_protocol::timing::observations;
 use serde_json::{Value, json};
 
 const LIMIT: usize = 2048;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProcessState {
+    FreshProcess,
+    InitializedProcess,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Capture {
@@ -71,7 +79,7 @@ impl Capture {
         static PROCESS_TURNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let ordinal = PROCESS_TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         self.execution = Some(json!({"processId":std::process::id(), "processTurnOrdinal":ordinal,
-            "state":if ordinal == 1 { "fresh_process" } else { "initialized_process" },
+            "state":if ordinal == 1 { ProcessState::FreshProcess } else { ProcessState::InitializedProcess },
             "basis":"process_turn_start_order"}));
     }
 
@@ -161,21 +169,20 @@ impl TurnTimingState {
         (connection_id, connection_scoped): (Option<u64>, bool)) {
         let duration = interval.1.checked_duration_since(interval.0);
         let duration_ns = duration.and_then(|value| u64::try_from(value.as_nanos()).ok());
-        let supported = matches!(phase, "dns_lookup" | "tcp_connect" | "tls_handshake" | "request_upload"
-            | "response_download" | "tcp_round_trip" | "socket_read" | "socket_write" | "socket_capture_overflow"
-            | "proxy_connect" | "websocket_upgrade");
+        let phase = ConnectorIntervalPhase::from_wire(phase).unwrap_or(ConnectorIntervalPhase::Unsupported);
         let started = codex_protocol::timing::process_monotonic_ns_at(interval.0)
             .and_then(|value| u64::try_from(value).ok());
         let completed = codex_protocol::timing::process_monotonic_ns_at(interval.1)
             .and_then(|value| u64::try_from(value).ok());
         let same_clock = self.clock.domain_id() == Some(codex_protocol::timing::process_clock_domain_id());
-        let valid = same_clock && duration_ns.is_some() && interval.1 <= std::time::Instant::now() && supported
+        let valid = same_clock && duration_ns.is_some() && interval.1 <= std::time::Instant::now()
+            && phase != ConnectorIntervalPhase::Unsupported
             && completed.zip(started).and_then(|(end, start)| end.checked_sub(start)) == duration_ns
             && !provenance.is_empty() && provenance.len() <= 256;
         let make_row = || json!({"samplingRequestId":identity.0, "physicalAttemptId":identity.1,
             "connectionId":connection_id, "connectionScoped":connection_scoped,
             "outcome":outcome,
-            "phase":if supported {phase} else {"unsupported_connector_phase"},
+            "phase":phase.as_str(),
             "clockDomainId":codex_protocol::timing::process_clock_domain_id(),
             "startedAtNs":started.filter(|_| valid), "completedAtNs":completed.filter(|_| valid),
             "durationNs":duration_ns.filter(|_| valid),

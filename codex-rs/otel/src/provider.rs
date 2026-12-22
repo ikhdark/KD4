@@ -1,5 +1,4 @@
 use crate::config::OtelExporter;
-use crate::config::OtelHttpProtocol;
 use crate::config::OtelSettings;
 use crate::config::OtelTlsConfig;
 use crate::config::StatsigMetricsSettings;
@@ -24,7 +23,6 @@ use opentelemetry_otlp::OTEL_EXPORTER_OTLP_LOGS_TIMEOUT;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TRACES_ENDPOINT;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TRACES_INSECURE;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TRACES_TIMEOUT;
-use opentelemetry_otlp::Protocol;
 use opentelemetry_otlp::SpanExporter;
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_otlp::WithHttpConfig;
@@ -685,15 +683,10 @@ fn build_logger(
             debug!("Using OTLP Http exporter: {endpoint}");
             crate::otlp::build_header_map(&headers)?;
 
-            let protocol = match protocol {
-                OtelHttpProtocol::Binary => Protocol::HttpBinary,
-                OtelHttpProtocol::Json => Protocol::HttpJson,
-            };
-
             let mut exporter_builder = LogExporter::builder()
                 .with_http()
                 .with_endpoint(endpoint)
-                .with_protocol(protocol)
+                .with_protocol(crate::otlp::http_protocol(protocol))
                 .with_headers(headers);
 
             let client = crate::otlp::build_http_client(
@@ -759,18 +752,13 @@ fn build_tracer_provider(
             debug!("Using OTLP Http exporter for traces: {endpoint}");
             crate::otlp::build_header_map(&headers)?;
 
+            let mut exporter_builder = SpanExporter::builder()
+                .with_http()
+                .with_endpoint(endpoint)
+                .with_protocol(crate::otlp::http_protocol(protocol))
+                .with_headers(headers);
+
             if crate::otlp::current_tokio_runtime_is_multi_thread() {
-                let protocol = match protocol {
-                    OtelHttpProtocol::Binary => Protocol::HttpBinary,
-                    OtelHttpProtocol::Json => Protocol::HttpJson,
-                };
-
-                let mut exporter_builder = SpanExporter::builder()
-                    .with_http()
-                    .with_endpoint(endpoint)
-                    .with_protocol(protocol)
-                    .with_headers(headers);
-
                 let client = crate::otlp::build_async_http_client(
                     tls.as_ref(),
                     OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
@@ -788,17 +776,6 @@ fn build_tracer_provider(
 
                 return Ok(tracer_provider_builder(resource, span_attributes, processor).build());
             }
-
-            let protocol = match protocol {
-                OtelHttpProtocol::Binary => Protocol::HttpBinary,
-                OtelHttpProtocol::Json => Protocol::HttpJson,
-            };
-
-            let mut exporter_builder = SpanExporter::builder()
-                .with_http()
-                .with_endpoint(endpoint)
-                .with_protocol(protocol)
-                .with_headers(headers);
 
             let client = crate::otlp::build_http_client(
                 tls.as_ref().unwrap_or(&OtelTlsConfig::default()),

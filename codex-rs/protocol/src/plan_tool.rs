@@ -6,13 +6,38 @@ use ts_rs::TS;
 pub mod pending;
 
 // Types for the TODO tool arguments matching codex-vscode/todo-mcp/src/main.rs
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS, strum_macros::VariantArray)]
 #[serde(rename_all = "snake_case")]
 pub enum StepStatus {
     #[default]
     Pending,
     InProgress,
     Completed,
+}
+
+impl StepStatus {
+    pub const ALL: &'static [Self] = <Self as strum::VariantArray>::VARIANTS;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum_macros::VariantArray)]
+#[serde(rename_all = "snake_case")]
+pub enum InventoryStatus {
+    Verified,
+    NoDefect,
+    NotApplicable,
+    Blocked,
+    Unverified,
+}
+
+impl InventoryStatus {
+    pub const ALL: &'static [Self] = <Self as strum::VariantArray>::VARIANTS;
+
+    pub const fn closes(self) -> bool {
+        match self {
+            Self::Verified | Self::NoDefect => true,
+            Self::NotApplicable | Self::Blocked | Self::Unverified => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema, TS)]

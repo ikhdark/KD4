@@ -15,7 +15,6 @@ use codex_app_server_protocol::TurnInterruptResponse;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStatus;
-use codex_feedback::CodexFeedback;
 use codex_git_utils::get_git_repo_root;
 use codex_protocol::protocol::SessionSource;
 use tokio::sync::mpsc;
@@ -161,7 +160,7 @@ pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> 
         strict_config,
         cloud_config_bundle,
         command,
-        config,
+        mut config,
         exec_span,
         initial_operation,
         prompt_summary,
@@ -182,7 +181,6 @@ pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> 
     };
     let default_cwd = config.cwd.to_path_buf();
     let default_approval_policy = config.permissions.approval_policy.value();
-    let default_effort = config.model_reasoning_effort.clone();
 
     if !skip_git_repo_check && get_git_repo_root(&default_cwd).is_none() {
         eprintln!("Not inside a trusted directory and --skip-git-repo-check was not specified.");
@@ -224,7 +222,6 @@ pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> 
         loader_overrides,
         strict_config,
         cloud_config_bundle,
-        feedback: CodexFeedback::new(),
         log_db: None,
         state_db: state_db.clone(),
         environment_manager: std::sync::Arc::new(environment_manager),
@@ -257,6 +254,20 @@ pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> 
             codex_app_server_client::format_runtime_warning(warning)
         );
     }
+
+    // The embedded server reloads saved defaults and checks them against the
+    // selected model. Don't promote an inherited effort to an explicit override
+    // on thread/start, thread/resume or the subsequent turn/start.
+    if config.model_reasoning_effort.is_some()
+        && match config.model.as_deref() {
+            Some(model) => config.inherits_reasoning_effort_for_model(model),
+            None => matches!(command.as_ref(), Some(ExecCommand::Resume(_)))
+                && config.has_inherited_reasoning_effort(),
+        }
+    {
+        config.model_reasoning_effort = None;
+    }
+    let default_effort = config.model_reasoning_effort.clone();
 
     // Handle resume subcommand through existing `thread/list` + `thread/resume`
     // APIs so exec no longer reaches into rollout storage directly.

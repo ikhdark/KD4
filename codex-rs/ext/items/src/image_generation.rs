@@ -6,6 +6,33 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
+/// Locally produced statuses. The wire item also accepts provider-defined values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageGenerationStatus {
+    InProgress,
+    Completed,
+    Failed,
+}
+
+impl ImageGenerationStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_wire(value: &str) -> Option<Self> {
+        if value == "error" {
+            return Some(Self::Failed);
+        }
+        [Self::InProgress, Self::Completed, Self::Failed]
+            .into_iter()
+            .find(|status| status.as_str() == value)
+    }
+}
+
 // Standalone image-generation item owned by the image extension. This is also
 // the field-level representation exposed by app-server; core and rollout
 // persistence only carry it inside an ExtensionItem envelope.

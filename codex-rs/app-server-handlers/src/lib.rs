@@ -25,7 +25,6 @@ mod models;
 mod models_refresh_worker;
 mod request_processors;
 mod runtime_provenance;
-mod skills_watcher;
 mod thread_state;
 mod thread_status;
 

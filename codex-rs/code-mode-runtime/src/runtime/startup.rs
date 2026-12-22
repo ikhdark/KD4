@@ -156,8 +156,10 @@ fn create_spare_runtime() -> std::io::Result<std_mpsc::Sender<RuntimeStart>> {
             v8::scope!(let scope, isolate);
             let context = v8::Context::new(scope, Default::default());
             let scope = &mut v8::ContextScope::new(scope, context);
-            let prepared = output_projection::prepare(scope)
-                .and_then(|projector| Ok((projector, globals::prepare_helpers(scope)?)));
+            let prepared = super::receipt_status::prepare(scope).and_then(|statuses| {
+                let projector = output_projection::prepare(scope, statuses)?;
+                Ok((projector, globals::prepare_helpers(scope, statuses)?))
+            });
             let Ok(start) = receiver.recv() else {
                 return;
             };

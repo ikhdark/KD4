@@ -17,6 +17,35 @@ use super::delivery_recovery::delivery_recovery_refusal;
 
 mod evidence;
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DeliveryRefusal {
+    CellRunning,
+    RuntimeError,
+    OutputLoss,
+    Terminated,
+    UnsupportedMedia,
+    EmptyOutput,
+    OutputBudget,
+    FailedOutput,
+    OutputTruncated,
+    CompletionSignalUnavailable,
+    PartialOutput,
+    CommandOutputUnobserved,
+    DeferredWorkPending,
+    CommandRunningOrDraining,
+    CommandFailedOrUnverified,
+    TurnChanged,
+    SchemaChanged,
+    InputChanged,
+    NestedWorkFailedOrIncomplete,
+    NestedWorkUnsettled,
+    RequiredToolFailed,
+    OutputBudgetChanged,
+    RetainedAnswerStale,
+    EvidenceRecoveryPending,
+}
+
 pub(super) struct ValidatedDelivery {
     pub(super) text: String,
     pub(super) text_tokens: usize,
@@ -27,26 +56,20 @@ fn direct_delivery_text(
     limit: usize,
 ) -> Result<ValidatedDelivery, serde_json::Value> {
     use codex_code_mode::FunctionCallOutputContentItem;
-    let codex_code_mode::RuntimeResponse::Result {
-        content_items,
-        error_text: None,
-        output_loss: None,
-        ..
-    } = response
-    else {
-        let category = match response {
-            codex_code_mode::RuntimeResponse::Result {
-                error_text: Some(_),
-                ..
-            } => "runtime_error",
-            codex_code_mode::RuntimeResponse::Result {
-                output_loss: Some(_),
-                ..
-            } => "output_loss",
-            codex_code_mode::RuntimeResponse::Terminated { .. } => "terminated",
-            _ => "cell_running",
-        };
-        return Err(serde_json::json!({"category":category}));
+    let content_items = match response {
+        RuntimeResponse::Result { error_text: Some(_), .. } => {
+            return Err(serde_json::json!({"category": DeliveryRefusal::RuntimeError}));
+        }
+        RuntimeResponse::Result { output_loss: Some(_), .. } => {
+            return Err(serde_json::json!({"category": DeliveryRefusal::OutputLoss}));
+        }
+        RuntimeResponse::Result { content_items, .. } => content_items,
+        RuntimeResponse::Terminated { .. } => {
+            return Err(serde_json::json!({"category": DeliveryRefusal::Terminated}));
+        }
+        RuntimeResponse::Yielded { .. } | RuntimeResponse::ExplicitYield { .. } => {
+            return Err(serde_json::json!({"category": DeliveryRefusal::CellRunning}));
+        }
     };
     let mut parts = Vec::with_capacity(content_items.len());
     let mut text_parts = Vec::new();
@@ -74,7 +97,7 @@ fn direct_delivery_text(
                     .any(|ch| ch.is_control() || matches!(ch, '<' | '>'))
                     || !supported
                 {
-                    return Err(serde_json::json!({"category":"unsupported_media"}));
+                    return Err(serde_json::json!({"category":DeliveryRefusal::UnsupportedMedia}));
                 }
                 parts.push(format!("![image](<{image_url}>)"));
             }
@@ -82,13 +105,13 @@ fn direct_delivery_text(
     }
     let message = parts.join("\n");
     if message.trim().is_empty() {
-        return Err(serde_json::json!({"category":"empty_output"}));
+        return Err(serde_json::json!({"category":DeliveryRefusal::EmptyOutput}));
     }
     // Native media already crossed runtime byte admission. Charge only its
     // accompanying text, never base64 image bytes as model text tokens.
     let text_tokens = codex_utils_output_truncation::model_token_count(&text_parts.join("\n"));
     if text_tokens > limit {
-        return Err(serde_json::json!({"category":"output_budget", "limit":limit}));
+        return Err(serde_json::json!({"category":DeliveryRefusal::OutputBudget, "limit":limit}));
     }
     Ok(ValidatedDelivery {
         text: message,
@@ -108,7 +131,18 @@ fn schema_validated_delivery(
     Ok(delivery)
 }
 
-pub(super) fn attach_delivery_decision(
+pub(super) fn attach_delivery(
+    exec: &super::ExecContext,
+    call_id: &str,
+    cell_id: &CellId,
+    output: &mut FunctionToolOutput,
+    decision: Result<Option<ValidatedDelivery>, JsonValue>,
+) {
+    attach_delivery_decision(exec, call_id, cell_id, output, decision);
+    attach_sealed_receipt_handoff(output, &exec.turn);
+}
+
+fn attach_delivery_decision(
     exec: &super::ExecContext,
     call_id: &str,
     cell_id: &CellId,
@@ -120,12 +154,12 @@ pub(super) fn attach_delivery_decision(
         Err(refusal) => refusal,
         Ok(Some(delivery)) => {
             if output.success != Some(true) {
-                serde_json::json!({"category":"failed_output"})
+                serde_json::json!({"category":DeliveryRefusal::FailedOutput})
             } else if output
                 .essential_inline
                 .contains_key(super::VISIBLE_OUTPUT_TRUNCATED_KEY)
             {
-                serde_json::json!({"category":"output_truncated"})
+                serde_json::json!({"category":DeliveryRefusal::OutputTruncated})
             } else if let Some(signal) = output
                 .sampling_request_signal
                 .as_mut()
@@ -138,13 +172,15 @@ pub(super) fn attach_delivery_decision(
                 signal.insert("explicit_completion_text_tokens".into(), delivery.text_tokens.into());
                 return;
             } else {
-                serde_json::json!({"category":"completion_signal_unavailable"})
+                serde_json::json!({"category":DeliveryRefusal::CompletionSignalUnavailable})
             }
         }
     };
     // A pending yield is not a failure. Terminal script errors and
     // termination already have their own failed lifecycle item.
-    if !matches!(refusal["category"].as_str(), Some("cell_running" | "runtime_error" | "terminated")) {
+    if !matches!(super::receipt_status(&refusal["category"]),
+        Some(DeliveryRefusal::CellRunning | DeliveryRefusal::RuntimeError | DeliveryRefusal::Terminated))
+    {
         let category = refusal["category"].as_str().unwrap_or("delivery refused");
         let reason = refusal["reason"].as_str().or_else(|| refusal["message"].as_str());
         let detail = reason.map_or_else(|| category.to_owned(), |reason| format!("{category}: {reason}"));
@@ -166,7 +202,7 @@ pub(super) fn attach_delivery_decision(
 /// Offer it as that turn's result so the settled cell ends the turn; the same
 /// completion proof as an explicit delivery still decides whether it is used,
 /// and a refused offer leaves the ordinary tool-free final generation.
-pub(super) fn attach_sealed_receipt_handoff(
+fn attach_sealed_receipt_handoff(
     output: &mut FunctionToolOutput,
     turn: &crate::session::turn_context::TurnContext,
 ) {
@@ -219,10 +255,7 @@ pub(super) enum DeliveryObservation {
 
 impl CodeModeService {
     pub(in crate::tools) fn record_cell_turn(&self, cell_id: &CellId, turn_id: &str) {
-        if let Some(metrics) = self
-            .packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        if let Some(metrics) = self.lock_packets()
             .metrics_mut(cell_id.as_str())
         {
             metrics.turn_id = Some(turn_id.to_string());
@@ -235,10 +268,7 @@ impl CodeModeService {
         if !turn.tool_call_acceptance.try_accept(|| {
             self.record_cell_turn(cell_id, &turn.sub_id);
             true
-        }) && let Some(metrics) = self
-            .packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }) && let Some(metrics) = self.lock_packets()
             .metrics_mut(cell_id.as_str())
         {
             metrics.delivery_retired = true;
@@ -247,22 +277,10 @@ impl CodeModeService {
 
     pub(crate) fn retire_delivery_turn(&self, turn_id: &str) {
         self.seal_completed_cells();
-        let mut admission = self
-            .packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut admission = self.lock_packets();
         admission.closed_recovery.remove(turn_id);
         admission.retained_answers.remove(turn_id);
-        for metrics in admission
-            .cells
-            .values_mut()
-            .filter(|metrics| metrics.turn_id.as_deref() == Some(turn_id))
-        {
-            metrics.delivery_retired = true;
-            metrics.delivery_intent = None;
-            metrics.delivery_recovery.clear();
-        }
-        for metrics in admission.terminal_cells.values_mut().filter(|metrics| metrics.turn_id.as_deref() == Some(turn_id)) {
+        for metrics in admission.turn_cells_mut(turn_id) {
             metrics.delivery_retired = true;
             metrics.delivery_intent = None;
             metrics.delivery_recovery.clear();
@@ -275,10 +293,7 @@ impl CodeModeService {
         turn: &TurnContext,
         input_activity: tokio::sync::watch::Receiver<crate::session::InputQueueActivity>,
     ) {
-        if let Some(metrics) = self
-            .packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        if let Some(metrics) = self.lock_packets()
             .metrics_mut(cell_id.as_str())
         {
             if metrics.delivery_retired {
@@ -300,7 +315,7 @@ impl CodeModeService {
     // This only permits requesting reconciliation; publication still runs the
     // ordinary revision, input, validation and delivery checks.
     pub(in crate::tools) fn checked_plan_delivery(&self, cell_id: &str, turn: &TurnContext) -> bool {
-        let admission = self.packet_admission.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let admission = self.lock_packets();
         let Some(cell) = admission.cells.get(cell_id) else { return false };
         cell.delivery_intent.as_ref().is_some_and(|intent| {
             intent.turn_id == turn.sub_id
@@ -309,7 +324,7 @@ impl CodeModeService {
         }) && !cell.delivery_retired && !cell.delivery_blocked
             && cell.pending_delivery_observations.is_empty()
             && cell.first_required_terminal.is_none()
-            && cell.pending_recovery_metadata.len() == 1
+            && cell.pending_calls.len() == 1
     }
 
     pub(super) fn delivery_for_response(
@@ -319,10 +334,7 @@ impl CodeModeService {
         response: &RuntimeResponse,
         command_states: &[JsonValue],
     ) -> Result<Option<ValidatedDelivery>, JsonValue> {
-        let mut admission = self
-            .packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut admission = self.lock_packets();
         admission.restore_terminal(cell_id.as_str());
         let Some(metrics) = admission.cells.get_mut(cell_id.as_str()) else {
             return Ok(None);
@@ -356,8 +368,12 @@ impl CodeModeService {
                 metrics.delivery_intent = None;
             }
             return if requested {
-                Err(serde_json::json!({"category":if content_items.is_empty() {
-                "cell_running" } else { "partial_output" }, "cell_id":cell_id.as_str()}))
+                let category = if content_items.is_empty() {
+                    DeliveryRefusal::CellRunning
+                } else {
+                    DeliveryRefusal::PartialOutput
+                };
+                Err(serde_json::json!({"category":category, "cell_id":cell_id.as_str()}))
             } else {
                 Ok(None)
             };
@@ -368,30 +384,28 @@ impl CodeModeService {
         let limit = intent.limit.min(metrics.output_budget.unwrap_or(intent.limit));
         drop(admission);
 
-        let command_refusal = command_states.iter().find(|state| {
+        let command_refusal = command_states.iter().find_map(|state| {
             // Absence of a running flag is not terminal proof. The command
             // owner must settle execution and deferred work affirmatively.
             let facts = CommandOutcome::from_receipt(state);
-            state["unobserved_settlement_output"] == true
-                || state["prior_command_observations"].as_array().is_some_and(|observations|
-                    observations.iter().any(|prior| CommandOutcome::from_receipt(prior).failure))
-                || !(facts.settled_success()
-                    || (facts.cancelled() && facts.drained != Some(false) && !facts.failure && !facts.pending))
-        }).map(|state| {
             let category = if state["unobserved_settlement_output"] == true {
-                "command_output_unobserved"
-            } else if state
-                .get("pending_deferred_completions")
-                .is_some_and(|pending| !pending.as_array().is_some_and(Vec::is_empty))
+                DeliveryRefusal::CommandOutputUnobserved
+            } else if facts.pending {
+                DeliveryRefusal::DeferredWorkPending
+            } else if facts.closed() && facts.drained != Some(false) && facts.control_succeeded()
+                && !state["prior_command_observations"].as_array().is_some_and(|observations|
+                    observations.iter().any(|prior| CommandOutcome::from_receipt(prior).failure))
             {
-                "deferred_work_pending"
-            } else if state["execution_state"] == "running" || state["session_id"].is_number() {
-                "command_running_or_draining"
+                return None;
+            } else if state["execution_state"] == codex_code_mode::command_outcome::ExecutionState::Running.as_str()
+                || state["session_id"].is_number()
+            {
+                DeliveryRefusal::CommandRunningOrDraining
             } else {
-                "command_failed_or_unverified"
+                DeliveryRefusal::CommandFailedOrUnverified
             };
-            serde_json::json!({"category":category, "session_id":state["session_id"],
-                "execution_state":state["execution_state"], "exit_code":state["exit_code"]})
+            Some(serde_json::json!({"category":category, "session_id":state["session_id"],
+                "execution_state":state["execution_state"], "exit_code":state["exit_code"]}))
         });
 
         // Rendering can copy media, tokenize text, and invoke the schema
@@ -400,28 +414,25 @@ impl CodeModeService {
         let delivery = command_refusal.is_none().then(|| {
             schema_validated_delivery(response, limit, intent.schema.as_deref())
         });
-        let mut admission = self
-            .packet_admission
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut admission = self.lock_packets();
         let Some(metrics) = admission.metrics(cell_id.as_str()) else {
             return Ok(None);
         };
         let refusal = if intent.turn_id != turn.sub_id || metrics.delivery_retired || metrics.turn_id.as_deref() != Some(turn.sub_id.as_str()) {
-            Some("turn_changed")
+            Some(DeliveryRefusal::TurnChanged)
         } else if intent.schema != turn.final_output_json_schema {
-            Some("schema_changed")
+            Some(DeliveryRefusal::SchemaChanged)
         } else if intent.input_activity.has_changed().unwrap_or(true) {
-            Some("input_changed")
+            Some(DeliveryRefusal::InputChanged)
         } else if metrics.delivery_blocked || !metrics.pending_delivery_observations.is_empty() {
-            Some("nested_work_failed_or_incomplete")
-        } else if !metrics.pending_recovery_metadata.is_empty() {
+            Some(DeliveryRefusal::NestedWorkFailedOrIncomplete)
+        } else if !metrics.pending_calls.is_empty() {
             // An admitted call whose script-side wait ended (deadline or
             // cancellation) may still be settling. The script finishing is
             // not that call's outcome, so its effects are still unknown.
-            Some("nested_work_unsettled")
+            Some(DeliveryRefusal::NestedWorkUnsettled)
         } else if metrics.first_required_terminal.is_some() {
-            Some("required_tool_failed")
+            Some(DeliveryRefusal::RequiredToolFailed)
         } else {
             None
         };
@@ -432,18 +443,14 @@ impl CodeModeService {
             return Err(refusal);
         }
         if metrics.output_budget.is_some_and(|budget| budget < limit) {
-            return Err(serde_json::json!({"category":"output_budget_changed"}));
+            return Err(serde_json::json!({"category":DeliveryRefusal::OutputBudgetChanged}));
         }
         let Some(delivery) = delivery else {
             return Ok(None);
         };
 
         let obligations = || {
-            admission
-                .cells
-                .values()
-                .chain(admission.terminal_cells.values())
-                .filter(|metrics| metrics.turn_id.as_deref() == Some(turn.sub_id.as_str()))
+            admission.turn_cells(&turn.sub_id)
                 .flat_map(|metrics| metrics.delivery_recovery.iter())
                 .chain(
                     admission.closed_recovery.get(&turn.sub_id).into_iter().flatten()
@@ -479,14 +486,14 @@ impl CodeModeService {
             return Err(refusal);
         };
 
-        let empty_retry = refusal["category"] == "empty_output";
+        let empty_retry = super::receipt_status(&refusal["category"]) == Some(DeliveryRefusal::EmptyOutput);
         // A retained answer is usable only while the input and schema it
         // was validated against are still current, regardless of retry output.
         if retained.schema != intent.schema || retained.input_activity.has_changed().unwrap_or(true)
         {
             retained_answers.remove(&turn.sub_id);
             return if empty_retry {
-                Err(serde_json::json!({"category":"retained_answer_stale",
+                Err(serde_json::json!({"category":DeliveryRefusal::RetainedAnswerStale,
                     "reason":"input or the output schema changed after the refusal; print the answer"}))
             } else {
                 Err(refusal)
@@ -501,7 +508,7 @@ impl CodeModeService {
         if required_tokens > limit {
             // A smaller retry budget does not invalidate an otherwise fresh
             // answer. Keep it for another empty retry with an adequate budget.
-            return Err(serde_json::json!({"category":"output_budget", "limit":limit,
+            return Err(serde_json::json!({"category":DeliveryRefusal::OutputBudget, "limit":limit,
                 "required_tokens":required_tokens, "retained_answer":"kept"}));
         }
         Ok(retained_answers.remove(&turn.sub_id).map(|retained| retained.delivery))

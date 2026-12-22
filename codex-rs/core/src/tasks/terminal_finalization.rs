@@ -327,7 +327,7 @@ impl Session {
                     && !matches!(&finalization.outcome, TurnTerminalOutcome::Completed { result }
                         if result.completion_assessment.as_ref()
                             .and_then(|assessment| assessment.task_disposition.as_ref())
-                            .is_some_and(|disposition| disposition.terminal_action == "stopped_with_unresolved_obligations"))
+                            .is_some_and(|disposition| crate::task_disposition::TaskSettlement::UnresolvedObligations.matches_action(disposition)))
                     && turn_context.final_output_json_schema.is_none() =>
             {
                 let history = self.clone_history().await;

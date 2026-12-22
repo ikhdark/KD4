@@ -59,7 +59,7 @@ impl PluginInstallMetadata {
         }
 
         // Acquisition provenance can advance for an identical tree. It is
-        // not part of the effective publication observed by skills or MCP.
+        // not part of the effective publication observed by MCP.
         serde_json::to_string(&Publication {
             publication_id: &self.publication_id,
             marketplace_source: self.marketplace_source.as_deref(),

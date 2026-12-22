@@ -20,9 +20,9 @@ function installScratchFiles({patchHash}) {
     if (hashes.some(hash => !patchHash(hash)) || new Set(add.map(([p]) => p.toLowerCase())).size !== add.length)
       throw new Error("oversized or duplicate scratch file");
     const patch = await apply_patch_plan({add});
-    if (!patch.success || !patch.changes_exact || patch.outcome !== "committed" ||
+    if (!patch.success || !patch.changes_exact || patch.outcome !== PatchOutcome.Committed ||
         patch.changes.length !== add.length || patch.changes.some((change,i) =>
-          change.kind !== "add" || change.write_receipt?.sha256 !== hashes[i]))
+          change.kind !== PatchChangeKind.Add || change.write_receipt?.sha256 !== hashes[i]))
       throw Object.assign(new Error("scratch creation unverified; reconcile receipt, do not replay"), {evidence:patch});
     add.forEach(([path],i) => scratch.set(path, hashes[i]));
     return patch;
@@ -35,8 +35,8 @@ function installScratchFiles({patchHash}) {
       return [path, scratch.get(path)];
     });
     const patch = await apply_patch_plan({remove});
-    if (!patch.success || !patch.changes_exact || patch.outcome !== "committed" ||
-        patch.changes.length !== remove.length || patch.changes.some(change => change.kind !== "delete"))
+    if (!patch.success || !patch.changes_exact || patch.outcome !== PatchOutcome.Committed ||
+        patch.changes.length !== remove.length || patch.changes.some(change => change.kind !== PatchChangeKind.Delete))
       throw Object.assign(new Error("scratch cleanup unverified; reconcile changed paths"), {evidence:patch});
     targets.forEach(path => scratch.delete(path));
     return patch;
@@ -55,7 +55,7 @@ function installScratchFiles({patchHash}) {
         throw Object.assign(new Error("scratch cleanup failed; do not replay work", {cause:error}),
           {evidence:{result, cleanup:error.evidence}});
       }
-      if (result.status === "rejected") throw result.reason;
+      if (result.status === BatchStatus.Rejected) throw result.reason;
       return result.value;
     },
   });

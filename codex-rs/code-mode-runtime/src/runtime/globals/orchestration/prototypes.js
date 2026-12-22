@@ -1,4 +1,7 @@
 (() => {
+  const WorkflowStatus = Object.freeze({
+    Started: "started", Fulfilled: BatchStatus.Fulfilled, Unresolved: "unresolved",
+  });
   const expose = (name, value) => Object.defineProperty(globalThis, name, {value});
   const inspect = (operation, args) => capability("inspect_files")({operation, arguments:args});
   const query = async ({paths, ...query}) => {
@@ -12,7 +15,7 @@
     const covered = proof.files === sources.length && sources.every(p=>Object.hasOwn(result.pins,p)) &&
       result.groups.reduce((n,g)=>n+g.count,0) === proof.reduced_rows &&
       result.rows.length + result.rows_omitted === result.matched && result.matched === proof.reduced_rows;
-    const feature_evidence={...proof,consumer:"query_structured",status:covered?"verified":"regressed"};
+    const feature_evidence={...proof,consumer:"query_structured",status:covered?FeatureStatus.Verified:FeatureStatus.Regressed};
     if (!covered) throw Object.assign(Error("query population changed during delivery"),{evidence:feature_evidence});
     return {...result,feature_evidence};
   };
@@ -131,9 +134,9 @@ $id=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
       malformed:result.malformed, tail_bytes:result.pins[trace].tail_bytes,
       omitted:result.rows_omitted, missing_consumers:[...pending.keys()]};
     const incomplete = invalid || gaps.changed || gaps.malformed || gaps.tail_bytes || gaps.omitted || pending.size;
-    const status = !seen.size ? (incomplete ? "indeterminate" : "not_exercised") :
-      !invalid && !gaps.changed && outcomes.some(r => !r.matched) ? "regressed" :
-      incomplete ? "exercised_but_unverified" : "verified";
+    const status = !seen.size ? (incomplete ? FeatureStatus.Indeterminate : FeatureStatus.NotExercised) :
+      !invalid && !gaps.changed && outcomes.some(r => !r.matched) ? FeatureStatus.Regressed :
+      incomplete ? FeatureStatus.ExercisedButUnverified : FeatureStatus.Verified;
     return {feature,source:before,trace:result.pins,expected,status,gaps,outcomes};
   };
   expose("verify_feature", verify);
@@ -196,7 +199,7 @@ $id=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
           };
           const request=bind(args);
           const prior=state.receipts[id];
-          if (prior?.status==="fulfilled" && deps.every(d=>
+          if (prior?.status===WorkflowStatus.Fulfilled && deps.every(d=>
               Number.isSafeInteger(prior.revision) && prior.revision > (state.receipts[d].revision ?? 0))) {
             const old=prior.value;
             if (op==="project" || (op==="read" && old.source_sha256 && !request.revision &&
@@ -205,7 +208,7 @@ $id=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
                   const pin=old.pins[path];
                   return !path.startsWith("artifact:") && !pin.tail_bytes && pin.prefix_sha256===(await digest(path)).sha256;
                 })).then(checks=>{
-                  const failed=checks.find(check=>check.status==="rejected");
+                  const failed=checks.find(check=>check.status===BatchStatus.Rejected);
                   if (failed) throw failed.reason;
                   return checks.every(check=>check.value===true);
                 }))) return old;
@@ -215,19 +218,19 @@ $id=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
             Object.defineProperty(state.receipts,id,{enumerable:true,configurable:true,value:{status,op,deps,revision,...extra}});
             store(k,state);
           };
-          record("started");
+          record(WorkflowStatus.Started);
           try {
             const value=await operations.get(op)(request);
-            if (value?.tool_failure || value?.success===false || value?.read_mode==="not_found")
+            if (value?.tool_failure || value?.success===false || value?.read_mode===ReadMode.NotFound)
               throw Object.assign(Error("read failed"),{evidence:value});
             try { typed(output,value); }
             catch (error) { throw Object.assign(error,{evidence:value}); }
-            if (op==="verify" && value.status!=="verified")
+            if (op==="verify" && value.status!==FeatureStatus.Verified)
               throw Object.assign(Error("feature "+value.status),{evidence:value});
-            record("fulfilled",{value});
+            record(WorkflowStatus.Fulfilled,{value});
             return value;
           } catch(error) {
-            record("unresolved",{reason:String(error),evidence:error.evidence});
+            record(WorkflowStatus.Unresolved,{reason:String(error),evidence:error.evidence});
             throw error;
           }
         }

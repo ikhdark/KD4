@@ -1,5 +1,6 @@
 //! Command liveness and the state shared by packet and history consumers.
 
+use codex_tool_artifacts::RetentionLimitReason;
 use serde_json::Value as JsonValue;
 
 /// Process exit is not output completion: a terminal command can still own a
@@ -54,7 +55,7 @@ pub(crate) fn command_result_state(result: &JsonValue) -> Option<JsonValue> {
     }
     // A ceiling-limited log is only a prefix: keep the owner's omitted-byte
     // statement with the limit flag wherever just this state survives.
-    if result["raw_output_artifact_retention_limit_reason"] == "per_command_log_ceiling"
+    if result["raw_output_artifact_retention_limit_reason"] == RetentionLimitReason::PerCommandLogCeiling.as_str()
         && let Some(reason) = result
             .pointer("/output_reference/missing_bytes_reason")
             .filter(|reason| reason.is_string())

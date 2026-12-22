@@ -5,7 +5,7 @@ use std::path::Path;
 use base64::Engine as _;
 use tokio_util::sync::CancellationToken;
 
-use super::{ToolOutputArtifactId, ToolOutputSelector};
+use super::{HistoricalAuthenticity, ToolOutputArtifactId, ToolOutputSelector, ToolOutputSelectorResult, ToolOutputSelectorStatus};
 use crate::selector::exact::{tail_selector_result, tail_window_limit};
 
 mod line_index;
@@ -141,7 +141,7 @@ pub async fn read_command_log_with_limits(
         let reader_unavailable = || super::ReadToolOutputError::Io("command log reader unavailable".into());
         let omitted = |selector: &ToolOutputSelector| {
             serde_json::to_value(super::ToolOutputSelectorResult::state(
-                selector.clone(), super::ToolOutputSelectorStatus::AggregateOmitted,
+                selector.clone(), ToolOutputSelectorStatus::AggregateOmitted,
             )).map_err(|error| super::ReadToolOutputError::Io(error.to_string()))
         };
         let mut ranges = Vec::with_capacity(selectors.len());
@@ -153,7 +153,7 @@ pub async fn read_command_log_with_limits(
                 let mut selected = match tail_window_limit(selector, remaining) {
                     Err(message) => super::invalid_selector_result(selector.clone(), message),
                     Ok(_) if remaining == 0 => super::ToolOutputSelectorResult::state(
-                        selector.clone(), super::ToolOutputSelectorStatus::AggregateOmitted,
+                        selector.clone(), ToolOutputSelectorStatus::AggregateOmitted,
                     ),
                     Ok(limit) => {
                         let (mut file, _identity) = open_command_log(&path)
@@ -172,7 +172,7 @@ pub async fn read_command_log_with_limits(
                     }
                 };
                 if let Some((_, note, _)) = &ceiling
-                    && selected.status == super::ToolOutputSelectorStatus::Ok
+                    && selected.status == ToolOutputSelectorStatus::Ok
                     && selected.message.is_none()
                 {
                     selected.message = Some(format!(
@@ -205,7 +205,7 @@ pub async fn read_command_log_with_limits(
                     match super::search_argument_error(selector, metadata.len()) {
                         Some(message) => super::invalid_selector_result(selector.clone(), message),
                         None => super::ToolOutputSelectorResult::state(
-                            selector.clone(), super::ToolOutputSelectorStatus::AggregateOmitted,
+                            selector.clone(), ToolOutputSelectorStatus::AggregateOmitted,
                         ),
                     }
                 } else {
@@ -460,7 +460,12 @@ pub async fn read_command_log_with_limits(
             let mut item = serde_json::json!({
                 "selector":{"kind":"lines","start":start,"end":end},
                 "exact_bytes":selection.len(),
-                "status":if error.is_some() { "selector_too_large" } else { "ok" }, "complete":complete,
+                "status":if error.is_some() {
+                    ToolOutputSelectorStatus::SelectorTooLarge
+                } else {
+                    ToolOutputSelectorStatus::Ok
+                },
+                "complete":complete,
             });
             item["canonical_range"] = serde_json::json!({"start":position,"end":position + selection.len() as u64});
             if let Some(error) = error { item["message"] = error.into(); }
@@ -494,7 +499,7 @@ pub async fn read_command_log_with_limits(
             let delivered_end = start + count as u64;
             let mut item = serde_json::json!({
                 "selector":{"kind":"bytes","start":start,"end":end},
-                "status":"ok", "complete":delivered_end == end,
+                "status":ToolOutputSelectorStatus::Ok, "complete":delivered_end == end,
                 "canonical_range":{"start":start,"end":delivered_end},
                 "exact_bytes":count,
             });
@@ -515,7 +520,9 @@ pub async fn read_command_log_with_limits(
             && status["ceiling"]["other_loss"] != false
         {
             for result in &mut results {
-                if result["status"] == "ok" && result["message"].is_null() {
+                if ToolOutputSelectorResult::row_status(result) == Some(ToolOutputSelectorStatus::Ok)
+                    && result["message"].is_null()
+                {
                     result["message"] = format!(
                         "This log is the retained prefix of the command's output: {note}; any unavailable_ranges end is a lower bound."
                     ).into();
@@ -524,13 +531,14 @@ pub async fn read_command_log_with_limits(
         }
         check_cancelled()?;
         if let Some(identity) = identity { retain_command_log_index(identity, line_index); }
+        let complete = results.iter().all(|result| result["complete"] == true);
         let mut response = serde_json::json!({
             "artifact_id":artifact_id,
             "canonical_sha256":claimed_sha256,
             "canonical_bytes":metadata.len(),
-            "historical_authenticity":"unverified",
-            "complete":results.iter().all(|r| r["complete"] == true),
-            "delivered_selection_complete":results.iter().all(|r| r["complete"] == true),
+            "historical_authenticity":HistoricalAuthenticity::Unverified,
+            "complete":complete,
+            "delivered_selection_complete":complete,
             "retained_bytes":metadata.len(),
             "retained_artifact_complete":capture_complete,
             "results":results,

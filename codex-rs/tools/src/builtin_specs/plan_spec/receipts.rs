@@ -1,13 +1,20 @@
+use codex_protocol::plan_tool::InventoryStatus;
+use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::pending::{Kind, NextOperation, Owner};
 use serde_json::Value;
 use serde_json::json;
+
+// Supersession is an output-only state, never a valid checklist or disposition input.
+fn with_superseded(statuses: &[impl serde::Serialize]) -> Vec<Value> {
+    statuses.iter().map(|status| json!(status)).chain([json!("superseded")]).collect()
+}
 
 pub(super) fn update_plan_output_schema() -> Value {
     // Compile each result variant separately to bound macro recursion without changing the schema.
     let changed = json!({
         "type":"array","description":"New or status-changed [step ID,status] pairs for current rows.",
         "items":{"type":"array","minItems":2,"maxItems":2,"prefixItems":[
-            {"type":"string"},{"enum":["pending","in_progress","completed"]}
+            {"type":"string"},{"enum":StepStatus::ALL}
         ]}
     });
     let unresolved = json!({"type":"array","items":{"type":"string"},
@@ -29,18 +36,23 @@ pub(super) fn update_plan_output_schema() -> Value {
             "required_evidence":{"type":"string"},
             "next_operation":{"enum":NextOperation::ALL},
             "followup":{"type":"object","description":"Original sender binding and observed attempt state. report_gap leaves coverage unresolved; it is not a settlement or a request to relaunch."},
+            "native_followup":{"const":true,"description":"Only the original native follow-up can settle this row. Do not submit a closing disposition."},
             "validation_argv":{"type":"array","items":{"type":"string"}},
             "worker_evidence":{"type":"object"},
             "disposition":{"type":"object"}
         },"required":["kind","owner","source","required_evidence","next_operation"],"additionalProperties":false}
     });
+    let pin_state = json!({"enum":with_superseded(StepStatus::ALL)});
     let status_output = json!({
         "type":"object","properties":{
             "receipt":{"const":"status_v1"},"changed":changed,"unresolved":unresolved,
             "obligations":obligations,"pending":pending,
+            "pinned_requirements":{"type":"object","description":"Current pin states by ID. Text and source are in display receipts. Use unresolved for open obligations.","additionalProperties":{
+                "type":"object","properties":{"state":pin_state},"required":["state"],"additionalProperties":false
+            }},
             "effect":{"enum":["status_only","no_op","already_satisfied"]},
             "revision":{"type":"string"},"completion_authority":{"const":"checklist_only"}
-        },"required":["receipt","changed","unresolved","obligations","effect","revision","completion_authority"],
+        },"required":["receipt","changed","unresolved","obligations","pinned_requirements","effect","revision","completion_authority"],
         "additionalProperties":false
     });
     let display_output = json!({
@@ -55,7 +67,7 @@ pub(super) fn update_plan_output_schema() -> Value {
                     "explanation":{"type":["string","null"]},
                     "plan":{"type":"array","items":{"type":"object","properties":{
                         "step":{"type":"string"},
-                        "status":{"enum":["pending","in_progress","completed"]}
+                        "status":{"enum":StepStatus::ALL}
                     },"required":["step","status"],"additionalProperties":false}}
                 },"required":["explanation","plan"],"additionalProperties":false},
                 "revision":{"type":"string"},
@@ -70,7 +82,7 @@ pub(super) fn update_plan_output_schema() -> Value {
                 "pinned_requirements":{"type":"object","additionalProperties":{
                     "type":"object","properties":{
                         "text":{"type":"string"},
-                        "state":{"enum":["pending","in_progress","completed","superseded"]},
+                        "state":pin_state,
                         "source":{"type":"object","properties":{
                             "input_id":{"type":"string"},"sha256":{"type":"string"}
                         },"required":["input_id","sha256"],"additionalProperties":false}
@@ -79,10 +91,11 @@ pub(super) fn update_plan_output_schema() -> Value {
                 "inventory":{"type":"object","description":"Registered rows keyed by exact inventory ID. A summary_v1 result includes only requested rows here, but unresolved entries still appear in obligations as inventory:<id>. Ordinary evidence is reported; explicit native validation evidence is checked at disposition.","additionalProperties":{
                     "type":"object","properties":{
                         "requirement":{"type":"string"},
+                        "native_followup":{"const":true,"description":"Only the original native follow-up can settle this row. Do not submit a closing disposition."},
                         "validation_argv":{"type":"array","items":{"type":"string"}},
                         "worker_evidence":{"type":"object"},
                         "disposition":{"type":"object","properties":{
-                            "status":{"enum":["verified","no_defect","not_applicable","blocked","unverified","superseded"]},
+                            "status":{"enum":with_superseded(InventoryStatus::ALL)},
                             "evidence":{"type":"string"},
                             "validation_receipt_id":{"type":"string"},
                             "worker_proof":{"type":"object","description":"Native receipt identity and source fingerprint as independently observed when this disposition was published. Not a guarantee of future freshness."},

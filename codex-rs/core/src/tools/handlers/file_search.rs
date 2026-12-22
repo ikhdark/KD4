@@ -3,8 +3,10 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use codex_code_mode::command_outcome::ExecutionState;
 use codex_tools::{JsonSchema, JsonToolOutput, ResponsesApiTool, ToolName, ToolSpec};
 use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode};
+use codex_utils_pty::environment_receipt::SearchRoot;
 use serde_json::json;
 
 use crate::FunctionCallError;
@@ -21,8 +23,40 @@ pub(crate) struct FileSearchHandler;
 pub(crate) const FILE_SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 const TIMEOUT_REASON: &str = "file search timed out";
+const SEARCH_BACKEND: &str = "native_file_search";
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CaptureFailure {
+    ExactCaptureOverflow,
+    CleanupFailed,
+    Timeout,
+    CollectionFailed,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CaptureRetention {
+    Unavailable,
+    Retained,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SearchLaunch {
+    NotAttempted,
+    Launched,
+}
 
 impl FileSearchHandler {
+    pub(crate) fn cancelled_before_launch_for(failure: &ToolFailure, call_id: &str) -> bool {
+        failure.code == ToolFailureCode::Cancelled
+            && failure.details.as_ref().is_some_and(|details| {
+                details["file_search_launch"] == json!(SearchLaunch::NotAttempted)
+                    && details["call_id"].as_str() == Some(call_id)
+            })
+    }
+
     // Admission and dispatch must agree. Only a local publisher build pins a
     // flat bundle helper. Never trust PATH, a runtime variable or a loose receipt.
     pub(crate) fn bundled_rg() -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
@@ -70,14 +104,27 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             strict: false, defer_loading: None,
             parameters: JsonSchema::object(properties, Some(vec!["paths".into()]), Some(false.into())),
             output_schema: Some(json!({
+                "oneOf":[{
+                    "type":"object",
+                    "properties":{
+                        "exit_code":{"const":1}, "stdout":{"const":""}, "stderr":{"const":""},
+                        "search_backend":{"const":SEARCH_BACKEND}, "streams_complete":{"const":true},
+                        "execution_state":{"const":ExecutionState::NotStarted},
+                        "empty_manifest_selection":{"const":true}
+                    },
+                    "required":["exit_code","stdout","stderr","search_backend","streams_complete","execution_state","empty_manifest_selection"],
+                    "additionalProperties":false
+                }, {
                 "type":"object",
                 "properties":{
                     "exit_code":{"type":"integer"},
                     "stdout":{"type":"string"},
                     "stderr":{"type":"string"},
-                    "search_backend":{"const":"native_file_search"},
+                    "regex_rejected":{"const":true},
+                    "repair":{"type":"string"},
+                    "search_backend":{"const":SEARCH_BACKEND},
                     "streams_complete":{"const":true},
-                    "execution_state":{"const":"exited"},
+                    "execution_state":{"const":ExecutionState::Exited},
                     "process_exited":{"const":true},
                     "environment_receipt":{
                         "type":"object",
@@ -86,6 +133,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 },
                 "required":["exit_code","stdout","stderr","search_backend","streams_complete","execution_state","process_exited","environment_receipt"],
                 "additionalProperties":false
+                }]
             }).into()),
         })
     }
@@ -141,8 +189,8 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             if fixture.is_some() && argv.is_empty() {
                 let output = JsonToolOutput::new(json!({
                     "exit_code": 1, "stdout": "", "stderr": "",
-                    "search_backend": "native_file_search", "streams_complete": true,
-                    "execution_state": "not_started", "empty_manifest_selection": true
+                    "search_backend": SEARCH_BACKEND, "streams_complete": true,
+                    "execution_state": ExecutionState::NotStarted, "empty_manifest_selection": true
                 }));
                 crate::tools::context::ensure_exact_model_delivery(&output, &invocation)?;
                 return Ok(boxed_tool_output(output));
@@ -251,12 +299,12 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 .map_err(|error| format!("file search cleanup worker failed: {error}"))
                 .and_then(|result| result.map_err(|error| error.to_string()))
                 .err();
-            let roots = args.paths.iter().map(|requested| {
-                let resolved = environment.cwd().join(requested);
-                match resolved {
-                    Ok(path) => json!({"requested":requested,"resolved":path.inferred_native_path_string(),"error":null}),
-                    Err(error) => json!({"requested":requested,"resolved":null,"error":error.to_string()}),
-                }
+            let roots = args.paths.into_iter().map(|requested| {
+                let (resolved, error) = match environment.cwd().join(&requested) {
+                    Ok(path) => (Some(path.inferred_native_path_string()), None),
+                    Err(error) => (None, Some(error.to_string())),
+                };
+                SearchRoot { requested, resolved, error }
             }).collect::<Vec<_>>();
             let environment_receipt = json!({"roots":[{"environment":{
                 "environment_id":environment.environment_id,
@@ -267,22 +315,26 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             let cleanup_failure = |error: &str| format!("file search cleanup failed: {error}");
             let capture_failure = match (&cleanup_error, &result) {
                 _ if capture_overflowed => Some((
-                    "exact_capture_overflow",
-                    ToolFailureCode::Failed,
+                    CaptureFailure::ExactCaptureOverflow,
                     "file search exceeded exact capture".to_owned(),
                 )),
                 (_, None) => None,
                 _ if stdout.is_empty() && stderr.is_empty() => None,
                 (Some(error), _) => Some((
-                    "cleanup_failed",
-                    ToolFailureCode::Failed,
+                    CaptureFailure::CleanupFailed,
                     cleanup_failure(error),
                 )),
-                (None, Some(Err(_))) => Some(("timeout", ToolFailureCode::TimedOut, TIMEOUT_REASON.to_owned())),
-                (None, Some(Ok(Err(reason)))) => Some(("collection_failed", ToolFailureCode::Failed, reason.clone())),
+                (None, Some(Err(_))) => Some((CaptureFailure::Timeout, TIMEOUT_REASON.to_owned())),
+                (None, Some(Ok(Err(reason)))) => Some((CaptureFailure::CollectionFailed, reason.clone())),
                 (None, Some(Ok(Ok(_)))) => None,
             };
-            if let Some((capture_failure, code, reason)) = capture_failure {
+            if let Some((capture_failure, reason)) = capture_failure {
+                let code = match capture_failure {
+                    CaptureFailure::Timeout => ToolFailureCode::TimedOut,
+                    CaptureFailure::ExactCaptureOverflow
+                    | CaptureFailure::CleanupFailed
+                    | CaptureFailure::CollectionFailed => ToolFailureCode::Failed,
+                };
                 let mut captures = Vec::new();
                 for (stream, bytes) in [("stdout", stdout), ("stderr", stderr)] {
                     if !bytes.is_empty() {
@@ -302,10 +354,10 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                     "Inspect retained captured prefixes; they do not establish complete search coverage. Narrow paths/globs or omit lines for further authorized acquisition; do not automatically replay this search.".into(),
                 ];
                 failure.details = Some(json!({
-                    "search_backend":"native_file_search",
+                    "search_backend":SEARCH_BACKEND,
                     "capture_failure":capture_failure,
                     "streams_complete":false,
-                    "execution_state":if cleanup_error.is_none() { "exited" } else { "unknown" },
+                    "execution_state":ExecutionState::observed(cleanup_error.is_none(), false),
                     "process_exited":cleanup_error.as_ref().map(|_| serde_json::Value::Null).unwrap_or(json!(true)),
                     "cleanup_error":cleanup_error,
                     "environment_receipt":environment_receipt,
@@ -327,7 +379,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 );
                 failure.details = Some(json!({
                     "call_id": invocation.call_id,
-                    "file_search_launch": "launched",
+                    "file_search_launch": SearchLaunch::Launched,
                     "handler_entered": true,
                 }));
                 return Err(FunctionCallError::structured(failure));
@@ -338,12 +390,17 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
             let stderr = String::from_utf8(stderr)
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
-            let output = JsonToolOutput::new(
-                json!({"exit_code":exit_code,"stdout":stdout,"stderr":stderr,
-                "search_backend":"native_file_search",
-                "streams_complete":true,"execution_state":"exited","process_exited":true,
-                "environment_receipt":environment_receipt}),
-            );
+            let regex_rejected = exit_code == 2 && stdout.is_empty()
+                && stderr.trim_start().trim_start_matches("rg: ").starts_with("regex parse error:");
+            let mut result = json!({"exit_code":exit_code,"stdout":stdout,"stderr":stderr,
+                "search_backend":SEARCH_BACKEND,
+                "streams_complete":true,"execution_state":ExecutionState::Exited,"process_exited":true,
+                "environment_receipt":environment_receipt});
+            if regex_rejected {
+                result["regex_rejected"] = true.into();
+                result["repair"] = "Pattern rejected before matching. PCRE2 is unavailable; use a Rust regex without lookaround or backreferences, or search for a literal anchor with fixed:true and filter the lines.".into();
+            }
+            let output = JsonToolOutput::new(result);
             crate::tools::context::ensure_exact_model_delivery(&output, &invocation)?;
             Ok(boxed_tool_output(output))
         })
@@ -361,13 +418,13 @@ async fn retain_capture(invocation: &ToolInvocation, stream: &str, bytes: Vec<u8
     ).await;
     let mut receipt = json!({"stream":stream,"captured_bytes":canonical.exact_bytes,
         "canonical_sha256":canonical.sha256,"capture_complete":false,
-        "retention_status":"unavailable"});
+        "retention_status":CaptureRetention::Unavailable});
     if let Some(id) = artifact.artifact_id().filter(|_| artifact.complete) {
         match invocation.session.try_register_tool_artifact_origin(
             id.clone(), invocation.call_id.clone(), canonical.exact_bytes, canonical.sha256.clone(),
         ).await {
             Ok(()) => {
-                receipt["retention_status"] = json!("retained");
+                receipt["retention_status"] = json!(CaptureRetention::Retained);
                 receipt["artifact_id"] = json!(id);
                 receipt["recovery"] = json!({"tool":"read_tool_output","arguments":{
                     "artifact_id":id,"selectors":[{"kind":"bytes","start":0,
@@ -391,7 +448,7 @@ pub(crate) fn cancelled_before_launch(
     );
     failure.details = Some(json!({
         "call_id": invocation.call_id,
-        "file_search_launch": "not_attempted",
+        "file_search_launch": SearchLaunch::NotAttempted,
         "handler_entered": handler_entered,
     }));
     FunctionCallError::structured(failure)

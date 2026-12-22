@@ -81,7 +81,9 @@ pub fn blocking_append_allow_prefix_rule(
             }
             serde_json::to_writer(&mut writer, token)?;
         }
-        writer.write_all(br#"], decision="allow")"#).map_err(serde_json::Error::io)?;
+        writer.write_all(b"], decision=").map_err(serde_json::Error::io)?;
+        serde_json::to_writer(&mut writer, &crate::Decision::Allow)?;
+        writer.write_all(b")").map_err(serde_json::Error::io)?;
         Ok(())
     };
     let formatted = format_rule();

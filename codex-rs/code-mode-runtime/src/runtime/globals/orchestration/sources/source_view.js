@@ -1,11 +1,16 @@
 // Display retained snapshots only. Resolve indices against this call's input,
 // never a global "last read" or an implicit workspace lookup.
+function numberedSourceText(body, n) {
+  return body.replace(/\r?\n$/, "").split(/\r?\n/).map(line => n++ + " " + line).join("\n");
+}
+
 function installSourceView({fail, integer}) {
   Object.defineProperty(globalThis, "show_source", {
     value: function show_source(input, ...requests) {
       integer(requests.length, 1, 64, "source view count");
       const stored = typeof input === "string" ? load(input) : input;
       const rows = Array.isArray(stored) ? stored : [stored];
+      if (!rows.length) throw new TypeError("show_source: no rows; check the input batch before indexing");
       const selected = new Map();
       const queries = requests.map(request => {
         if (!Array.isArray(request) || request.length < 1 || request.length > 4)
@@ -18,18 +23,17 @@ function installSourceView({fail, integer}) {
           if (index < 0 || rows.findLastIndex(matches) !== index)
             fail("show_source: missing or ambiguous path: " + file);
         }
-        integer(index, 0, rows.length - 1, "source row index");
+        integer(index, 0, rows.length - 1, rows.length === 1
+          ? "source row index (use 0 for one row, or pass the batch for a batch index)"
+          : "source row index");
         if (!selected.has(index)) {
           const item = rows[index];
           const row = typeof item === "string" ? load(item) : item;
-          if (!row?.file_complete || typeof item === "string" && row.path !== item) {
+          const unavailable = !row?.file_complete || !row.value?.initial;
+          if (unavailable || typeof item === "string" && row.path !== item) {
             const path = typeof item === "string" ? item : row?.path;
-            const cause = row?.missing || row?.value?.read_mode === "not_found" ? "file not found"
-              : row?.status === "rejected" ? "read rejected"
-              : !row ? "missing stored row"
-              : !row.file_complete ? "incomplete read; use the retained selection or complete the read"
-              : "stored path mismatch";
-            fail("show_source: " + cause + " at row " + index + (path ? " (" + path + ")" : ""), row);
+            const cause = unavailable ? readRowIssue(row) : "stored path mismatch";
+            fail("show_source: row " + index + (path ? " (" + path + ")" : "") + ": " + cause, row);
           }
           selected.set(index, row);
         }
@@ -56,11 +60,14 @@ function installSourceView({fail, integer}) {
         for (const span of windows) {
           remaining -= span.end - span.start + 1;
           if (remaining < 0) fail("show_source: more than 50000 lines; narrow the selection");
-          let n = span.start;
-          output.push(span.text.replace(/\r?\n$/, "").split(/\r?\n/).map(line => n++ + " " + line).join("\n"));
+          output.push(numberedSourceText(span.text, span.start));
         }
       }
       text(output.join("\n"));
+      for (const row of selected.values()) {
+        const file = files.find(f => f.path === row.path && f.source_sha256 === row.value.initial.source_sha256);
+        if (file) registerCommandEvidence.rememberWindows?.(row, file.windows);
+      }
     },
   });
 }

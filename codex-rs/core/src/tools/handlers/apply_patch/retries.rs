@@ -408,6 +408,17 @@ impl RetainedPatches {
         if count >= args.hunks.len() {
             return None;
         }
+        // Discard can fail after all updates settled, including byte-identical
+        // hunks which have no entry in changes(). Only cleanup remains then.
+        let manifest = committed.manifest();
+        if manifest.iter().any(|entry| !entry.cleanup_required.is_empty())
+            && manifest.iter().all(|entry| !entry.rolled_back && matches!(entry.outcome,
+                codex_apply_patch::PatchFileOutcome::Committed | codex_apply_patch::PatchFileOutcome::Unchanged))
+            && manifest.iter().flat_map(|entry| &entry.hunk_ordinals).copied()
+                .collect::<BTreeSet<_>>().into_iter().eq(1..=args.hunks.len())
+        {
+            return None;
+        }
         let mut by_endpoint: std::collections::HashMap<PathUri, Vec<(usize, &Hunk)>> = std::collections::HashMap::new();
         if count != 0 {
             for (index, hunk) in args.hunks.iter().enumerate() {

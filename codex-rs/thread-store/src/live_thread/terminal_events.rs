@@ -206,10 +206,7 @@ impl LiveThread {
     pub async fn durable_input_recorded(&self, turn_id: &str) -> ThreadStoreResult<Option<bool>> {
         let mut metadata_sync = self.metadata_sync.lock().await;
         self.thread_store.flush_thread(self.thread_id).await?;
-        self.settle_uncertain_history_after_barrier(&mut metadata_sync)
-            .await?;
-        let update = metadata_sync.take_due_pending_update_for_existing_history();
-        self.apply_pending_metadata_update(&mut metadata_sync, update).await?;
+        self.settle_due_metadata_after_barrier(&mut metadata_sync).await?;
         let index = self
             .terminal_events
             .lock()

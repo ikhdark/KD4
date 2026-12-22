@@ -1,5 +1,7 @@
+use super::ABANDONED_TAGS;
 use super::PendingObservation;
 use super::SessionTelemetry;
+use super::bool_tag;
 use crate::events::emission::log_and_trace_event;
 use crate::events::emission::log_event;
 use crate::events::emission::trace_event;
@@ -19,8 +21,6 @@ use std::borrow::Cow;
 use std::future::Future;
 use std::time::Duration;
 use tracing::Span;
-
-const WEBSOCKET_UNKNOWN_KIND: &str = "unknown";
 
 enum ApiRequestErrorDetail<'a> {
     Message(&'a str),
@@ -86,7 +86,7 @@ impl SessionTelemetry {
                 API_CALL_DURATION_METRIC,
                 1,
                 duration,
-                &[("outcome", "abandoned"), ("success", "unknown")],
+                &ABANDONED_TAGS,
             );
         });
         let response = f().await;
@@ -175,7 +175,7 @@ impl SessionTelemetry {
     ) {
         if self.metrics.is_some() {
             let success = status.is_some_and(|code| (200..=299).contains(&code)) && error.is_none();
-            let success_str = if success { "true" } else { "false" };
+        let success_str = bool_tag(success);
             let status_str = status.map_or(Cow::Borrowed("none"), |code| Cow::Owned(code.to_string()));
             self.record_count_and_duration(
                 API_CALL_COUNT_METRIC,
@@ -263,7 +263,7 @@ impl SessionTelemetry {
             && status
                 .map(|code| code == 101 || (200..=299).contains(&code))
                 .unwrap_or(true);
-        let success_str = if success { "true" } else { "false" };
+        let success_str = bool_tag(success);
         log_and_trace_event!(
             self,
             common: {
@@ -300,7 +300,7 @@ impl SessionTelemetry {
         error: Option<&str>,
         connection_reused: bool,
     ) {
-        let success_str = if error.is_none() { "true" } else { "false" };
+        let success_str = bool_tag(error.is_none());
         self.record_count_and_duration(
             WEBSOCKET_REQUEST_COUNT_METRIC,
             WEBSOCKET_REQUEST_DURATION_METRIC,
@@ -397,12 +397,12 @@ impl SessionTelemetry {
         };
         let record_termination = |termination| {
             record(&[
-                ("kind", WEBSOCKET_UNKNOWN_KIND),
-                ("success", "false"),
+                ("kind", EventKind::Unknown.tag()),
+                ("success", bool_tag(false)),
                 ("premature_termination", termination),
             ]);
         };
-        let mut kind = WEBSOCKET_UNKNOWN_KIND;
+        let mut kind = EventKind::Unknown.tag();
         let success;
 
         match result {
@@ -456,7 +456,7 @@ impl SessionTelemetry {
             }
         }
 
-        let success_str = if success { "true" } else { "false" };
+        let success_str = bool_tag(success);
         record(&[("kind", kind), ("success", success_str)]);
     }
 

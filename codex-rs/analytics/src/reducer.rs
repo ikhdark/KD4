@@ -26,8 +26,6 @@ use crate::events::CodexTurnDeliveryEventRequest;
 use crate::events::FinalApprovalOutcome;
 use crate::events::ReviewSubjectKind;
 use crate::events::ReviewTrigger;
-use crate::events::SkillInvocationEventParams;
-use crate::events::SkillInvocationEventRequest;
 use crate::events::ToolItemFailureKind;
 use crate::events::ToolItemTerminalStatus;
 use crate::events::TrackEventRequest;
@@ -48,7 +46,6 @@ use crate::facts::PluginInstallFailedInput;
 use crate::facts::PluginInstallRequestedInput;
 use crate::facts::PluginStateChangedInput;
 use crate::facts::PluginUsedInput;
-use crate::facts::SkillInvokedInput;
 use crate::facts::ThreadInitializationMode;
 use crate::facts::TurnCodexError;
 use crate::facts::TurnProfile;
@@ -57,7 +54,6 @@ use crate::facts::TurnStatus;
 use codex_app_server_protocol::CodexErrorInfo;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::UserInput;
-use codex_protocol::protocol::SkillScope;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TurnTiming;
@@ -249,7 +245,6 @@ pub(crate) struct PendingReviewState {
     item_id: Option<String>,
     review_id: String,
     subject_kind: ReviewSubjectKind,
-    subject_name: String,
     trigger: ReviewTrigger,
     started_at_ms: u64,
     requested_additional_permissions: bool,
@@ -486,9 +481,6 @@ impl AnalyticsReducer {
                 CustomAnalyticsFact::TurnCodexError(input) => {
                     self.ingest_turn_codex_error(*input, out).await;
                 }
-                CustomAnalyticsFact::SkillInvoked(input) => {
-                    self.ingest_skill_invoked(input, out);
-                }
                 CustomAnalyticsFact::AppMentioned(input) => {
                     self.ingest_app_mentioned(input, out);
                 }
@@ -513,37 +505,6 @@ impl AnalyticsReducer {
             },
         }
         self.retire_closed_metadata();
-    }
-
-    fn ingest_skill_invoked(&mut self, input: SkillInvokedInput, out: &mut DispatchEvents) {
-        let SkillInvokedInput { tracking, invocations } = input;
-        for invocation in invocations {
-            if out.is_full() {
-                out.dropped = true;
-                break;
-            }
-            let skill_scope = match invocation.skill_scope {
-                SkillScope::User => "user",
-                SkillScope::Repo => "repo",
-                SkillScope::System => "system",
-                SkillScope::Admin => "admin",
-            };
-            out.push_with_repo(TrackEventRequest::SkillInvocation(SkillInvocationEventRequest {
-                event_type: "skill_invocation",
-                skill_id: String::new(), // filled only after repository resolution
-                skill_name: invocation.skill_name,
-                event_params: SkillInvocationEventParams {
-                    thread_id: Some(tracking.thread_id.clone()),
-                    turn_id: Some(tracking.turn_id.clone()),
-                    invoke_type: Some(invocation.invocation_type),
-                    model_slug: Some(tracking.model_slug.clone()),
-                    product_client_id: Some(tracking.product_client_id.clone()),
-                    repo_url: None,
-                    skill_scope: Some(skill_scope.to_string()),
-                    plugin_id: invocation.plugin_id,
-                },
-            }), Some(invocation.skill_path));
-        }
     }
 
     fn ingest_app_mentioned(&mut self, input: AppMentionedInput, out: &mut DispatchEvents) {

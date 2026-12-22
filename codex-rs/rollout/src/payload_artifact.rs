@@ -35,7 +35,6 @@ pub(crate) use durability::sync_payload_artifacts;
 pub(crate) use hydration::AppendPayloadTiming;
 pub(crate) use hydration::HydratedRecord;
 pub(crate) use hydration::hydrate_line;
-pub(crate) use hydration::hydrate_line_bounded;
 pub(crate) use hydration::hydrate_record;
 pub(crate) use hydration::time_append_stage;
 
@@ -95,6 +94,16 @@ pub(crate) fn is_context_replay_reference(line: &str) -> bool {
         && reference.payload.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+// A manifest does not override an existing legacy JSON object. Only confirmed
+// absence selects the blocks, both at publication and at subsequent reads.
+fn plain_payload_present(plain: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(plain) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 fn objects(directory: &Path, p: &serde_json::Value) -> io::Result<Vec<(PathBuf, u64)>> {
     let hash = p["sha256"]
         .as_str()
@@ -107,8 +116,10 @@ fn objects(directory: &Path, p: &serde_json::Value) -> io::Result<Vec<(PathBuf, 
         return Err(io::Error::other("invalid rollout payload reference"));
     }
     let plain = directory.join(format!("{hash}.json"));
+    // Readers must keep the plain dependency on an inconclusive probe. Returning
+    // an error here would let best-effort dependency scans forget the selector.
     if let Some(blocks) = replay_chunks::manifest(p)?
-        && matches!(std::fs::symlink_metadata(&plain),Err(e) if e.kind()==io::ErrorKind::NotFound)
+        && matches!(plain_payload_present(&plain), Ok(false))
     {
         return Ok(blocks
             .into_iter()
@@ -139,22 +150,43 @@ pub(crate) fn root(path: &Path) -> PathBuf {
         .join(PAYLOAD_DIRECTORY)
 }
 
-/// Held from opening an append owner through its last reference publication.
-/// Ordering: retention, physical append/compression lock, append transaction.
-pub(crate) fn lock_publication(path: &Path) -> io::Result<std::fs::File> {
-    let directory = root(path);
-    std::fs::create_dir_all(&directory)?;
-    let file = std::fs::File::options()
+const YIELD_SIGNAL: &str = ".retention-yield";
+
+pub(crate) fn request_collection_yield(directory: &Path) {
+    let _ = std::fs::File::create_new(directory.join(YIELD_SIGNAL));
+}
+
+fn publication_file(directory: &Path) -> io::Result<std::fs::File> {
+    std::fs::create_dir_all(directory)?;
+    std::fs::File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(directory.join(".retention.lock"))?;
+        .open(directory.join(".retention.lock"))
+}
+
+// Maintenance cannot rely on an earlier policy probe: retention can become
+// active during compression. Skip rather than preempt a running inventory.
+pub(crate) fn try_lock_compression(path: &Path) -> io::Result<Option<std::fs::File>> {
+    let file = publication_file(&root(path))?;
+    match file.try_lock_shared() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Held from opening an append owner through its last reference publication.
+/// Ordering: retention, physical append/compression lock, append transaction.
+pub(crate) fn lock_publication(path: &Path) -> io::Result<std::fs::File> {
+    let directory = root(path);
+    let file = publication_file(&directory)?;
     match file.try_lock_shared() {
         Ok(()) => (),
         Err(std::fs::TryLockError::WouldBlock) => {
             // Do not leave a foreground writer behind a multi-GiB inventory.
-            let _ = std::fs::File::create_new(directory.join(".retention-yield"));
+            request_collection_yield(&directory);
             file.lock_shared()?;
         }
         Err(err) => return Err(err.into()),

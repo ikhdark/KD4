@@ -111,7 +111,7 @@
     // Do not trim errors, mixed selectors, or references to other bodies.
     if (!isArray(rows) || !isArray(baseline.results) || rows.length !== baseline.results.length ||
         !rows.every(row => row && typeof row.text === 'string' && !hasOwn(row, 'shared') &&
-          (!hasOwn(row, 'status') || row.status === 'ok') &&
+          (!hasOwn(row, 'status') || row.status === SelectorStatus.Ok) &&
           (!hasOwn(row, 'complete') || row.complete === true) &&
           row.selector?.kind === 'lines' && isSafeInteger(row.selector.start) &&
           isSafeInteger(row.selector.end))) return undefined;
@@ -208,7 +208,7 @@
         !isArray(source.results) || hasOwn(file, 'line_text_from')) return false;
     const byLine = new Map();
     for (const row of source.results) {
-      if (row.selector?.kind !== 'lines' || row.status !== 'ok' || row.complete !== true ||
+      if (row.selector?.kind !== 'lines' || !selectorComplete(row) ||
           typeof row.text !== 'string' || hasOwn(row, 'shared')) return false;
       const lines = row.text.split(/\r?\n/);
       for (let i = 0; i < lines.length && row.selector.start + i <= row.selector.end; i++)
@@ -234,7 +234,7 @@
         utf8Size(path) > 1024 || !isArray(results) || results.length !== 1) return undefined;
     const row = results[0], search = row?.value;
     if (row?.selector?.kind !== 'search' || row.selector.start_byte > 0 ||
-        row.status !== 'ok' || row.complete !== true || !search ||
+        !selectorComplete(row) || !search ||
         search.coverage_complete !== true || search.search_exhausted !== true ||
         search.remaining_match_count !== 0 || !isArray(search.matches) ||
         search.total_matches !== search.matches_returned ||

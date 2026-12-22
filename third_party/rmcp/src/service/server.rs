@@ -415,6 +415,7 @@ impl<S: Service<RoleServer>> ServiceExt<RoleServer> for S {
     }
 }
 
+#[expect(clippy::result_large_err, reason = "Preserve the typed initialization error without boxing the public result")]
 pub async fn serve_server<S, T, E, A>(
     service: S,
     transport: T,
@@ -428,6 +429,7 @@ where
 }
 
 /// Helper function to get the next message from the stream
+#[expect(clippy::result_large_err, reason = "Preserve the typed initialization error without boxing the public result")]
 async fn expect_next_message<T>(
     transport: &mut T,
     context: &str,
@@ -441,6 +443,7 @@ where
         .ok_or_else(|| ServerInitializeError::ConnectionClosed(context.to_string()))
 }
 
+#[expect(clippy::result_large_err, reason = "Preserve the typed initialization error without boxing the public result")]
 pub async fn serve_server_with_ct<S, T, E, A>(
     service: S,
     transport: T,
@@ -554,6 +557,7 @@ where
     }
 }
 
+#[expect(clippy::result_large_err, reason = "Preserve the typed initialization error without boxing the public result")]
 async fn serve_server_with_ct_inner<S, T>(
     service: S,
     transport: T,

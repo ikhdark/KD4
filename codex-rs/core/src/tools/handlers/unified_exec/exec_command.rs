@@ -2,7 +2,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::FunctionCallError;
-use crate::maybe_emit_implicit_skill_invocation;
 use crate::sandboxing::SandboxPermissions;
 use crate::tools::command_execution::CommandAttemptKey;
 use crate::tools::context::ExecCommandToolOutput;
@@ -62,6 +61,15 @@ pub(super) use super::search_diagnostics::attach_missing_rg_path_advisory;
 pub(super) use diagnostics::attach_powershell_failure_advisory;
 pub(super) use diagnostics::finalize_sandbox_denial_artifact;
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CargoAdmissionDecision {
+    Refused,
+    NoReservation,
+    InterruptionRetry,
+    Reserved,
+}
+
 fn validation_environment_hash(env: &HashMap<String, String>) -> String {
     let mut entries = env.iter().collect::<Vec<_>>();
     entries.sort_by_key(|(name, _)| *name);
@@ -96,8 +104,7 @@ fn is_managed_build(
         }
     };
     crate::validation::repository_runners(cwd).iter().any(|runner| {
-        runner.admission_runner.as_deref() == Some("rust_build_status")
-            && runner.matches(program, args)
+        runner.is_rust_build_status() && runner.matches(program, args)
     })
 }
 
@@ -390,13 +397,6 @@ impl ExecCommandHandler {
             search_no_match_eligible?
         };
         let hook_command = command_invocation.display_command();
-        maybe_emit_implicit_skill_invocation(
-            session.as_ref(),
-            context.turn.as_ref(),
-            &hook_command,
-            &native_cwd,
-        )
-        .await;
         let command = resolved_command.command;
         let safety_command = resolved_command.safety_command;
         let use_login_shell = resolved_command.use_login_shell;
@@ -573,14 +573,15 @@ impl ExecCommandHandler {
             &command,
             !tty && !pipe_stdin,
             &effective_environment,
+            allow_native_analysis,
             fs.as_ref(),
         ).await;
         if let Some(operation) = codex_command_analysis::command_preflight::cargo_operation(&command) {
             let decision = match &reservation {
-                Err(_) => "refused",
-                Ok(None) => "no_reservation",
-                Ok(Some(permit)) if permit.interruption_retry() => "interruption_retry",
-                Ok(Some(_)) => "reserved",
+                Err(_) => CargoAdmissionDecision::Refused,
+                Ok(None) => CargoAdmissionDecision::NoReservation,
+                Ok(Some(permit)) if permit.interruption_retry() => CargoAdmissionDecision::InterruptionRetry,
+                Ok(Some(_)) => CargoAdmissionDecision::Reserved,
             };
             session.record_diagnostic("cargo_admission", serde_json::json!({
                 "version": 1, "turn_id": turn.sub_id, "call_id": call_id,
@@ -713,6 +714,20 @@ impl ExecCommandHandler {
             .command_execution
             .process_execution_identity(process_id)
             .await;
+        let finish_tracked = async |exit_code| {
+            if let Some((execution_id, parent_tool_execution_id)) = tracked_execution.as_ref() {
+                session
+                    .services
+                    .command_execution
+                    .finish_running_process_with_execution_id(
+                        process_id,
+                        *execution_id,
+                        parent_tool_execution_id,
+                        Some(exit_code),
+                    )
+                    .await;
+            }
+        };
         let mut background_process_expected = false;
         let exec_result = match exec_result {
             Err(UnifiedExecError::ProcessFailedWithOutput { output, .. }) => Ok(*output),
@@ -744,19 +759,8 @@ impl ExecCommandHandler {
                             .update_running_artifact(process_id, capabilities.incarnation, finalized_artifact)
                             .await;
                     }
-                } else if let Some(exit_code) = response.exit_code
-                    && let Some((execution_id, parent_tool_execution_id)) = tracked_execution.as_ref()
-                {
-                    session
-                        .services
-                        .command_execution
-                        .finish_running_process_with_execution_id(
-                            process_id,
-                            *execution_id,
-                            parent_tool_execution_id,
-                            Some(exit_code),
-                        )
-                        .await;
+                } else if let Some(exit_code) = response.exit_code {
+                    finish_tracked(exit_code).await;
                 }
                 attach_powershell_failure_advisory(&mut response, shell_wrapper_is_owned, is_powershell_script);
                 attach_missing_rg_path_advisory(&mut response, native_cwd.as_path(), &turn)
@@ -798,20 +802,7 @@ impl ExecCommandHandler {
                     output_text.as_bytes(),
                 )
                 .await;
-                if let Some((execution_id, parent_tool_execution_id)) =
-                    tracked_execution.as_ref()
-                {
-                    session
-                        .services
-                        .command_execution
-                        .finish_running_process_with_execution_id(
-                            process_id,
-                            *execution_id,
-                            parent_tool_execution_id,
-                            Some(output.exit_code),
-                        )
-                        .await;
-                }
+                finish_tracked(output.exit_code).await;
                 let original_token_count = approx_token_count(&output_text);
                 let mut response = ExecCommandToolOutput {
                     search_scope: None,
@@ -868,20 +859,7 @@ impl ExecCommandHandler {
             }) => {
                 // The process completed; retain its actual outcome in command
                 // accounting while ending this model turn on failed durability.
-                if let Some((execution_id, parent_tool_execution_id)) =
-                    tracked_execution.as_ref()
-                {
-                    session
-                        .services
-                        .command_execution
-                        .finish_running_process_with_execution_id(
-                            process_id,
-                            *execution_id,
-                            parent_tool_execution_id,
-                            Some(exit_code),
-                        )
-                        .await;
-                }
+                finish_tracked(exit_code).await;
                 Err(FunctionCallError::Fatal(
                     super::preserve_durability_failure_output(
                         message,

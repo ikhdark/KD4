@@ -28,6 +28,7 @@ pub use identifiers::InvalidIdentifier;
 pub use identifiers::InvalidSupportedProtocolVersions;
 pub use identifiers::MAX_SESSION_ID_BYTES;
 pub use identifiers::ProtocolVersion;
+pub use identifiers::RecentIds;
 pub use identifiers::RequestId;
 pub use identifiers::SessionId;
 pub use identifiers::SupportedProtocolVersions;
@@ -51,6 +52,53 @@ pub use payload::WireNestedToolCall;
 pub use payload::WireRuntimeResponse;
 pub use payload::WireWaitOutcome;
 pub use payload::WireWaitRequest;
+
+crate::status::wire_status!(LifecycleStage {
+    Spawned => "spawned",
+    HandshakeReady => "handshake_ready",
+    OpenQueued => "open_queued",
+    OpenReceived => "open_received",
+    OpenInitialized => "open_initialized",
+    OpenAcknowledged => "open_acknowledged",
+});
+
+#[derive(Clone, Copy)]
+pub enum RequestKind {
+    OpenSession,
+    Execute,
+    Wait,
+    Terminate,
+    ShutdownSession,
+}
+
+impl From<&HostRequest> for RequestKind {
+    fn from(request: &HostRequest) -> Self {
+        match request {
+            HostRequest::OpenSession { .. } => Self::OpenSession,
+            HostRequest::Execute { .. } => Self::Execute,
+            HostRequest::Wait { .. } => Self::Wait,
+            HostRequest::Terminate { .. } => Self::Terminate,
+            HostRequest::ShutdownSession { .. } => Self::ShutdownSession,
+        }
+    }
+}
+
+impl RequestKind {
+    pub fn is_control(self) -> bool {
+        match self {
+            Self::Terminate | Self::ShutdownSession => true,
+            Self::OpenSession | Self::Execute | Self::Wait => false,
+        }
+    }
+
+    /// Open cancellation is handled by the client after observing admission.
+    pub fn is_host_cancellable(self) -> bool {
+        match self {
+            Self::Execute | Self::Wait => true,
+            Self::OpenSession | Self::Terminate | Self::ShutdownSession => false,
+        }
+    }
+}
 
 /// Operation requests a V1 host runs at once; it rejects requests beyond this.
 pub const MAX_IN_FLIGHT_REQUESTS: usize = 256;

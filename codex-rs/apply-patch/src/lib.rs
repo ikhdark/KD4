@@ -31,6 +31,7 @@ use edit::mismatch::PATCH_MISMATCH_MAX_BYTES;
 use edit::mismatch::PATCH_MISMATCH_MAX_LINES;
 use edit::new_contents_from_chunks;
 pub use error::ApplyPatchError;
+pub use error::ApplyPatchFailure;
 pub use error::IoError;
 pub use error::PatchCandidateLocation;
 pub use error::PatchContextMismatch;
@@ -52,7 +53,6 @@ pub use source_hash::SourceHashRef;
 use sha2::Digest;
 use sha2::Sha256;
 use similar::TextDiff;
-use thiserror::Error;
 use std::sync::Arc;
 
 pub use provenance::change_ownership_hints;
@@ -62,6 +62,8 @@ pub use provenance::record_change_provenance;
 pub use manifest::PatchByteIdentity;
 pub use manifest::PatchFileOutcome;
 pub use manifest::PatchManifestEntry;
+pub use manifest::PatchManifestOperation;
+pub use manifest::PatchManifestRole;
 
 // Keep the original tracing target when reporting abandoned parent cleanup.
 const PATCH_LOG_TARGET: &str = module_path!();
@@ -364,38 +366,6 @@ pub enum AppliedPatchFileChange {
         overwritten_move_content: Option<String>,
         new_content: String,
     },
-}
-
-/// A failed patch application together with the textual mutations that were
-/// definitely committed before the failure was observed.
-#[derive(Debug, Error)]
-#[error("{error}")]
-pub struct ApplyPatchFailure {
-    #[source]
-    error: ApplyPatchError,
-    // Boxed so every `Result<AppliedPatchDelta, ApplyPatchFailure>` stays small.
-    delta: Box<AppliedPatchDelta>,
-}
-
-impl ApplyPatchFailure {
-    fn new(error: ApplyPatchError, delta: AppliedPatchDelta) -> Self {
-        Self {
-            error,
-            delta: Box::new(delta),
-        }
-    }
-
-    fn without_delta(error: ApplyPatchError) -> Self {
-        Self::new(error, AppliedPatchDelta::empty())
-    }
-
-    pub fn delta(&self) -> &AppliedPatchDelta {
-        &self.delta
-    }
-
-    pub fn into_parts(self) -> (ApplyPatchError, AppliedPatchDelta) {
-        (self.error, *self.delta)
-    }
 }
 
 /// Execute the verified destructive preimages, rather than selecting a newer

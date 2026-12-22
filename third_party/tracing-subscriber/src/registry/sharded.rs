@@ -435,14 +435,20 @@ impl Subscriber for Registry {
         // always at least 1. The only synchronization necessary is between
         // calls to `try_close`: we have to ensure that all threads have
         // dropped their refs to the span before the span is closed.
-        match span
-            .ref_count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |refs| {
-                (refs != 0 && refs < isize::MAX as usize).then(|| refs + 1)
-            }) {
-            Ok(_) => {}
-            Err(0) => panic!("tried to clone a span ({:?}) that already closed", id),
-            Err(_) => panic!("span reference count overflow for {:?}", id),
+        let mut refs = span.ref_count.load(Ordering::Relaxed);
+        loop {
+            if refs == 0 {
+                panic!("tried to clone a span ({:?}) that already closed", id);
+            }
+            if refs >= isize::MAX as usize {
+                panic!("span reference count overflow for {:?}", id);
+            }
+            match span.ref_count.compare_exchange_weak(
+                refs, refs + 1, Ordering::Relaxed, Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => refs = observed,
+            }
         }
         id.clone()
     }
@@ -558,10 +564,7 @@ impl SpanStore {
 
             // An opaque wrapper can run code after delegating to the Registry.
             // Its caller must still see fully synchronous cleanup.
-            if dispatch
-                .as_ref()
-                .is_some_and(|dispatch| !dispatch.__is_transparent_span_close())
-            {
+            if matches!(dispatch.as_ref(), Some(dispatch) if !dispatch.__is_transparent_span_close()) {
                 close(parent.id);
                 break;
             }
@@ -580,7 +583,7 @@ impl SpanStore {
                 break;
             };
             close(parent.id);
-            let ready = PARENT_CLEAR.with(|active| active.take().is_some_and(|frame| frame.ready));
+            let ready = PARENT_CLEAR.with(|active| matches!(active.take(), Some(frame) if frame.ready));
             drop(restore);
             if !ready {
                 break;

@@ -143,6 +143,12 @@ impl SearchKey {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Pin<'a> {
+    Unknown,
+    Known(&'a str),
+}
+
 enum Visit<T> {
     Active,
     Done(T),
@@ -157,7 +163,7 @@ struct Pins<'a, 'work> {
     required: AHashSet<&'a str>,
     properties: Vec<(&'a Map<String, Value>, Resolver<'a>)>,
     visited: AHashMap<SearchKey, Visit<()>>,
-    values: AHashMap<SearchKey, Visit<Option<&'a str>>>,
+    values: AHashMap<SearchKey, Visit<Pin<'a>>>,
 }
 
 impl<'a, 'work> Pins<'a, 'work> {
@@ -279,7 +285,7 @@ impl<'a, 'work> Pins<'a, 'work> {
                     continue;
                 }
                 let resolver = self.in_subresource(&resolver, schema)?;
-                if let Some(value) = self.pinned_value(&resolver, schema, 0)? {
+                if let Pin::Known(value) = self.pinned_value(&resolver, schema, 0)? {
                     values.insert(name, value);
                 }
             }
@@ -293,13 +299,13 @@ impl<'a, 'work> Pins<'a, 'work> {
         resolver: &Resolver<'a>,
         schema: &'a Value,
         depth: usize,
-    ) -> Option<Option<&'a str>> {
+    ) -> Option<Pin<'a>> {
         self.work.spend(1)?;
         if depth > MAX_DEPTH {
             return None;
         }
         let Value::Object(map) = schema else {
-            return Some(None);
+            return Some(Pin::Unknown);
         };
         let key = SearchKey::new(schema, resolver);
         match self.values.get(&key) {
@@ -320,26 +326,26 @@ impl<'a, 'work> Pins<'a, 'work> {
         schema: &'a Value,
         map: &'a Map<String, Value>,
         depth: usize,
-    ) -> Option<Option<&'a str>> {
+    ) -> Option<Pin<'a>> {
         if let Some(Value::String(reference)) = map.get("$ref") {
             let (contents, resolver) = self.resolve(resolver, reference)?;
             if !std::ptr::eq(contents, schema) {
-                if let Some(value) = self.pinned_value(&resolver, contents, depth + 1)? {
-                    return Some(Some(value));
+                if let Pin::Known(value) = self.pinned_value(&resolver, contents, depth + 1)? {
+                    return Some(Pin::Known(value));
                 }
             }
             if self.ignores_ref_siblings() {
-                return Some(None);
+                return Some(Pin::Unknown);
             }
         }
         let constant = map.get("const").filter(|_| self.draft != Draft::Draft4);
         Some(match (constant, map.get("enum")) {
-            (Some(Value::String(value)), _) => Some(value),
+            (Some(Value::String(value)), _) => Pin::Known(value),
             (_, Some(Value::Array(values))) => match values.as_slice() {
-                [Value::String(value)] => Some(value),
-                _ => None,
+                [Value::String(value)] => Pin::Known(value),
+                _ => Pin::Unknown,
             },
-            _ => None,
+            _ => Pin::Unknown,
         })
     }
 }

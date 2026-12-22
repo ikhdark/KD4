@@ -7,7 +7,8 @@ use codex_turn_timing::TurnTimingState;
 
 use crate::client_common::ResponseAttemptIdentity;
 use crate::client_common::ResponseEvent;
-use super::{ModelAttemptClock, ModelTokenReceipts, ProviderObservations, RequestServiceTierStatus};
+use super::{ModelAttemptClock, ModelTokenReceipts, ProviderObservations, RequestServiceTierStatus, TokenReceiptBasis};
+use codex_api::ReasoningInputStatus;
 
 const MODEL_STREAM_GAP_BOUNDS_US: [u64; 13] = [
     0, 1_000, 5_000, 10_000, 25_000, 50_000, 100_000,
@@ -123,9 +124,15 @@ impl ModelStreamDelivery {
         // Keep the attempt timing and other receipts. Trim only the suffix of
         // the optional transformations, accounting for the delimiter and the
         // change from "reported" to "truncated" in the compact wire encoding.
-        let mut excess = json.len() - limit
-            + usize::from(transformations.get("status").and_then(serde_json::Value::as_str)
-                == Some("reported"));
+        let status = transformations.get("status").and_then(serde_json::Value::as_str)
+            .and_then(ReasoningInputStatus::from_wire);
+        let truncated = ReasoningInputStatus::Truncated.as_str();
+        let mut excess = json.len() - limit + match status {
+            Some(ReasoningInputStatus::Reported) => {
+                truncated.len().saturating_sub(ReasoningInputStatus::Reported.as_str().len())
+            }
+            _ => 0,
+        };
         let Some(items) = transformations.get_mut("items").and_then(serde_json::Value::as_array_mut)
         else {
             return json;
@@ -146,7 +153,7 @@ impl ModelStreamDelivery {
         }
         items.truncate(keep);
         if let Some(status) = transformations.get_mut("status") {
-            *status = serde_json::Value::String("truncated".into());
+            *status = serde_json::Value::String(truncated.into());
         }
         serde_json::to_string(self).unwrap_or(json)
     }
@@ -288,7 +295,7 @@ impl ModelStreamDeliveryObserver {
         let first_token_process_us = self.summary.token_receipts.as_ref().and_then(|receipts| {
             if !receipts.complete || receipts.invalid || !self.summary.complete
                 || self.summary.saturated || receipts.token_count == 0
-                || (receipts.basis == ModelTokenReceipts::TEXT_LOGPROBS && !receipts.text_complete)
+                || (receipts.basis == TokenReceiptBasis::TextLogprobs && !receipts.text_complete)
             {
                 return None;
             }

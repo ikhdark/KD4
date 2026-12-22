@@ -119,7 +119,7 @@ pub(crate) fn analytics_tool_item(item: &ThreadItem) -> Option<AnalyticsToolItem
                 match state.status {
                     CollabAgentStatus::Completed => completed_agent_count += 1,
                     CollabAgentStatus::Errored | CollabAgentStatus::Shutdown | CollabAgentStatus::NotFound => failed_agent_count += 1,
-                    _ => {}
+                    CollabAgentStatus::PendingInit | CollabAgentStatus::Running | CollabAgentStatus::Interrupted => {}
                 }
             }
             (collab_tool_call_status(status), None, ToolAnalyticsKind::Collab {
@@ -134,10 +134,10 @@ pub(crate) fn analytics_tool_item(item: &ThreadItem) -> Option<AnalyticsToolItem
             })
         }
         ThreadItem::WebSearch(item) => (
-            Some(match item.status.as_deref() {
-                Some("failed") => ToolItemTerminalStatus::Failed,
-                Some("cancelled") => ToolItemTerminalStatus::Interrupted,
-                _ => ToolItemTerminalStatus::Completed,
+            item.terminal_status().map(|status| match status {
+                codex_protocol::items::WebSearchTerminal::Failed => ToolItemTerminalStatus::Failed,
+                codex_protocol::items::WebSearchTerminal::Cancelled => ToolItemTerminalStatus::Interrupted,
+                codex_protocol::items::WebSearchTerminal::Completed => ToolItemTerminalStatus::Completed,
             }), None,
             ToolAnalyticsKind::WebSearch {
                 action: item.action.as_ref().map(web_search_action_kind),
@@ -146,7 +146,7 @@ pub(crate) fn analytics_tool_item(item: &ThreadItem) -> Option<AnalyticsToolItem
             },
         ),
         ThreadItem::ImageGeneration(item) => (
-            Some(image_generation_status(item.status.as_str())), None,
+            image_generation_status(&item.status), None,
             ToolAnalyticsKind::ImageGeneration {
                 revised_prompt_present: item.revised_prompt.is_some(),
                 saved_path_present: item.saved_path.is_some(),
@@ -338,11 +338,13 @@ fn tool_item_base(
     };
     let thread_metadata = context.thread_metadata;
     let review_summary = context.review_summary.cloned().unwrap_or_default();
-    let final_approval_outcome = if !context.review_history_complete {
+    let (default_approval, default_failure) =
+        outcome_without_review(context.approval_policy, terminal_status);
+    let final_approval_outcome = if context.review_history_complete {
+        review_summary.final_approval_outcome.unwrap_or(default_approval)
+    } else {
         FinalApprovalOutcome::Unknown
-    } else { review_summary.final_approval_outcome.unwrap_or_else(|| {
-        final_approval_outcome_without_review(context.approval_policy, terminal_status)
-    }) };
+    };
     let failure_kind = if matches!(terminal_status, ToolItemTerminalStatus::Completed) {
         None
     } else if !context.review_history_complete {
@@ -350,11 +352,7 @@ fn tool_item_base(
     } else {
         review_summary
             .final_failure_kind
-            .or_else(|| {
-                (review_summary.review_count == 0)
-                    .then(|| failure_kind_without_review(context.approval_policy, terminal_status))
-                    .flatten()
-            })
+            .or(default_failure.filter(|_| review_summary.review_count == 0))
             .or(reported_failure)
     };
     Some(CodexToolItemEventBase {
@@ -387,29 +385,18 @@ fn tool_item_base(
     })
 }
 
-fn final_approval_outcome_without_review(
+fn outcome_without_review(
     approval_policy: Option<&AskForApproval>,
     terminal_status: ToolItemTerminalStatus,
-) -> FinalApprovalOutcome {
+) -> (FinalApprovalOutcome, Option<ToolItemFailureKind>) {
     match (approval_policy, terminal_status) {
-        (Some(AskForApproval::Never), ToolItemTerminalStatus::Rejected) => {
-            FinalApprovalOutcome::PolicyForbidden
-        }
-        (Some(AskForApproval::Never), _) => FinalApprovalOutcome::ConfigAllowed,
-        (Some(_), _) => FinalApprovalOutcome::NotNeeded,
-        (None, _) => FinalApprovalOutcome::Unknown,
-    }
-}
-
-fn failure_kind_without_review(
-    approval_policy: Option<&AskForApproval>,
-    terminal_status: ToolItemTerminalStatus,
-) -> Option<ToolItemFailureKind> {
-    match (approval_policy, terminal_status) {
-        (Some(AskForApproval::Never), ToolItemTerminalStatus::Rejected) => {
-            Some(ToolItemFailureKind::PolicyForbidden)
-        }
-        _ => None,
+        (Some(AskForApproval::Never), ToolItemTerminalStatus::Rejected) => (
+            FinalApprovalOutcome::PolicyForbidden,
+            Some(ToolItemFailureKind::PolicyForbidden),
+        ),
+        (Some(AskForApproval::Never), _) => (FinalApprovalOutcome::ConfigAllowed, None),
+        (Some(_), _) => (FinalApprovalOutcome::NotNeeded, None),
+        (None, _) => (FinalApprovalOutcome::Unknown, None),
     }
 }
 
@@ -476,10 +463,14 @@ fn collab_tool_call_status(status: &CollabAgentToolCallStatus) -> Option<ToolIte
     }
 }
 
-fn image_generation_status(status: &str) -> ToolItemTerminalStatus {
-    match status {
-        "failed" | "error" => ToolItemTerminalStatus::Failed,
-        _ => ToolItemTerminalStatus::Completed,
+fn image_generation_status(status: &str) -> Option<ToolItemTerminalStatus> {
+    use codex_protocol::items::ImageGenerationStatus;
+
+    match ImageGenerationStatus::from_wire(status) {
+        Some(ImageGenerationStatus::InProgress) => None,
+        Some(ImageGenerationStatus::Failed) => Some(ToolItemTerminalStatus::Failed),
+        // Preserve the terminal fallback for provider-defined values.
+        Some(ImageGenerationStatus::Completed) | None => Some(ToolItemTerminalStatus::Completed),
     }
 }
 

@@ -1,3 +1,10 @@
+const EndpointState = Object.freeze({Present: "present", Absent: "absent"});
+const patchChangeKinds = Object.freeze(Object.values(PatchChangeKind));
+const EditStatus = Object.freeze({Unchanged: "unchanged", Verified: "verified", Compensated: "compensated"});
+const publishedOutcome = outcome => outcome === PatchOutcome.Committed || outcome === PatchOutcome.Unchanged;
+const exactCommit = patch =>
+  patch.success === true && patch.changes_exact === true && patch.outcome === PatchOutcome.Committed;
+
 function installPatchPlans({
   patchPath, patchHash, patchLimit, fileOptions, apply, exactTextAdd, checksum, acquirePatchSources,
   publishedPathKey,
@@ -33,7 +40,7 @@ function installPatchPlans({
         new Error("patch succeeded but readback was not verified; do not retry"),
         {evidence: {patch, readback}},
       );
-      if (!["committed", "unchanged"].includes(patch.outcome) || patch.changes_exact !== true ||
+      if (!publishedOutcome(patch.outcome) || patch.changes_exact !== true ||
           !Array.isArray(patch.manifest) || typeof patch.environment_id !== "string")
         throw unverified(null);
 
@@ -44,10 +51,10 @@ function installPatchPlans({
       for (const entry of patch.manifest) {
         const ordinals = entry?.hunk_ordinals;
         const receipt = entry?.after;
-        if (entry?.operation !== "update" || entry.role != null || entry.rolled_back !== false ||
-            !["committed", "unchanged"].includes(entry.outcome) ||
+        if (entry?.operation !== PatchChangeKind.Update || entry.role != null || entry.rolled_back !== false ||
+            !publishedOutcome(entry.outcome) ||
             !Array.isArray(ordinals) || ordinals.length === 0 ||
-            receipt?.state !== "present" || !patchHash(receipt.sha256) ||
+            receipt?.state !== EndpointState.Present || !patchHash(receipt.sha256) ||
             !Number.isSafeInteger(receipt.bytes) || receipt.bytes < 0)
           throw unverified(null);
         for (const ordinal of ordinals) {
@@ -71,7 +78,7 @@ function installPatchPlans({
           throw Object.assign(new Error("readback differs from the native receipt"), {evidence: readback});
         return readback;
       }));
-      if (reads.some(row => row.status !== "fulfilled"))
+      if (reads.some(row => row.status !== BatchStatus.Fulfilled))
         throw unverified(reads.map((row, index) => ({path: readbackTargets[index].path, ...row})));
       return {...patch, readbacks: reads.map(row => row.value)};
     },
@@ -84,7 +91,7 @@ function installPatchPlans({
     let text = original;
     for (let i = 0; i < edits.length;) {
       const hash = edits[i][1];
-      check(snapshotBytes(text) === hash, "stale range revision: " + path);
+      check(text.isWellFormed() && snapshotBytes(text) === hash, "stale range revision: " + path);
       const offsets = [0];
       for (let n = 0; n < text.length; ++n) {
         if (text[n] === "\n") offsets.push(n + 1);
@@ -114,9 +121,13 @@ function installPatchPlans({
       if (![update, replace, add, remove, guard].every(Array.isArray))
         throw new TypeError("expected arrays of edit and guard rows");
       const count = update.length + replace.length + add.length + 2 * remove.length + guard.length;
-      if ((!update.length && !replace.length && !add.length && !remove.length) || count > patchLimit)
-        throw new TypeError("expected 1–" + patchLimit + " edit and guard rows including an edit; got " +
-          count + " (removals count twice); consolidate related ranges against the original source");
+      if (count > patchLimit)
+        throw new TypeError(`patch plan exceeds ${patchLimit} rows by ${count - patchLimit}; got ${count} ` +
+          `(update=${update.length}, replace=${replace.length}, add=${add.length}, ` +
+          `remove=${remove.length}×2, guard=${guard.length}); ` +
+          "consolidate edits against each original without dropping guards; split only independent changes");
+      if (!update.length && !replace.length && !add.length && !remove.length)
+        throw new TypeError("expected at least one edit; guards alone cannot be published");
       const tuple = (row, size) => {
         if (!Array.isArray(row) || row.length !== size || !patchPath(row[0]))
           throw new TypeError("expected a patch-safe path and exactly " + size + " tuple fields");
@@ -125,12 +136,15 @@ function installPatchPlans({
       // Capture the actual primitive values used to build the patch, not live
       // caller objects that may change during checksum acquisition or preflight.
       const draft = {guard: [], update: [], replace: [], add: [], remove: []};
-      const plus = (lines, allowEmpty, saved) => {
+      const plus = (lines, allowEmpty, saved, field) => {
         if (!Array.isArray(lines) || (!allowEmpty && !lines.length))
-          throw new TypeError("expected replacement lines");
-        return Array.from(lines, line => {
-          if (typeof line !== "string" || /[\r\n\0]/.test(line))
-            throw new TypeError("expected newline-free text lines");
+          throw new TypeError(field + " requires an array of replacement lines");
+        return Array.from(lines, (line, index) => {
+          if (typeof line !== "string") throw new TypeError(`${field}[${index}] must be a string`);
+          const invalid = /[\r\n\0]/.exec(line);
+          if (invalid)
+            throw new TypeError(`${field}[${index}] contains ${JSON.stringify(invalid[0])}; ` +
+              "expected newline-free text lines without NUL");
           saved?.push(line);
           return "+" + line + "\n";
         }).join("");
@@ -173,7 +187,7 @@ function installPatchPlans({
         if (!Array.isArray(lines) || (start === "after" && !lines.length))
           throw new TypeError("update[" + index + "][4] requires a line array; [] deletes an inclusive range only");
         const deleting = lines.length === 0;
-        const body = plus(lines, deleting, saved);
+        const body = plus(lines, deleting, saved, `update[${index}][4]`);
         if (!body && !deleting) throw new TypeError("range deletion requires explicit []");
         const parts = appendChunk(edit, header + body);
         if (!body) {
@@ -204,13 +218,13 @@ function installPatchPlans({
         if (fresh) acquire.add(path);
         return {path, hash, from, to, count};
       });
-      const additions = Array.from(add, row => {
+      const additions = Array.from(add, (row, index) => {
         const [path, content] = tuple(row, 2);
         const saved = typeof content === "string" ? content : draft && [];
         draft?.add.push([path, saved]);
         return typeof content === "string"
           ? exactTextAdd(path, content)
-          : "*** Add File: " + path + "\n" + plus(content, true, saved);
+          : "*** Add File: " + path + "\n" + plus(content, true, saved, `add[${index}][1]`);
       });
       const removals = Array.from(remove, row => {
         const [path, hash] = tuple(row, 2);
@@ -242,7 +256,7 @@ function installPatchPlans({
           continue;
         }
         const [row] = await read_files([path], {full:true, source_hashes:{[path]:hash}});
-        if (row.status === "rejected") throw row.reason;
+        if (row.status === BatchStatus.Rejected) throw row.reason;
         const byEdit = new Map(ranges.map(range => [range.edit, range]));
         rangeChain(path, edits, full_read_text(row), (edit, text) => bindDeletion(byEdit.get(edit), text));
       }
@@ -255,7 +269,7 @@ function installPatchPlans({
             [path, deletions.get(path).map(({start, end}) => [start, end])])),
         });
         for (const row of rows) {
-          if (row.status === "rejected") throw row.reason;
+          if (row.status === BatchStatus.Rejected) throw row.reason;
           const ranges = deletions.get(row.path);
           if (!row.value.selection_complete || row.value.line_windows.length !== ranges.length)
             throw new Error("incomplete deletion preimage: " + row.path);

@@ -11,7 +11,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use crate::historical::{read_git, read_git_command, relative_git_path, spawn_git_read};
+use crate::historical::{read_git, read_git_command, relative_git_path, relative_git_paths, spawn_git_read};
 use crate::inspection::repository_root;
 use crate::operations::GitCommandControl;
 
@@ -256,10 +256,7 @@ pub async fn observe_working_tree_with_wait_observer(
             "baseline must be a state_sha256 from the same repository and path selection".into(),
         );
     }
-    let mut paths = paths
-        .iter()
-        .map(|path| relative_git_path(path))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut paths = relative_git_paths(&paths)?;
     paths.sort();
     paths.dedup();
     let (root, routes, primary_configs) = spawn_git_read(move |control| {
@@ -512,6 +509,15 @@ async fn capture(
         let listing = read_git(&root, &args, 8 * 1024 * 1024, control)?;
         field(listing.as_bytes());
         let mut names = BTreeMap::new();
+        let mut insert_name = |name: &str, kind: ObservedPath| -> Result<(), String> {
+            names.insert(name.to_owned(), kind);
+            if names.len() > 10_000 {
+                return Err(
+                    "working-tree observation exceeds 10000 selected files; narrow paths".into(),
+                );
+            }
+            Ok(())
+        };
         for entry in listing.split_terminator('\0') {
             let (header, name) = entry.split_once('\t').ok_or("invalid index entry")?;
             let kind = if header.starts_with("160000 ") {
@@ -520,12 +526,7 @@ async fn capture(
                 ObservedPath::File
             };
             relative_git_path(name)?;
-            names.insert(name.to_owned(), kind);
-            if names.len() > 10_000 {
-                return Err(
-                    "working-tree observation exceeds 10000 selected files; narrow paths".into(),
-                );
-            }
+            insert_name(name, kind)?;
         }
         // Separate framing avoids interpreting an untracked filename containing
         // a tab (or resembling an index header) as a tracked entry.
@@ -550,12 +551,7 @@ async fn capture(
             };
             // Keep the slash in the inventory key: a tracked file replaced
             // by an embedded repo can have both a file and a directory record.
-            names.insert(name.to_owned(), kind);
-            if names.len() > 10_000 {
-                return Err(
-                    "working-tree observation exceeds 10000 selected files; narrow paths".into(),
-                );
-            }
+            insert_name(name, kind)?;
         }
         let physical_root = root.canonicalize().map_err(|error| error.to_string())?;
         let track_file_mode = crate::historical::track_worktree_file_mode(&root, control)?;

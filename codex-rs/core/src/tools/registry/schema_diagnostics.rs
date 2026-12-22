@@ -210,7 +210,7 @@ pub(crate) fn bounded_preflight_diagnostic(value: impl std::fmt::Display) -> Str
 // sibling, or member error still needs its original independent diagnostic.
 // `errors` must be the complete collection for `value`: one error elsewhere
 // withdraws the summary.
-fn read_file_snapshot_tail_errors(
+fn snapshot_tail_errors(
     errors: &[jsonschema::ValidationError<'_>],
     value: &Value,
 ) -> Option<Vec<usize>> {
@@ -263,8 +263,8 @@ pub(super) fn argument_schema_diagnostic_with_focus(
     schema: &Value,
     value: &Value,
     focus_read_file_selectors: bool,
-    // With the read_file focus, receives the tail-selector summary from this
-    // same collection, so the caller does not validate the payload again.
+    // Only native selector tools request branch-specific diagnostics.
+    // Use the same validation pass for tail selectors and other kinds.
     tail_selector_errors: Option<&mut Option<Vec<usize>>>,
 ) -> Option<(codex_protocol::tool_failure::ToolFailure, Option<SelectorFieldSummary>)> {
     use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode, ToolFieldError};
@@ -448,14 +448,14 @@ pub(super) fn argument_schema_diagnostic_with_focus(
     let collection_started = Instant::now();
     // The display below reads at most MAX_FIELD_ERRORS errors from any one
     // list and only notes whether another exists, so collection stops one
-    // past that: an oversized invalid payload no longer materializes every
-    // error just to show four. The read_file selector summaries read whole
-    // lists, so that one first-party schema keeps the complete collection.
+    // past that limit. Keep read_file's full collection, but only narrow
+    // bounded read_tool_output diagnostics when no root errors were omitted.
     let limit = if focus_read_file_selectors { usize::MAX } else { MAX_FIELD_ERRORS + 1 };
     let jsonschema::BoundedErrors { errors, truncated, .. } =
         validator.iter_errors_bounded(value, limit);
-    if focus_read_file_selectors && let Some(tail_selector_errors) = tail_selector_errors {
-        *tail_selector_errors = read_file_snapshot_tail_errors(&errors, value);
+    let focus_selectors = tail_selector_errors.is_some() && !truncated;
+    if focus_selectors && let Some(tail_selector_errors) = tail_selector_errors {
+        *tail_selector_errors = snapshot_tail_errors(&errors, value);
     }
     // Keep what was materialized beyond the four shown errors observable;
     // `truncated` marks the count as a lower bound.
@@ -479,7 +479,7 @@ pub(super) fn argument_schema_diagnostic_with_focus(
     // shown (a branch the schema went on to accept, or a context this
     // display does not enter) is not an omission of this diagnostic.
     let mut omitted = truncated;
-    let mut focused = focus_read_file_selectors.then(|| SelectorFieldSummary {
+    let mut focused = focus_selectors.then(|| SelectorFieldSummary {
         complete: true,
         ..Default::default()
     });

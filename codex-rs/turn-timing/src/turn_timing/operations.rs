@@ -31,7 +31,7 @@ impl Capture {
 
     pub(super) fn read_resource(&self, execution: &str, call: &str, hash: &str) -> Option<&str> {
         let row = self.rows.get(execution)?;
-        if row["kind"] == "read" && row["callId"] == call && row["contentSha256"] == hash {
+        if row["kind"] == NativeOperationKind::Read.as_str() && row["callId"] == call && row["contentSha256"] == hash {
             row["resourceId"].as_str()
         } else {
             None
@@ -79,34 +79,31 @@ impl Capture {
                     )).copied().flatten()
                 }
             }));
-            row["outcome"] = json!(call.and_then(|call| call.outcome.as_deref()).and_then(
-                |outcome| match outcome {
-                    "success" => Some("success"),
-                    "failed" | "failure" | "error" | "timed_out" => Some("failed"),
-                    "aborted" | "cancelled" | "interrupted" => Some("cancelled"),
-                    _ => None,
-                }
-            ));
-            let row_qualified = operation_qualified(&row);
+            let outcome = call.and_then(|call| call.outcome.as_deref())
+                .and_then(ToolDispatchOutcome::from_wire)
+                .and_then(ToolDispatchOutcome::operation);
+            row["outcome"] = json!(outcome);
+            let kind = row["kind"].as_str().and_then(NativeOperationKind::from_wire);
+            let row_qualified = outcome.is_some() && operation_qualified(&row, kind);
             qualified &= row_qualified;
-            match row["kind"].as_str() {
-                Some("read") => reads_qualified &= row_qualified,
-                Some("command") => commands_qualified &= row_qualified,
-                _ => {}
+            match kind {
+                Some(NativeOperationKind::Read) => reads_qualified &= row_qualified,
+                Some(NativeOperationKind::Command) => commands_qualified &= row_qualified,
+                None => {}
             }
             rows.push(row);
         }
-        let inventory = |kind: &str, qualified: bool| {
-            let selected = rows.iter().filter(|row| row["kind"] == kind).collect::<Vec<_>>();
-            let actual = self.actual_by_kind.get(kind).copied().unwrap_or(0);
-            let dropped = self.dropped_by_kind.get(kind).copied().unwrap_or(0);
+        let inventory = |kind: NativeOperationKind, qualified: bool| {
+            let selected = rows.iter().filter(|row| row["kind"] == kind.as_str()).collect::<Vec<_>>();
+            let actual = self.actual_by_kind.get(kind.as_str()).copied().unwrap_or(0);
+            let dropped = self.dropped_by_kind.get(kind.as_str()).copied().unwrap_or(0);
             json!({"complete":qualified && dropped == 0 && actual != u64::MAX
                     && actual == selected.len() as u64,
                 "actualCount":actual, "droppedRows":dropped, "rows":selected,
-                "rangeAccounting":if kind == "read" { Some("immutable_ranges_v1") } else { None }})
+                "rangeAccounting":if kind == NativeOperationKind::Read { Some("immutable_ranges_v1") } else { None }})
         };
-        let read_inventory = inventory("read", reads_qualified);
-        let command_inventory = inventory("command", commands_qualified);
+        let read_inventory = inventory(NativeOperationKind::Read, reads_qualified);
+        let command_inventory = inventory(NativeOperationKind::Command, commands_qualified);
         let complete = qualified && self.dropped == 0 && self.actual != u64::MAX
             && self.actual == rows.len() as u64;
         json!({"schemaVersion":2, "complete":complete,
@@ -123,14 +120,14 @@ impl Capture {
     }
 }
 
-fn operation_qualified(row: &Value) -> bool {
+fn operation_qualified(row: &Value, kind: Option<NativeOperationKind>) -> bool {
     let endpoints = row["startMs"]
         .as_u64()
         .zip(row["endMs"].as_u64())
         .is_some_and(|(start, end)| start <= end);
-    endpoints && row["outcome"].is_string() && row["inputStateSha256"].is_string()
-        && match row["kind"].as_str() {
-            Some("read") => {
+    endpoints && row["inputStateSha256"].is_string()
+        && match kind {
+            Some(NativeOperationKind::Read) => {
                 // Empty is a known zero-byte delivery. Keep independent ranges
                 // intact; the legacy scalar extent is only for a single range.
                 row["resourceId"].is_string() && row["contentSha256"].is_string()
@@ -146,8 +143,8 @@ fn operation_qualified(row: &Value) -> bool {
                         })
                     })
             }
-            Some("command") => row["commandSha256"].is_string(),
-            _ => false,
+            Some(NativeOperationKind::Command) => row["commandSha256"].is_string(),
+            None => false,
         }
 }
 
@@ -176,7 +173,7 @@ impl TurnTimingState {
         }
         let mut row = json!({"executionId":execution, "operationId":execution, "callId":call,
             "kind":kind, "retryOf":null});
-        if let Some(receipt) = receipt.filter(|_| kind == "read") {
+        if let Some(receipt) = receipt.filter(|_| kind == NativeOperationKind::Read.as_str()) {
             for key in [
                 "resourceId",
                 "contentSha256",

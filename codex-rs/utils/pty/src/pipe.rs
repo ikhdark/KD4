@@ -35,8 +35,6 @@ use crate::managed_process::WindowsOperation;
 use crate::managed_process::run_windows_process_operation_before;
 
 #[cfg(windows)]
-use std::os::windows::io::AsRawHandle;
-#[cfg(windows)]
 use std::os::windows::io::BorrowedHandle;
 #[cfg(windows)]
 use std::os::windows::io::OwnedHandle;
@@ -89,14 +87,11 @@ impl ChildTerminator for PipeChildTerminator {
 #[cfg(windows)]
 impl PipeChildTerminator {
     fn root_fallback(&self, job_error: io::Error) -> io::Error {
-        // Killing only the root cannot establish that its descendants stopped.
-        let fallback = match terminate_process(&self.process) {
-            Ok(()) => "succeeded".to_owned(),
-            Err(error) => format!("also failed: {error}"),
-        };
-        io::Error::other(format!(
-            "failed to terminate pipe job ({job_error}); root process fallback {fallback}"
-        ))
+        crate::win::root_fallback_error(
+            "pipe",
+            job_error,
+            crate::win::terminate_process(&self.process),
+        )
     }
 }
 
@@ -105,19 +100,6 @@ fn duplicate_process_handle(process: RawHandle) -> io::Result<OwnedHandle> {
     // SAFETY: The sole caller keeps its Child alive through duplication, so this borrowed
     // process handle remains valid until try_clone_to_owned returns.
     unsafe { BorrowedHandle::borrow_raw(process) }.try_clone_to_owned()
-}
-
-#[cfg(windows)]
-fn terminate_process(process: &OwnedHandle) -> io::Result<()> {
-    let success =
-        // SAFETY: process owns the live process handle for the entire TerminateProcess call;
-        // Windows validates its access rights.
-        unsafe { winapi::um::processthreadsapi::TerminateProcess(process.as_raw_handle() as _, 1) };
-    if success == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
 }
 
 async fn read_output_stream<R>(
@@ -270,7 +252,7 @@ fn finish_pipe_process_setup(
     #[cfg(windows)] launch: &WindowsOperation,
 ) -> Result<SpawnedProcess> {
     let observation = crate::process_observation::observe_process_start(
-        "unified_pipe",
+        crate::process_observation::UNIFIED_PIPE_PRODUCER,
         crate::process_observation::ProcessRole::RequestedRoot,
         child.id(),
         None,
@@ -419,7 +401,7 @@ fn finish_pipe_process_setup(
         let finish_exit = move || {
             // Admission and the original Job stay owned through preservation.
             let _managed = wait_managed;
-            observation.cleanup_observed("root_reaped; descendants_unknown");
+            observation.root_reaped();
             #[cfg(windows)]
             if let Err(error) = _managed.preserve_descendants() {
                 log::warn!("Windows pipe descendant preservation uncertain after root exit: {error}");

@@ -48,6 +48,11 @@ pub(super) fn policy_language_tool(binary: &str, args: &[String]) -> Option<Vali
         return Some(match super::super::static_checks::operation(binary, args) {
             Some(ValidationOperation::Check) => Policy::TargetedCompilation,
             Some(ValidationOperation::Lint) => Policy::Checks,
+            // An opaque compiler invocation still needs the same admission
+            // as direct tsc, even when it cannot authenticate a check.
+            _ if let Some(tail) = super::super::static_checks::node_typescript_args(args) => {
+                return policy_language_tool("tsc", tail);
+            }
             _ => policy_node(args),
         });
     }

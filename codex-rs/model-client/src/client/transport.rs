@@ -16,8 +16,6 @@ use codex_api::SharedAuthProvider;
 use codex_api::TransportError;
 use codex_api::X_CODEX_TURN_STATE_HEADER;
 use codex_api::build_session_headers;
-use codex_feedback::FeedbackRequestTags;
-use codex_feedback::emit_feedback_request_tags_with_auth_env;
 use codex_login::CodexAuth;
 use codex_model_provider_info::OPENAI_PROVIDER_NAME;
 use codex_model_provider_info::WEBSOCKET_CONNECT_TIMEOUT;
@@ -150,11 +148,7 @@ impl ModelClient {
         include_attestation: bool,
         connect_budget: Option<Duration>,
     ) -> std::result::Result<ApiWebSocketConnection, ApiError> {
-        let websocket_telemetry = ModelClientSession::build_websocket_telemetry(
-            session_telemetry,
-            auth_context.clone(),
-            self.state.auth_env_telemetry.clone(),
-        );
+        let websocket_telemetry = ModelClientSession::build_websocket_telemetry(session_telemetry);
         // A caller's budget can only shorten the provider's own limit.
         let provider_timeout = WEBSOCKET_CONNECT_TIMEOUT;
         let websocket_connect_timeout =
@@ -197,39 +191,15 @@ impl ModelClient {
             error_message.as_deref(),
             auth_context.auth_header_attached,
             auth_context.auth_header_name,
-            auth_context.retry_after_unauthorized,
-            auth_context.recovery_mode,
-            auth_context.recovery_phase,
+            auth_context.retry.is_some(),
+            auth_context.retry.map(|step| step.mode),
+            auth_context.retry.map(|step| step.phase),
             RESPONSES_ENDPOINT,
             /*connection_reused*/ false,
             response_debug.request_id.as_deref(),
             response_debug.cf_ray.as_deref(),
             response_debug.auth_error.as_deref(),
             response_debug.auth_error_code.as_deref(),
-        );
-        emit_feedback_request_tags_with_auth_env(
-            &FeedbackRequestTags {
-                endpoint: RESPONSES_ENDPOINT,
-                auth_header_attached: auth_context.auth_header_attached,
-                auth_header_name: auth_context.auth_header_name,
-                auth_mode: auth_context.auth_mode,
-                auth_retry_after_unauthorized: Some(auth_context.retry_after_unauthorized),
-                auth_recovery_mode: auth_context.recovery_mode,
-                auth_recovery_phase: auth_context.recovery_phase,
-                auth_connection_reused: Some(false),
-                auth_request_id: response_debug.request_id.as_deref(),
-                auth_cf_ray: response_debug.cf_ray.as_deref(),
-                auth_error: response_debug.auth_error.as_deref(),
-                auth_error_code: response_debug.auth_error_code.as_deref(),
-                auth_recovery_followup_success: auth_context
-                    .retry_after_unauthorized
-                    .then_some(result.is_ok()),
-                auth_recovery_followup_status: auth_context
-                    .retry_after_unauthorized
-                    .then_some(status)
-                    .flatten(),
-            },
-            &self.state.auth_env_telemetry,
         );
         result
     }

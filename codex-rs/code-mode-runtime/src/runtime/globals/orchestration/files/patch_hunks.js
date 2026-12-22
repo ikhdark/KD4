@@ -104,7 +104,7 @@ function installPatchHunks({hunkHeader, sectionList}) {
         visible:budget.sections > 0 && before.text.length + after.text.length <= budget.remaining});
       result.append(before, after);
     };
-    if (change.kind === "delete") {
+    if (change.kind === PatchChangeKind.Delete) {
       if (original) {
         let count = original.endsWith("\n") ? 0 : 1;
         for (const _ of original.matchAll(/\n/g)) count++;
@@ -112,7 +112,7 @@ function installPatchHunks({hunkHeader, sectionList}) {
       }
     } else if (change.move_path && original === current) {
       // A pure rename has no content hunks.
-    } else if (change.kind === "add") {
+    } else if (change.kind === PatchChangeKind.Add) {
       if (current) {
         let count = current.endsWith("\n") ? 0 : 1;
         for (const _ of current.matchAll(/\n/g)) count++;
@@ -137,7 +137,7 @@ function installPatchHunks({hunkHeader, sectionList}) {
         view.remaining = captured.filter(s => !s.visible)
           .map(({before, after}) => ({before:side(before), after:side(after)}));
       }
-      if (change.kind === "update") {
+      if (change.kind === PatchChangeKind.Update) {
         const preservation = preservationMap(original, current, captured);
         if (preservation) view.preservation = preservation;
       }

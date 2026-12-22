@@ -20,11 +20,15 @@ use tokio::task::JoinSet;
 use crate::ARCHIVED_SESSIONS_SUBDIR;
 use crate::SESSIONS_SUBDIR;
 
+use super::TEMP_SUFFIX;
 use super::metrics;
+use super::metrics::FileEvent;
+use super::metrics::RunStatus;
+use super::metrics::TempCleanup;
 use super::path;
 use super::try_lock_rollout_for_compression;
 
-const TEMP_SUFFIX: &str = ".tmp";
+const TEMP_PREFIX: &str = "rollout-compress-";
 const COMPRESSION_LEVEL: i32 = 3;
 const MIN_ROLLOUT_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const RUN_MARKER_STALE_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
@@ -148,7 +152,7 @@ async fn run(
     {
         Ok(Some(marker)) => marker,
         Ok(None) => {
-            metrics::run("skipped_already_running");
+            metrics::run(RunStatus::SkippedAlreadyRunning);
             debug!(
                 "rollout compression worker recently ran or is already running for {}",
                 codex_home.display()
@@ -156,12 +160,12 @@ async fn run(
             return Ok(());
         }
         Err(err) => {
-            metrics::run("failed");
+            metrics::run(RunStatus::Failed(None));
             return Err(err);
         }
     };
 
-    metrics::run("started");
+    metrics::run(RunStatus::Started);
     let window = SchedulingWindow {
         started_at: Instant::now(),
         stopped,
@@ -191,8 +195,7 @@ async fn run(
     let stats = match result {
         Ok(stats) => stats,
         Err(err) => {
-            metrics::run("failed");
-            metrics::run_duration("failed", window.started_at.elapsed());
+            metrics::run(RunStatus::Failed(Some(window.started_at)));
             tokio::task::spawn_blocking(move || drop(marker))
                 .await
                 .map_err(io::Error::other)?;
@@ -204,15 +207,13 @@ async fn run(
         stats.scanned, stats.compressed, stats.skipped, stats.failed
     );
     if *stopped.borrow() {
-        metrics::run("stopped");
-        metrics::run_duration("stopped", window.started_at.elapsed());
+        metrics::run(RunStatus::Stopped(window.started_at));
         // An interrupted pass must not impose the completed-pass cooldown.
         tokio::task::spawn_blocking(move || drop(marker))
             .await
             .map_err(io::Error::other)?;
     } else {
-        metrics::run("completed");
-        metrics::run_duration("completed", window.started_at.elapsed());
+        metrics::run(RunStatus::Completed(window.started_at));
         marker.persist();
     }
     Ok(())
@@ -290,7 +291,14 @@ async fn compress_rollouts_in_root(
                 }
             };
             if file_type.is_dir() {
-                stack.push(path);
+                // A nested history is owned by a different pool. Do not
+                // rename its files while only one home's GC is fenced.
+                let name = entry.file_name();
+                if !name.eq_ignore_ascii_case(SESSIONS_SUBDIR)
+                    && !name.eq_ignore_ascii_case(ARCHIVED_SESSIONS_SUBDIR)
+                {
+                    stack.push(path);
+                }
                 continue;
             }
             if !file_type.is_file() {
@@ -335,7 +343,7 @@ async fn compress_rollouts_in_root(
                 continue;
             }
             stats.scanned = stats.scanned.saturating_add(1);
-            metrics::file("scanned");
+            metrics::file(FileEvent::Scanned);
             while jobs.len() >= MAX_CONCURRENT_COMPRESSION_JOBS {
                 collect_next_compression_job(&mut jobs, stats).await;
             }
@@ -359,7 +367,7 @@ async fn compress_rollouts_in_root(
 type CompressionJobResult = (PathBuf, Duration, io::Result<CompressionMeasurement>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CompressionOutcome {
+pub(super) enum CompressionOutcome {
     Compressed,
     SkippedNotCold,
     SkippedChanged,
@@ -368,7 +376,7 @@ enum CompressionOutcome {
 }
 
 impl CompressionOutcome {
-    fn tag(self) -> &'static str {
+    pub(super) fn tag(self) -> &'static str {
         match self {
             CompressionOutcome::Compressed => "compressed",
             CompressionOutcome::SkippedNotCold => "skipped_not_cold",
@@ -434,27 +442,21 @@ async fn collect_next_compression_job(
                     stats.skipped = stats.skipped.saturating_add(1);
                 }
             }
-            metrics::file(outcome.tag());
-            metrics::file_duration(outcome.tag(), duration);
-            if let Some(source_bytes) = measurement.source_bytes {
-                metrics::source_bytes(outcome.tag(), source_bytes);
-            }
-            if let Some(compressed_bytes) = measurement.compressed_bytes {
-                metrics::compressed_bytes(outcome.tag(), compressed_bytes);
-                if let Some(source_bytes) = measurement.source_bytes {
-                    metrics::compression_ratio(outcome.tag(), source_bytes, compressed_bytes);
-                }
-            }
+            metrics::file(FileEvent::Measured(
+                outcome,
+                duration,
+                measurement.source_bytes,
+                measurement.compressed_bytes,
+            ));
         }
         Ok((path, duration, Err(err))) => {
             stats.failed = stats.failed.saturating_add(1);
-            metrics::file("failed");
-            metrics::file_duration("failed", duration);
+            metrics::file(FileEvent::Failed(Some(duration)));
             warn!("failed to compress rollout {}: {err}", path.display());
         }
         Err(err) => {
             stats.failed = stats.failed.saturating_add(1);
-            metrics::file("failed");
+            metrics::file(FileEvent::Failed(None));
             warn!("rollout compression task failed: {err}");
         }
     }
@@ -472,10 +474,13 @@ fn compress_rollout_if_cold_blocking(path: &Path) -> io::Result<CompressionMeasu
         ));
     }
     // A home-authoritative sweep must not race a representation rename.
-    let payload_dir = crate::payload_artifact::root(path);
-    let _collector = if payload_dir.parent().is_some_and(crate::home_retention_enabled) {
-        Some(crate::payload_artifact::lock_publication(path)?)
-    } else { None };
+    let Some(_collector) = crate::payload_artifact::try_lock_compression(path)? else {
+        return Ok(CompressionMeasurement::new(
+            CompressionOutcome::SkippedLocked,
+            /*source_bytes*/ None,
+            /*compressed_bytes*/ None,
+        ));
+    };
     let Some(_rollout_lock) = try_lock_rollout_for_compression(path)? else {
         return Ok(CompressionMeasurement::new(
             CompressionOutcome::SkippedLocked,
@@ -511,7 +516,7 @@ fn compress_rollout_if_cold_blocking(path: &Path) -> io::Result<CompressionMeasu
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(temp_dir)?;
     let mut temp_file = tempfile::Builder::new()
-        .prefix("rollout-compress-")
+        .prefix(TEMP_PREFIX)
         .suffix(TEMP_SUFFIX)
         .tempfile_in(temp_dir)?;
     let mut source = super::open_regular_rollout_identity_file(path)?;
@@ -692,7 +697,7 @@ fn is_rollout_temp_file_name(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(TEMP_SUFFIX) else {
         return false;
     };
-    if let Some(random) = stem.strip_prefix("rollout-compress-") {
+    if let Some(random) = stem.strip_prefix(TEMP_PREFIX) {
         return !random.is_empty() && random.bytes().all(|byte| byte.is_ascii_alphanumeric());
     }
     if !stem.starts_with("rollout-") {
@@ -727,10 +732,10 @@ async fn cleanup_stale_temp(entry: &tokio::fs::DirEntry, window: &SchedulingWind
         return;
     };
     match task.await {
-        Ok(Ok(true)) => metrics::temp_cleanup("removed"),
+        Ok(Ok(true)) => metrics::temp_cleanup(TempCleanup::Removed),
         Ok(Ok(false)) => {}
         result => {
-            metrics::temp_cleanup("failed");
+            metrics::temp_cleanup(TempCleanup::Failed);
             warn!(?result, path = %path.display(), "stale rollout temporary cleanup deferred");
         }
     }

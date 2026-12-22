@@ -41,14 +41,39 @@ pub struct RepositoryRunner {
 }
 
 impl RepositoryRunner {
+    /// Unknown admission owners are allowed in declarations, but confer no Rust lane authority.
+    pub fn is_rust_build_status(&self) -> bool {
+        self.admission_runner.as_deref() == Some("rust_build_status")
+    }
+
+    pub fn matches_rust_run_lane(&self, program: &str, args: &[String]) -> bool {
+        self.is_rust_build_status()
+            && self.passthrough_after.as_deref() == Some("--")
+            && self.matches(program, args)
+    }
+
+    /// For a matched wrapper, distinguish a missing child from a non-wrapper.
+    pub(super) fn forwarded_args<'a>(&self, args: &'a [String]) -> Option<&'a [String]> {
+        let start = if let Some(skip) = self.passthrough_args {
+            skip
+        } else {
+            let separator = self.passthrough_after.as_ref()?;
+            args.iter().position(|arg| arg == separator).map_or(args.len(), |i| i + 1)
+        };
+        Some(args.get(start..).unwrap_or_default())
+    }
+
     pub(super) fn normalized_args<'a>(&self, program: &str, args: &'a [String]) -> Option<&'a [String]> {
-        if normalized_program_name(program) == "just" { self.just_runner_args(args) } else { Some(args) }
+        self.args_for_binary(&normalized_program_name(program), args)
+    }
+
+    fn args_for_binary<'a>(&self, binary: &str, args: &'a [String]) -> Option<&'a [String]> {
+        if binary == "just" { self.just_runner_args(args) } else { Some(args) }
     }
 
     pub fn matches(&self, program: &str, args: &[String]) -> bool {
         let binary = normalized_program_name(program);
-        let Some(args) = (if binary == "just" { self.just_runner_args(args) } else { Some(args) })
-        else {
+        let Some(args) = self.args_for_binary(&binary, args) else {
             return false;
         };
         if self.passthrough_args.is_some()
@@ -120,7 +145,7 @@ impl RepositoryRunner {
     /// Only a declared Rust lane has a known boundary between Just's
     /// arguments and the arguments forwarded to Cargo/the child executable.
     fn just_owned_args<'a>(&self, args: &'a [String]) -> &'a [String] {
-        if self.admission_runner.as_deref() != Some("rust_build_status") {
+        if !self.is_rust_build_status() {
             return args;
         }
         match args.first().map(String::as_str) {

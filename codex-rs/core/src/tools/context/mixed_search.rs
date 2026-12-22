@@ -101,11 +101,17 @@ impl BoundSearch {
         use codex_command_analysis::command_search::ExitOne;
         use codex_code_mode::command_outcome::CommandResult;
         if !snapshot.output_closed || !snapshot.streams_are_exact { return None; }
-        if exit == Some(1) && snapshot.stderr.is_empty() {
+        if exit == Some(1) {
             match self {
-                Self::ExitOne(ExitOne::Differences) => return Some(CommandResult::Differences),
-                Self::ExitOne(ExitOne::NoMatch) if snapshot.stdout.is_empty() => return Some(CommandResult::NoMatch),
-                Self::ExitOne(ExitOne::FormatCheck) if snapshot.stdout.starts_with(b"Diff in ") =>
+                Self::ExitOne(ExitOne::Differences | ExitOne::GitNoIndex) if snapshot.stderr.is_empty() =>
+                    return Some(CommandResult::Differences),
+                Self::ExitOne(ExitOne::GitNoIndex) if snapshot.stdout.starts_with(b"diff --git ")
+                    && git_eol_warnings_only(&snapshot.stderr) =>
+                    return Some(CommandResult::Differences),
+                Self::ExitOne(ExitOne::NoMatch) if snapshot.stdout.is_empty() && snapshot.stderr.is_empty() =>
+                    return Some(CommandResult::NoMatch),
+                Self::ExitOne(ExitOne::FormatCheck) if snapshot.stdout.starts_with(b"Diff in ")
+                    && rustfmt_config_warnings_only(&snapshot.stderr) =>
                     return Some(CommandResult::FormatDifferences),
                 _ => {}
             }
@@ -193,6 +199,33 @@ impl BoundSearch {
             "stdout_ref":"stdout", "missing_operands":missing, "other_stderr_lines":other,
         }))
     }
+}
+
+// Git for Windows may warn once per input. Never ignore an access error
+// alongside a real patch or infer a difference from a warning alone.
+fn git_eol_warnings_only(stderr: &[u8]) -> bool {
+    stderr.ends_with(b"\n") && std::str::from_utf8(stderr).is_ok_and(|text| {
+        text.lines().all(|line| {
+            let Some(body) = line.strip_prefix("warning: in the working copy of '") else {
+                return false;
+            };
+            body.strip_suffix("', LF will be replaced by CRLF the next time Git touches it")
+                .or_else(|| body.strip_suffix("', CRLF will be replaced by LF the next time Git touches it"))
+                .is_some_and(|path| !path.is_empty() && !path.chars().any(char::is_control))
+        })
+    })
+}
+
+// Stable rustfmt can emit a diff and warn about nightly-only configuration.
+// Keep any other diagnostic unclassified. A diff still fails the check.
+fn rustfmt_config_warnings_only(stderr: &[u8]) -> bool {
+    std::str::from_utf8(stderr).is_ok_and(|text| {
+        text.lines().all(|line| {
+            line.strip_prefix("Warning: can't set `")
+                .and_then(|setting| setting.strip_suffix("`, unstable features are only available in nightly channel."))
+                .is_some_and(|setting| setting.contains(" = ") && !setting.contains(['`', '\r']))
+        })
+    })
 }
 
 fn missing_root(roots: &[SearchRoot], message: &str) -> Option<(usize, u8)> {
