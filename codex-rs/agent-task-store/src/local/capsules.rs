@@ -23,8 +23,7 @@ impl LocalAgentTaskStore {
                 "assignment or attempt identity does not match attachment target".to_string(),
             ));
         }
-        let rendered = serde_json::to_string(&capsule)?;
-        if rendered.as_bytes() != canonical_payload.as_bytes() {
+        if !is_canonical_task_capsule(&capsule, &canonical_payload)? {
             return Err(StoreError::InvalidTaskCapsule(
                 "payload is not the canonical TaskCapsuleV1 serialization".to_string(),
             ));
@@ -244,9 +243,7 @@ impl LocalAgentTaskStore {
                         return Err(error.into());
                     }
                 };
-                if capsule.schema_version != 1
-                    || !is_canonical_persisted_task_capsule(&capsule, &payload)?
-                {
+                if capsule.schema_version != 1 || !is_canonical_task_capsule(&capsule, &payload)? {
                     invalid_payload = true;
                     return Err(StoreError::CorruptData("invalid or noncanonical capsule".into()));
                 }
@@ -591,7 +588,7 @@ pub(super) async fn hydrate_task_capsule(
             "persisted TaskCapsuleV1 integration plan does not match its assignment".to_string(),
         ));
     }
-    if !is_canonical_persisted_task_capsule(&capsule, &canonical_payload)? {
+    if !is_canonical_task_capsule(&capsule, &canonical_payload)? {
         return Err(StoreError::CorruptData(
             if restore_missing {
                 "noncanonical authoritative capsule"
@@ -620,44 +617,6 @@ pub(super) async fn hydrate_task_capsule(
     Ok(())
 }
 
-fn is_canonical_persisted_task_capsule(
-    capsule: &TaskCapsuleV1,
-    payload: &str,
-) -> StoreResult<bool> {
-    let canonical = serde_json::to_string(capsule)?;
-    if canonical == payload {
-        return Ok(true);
-    }
-
-    // Compare the immutable role-based wire form without rewriting its bytes.
-    let Some((role, _)) = AssignmentKind::LEGACY_ROLES
-        .iter()
-        .find(|(_, kind)| *kind == capsule.assignment_kind)
-    else {
-        return Ok(false);
-    };
-    let kind = serde_json::to_string(&capsule.assignment_kind)?;
-    let canonical = canonical.replacen(
-        &format!(",\"assignment_kind\":{kind}"),
-        &format!(",\"role\":\"{role}\""),
-        1,
-    );
-    Ok(matches_canonical_or_planless(capsule, &canonical, payload))
-}
-
-fn matches_canonical_or_planless(capsule: &TaskCapsuleV1, canonical: &str, payload: &str) -> bool {
-    if canonical == payload {
-        return true;
-    }
-
-    // Capsules written before integration_plan was added are immutable. Their
-    // assignments deserialize the missing field as SingleWriter too. Accept
-    // exactly that earlier compact serialization without rewriting either copy.
-    if capsule.integration_plan == IntegrationPlan::SingleWriter {
-        const DEFAULT_PLAN_FIELD: &str = ",\"integration_plan\":\"single_writer\"";
-        if let Some((before, after)) = canonical.split_once(DEFAULT_PLAN_FIELD) {
-            return payload == format!("{before}{after}");
-        }
-    }
-    false
+fn is_canonical_task_capsule(capsule: &TaskCapsuleV1, payload: &str) -> StoreResult<bool> {
+    Ok(serde_json::to_string(capsule)? == payload)
 }

@@ -120,11 +120,11 @@ function installPatchPlans({
         fileOptions("apply_patch_plan", options, ["update", "replace", "add", "remove", "guard"]);
       if (![update, replace, add, remove, guard].every(Array.isArray))
         throw new TypeError("expected arrays of edit and guard rows");
-      const count = update.length + replace.length + add.length + 2 * remove.length + guard.length;
-      if (count > patchLimit)
-        throw new TypeError(`patch plan exceeds ${patchLimit} rows by ${count - patchLimit}; got ${count} ` +
+      const count = update.length + replace.length + add.length + remove.length + guard.length;
+      if (count > planRowLimit)
+        throw new TypeError(`patch plan exceeds ${planRowLimit} rows by ${count - planRowLimit}; got ${count} ` +
           `(update=${update.length}, replace=${replace.length}, add=${add.length}, ` +
-          `remove=${remove.length}×2, guard=${guard.length}); ` +
+          `remove=${remove.length}, guard=${guard.length}); ` +
           "consolidate edits against each original without dropping guards; split only independent changes");
       if (!update.length && !replace.length && !add.length && !remove.length)
         throw new TypeError("expected at least one edit; guards alone cannot be published");
@@ -155,13 +155,13 @@ function installPatchPlans({
         draft?.guard.push([path, hash]);
         return "*** Guard File: " + path + "\n*** Expect: sha256:" + hash + "\n";
       });
-      // Keep the caller's draft order, but serialize each snapshot at its first
+      // Keep the caller's file order, but serialize each snapshot at its first
       // appearance. A new guard starts a new boundary even if an older hash
       // recurs later: ranges can chain, conflicting literal guards must fail.
       const updates = [];
       const latest = new Map();
       const updateOrdinals = new Map();
-      const appendChunk = (edit, chunk) => {
+      const openHunk = edit => {
         const [path, hash] = edit;
         const key = publishedPathKey(path) ?? path;
         let group = latest.get(key);
@@ -171,10 +171,9 @@ function installPatchPlans({
           updates.push(group.parts);
         }
         updateOrdinals.set(edit, group.ordinal);
-        group.parts.push(chunk);
         return group.parts;
       };
-      const deletions = new Map();
+      const ranges = [];
       for (const [index, row] of update.entries()) {
         const [path, hash, start, end, lines] = tuple(row, 5);
         if (!patchHash(hash) || !Number.isSafeInteger(end) ||
@@ -189,14 +188,7 @@ function installPatchPlans({
         const deleting = lines.length === 0;
         const body = plus(lines, deleting, saved, `update[${index}][4]`);
         if (!body && !deleting) throw new TypeError("range deletion requires explicit []");
-        const parts = appendChunk(edit, header + body);
-        if (!body) {
-          // Never send a bare header. Bind explicit '-' lines to the caller's
-          // full guard; the patch owner checks both again at publication.
-          const ranges = deletions.get(path) ?? [];
-          deletions.set(path, ranges);
-          ranges.push({edit, start, end, parts, position: parts.length - 1});
-        }
+        ranges.push({edit, parts: openHunk(edit), chunk: header + body, deleting});
       }
       // Native range and literal chunks cannot share a hunk.
       latest.clear();
@@ -233,14 +225,26 @@ function installPatchPlans({
         guards.push("*** Guard File: " + path + "\n*** Expect: sha256:" + hash + "\n");
         return "*** Delete File: " + path + "\n";
       });
-      // Use the actual group selected by appendChunk, including path spelling
+      // Use the actual group selected by openHunk, including path spelling
       // aliases and guard changes. Reject before deletion reads or fresh guards.
-      requireRangeOrder(draft.update, edit => updateOrdinals.get(edit), () => ({
+      const order = rangeOrder(draft.update, edit => updateOrdinals.get(edit), () => ({
         ...draft,
         replace: literals.map(({path, hash, from, to, count}) =>
           hash === undefined ? {path, from, to, count} : [path, hash, from, to, count]),
       }));
-      const paths = [];
+      draft.update = order.map(index => draft.update[index]);
+      const deletions = new Map();
+      for (const index of order) {
+        const {edit, parts, chunk, deleting} = ranges[index];
+        parts.push(chunk);
+        if (!deleting) continue;
+        // Never send a bare header. Bind explicit '-' lines to the caller's
+        // full guard; the patch owner checks both again at publication.
+        const [path, , start, end] = edit;
+        const removed = deletions.get(path) ?? [];
+        deletions.set(path, removed);
+        removed.push({edit, start, end, parts, position: parts.length - 1});
+      }
       const bindDeletion = ({start, end, parts, position}, text) => {
         const old = text.replace(/\r?\n$/, "").split(/\r?\n/);
         if (start === 1) old[0] = old[0].replace(/^\uFEFF/, "");
@@ -248,32 +252,41 @@ function installPatchPlans({
           throw new Error("invalid deletion preimage");
         parts[position] += old.map(line => "-" + line + "\n").join("");
       };
-      if (!preview) for (const [path, ranges] of deletions) {
+      // One read_files call admits 32 paths and 64 line ranges.
+      const reads = [];
+      if (!preview) for (const [path, removed] of deletions) {
         const edits = draft.update.filter(edit => edit[0] === path);
         const hash = edits[0][1];
         if (edits.every(edit => edit[1] === hash)) {
-          paths.push(path);
+          for (const range of removed) {
+            let read = reads.at(-1);
+            if (!read || read.ranges === 64 || (read.paths.size === 32 && !read.paths.has(path)))
+              reads.push(read = {ranges: 0, paths: new Map()});
+            const selected = read.paths.get(path) ?? [];
+            read.paths.set(path, selected);
+            selected.push(range);
+            ++read.ranges;
+          }
           continue;
         }
         const [row] = await read_files([path], {full:true, source_hashes:{[path]:hash}});
         if (row.status === BatchStatus.Rejected) throw row.reason;
-        const byEdit = new Map(ranges.map(range => [range.edit, range]));
+        const byEdit = new Map(removed.map(range => [range.edit, range]));
         rangeChain(path, edits, full_read_text(row), (edit, text) => bindDeletion(byEdit.get(edit), text));
       }
-      for (let i = 0; i < paths.length; i += 32) {
-        const batch = paths.slice(i, i + 32);
-        const rows = await read_files(batch, {
+      for (const {paths} of reads) {
+        const rows = await read_files([...paths.keys()], {
           intent: "exact",
-          source_hashes: Object.fromEntries(batch.map(path => [path, deletions.get(path)[0].edit[1]])),
-          line_ranges: Object.fromEntries(batch.map(path =>
-            [path, deletions.get(path).map(({start, end}) => [start, end])])),
+          source_hashes: Object.fromEntries(Array.from(paths, ([path, [{edit}]]) => [path, edit[1]])),
+          line_ranges: Object.fromEntries(Array.from(paths, ([path, selected]) =>
+            [path, selected.map(({start, end}) => [start, end])])),
         });
         for (const row of rows) {
           if (row.status === BatchStatus.Rejected) throw row.reason;
-          const ranges = deletions.get(row.path);
-          if (!row.value.selection_complete || row.value.line_windows.length !== ranges.length)
+          const selected = paths.get(row.path);
+          if (!row.value.selection_complete || row.value.line_windows.length !== selected.length)
             throw new Error("incomplete deletion preimage: " + row.path);
-          for (const [j, range] of ranges.entries())
+          for (const [j, range] of selected.entries())
             bindDeletion(range, row.value.line_windows[j].text);
         }
       }
@@ -288,7 +301,7 @@ function installPatchPlans({
         }
         const edit = [path, hash, from, to, count];
         draft.replace.push(edit);
-        appendChunk(edit, "@@ codex-replace " + count + " sha256:" + hash +
+        openHunk(edit).push("@@ codex-replace " + count + " sha256:" + hash +
           "\n-" + JSON.stringify(from) + "\n+" + JSON.stringify(to) + "\n");
       }
       const body = [...guards, ...updates.map(parts => parts.join("")), ...additions, ...removals].join("");

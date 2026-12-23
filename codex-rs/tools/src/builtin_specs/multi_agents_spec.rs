@@ -317,7 +317,7 @@ fn spawn_agent_common_properties_v2() -> BTreeMap<String, JsonSchema> {
         ),
         (
             "independent_review".to_string(),
-            JsonSchema::boolean(Some("For review without a sealed target (e.g. root-owned work), set true with empty write_scope, omit relation and specify the exact change and question. Defaults to false; review relations are always independent. This does not change the capsule, permissions, or acceptance.".into())),
+            JsonSchema::boolean(Some("For review without a sealed target (e.g. root-owned work), set true with empty write_scope, omit relation and specify the exact change and question. Defaults to false; review relations are always independent. Include all candidate paths in read_scope. This grants no permissions or acceptance.".into())),
         ),
         (
             "service_tier".to_string(),
@@ -349,7 +349,7 @@ fn spawn_agent_tool_description_v2(
     usage_hint_text: Option<String>,
 ) -> String {
     let tool_description = r#"
-        Root only: agent_control/spawn with task_name "task_3" creates `/root/task_3`. The root can use either name; peers use the full path.
+        Root only: agent_control/spawn with task_name "task_3" creates `/root/task_3`. The root can use either name; peers can message it by either.
 Registered leaf names take precedence over compact UUIDs; use a hyphenated UUID to select a concrete thread unambiguously.
 Every new worker receives a durable task binding and a typed task capsule as its sole structured bootstrap. No parent conversation or conversation-derived capability selection is inherited. Include relevant facts and restrictions in the assignment, bind evidence in the criteria, and use `relevant_handles` for scoped file or symbol references.
 Complete accepted worker call; replace the values and add optional fields only when needed: {"operation":"spawn","arguments":{"task_name":"fix_parser","assignment":{"objective":"<outcome>","read_scope":[{"path":"src/parser.rs","recursive":false}],"write_scope":[{"path":"src/parser.rs","recursive":false}],"acceptance_criteria":[{"id":"edit","text":"<observable result>","evidence_policy":{"kind":"source_inspection","required_evidence":"inspect:src/parser.rs"}}],"required_evidence":["inspect:src/parser.rs"],"stop_condition":"<when to stop>"}}}

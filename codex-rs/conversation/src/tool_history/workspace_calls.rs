@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 
+use codex_command_analysis::command_mutation::CommandWorkspaceAccess;
+use codex_command_analysis::command_mutation::command_workspace_access;
 use codex_tools::ToolPayload;
 
 use super::SourceDependencyV1;
@@ -98,7 +100,7 @@ pub async fn classify_workspace_tool_call_at_admission(
     payload: ToolPayload,
     default_cwd: PathBuf,
     allow_native_filesystem_reads: bool,
-) -> Result<(WorkspaceCallClassification, bool), tokio::task::JoinError> {
+) -> Result<(WorkspaceCallClassification, CommandWorkspaceAccess), tokio::task::JoinError> {
     if !tool_observes_workspace(&tool_identity) {
         return Ok((
             classify_workspace_tool_call(
@@ -107,7 +109,7 @@ pub async fn classify_workspace_tool_call_at_admission(
                 &default_cwd,
                 allow_native_filesystem_reads,
             ),
-            false,
+            CommandWorkspaceAccess::Unproven,
         ));
     }
     // Only bounded, potentially inline calls are parsed on the async thread.
@@ -144,7 +146,7 @@ pub async fn classify_workspace_tool_call_at_admission(
                     &default_cwd,
                     allow_native_filesystem_reads,
                 ),
-                false,
+                CommandWorkspaceAccess::Unproven,
             ));
         }
     }
@@ -156,35 +158,29 @@ pub async fn classify_workspace_tool_call_at_admission(
             &default_cwd,
             allow_native_filesystem_reads,
         );
-        let read_only = tool_identity == "exec_command"
-            && arguments
-                .as_ref()
-                .and_then(|arguments| {
-                    if command_has_environment_overrides(arguments) {
-                        return None;
-                    }
-                    // String commands execute in PowerShell 7. Do not flatten
-                    // away expansion or redirection when checking for mutation.
-                    if arguments.get("program").is_some()
-                        || ["command", "cmd", "script_body"]
-                            .iter()
-                            .any(|key| arguments.get(key).is_some_and(serde_json::Value::is_array))
-                    {
-                        dependency_command(arguments).map(|(command, _)| command)
-                    } else {
-                        dependency_shell_command(arguments)
-                    }
-                })
-                .is_some_and(|command| {
-                    matches!(
-                        codex_command_analysis::command_mutation::command_mutation(
-                            &command,
-                            Some(&classification.workspace_cwd),
-                        ),
-                        codex_command_analysis::command_mutation::CommandMutation::ReadOnly
-                    )
-                });
-        (classification, read_only)
+        let access = arguments
+            .as_ref()
+            .filter(|_| tool_identity == "exec_command")
+            .and_then(|arguments| {
+                if command_has_environment_overrides(arguments) {
+                    return None;
+                }
+                // String commands execute in PowerShell 7. Do not flatten
+                // away expansion or redirection when checking for mutation.
+                if arguments.get("program").is_some()
+                    || ["command", "cmd", "script_body"]
+                        .iter()
+                        .any(|key| arguments.get(key).is_some_and(serde_json::Value::is_array))
+                {
+                    dependency_command(arguments).map(|(command, _)| command)
+                } else {
+                    dependency_shell_command(arguments)
+                }
+            })
+            .map_or(CommandWorkspaceAccess::Unproven, |command| {
+                command_workspace_access(&command)
+            });
+        (classification, access)
     })
     .await
 }

@@ -203,6 +203,28 @@ pub(super) fn send_result(
     // Preserve the normal store transaction, including concurrent read checks,
     // cancellation and quota rejection. Never replay code or replace a user key.
     let mut error_text = error_text;
+    // Optional loads still return undefined. Only identify literal misses on
+    // the error path, without listing stored values or guessing a replacement.
+    if let Some(error) = error_text.as_mut()
+        && error.starts_with("TypeError: Cannot read properties of undefined")
+        && !error.contains(value::HELPER_MARKER)
+        && let Some(state) = scope.get_slot::<RuntimeState>()
+        && let (Some(reads), Some(source)) = (&state.stored_value_reads, &state.edit_source)
+    {
+        let mut missing = reads.iter().filter(|key| {
+            !state.stored_values.contains_key(*key)
+                && !stored_value_writes.contains_key(*key)
+                && key.len() <= 128
+                && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
+                && (source.contains(&format!("load(\"{key}\")"))
+                    || source.contains(&format!("load('{key}')")))
+        });
+        if let Some(key) = missing.next() && missing.next().is_none() {
+            error.push_str(&format!(
+                "\nload({key:?}) returned undefined. Check listKeys() before reusing stored data."
+            ));
+        }
+    }
     if let Some(error) = error_text.as_mut()
         && !error.contains(value::HELPER_MARKER)
         && let Some(state) = scope.get_slot::<RuntimeState>()

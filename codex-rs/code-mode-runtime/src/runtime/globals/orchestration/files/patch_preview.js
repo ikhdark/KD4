@@ -1,14 +1,24 @@
 const previewLimitMessage = "preview exceeds 8 Mi UTF-16 units";
-function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey, originals}, planBuilder) {
+function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}, planBuilder) {
   const checkOriginal = (text, hash, path) => {
     if (!text.isWellFormed() || snapshotBytes(text) !== hash)
       throw new Error("stale original: " + path + "; reconcile the guarded revision before preview");
   };
+  // Never let a large or unavailable line index hide the count/overlap error.
+  const locations = (before, path, offsets) => {
+    if (!offsets.length) return "";
+    try {
+      const sites = source_batch(before).locate(offsets.map(offset => [path, offset]));
+      return "; original line:column (1-based): " + sites.map(s => s.line + ":" + s.column).join(", ");
+    } catch {
+      return ""; // The original UTF-16 offsets remain authoritative.
+    }
+  };
   // As in native counted replacements, locate every site in one original, even if a replacement contains another term.
   const previewReplacements = (before, edits) => {
     if (!Array.isArray(before) || !before.length || before.length > 32 ||
-        !Array.isArray(edits) || !edits.length || edits.length > patchLimit)
-      throw new TypeError("expected 1–32 originals and 1–64 replacements");
+        !Array.isArray(edits) || !edits.length || edits.length > planRowLimit)
+      throw new TypeError(`expected 1–32 originals and 1–${planRowLimit} replacements`);
     const files = new Map(), endpoints = new Set();
     for (const row of before) {
       const { path } = row;
@@ -52,7 +62,8 @@ function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey
         const first = sites.length - found;
         const offsets = sites.slice(first, first + 8).map(site => site.at);
         throw new Error(where + "literal count mismatch: expected " + count + ", found " + found +
-          (found ? "; original UTF-16 offsets: " + offsets.join(", ") + (found > offsets.length ? ", ..." : "") : ""));
+          (found ? "; original UTF-16 offsets: " + offsets.join(", ") + (found > offsets.length ? ", ..." : "") : "") +
+          locations(before, path, offsets));
       }
       return [path, file.hash, from, to, count];
     });
@@ -62,13 +73,14 @@ function installPatchPreview({patchPath, patchHash, patchLimit, publishedPathKey
       guard.push([path, file.hash]);
       files.delete(path);
     }
-    if (guard.length + replace.length > patchLimit) throw new RangeError("too many edits and guards");
+    if (guard.length + replace.length > planRowLimit) throw new RangeError("too many edits and guards");
     const expected = Array.from(files, ([path, { original, hash, key, sites }]) => {
       const parts = [];
       let offset = 0, previous;
       for (const { at, end, index } of sites.sort((a, b) => a.at - b.at)) {
         if (at < offset) throw new Error("overlapping replacements: " + path +
-          " edits[" + previous + "] and edits[" + index + "] at original UTF-16 offset " + at);
+          " edits[" + previous + "] and edits[" + index + "] at original UTF-16 offset " + at +
+          locations(before, path, [at]));
         previous = index;
         const to = replace[index][3];
         remainingChars -= at - offset + to.length;

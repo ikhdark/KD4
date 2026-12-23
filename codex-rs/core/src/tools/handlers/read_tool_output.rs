@@ -490,7 +490,7 @@ async fn select_and_deliver(
     } else if max_bytes > READ_TOOL_OUTPUT_MAX_BYTES {
         // Approximate token costs use UTF-8 bytes / 4. Leave ample space for
         // escaping, continuation metadata and the retry-avoidance margin.
-        (READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES - 128 * 1024) / 4
+        codex_protocol::artifact::script_pages::CONTENT_BYTES / 4
     } else {
         CODE_MODE_RECOVERY_TOKEN_CEILING
     };

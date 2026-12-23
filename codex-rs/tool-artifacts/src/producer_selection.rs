@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use codex_protocol::artifact::script_pages;
 use codex_tools::CanonicalByteRange;
 use codex_tools::CanonicalToolResult;
 use codex_tools::CanonicalToolResultKind;
@@ -187,11 +188,12 @@ pub fn select_current_file_snapshot(
                     value["coverage_complete"] == true && value["search_exhausted"] == true
                 })
         })
-        && let Ok(encoded) = serde_json::to_vec(&result)
+        && result.results.iter().all(|row| row.exact_bytes.unwrap_or(0) <= 256 * 1024)
+        && let Ok(encoded) = script_pages::serialized_len(&result)
         && let Ok(inputs) = serde_json::to_vec(&key.inputs)
-        && encoded.len().saturating_add(inputs.len()) <= 256 * 1024
+        && encoded.saturating_add(inputs.len()) <= 256 * 1024
     {
-        let charge = encoded.len() + inputs.len() + 1024;
+        let charge = encoded + inputs.len() + 1024;
         cache.insert(key, Arc::new((result.clone(), continuation.clone())), charge);
     }
     Ok((result, continuation))
@@ -203,11 +205,20 @@ pub fn select_file_snapshot_for_script(
     canonical: &CanonicalToolResult,
     selectors: Option<Vec<ToolOutputSelector>>,
 ) -> Result<(ReadToolOutputResult, Option<ToolOutputSelector>), ReadToolOutputError> {
-    const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
     let metadata = producer_snapshot_metadata(canonical, uuid::Uuid::nil().to_string());
     let default_read = selectors.is_none();
+    // Preview/full_snapshot callers reserve one page and consume a byte
+    // continuation. Explicit requests instead span script pages of this same
+    // immutable selection. Leave a page for the outer native receipt and keep
+    // the existing aggregate transport bound, including JSON escaping.
+    let selection_limit = if default_read {
+        script_pages::PAGE_BYTES
+    } else {
+        script_pages::MAX_INLINE_RUNTIME_RESULT_BYTES - script_pages::PAGE_BYTES
+    };
+    let content_limit = selection_limit - script_pages::METADATA_RESERVE;
     let selectors = selectors.unwrap_or_else(|| {
-        let mut end = canonical.exact_bytes.min(MAX_SCRIPT_BYTES as u64) as usize;
+        let mut end = canonical.exact_bytes.min(script_pages::PAGE_BYTES as u64) as usize;
         if let Err(error) = std::str::from_utf8(&canonical.bytes[..end])
             && error.error_len().is_none()
         {
@@ -245,18 +256,16 @@ pub fn select_file_snapshot_for_script(
     // admitting the next selector. Size each fragment once instead of
     // serializing the growing prefix (up to 64 times).
     let mut cost = SelectorResponseCost::new(&metadata, &[]);
-    let envelope_bytes = serde_json::to_vec(&response)
-        .map(|bytes| bytes.len())
-        .unwrap_or(MAX_SCRIPT_BYTES);
+    let envelope_bytes = script_pages::serialized_len(&response).unwrap_or(selection_limit);
     let selectors = normalize_tool_output_selectors_with_fit(selectors, &metadata, |selector| {
         exact_script_fragment_price(
             &metadata, &canonical.bytes, selector,
-            (MAX_SCRIPT_BYTES - 128 * 1024).saturating_sub(envelope_bytes),
+            script_pages::CONTENT_BYTES.saturating_sub(envelope_bytes),
         ).is_some_and(|(_, fits)| fits)
     });
     let mut result_bytes = 0usize;
     for selector in selectors {
-        let remaining = (MAX_SCRIPT_BYTES - 128 * 1024)
+        let remaining = content_limit
             .saturating_sub(envelope_bytes)
             .saturating_sub(result_bytes)
             .saturating_sub(usize::from(!response.results.is_empty()));
@@ -301,17 +310,17 @@ pub fn select_file_snapshot_for_script(
         };
         loop {
             // Reserve enough room for all remaining selectors' overflow metadata.
-            let serialized = serde_json::to_string(&selected)
+            let serialized = script_pages::serialized_len(&selected)
                 .map_err(|error| ReadToolOutputError::InvalidRange(error.to_string()))?;
             let selected_cost = SelectorPartCost {
-                serialized: TokenCountEstimate::new(&serialized),
+                serialized: TokenCountEstimate::from_byte_count(serialized),
                 successful: selected.status == ToolOutputSelectorStatus::Ok,
                 complete: selected.complete,
             };
             let next_bytes = result_bytes
-                .saturating_add(serialized.len())
+                .saturating_add(serialized)
                 .saturating_add(usize::from(!response.results.is_empty()));
-            let fits = envelope_bytes.saturating_add(next_bytes) <= MAX_SCRIPT_BYTES - 128 * 1024;
+            let fits = envelope_bytes.saturating_add(next_bytes) <= content_limit;
             // Preserve terminal failures in the reserved manifest space. An
             // aggregate omission would advertise a retry for an invalid selector.
             let terminal = !selected.status.is_resumable();
@@ -394,14 +403,14 @@ pub fn select_file_snapshot_for_script(
                     end: range.end,
                 });
             }
-            omitted.message = Some("Selection exceeds the 1 MiB script payload cap; recover the exact range through continuation or child_selectors, not the original selector.".into());
-            let serialized = serde_json::to_string(&omitted)
+            omitted.message = Some("Selection exceeds the aggregate script delivery budget; recover the exact range through continuation or child_selectors, not the original selector.".into());
+            let serialized = script_pages::serialized_len(&omitted)
                 .map_err(|error| ReadToolOutputError::InvalidRange(error.to_string()))?;
             result_bytes = result_bytes
-                .saturating_add(serialized.len())
+                .saturating_add(serialized)
                 .saturating_add(usize::from(!response.results.is_empty()));
             cost.push(SelectorPartCost {
-                serialized: TokenCountEstimate::new(&serialized),
+                serialized: TokenCountEstimate::from_byte_count(serialized),
                 successful: omitted.status == ToolOutputSelectorStatus::Ok,
                 complete: omitted.complete,
             });
@@ -422,9 +431,9 @@ pub fn select_file_snapshot_for_script(
             end: canonical.exact_bytes,
         });
     }
-    if !serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() <= MAX_SCRIPT_BYTES) {
+    if !script_pages::serialized_len(&response).is_ok_and(|bytes| bytes <= selection_limit) {
         return Err(ReadToolOutputError::InvalidRange(
-            "selector response exceeds the 1 MiB script payload cap; use fewer selectors".into(),
+            "selector response exceeds the aggregate script delivery budget; use fewer selectors".into(),
         ));
     }
     Ok((response, continuation))

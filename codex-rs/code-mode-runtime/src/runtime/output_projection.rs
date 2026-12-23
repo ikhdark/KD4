@@ -206,9 +206,27 @@ pub(super) fn tool_result_to_v8<'s>(
     tool: &codex_protocol::ToolName,
     runtime_tool_call_id: &str,
 ) -> Result<v8::Local<'s, v8::Value>, String> {
-    let serialized = serde_json::to_string(raw).map_err(|error| error.to_string())?;
-    let json = v8::String::new(scope, &serialized)
-        .ok_or_else(|| "failed to allocate tool response".to_string())?;
+    let json = if tool.namespace.is_none() && tool.name == "read_file" {
+        // Join only pages from this synchronous serialization, before parsing,
+        // lazy materialization or attribution. No partial value escapes on error.
+        let mut joined = None;
+        codex_protocol::artifact::script_pages::write(raw, |page| {
+            let next = v8::String::new(scope, page)
+                .ok_or_else(|| std::io::Error::other("failed to allocate file page"))?;
+            joined = Some(match joined {
+                None => next,
+                Some(previous) => v8::String::concat(scope, previous, next)
+                    .ok_or_else(|| std::io::Error::other("failed to join file pages"))?,
+            });
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?;
+        joined.ok_or("empty file response")?
+    } else {
+        let serialized = serde_json::to_string(raw).map_err(|error| error.to_string())?;
+        v8::String::new(scope, &serialized)
+            .ok_or_else(|| "failed to allocate tool response".to_string())?
+    };
     let lazy_file_results = defer_file_results(raw, tool);
     let header;
     let wire = if lazy_file_results {

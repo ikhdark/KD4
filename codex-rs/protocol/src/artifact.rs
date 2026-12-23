@@ -1,5 +1,7 @@
 //! Wire values shared by artifact producers, projection and recovery.
 
+pub mod script_pages;
+
 crate::wire_status!(PathStatus {
     Resolved => "resolved",
     InvalidPath => "invalid_path",

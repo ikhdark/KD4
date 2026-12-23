@@ -87,6 +87,11 @@ impl LocalAgentTaskStore {
         let handoff_source_manifest = if draft.status == AgentStatusClaim::Completed {
             validate_declared_changes_tx(&mut transaction, &assignment, &attempt, &mut draft).await?
         } else { None };
+        let review_checkpoint = if assignment.independent_review && draft.status == AgentStatusClaim::Completed {
+            Some(super::review::verify_candidate_tx(&mut transaction, &assignment).await?)
+        } else {
+            None
+        };
         let dispatch_manifest_sha256 = if handoff_source_manifest.is_some() {
             Some(crate::dispatch_manifest(&assignment, attempt.amendment.as_ref())?.sha256)
         } else { None };
@@ -109,6 +114,7 @@ impl LocalAgentTaskStore {
             evidence_epoch,
             dispatch_manifest_sha256,
             handoff_source_manifest,
+            review_checkpoint,
             sealed_at: Utc::now(),
         };
         let mut state = receipt.status.attempt_state();

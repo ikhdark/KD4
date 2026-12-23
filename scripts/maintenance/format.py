@@ -85,7 +85,10 @@ def rust_formatter_group(
 ) -> FormatterGroup:
     # Invoke Rustup explicitly so formatting does not depend on `cargo` being
     # the Rustup proxy (for example, Scoop may place its own cargo shim first).
-    args = ["rustup", "run", RUSTFMT_TOOLCHAIN, "cargo", "fmt"]
+    args = [
+        "pwsh", "-NoProfile", "-File", str(REPO_ROOT / "scripts/maintenance/format-rust.ps1"),
+        RUSTFMT_TOOLCHAIN,
+    ]
     if check:
         args.append("--check")
     for package in dict.fromkeys(packages):

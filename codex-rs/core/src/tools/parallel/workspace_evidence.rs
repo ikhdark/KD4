@@ -14,6 +14,12 @@ use super::ToolCallRuntime;
 use super::workspace_gate::acquire_non_cohort_workspace_gate;
 use super::workspace_gate::WorkspaceGateGuard;
 
+/// What a call observes, and how its command may hold the workspace lease.
+pub(crate) type WorkspaceAdmission = (
+    crate::tool_history::WorkspaceCallClassification,
+    codex_command_analysis::command_mutation::CommandWorkspaceAccess,
+);
+
 /// Native dependency expansion may read Cargo/configuration files. Use only the
 /// frozen selected executor whose filesystem and complete read policy authorize
 /// host-native reads; matching path syntax alone does not prove local custody.
@@ -57,7 +63,7 @@ pub(super) async fn classify_workspace_call_at_admission(
     tool_identity: String,
     payload: ToolPayload,
     step: &StepContext,
-) -> Result<(crate::tool_history::WorkspaceCallClassification, bool), tokio::task::JoinError> {
+) -> Result<WorkspaceAdmission, tokio::task::JoinError> {
     classify_workspace_call_at_admission_with_scope(tool_identity, payload, step, true).await
 }
 
@@ -66,7 +72,7 @@ pub(super) async fn classify_workspace_call_at_admission_with_scope(
     payload: ToolPayload,
     step: &StepContext,
     expand_native: bool,
-) -> Result<(crate::tool_history::WorkspaceCallClassification, bool), tokio::task::JoinError> {
+) -> Result<WorkspaceAdmission, tokio::task::JoinError> {
     let native_cwd = native_workspace_analysis_cwd(step, &payload);
     crate::tool_history::classify_workspace_tool_call_at_admission(
         tool_identity,

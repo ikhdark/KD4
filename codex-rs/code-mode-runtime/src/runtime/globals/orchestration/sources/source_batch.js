@@ -154,9 +154,9 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
         }
         return entry;
       };
-      const group = (requests, width, project) => {
-        check(Array.isArray(requests) && requests.length > 0 && requests.length <= 64,
-          "expected 1–64 requests" + (Array.isArray(requests) ? "; got " + requests.length : ""));
+      const group = (requests, width, project, limit = 64) => {
+        check(Array.isArray(requests) && requests.length > 0 && requests.length <= limit,
+          "expected 1–" + limit + " requests" + (Array.isArray(requests) ? "; got " + requests.length : ""));
         return Array.from(requests, tuple => {
           check(Array.isArray(tuple) && tuple.length === width, "invalid request tuple");
           return project(...tuple);
@@ -200,8 +200,10 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
           check(entry.text.isWellFormed() && entry.draftDigest === info.source_sha256,
             "draft source bytes differ from the guarded snapshot: " + path);
           return [path, info.source_sha256, ...build(path, ...args)];
-        });
+        }, planRowLimit);
       };
+      const inSourceOrder = update =>
+        rangeOrder(update, ([path]) => entries.get(path).info.resolved, () => ({update})).map(index => update[index]);
 
       const batch = {
         rows, manifest, delta,
@@ -354,7 +356,8 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
               return line;
             })];
           });
-          requireRangeOrder(update, ([path]) => entries.get(path).info.resolved, () => ({update}));
+          // Before and update rows stay aligned with the requests; publication sorts them.
+          inSourceOrder(update);
           // Keep at least one line on each side of an ordinary replacement.
           // Explicit gap insertions already have no preimage to trim.
           for (const edit of update) {
@@ -389,7 +392,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
         // separator at an unterminated EOF is only needed if another line follows.
         previewRanges(requests) {
           const result = batch.ranges(requests);
-          const expected = renderRangeUpdates(result.plan.update, lines, check);
+          const expected = renderRangeUpdates(inSourceOrder(result.plan.update), lines, check);
           return {...result, expected};
         },
         compose(path, start, end, parts) {

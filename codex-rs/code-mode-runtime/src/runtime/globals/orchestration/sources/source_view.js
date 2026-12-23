@@ -11,8 +11,10 @@ function installSourceView({fail, integer}) {
       const stored = typeof input === "string" ? load(input) : input;
       const rows = Array.isArray(stored) ? stored : [stored];
       if (!rows.length) throw new TypeError("show_source: no rows; check the input batch before indexing");
-      const selected = new Map();
-      const queries = requests.map(request => {
+      // One unavailable row must not hide the other requested views: name it,
+      // skip its requests and keep the caller's numbers for the rest.
+      const selected = new Map(), unavailable = new Map(), numbers = [];
+      const queries = requests.map((request, number) => {
         if (!Array.isArray(request) || request.length < 1 || request.length > 4)
           fail("show_source: expected [file,start,end,filter?] or [file,query]", request);
         const [file, start = 1, end, filter] = request;
@@ -29,33 +31,40 @@ function installSourceView({fail, integer}) {
         if (!selected.has(index)) {
           const item = rows[index];
           const row = typeof item === "string" ? load(item) : item;
-          const unavailable = !row?.file_complete || !row.value?.initial;
-          if (unavailable || typeof item === "string" && row.path !== item) {
-            const path = typeof item === "string" ? item : row?.path;
-            const cause = unavailable ? readRowIssue(row) : "stored path mismatch";
-            fail("show_source: row " + index + (path ? " (" + path + ")" : "") + ": " + cause, row);
-          }
-          selected.set(index, row);
+          const path = typeof item === "string" ? item : row?.path;
+          const name = "row " + index + (path ? " (" + path + ")" : "");
+          if (!row?.file_complete || !row.value?.initial)
+            unavailable.set(index, {name, cause: readRowIssue(row), row});
+          else if (typeof item === "string" && row.path !== item)
+            fail("show_source: " + name + ": stored path mismatch", row);
+          else selected.set(index, row);
         }
         const row = selected.get(index);
+        if (!row) return;
+        numbers.push(number);
         if (request.length === 1) return [row.path, []];
         if (request.length === 2 && (typeof start === "string" || start instanceof RegExp))
           return [row.path, start];
         const range = [start, end === undefined ? row.value.initial.total_lines : end];
         if (request.length === 4) range.push(filter);
         return [row.path, range];
-      });
+      }).filter(Boolean);
+      if (!selected.size) {
+        const [{name, cause, row}] = unavailable.values();
+        fail("show_source: " + name + ": " + cause, row);
+      }
       const files = source_batch([...selected.values()]).focus(queries);
-      const output = [];
+      const output = Array.from(unavailable.values(), ({name, cause}) => name + " not shown: " + cause);
       let remaining = 50000;
       for (const {path, source_sha256, commit, requested_path, queries, windows} of files) {
         output.push(path + " @" + source_sha256.slice(0, 12) +
           (commit ? " commit " + commit : "") + (requested_path ? " requested as " + requested_path : ""));
         for (const q of queries) {
-          if (q.empty) output.push("query " + q.index + ": empty file");
-          if (q.hits?.length === 0) output.push("query " + q.index + ": no matches");
+          const label = "query " + numbers[q.index];
+          if (q.empty) output.push(label + ": empty file");
+          if (q.hits?.length === 0) output.push(label + ": no matches");
           if (q.selection_complete === false)
-            output.push("query " + q.index + ": clipped " + q.requested_end + " to " + q.end);
+            output.push(label + ": clipped " + q.requested_end + " to " + q.end);
         }
         for (const span of windows) {
           remaining -= span.end - span.start + 1;

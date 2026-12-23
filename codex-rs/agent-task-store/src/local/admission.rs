@@ -1,5 +1,9 @@
 //! Admit assignments, resolve workspace identity, and plan overlapping scopes.
 use super::*;
+use crate::ReadWriteDependency;
+use crate::RepoScope;
+use crate::TaskOverlapKind;
+use crate::scope::ScopeCaseSemantics;
 
 impl LocalAgentTaskStore {
     async fn create_assignment_impl(
@@ -395,6 +399,23 @@ async fn ensure_task_workspace_tx(
     Ok(())
 }
 
+// Use the requested scope's pre-observed case rules for every direction, including
+// when the requested scope is the reader. Keep one concrete witness per direction.
+fn first_scope_overlap<'scope, 'case>(
+    existing: &'scope [RepoScope],
+    requested: &'scope [RepoScope],
+    case: impl Fn(usize) -> &'case [ScopeCaseSemantics],
+) -> Option<(&'scope RepoScope, &'scope RepoScope)> {
+    for left in existing {
+        for (index, right) in requested.iter().enumerate() {
+            if scopes_overlap_observed(left, right, case(index)) {
+                return Some((left, right));
+            }
+        }
+    }
+    None
+}
+
 async fn selective_admission_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment: &Assignment,
@@ -436,19 +457,12 @@ async fn selective_admission_tx(
     }
 
     let mut overlaps = AdmissionOverlapSummary::default();
-    let mut conflicting_writer_count = 0_u32;
+    let mut integration_plan = IntegrationPlan::SingleWriter;
+    let read_case = |index| scope_case.read(index);
+    let write_case = |index| scope_case.write(index);
     for row in rows {
         let existing = decode_assignment(row.get::<String, _>("body_json").as_str())?;
-        let read_overlaps = existing.read_scope.iter().any(|existing_scope| {
-            assignment
-                .read_scope
-                .iter()
-                .enumerate()
-                .any(|(index, scope)| {
-                    scopes_overlap_observed(existing_scope, scope, scope_case.read(index))
-                })
-        });
-        if read_overlaps {
+        if first_scope_overlap(&existing.read_scope, &assignment.read_scope, read_case).is_some() {
             overlaps.benign_read_overlap_count =
                 overlaps.benign_read_overlap_count.saturating_add(1);
         }
@@ -457,64 +471,90 @@ async fn selective_admission_tx(
         if existing.write_scope.is_empty() || assignment.write_scope.is_empty() {
             continue;
         }
-        let intersecting_scopes = existing.write_scope.iter().find_map(|existing_scope| {
-            assignment
-                .write_scope
-                .iter()
-                .enumerate()
-                .find(|(index, scope)| {
-                    scopes_overlap_observed(existing_scope, scope, scope_case.write(*index))
-                })
-                .map(|(_, scope)| (existing_scope, scope))
-        });
+        let write_overlap =
+            first_scope_overlap(&existing.write_scope, &assignment.write_scope, write_case);
         let contract_overlap = existing.contract_claims.iter()
             .any(|claim| assignment.contract_claims.contains(claim));
-        if intersecting_scopes.is_some() || contract_overlap {
-            conflicting_writer_count = conflicting_writer_count.saturating_add(1);
+        // Linked worktrees still need integration for competing outputs, but do
+        // not share live writes or inputs. Use the authoritative checkout binding.
+        if row.get::<String, _>("bound_workspace_id") != assignment.workspace_id {
+            if write_overlap.is_some() || contract_overlap {
+                integration_plan = IntegrationPlan::RootOwned;
+            }
+            continue;
         }
-        // Relative paths can still require integration across linked worktrees,
-        // but they are not competing live writes to the same checkout.
-        if let Some((existing_scope, requested_scope)) = intersecting_scopes
-            && row.get::<String, _>("bound_workspace_id") == assignment.workspace_id
-        {
-            let amendment: Option<crate::AttemptAmendment> = row
-                .get::<Option<String>, _>("amendment_json")
-                .map(|value| decode(&value)).transpose()?.flatten();
-            let contract = existing.effective_contract(amendment.as_ref());
-            let candidate = assignment.effective_contract(None);
-            let normalized = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-            let objective_matches = normalized(&contract.objective) == normalized(&candidate.objective);
-            let deliverable_overlap = contract.acceptance_criteria.iter().any(|left|
-                candidate.acceptance_criteria.iter().any(|right| normalized(&left.text) == normalized(&right.text)))
-                || existing.required_evidence.iter().any(|left|
-                    assignment.required_evidence.iter().any(|right| normalized(left) == normalized(right)));
-            overlaps.warnings.push(crate::TaskOverlapWarning {
-                assignment_id: existing.assignment_id,
-                attempt_id: parse_persisted_id(
-                    &row.get::<String, _>("attempt_id"),
-                    "attempts.attempt_id",
-                )?,
-                task_name: row.get("task_name"),
-                agent_path: row.get("agent_path"),
-                thread_id: row.get("thread_id"),
-                kind: crate::TaskOverlapKind::WriteScopeConflict,
-                objective_matches,
-                deliverable_overlap,
-                contract_overlap,
-                scope_overlap: true,
-                existing_write_scope: existing_scope.clone(),
-                requested_write_scope: requested_scope.clone(),
-                next_action: "Run in sequence, split the declared write scopes, or have the root integrate the changes.",
-            });
-        }
-    }
 
-    let integration_plan = if conflicting_writer_count == 0 {
-        IntegrationPlan::SingleWriter
-    } else {
-        // Overlaps are advisory. Root reconciliation does not reserve paths or
-        // reject a launch because another writer is active.
-        IntegrationPlan::RootOwned
-    };
+        let existing_write_requested_read =
+            first_scope_overlap(&existing.write_scope, &assignment.read_scope, read_case)
+                .map(|(write, read)| ReadWriteDependency {
+                    write_scope: write.clone(),
+                    read_scope: read.clone(),
+                });
+        let requested_write_existing_read =
+            first_scope_overlap(&existing.read_scope, &assignment.write_scope, write_case)
+                .map(|(read, write)| ReadWriteDependency {
+                    write_scope: write.clone(),
+                    read_scope: read.clone(),
+                });
+        // Keep one advisory per active writer, retaining both dependency
+        // directions even when a direct write conflict takes precedence.
+        let scope_overlap = write_overlap.is_some()
+            || existing_write_requested_read.is_some()
+            || requested_write_existing_read.is_some();
+        let (kind, next_action) = if write_overlap.is_some() {
+            (
+                TaskOverlapKind::WriteScopeConflict,
+                "Run in sequence, split the declared write scopes, or have the root integrate the changes.",
+            )
+        } else if scope_overlap {
+            (
+                TaskOverlapKind::ReadWriteDependency,
+                "Coordinate the writers and recheck affected inputs after the other writer's changes.",
+            )
+        } else if contract_overlap {
+            (
+                TaskOverlapKind::ContractOverlap,
+                "Reconcile the shared contract before integrating the changes.",
+            )
+        } else {
+            continue;
+        };
+        // Advisories assign integration to the root, not a reservation or a launch gate.
+        integration_plan = IntegrationPlan::RootOwned;
+        let amendment: Option<crate::AttemptAmendment> = row
+            .get::<Option<String>, _>("amendment_json")
+            .map(|value| decode(&value)).transpose()?.flatten();
+        let contract = existing.effective_contract(amendment.as_ref());
+        let candidate = assignment.effective_contract(None);
+        let normalized = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        let objective_matches = normalized(&contract.objective) == normalized(&candidate.objective);
+        let deliverable_overlap = contract.acceptance_criteria.iter().any(|left|
+            candidate.acceptance_criteria.iter().any(|right| normalized(&left.text) == normalized(&right.text)))
+            || existing.required_evidence.iter().any(|left|
+                assignment.required_evidence.iter().any(|right| normalized(left) == normalized(right)));
+        let (existing_write_scope, requested_write_scope) = write_overlap
+            .map(|(existing, requested)| (existing.clone(), requested.clone()))
+            .unzip();
+        overlaps.warnings.push(crate::TaskOverlapWarning {
+            assignment_id: existing.assignment_id,
+            attempt_id: parse_persisted_id(
+                &row.get::<String, _>("attempt_id"),
+                "attempts.attempt_id",
+            )?,
+            task_name: row.get("task_name"),
+            agent_path: row.get("agent_path"),
+            thread_id: row.get("thread_id"),
+            kind,
+            objective_matches,
+            deliverable_overlap,
+            contract_overlap,
+            scope_overlap,
+            existing_write_scope,
+            requested_write_scope,
+            existing_write_requested_read,
+            requested_write_existing_read,
+            next_action,
+        });
+    }
     Ok((overlaps, integration_plan))
 }

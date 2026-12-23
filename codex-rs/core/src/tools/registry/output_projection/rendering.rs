@@ -1,3 +1,4 @@
+use codex_protocol::artifact::script_pages::serialized_len as serialized_json_byte_cost;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
@@ -470,20 +471,4 @@ pub(super) fn non_text_projection_byte_cost(content: &[Value]) -> usize {
         return 0;
     }
     serialized_json_byte_cost(content).unwrap_or(usize::MAX)
-}
-
-fn serialized_json_byte_cost(value: &(impl serde::Serialize + ?Sized)) -> Result<usize, serde_json::Error> {
-    struct Counter(usize);
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.checked_add(bytes.len())
-                .ok_or_else(|| std::io::Error::other("serialized byte count overflowed"))?;
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
-    }
-    let mut counter = Counter(0);
-    serde_json::to_writer(&mut counter, value)?;
-    Ok(counter.0)
 }

@@ -55,6 +55,7 @@ use crate::tools::router::ToolCallSource;
 use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
 use crate::tools::tool_dispatch_trace::scope_tool_dispatch_timing;
 use codex_code_mode::CancellationCause;
+use codex_command_analysis::command_mutation::CommandWorkspaceAccess;
 use codex_protocol::protocol::ToolLifecycleBoundary;
 use codex_protocol::protocol::TurnAbortReason;
 use tracing::Instrument;
@@ -71,6 +72,7 @@ use workspace_evidence::native_file_classification;
 use workspace_evidence::native_footprint_custody;
 pub(crate) use workspace_evidence::native_workspace_analysis_cwd;
 use workspace_evidence::workspace_evidence_baseline_is_compatible;
+pub(crate) use workspace_evidence::WorkspaceAdmission;
 use workspace_evidence::WorkspaceEvidenceAfterCall;
 pub(crate) use workspace_evidence::WorkspaceEvidenceBaseline;
 pub(crate) use workspace_evidence::WorkspaceEvidenceBaselineSlot;
@@ -171,7 +173,7 @@ type DirectWorkspaceClassifications = Arc<Mutex<Option<(
 
 #[derive(Default)]
 struct ToolCallWorkspaceEvidenceContext {
-    workspace_admission_hint: Option<(crate::tool_history::WorkspaceCallClassification, bool)>,
+    workspace_admission_hint: Option<WorkspaceAdmission>,
     direct_workspace_classifications: Option<DirectWorkspaceClassifications>,
     baseline_slot: Option<WorkspaceEvidenceBaselineSlot>,
     history_gate_slot: Option<Arc<Mutex<Option<WorkspaceGateGuard>>>>,
@@ -366,7 +368,7 @@ impl ToolCallRuntime {
                 drop(session.services.elicitations.reserve_dispatch().await);
                 let admission_tool_name = router.semantic_tool_name(&dispatch_call.tool_name);
                 let reused_admission_hint = workspace_admission_hint.is_some();
-                let (admission, mut read_only) = match workspace_admission_hint {
+                let (admission, mut command_access) = match workspace_admission_hint {
                     Some(classification) => classification,
                     None => classify_workspace_call_at_admission(
                         admission_tool_name.name.to_string(),
@@ -412,7 +414,7 @@ impl ToolCallRuntime {
                 let evidence_call = dispatch_call.clone();
                 let admission_tool_name = router.semantic_tool_name(&dispatch_call.tool_name);
                 if hook_rewrote_input {
-                    let (classification, rewritten_read_only) =
+                    let (classification, rewritten_access) =
                         classify_workspace_call_at_admission(
                             admission_tool_name.name.to_string(),
                             dispatch_call.payload.clone(),
@@ -424,7 +426,7 @@ impl ToolCallRuntime {
                         )))?;
                     // A hook may turn a read into a writer. Never retain
                     // the original payload's admission proof after rewriting.
-                    read_only = rewritten_read_only;
+                    command_access = rewritten_access;
                     workspace_admission_classification = native_file_classification(
                         classification,
                         admission_tool_name.name.as_str(),
@@ -518,27 +520,28 @@ impl ToolCallRuntime {
                 } else {
                     None
                 };
-                let read_only_command = read_only
-                    && router.semantic_capabilities(&evidence_call.tool_name).native_command;
+                // A public name alone cannot opt a custom handler into shared execution.
+                if !router.semantic_capabilities(&evidence_call.tool_name).native_command {
+                    command_access = CommandWorkspaceAccess::Unproven;
+                }
                 let shared_observation = router.permits_shared_workspace_observation(&evidence_call);
                 let mut workspace_admission = workspace_admission_plan(
-                    shared_observation
-                        // Reuse the shell-aware proof already needed for eager
-                        // dispatch. A public name alone cannot opt a custom
-                        // handler into shared execution.
-                        || read_only_command,
+                    shared_observation,
                     &workspace_admission_classification,
                     resource_key,
                     supports_parallel,
                     workspace_capable,
                 );
+                // The shell-aware command analysis is its own proof: a history
+                // read observes no worktree file, yet it can overlap readers.
+                workspace_admission.shared_resource |= command_access.shares_lease();
                 workspace_admission.native_additions = additions;
                 // Passive process observations serialize at the handle's interaction lock.
                 // Share only with readers; a possible completion hook still needs exclusion.
-                // The same shell-aware read-only proof that grants shared
-                // known-root admission also joins the unknown-root read cohort,
-                // so read-only commands outside a repository no longer take the
-                // global exclusive gate one at a time. Writers still exclude them.
+                // The same shell-aware proof that grants shared known-root
+                // admission also joins the unknown-root read cohort, so readers
+                // outside a repository no longer take the global exclusive gate
+                // one at a time. Writers still exclude them.
                 workspace_admission.native_read_cohort = !post_hook_may_run
                     && (passive_poll || (matches!(
                         evidence_call.tool_name.name.as_str(),
@@ -547,10 +550,10 @@ impl ToolCallRuntime {
                     && shared_observation
                     && workspace_admission_classification.source_scope_complete
                     && !workspace_admission_classification.source_dependencies.is_empty())
-                    || read_only_command);
+                    || command_access.shares_lease());
                 // This lock only publishes the command proof. All workspace
                 // baselines still read the revision under the admitted lease.
-                if read_only_command {
+                if command_access == CommandWorkspaceAccess::ReadOnly {
                     // Like the gates: an uncontended acquisition is not
                     // contention, even when Tokio's coop budget defers lock().
                     let immediate = tracker.try_lock();

@@ -23,6 +23,7 @@ use crate::tools::router::ToolCall;
 use crate::tools::router::ToolCallBuildError;
 use crate::tools::router::ToolRouter;
 use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
+use codex_command_analysis::command_mutation::CommandWorkspaceAccess;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::models::MessagePhase;
@@ -304,7 +305,7 @@ pub(crate) async fn handle_output_item_done(
                 || ctx.turn_context.config.cwd.to_path_buf(),
                 codex_utils_absolute_path::AbsolutePathBuf::to_path_buf,
             );
-            let (admission, read_only) =
+            let (admission, command_access) =
                 crate::tool_history::classify_workspace_tool_call_at_admission(
                     call.tool_name.name.to_string(),
                     call.payload.clone(),
@@ -316,7 +317,7 @@ pub(crate) async fn handle_output_item_done(
             output.eager_read_eligible = ctx.tool_runtime.take_eager_read_eligibility_with_proof(
                 &call,
                 &mut next_earlier_tool_calls_eligible,
-                read_only,
+                command_access == CommandWorkspaceAccess::ReadOnly,
             );
             let timing = ctx
                 .tool_runtime
@@ -385,7 +386,7 @@ pub(crate) async fn handle_output_item_done(
                     call,
                     cancellation_token,
                     future_timing,
-                    Some((admission, read_only)),
+                    Some((admission, command_access)),
                     authoring_epoch,
                 ).await
             };

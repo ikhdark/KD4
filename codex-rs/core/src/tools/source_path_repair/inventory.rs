@@ -14,10 +14,12 @@ mod references;
 use analysis::Unrelated;
 use analysis::analyze;
 use filesystem::Inventory;
+use filesystem::Reader;
 use filesystem::eligible;
 use filesystem::guarded_metadata;
 use filesystem::inventory;
 use filesystem::open_ordinary_file;
+use filesystem::ordinary_directory;
 use filesystem::pruned;
 use filesystem::read;
 pub(super) use filesystem::reparse;
@@ -113,10 +115,11 @@ impl Scan {
             );
         }
         let actual = self.inventory_prefix.as_ref().map(|prefix| {
-            inventory(root, prefix, &mut notes).files
+            inventory(root, prefix, &CaseKeys::new(root), &mut notes).files
         });
         let enumerated = !notes.incomplete;
-        let mut remaining = BYTE_LIMIT;
+        let paths: Vec<_> = self.expected.keys().map(String::as_str).collect();
+        let mut reader = Reader::new(root, &paths);
         for (path, expected) in &self.expected {
             // A bounded walk can stop before a guarded endpoint. Verify it
             // directly under the same ordinary-file and byte limits.
@@ -124,7 +127,7 @@ impl Scan {
                 notes.at(path, "expected eligible file missing after patch");
                 continue;
             }
-            if let Some(bytes) = read(root, path, &mut remaining, &mut notes)
+            if let Some(bytes) = reader.read(path, &mut notes)
                 && hash(&bytes) != *expected
             {
                 notes.at(
@@ -244,15 +247,27 @@ impl<'a> CaseKeys<'a> {
         if let Some(cached) = self.cache.borrow().get(parent).copied() {
             return cached;
         }
+        let insensitive = ordinary_directory(self.root, parent) && self.ignores_case(parent);
+        self.cache.borrow_mut().insert(parent.to_owned(), insensitive);
+        insensitive
+    }
+
+    /// Caches the policy of a directory the caller just proved ordinary.
+    fn observe_ordinary(&self, directory: &str) {
+        self.cache
+            .borrow_mut()
+            .entry(directory.to_owned())
+            .or_insert_with(|| self.ignores_case(directory));
+    }
+
+    fn ignores_case(&self, directory: &str) -> bool {
         #[cfg(windows)]
-        let insensitive = guarded_metadata(self.root, parent).is_ok_and(|meta| {
-            meta.is_dir() && !reparse(&meta)
-                && codex_file_system::directory_case_sensitive(&self.root.join(parent))
-                    .ok().flatten() == Some(false)
-        });
+        let insensitive = codex_file_system::directory_case_sensitive(&self.root.join(directory))
+            .ok()
+            .flatten()
+            == Some(false);
         #[cfg(not(windows))]
         let insensitive = false;
-        self.cache.borrow_mut().insert(parent.to_owned(), insensitive);
         insensitive
     }
 
@@ -485,7 +500,7 @@ pub(super) fn scan(
     if !prefix.is_empty() {
         notes.at(&prefix, "Rust name search limited to this Cargo owner; other packages not certified");
     }
-    let census = inventory(root, &prefix, &mut notes);
+    let census = inventory(root, &prefix, &case, &mut notes);
     let census_complete = !notes.incomplete;
     let paths = directory_transitions(&census, transitions, projected, !notes.incomplete, &case);
     let declared_count = transitions.len();
@@ -561,21 +576,28 @@ pub(super) fn scan(
         None
     };
 
-    let mut remaining = BYTE_LIMIT;
     let mut literals = 0;
     let mut edit_bytes = 0;
     let eligible_count = files.len();
-    for path in files.into_iter().take(INVENTORY_LIMIT) {
-        let overlay_text = overlay.get(&path).and_then(|entry| entry.as_deref());
+    let projected_text = |path: &String| overlay.get(path).and_then(|entry| entry.as_deref());
+    let on_disk: Vec<_> = files
+        .iter()
+        .take(INVENTORY_LIMIT)
+        .filter(|path| projected_text(path).is_none())
+        .map(String::as_str)
+        .collect();
+    let mut reader = Reader::new(root, &on_disk);
+    for path in files.iter().take(INVENTORY_LIMIT).cloned() {
+        let overlay_text = projected_text(&path);
         let bytes;
         let value = if let Some(text) = overlay_text {
-            if !notes.within_projection_budget(&path, text, remaining) {
+            if !notes.within_projection_budget(&path, text, reader.remaining) {
                 continue;
             }
-            remaining -= text.len();
+            reader.remaining -= text.len();
             text.as_bytes()
         } else {
-            let Some(input) = read(root, &path, &mut remaining, &mut notes) else {
+            let Some(input) = reader.read(&path, &mut notes) else {
                 continue;
             };
             bytes = input;

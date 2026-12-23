@@ -314,12 +314,13 @@ impl UnifiedExecProcessManager {
 
     pub(in crate::unified_exec) async fn open_session_with_sandbox(
         &self,
-        request: &ExecCommandRequest,
+        request: &mut ExecCommandRequest,
         cwd: PathUri,
         context: &UnifiedExecContext,
         pending_spawns: PendingSpawnRegistration,
     ) -> Result<LaunchedProcess, UnifiedExecError> {
-        let env = build_unified_exec_environment(context);
+        // Use the same environment as preflight and the attempt fingerprint.
+        let env = std::mem::take(&mut request.effective_environment);
         let mut orchestrator = ToolOrchestrator::new();
         let mut runtime = UnifiedExecRuntime::new_with_pending_spawns(self, pending_spawns);
 

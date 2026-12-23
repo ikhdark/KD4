@@ -92,7 +92,7 @@ impl ToolCallRuntime {
         call: ToolCall,
         cancellation_token: CancellationToken,
         timing: Arc<ToolDispatchTiming>,
-        admission_hint: Option<(crate::tool_history::WorkspaceCallClassification, bool)>,
+        admission_hint: Option<WorkspaceAdmission>,
         authoring_epoch: u64,
     ) -> Result<ToolCallCompletion, CodexErr> {
         // Admit the exact registered outer control before resolving its operation.
@@ -164,7 +164,7 @@ impl ToolCallRuntime {
             let _tool_call_timing_guard = tool_call_timing_guard;
             let command_dependencies_at_dispatch =
                 refreshes_native_command_dependencies(semantic_tool_name.name.as_str());
-            let (workspace_call_classification, read_only) = match admission_hint {
+            let (workspace_call_classification, command_access) = match admission_hint {
                 Some(classification) => classification,
                 None => classify_workspace_call_at_admission_with_scope(
                     call.tool_name.name.to_string(),
@@ -262,7 +262,7 @@ impl ToolCallRuntime {
                 cancellation_token,
                 timing,
                 ToolCallWorkspaceEvidenceContext {
-                    workspace_admission_hint: Some((workspace_call_classification.clone(), read_only)),
+                    workspace_admission_hint: Some((workspace_call_classification.clone(), command_access)),
                     direct_workspace_classifications: direct_workspace_classifications.clone(),
                     baseline_slot: workspace_evidence_baseline_slot.clone(),
                     history_gate_slot: history_gate_slot.clone(),

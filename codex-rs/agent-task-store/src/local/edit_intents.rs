@@ -113,18 +113,24 @@ impl LocalAgentTaskStore {
             return Ok(Vec::new());
         }
         // Drive both selection and lazy retirement from attempts that actually
-        // have intents. Unrelated historical attempts are not visited.
+        // have intents. Unrelated historical attempts are not visited, and
+        // assignments of another record version neither compete nor retire.
         let rows = sqlx::query("SELECT i.body_json, a.assignment_id, a.attempt_id, b.agent_path, b.thread_id,
             (a.state = ? AND a.sealed_at IS NULL AND NOT EXISTS (
                 SELECT 1 FROM attempts newer WHERE newer.assignment_id = a.assignment_id
                   AND newer.ordinal > a.ordinal
             )) AS live
             FROM edit_intents i CROSS JOIN attempts a ON a.attempt_id = i.attempt_id
+            CROSS JOIN assignments s ON s.assignment_id = a.assignment_id
             CROSS JOIN assignment_repositories r ON r.assignment_id = a.assignment_id
             LEFT JOIN agent_task_bindings b ON b.assignment_id = a.assignment_id AND b.attempt_id = a.attempt_id
-            WHERE r.workspace_id = ? ORDER BY a.assignment_id, i.ordinal")
+            WHERE r.workspace_id = ?
+              AND CASE WHEN json_valid(s.body_json) THEN json_extract(s.body_json, '$.assignment_record_version') = ? ELSE 0 END
+            ORDER BY a.assignment_id, i.ordinal")
             .bind(encode(&AttemptState::Active)?)
-            .bind(&context.assignment.workspace_id).fetch_all(&mut *tx).await?;
+            .bind(&context.assignment.workspace_id)
+            .bind(ASSIGNMENT_RECORD_VERSION)
+            .fetch_all(&mut *tx).await?;
         let mut stale = HashSet::new();
         let mut seen = HashSet::new();
         let mut contenders = Vec::new();

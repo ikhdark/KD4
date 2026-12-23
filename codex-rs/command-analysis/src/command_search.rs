@@ -54,10 +54,29 @@ pub enum ExitOne {
 /// Only direct, attributed launches. Parse flags before the path separator;
 /// never infer an outcome from a shell command line or diagnostic text alone.
 pub fn exit_one_candidate(argv: &[String], image: &str) -> Option<ExitOne> {
+    let argv = if image.eq_ignore_ascii_case("rustup.exe") {
+        crate::command_preflight::formatter::rustup_child(argv).unwrap_or(argv)
+    } else {
+        argv
+    };
     let name = Path::new(argv.first()?).file_name()?.to_str()?.to_ascii_lowercase();
     let name = name.strip_suffix(".exe").unwrap_or(&name);
-    if !image.eq_ignore_ascii_case(&format!("{name}.exe")) { return None; }
+    // Windows rustup proxies can be symlinks: the created image is rustup.exe
+    // even though argv[0] selects rustfmt or cargo. This only enables formatter
+    // diagnostics; the exact stream checks and failed exit remain authoritative.
+    let formatter_proxy = matches!(name, "rustfmt" | "cargo")
+        && image.eq_ignore_ascii_case("rustup.exe");
+    if !formatter_proxy && !image.eq_ignore_ascii_case(&format!("{name}.exe")) {
+        return None;
+    }
     let mut args = &argv[1..];
+    if name == "cargo"
+        && let [toolchain, rest @ ..] = args
+        && toolchain.starts_with('+')
+        && toolchain.len() > 1
+    {
+        args = rest;
+    }
     if name == "git" {
         // Only skip globals that cannot consume a value or change the exit contract.
         while let [global, rest @ ..] = args
@@ -191,11 +210,38 @@ pub fn rg_search_dependency_paths(argv: &[String], cwd: &Path) -> Option<RgSearc
         unresolved_inputs.push("ambient_ripgrep_configuration");
     }
     let targets = roles.search_roots(argv, cwd);
-    let inputs = roles
+    let mut inputs = roles
         .input_files
         .iter()
         .map(|path| cwd.join(path))
         .collect::<Vec<_>>();
+    // History receives submitted argv, not necessarily the roots launched by
+    // preflight. Keep the literal dependency and cover both source layouts
+    // without parsing declarations again or assuming the child's configuration.
+    if roles.can_resolve_module() {
+        for &index in &roles.path_indices {
+            let Some(path) = module_operand_path(&argv[index]) else { continue };
+            let missing = cwd.join(path);
+            if matches!(missing.try_exists(), Ok(true)) {
+                continue;
+            }
+            let Some(module) = rust_module_path(&missing).or_else(|| {
+                missing.extension().is_none().then_some(missing)
+            }) else { continue };
+            let Some(parent) = module.parent() else { continue };
+            inputs.push(module.with_extension("rs"));
+            inputs.push(module.join("mod.rs"));
+            if parent.file_name().is_some_and(|name| name == "src") {
+                inputs.push(parent.join("lib.rs"));
+                if let Some(package) = parent.parent() {
+                    inputs.push(package.join("Cargo.toml"));
+                }
+            } else {
+                inputs.push(parent.with_extension("rs"));
+                inputs.push(parent.join("mod.rs"));
+            }
+        }
+    }
     // Explicit file operands are searched even when ignored. Directory walks
     // additionally depend on the ignore files that decide their membership.
     let directories = targets
@@ -285,6 +331,59 @@ pub fn rg_record_scope(argv: &[String], configured: bool) -> Option<RgRecordScop
 pub fn rg_search_path_indices(argv: &[String]) -> Option<Vec<usize>> {
     let roles = RgArgumentRoles::parse(argv);
     roles.searches.then_some(roles.path_indices)
+}
+
+fn module_operand_path(operand: &str) -> Option<&Path> {
+    let path = Path::new(operand);
+    (matches!(path.extension().and_then(|s| s.to_str()), None | Some("rs"))
+        && operand.rsplit(['/', '\\']).next() == path.file_name().and_then(|leaf| leaf.to_str())
+        && path.components().any(|c| c.as_os_str() == "src")
+        && !operand.contains([':', '*', '?'])
+        && !path.has_root()
+        && !path.components().any(|c| c == std::path::Component::ParentDir))
+        .then_some(path)
+}
+
+/// A missing conventional module is not a fuzzy filename search. Only replace
+/// one absent root, with its declared local source, never a facade dependency.
+pub(crate) fn rg_module_operand(
+    argv: &[String],
+    cwd: &Path,
+    configured: bool,
+) -> Option<(usize, String)> {
+    let roles = RgArgumentRoles::parse(argv);
+    if !roles.can_resolve_module() || (configured && !roles.no_config) {
+        return None;
+    }
+    let mut repair = None;
+    let mut budget = suggestion_budget(CancellationToken::new());
+    for index in roles.path_indices {
+        let Some(path) = module_operand_path(&argv[index]) else { continue };
+        budget.check().ok()?;
+        let missing = cwd.join(path);
+        match std::fs::symlink_metadata(&missing) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && repair.is_none() => {}
+            Err(_) => return None,
+        }
+        // An absent extensionless directory can only correspond to the flat
+        // file. Ask the same declaration resolver as a missing foo/mod.rs read.
+        let requested = if path.extension().is_none() {
+            missing.join("mod.rs")
+        } else {
+            missing.clone()
+        };
+        let owner = resolve_rust_module(&requested, cwd)?;
+        if owner.reexport.is_some() || !budget.has_capacity() {
+            return None;
+        }
+        let resolved = owner.resolved_path.strip_prefix(cwd).ok()?.to_str()?;
+        if resolved.starts_with('-') {
+            return None;
+        }
+        repair = Some((index, resolved.to_owned()));
+    }
+    repair
 }
 
 /// The `--` that ended a search's options, and the path operands after it.
@@ -448,6 +547,11 @@ struct RgArgumentRoles<'a> {
 }
 
 impl<'a> RgArgumentRoles<'a> {
+    fn can_resolve_module(&self) -> bool {
+        self.searches && !self.files_mode && !self.uses_stdin
+            && !self.unmodeled_output && !self.follows_links
+    }
+
     fn search_roots(&self, argv: &[String], cwd: &Path) -> Vec<PathBuf> {
         if self.path_indices.is_empty() {
             vec![cwd.to_path_buf()]

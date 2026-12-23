@@ -131,8 +131,9 @@ impl UnifiedExecContext {
     }
 }
 
-#[derive(Debug)]
+// Contains the full launch environment; do not derive Debug.
 pub(crate) struct ExecCommandRequest {
+    pub effective_environment: HashMap<String, String>,
     pub validation: Option<crate::validation::CommandValidation>,
     pub command: Vec<String>,
     pub command_for_safety: Vec<String>,

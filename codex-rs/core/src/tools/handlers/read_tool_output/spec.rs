@@ -24,7 +24,7 @@ pub(crate) use output::read_tool_output_output_schema;
 
 pub(crate) const READ_TOOL_OUTPUT_TOOL_NAME: &str = "read_tool_output";
 pub(crate) const READ_TOOL_OUTPUT_MAX_BYTES: usize = 16_384;
-pub(crate) const READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES: usize = 1024 * 1024;
+pub(crate) use codex_protocol::artifact::script_pages::PAGE_BYTES as READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
 pub(crate) const READ_TOOL_OUTPUT_MAX_SELECTORS: usize = 64;
 
 pub(crate) const ITEM_LANGUAGES: &str = "Rust/Python/JavaScript/TypeScript/TSX/PowerShell";

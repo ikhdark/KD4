@@ -245,6 +245,8 @@ impl ToolOutput for ExecCommandToolOutput {
             #[serde(skip_serializing_if = "Option::is_none")]
             stderr: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            terminal_stderr_preview: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             retained_output: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             retained_output_complete: Option<bool>,
@@ -440,6 +442,25 @@ impl ToolOutput for ExecCommandToolOutput {
         };
         let outcome = self.result_outcome();
         let facts = self.command_outcome(outcome);
+        // A final drain may carry no bytes or just the compiler's footer.
+        // Give the failure item the diagnostic without replaying earlier stream
+        // deltas or treating a combined log as stderr.
+        let terminal_stderr_preview = self.process_output.as_ref()
+            .filter(|snapshot| {
+                streams_complete != Some(true)
+                    && encoding.is_none()
+                    && self.exit_code.is_some_and(|exit| exit != 0)
+                    && facts.closed()
+                    && facts.success() == Some(false)
+                    && !facts.failure
+                    && facts.shutdown.is_none()
+                    && snapshot.output_closed
+                    && snapshot.streams_are_exact
+                    && !snapshot.stderr.is_empty()
+            })
+            .and_then(|snapshot| std::str::from_utf8(&snapshot.stderr).ok())
+            .filter(|text| !text.trim().is_empty() && Some(*text) != stderr.as_deref())
+            .map(crate::tools::code_mode::failure_ui::bounded_stderr);
         let result = UnifiedExecCodeModeResult {
             validation_receipt_id: self.validation_receipt_id.clone(),
             criterion_evidence: self.criterion_evidence.clone(),
@@ -491,6 +512,7 @@ impl ToolOutput for ExecCommandToolOutput {
                 .or_else(|| self.exit_code.and_then(windows_abnormal_exit_notice)),
             stdout,
             stderr,
+            terminal_stderr_preview,
             retained_output_complete: retained_output.as_ref().map(|_| true),
             retained_output,
             stream_ranges: self.stream_ranges.clone(),

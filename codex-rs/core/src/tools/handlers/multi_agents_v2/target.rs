@@ -2,6 +2,7 @@ use crate::FunctionCallError;
 use crate::agent::control::AgentReferenceError;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
@@ -11,6 +12,42 @@ pub(super) fn require_agent_path(
     path: Option<codex_protocol::AgentPath>,
 ) -> Result<codex_protocol::AgentPath, FunctionCallError> {
     path.ok_or_else(|| FunctionCallError::RespondToModel("target agent is missing an agent_path".into()))
+}
+
+/// Resolves a message recipient. Assignments name workers as the root does, so
+/// a name with no agent below the calling worker can also mean its peer.
+pub(super) async fn resolve_message_target(
+    session: &Arc<Session>,
+    turn: &Arc<TurnContext>,
+    target: &str,
+) -> Result<ThreadId, FunctionCallError> {
+    let peer = peer_path(session, turn, target);
+    resolve_agent_target(session, turn, peer.as_deref().unwrap_or(target)).await
+}
+
+/// The agent next to the calling worker that `target` names, unless the name
+/// already selects an agent in the worker's own scope. An absolute path means
+/// the same in both scopes and is left to the ordinary resolution.
+fn peer_path(session: &Session, turn: &TurnContext, target: &str) -> Option<AgentPath> {
+    let caller = turn
+        .session_source
+        .get_agent_path()
+        .filter(|path| !path.is_root())?;
+    if is_registered(session, &caller.resolve(target).ok()?) {
+        return None;
+    }
+    let (parent, _) = caller.rsplit_once('/')?;
+    let peer = AgentPath::try_from(parent).ok()?.resolve(target).ok()?;
+    (peer != caller && is_registered(session, &peer)).then_some(peer)
+}
+
+fn is_registered(session: &Session, path: &AgentPath) -> bool {
+    let control = &session.services.agent_control;
+    control
+        .task_coordinator()
+        .binding_for_agent_path(path)
+        .is_some()
+        || control.get_agent_id_for_path(path).is_some()
 }
 
 /// Resolves a single tool-facing agent target to a thread id.
@@ -47,12 +84,7 @@ pub(super) async fn resolve_agent_target(
             .unwrap_or_else(codex_protocol::AgentPath::root)
             .join(target)
             .map_err(FunctionCallError::RespondToModel)?;
-        if control
-            .task_coordinator()
-            .binding_for_agent_path(&path)
-            .is_some()
-            || control.get_agent_id_for_path(&path).is_some()
-        {
+        if is_registered(session, &path) {
             return control
                 .resolve_agent_reference(&turn.session_source, target)
                 .await

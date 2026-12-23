@@ -377,7 +377,7 @@ pub(super) fn pending_reference(id: Option<&str>, bytes: u64, view: RecoveryView
     reference
 }
 
-pub(super) const MAX_INLINE_RUNTIME_RESULT_BYTES: usize = 32 * 1024 * 1024;
+pub(super) use codex_protocol::artifact::script_pages::MAX_INLINE_RUNTIME_RESULT_BYTES;
 
 pub(super) struct FailedDispatchRetention {
     pub(super) work: futures::future::BoxFuture<'static, ()>,

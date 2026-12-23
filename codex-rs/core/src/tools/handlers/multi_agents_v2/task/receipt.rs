@@ -83,7 +83,9 @@ pub(super) async fn handle_submit_agent_receipt(
     };
     // Same order as patch publication: workspace lease, then SQLite writer.
     // Cancellation/timeout withdraws this wait only; no other writer is interrupted.
-    let _handoff_lease = if !task.assignment.write_scope.is_empty() {
+    let _handoff_lease = if !task.assignment.write_scope.is_empty()
+        || (draft.status == AgentStatusClaim::Completed && task.assignment.has_review_candidate())
+    {
         let primary = crate::tools::handlers::wait_for_observed_tool_environment(
             &step_context.environments, &cancellation_token,
         ).await?.ok_or_else(|| FunctionCallError::RequiredOperationBlocked("receipt: local source environment unavailable".into()))?;
@@ -333,27 +335,30 @@ impl ReceiptEvidenceRefArgs {
         self,
         task: &AgentTask,
     ) -> Result<codex_agent_task_store::CriterionEvidenceRef, FunctionCallError> {
+        let attempt_id = &task.current_attempt.attempt_id;
+        let recorded = || {
+            task.validation_calls
+                .iter()
+                .filter(|call| &call.attempt_id == attempt_id)
+        };
+        // Recorded ids carry a prefix that workers drop. The one recorded call
+        // with this ending is the cited call; the store still validates it.
+        let call = recorded()
+            .find(|call| call.call_id == self.call_id)
+            .or_else(|| {
+                let suffix = format!(":{}", self.call_id);
+                let mut calls = recorded().filter(|call| call.call_id.ends_with(&suffix));
+                calls.next().filter(|_| calls.next().is_none())
+            });
         let evidence_epoch = match self.evidence_epoch {
             Some(epoch) => epoch,
             None => {
-                let attempt_id = &task.current_attempt.attempt_id;
-                let Some(call) = task.validation_calls.iter()
-                    .find(|call| call.call_id == self.call_id && &call.attempt_id == attempt_id)
-                else {
-                    // An id that is not a recorded call has no epoch to be missing;
-                    // name the recorded id the model probably meant instead.
-                    let suffix = format!(":{}", self.call_id);
-                    let mut recorded = task.validation_calls.iter().filter(|call| {
-                        &call.attempt_id == attempt_id && call.call_id.ends_with(&suffix)
-                    });
-                    let hint = match (recorded.next(), recorded.next()) {
-                        (Some(call), None) => format!(" Cite its recorded id `{}`.", call.call_id),
-                        _ => " Cite evidence_ref.call_id exactly as returned in the call's criterion_evidence.".to_string(),
-                    };
+                let Some(call) = call else {
+                    // An id that is not a recorded call has no epoch to be missing.
                     return Err(receipt_validation_refusal(
                         "receipt_evidence_reference",
                         format!(
-                            "{} is not a recorded validation or source-inspection call of the bound attempt {attempt_id}.{hint}",
+                            "{} is not a recorded validation or source-inspection call of the bound attempt {attempt_id}. Cite evidence_ref.call_id exactly as returned in the call's criterion_evidence.",
                             self.call_id,
                         ),
                         "Use the exact call ID returned in the successful owned call's criterion_evidence.",
@@ -374,14 +379,16 @@ impl ReceiptEvidenceRefArgs {
         let kind = self
             .kind
             .or_else(|| {
-                task.validation_calls
-                    .iter()
-                    .find(|call| call.call_id == self.call_id)
-                    .and_then(ValidationCall::verified_evidence_kind)
+                call.or_else(|| {
+                    task.validation_calls
+                        .iter()
+                        .find(|call| call.call_id == self.call_id)
+                })
+                .and_then(ValidationCall::verified_evidence_kind)
             })
             .unwrap_or(codex_agent_task_store::CriterionEvidenceKind::ValidationExecution);
         Ok(codex_agent_task_store::CriterionEvidenceRef {
-            call_id: self.call_id,
+            call_id: call.map_or(self.call_id, |call| call.call_id.clone()),
             workspace_id: self
                 .workspace_id
                 .unwrap_or_else(|| task.assignment.workspace_id.clone()),

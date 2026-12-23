@@ -17,16 +17,22 @@ pub use crate::managed_cargo_lane::check_managed_cargo_admission;
 pub use crate::managed_cargo_lane::check_managed_cargo_lane;
 pub use crate::managed_cargo_lane::compilation_sources;
 
+mod cargo_registry;
+pub(crate) mod formatter;
 mod lints;
+mod sqlite;
 
 use lints::preflight_command_issue;
 use lints::preflight_command_issues;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandPreflightIssueCode {
+    CargoRegistryHome,
     DirectArgvPowerShellCmdlet,
     KnownFlagTypo,
     RgLiteralGlobPath,
+    RgRustModulePath,
+    SqliteOrderBy,
     PowerShellSyntax,
 }
 
@@ -133,9 +139,12 @@ impl CommandPreflightIssue {
 impl CommandPreflightIssueCode {
     fn tool_error_kind(self) -> &'static str {
         match self {
+            Self::CargoRegistryHome => "cargo_registry_home",
             Self::DirectArgvPowerShellCmdlet => "direct_argv_powershell_cmdlet",
             Self::KnownFlagTypo => "known_flag_typo",
             Self::RgLiteralGlobPath => "rg_literal_glob_path",
+            Self::RgRustModulePath => "rg_rust_module_path",
+            Self::SqliteOrderBy => "sqlite_order_by",
             Self::PowerShellSyntax => "powershell_syntax",
         }
     }
@@ -207,26 +216,52 @@ pub async fn preflight_invocation_with_equivalent_repair_async(
     invocation: &CommandInvocation,
     command: &[String],
 ) -> Result<CommandPreflightOutcome, CommandPreflightError> {
-    analyze_preflight(invocation, command, /*advise_source_paging*/ false).await
+    analyze_preflight(invocation, command, None, None).await
 }
 
 async fn analyze_preflight(
     invocation: &CommandInvocation,
     command: &[String],
-    advise_source_paging: bool,
+    local_cwd: Option<&Path>,
+    environment: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<CommandPreflightOutcome, CommandPreflightError> {
+    let rg_configured = command.first().is_some_and(|image| is_rg_program(image))
+        && environment.is_none_or(|env| {
+            codex_utils_pty::environment_receipt::prepared_environment_value(
+                env, "RIPGREP_CONFIG_PATH",
+            )
+            .is_some_and(|value| !value.is_empty())
+        });
+    let registry = environment.and_then(|env| cargo_registry::candidate(invocation, command, env));
+    let formatter = environment.and_then(|env| formatter::candidate(invocation, env));
     let invocation = invocation.clone();
     let command = command.to_vec();
+    let cwd = local_cwd.map(Path::to_path_buf);
     crate::run_blocking_command_analysis(move || {
-        preflight_invocation_with_equivalent_repair_detailed(
+        let outcome = preflight_invocation_with_equivalent_repair_detailed(
             &invocation,
             &command,
-            advise_source_paging,
+            cwd.is_some(),
         )
         .map_err(|issue| CommandPreflightError {
             issue: Some(issue.code),
             message: issue.render_for_model(),
-        })
+        })?;
+        if cfg!(windows)
+            && let Some(cwd) = cwd.as_deref()
+            && outcome.invocation == invocation
+            && !outcome.repaired()
+            && let Some(repaired) = (if let Some(registry) = registry {
+                registry.repair(&invocation, cwd)
+            } else if let Some(formatter) = formatter {
+                formatter.select(&invocation, &command, cwd)?
+            } else {
+                repair_local_read(&invocation, &command, cwd, rg_configured)
+            })
+        {
+            return Ok(repaired);
+        }
+        Ok(outcome)
     })
     .await
     .map_err(|error| CommandPreflightError {
@@ -240,8 +275,17 @@ pub async fn preflight_invocation(
     command: &[String],
     local_cwd: Option<&Path>,
 ) -> Result<CommandPreflightOutcome, CommandPreflightError> {
+    preflight_invocation_in_environment(invocation, command, local_cwd, None).await
+}
+
+pub async fn preflight_invocation_in_environment(
+    invocation: &CommandInvocation,
+    command: &[String],
+    local_cwd: Option<&Path>,
+    environment: Option<&std::collections::HashMap<String, String>>,
+) -> Result<CommandPreflightOutcome, CommandPreflightError> {
     let mut outcome =
-        match analyze_preflight(invocation, command, local_cwd.is_some()).await {
+        match analyze_preflight(invocation, command, local_cwd, environment).await {
             Ok(outcome) => outcome,
             Err(mut error) => {
                 // Windows cannot name a literal '*' file. Expand only a bounded,
@@ -297,6 +341,60 @@ pub async fn preflight_invocation(
     Ok(outcome)
 }
 
+/// Only normalize literal operands. The rewritten invocation still goes through
+/// validation, permission checks and executable resolution at the launch owner.
+fn repair_local_read(
+    invocation: &CommandInvocation,
+    command: &[String],
+    cwd: &Path,
+    rg_configured: bool,
+) -> Option<CommandPreflightOutcome> {
+    let CommandInvocation::Argv { program, args } = invocation else {
+        return None;
+    };
+    let (image, operands) = command.split_first()?;
+    if image != program || operands != args {
+        return None;
+    }
+    let (code, index, value, detail) = if matches_ignore_ascii_case(program, &["rg", "rg.exe"]) {
+        let (index, path) = crate::command_search::rg_module_operand(command, cwd, rg_configured)?;
+        let change = format!("{} -> {}", json_string(&command[index]), json_string(&path));
+        (
+            CommandPreflightIssueCode::RgRustModulePath,
+            index - 1,
+            path,
+            change,
+        )
+    } else if matches_ignore_ascii_case(program, &["sqlite3", "sqlite3.exe"]) {
+        let [mode, database, query] = args.as_slice() else {
+            return None;
+        };
+        if mode != "-readonly" || database.is_empty() || database.starts_with('-') {
+            return None;
+        }
+        let (query, change) = sqlite::qualify_order_by(query)?;
+        (CommandPreflightIssueCode::SqliteOrderBy, 2, query, change)
+    } else {
+        return None;
+    };
+    let mut args = args.clone();
+    args[index] = value;
+    let repaired = CommandInvocation::Argv {
+        program: program.clone(),
+        args,
+    };
+    preflight_command_issue(&repaired.to_direct_argv()?).ok()?;
+    Some(CommandPreflightOutcome {
+        validation_invocations: vec![repaired.clone()],
+        invocation: repaired,
+        repair_notice: Some(format!(
+            "Command preflight repaired a read operand ({}): {detail}",
+            code.tool_error_kind()
+        )),
+        advisory: None,
+    })
+}
+
 fn repair_powershell_rg_leaf_glob(
     invocation: &CommandInvocation,
     command: &[String],
@@ -326,6 +424,23 @@ fn repair_powershell_rg_leaf_glob(
         cwd,
     )? else { return None; };
     let argv = repaired.invocation.to_direct_argv()?;
+    let rewritten = powershell_invocation(invocation, &argv)?;
+    Some(CommandPreflightOutcome {
+        validation_invocations: repaired.validation_invocations,
+        repair_notice: Some(read_only_repair_notice(
+            CommandPreflightIssueCode::RgLiteralGlobPath,
+            invocation,
+            &rewritten,
+        )),
+        invocation: rewritten,
+        advisory: None,
+    })
+}
+
+fn powershell_invocation(
+    invocation: &CommandInvocation,
+    argv: &[String],
+) -> Option<CommandInvocation> {
     let script = format!(
         "& {}",
         argv.iter()
@@ -336,20 +451,10 @@ fn repair_powershell_rg_leaf_glob(
             .collect::<Vec<_>>()
             .join(" ")
     );
-    let rewritten = match invocation {
+    Some(match invocation {
         CommandInvocation::Script(_) => CommandInvocation::Script(script),
         CommandInvocation::PowerShellScript(_) => CommandInvocation::PowerShellScript(script),
         CommandInvocation::Argv { .. } => return None,
-    };
-    Some(CommandPreflightOutcome {
-        validation_invocations: repaired.validation_invocations,
-        repair_notice: Some(read_only_repair_notice(
-            CommandPreflightIssueCode::RgLiteralGlobPath,
-            invocation,
-            &rewritten,
-        )),
-        invocation: rewritten,
-        advisory: None,
     })
 }
 

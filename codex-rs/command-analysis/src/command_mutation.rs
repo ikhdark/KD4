@@ -35,6 +35,26 @@ impl From<bool> for CommandMutation {
     }
 }
 
+/// How a command may hold the workspace lease while it runs. Ordered so that a
+/// script takes the access of its least proven command.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum CommandWorkspaceAccess {
+    /// Argv alone proves a reader, so it also escapes mutation tracking.
+    ReadOnly,
+    /// Argv only asks for contents, but Git or ripgrep configuration can start a
+    /// helper that argv cannot rule out. It may overlap other readers; mutation
+    /// tracking keeps treating it as unproven. Never launch approval.
+    Observes,
+    /// No proof: exclusive lease, tracked as a possible writer.
+    Unproven,
+}
+
+impl CommandWorkspaceAccess {
+    pub fn shares_lease(self) -> bool {
+        self != Self::Unproven
+    }
+}
+
 fn unwrap_command_tokens(tokens: &[String]) -> &[String] {
     let Some(first) = tokens.first().map(|token| command_basename(token)) else {
         return tokens;
@@ -136,26 +156,37 @@ fn is_read_only_format_command(command: &[String], tokens: &[String], direct: bo
     }
 }
 
-fn looks_like_mutating_command(command: &[String], direct: bool) -> bool {
+pub fn command_workspace_access(command: &[String]) -> CommandWorkspaceAccess {
+    workspace_access(command, true)
+}
+
+fn workspace_access(command: &[String], direct: bool) -> CommandWorkspaceAccess {
+    let command = crate::command_preflight::formatter::rustup_child(command).unwrap_or(command);
     // Preserve shell syntax and quoted arguments before considering individual
     // executables. A read-only git command must not hide a later write or redirect.
     if let Some((_, script)) = codex_shell_command::bash::extract_bash_command(command) {
-        return codex_shell_command::bash::parse_shell_script_into_commands(script).is_none_or(
+        return codex_shell_command::bash::parse_shell_script_into_commands(script).map_or(
+            CommandWorkspaceAccess::Unproven,
             |commands| {
                 commands
                     .iter()
-                    .any(|argv| looks_like_mutating_command(argv, false))
+                    .map(|argv| workspace_access(argv, false))
+                    .max()
+                    .unwrap_or(CommandWorkspaceAccess::ReadOnly)
             },
         );
     }
     let normalized = normalized_command_tokens(command);
     let unwrapped = unwrap_command_tokens(&normalized);
     if codex_shell_command::is_safe_command::is_known_safe_command(command)
-        || is_read_only_powershell_command(command)
         || is_direct_file_read_command(command, unwrapped)
         || is_read_only_format_command(command, unwrapped, direct)
     {
-        return false;
+        return CommandWorkspaceAccess::ReadOnly;
+    }
+    let powershell = powershell_workspace_access(command);
+    if powershell.shares_lease() {
+        return powershell;
     }
     if command.first().is_some_and(|program| {
         matches!(
@@ -165,12 +196,21 @@ fn looks_like_mutating_command(command: &[String], direct: bool) -> bool {
     }) {
         // The shell-aware readers above did not establish that the full script
         // is read-only. Do not classify it from a flattened argv prefix.
-        return true;
+        return CommandWorkspaceAccess::Unproven;
     }
     // Only a proven reader may escape mutation tracking. Classify specific
     // writers separately in is_known_mutating_argv, not from flattened tokens.
-    git_subcommand(unwrapped)
-        .is_none_or(|subcommand| !git_argv_is_read_only(command, subcommand, true))
+    if git_subcommand(unwrapped)
+        .is_some_and(|subcommand| git_argv_is_read_only(command, subcommand, true))
+    {
+        CommandWorkspaceAccess::ReadOnly
+    } else if codex_shell_command::is_safe_command::plain_rg_status_candidate(command)
+        || git_argv_only_observes(command)
+    {
+        CommandWorkspaceAccess::Observes
+    } else {
+        CommandWorkspaceAccess::Unproven
+    }
 }
 
 fn is_direct_file_read_command(command: &[String], unwrapped: &[String]) -> bool {
@@ -194,20 +234,21 @@ fn is_direct_file_read_command(command: &[String], unwrapped: &[String]) -> bool
         && simple_wrapped_script_argv(command).is_some()
 }
 
-fn is_read_only_powershell_command(command: &[String]) -> bool {
+fn powershell_workspace_access(command: &[String]) -> CommandWorkspaceAccess {
     // The safety check and this consumer share the cached native AST parse.
     // Never reinterpret quoted source with a second shell tokenizer.
     codex_shell_command::powershell::parse_powershell_command_into_plain_commands(command)
-        .is_some_and(|commands| {
-            !commands.is_empty()
-                && commands.iter().all(|argv| {
+        .and_then(|commands| {
+            commands
+                .iter()
+                .map(|argv| {
                     let Some(program) = argv.first().map(|word| word.to_ascii_lowercase()) else {
-                        return false;
+                        return CommandWorkspaceAccess::Unproven;
                     };
                     if matches!(program.as_str(), "get-command" | "gcm") {
-                        return false;
+                        return CommandWorkspaceAccess::Unproven;
                     }
-                    codex_shell_command::is_safe_command::is_safe_powershell_words(argv)
+                    if codex_shell_command::is_safe_command::is_safe_powershell_words(argv)
                 || matches!(program.as_str(),
                     "compare-object" | "convertfrom-json" | "convertto-json"
                     | "format-list" | "fl" | "format-table" | "ft"
@@ -219,9 +260,14 @@ fn is_read_only_powershell_command(command: &[String]) -> bool {
                 // The AST parser admits only pure script blocks and removes
                 // them from semantic argv. Member-invocation forms stay opaque.
                 || (matches!(program.as_str(), "foreach-object" | "%") && argv.len() == 1)
-                || !looks_like_mutating_command(argv, false)
+                    {
+                        return CommandWorkspaceAccess::ReadOnly;
+                    }
+                    workspace_access(argv, false)
                 })
+                .max()
         })
+        .unwrap_or(CommandWorkspaceAccess::Unproven)
 }
 
 pub fn script_is_read_only(script: &str) -> bool {
@@ -239,7 +285,7 @@ pub fn script_is_read_only(script: &str) -> bool {
 }
 
 pub fn command_mutation(command: &[String], cwd: Option<&Path>) -> CommandMutation {
-    if !looks_like_mutating_command(command, true) {
+    if command_workspace_access(command) == CommandWorkspaceAccess::ReadOnly {
         return CommandMutation::ReadOnly;
     }
     let paths = mutating_command_paths(command, cwd);
@@ -288,6 +334,7 @@ fn is_known_mutating_command(command: &[String]) -> bool {
 }
 
 fn is_known_mutating_argv(command: &[String]) -> bool {
+    let command = crate::command_preflight::formatter::rustup_child(command).unwrap_or(command);
     // Structured argv already separates command position from argument data.
     let normalized = command
         .iter()
@@ -485,6 +532,45 @@ fn git_argv_is_read_only(command: &[String], subcommand: &str, allow_cwd_change:
         command.get(1).is_some_and(|arg| arg == subcommand)
             && command.iter().skip(2).all(|arg| !arg.starts_with('-'))
     }
+}
+
+/// Lease sharing only. Configured helpers (textconv, signature verifiers, clean
+/// filters) stay possible, so refuse just what argv itself asks for: a written
+/// file, a named program, or configuration that could supply either.
+fn git_argv_only_observes(command: &[String]) -> bool {
+    let Some((program, args)) = command.split_first() else {
+        return false;
+    };
+    if !program.eq_ignore_ascii_case("git") && !program.eq_ignore_ascii_case("git.exe") {
+        return false;
+    }
+    let mut args = args.iter().map(String::as_str);
+    let subcommand = loop {
+        match args.next() {
+            // Exact argv case: -C changes cwd, whereas -c sets configuration.
+            Some("-C") if args.next().is_some() => {}
+            Some("-P" | "--no-pager" | "--no-optional-locks" | "--literal-pathspecs") => {}
+            Some(arg) => break arg,
+            None => return false,
+        }
+    };
+    // Every revision reader parses diff options, including --output. Keep
+    // checking after `--`: an option value could have consumed the terminator.
+    is_read_only_git_subcommand(subcommand)
+        && !args.any(|arg| {
+            abbreviates_long_option(arg, "output")
+                || (subcommand == "grep"
+                    && (abbreviates_long_option(arg, "open-files-in-pager")
+                        || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('O'))))
+        })
+}
+
+/// Git accepts any unique prefix of a long option.
+fn abbreviates_long_option(arg: &str, option: &str) -> bool {
+    arg.strip_prefix("--").is_some_and(|arg| {
+        let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+        !name.is_empty() && option.starts_with(name)
+    })
 }
 
 fn is_read_only_git_subcommand(subcommand: &str) -> bool {

@@ -396,7 +396,7 @@ async fn handle_message_string_tool(
         ..
     } = invocation;
     let turn = Arc::clone(&step_context.turn);
-    let receiver_thread_id = match resolve_agent_target(&session, &turn, &target).await {
+    let receiver_thread_id = match super::target::resolve_message_target(&session, &turn, &target).await {
         Ok(thread_id) => thread_id,
         Err(error) => {
             return Err(ancestor_refusal(&turn, &serde_json::json!({ "target": target }))

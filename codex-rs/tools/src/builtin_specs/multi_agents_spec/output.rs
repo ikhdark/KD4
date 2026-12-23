@@ -96,6 +96,12 @@ pub(super) fn spawn_agent_output_schema_v2(hide_agent_metadata: bool) -> Value {
         "required": ["path", "recursive"],
         "additionalProperties": false
     });
+    let dependency = json!({
+        "type": "object",
+        "properties": {"write_scope": write_scope, "read_scope": write_scope},
+        "required": ["write_scope", "read_scope"],
+        "additionalProperties": false
+    });
     let mut spawned = json!({
         "type": "object",
         "properties": {
@@ -116,7 +122,7 @@ pub(super) fn spawn_agent_output_schema_v2(hide_agent_metadata: bool) -> Value {
             "effective_capabilities": {"type": "object", "description": "Launch-time backend/model/workspace and inherited restriction snapshot; configuration_revision binds its identity. Advisory only, never a permission grant."},
             "overlap_warnings": {
                 "type": "array",
-                "description": "Advisory intersections between active and requested declared write scopes. Shared reads alone never warn. Warnings do not block admission or grant write authority.",
+                "description": "Advisory write conflicts, read/write dependencies and shared contracts between active and requested writers. Shared reads alone never warn. Warnings do not block admission or grant write authority.",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -125,16 +131,23 @@ pub(super) fn spawn_agent_output_schema_v2(hide_agent_metadata: bool) -> Value {
                         "task_name": {"type": ["string", "null"]},
                         "agent_path": {"type": ["string", "null"]},
                         "thread_id": {"type": ["string", "null"]},
-                        "kind": {"enum": ["write_scope_conflict"]},
+                        "kind": {"enum": ["write_scope_conflict", "read_write_dependency", "contract_overlap"]},
                         "objective_matches": {"type": "boolean"},
                         "deliverable_overlap": {"type": "boolean"},
                         "contract_overlap": {"type": "boolean"},
                         "scope_overlap": {"type": "boolean"},
                         "existing_write_scope": write_scope,
                         "requested_write_scope": write_scope,
+                        "existing_write_requested_read": dependency,
+                        "requested_write_existing_read": dependency,
                         "next_action": {"type": "string"}
                     },
-                    "required": ["assignment_id", "attempt_id", "task_name", "agent_path", "thread_id", "kind", "objective_matches", "deliverable_overlap", "contract_overlap", "scope_overlap", "existing_write_scope", "requested_write_scope", "next_action"],
+                    "required": ["assignment_id", "attempt_id", "task_name", "agent_path", "thread_id", "kind", "objective_matches", "deliverable_overlap", "contract_overlap", "scope_overlap", "next_action"],
+                    "oneOf": [
+                        {"properties": {"kind": {"const": "write_scope_conflict"}}, "required": ["existing_write_scope", "requested_write_scope"]},
+                        {"properties": {"kind": {"const": "read_write_dependency"}}, "anyOf": [{"required": ["existing_write_requested_read"]}, {"required": ["requested_write_existing_read"]}]},
+                        {"properties": {"kind": {"const": "contract_overlap"}}}
+                    ],
                     "additionalProperties": false
                 }
             }

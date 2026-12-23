@@ -101,7 +101,7 @@ fn bounded_receipt_projection_with_proof_limit(
             references.push(json!({"criterion_id": result.criterion_id, (key): reference}));
         }
     }
-    json!({
+    let mut projection = json!({
         "assignment_id": receipt.assignment_id,
         "attempt_id": receipt.attempt_id,
         "status": receipt.status,
@@ -131,7 +131,11 @@ fn bounded_receipt_projection_with_proof_limit(
             "risks": receipt.risks.len(),
             "criterion_evidence": receipt.criterion_results.len(),
         },
-    })
+    });
+    if let Some(checkpoint) = &receipt.review_checkpoint {
+        projection["review_checkpoint"] = json!(checkpoint);
+    }
+    projection
 }
 
 fn retain_exact_string(value: &str, retained: usize, limit: usize) -> bool {

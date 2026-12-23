@@ -580,22 +580,7 @@ fn compact_failed_action_echoes(raw: &Value, printed: &mut serde_json::Map<Strin
 
 /// Count the exact compact encoding without allocating a serialized body.
 fn encoded_json_len(value: &impl serde::Serialize) -> usize {
-    #[derive(Default)]
-    struct Counter(usize);
-
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut counter = Counter::default();
-    serde_json::to_writer(&mut counter, value).map_or(usize::MAX, |()| counter.0)
+    codex_protocol::artifact::script_pages::serialized_len(value).unwrap_or(usize::MAX)
 }
 
 /// A compact plan receipt includes the identities needed for the next update.

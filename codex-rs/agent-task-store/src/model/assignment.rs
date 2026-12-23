@@ -38,26 +38,7 @@ pub enum CapabilityProfile {
     ScopedSourceWrite,
 }
 
-// Only stored assignments and immutable capsules predate operation-specific
-// kinds. New drafts and AssignmentKind itself accept only current wire names.
-fn deserialize_persisted_kind<'de, D>(deserializer: D) -> Result<AssignmentKind, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let name = String::deserialize(deserializer)?;
-    if let Some((_, kind)) = AssignmentKind::LEGACY_ROLES.iter().find(|(old, _)| *old == name) {
-        return Ok(*kind);
-    }
-    AssignmentKind::deserialize(serde::de::value::StringDeserializer::new(name))
-}
-
 impl AssignmentKind {
-    pub(crate) const LEGACY_ROLES: &'static [(&'static str, Self)] = &[
-        ("explorer", Self::ReadOnly),
-        ("worker", Self::ScopedWrite),
-        ("reviewer", Self::Review),
-    ];
-
     pub fn capability_profile(self) -> CapabilityProfile {
         match self {
             Self::ReadOnly => CapabilityProfile::ReadSearch,
@@ -221,8 +202,14 @@ pub struct TaskOverlapWarning {
     pub deliverable_overlap: bool,
     pub contract_overlap: bool,
     pub scope_overlap: bool,
-    pub existing_write_scope: RepoScope,
-    pub requested_write_scope: RepoScope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_write_scope: Option<RepoScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_write_scope: Option<RepoScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_write_requested_read: Option<ReadWriteDependency>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_write_existing_read: Option<ReadWriteDependency>,
     pub next_action: &'static str,
 }
 
@@ -233,6 +220,14 @@ pub enum TaskOverlapKind {
     IndependentVerification,
     RelatedWork,
     WriteScopeConflict,
+    ReadWriteDependency,
+    ContractOverlap,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ReadWriteDependency {
+    pub write_scope: RepoScope,
+    pub read_scope: RepoScope,
 }
 
 #[doc(hidden)]
@@ -362,7 +357,6 @@ pub struct Assignment {
     /// Stable identity of the selected checkout.
     #[serde(default)]
     pub workspace_id: String,
-    #[serde(alias = "role", deserialize_with = "deserialize_persisted_kind")]
     pub assignment_kind: AssignmentKind,
     pub capability_profile: CapabilityProfile,
     pub objective: String,
@@ -451,7 +445,6 @@ pub struct TaskCapsuleV1 {
     pub schema_version: u8,
     pub assignment_id: AssignmentId,
     pub attempt_id: AttemptId,
-    #[serde(alias = "role", deserialize_with = "deserialize_persisted_kind")]
     pub assignment_kind: AssignmentKind,
     pub capability_profile: CapabilityProfile,
     pub requirements: Vec<AcceptanceCriterion>,

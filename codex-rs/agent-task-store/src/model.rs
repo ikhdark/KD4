@@ -284,6 +284,13 @@ pub struct ReceiptDraft {
     pub host_written_paths: Option<Vec<String>>,
 }
 
+/// Host observation at review handoff, not semantic acceptance or a live lease.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ReviewCheckpoint {
+    Matched { sha256: String, entries: usize },
+    Unavailable { reason: String },
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AgentReceipt {
@@ -306,6 +313,8 @@ pub struct AgentReceipt {
     pub dispatch_manifest_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_source_manifest: Option<crate::SourceManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_checkpoint: Option<ReviewCheckpoint>,
     pub sealed_at: DateTime<Utc>,
 }
 

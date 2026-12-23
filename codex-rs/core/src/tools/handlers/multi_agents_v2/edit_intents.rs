@@ -6,6 +6,7 @@ use codex_tools::JsonToolOutput;
 use codex_tools::{JsonSchema, ToolSpec};
 
 const TOOL: &str = "declare_edit_intents";
+const REFUSAL_KIND: &str = "edit_intent_validation";
 
 pub(crate) struct Handler;
 
@@ -22,7 +23,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
         let intent = schema::object_schema(
             [
                 ("path", JsonSchema::string(Some("Repository-relative declared edit path, not authority to edit.".into()))),
-                ("base_revision", JsonSchema::string(Some("Omit for the active attempt's dispatch file hash. Supply an exact source hash or immutable revision for another base or a file without a dispatch hash.".into()))),
+                ("base_revision", JsonSchema::string(Some("Omit for the active attempt's dispatch state, including a file that did not exist yet. Supply an exact source hash or immutable revision for another base or a path outside the dispatch scopes.".into()))),
                 ("region", region),
             ],
             &["path"],
@@ -31,7 +32,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
             TOOL,
             "Replace advisory edit intentions for an active assignment/attempt. \
              Declare exact paths and optional inclusive line regions (omit for whole file) before editing. \
-             Omitted bases use that attempt’s dispatch hashes; explicit revisions are declarations, not verified. \
+             Omitted bases use that attempt’s dispatch state; explicit revisions are declarations, not verified. \
              use intents:[] to retire them. \
              Overlapping active declarations identify competing assignments and notify reachable peers. \
              Different bases have incomparable regions and warn conservatively. \
@@ -40,11 +41,11 @@ impl ToolExecutor<ToolInvocation> for Handler {
              revalidate actual edit guards before publication.",
             schema::object_schema(
                 [
-                    ("assignment_id", JsonSchema::string(None)),
-                    ("expected_attempt_id", JsonSchema::string(None)),
+                    ("assignment_id", JsonSchema::string(Some("A worker omits it for its own assignment; the root must name it.".into()))),
+                    ("expected_attempt_id", JsonSchema::string(Some("A worker omits it for its own attempt; the root must name it.".into()))),
                     ("intents", JsonSchema { max_items: Some(128), ..JsonSchema::array(intent, None) }),
                 ],
-                &["assignment_id", "expected_attempt_id", "intents"],
+                &["intents"],
             ),
         )
     }
@@ -53,11 +54,11 @@ impl ToolExecutor<ToolInvocation> for Handler {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Args {
-                assignment_id: AssignmentId,
-                expected_attempt_id: AttemptId,
+                assignment_id: Option<AssignmentId>,
+                expected_attempt_id: Option<AttemptId>,
                 intents: Vec<EditIntentRequest>,
             }
-            let args: Args = parse_arguments(&function_arguments(invocation.payload.clone())?)?;
+            let mut args: Args = parse_arguments(&function_arguments(invocation.payload.clone())?)?;
             let control = &invocation.session.services.agent_control;
             let coordinator = control.task_coordinator();
             let actor = if invocation
@@ -77,22 +78,30 @@ impl ToolExecutor<ToolInvocation> for Handler {
                             "edit intents require the caller's active task binding".into(),
                         )
                     })?;
+                // The store still refuses ids that are not the caller's own.
+                args.assignment_id.get_or_insert(binding.assignment_id);
+                args.expected_attempt_id.get_or_insert(binding.attempt_id);
                 TaskActor::Attempt(binding.attempt_id)
             } else {
                 TaskActor::RootSession(invocation.session.thread_id.to_string())
+            };
+            let (Some(assignment_id), Some(attempt_id)) =
+                (args.assignment_id, args.expected_attempt_id)
+            else {
+                return Err(pre_effect_refusal(
+                    REFUSAL_KIND,
+                    format!(
+                        "{TOOL}: the root must name the assignment_id and expected_attempt_id it declares for"
+                    ),
+                ));
             };
             let store = coordinator.store().ok_or_else(|| {
                 FunctionCallError::RespondToModel("task store unavailable".into())
             })?;
             let warnings = store
-                .declare_edit_intent_requests(
-                    actor,
-                    args.assignment_id,
-                    args.expected_attempt_id,
-                    args.intents,
-                )
+                .declare_edit_intent_requests(actor, assignment_id, attempt_id, args.intents)
                 .await
-                .map_err(|error| task::assignment_refusal(TOOL, "edit_intent_validation", error))?;
+                .map_err(|error| task::assignment_refusal(TOOL, REFUSAL_KIND, error))?;
             let author = invocation
                 .step_context
                 .turn
@@ -107,7 +116,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
             // A root may declare on a worker's behalf. That worker does not see
             // this call's returned warning, so notify it as well as competitors.
             if !warnings.is_empty() {
-                match coordinator.get_agent_task_binding(args.assignment_id).await {
+                match coordinator.get_agent_task_binding(assignment_id).await {
                     Ok(Some(binding)) => {
                         if let Some(thread) = binding.thread_id
                             && thread != invocation.session.thread_id.to_string()
@@ -117,7 +126,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
                     }
                     Ok(None) => {},
                     Err(error) => notifications.push(serde_json::json!({
-                        "assignment_id":args.assignment_id, "queued":false, "error":error.to_string()})),
+                        "assignment_id":assignment_id, "queued":false, "error":error.to_string()})),
                 }
             }
             let advisory_text = std::sync::OnceLock::new();
@@ -132,7 +141,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
                     let text = advisory_text.get_or_init(|| {
                         let warnings = serde_json::to_string(&warnings).map_err(|e| e.to_string())?;
                         Ok::<_, String>(format!("Advisory edit-intent overlap with assignment {}, attempt {}: {}. {}; reconcile current bytes before publishing.",
-                            args.assignment_id, args.expected_attempt_id, warnings, codex_agent_task_store::EditIntentWarning::AUTHORITY_NOTICE))
+                            assignment_id, attempt_id, warnings, codex_agent_task_store::EditIntentWarning::AUTHORITY_NOTICE))
                     }).clone()?;
                     let mut communication = communication_from_plaintext_message(author.clone(), recipient, text);
                     communication.trigger_turn = false;
@@ -143,7 +152,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
             }
             Ok(boxed_tool_output(JsonToolOutput::new(
                 serde_json::json!({"advisory_only":true,
-                "assignment_id":args.assignment_id, "attempt_id":args.expected_attempt_id,
+                "assignment_id":assignment_id, "attempt_id":attempt_id,
                 "overlap_warnings":warnings, "notifications":notifications}),
             )))
         })

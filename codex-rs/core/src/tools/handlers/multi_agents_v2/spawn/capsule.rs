@@ -38,10 +38,11 @@ pub(super) async fn construct_and_attach_task_capsule(
         .collect::<Vec<_>>();
     let normalized_handles = normalize_relevant_handles(repo_root, &scopes, handles).await?;
 
-    // Writable assignments need an immutable host baseline for write
-    // authorization and later reconciliation. For read-only assignments,
-    // capture is diagnostic and limited to the declared handles.
-    let manifest_scopes = if assignment.write_scope.is_empty() {
+    // Review the proposed integrated sources, not just optional navigation hints.
+    // Ordinary investigation keeps its handle-only diagnostic footprint.
+    let manifest_scopes = if assignment.independent_review {
+        store.review_candidate_scopes(assignment).await?
+    } else if assignment.write_scope.is_empty() {
         normalized_handles.iter().map(|handle| RepoScope { path: match handle {
             TaskCapsuleHandle::File { path, .. } | TaskCapsuleHandle::Symbol { path, .. } => path.clone(),
         }, recursive: false }).collect::<Vec<_>>()
@@ -52,6 +53,10 @@ pub(super) async fn construct_and_attach_task_capsule(
         .await;
     let (source_manifest, source_manifest_error) = match capture {
         Ok(Ok(manifest)) => (Some(manifest), None),
+        Ok(Err(StoreError::InvalidScope(reason))) if assignment.independent_review => (
+            None,
+            Some(format!("review candidate unavailable: {reason}")),
+        ),
         Ok(Err(StoreError::Io(error))) if assignment.write_scope.is_empty() => (
             None,
             Some(format!("diagnostic source manifest unavailable: {}", error.kind())),
@@ -110,10 +115,8 @@ pub(super) async fn construct_and_attach_task_capsule(
     Ok(canonical_payload)
 }
 
-/// Source identities are diagnostic. When they alone push the capsule past the
-/// model budget, the worker receives the manifest hash, scopes and entry count;
-/// the saved canonical capsule keeps every entry. A recursive write scope was
-/// refused at spawn for its file count in the audited sessions.
+/// Keep the canonical capsule complete. Large recursive write scopes need
+/// entry compaction; review manifests can also repeat the entire read scope.
 pub(super) fn model_capsule_payload(payload: String) -> String {
     if ModelContextBudget::default().try_take(&TaskCapsuleFragment::new(payload.clone()).render()) {
         return payload;
@@ -125,11 +128,22 @@ pub(super) fn model_capsule_payload(payload: String) -> String {
         return payload;
     };
     let omitted = manifest.get("entries").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
-    if omitted == 0 {
-        return payload;
+    if omitted != 0 {
+        manifest.insert("entries".to_string(), serde_json::Value::Array(Vec::new()));
+        manifest.insert("entries_omitted".to_string(), omitted.into());
     }
-    manifest.insert("entries".to_string(), serde_json::Value::Array(Vec::new()));
-    manifest.insert("entries_omitted".to_string(), omitted.into());
+    // Never drop contract scopes, dependency pins or the manifest digest.
+    if value["write_scope"].as_array().is_some_and(Vec::is_empty) {
+        let projected = value.to_string();
+        if ModelContextBudget::default().try_take(&TaskCapsuleFragment::new(projected.clone()).render()) {
+            return projected;
+        }
+        if let Some(scopes) = value["source_manifest"]["scopes"].as_array() {
+            let count = scopes.len();
+            value["source_manifest"]["scopes"] = serde_json::Value::Array(Vec::new());
+            value["source_manifest"]["scopes_omitted"] = count.into();
+        }
+    }
     value.to_string()
 }
 
@@ -265,20 +279,18 @@ async fn normalize_relevant_handles(
 
 // Select from the admitted contract, never the task name or objective text.
 // Independent review can also cover root-owned work without a sealed target.
-fn typed_assignment_guidance(assignment: &Assignment) -> &'static str {
+fn append_assignment_guidance(instructions: &mut String, assignment: &Assignment) {
+    instructions.push_str(guidance::ASSIGNMENT_PRIORITIES);
     match assignment.assignment_kind {
-        AssignmentKind::ReadOnly if !assignment.independent_review => {
-            guidance::INVESTIGATOR
-        }
-        AssignmentKind::ScopedWrite => {
-            guidance::IMPLEMENTER
-        }
+        AssignmentKind::ScopedWrite => instructions.push_str(guidance::IMPLEMENTER),
         AssignmentKind::ReadOnly | AssignmentKind::Review => {
-            guidance::REVIEWER
+            instructions.push_str(guidance::REVIEWER);
+            if assignment.independent_review || assignment.assignment_kind == AssignmentKind::Review {
+                instructions.push_str(guidance::INDEPENDENT_REVIEW);
+            }
         }
     }
 }
-
 // Keep receipt instructions in child configuration, not the canonical capsule.
 // Select access guidance and its matching receipt example together.
 pub(super) fn append_worker_instructions(
@@ -290,7 +302,7 @@ pub(super) fn append_worker_instructions(
         instructions.push_str("\n\n");
     }
     instructions.push_str(guidance::TYPED_RECEIPT_LIFECYCLE);
-    instructions.push_str(typed_assignment_guidance(assignment));
+    append_assignment_guidance(instructions, assignment);
     let declared_changes = if assignment.write_scope.is_empty() {
         instructions.push_str(guidance::TYPED_READ_ONLY);
         serde_json::json!([])

@@ -206,7 +206,7 @@ fn decoded_text(
     source: Option<DecodedSource>,
     original_bytes: Option<Vec<u8>>,
 ) -> DecodedFile {
-    if let Some(mut classification) = control_classification(text.as_bytes()) {
+    if let Some(mut classification) = text_classification(&text) {
         classification.encoding = Some(source.as_ref().map_or("utf-8", |source| source.encoding));
         let original_bytes = original_bytes.unwrap_or_else(|| text.into_bytes());
         let snapshot = (source.is_none() || original_bytes.len() <= SMALL_BINARY_SNAPSHOT_BYTES)
@@ -217,14 +217,33 @@ fn decoded_text(
     }
 }
 
+/// Decoded text can hold a few control characters: bundled JavaScript keeps
+/// them in string and regex literals. As in Git, only a NUL or more than one
+/// control byte per 128 bytes suggests binary content.
+fn text_classification(text: &str) -> Option<Classification> {
+    let controls = text.bytes().filter(|&byte| is_control(byte)).count();
+    (controls > text.len() / 128 || text.contains('\0')).then(likely_binary)
+}
+
+/// Bytes that do not decode have no text to weigh a control byte against.
 fn control_classification(bytes: &[u8]) -> Option<Classification> {
-    bytes.iter().any(|byte| matches!(byte, 0..=8 | 11 | 14..=31 | 127))
-        .then(|| Classification {
-            kind: ClassificationKind::LikelyBinary,
-            confidence: ClassificationConfidence::Medium,
-            reason: "non-display control bytes; binary content is likely, not proven".into(),
-            encoding: None,
-        })
+    bytes
+        .iter()
+        .any(|&byte| is_control(byte))
+        .then(likely_binary)
+}
+
+fn is_control(byte: u8) -> bool {
+    matches!(byte, 0..=8 | 11 | 14..=31 | 127)
+}
+
+fn likely_binary() -> Classification {
+    Classification {
+        kind: ClassificationKind::LikelyBinary,
+        confidence: ClassificationConfidence::Medium,
+        reason: "non-display control bytes; binary content is likely, not proven".into(),
+        encoding: None,
+    }
 }
 
 fn unknown_page_encoding() -> Classification {
@@ -249,20 +268,21 @@ pub fn display_page(bytes: &[u8], at_file_start: bool, budget_cutoff: bool) -> D
             Some(encoding),
         ));
     }
-    if let Some(classification) = control_classification(bytes) {
-        return DisplayPage::Unsupported(classification);
-    }
 
-    match std::str::from_utf8(bytes) {
-        Ok(text) => DisplayPage::Text(text),
+    let text = match std::str::from_utf8(bytes) {
         Err(error) if budget_cutoff && error.error_len().is_none() && error.valid_up_to() > 0 => {
             // Only the exceptional boundary case uses a second validation;
             // the ordinary text route borrows the first validation's result.
             std::str::from_utf8(&bytes[..error.valid_up_to()])
-                .map_or_else(|_| DisplayPage::Unsupported(unknown_page_encoding()), DisplayPage::Text)
         }
-        Err(_) => DisplayPage::Unsupported(unknown_page_encoding()),
-    }
+        validated => validated,
+    };
+    let Ok(text) = text else {
+        return DisplayPage::Unsupported(
+            control_classification(bytes).unwrap_or_else(unknown_page_encoding),
+        );
+    };
+    text_classification(text).map_or(DisplayPage::Text(text), DisplayPage::Unsupported)
 }
 
 pub fn classify_page(bytes: &[u8], at_file_start: bool) -> Option<Classification> {

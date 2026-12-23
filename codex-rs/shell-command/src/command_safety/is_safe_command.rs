@@ -271,8 +271,9 @@ fn safe_ripgrep_args(args: &[String]) -> bool {
     guard == "--no-config" && ripgrep_options_without_transforms(args)
 }
 
-/// Exit-status attribution only, never launch admission. The caller must
-/// independently rule out configuration in the effective child environment.
+/// Exit-status attribution and workspace lease sharing only, never launch
+/// admission. Attribution must independently rule out configuration in the
+/// effective child environment.
 pub fn plain_rg_status_candidate(argv: &[String]) -> bool {
     argv.split_first().is_some_and(|(program, args)| {
         is_bare_executable(program)

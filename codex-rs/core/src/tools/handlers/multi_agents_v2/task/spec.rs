@@ -159,7 +159,7 @@ pub(super) fn submit_agent_receipt_spec() -> ToolSpec {
                 (
                     "next_action",
                     JsonSchema::string(Some(
-                        "Include only when the root agent needs a concrete follow-up action."
+                        "List all concrete follow-ups for root in this string, distinguishing independent steps from dependencies. Omit when none."
                             .to_string(),
                     )).allow_null(),
                 ),

@@ -17,6 +17,7 @@ pub(super) fn evaluate_main_module(
     let module = v8::script_compiler::compile_module(&tc, &mut source).ok_or_else(|| {
         // A compile error has no stack frame (audit 2026-10-28 #5); name where
         // the parser stopped, as a runtime frame would.
+        let offset = tc.message().and_then(|message| usize::try_from(message.get_start_position()).ok());
         let location = tc.message().and_then(|message| {
             let line = message.get_line_number(&tc)?;
             Some(compile_error_location(line, message.get_start_column(), source_text))
@@ -30,6 +31,12 @@ pub(super) fn evaluate_main_module(
         if let Some(hint) = hint {
             text.push('\n');
             text.push_str(hint);
+        } else if let Some(offset) = offset
+            && let Some(closing) = missing_closer(&mut tc, source_text, offset, &text)
+        {
+            text.push_str(&format!(
+                "\nInserting `{closing}` immediately before the caret parses as a module. Check the grouping; no corrected code was run."
+            ));
         }
         text
     })?;
@@ -61,6 +68,49 @@ pub(super) fn evaluate_main_module(
     }
 
     Ok(None)
+}
+
+/// Verify a local diagnostic with the same parser, not a bracket counter
+/// (strings, regex literals and template expressions have different rules).
+/// Never instantiate a candidate or silently choose between valid edits.
+fn missing_closer(
+    scope: &mut v8::PinScope<'_, '_>,
+    source: &str,
+    offset: usize,
+    error: &str,
+) -> Option<char> {
+    let token = match error.lines().next()? {
+        "SyntaxError: Unexpected token ')'" => ')',
+        "SyntaxError: Unexpected token ']'" => ']',
+        "SyntaxError: Unexpected token '}'" => '}',
+        _ => return None,
+    };
+    if source.len() > 128 * 1024 {
+        return None;
+    }
+    let mut units = source.encode_utf16().collect::<Vec<_>>();
+    if units.get(offset).copied()? != token as u16 {
+        return None;
+    }
+    units.insert(offset, 0);
+    let mut found = None;
+    for closing in [')', ']', '}'] {
+        if closing == token {
+            continue;
+        }
+        units[offset] = closing as u16;
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let mut tc = tc.init();
+        let candidate = v8::String::new_from_two_byte(&tc, &units, v8::NewStringType::Normal)?;
+        let origin = script_origin(&mut tc, "exec_main.mjs").ok()?;
+        let mut candidate = v8::script_compiler::Source::new(candidate, Some(&origin));
+        if v8::script_compiler::compile_module(&tc, &mut candidate).is_some()
+            && found.replace(closing).is_some()
+        {
+            return None;
+        }
+    }
+    found
 }
 
 fn compile_error_hint(message: &str) -> Option<&'static str> {

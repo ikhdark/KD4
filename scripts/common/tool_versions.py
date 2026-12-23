@@ -6,7 +6,7 @@ import json
 from functools import cache
 from pathlib import Path
 
-RUSTFMT_TOOLCHAIN = "nightly-2025-09-18"
+RUSTFMT_TOOLCHAIN = "nightly-2026-09-12"
 @cache
 def cargo_lane_patterns() -> dict[str, object]:
     pattern_path = (

@@ -63,7 +63,7 @@ impl ExecContext {
 
 // Preserve the full receipt, but don't let a warning preamble consume
 // the failure item's entire display budget.
-fn bounded_stderr(stderr: &str) -> String {
+pub(in crate::tools) fn bounded_stderr(stderr: &str) -> String {
     let mut preview = bounded_failed_cell_error(stderr);
     if preview.len() < stderr.len() {
         let mut offset = 0;
@@ -92,6 +92,7 @@ pub(super) fn nested_diagnostic(result: &Value) -> String {
         &result["error"],
         &result["failure_cause"],
         &result["message"],
+        &result["terminal_stderr_preview"],
         &result["stderr"],
         &result["text"],
         result,
@@ -141,12 +142,37 @@ pub(super) fn nested_diagnostic(result: &Value) -> String {
         } else {
             bounded_failed_cell_error(reason)
         });
+        if (result["stderr"].as_str() == Some(reason) || result["terminal_stderr_preview"].as_str() == Some(reason))
+            && reason.lines().any(|line| {
+                line.starts_with("rg: ") && line.contains("(os error 123)")
+                    && line.split_once(": ").and_then(|(_, rest)| rest.split_once(": "))
+                        .is_some_and(|(path, _)| path.contains(['*', '?']))
+            })
+        {
+            parts.push(
+                "rg received a literal wildcard path. Resolve matching files or directories in the search's working directory and pass those roots explicitly. Keep existing filters and results from other stages.".into()
+            );
+        }
     } else if result["exit_code"].as_i64().is_some_and(|code| code != 0)
         && result["streams_complete"] == true
         && result["stderr"] == ""
         && let Some(bytes) = result["produced_stdout_bytes"].as_u64()
     {
         parts.push(format!("No stderr diagnostic; {bytes} bytes on stdout"));
+        if bytes == 0 && result["exit_code"] == 1
+            && result["environment_receipt"]["roots"].as_array().is_some_and(|roots| {
+                matches!(roots.as_slice(), [root] if root["environment"]["shell"].is_object())
+            })
+        {
+            parts.push(
+                "This is a shell exit, not an attributed search result. Run searches separately to distinguish no matches from a failed pipeline.".into()
+            );
+        }
+    } else if result["exit_code"].as_i64().is_some_and(|code| code != 0)
+        && result["output_reference"]["capture_complete"] == true
+        && result["output_reference"]["retained_bytes"].as_u64().is_some_and(|n| n > 0)
+    {
+        parts.push("No diagnostic in this observation; see the retained command log".into());
     } else if result["read_mode"] == ReadMode::UnsupportedText.as_str()
         && let Some(reason) = result["classification"]["reason"].as_str().filter(|s| !s.trim().is_empty())
     {

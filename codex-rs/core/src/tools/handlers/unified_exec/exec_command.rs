@@ -14,7 +14,7 @@ use crate::tools::handlers::apply_granted_turn_permissions_uri;
 use crate::tools::handlers::before_launch;
 use crate::tools::handlers::command_argument_refusal;
 use crate::tools::handlers::command_not_started;
-use codex_command_analysis::command_preflight::preflight_invocation;
+use codex_command_analysis::command_preflight::preflight_invocation_in_environment;
 use codex_command_analysis::command_search::rg_search_no_match_eligible;
 use codex_command_analysis::command_shape::CommandInvocation;
 use crate::tools::handlers::normalize_and_validate_additional_permissions_uri;
@@ -58,7 +58,7 @@ mod diagnostics;
 use diagnostics::exec_command_error_output;
 pub(super) use super::search_diagnostics::attach_hidden_rg_directory_advisory;
 pub(super) use super::search_diagnostics::attach_missing_rg_path_advisory;
-pub(super) use diagnostics::attach_powershell_failure_advisory;
+use diagnostics::attach_command_failure_advisory;
 pub(super) use diagnostics::finalize_sandbox_denial_artifact;
 
 #[derive(serde::Serialize)]
@@ -311,10 +311,12 @@ impl ExecCommandHandler {
         if let Some(reason) = policy_classification.full_dot_five_refusal() {
             return Ok(Box::new(crate::validation_task::policy_refusal(&turn, reason)));
         }
-        let preflight = preflight_invocation(
+        let effective_environment = manager.effective_environment(&context);
+        let preflight = preflight_invocation_in_environment(
             original_invocation,
             &original_resolved_command.safety_command,
             policy_cwd,
+            Some(&effective_environment),
         )
         .await
         // Returned before process reservation or spawn below.
@@ -400,7 +402,6 @@ impl ExecCommandHandler {
         let command = resolved_command.command;
         let safety_command = resolved_command.safety_command;
         let use_login_shell = resolved_command.use_login_shell;
-        let is_powershell_script = command_invocation.is_powershell_script();
         let command_for_display = hook_command.clone();
 
         let (yield_time_ms, nested_search_window) =
@@ -492,7 +493,6 @@ impl ExecCommandHandler {
             command_permissions.network_sandbox_policy(),
         );
         let input_context = format!("prefix={prefix_rule:?}");
-        let effective_environment = manager.effective_environment(&context);
         let environment_hash = validation_environment_hash(&effective_environment);
         if let Some(validation) = validation.as_mut() {
             validation.execution_context = Some(crate::validation::ValidationExecutionContext {
@@ -631,6 +631,7 @@ impl ExecCommandHandler {
         let exec_result = manager
             .exec_command(
                 ExecCommandRequest {
+                    effective_environment,
                     validation: validation.clone(),
                     command,
                     command_for_safety: safety_command,
@@ -681,7 +682,7 @@ impl ExecCommandHandler {
                 // here can strand bytes the manager has already acknowledged.
                 apply_presentation(&mut output, repair_notice);
                 output.raw_output_artifact.get_or_insert(raw_output_artifact);
-                attach_powershell_failure_advisory(&mut output, shell_wrapper_is_owned, is_powershell_script);
+                attach_command_failure_advisory(&mut output, &command_invocation);
                 let _ = super::bounded_failure_read(
                     Some(bound),
                     attach_missing_rg_path_advisory(&mut output, native_cwd.as_path(), &turn),
@@ -762,7 +763,7 @@ impl ExecCommandHandler {
                 } else if let Some(exit_code) = response.exit_code {
                     finish_tracked(exit_code).await;
                 }
-                attach_powershell_failure_advisory(&mut response, shell_wrapper_is_owned, is_powershell_script);
+                attach_command_failure_advisory(&mut response, &command_invocation);
                 attach_missing_rg_path_advisory(&mut response, native_cwd.as_path(), &turn)
                     .await;
                 attach_hidden_rg_directory_advisory(
@@ -842,7 +843,7 @@ impl ExecCommandHandler {
                     criterion_evidence: None,
                     pending_deferred_completions: Vec::new(),
                 };
-                attach_powershell_failure_advisory(&mut response, shell_wrapper_is_owned, is_powershell_script);
+                attach_command_failure_advisory(&mut response, &command_invocation);
                 response
                     .prepare_recovery_artifact(
                         turn.config.codex_home.as_path(),

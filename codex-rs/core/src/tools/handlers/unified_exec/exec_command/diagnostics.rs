@@ -1,6 +1,7 @@
 use crate::FunctionCallError;
 use crate::tools::command_output_artifact::replace_raw_output_artifact;
 use crate::tools::context::ExecCommandToolOutput;
+use codex_command_analysis::command_shape::CommandInvocation;
 use codex_command_analysis::command_shape::powershell_script_failure_advisory;
 use crate::unified_exec::UnifiedExecError;
 
@@ -8,23 +9,58 @@ pub(super) fn analysis_failure(stage: &str, error: impl std::fmt::Display) -> Fu
     super::command_not_started(format!("command {stage} worker failed: {error}"))
 }
 
-pub(in super::super) fn attach_powershell_failure_advisory(
+pub(super) fn attach_command_failure_advisory(
     response: &mut ExecCommandToolOutput,
-    shell_wrapper_is_owned: bool,
-    is_powershell_script: bool,
+    invocation: &CommandInvocation,
 ) {
     if response.process_id.is_some() {
         return;
     }
 
-    let advisory = {
-        let output = String::from_utf8_lossy(&response.raw_output);
-        powershell_script_failure_advisory(
-            shell_wrapper_is_owned,
-            response.exit_code,
-            is_powershell_script,
-            output.as_ref(),
-        )
+    let advisory = match invocation {
+        CommandInvocation::Argv { program, args } => match response.exit_code {
+            Some(1) if std::path::Path::new(program)
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("rustc")) =>
+            {
+                let output = String::from_utf8_lossy(&response.raw_output);
+                if output.lines().any(|line| line.starts_with("error[E0514]:")) {
+                    Some(
+                        "Rust compiler mismatch: compare rustc -Vv in the Cargo workspace and the launch directory. Use the same installed toolchain as the producer (rustc +<toolchain>); do not clean shared artifacts.",
+                    )
+                } else if output.lines().any(|line| line.starts_with("error[E0463]:"))
+                    && args.iter().any(|arg| arg.starts_with("--extern") || arg.starts_with('@'))
+                {
+                    Some(
+                        "Check --extern and any @response file against the same Cargo build. Use matching crate artifacts and include transitive dependency directories (-Ldependency), including proc-macro DLLs. A top-level rlib alone may not resolve.",
+                    )
+                } else {
+                    None
+                }
+            }
+            Some(128) if args.iter().any(|arg| arg.starts_with("-L")) => {
+                let argv = invocation.to_direct_argv().unwrap_or_default();
+                let log = codex_shell_command::is_dangerous_command::find_git_subcommand(
+                    &argv, &["log"],
+                );
+                let output = String::from_utf8_lossy(&response.raw_output);
+                (log.is_some() && output.lines().any(|line| {
+                    line.starts_with("fatal: file ") && line.contains(" has only ")
+                })).then_some(
+                    "git log -L uses line numbers at the starting commit (default HEAD), not the working tree. In the same checkout, map the requested range with git diff --no-ext-diff --no-textconv -U0 <commit> -- <path>. Use the old hunk coordinates for replacements; added lines have no prior history. Do not clamp to EOF.",
+                )
+            }
+            _ => None,
+        },
+        CommandInvocation::Script(_) | CommandInvocation::PowerShellScript(_) => {
+            powershell_script_failure_advisory(
+                true,
+                response.exit_code,
+                invocation.is_powershell_script(),
+                &String::from_utf8_lossy(&response.raw_output),
+            )
+        }
     };
     if let Some(advisory) = advisory {
         super::super::append_notice(&mut response.repair_notice, "\n\n", advisory);

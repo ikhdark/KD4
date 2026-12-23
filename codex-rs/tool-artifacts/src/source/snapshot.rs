@@ -4,6 +4,7 @@ use crate::{
     ReadToolOutputResult, ReadToolOutputError, ToolOutputSelector, ToolOutputSelectorResult,
     ToolOutputSelectorStatus as Status, raw_json_pointer_index,
 };
+use codex_protocol::artifact::script_pages::PAGE_BYTES;
 use codex_tools::{CanonicalJsonIndex, CanonicalJsonPointer, CanonicalToolResult};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -40,7 +41,6 @@ fn file_pointer_index(canonical: &CanonicalToolResult) -> CanonicalJsonIndex {
 }
 
 const RECOVERY_RECIPE_MAX_BYTES: usize = 16 * 1024;
-const SCRIPT_MAX_BYTES_PLACEHOLDER: usize = 1024 * 1024;
 
 pub fn file_snapshot(
     contents: String,
@@ -83,7 +83,7 @@ pub fn file_recovery_recipe(
         "arguments":{
             "artifact_id":artifact_id,
             "selectors":[],
-            "max_bytes":SCRIPT_MAX_BYTES_PLACEHOLDER,
+            "max_bytes":PAGE_BYTES,
         },
     });
 

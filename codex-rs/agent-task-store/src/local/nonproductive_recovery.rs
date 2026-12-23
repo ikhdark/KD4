@@ -164,6 +164,7 @@ impl LocalAgentTaskStore {
             evidence_epoch: current_epoch,
             dispatch_manifest_sha256: None,
             handoff_source_manifest: None,
+            review_checkpoint: None,
             sealed_at: now,
         };
         sqlx::query("INSERT INTO receipts (attempt_id, assignment_id, status, body_json, sealed_at) VALUES (?, ?, ?, ?, ?)")

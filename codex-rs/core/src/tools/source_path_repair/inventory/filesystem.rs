@@ -1,8 +1,12 @@
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
+use super::BYTE_LIMIT;
 use super::CaseKeys;
 use super::DEPTH_LIMIT;
 use super::ENTRY_LIMIT;
@@ -208,6 +212,10 @@ pub(super) fn guarded_metadata(root: &Path, path: &str) -> std::io::Result<fs::M
     Ok(metadata)
 }
 
+pub(super) fn ordinary_directory(root: &Path, path: &str) -> bool {
+    guarded_metadata(root, path).is_ok_and(|meta| meta.is_dir() && !reparse(&meta))
+}
+
 #[derive(Default)]
 pub(super) struct Inventory {
     pub(super) files: BTreeSet<String>,
@@ -216,21 +224,30 @@ pub(super) struct Inventory {
     pub(super) ignored: BTreeSet<String>,
 }
 
-pub(super) fn inventory(root: &Path, prefix: &str, notes: &mut Notes) -> Inventory {
-    let case = CaseKeys::new(root);
+pub(super) fn inventory(
+    root: &Path,
+    prefix: &str,
+    case: &CaseKeys<'_>,
+    notes: &mut Notes,
+) -> Inventory {
     let mut census = Inventory::default();
+    // Only the start is unproven: a listing reports every nested directory as
+    // ordinary, and each one is checked again after its own enumeration.
+    match guarded_metadata(root, prefix) {
+        Ok(metadata) if metadata.is_dir() && !reparse(&metadata) => {}
+        Ok(_) => {
+            notes.gap(prefix, "directory is not ordinary; not followed");
+            return census;
+        }
+        Err(_) => {
+            notes.gap(prefix, "cannot inspect directory");
+            return census;
+        }
+    }
     let mut dirs = vec![prefix.to_owned()];
     let mut entries = 0;
     let mut keys = BTreeSet::new();
     while let Some(dir) = dirs.pop() {
-        let Ok(metadata) = guarded_metadata(root, &dir) else {
-            notes.gap(&dir, "cannot inspect directory");
-            continue;
-        };
-        if !metadata.is_dir() || reparse(&metadata) {
-            notes.gap(&dir, "directory is not ordinary; not followed");
-            continue;
-        }
         let children = match fs::read_dir(root.join(&dir)) {
             Ok(children) => children,
             Err(error) => {
@@ -238,7 +255,9 @@ pub(super) fn inventory(root: &Path, prefix: &str, notes: &mut Notes) -> Invento
                 continue;
             }
         };
-        let mut names = BTreeSet::new();
+        // Enumeration already returns each entry's own no-follow metadata.
+        // Directories and files are checked again when they are opened.
+        let mut names = BTreeMap::new();
         let mut exhausted = false;
         for child in children {
             entries += 1;
@@ -250,7 +269,7 @@ pub(super) fn inventory(root: &Path, prefix: &str, notes: &mut Notes) -> Invento
             match child {
                 Ok(child) => match child.file_name().into_string() {
                     Ok(name) => {
-                        names.insert(name);
+                        names.insert(name, child.metadata());
                     }
                     Err(_) => notes.gap(&dir, "non-Unicode name not inspected"),
                 },
@@ -261,12 +280,13 @@ pub(super) fn inventory(root: &Path, prefix: &str, notes: &mut Notes) -> Invento
         }
         // A directory replaced by a link during enumeration must not authorize
         // examining children from that enumeration.
-        if !guarded_metadata(root, &dir).is_ok_and(|meta| meta.is_dir() && !reparse(&meta)) {
+        if !ordinary_directory(root, &dir) {
             notes.gap(&dir, "directory changed while enumerating");
             continue;
         }
+        case.observe_ordinary(&dir);
         let mut nested = Vec::new();
-        for name in names {
+        for (name, metadata) in names {
             let path = if dir.is_empty() {
                 name
             } else {
@@ -282,7 +302,7 @@ pub(super) fn inventory(root: &Path, prefix: &str, notes: &mut Notes) -> Invento
                 notes.gap(&path, "non-portable inventory path");
                 continue;
             }
-            let Ok(metadata) = fs::symlink_metadata(root.join(&path)) else {
+            let Ok(metadata) = metadata else {
                 notes.gap(&path, "cannot inspect inventory entry");
                 continue;
             };
@@ -336,6 +356,19 @@ pub(super) fn open_ordinary_file(
             "file exceeds per-file or remaining byte budget ({limit} bytes)"
         )));
     }
+    let (file, _) = open_no_follow(root, path)?;
+    if !guarded_metadata(root, path).is_ok_and(|meta| meta.is_file() && !reparse(&meta)) {
+        return Err(not_followed());
+    }
+    Ok((file, metadata))
+}
+
+fn not_followed() -> std::io::Error {
+    std::io::Error::other("file changed or became a reparse point")
+}
+
+/// Proves the opened object itself. The caller proves its directories.
+fn open_no_follow(root: &Path, path: &str) -> std::io::Result<(fs::File, fs::Metadata)> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -345,15 +378,123 @@ pub(super) fn open_ordinary_file(
     }
     let file = options.open(root.join(path))?;
     let opened = file.metadata()?;
-    if !opened.is_file()
-        || reparse(&opened)
-        || !guarded_metadata(root, path).is_ok_and(|meta| meta.is_file() && !reparse(&meta))
-    {
-        return Err(std::io::Error::other(
-            "file changed or became a reparse point",
-        ));
+    if !opened.is_file() || reparse(&opened) {
+        return Err(not_followed());
     }
-    Ok((file, metadata))
+    Ok((file, opened))
+}
+
+const READERS: usize = 8;
+const WINDOW_FILES: usize = 512;
+const WINDOW_BYTES: usize = 16 * 1024 * 1024;
+const DIRECTORY_BATCH: usize = 32;
+
+/// One pass over sorted `paths` that charges every body to a shared byte
+/// budget in path order. Bodies are read ahead in bounded windows, but only
+/// `read` reports or refuses a file, so results match a file-by-file pass.
+pub(super) struct Reader<'a> {
+    root: &'a Path,
+    pending: &'a [&'a str],
+    ahead: BTreeMap<&'a str, Vec<u8>>,
+    pub(super) remaining: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub(super) fn new(root: &'a Path, paths: &'a [&'a str]) -> Self {
+        Self {
+            root,
+            pending: paths,
+            ahead: BTreeMap::new(),
+            remaining: BYTE_LIMIT,
+        }
+    }
+
+    pub(super) fn read(&mut self, path: &str, notes: &mut Notes) -> Option<Vec<u8>> {
+        while self.pending.first().is_some_and(|first| *first <= path) {
+            let (window, rest) = self.pending.split_at(self.pending.len().min(WINDOW_FILES));
+            self.pending = rest;
+            self.ahead = read_ahead(self.root, window);
+        }
+        match self.ahead.remove(path) {
+            Some(bytes) if bytes.len() <= PER_FILE_LIMIT.min(self.remaining) => {
+                self.remaining -= bytes.len();
+                Some(bytes)
+            }
+            _ => read(self.root, path, &mut self.remaining, notes),
+        }
+    }
+}
+
+/// Files of one directory share an ancestor check before the first open and
+/// after the last read, instead of repeating both for every file. A failed
+/// check or an unusual file yields no body and is left to the guarded `read`.
+fn read_ahead<'a>(root: &Path, paths: &[&'a str]) -> BTreeMap<&'a str, Vec<u8>> {
+    let mut directories = BTreeMap::<&str, Vec<&str>>::new();
+    for path in paths {
+        let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
+        directories.entry(directory).or_default().push(path);
+    }
+    let batches: Vec<_> = directories
+        .iter()
+        .flat_map(|(directory, files)| {
+            files
+                .chunks(DIRECTORY_BATCH)
+                .map(move |files| (*directory, files))
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let held = AtomicUsize::new(0);
+    let read_batches = || {
+        let mut bodies = Vec::new();
+        while let Some((directory, files)) = batches.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if !ordinary_directory(root, directory) {
+                continue;
+            }
+            let start = bodies.len();
+            for path in *files {
+                let Ok((file, metadata)) = open_no_follow(root, path) else {
+                    continue;
+                };
+                let length = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+                if length > PER_FILE_LIMIT
+                    || held.fetch_add(length, Ordering::Relaxed) > WINDOW_BYTES - PER_FILE_LIMIT
+                {
+                    continue;
+                }
+                let mut bytes = Vec::with_capacity(length);
+                if file
+                    .take(PER_FILE_LIMIT as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .is_ok()
+                {
+                    bodies.push((*path, bytes));
+                }
+            }
+            if !ordinary_directory(root, directory) {
+                bodies.truncate(start);
+            }
+        }
+        bodies
+    };
+    let readers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(READERS)
+        .min(batches.len());
+    std::thread::scope(|scope| {
+        // This thread reads too, so a refused spawn costs time, not coverage.
+        let helpers: Vec<_> = (1..readers)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, read_batches)
+                    .ok()
+            })
+            .collect();
+        let mut bodies: BTreeMap<_, _> = read_batches().into_iter().collect();
+        for helper in helpers {
+            bodies.extend(helper.join().unwrap_or_default());
+        }
+        bodies
+    })
 }
 
 pub(super) fn read(root: &Path, path: &str, remaining: &mut usize, notes: &mut Notes) -> Option<Vec<u8>> {

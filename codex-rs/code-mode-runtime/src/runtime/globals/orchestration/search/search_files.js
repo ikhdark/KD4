@@ -137,7 +137,14 @@ function installSearchFiles({fail, integer, bytes, capability}) {
         });
       } catch (cause) {
         evidence.cause = cause;
-        const capture = cause?.tool_failure?.details;
+        const refusal = cause?.tool_failure;
+        if (refusal?.dispatch_state === ToolDispatchState.NotAdmitted) {
+          // A dispatch refusal says nothing about rg. Keep the native status
+          // accessible to paged and direct callers as well as the scope evidence.
+          throw Object.assign(new Error(`search_files not dispatched: ${refusal.message}`, { cause }),
+            { tool_failure: refusal, evidence });
+        }
+        const capture = refusal?.details;
         if (capture?.search_backend === "native_file_search" &&
             capture.capture_failure === "exact_capture_overflow") {
           evidence.result = capture;

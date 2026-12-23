@@ -1,22 +1,36 @@
-// Original-coordinate order within one source snapshot or publication hunk.
-// Equal-gap insertions consume nothing and keep the caller's order.
-function requireRangeOrder(update, groupFor, draft) {
-  const last = new Map();
+// Edit and guard rows in one plan, shared by the builder, previews and source drafts.
+const planRowLimit = 256;
+
+// Publication order of original-coordinate edits, as caller indexes. Each source
+// snapshot or publication hunk keeps its own slots; inside it edits sort by original
+// position. Equal-gap insertions consume nothing, keep the caller's order and precede
+// a replacement of the next line. Only a real overlap conflicts.
+function rangeOrder(update, groupFor, draft) {
+  const groups = new Map();
   for (const [index, edit] of update.entries()) {
-    const [path, , start, end] = edit;
     const key = groupFor(edit);
-    const previous = last.get(key);
-    if (previous !== undefined && (start === "after" ? end : start - 1) < update[previous][3]) {
-      const [, , priorStart, priorEnd] = update[previous];
-      const reversed = end <= (priorStart === "after" ? priorEnd : priorStart - 1);
-      const error = new Error((reversed ? "out-of-order" : "overlapping") + " ranges: " + path +
-        " update[" + index + "] " + start + ":" + end + " follows update[" + previous + "] " +
-        priorStart + ":" + priorEnd + (reversed ? "; order disjoint edits by original position"
-          : "; combine the conflicting edits against one original before publication"));
+    const slots = groups.get(key);
+    if (slots) slots.push(index);
+    else groups.set(key, [index]);
+  }
+  const gap = index => {
+    const [, , start, end] = update[index];
+    return start === "after" ? end : start - 1;
+  };
+  const order = [];
+  for (const slots of groups.values()) {
+    const sorted = [...slots].sort((a, b) => gap(a) - gap(b) || update[a][3] - update[b][3]);
+    for (const [at, index] of sorted.entries()) {
+      order[slots[at]] = index;
+      if (at === 0 || gap(index) >= update[sorted[at - 1]][3]) continue;
+      const later = Math.max(index, sorted[at - 1]), earlier = Math.min(index, sorted[at - 1]);
+      const row = n => "update[" + n + "] " + update[n][2] + ":" + update[n][3];
+      const error = new Error("overlapping ranges: " + update[later][0] + " " + row(later) + " overlaps " +
+        row(earlier) + "; combine the conflicting edits against one original before publication");
       // Only copied tuples, never caller accessors or an automatic replay.
-      error.evidence = {kind:"range_order", index, previous, draft:draft()};
+      error.evidence = {kind:"range_order", index:later, previous:earlier, draft:draft()};
       throw error;
     }
-    last.set(key, index);
   }
+  return order;
 }

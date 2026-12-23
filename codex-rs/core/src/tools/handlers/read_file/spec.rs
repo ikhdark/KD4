@@ -51,7 +51,7 @@ macro_rules! file_help {
         )
     };
     (structure) => { "Symbol, enclosing and search with enclosing:true support Rust (.rs), Python (.py), JavaScript (.js, .mjs, .cjs, .jsx), TypeScript (.ts, .mts, .cts, .tsx), and PowerShell (.ps1, .psm1)" };
-    (script_selection) => { "In code mode explicit selections return up to 1 MiB to the script independently of its display budget: consume it there and print only needed evidence" };
+    (script_selection) => { "In Code Mode explicit snapshot selections automatically span 1 MiB pages independently of the display budget. Consume the assembled result and print only needed evidence" };
     (recovery) => { "Use read_tool_output with the artifact_id and continuation only for needed remaining ranges" };
     (inline) => {
         concat!(
