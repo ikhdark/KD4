@@ -2,7 +2,6 @@ use chrono::DateTime;
 use chrono::Utc;
 use serde::Deserialize;
 use serde::Serialize;
-use std::collections::BTreeSet;
 
 use crate::AssignmentId;
 use crate::AttemptId;
@@ -41,11 +40,9 @@ pub const DEFAULT_OBSERVATION_LIMIT: usize = 20;
 pub const MAX_OBSERVATION_LIMIT: usize = 100;
 pub const MAX_WAKE_EVENTS_PER_ROOT: usize = 256;
 pub const MAX_WAKE_EVENTS_PER_READ: usize = 50;
-pub const DEFAULT_BINDING_LIMIT: usize = 100;
 pub const MAX_BINDING_LIMIT: usize = 256;
 pub const MAX_VALIDATION_CALLS_PER_TASK: usize = 100;
 pub const DEFAULT_WORKSPACE_LEASE_SECONDS: i64 = 120;
-pub const MAX_VALIDATION_LEASE_SECONDS: i64 = 120;
 pub const NONPRODUCTIVE_RECOVERY_POLICY_VERSION: u32 = 1;
 
 task_wire_enum! {
@@ -284,14 +281,6 @@ pub struct ReceiptDraft {
     pub host_written_paths: Option<Vec<String>>,
 }
 
-/// Host observation at review handoff, not semantic acceptance or a live lease.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum ReviewCheckpoint {
-    Matched { sha256: String, entries: usize },
-    Unavailable { reason: String },
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AgentReceipt {
     pub assignment_id: AssignmentId,
@@ -313,8 +302,6 @@ pub struct AgentReceipt {
     pub dispatch_manifest_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_source_manifest: Option<crate::SourceManifest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_checkpoint: Option<ReviewCheckpoint>,
     pub sealed_at: DateTime<Utc>,
 }
 
@@ -478,80 +465,7 @@ pub struct DependencyBlocker {
     pub detail: String,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RiskDomain {
-    Concurrency,
-    UnsafeCode,
-    Lifecycle,
-    Persistence,
-    Schema,
-    Protocol,
-    Security,
-    Installation,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct RiskFacts {
-    pub configured_high_risk_path: bool,
-    pub cross_owner_scope: bool,
-    pub domains: BTreeSet<RiskDomain>,
-    pub non_generated_changed_files: u32,
-    pub non_generated_changed_lines: u32,
-    pub focused_validation_succeeded: bool,
-    pub ownership_conflict: bool,
-    pub drift: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct RiskGateDecision {
-    pub review_required: bool,
-    pub reasons: Vec<String>,
-}
-
 pub const CONCURRENT_DRIFT_REASON: &str = "concurrent drift";
-
-pub fn evaluate_risk_gate(facts: &RiskFacts) -> RiskGateDecision {
-    let mut reasons = Vec::new();
-    if facts.configured_high_risk_path {
-        reasons.push("configured high-risk contract or path".to_string());
-    }
-    if facts.cross_owner_scope {
-        reasons.push("cross-owner scope".to_string());
-    }
-    for domain in &facts.domains {
-        let reason = match domain {
-            RiskDomain::Concurrency => "concurrency risk",
-            RiskDomain::UnsafeCode => "unsafe risk",
-            RiskDomain::Lifecycle => "lifecycle risk",
-            RiskDomain::Persistence => "persistence risk",
-            RiskDomain::Schema => "schema risk",
-            RiskDomain::Protocol => "protocol risk",
-            RiskDomain::Security => "security risk",
-            RiskDomain::Installation => "installation risk",
-        };
-        reasons.push(reason.to_string());
-    }
-    if facts.non_generated_changed_files > 5 {
-        reasons.push("more than five non-generated changed files".to_string());
-    }
-    if facts.non_generated_changed_lines > 400 {
-        reasons.push("more than 400 non-generated changed lines".to_string());
-    }
-    if !facts.focused_validation_succeeded {
-        reasons.push("missing successful focused validation".to_string());
-    }
-    if facts.ownership_conflict {
-        reasons.push("ownership conflict".to_string());
-    }
-    if facts.drift {
-        reasons.push(CONCURRENT_DRIFT_REASON.to_string());
-    }
-    RiskGateDecision {
-        review_required: !reasons.is_empty(),
-        reasons,
-    }
-}
 
 /// The exact successful prerequisite admitted with an assignment, not a claim
 /// that it remains accepted or that its filesystem inputs remain current.

@@ -1,4 +1,5 @@
 //! Exact selector results, JSON miss hints and bounded subdivision recovery.
+use codex_protocol::artifact::script_pages::serialized_len;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use codex_tools::CanonicalByteRange;
@@ -15,6 +16,7 @@ use crate::selector::pricing::{
     SelectorResponseCost, largest_fitting_byte_prefix, selector_serialized_cost,
     successful_byte_selector_result,
 };
+use crate::selector::line_index::SelectorSource;
 use crate::selector::ranges::{invalid_selector_result, selector_range, selector_range_and_children};
 use crate::snapshot::authentication::validated_snapshot_range;
 
@@ -165,8 +167,7 @@ pub(crate) fn too_large_result(
             .with_next(selector_serialized_cost(&result), metadata.complete)
             .add_delimited(TokenCountEstimate::new(",\"child_selectors\":[]"));
         for child in children {
-            let member = serde_json::to_string(&child)
-                .map_or(usize::MAX, |encoded| encoded.len());
+            let member = serialized_len(&child).unwrap_or(usize::MAX);
             size = size.add_delimited(TokenCountEstimate::from_byte_count(
                 member.saturating_add(usize::from(!result.child_selectors.is_empty())),
             ));
@@ -416,10 +417,10 @@ fn bounded_edit_distance(left: &str, right: &str, limit: usize) -> Option<usize>
 }
 
 pub(crate) fn exact_selector_result(
-    metadata: &LogicalArtifactMetadata,
-    snapshot: &[u8],
+    source: &SelectorSource<'_>,
     selector: ToolOutputSelector,
 ) -> ToolOutputSelectorResult {
+    let (metadata, snapshot) = (source.metadata, source.snapshot);
     if matches!(selector, ToolOutputSelector::JsonPointer { .. })
         && metadata.json_pointers.is_empty()
     {
@@ -428,10 +429,7 @@ pub(crate) fn exact_selector_result(
             "JSON semantic addresses are unavailable for this selection; raw snapshot bytes and sibling selections remain available",
         );
     }
-    if matches!(selector, ToolOutputSelector::Lines { .. }) && metadata.line_starts.is_empty() {
-        return super::ranges::missing_line_index(selector, "line");
-    }
-    let (range, children, directory_value) = match selector_range_and_children(&selector, metadata)
+    let (range, children, directory_value) = match selector_range_and_children(&selector, source)
     {
         Ok(result) => result,
         Err(status) => {
@@ -480,8 +478,7 @@ pub(crate) fn exact_selector_result(
 // Price the real JSON envelope and the borrowed exact body independently.
 // Normalization probes and rejected selections never copy or encode the body.
 pub(crate) fn exact_script_fragment_price(
-    metadata: &LogicalArtifactMetadata,
-    snapshot: &[u8],
+    source: &SelectorSource<'_>,
     selector: &ToolOutputSelector,
     budget: usize,
 ) -> Option<(CanonicalByteRange, bool)> {
@@ -490,9 +487,9 @@ pub(crate) fn exact_script_fragment_price(
     ) {
         return None;
     }
-    let (range, children, _) = selector_range_and_children(selector, metadata).ok()?;
+    let (range, children, _) = selector_range_and_children(selector, source).ok()?;
     let range = range?;
-    let bytes = validated_snapshot_range(snapshot, range).ok()?;
+    let bytes = validated_snapshot_range(source.snapshot, range).ok()?;
     if bytes.len() > budget {
         return Some((range, false));
     }
@@ -502,7 +499,7 @@ pub(crate) fn exact_script_fragment_price(
         frame.text = None;
         frame.data_base64 = Some(String::new());
     }
-    let envelope = serde_json::to_vec(&frame).ok()?.len();
+    let envelope = serialized_len(&frame).ok()?;
     let remaining = budget.saturating_sub(envelope);
     let fits = envelope <= budget && if utf8 {
         let mut wire_bytes = bytes.len();
@@ -523,8 +520,7 @@ pub(crate) fn exact_script_fragment_price(
 /// Returns the lexical range only when the compact semantic value and its
 /// selector frame cannot fit. Whitespace and escapes may shrink on delivery.
 pub(crate) fn oversized_json_selection(
-    metadata: &LogicalArtifactMetadata,
-    snapshot: &[u8],
+    source: &SelectorSource<'_>,
     selector: &ToolOutputSelector,
     selector_bytes: usize,
     cancellation: Option<&CancellationToken>,
@@ -532,14 +528,14 @@ pub(crate) fn oversized_json_selection(
     if !matches!(selector, ToolOutputSelector::JsonPointer { .. }) {
         return None;
     }
-    let range = selector_range(selector, metadata).ok()??;
-    let bytes = validated_snapshot_range(snapshot, range).ok()?;
+    let range = selector_range(selector, source).ok()??;
+    let bytes = validated_snapshot_range(source.snapshot, range).ok()?;
     let mut frame = ToolOutputSelectorResult::state(selector.clone(), ToolOutputSelectorStatus::Ok);
     frame.complete = true;
     frame.exact_bytes = Some(range.len());
     frame.canonical_range = Some(range);
     frame.value = Some(Value::Null);
-    let overhead = serde_json::to_vec(&frame).ok()?.len().saturating_sub(4);
+    let overhead = serialized_len(&frame).ok()?.saturating_sub(4);
     let cancelled = || selection_cancelled(cancellation);
     selective_json::semantic_bytes_exceed(
         bytes,
@@ -572,7 +568,7 @@ pub(crate) fn json_overflow_children(
         let child = ToolOutputSelector::JsonPointer {
             pointer: selective_json::child_pointer(pointer, key),
         };
-        let charge = serde_json::to_vec(&child).map_or(usize::MAX, |bytes| bytes.len().saturating_add(1));
+        let charge = serialized_len(&child).map_or(usize::MAX, |bytes| bytes.saturating_add(1));
         if charge > remaining {
             return false;
         }
@@ -590,8 +586,7 @@ pub(crate) fn json_overflow_children(
 }
 
 pub(crate) fn internally_drain_exact_subdivisions(
-    metadata: &LogicalArtifactMetadata,
-    snapshot: &[u8],
+    source: &SelectorSource<'_>,
     original: &ToolOutputSelectorResult,
     token_ceiling: usize,
 ) -> Option<ToolOutputSelectorResult> {
@@ -608,7 +603,7 @@ pub(crate) fn internally_drain_exact_subdivisions(
     let (range, children, _) = if matches!(original.selector, ToolOutputSelector::Tail { .. }) {
         (original.canonical_range, original.child_selectors.clone(), None)
     } else {
-        selector_range_and_children(&original.selector, metadata).ok()?
+        selector_range_and_children(&original.selector, source).ok()?
     };
     if range != Some(plan.range) {
         return None;
@@ -616,10 +611,9 @@ pub(crate) fn internally_drain_exact_subdivisions(
     // Every validated subdivision is contiguous in this same immutable source.
     // The checked count/width above defines that exact partition; validating
     // its complete range proves every child without reconstructing a Vec.
-    let bytes = validated_snapshot_range(snapshot, plan.range).ok()?;
+    let bytes = validated_snapshot_range(source.snapshot, plan.range).ok()?;
     if oversized_json_selection(
-        metadata,
-        snapshot,
+        source,
         &original.selector,
         codex_utils_string::approx_bytes_for_tokens(token_ceiling),
         None,

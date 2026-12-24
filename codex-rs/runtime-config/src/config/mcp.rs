@@ -1,67 +1,28 @@
-//! Runtime MCP layer refresh, managed server requirements and catalog projection.
+//! Managed MCP server requirements and runtime catalog projection.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::path::Path;
 
 use codex_config::Constrained;
 use codex_config::ConstraintResult;
-use codex_config::LoaderOverrides;
 use codex_config::McpServerRequirement;
 use codex_config::RequirementSource;
 use codex_config::Sourced;
-use codex_config::config_toml::ConfigToml;
-use codex_config::loader::load_config_layers_state;
 use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerDisabledReason;
 use codex_core_plugins::PluginLoadOutcome;
-use codex_exec_server::LOCAL_FS;
 use codex_features::Feature;
 use codex_mcp::McpConfig;
 use codex_mcp::McpPluginAttribution;
 use codex_mcp::McpServerRegistration;
 use codex_mcp::ResolvedMcpCatalog;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use rmcp::model::ElicitationCapability;
 use rmcp::model::FormElicitationCapability;
 use rmcp::model::UrlElicitationCapability;
-use toml::Value as TomlValue;
 
 use super::Config;
 
 impl Config {
-    /// Re-read the user MCP layer while retaining the admitted system,
-    /// project, profile and CLI layers and their existing precedence.
-    pub async fn reload_user_mcp_configuration(&self) -> std::io::Result<Self> {
-        let path = self.codex_home.join(codex_config::CONFIG_TOML_FILE);
-        let stack = &self.config_layer_stack;
-        if stack.get_layers(codex_config::ConfigLayerStackOrdering::LowestPrecedenceFirst, true)
-            .iter().any(|layer| matches!(&layer.name, codex_config::ConfigLayerSource::User { file, .. }
-                if file == &path && layer.is_disabled()))
-        {
-            return Ok(self.clone());
-        }
-        let raw = match tokio::fs::read_to_string(&path).await {
-            Ok(raw) => raw.parse::<toml::Value>()
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                toml::Value::Table(Default::default())
-            }
-            Err(error) => return Err(error),
-        };
-        let raw = codex_config::loader::resolve_relative_paths_in_config_toml(
-            raw,
-            self.codex_home.as_path(),
-        )?;
-        let layers = stack.with_user_config(&path, raw);
-        let effective: ConfigToml = layers.deserialize_effective_config()?;
-        let mut config = self.clone();
-        config.mcp_servers.set(effective.mcp_servers)
-            .map_err(std::io::Error::other)?;
-        config.config_layer_stack = layers.into();
-        Ok(config)
-    }
-
     /// Applies managed MCP requirements to servers supplied by one plugin.
     pub fn apply_plugin_mcp_server_requirements(
         &self,
@@ -113,8 +74,10 @@ impl Config {
         additional_plugin_registrations: impl IntoIterator<Item = McpServerRegistration>,
     ) -> McpConfig {
         let plugins_input = self.plugins_config_input();
-        let loaded_plugins = plugins_manager.plugins_for_config(&plugins_input).await;
-        self.to_mcp_config_with_loaded_plugins(&loaded_plugins, additional_plugin_registrations)
+        match plugins_manager.plugins_for_mcp(&plugins_input).await {
+            Some(loaded) => self.to_mcp_config_with_loaded_plugins(&loaded, additional_plugin_registrations),
+            None => self.to_mcp_config_with_loaded_plugins(&PluginLoadOutcome::default(), std::iter::empty()),
+        }
     }
 
     pub fn to_mcp_config_with_loaded_plugins(
@@ -203,38 +166,4 @@ pub(super) fn constrain_mcp_servers(
         }
         servers
     })
-}
-
-pub async fn load_global_mcp_servers(
-    codex_home: &Path,
-) -> std::io::Result<BTreeMap<String, McpServerConfig>> {
-    // In general, Config::load_with_cli_overrides() should be used to load the
-    // full config with requirements.toml applied, but in this case, we need
-    // access to the raw TOML in order to warn the user about deprecated fields.
-    //
-    // Note that a more precise way to do this would be to audit the individual
-    // config layers for deprecated fields rather than reporting on the merged
-    // result.
-    let cli_overrides = Vec::<(String, TomlValue)>::new();
-    // There is no cwd/project context for this query, so this will not include
-    // MCP servers defined in in-repo .codex/ folders.
-    let cwd: Option<AbsolutePathBuf> = None;
-    let config_layer_stack = load_config_layers_state(
-        LOCAL_FS.as_ref(),
-        codex_home,
-        cwd,
-        &cli_overrides,
-        LoaderOverrides::default(),
-        &codex_config::NoopThreadConfigLoader,
-    )
-    .await?;
-    let merged_toml = config_layer_stack.effective_config();
-    let Some(servers_value) = merged_toml.get("mcp_servers") else {
-        return Ok(BTreeMap::new());
-    };
-
-    servers_value
-        .clone()
-        .try_into()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }

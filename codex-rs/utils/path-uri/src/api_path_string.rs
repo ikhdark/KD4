@@ -94,26 +94,6 @@ impl LegacyAppPathString {
             .ok()
     }
 
-    /// Renders this API path for display in a user interface.
-    ///
-    /// Absolute paths are normalized using their inferred native convention.
-    /// Strings that cannot be interpreted as absolute paths retain their raw
-    /// API spelling.
-    pub fn render_for_ui(&self) -> String {
-        self.infer_absolute_path_convention()
-            .and_then(|convention| {
-                let path = self.to_path_uri(convention).ok()?;
-                Self::from_path_uri(&path, convention).ok()
-            })
-            .map(Self::into_string)
-            .unwrap_or_else(|| self.0.clone())
-    }
-
-    /// Parses this API string as a host-native absolute path.
-    pub fn to_inferred_abs_path(&self) -> Option<AbsolutePathBuf> {
-        AbsolutePathBuf::from_absolute_path_checked(self.as_str()).ok()
-    }
-
     /// Infers the path convention of an absolute API path from its spelling.
     ///
     /// Relative paths and ambiguous spellings return `None`. In particular,

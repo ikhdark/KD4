@@ -15,7 +15,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use tracing::warn;
 
-const REMOTE_INSTALLED_PLUGINS_SEED_SCHEMA_VERSION: u8 = 1;
+const REMOTE_INSTALLED_PLUGINS_SEED_SCHEMA_VERSION: u8 = 2;
 const REMOTE_INSTALLED_PLUGINS_SEED_DIR: &str = "cache/remote_installed_plugins";
 
 /// The fields of a remote installed plugin that decide its effective local config.
@@ -56,7 +56,8 @@ pub(crate) fn remote_installed_plugins_seed_entries(
             marketplace_name: plugin.marketplace_name.clone(),
             name: plugin.name.clone(),
             id: plugin.id.clone(),
-            enabled: plugin.enabled,
+            enabled: plugin.enabled
+                && plugin.availability == codex_app_server_protocol::PluginAvailability::Available,
         })
         .collect()
 }

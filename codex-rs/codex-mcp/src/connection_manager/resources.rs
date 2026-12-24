@@ -282,23 +282,6 @@ impl McpConnectionManager {
         .await
     }
 
-    /// Returns the first resource page from servers selected by
-    /// `include_server`. Callers can continue an unfinished server catalog with
-    /// [`Self::list_resources`] and that server's returned cursor.
-    pub async fn list_resource_pages(
-        &self,
-        include_server: impl Fn(&str) -> bool,
-    ) -> McpServerCollection<ListResourcesResult> {
-        self.list_on_resource_servers(include_server, RESOURCES, |managed| async move {
-            let page = managed
-                .client
-                .list_resources(None, Some(managed.tool_timeout))
-                .await?;
-            Ok((page, None))
-        })
-        .await
-    }
-
     /// Returns resource templates and sanitized per-server failures from
     /// servers selected by `include_server`.
     pub async fn list_all_resource_templates(
@@ -330,25 +313,6 @@ impl McpConnectionManager {
         .await
     }
 
-    /// Returns the first resource-template page from servers selected by
-    /// `include_server`. Callers can continue an unfinished server catalog with
-    /// [`Self::list_resource_templates`] and that server's returned cursor.
-    pub async fn list_resource_template_pages(
-        &self,
-        include_server: impl Fn(&str) -> bool,
-    ) -> McpServerCollection<ListResourceTemplatesResult> {
-        self.list_on_resource_servers(include_server, RESOURCE_TEMPLATES, |managed| async move {
-            let page = managed
-                .client
-                .list_resource_templates(None, Some(managed.tool_timeout))
-                .await?;
-            Ok((page, None))
-        })
-        .await
-    }
-
-    // Only the bounded collector reports partial success. A first page is
-    // returned verbatim, without interpreting server-supplied metadata.
     async fn list_on_resource_servers<Page, Fut>(
         &self,
         include_server: impl Fn(&str) -> bool,

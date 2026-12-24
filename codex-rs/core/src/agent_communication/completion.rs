@@ -12,6 +12,7 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use crate::agent::control::completion::AgentAttemptResult;
+use crate::agent::control::completion::{COMPLETE_ATTEMPT, PARTIAL_ATTEMPT};
 use crate::agent::status::AgentHandoff;
 use crate::context::InterAgentCompletionMessage;
 use crate::session::turn_execution::WaitOwnerAdapter;
@@ -41,6 +42,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     handoff: Option<AgentHandoff>,
     (binding, inline_attempt): (Option<&AgentTaskBinding>, Option<&AgentAttemptResult>),
     protected_host_summary: Option<&str>,
+    pending_peer_mail: &[InterAgentCommunication],
 ) -> Result<Option<InterAgentCommunication>, String> {
     if !crate::agent::status::is_final(status) {
         return Ok(None);
@@ -59,6 +61,9 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         "status": status, "receipt": receipt, "host_diagnostics": protected_host_summary,
         "evidence_retrieval": "For evidence IDs produced by this child, call read_tool_output with source_thread_id set to this report's source_thread_id; retain that argument on every continuation. Only an ancestor is authorized.",
     });
+    if !pending_peer_mail.is_empty() {
+        retained["pending_peer_mail"] = serde_json::json!(pending_peer_mail);
+    }
     if let Some(handoff) = handoff {
         retained["handoff_kind"] = serde_json::json!(handoff);
     }
@@ -139,7 +144,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         let generated = !surface_omitted && (snapshot.projected_from.is_some() || snapshot.is_generated_report(status));
         let report = if generated { "Report in sealed receipt." } else { report };
         let candidate = format!(
-            "{recovery}\nComplete sealed attempt (agent_task/get snapshot; not acceptance). Reuse without refetching:\n{attempt}\n{report}"
+            "{recovery}\n{COMPLETE_ATTEMPT}\n{attempt}\n{report}"
         );
         let (message, coverage) = if generated {
             let brief = match status {
@@ -158,6 +163,18 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
             .then_some(message)
     } else {
         None
+    };
+    let inline = if inline.is_none()
+        && let (Some(binding), Some(snapshot)) = (binding, inline_attempt)
+        && let Some(verdict) = snapshot.bound_verdict(binding)
+    {
+        let candidate = format!("{recovery}\n{PARTIAL_ATTEMPT}\n{verdict}\n{report}");
+        let (message, coverage) = render(&candidate, status)?;
+        (coverage == ReportCoverage::FullInline
+            && approx_token_count(&message) < COMPLETION_MESSAGE_MAX_TOKENS)
+            .then_some(message)
+    } else {
+        inline
     };
     let (message, text_coverage) = match inline {
         Some(message) => (message, ReportCoverage::FullInline),

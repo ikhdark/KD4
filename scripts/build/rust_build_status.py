@@ -4576,7 +4576,7 @@ def find_legacy_bundles(
     entries = _source_manifest(repo_root).entries
     wanted_sha = _manifest_sha256(entries)
     env = os.environ.copy()
-    env.update(local_rust_env(env, repo_root=repo_root, which=shutil.which))
+    env.update(local_rust_env(env, which=shutil.which))
     rustc = (_rustc_identity(env, Path.cwd()) or "").splitlines()[:1]
     found: list[tuple[float, Path, Path, str]] = []
     for search_root in search_roots:
@@ -4942,7 +4942,7 @@ def find_reusable_bundle(
                             candidate=index_path, observed="empty or missing index")
             return None, 0
     env = os.environ.copy()
-    env.update(local_rust_env(env, repo_root=repo_root, which=shutil.which))
+    env.update(local_rust_env(env, which=shutil.which))
     env.setdefault("RUST_MIN_STACK", RUST_MIN_STACK_BYTES)
     context = cargo_build_context(repo_root, command, env)
     working_dir = repo_root / context["workingDirectory"]
@@ -5113,7 +5113,7 @@ def run_in_cargo_lane(
             # short target paths and nothing written into the sealed tree.
             owner_root = REPO_ROOT
         child_env = os.environ.copy()
-        child_env.update(local_rust_env(child_env, repo_root=repo_root, which=shutil.which))
+        child_env.update(local_rust_env(child_env, which=shutil.which))
         child_env.setdefault("RUST_MIN_STACK", RUST_MIN_STACK_BYTES)
         cache_reuse["compilerCache"]["configuredWrapper"] = child_env.get("RUSTC_WRAPPER")
         build_context = cargo_build_context(repo_root, command, child_env)
@@ -5996,17 +5996,9 @@ def lane_trash_dirs(lane_root: Path) -> list[Path]:
 
 
 def is_windows_junction(path: Path) -> bool:
-    junction_probe = getattr(path, "is_junction", None)
-    if callable(junction_probe):
-        try:
-            return bool(junction_probe())
-        except OSError:
-            return False
     try:
-        return path.is_dir() and bool(
-            os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
-        )
-    except (OSError, AttributeError):
+        return path.is_junction()
+    except OSError:
         return False
 
 

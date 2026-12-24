@@ -209,10 +209,6 @@ pub struct ThreadQueueReplaceResponse {
     #[schemars(schema_with = "nullable_zero_or_one_schema")]
     #[ts(optional)]
     pub pending_submissions_superseded: Option<u8>,
-    /// Deprecated compatibility field; current servers always return zero.
-    /// Legacy servers could return one; neither value proves a provider request was prevented.
-    #[schemars(schema_with = "zero_or_one_schema")]
-    pub obsolete_model_requests_prevented: u8,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -236,10 +232,6 @@ pub struct ThreadQueueReplaceReceipt {
     #[schemars(schema_with = "nullable_zero_or_one_schema")]
     #[ts(optional)]
     pub pending_submissions_superseded: Option<u8>,
-    /// Deprecated compatibility field; current servers always return zero.
-    /// Legacy servers could return one.
-    #[schemars(schema_with = "zero_or_one_schema")]
-    pub obsolete_model_requests_prevented: u8,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -280,12 +272,6 @@ fn operation_id_pattern(
     let mut invalid_characters = String::json_schema(generator).into_object();
     invalid_characters.string().pattern = Some("[^0-9a-f:-]".to_owned());
     schema.subschemas().not = Some(Box::new(invalid_characters.into()));
-    schema.into()
-}
-
-fn zero_or_one_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-    let mut schema = u8::json_schema(generator).into_object();
-    schema.enum_values = Some(vec![0.into(), 1.into()]);
     schema.into()
 }
 

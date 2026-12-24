@@ -14,9 +14,7 @@ use super::require_queue_revision;
 use super::validate_queue_submission_id;
 use codex_app_server_protocol_types::ThreadQueueStartParams;
 use codex_app_server_protocol_types::ThreadQueueStartResponse;
-use codex_app_server_protocol_types::Turn;
 use codex_app_server_protocol_types::TurnItemsView;
-use codex_app_server_protocol_types::TurnStatus;
 use crate::request_processors::AgentStatus;
 use crate::request_processors::Arc;
 use crate::request_processors::Duration;
@@ -111,17 +109,8 @@ impl ThreadQueueRequestProcessor {
         // In that case replay the original start acknowledgement, not a
         // fabricated new turn or a claim about its present terminal status.
         ThreadQueueStartResponse {
-            turn: turn.unwrap_or_else(|| Turn {
-                id: turn_id,
-                items: Vec::new(),
-                items_view: TurnItemsView::NotLoaded,
-                error: None,
-                status: TurnStatus::InProgress,
-                started_at: None,
-                completed_at: None,
-                duration_ms: None,
-                timing: None,
-                surfaced_result: None,
+            turn: turn.unwrap_or_else(|| {
+                codex_app_server_protocol_projection::turn_start_acknowledgment(turn_id)
             }),
         }
     }

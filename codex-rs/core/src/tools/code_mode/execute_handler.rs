@@ -307,6 +307,7 @@ impl CodeModeExecuteHandler {
         &self,
         session: std::sync::Arc<crate::session::session::Session>,
         step_context: std::sync::Arc<crate::session::step_context::StepContext>,
+        tracker: crate::tools::context::SharedTurnDiffTracker,
         call_id: String,
         code: String,
         cancellation_token: tokio_util::sync::CancellationToken,
@@ -431,7 +432,7 @@ impl CodeModeExecuteHandler {
             // A first nested checked_status_v1 must see the delivery intent
             // before it checks plan closure, even if subscription had to wait.
             if pending_activity.is_none() {
-                code_mode_service.record_delivery_intent(&cell_id, &exec.turn, activity_rx.clone());
+                code_mode_service.record_delivery_intent(&cell_id, &exec.turn, activity_rx.clone(), tracker);
             }
             if !cancellation_token.is_cancelled() {
                 code_mode_service.mark_cell_ready_for_dispatch(&cell_id);
@@ -575,6 +576,7 @@ impl CodeModeExecuteHandler {
         let ToolInvocation {
             session,
             step_context,
+            tracker,
             call_id,
             tool_name,
             payload,
@@ -583,7 +585,7 @@ impl CodeModeExecuteHandler {
         } = invocation;
         match payload {
             ToolPayload::Custom { input } if is_exec_tool_name(&tool_name) => self
-                .execute(session, step_context, call_id, input, cancellation_token)
+                .execute(session, step_context, tracker, call_id, input, cancellation_token)
                 .await
                 .map(boxed_tool_output),
             _ => Err(FunctionCallError::RespondToModel(format!(

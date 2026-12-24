@@ -85,35 +85,11 @@ impl RetryOn {
 /// The operation receives a zero-based attempt index. If all allowed attempts
 /// fail, the final underlying error is returned unchanged.
 /// Use only for operations whose replay is safe. Otherwise use
-/// [`run_with_retry_non_idempotent`]. Local backoff grows exponentially up to
+/// [`run_with_retry_non_idempotent_observed`]. Local backoff grows exponentially up to
 /// 30 seconds per retry. Server advice is an uncapped minimum with bounded
 /// extra jitter when it dominates. Callers that need an elapsed-time budget
 /// must apply an outer deadline.
-pub async fn run_with_retry<T, F, Fut>(
-    policy: RetryPolicy,
-    make_req: impl FnMut() -> Request,
-    op: F,
-) -> Result<T, TransportError>
-where
-    F: Fn(Request, u64) -> Fut,
-    Fut: Future<Output = Result<T, TransportError>>,
-{
-    run_with_retry_observed(policy, make_req, op, None).await
-}
-
-pub async fn run_with_retry_observed<T, F, Fut>(
-    policy: RetryPolicy,
-    make_req: impl FnMut() -> Request,
-    op: F,
-    telemetry: Option<&dyn RequestTelemetry>,
-) -> Result<T, TransportError>
-where
-    F: Fn(Request, u64) -> Fut,
-    Fut: Future<Output = Result<T, TransportError>>,
-{
-    run_with_retry_observed_until(policy, make_req, op, telemetry, None).await
-}
-
+///
 /// Do not discard an authoritative failure to wait for a retry that cannot
 /// start before the caller's cutoff. The caller still bounds in-flight work.
 pub async fn run_with_retry_observed_until<T, F, Fut>(
@@ -190,18 +166,6 @@ where
 
 /// Runs a non-idempotent operation, replaying only failures that are proven to
 /// have happened before transport dispatch.
-pub async fn run_with_retry_non_idempotent<T, F, Fut>(
-    policy: RetryPolicy,
-    make_req: impl FnMut() -> Request,
-    op: F,
-) -> Result<T, TransportError>
-where
-    F: Fn(Request, u64) -> Fut,
-    Fut: Future<Output = Result<T, TransportError>>,
-{
-    run_with_retry_non_idempotent_observed(policy, make_req, op, None).await
-}
-
 pub async fn run_with_retry_non_idempotent_observed<T, F, Fut>(
     policy: RetryPolicy,
     make_req: impl FnMut() -> Request,

@@ -139,7 +139,6 @@ fn persist_tokens(
 pub(super) enum RefreshTrigger {
     Proactive,
     Requested,
-    Authority,
 }
 
 impl AuthManager {
@@ -171,13 +170,6 @@ impl AuthManager {
         self.refresh_token_internal(RefreshTrigger::Requested).await
     }
 
-    /// Attempt to refresh the current auth token from the authority that issued
-    /// it and update the shared cache. If the token refresh fails, returns the
-    /// error to the caller.
-    pub async fn refresh_token_from_authority(&self) -> Result<(), RefreshTokenError> {
-        self.refresh_token_internal(RefreshTrigger::Authority).await
-    }
-
     pub(super) async fn acquire_refresh_permit(&self) -> std::io::Result<Arc<OwnedSemaphorePermit>> {
         Arc::clone(&self.state.refresh_lock)
             .acquire_owned()
@@ -196,9 +188,6 @@ impl AuthManager {
         let refresh_permit = self.acquire_refresh_permit().await
             .map_err(|_| RefreshTokenError::permanent(REFRESH_TOKEN_UNKNOWN_MESSAGE))?;
         let proactive = match trigger {
-            RefreshTrigger::Authority => {
-                return self.refresh_current_revision(auth_revision, &refresh_permit, started).await;
-            }
             RefreshTrigger::Requested => false,
             RefreshTrigger::Proactive => true,
         };

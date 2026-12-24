@@ -218,6 +218,23 @@ impl Session {
         };
 
         let binding = turn_context.agent_task_binding.get().and_then(Option::as_ref);
+        // A queue acknowledgment is not a receiver dispatch. Preserve the
+        // pending peer identities with the retained terminal report, without
+        // consuming mail, waking a worker or attributing it to the receipt.
+        let mut diagnostics = protected_host_summary.unwrap_or_default().to_owned();
+        let peers = self.input_queue.pending_passive_mail().await.into_iter()
+            .filter(|mail| &mail.author != child_agent_path && &mail.recipient == child_agent_path
+                && crate::agent::control::agent_parent(mail.author.as_str()) == Some(parent_agent_path.as_str()))
+            .collect::<Vec<_>>();
+        if !peers.is_empty() {
+            if !diagnostics.is_empty() {
+                diagnostics.push('\n');
+            }
+            diagnostics.push_str(&format!(
+                "{} non-progress peer messages still queued; receiver use not established. Recover /pending_peer_mail in Full result recovery before integration.",
+                peers.len(),
+            ));
+        }
         let communication =
             crate::agent_communication::completion::inter_agent_completion_communication_with_diagnostics(
                 (&self.services.agent_control, &turn_context.config.codex_home),
@@ -226,7 +243,8 @@ impl Session {
                 &status,
                 handoff,
                 (binding, inline_attempt),
-                protected_host_summary,
+                (!diagnostics.is_empty()).then_some(diagnostics.as_str()),
+                &peers,
             ).await;
         let mut communication = match communication {
             Ok(Some(communication)) => communication,

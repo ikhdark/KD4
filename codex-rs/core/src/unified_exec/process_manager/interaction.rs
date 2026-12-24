@@ -358,6 +358,11 @@ impl UnifiedExecProcessManager {
         if !request.input.is_empty() && locked_process.has_exited() {
             return Err(UnifiedExecError::StdinProcessExited { process_id });
         }
+        if !request.input.is_empty() && locked_process.termination_was_requested() {
+            return Err(UnifiedExecError::StdinModeRefused {
+                message: "process shutdown requested; input was not delivered",
+            });
+        }
 
         let mut status_after_write = None;
         let mut input_error = None;
@@ -444,13 +449,11 @@ impl UnifiedExecProcessManager {
             } else {
                 let write = match write {
                     Some(write) => write,
-                    // The native send has no await after queue admission; cancellation
-                    // before that point leaves the input unsent. Preserve the cleanup
-                    // path for a write containing an undelivered interrupt.
-                    None if !request.input.contains(INTERRUPT) => {
-                        return Err(UnifiedExecError::process_failed(
-                            "stdin was not written before the yield deadline; nothing was queued, so retrying is safe and the session remains available".to_string(),
-                        ));
+                    // Only terminal input interprets embedded ETX. The lone
+                    // pipe interrupt was handled above; every other pipe write
+                    // is data. A timed-out send has not acquired admission.
+                    None if !prepared_handles.tty || !request.input.contains(INTERRUPT) => {
+                        return Err(UnifiedExecError::StdinQueueTimeout);
                     }
                     None => {
                         // The abandoned write contained Ctrl-C. Keep custody on the
@@ -588,7 +591,7 @@ impl UnifiedExecProcessManager {
             } else {
                 None
             },
-            error: input_error,
+            error: None,
             sandbox_denied: false,
             environment_receipt: process.environment_receipt(),
             validation: process.validation(),
@@ -625,9 +628,17 @@ impl UnifiedExecProcessManager {
             pending_deferred_completions: Vec::new(),
         };
 
-        self.finish_and_acknowledge(
+        // Retire and cache the command's own verdict first. A rejected
+        // interaction belongs only to the caller that attempted it.
+        let mut response = self.finish_and_acknowledge(
             &process, &output_buffer, tty, response, observed, start.elapsed(), deadline,
-        ).await
+        ).await?;
+        if let Some(error) = input_error {
+            response.error = Some(error);
+            response.validation_receipt_id = None;
+            response.criterion_evidence = None;
+        }
+        Ok(response)
     }
 
 }

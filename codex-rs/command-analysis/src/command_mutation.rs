@@ -1,6 +1,8 @@
 //! Read-only versus mutating classification of shell commands, from argv
 //! tokens alone. codex-core's turn diff tracker and tool history consume it.
 
+use codex_shell_command::git;
+use codex_shell_command::git::GlobalOption;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -99,13 +101,20 @@ fn is_direct_rustfmt_stdout(command: &[String]) -> bool {
     }
     let mut args = args.iter().map(String::as_str);
     let mut stdout = false;
+    let mut skip_children = false;
     while let Some(arg) = args.next() {
         match arg {
             "--emit" if !stdout && args.next() == Some("stdout") => stdout = true,
             "--emit=stdout" if !stdout => stdout = true,
             "--edition" if matches!(args.next(), Some("2015" | "2018" | "2021" | "2024")) => {}
             "--edition=2015" | "--edition=2018" | "--edition=2021" | "--edition=2024" => {}
-            // Reject overrides (including --config), --print-config destinations,
+            // This one override only limits module traversal. A comma-separated
+            // list could also change the emit mode; require the complete value.
+            "--config" if !skip_children && args.next() == Some("skip_children=true") => {
+                skip_children = true;
+            }
+            "--config=skip_children=true" if !skip_children => skip_children = true,
+            // Reject other overrides, --print-config destinations,
             // option terminators, toolchain selectors and unknown options.
             _ if arg.starts_with(['-', '+', '@']) => return false,
             _ => {}
@@ -335,6 +344,9 @@ fn is_known_mutating_command(command: &[String]) -> bool {
 
 fn is_known_mutating_argv(command: &[String]) -> bool {
     let command = crate::command_preflight::formatter::rustup_child(command).unwrap_or(command);
+    if crate::managed_cargo_lane::requests_source_changes(command) {
+        return true;
+    }
     // Structured argv already separates command position from argument data.
     let normalized = command
         .iter()
@@ -450,41 +462,27 @@ fn git_subcommand(tokens: &[String]) -> Option<&str> {
     if command_basename(tokens.first()?) != "git" {
         return None;
     }
-    let mut index = 1;
-    while let Some(token) = tokens.get(index).map(String::as_str) {
-        if matches!(
-            token,
-            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
-        ) {
-            index = index.saturating_add(2);
-            continue;
+    // Retain the mutation classifier's narrower spelling set. In particular
+    // it recognizes detached -C, inline --config-env and long --no-pager.
+    let (_, subcommand) = git::subcommand(&tokens[1..], |token, option| match option {
+        GlobalOption::Config(_) | GlobalOption::NoOptionalLocks => true,
+        GlobalOption::ConfigEnv(_) => token != "--config-env",
+        GlobalOption::NoPager => token == "--no-pager",
+        GlobalOption::Value(name) => {
+            token == "-C" || matches!(name, "--git-dir" | "--work-tree" | "--namespace" | "--exec-path")
         }
-        // Approval requires `--no-optional-locks` before `status`, so the
-        // only certifiable status spelling must still resolve its subcommand.
-        if matches!(
+        GlobalOption::Unknown => matches!(
             token,
-            "--no-pager"
-                | "--no-optional-locks"
-                | "--paginate"
+            "--paginate"
                 | "-p"
                 | "--literal-pathspecs"
                 | "--no-literal-pathspecs"
                 | "--glob-pathspecs"
                 | "--noglob-pathspecs"
                 | "--icase-pathspecs"
-        ) || token.starts_with("--git-dir=")
-            || (token.starts_with("-c") && token.len() > 2)
-            || token.starts_with("--work-tree=")
-            || token.starts_with("--namespace=")
-            || token.starts_with("--exec-path=")
-            || token.starts_with("--config-env=")
-        {
-            index = index.saturating_add(1);
-            continue;
-        }
-        return (!token.starts_with('-')).then_some(token);
-    }
-    None
+        ),
+    })?;
+    Some(subcommand)
 }
 
 /// True for a plain `git` invocation whose subcommand only reads repository state.
@@ -544,20 +542,16 @@ fn git_argv_only_observes(command: &[String]) -> bool {
     if !program.eq_ignore_ascii_case("git") && !program.eq_ignore_ascii_case("git.exe") {
         return false;
     }
-    let mut args = args.iter().map(String::as_str);
-    let subcommand = loop {
-        match args.next() {
-            // Exact argv case: -C changes cwd, whereas -c sets configuration.
-            Some("-C") if args.next().is_some() => {}
-            Some("-P" | "--no-pager" | "--no-optional-locks" | "--literal-pathspecs") => {}
-            Some(arg) => break arg,
-            None => return false,
-        }
+    let Some((index, subcommand)) = git::subcommand(args, |token, option| {
+        matches!(option, GlobalOption::NoPager | GlobalOption::NoOptionalLocks)
+            || matches!(token, "-C" | "--literal-pathspecs")
+    }) else {
+        return false;
     };
     // Every revision reader parses diff options, including --output. Keep
     // checking after `--`: an option value could have consumed the terminator.
     is_read_only_git_subcommand(subcommand)
-        && !args.any(|arg| {
+        && !args[index + 1..].iter().any(|arg| {
             abbreviates_long_option(arg, "output")
                 || (subcommand == "grep"
                     && (abbreviates_long_option(arg, "open-files-in-pager")
@@ -640,6 +634,20 @@ fn mutating_command_paths(command: &[String], cwd: Option<&Path>) -> Option<BTre
         })
         .collect::<Option<BTreeSet<_>>>()?;
     (!paths.is_empty()).then_some(paths)
+}
+
+/// Additional spellings for rechecking already-observed files, not a write set
+/// or authority to open an operand. Keep structured argv boundaries intact.
+pub fn wrapped_source_hints(command: &[String]) -> Vec<String> {
+    if let Some((_, script)) = codex_shell_command::powershell::extract_powershell_command(command) {
+        if let Some(commands) =
+            codex_shell_command::powershell::parse_powershell_command_into_plain_commands(command)
+        {
+            return commands.into_iter().flatten().collect();
+        }
+        return shell_filter_tokens(script);
+    }
+    simple_wrapped_script_argv(command).unwrap_or_default()
 }
 
 /// The argv of a shell wrapper whose single script is one plain command: no

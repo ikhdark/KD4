@@ -1,5 +1,4 @@
 use crate::facts::AcceptedLineFingerprint;
-use crate::facts::AppInvocation;
 use crate::facts::CodexCompactionEvent;
 use crate::facts::CodexErrKind;
 
@@ -9,7 +8,6 @@ use crate::facts::CompactionStatus;
 use crate::facts::CompactionTrigger;
 
 use crate::facts::HookRunFact;
-use crate::facts::InvocationType;
 use crate::facts::PluginInstallRequested;
 use crate::facts::PluginState;
 use crate::facts::SubAgentThreadStartedInput;
@@ -43,8 +41,6 @@ pub enum AppServerRpcTransport {
 #[serde(untagged)]
 pub(crate) enum TrackEventRequest {
     ThreadInitialized(ThreadInitializedEvent),
-    AppMentioned(CodexAppMentionedEventRequest),
-    AppUsed(CodexAppUsedEventRequest),
     HookRun(CodexHookRunEventRequest),
     Compaction(Box<CodexCompactionEventRequest>),
 
@@ -130,7 +126,6 @@ pub(crate) struct ThreadInitializedEvent {
     pub(crate) event_params: ThreadInitializedEventParams,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FinalApprovalOutcome {
@@ -144,7 +139,6 @@ pub(crate) enum FinalApprovalOutcome {
     UserAborted,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ToolItemTerminalStatus {
@@ -155,7 +149,6 @@ pub(crate) enum ToolItemTerminalStatus {
     Unknown,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ToolItemFailureKind {
@@ -197,7 +190,6 @@ pub(crate) struct CodexToolItemEventBase {
     pub(crate) requested_network_access: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ReviewSubjectKind {
@@ -207,14 +199,12 @@ pub(crate) enum ReviewSubjectKind {
     NetworkAccess,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Reviewer {
     User,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ReviewTrigger {
@@ -224,7 +214,6 @@ pub(crate) enum ReviewTrigger {
     ExecveIntercept,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ReviewStatus {
@@ -233,7 +222,6 @@ pub(crate) enum ReviewStatus {
     Aborted,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ReviewResolution {
@@ -270,7 +258,7 @@ pub(crate) struct CodexReviewEventRequest {
     pub(crate) event_type: &'static str,
     pub(crate) event_params: CodexReviewEventParams,
 }
-#[allow(dead_code)]
+
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum WebSearchActionKind {
@@ -396,29 +384,6 @@ pub(crate) struct CodexImageGenerationEventParams {
 pub(crate) struct CodexImageGenerationEventRequest {
     pub(crate) event_type: &'static str,
     pub(crate) event_params: CodexImageGenerationEventParams,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexAppMetadata {
-    pub(crate) connector_id: Option<String>,
-    pub(crate) thread_id: Option<String>,
-    pub(crate) turn_id: Option<String>,
-    pub(crate) app_name: Option<String>,
-    pub(crate) product_client_id: Option<String>,
-    pub(crate) invoke_type: Option<InvocationType>,
-    pub(crate) model_slug: Option<String>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexAppMentionedEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) event_params: CodexAppMetadata,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexAppUsedEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) event_params: CodexAppMetadata,
 }
 
 #[derive(Serialize)]
@@ -662,21 +627,6 @@ pub(crate) fn plugin_state_event_type(state: PluginState) -> &'static str {
         PluginState::Uninstalled => "codex_plugin_uninstalled",
         PluginState::Enabled => "codex_plugin_enabled",
         PluginState::Disabled => "codex_plugin_disabled",
-    }
-}
-
-pub(crate) fn codex_app_metadata(
-    tracking: &TrackEventsContext,
-    app: AppInvocation,
-) -> CodexAppMetadata {
-    CodexAppMetadata {
-        connector_id: app.connector_id,
-        thread_id: Some(tracking.thread_id.clone()),
-        turn_id: Some(tracking.turn_id.clone()),
-        app_name: app.app_name,
-        product_client_id: Some(tracking.product_client_id.clone()),
-        invoke_type: app.invocation_type,
-        model_slug: Some(tracking.model_slug.clone()),
     }
 }
 

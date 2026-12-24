@@ -394,8 +394,8 @@ impl RetainedPatches {
         committed: &AppliedPatchDelta,
         observed_source: Option<Value>,
     ) -> Option<Value> {
-        // Never derive a retry from uncertain writes, or guess which changes ran.
-        if !committed.is_exact() {
+        // Restored endpoints do not clear a separate retained-file obligation.
+        if !committed.is_exact() || committed.has_cleanup() {
             return None;
         }
         let args = codex_apply_patch::parse_patch(patch).ok()?;
@@ -406,17 +406,6 @@ impl RetainedPatches {
             return None;
         }
         if count >= args.hunks.len() {
-            return None;
-        }
-        // Discard can fail after all updates settled, including byte-identical
-        // hunks which have no entry in changes(). Only cleanup remains then.
-        let manifest = committed.manifest();
-        if manifest.iter().any(|entry| !entry.cleanup_required.is_empty())
-            && manifest.iter().all(|entry| !entry.rolled_back && matches!(entry.outcome,
-                codex_apply_patch::PatchFileOutcome::Committed | codex_apply_patch::PatchFileOutcome::Unchanged))
-            && manifest.iter().flat_map(|entry| &entry.hunk_ordinals).copied()
-                .collect::<BTreeSet<_>>().into_iter().eq(1..=args.hunks.len())
-        {
             return None;
         }
         let mut by_endpoint: std::collections::HashMap<PathUri, Vec<(usize, &Hunk)>> = std::collections::HashMap::new();
@@ -495,9 +484,16 @@ fn render_patch(hunks: &[Hunk], guards: &[FileRevisionGuard]) -> String {
     for guard in guards {
         text.push_str(&format!("*** Guard File: {}\n*** Expect: ", guard.path.display()));
         match &guard.expected_sha256 {
-            Some(hash) => text.push_str(&format!("sha256:{hash}\n")),
-            None => text.push_str("absent\n"),
+            Some(hash) => text.push_str(&format!("sha256:{hash}")),
+            None => text.push_str("absent"),
         }
+        if let Some(object) = &guard.object {
+            text.push_str(&format!(" object:{object}"));
+        }
+        if let Some(endpoint) = &guard.endpoint {
+            text.push_str(&format!(" endpoint:{}", endpoint.as_str()));
+        }
+        text.push('\n');
     }
     for hunk in hunks {
         match hunk {

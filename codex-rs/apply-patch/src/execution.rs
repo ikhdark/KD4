@@ -29,7 +29,6 @@ use crate::placeholder;
 use crate::preflight::capture_destination_preimages_interruptible;
 use crate::preflight::endpoints;
 use crate::preflight::ensure_rebased_updates_keep_their_sites;
-use crate::preflight::finish_preflight;
 use crate::preflight::preflight_hunks_interruptible;
 use crate::preflight::validate_revision_guards_interruptible;
 use crate::transaction;
@@ -51,6 +50,7 @@ pub(super) async fn apply_hunks_with_verified_action(
     sandbox: Option<&FileSystemSandboxContext>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
     action: &ApplyPatchAction,
+    policy: Option<crate::PublicationPolicy>,
 ) -> Result<AppliedPatchDelta, ApplyPatchFailure> {
     let mut delta = AppliedPatchDelta::unattempted(hunks, cwd);
     let mut retained_deletions = RetainedDeletions::new();
@@ -63,32 +63,41 @@ pub(super) async fn apply_hunks_with_verified_action(
         if hunks.is_empty() {
             anyhow::bail!("No files were modified.");
         }
-        let endpoints::MutationEndpoints { previous_updates, resolved, conflicts } =
-            endpoints::resolve_mutation_endpoints(hunks, cwd, fs, sandbox, is_cancelled).await?;
-        // A verified action can acquire new aliases before admission.
-        finish_preflight(conflicts)?;
-        _transaction = transaction::acquire(hunks, revision_guards, cwd, fs, sandbox, Some(&resolved), is_cancelled).await?;
-        validate_revision_guards_interruptible(revision_guards, cwd, fs, sandbox, is_cancelled).await?;
-        let destinations = capture_destination_preimages_interruptible(hunks, cwd, fs, sandbox, is_cancelled).await?;
-        anyhow::ensure!(destinations == action.destination_preimages,
-            "patch destination changed after verification; no files were changed");
+        let endpoints::MutationEndpoints { previous_updates, bound, .. } = &action.endpoints;
+        _transaction = transaction::acquire(&action.endpoints, fs, is_cancelled).await?;
+        action.endpoints.revalidate(fs, sandbox, is_cancelled).await?;
+        validate_revision_guards_interruptible(revision_guards, bound, cwd, fs, sandbox, is_cancelled).await?;
+        let destinations = capture_destination_preimages_interruptible(hunks, bound, cwd, fs, sandbox, is_cancelled, None).await?;
+        let guarded = !bound.is_empty();
+        endpoints::verify_revision(destinations == action.destination_preimages, guarded,
+            || "patch destination changed after verification; no files were changed".into())?;
         let prepared = preflight_hunks_interruptible(
-            hunks, &previous_updates, cwd, fs, sandbox, is_cancelled, Some(&action.prepared),
-            PreflightConflicts::default(),
+            hunks, previous_updates, cwd, fs, sandbox, is_cancelled, Some(&action.prepared),
+            PreflightConflicts::default(), bound,
         ).await?;
         for (path, change) in action.changes() {
             check_patch_cancelled(is_cancelled)?;
             if let ApplyPatchFileChange::Delete { content } = change {
-                anyhow::ensure!(fs.read_file_text(path, sandbox).await? == *content,
-                    "delete source changed after verification; refusing to delete {path}");
+                endpoints::verify_revision(
+                    endpoints::read_text(fs, path, bound.get(path), sandbox).await? == *content,
+                    guarded, || format!("delete source changed after verification; refusing to delete {path}"),
+                )?;
                 let index = hunks.iter().position(|hunk| hunk.resolve_path(cwd).ok().as_ref() == Some(path))
                     .context("verified delete is missing from patch")?;
-                anyhow::ensure!(prepared[index].as_ref().is_some_and(|source| source.original_contents.as_ref() == content),
-                    "delete source changed during preparation; refusing to delete {path}");
+                endpoints::verify_revision(
+                    prepared[index].as_ref().is_some_and(|source| source.original_contents.as_ref() == content),
+                    guarded, || format!("delete source changed during preparation; refusing to delete {path}"),
+                )?;
             }
         }
-        ensure_rebased_updates_keep_their_sites(hunks, cwd, &previous_updates, &prepared, action)?;
-        apply_hunks_to_files(hunks, revision_guards, cwd, fs, sandbox, &mut delta, &mut retained_deletions, &mut created_parents, prepared, &destinations, is_cancelled).await
+        ensure_rebased_updates_keep_their_sites(hunks, cwd, previous_updates, &prepared, action)?;
+        if let Some(policy) = policy {
+            action.check_candidates(&prepared, policy, true).map_err(anyhow::Error::msg)?;
+        }
+        apply_hunks_to_files(
+            hunks, revision_guards, cwd, fs, sandbox, &mut delta, &mut retained_deletions,
+            &mut created_parents, prepared, &destinations, &action.endpoints, is_cancelled,
+        ).await
     }
     .await;
     match result {
@@ -105,18 +114,28 @@ pub(super) async fn apply_hunks_with_verified_action(
                 }
             }
             for (path, files) in retained_deletions {
+                // Use the same endpoint that the native publisher bound to
+                // the opened object. A final link may now point elsewhere.
+                let endpoint = if fs.uses_host_native_paths() {
+                    delta.endpoint_uri(&path.to_path_buf())
+                } else {
+                    Some(path.clone())
+                };
                 for (ordinal, (file, content)) in files.into_iter().enumerate() {
                     use codex_exec_server::FileMutationOutcome;
                     // Discard mutates the recovery object, not the published endpoint.
                     // Never invalidate the latter's write receipt on a cleanup error.
                     let retained_path = file.path.clone();
-                    let result = fs.mutate_file_if_matches_with_retention(
-                        &path,
-                        Some(content.into_bytes()),
-                        None,
-                        codex_exec_server::FileMutationRetention::DiscardDeleted(file),
-                        sandbox,
-                    ).await;
+                    let result = match &endpoint {
+                        Some(endpoint) => fs.mutate_file_if_matches_with_retention(
+                            endpoint,
+                            Some(content.into_bytes()),
+                            None,
+                            codex_exec_server::FileMutationRetention::DiscardDeleted(file),
+                            sandbox,
+                        ).await,
+                        None => Err(io::Error::other("missing retained publication endpoint")),
+                    };
                     let (retained_path, message) = match result {
                         Ok(FileMutationOutcome::Committed) => continue,
                         Ok(FileMutationOutcome::CommittedCleanupRequired { retained_path, message }) => {
@@ -126,10 +145,12 @@ pub(super) async fn apply_hunks_with_verified_action(
                             delta.exact = false;
                             (retained_path, message)
                         }
-                        Ok(FileMutationOutcome::CommittedRetained { file }) => {
+                        Ok(FileMutationOutcome::CommittedRetained { file })
+                        | Ok(FileMutationOutcome::CommittedObject { original: Some(file), .. }) => {
                             (file.path, "executor retained the object during discard".into())
                         }
-                        Ok(FileMutationOutcome::Conflict | FileMutationOutcome::Unchanged) => {
+                        Ok(FileMutationOutcome::CommittedObject { original: None, .. }
+                            | FileMutationOutcome::Conflict | FileMutationOutcome::Unchanged) => {
                             (retained_path, "executor did not confirm discard".into())
                         }
                         Err(error) => (retained_path, error.to_string()),
@@ -179,12 +200,18 @@ pub(super) async fn apply_hunks_with_verified_action(
                 .downcast_ref::<PatchRecoveryRequired>()
                 .map(|recovery| &recovery.path);
             let mut rollback_errors =
-                rollback_committed_changes(&mut delta, &mut retained_deletions, fs, sandbox, recovery_path).await;
+                rollback_committed_changes(
+                    &mut delta, &mut retained_deletions, fs, sandbox, recovery_path,
+                    endpoints::has_binding(revision_guards),
+                ).await;
             delta.manifest.finish_rollback();
             let parent_rollback_errors = created_parents.rollback().await;
-            if !parent_rollback_errors.is_empty() {
-                // Not all effects are file endpoints: failed removal can
-                // leave a directory even when the file delta is empty.
+            if !parent_rollback_errors.is_empty()
+                || error.downcast_ref::<io::Error>()
+                    .is_some_and(codex_exec_server::is_patch_parent_recovery_required)
+            {
+                // Failed creation can leave a parent before a lease was
+                // returned, even if the destination file is still absent.
                 delta.exact = false;
             }
             rollback_errors.extend(parent_rollback_errors);

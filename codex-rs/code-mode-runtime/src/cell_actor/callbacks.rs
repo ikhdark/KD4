@@ -38,7 +38,7 @@ pub(super) fn spawn_notification<H: CellHost>(
     invocation: NotificationInvocation,
     runtime_tx: std::sync::mpsc::Sender<RuntimeCommand>,
     cancellation_token: CancellationToken,
-    task_failure_handler: Option<TaskFailureHandler>,
+    task_failure_handler: TaskFailureHandler,
 ) {
     let NotificationInvocation { id, call_id, text } = invocation;
     tasks.spawn(async move {
@@ -94,7 +94,7 @@ pub(super) fn spawn_notification<H: CellHost>(
             let _ = runtime_tx.send(command);
         }
         if let Some(failure_reason) = failure_reason {
-            report_task_failure(task_failure_handler.as_ref(), failure_reason);
+            report_task_failure(&task_failure_handler, failure_reason);
         }
     });
 }
@@ -132,15 +132,12 @@ pub(super) fn spawn_tool<H: CellHost>(
     invocation: CellToolCall,
     runtime_tx: std::sync::mpsc::Sender<RuntimeCommand>,
     cancellation: NestedCancellation,
-    task_failure_handler: Option<TaskFailureHandler>,
+    task_failure_handler: TaskFailureHandler,
 ) {
     tasks.spawn(async move {
         let mut invocation = invocation;
         let id = invocation.id.clone();
-        let tool_name = match &invocation.name.namespace {
-            Some(namespace) => format!("{namespace}__{}", invocation.name.name),
-            None => invocation.name.name.clone(),
-        };
+        let tool_name = invocation.name.to_string();
         let timeout_tool_name = tool_name.clone();
         let timeout = invocation.timeout;
         let timeout_cancellation = cancellation.clone();
@@ -272,7 +269,7 @@ pub(super) fn spawn_tool<H: CellHost>(
             "code mode nested tool result enqueued for runtime"
         );
         if let Some(failure_reason) = failure_reason {
-            report_task_failure(task_failure_handler.as_ref(), failure_reason);
+            report_task_failure(&task_failure_handler, failure_reason);
         }
     });
 }
@@ -283,7 +280,7 @@ pub(super) async fn finish_callbacks(
     notification_tasks: &mut JoinSet<()>,
     tool_tasks: &mut JoinSet<()>,
     completion: CallbackCompletion,
-    task_failure_handler: Option<&TaskFailureHandler>,
+    task_failure_handler: &TaskFailureHandler,
 ) {
     // The cell is going away, so every call still running under it is stopped
     // by the runtime rather than by the user. A call that already recorded its
@@ -317,7 +314,7 @@ pub(super) async fn finish_callbacks(
 pub(super) fn report_task_result(
     task_result: Option<Result<(), tokio::task::JoinError>>,
     description: &str,
-    task_failure_handler: Option<&TaskFailureHandler>,
+    task_failure_handler: &TaskFailureHandler,
 ) {
     if let Some(Err(err)) = task_result
         && !err.is_cancelled()
@@ -329,17 +326,15 @@ pub(super) fn report_task_result(
     }
 }
 
-fn report_task_failure(task_failure_handler: Option<&TaskFailureHandler>, failure_reason: String) {
+fn report_task_failure(task_failure_handler: &TaskFailureHandler, failure_reason: String) {
     warn!("{failure_reason}");
-    if let Some(task_failure_handler) = task_failure_handler {
-        task_failure_handler(failure_reason);
-    }
+    task_failure_handler(failure_reason);
 }
 
 async fn drain_tasks(
     tasks: &mut JoinSet<()>,
     description: &str,
-    task_failure_handler: Option<&TaskFailureHandler>,
+    task_failure_handler: &TaskFailureHandler,
 ) {
     while let Some(result) = tasks.join_next().await {
         report_task_result(Some(result), description, task_failure_handler);
@@ -349,7 +344,7 @@ async fn drain_tasks(
 async fn drain_tasks_bounded(
     tasks: &mut JoinSet<()>,
     description: &str,
-    task_failure_handler: Option<&TaskFailureHandler>,
+    task_failure_handler: &TaskFailureHandler,
 ) {
     if tasks.is_empty() {
         return;

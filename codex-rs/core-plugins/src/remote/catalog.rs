@@ -91,6 +91,11 @@ const REMOTE_INSTALLED_MARKETPLACE_DISPLAY_ORDER: [(&str, &str); 6] = [
     ),
 ];
 
+pub(crate) fn is_remote_marketplace(name: &str) -> bool {
+    REMOTE_INSTALLED_MARKETPLACE_DISPLAY_ORDER.iter()
+        .any(|(remote, _)| name.eq_ignore_ascii_case(remote))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct RecommendedPluginsResponse {
     #[serde(default)]

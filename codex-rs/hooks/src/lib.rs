@@ -44,6 +44,5 @@ pub use output_spill::retain_hook_completion_output;
 pub use registry::HookListOutcome;
 pub use registry::Hooks;
 pub use registry::HooksConfig;
-pub use registry::list_hooks;
 pub use registry::list_hooks_cancellable;
 pub use schema::write_schema_fixtures;

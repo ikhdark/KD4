@@ -11,7 +11,6 @@ use crate::context::world_state::PluginsInstructionsState;
 use crate::context::world_state::SubagentsState;
 use crate::context::world_state::WorldState;
 use codex_conversation::context::world_state::EnvironmentState;
-use codex_extension_api::TurnInputEnvironment;
 use codex_extension_api::WorldStateContributionInput;
 use futures::StreamExt;
 use futures::stream::FuturesOrdered;
@@ -118,18 +117,8 @@ impl Session {
                     && step_context.mcp.plugins_available(),
             ));
         }
-        let ready_selected_capability_roots = step_context
-            .selected_capability_roots
-            .iter()
-            .map(|root| root.selected_root().clone())
-            .collect::<Vec<_>>();
-        let local_environment = step_context.environments.primary().map(|environment| {
-            TurnInputEnvironment {
-                environment_id: environment.environment_id.clone(),
-                cwd: environment.native_cwd().clone(),
-                file_system_sandbox: codex_file_system::FileSystemSandboxContext::default(),
-            }
-        });
+        let environment =
+            step_context.extension_environment(&self.services.selected_capability_roots);
         let cwd = step_context
             .environments
             .cwd()
@@ -151,11 +140,10 @@ impl Session {
                 thread_id: self.thread_id(),
                 turn_id: turn_context.sub_id.as_str(),
                 cwd,
-                local_environment: local_environment.as_ref(),
-                ready_selected_capability_roots: &ready_selected_capability_roots,
-                bound_selected_capability_roots: &step_context.selected_capability_roots,
-                selected_capability_roots_complete: step_context.selected_capability_roots.len()
-                    == self.services.selected_capability_roots.len(),
+                local_environment: environment.local.as_ref(),
+                ready_selected_capability_roots: &environment.ready_roots,
+                bound_selected_capability_roots: environment.bound_roots,
+                selected_capability_roots_complete: environment.roots_complete,
                 session_store: &self.services.session_extension_data,
                 thread_store: &self.services.thread_extension_data,
                 turn_store: turn_context.extension_data.as_ref(),

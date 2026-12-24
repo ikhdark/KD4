@@ -86,6 +86,20 @@ pub(crate) struct WorkspaceHookMutationReceipt {
 }
 
 impl WorkspaceHookMutationReceipt {
+    pub(crate) async fn record(session: &Session, tracker: &SharedTurnDiffTracker) -> Self {
+        let receipt = {
+            let mut tracker = crate::tools::tool_dispatch_trace::observe_resource_wait(
+                "resource:diff_tracker",
+                tracker.lock(),
+            ).await;
+            let before_revision = tracker.current_mutation_revision();
+            tracker.record_unknown_mutation();
+            Self { before_revision, after_revision: tracker.current_mutation_revision() }
+        };
+        session.invalidate_tool_history_sources(None, None).await;
+        receipt
+    }
+
     pub(crate) fn covers_only_hook_effect(&self, candidate: u64, current: u64) -> bool {
         self.before_revision == candidate
             && self.after_revision == current
@@ -170,20 +184,7 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
             std::task::Poll::Pending => hook.await,
         };
         let mutation_receipt = if entered.load(std::sync::atomic::Ordering::Acquire) {
-            let receipt = {
-                let mut tracker = crate::tools::tool_dispatch_trace::observe_resource_wait(
-                    "resource:diff_tracker",
-                    tracker.lock(),
-                ).await;
-                let before_revision = tracker.current_mutation_revision();
-                tracker.record_unknown_mutation();
-                Some(WorkspaceHookMutationReceipt {
-                    before_revision,
-                    after_revision: tracker.current_mutation_revision(),
-                })
-            };
-            session.invalidate_tool_history_sources(None, None).await;
-            receipt
+            Some(WorkspaceHookMutationReceipt::record(&session, &tracker).await)
         } else {
             None
         };

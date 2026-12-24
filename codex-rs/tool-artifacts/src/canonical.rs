@@ -23,7 +23,8 @@ use crate::{
 };
 use crate::canonical::metadata::{CanonicalMetadataBudget, normalized_unavailable_ranges};
 use crate::canonical::staging::{
-    ARTIFACT_STAGE_ADMISSION_WAIT, StageOwner, StagedLogicalSegment, retained_staged_segment,
+    ARTIFACT_STAGE_ADMISSION_WAIT, NativeStageSlot, StageAdmission, StageOwner, StagedLogicalSegment,
+    acquire_native_stage_slot_blocking, retained_staged_segment, stage_logical_segments_blocking,
 };
 use crate::logical_transaction::finish_logical_artifact_transaction;
 use crate::retention::index::{RetentionIndexToken, publish_known_path, reject_stale_delta};
@@ -33,9 +34,20 @@ use crate::retention::locks::{
     retention_sweep_permit_blocking_with_deadline,
 };
 
+enum StageSource<'a> {
+    Create {
+        slot: NativeStageSlot,
+        backing: Option<&'a str>,
+    },
+    Attach {
+        home: &'a Path,
+        deadline: tokio::time::Instant,
+        existing_bytes: u64,
+        base_lease: File,
+    },
+}
+
 pub(super) struct StagedCanonicalOutput {
-    pub(super) directory: PathBuf,
-    pub(super) id: ToolOutputArtifactId,
     pub(super) canonical: CanonicalToolResult,
     pub(super) metadata_budget: CanonicalMetadataBudget,
     pub(super) existing_bytes: Option<u64>,
@@ -43,7 +55,10 @@ pub(super) struct StagedCanonicalOutput {
     pub(super) segments: Vec<StagedLogicalSegment>,
     pub(super) base_lease: Option<File>,
     pub(super) _residency: Arc<File>,
-    pub(super) _stage_owner: StageOwner,
+    owner: StageOwner,
+    // Field drop order keeps both permits through file cleanup and slot
+    // release, including failed commits, cancellation and prefix retries.
+    _admission: StageAdmission,
 }
 
 pub(super) struct PreparedCanonicalCommit {
@@ -156,10 +171,101 @@ fn metadata_write_error(err: std::io::Error) -> String {
     format!("failed to write artifact metadata: {err}")
 }
 
+fn failed_stage(
+    canonical: &CanonicalToolResult,
+    id: ToolOutputArtifactId,
+    retained_bytes: u64,
+    error: String,
+) -> CanonicalOutputArtifact {
+    CanonicalOutputArtifact {
+        id: Some(id),
+        retained_bytes,
+        complete: false,
+        unavailable_ranges: normalized_unavailable_ranges(
+            canonical.exact_bytes, &canonical.unavailable_ranges, retained_bytes,
+        ),
+        error: Some(error),
+    }
+}
+
 impl StagedCanonicalOutput {
+    fn stage(
+        admission: StageAdmission,
+        directory: PathBuf,
+        id: ToolOutputArtifactId,
+        canonical: CanonicalToolResult,
+        metadata_budget: CanonicalMetadataBudget,
+        residency: Arc<File>,
+        source: StageSource<'_>,
+    ) -> Result<Self, CanonicalOutputArtifact> {
+        let existing_bytes = match &source {
+            StageSource::Create { .. } => None,
+            StageSource::Attach { existing_bytes, .. } => Some(*existing_bytes),
+        };
+        let retained_bytes = existing_bytes.unwrap_or_default();
+        let failed = |error| failed_stage(&canonical, id, retained_bytes, error);
+        let staged_end = metadata_budget
+            .staged_end(canonical.bytes.len(), existing_bytes)
+            .map_err(failed)?;
+        let (slot, backing, base_lease) = match source {
+            StageSource::Create { slot, backing } => (slot, backing, None),
+            StageSource::Attach { home, deadline, base_lease, .. } => {
+                // A verified exact reattachment already returned without
+                // competing for a native slot or recovering a generation.
+                let slot = acquire_native_stage_slot_blocking(home, deadline)
+                    .map_err(|error| failed(error.to_string()))?;
+                (slot, None, Some(base_lease))
+            }
+        };
+        let owner = StageOwner::acquire(directory, id, slot).map_err(|error| CanonicalOutputArtifact {
+            id: Some(id),
+            retained_bytes,
+            complete: false,
+            unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
+            error: Some(error.to_string()),
+        })?;
+        let shared = backing
+            .filter(|_| staged_end == canonical.bytes.len())
+            .and_then(|backing| create::stage_shared_source_backing(&owner, backing, &canonical));
+        let (segments, base_lease) = if let Some((segments, lease)) = shared {
+            (segments, Some(lease))
+        } else {
+            let segments = stage_logical_segments_blocking(
+                &owner,
+                &canonical.bytes[retained_bytes as usize..staged_end],
+                retained_bytes,
+                u32::from(existing_bytes.is_some()),
+            ).map_err(|(start, path, error)| {
+                let label = if existing_bytes.is_some() { "artifact segment " } else { "" };
+                CanonicalOutputArtifact {
+                    id: Some(id),
+                    retained_bytes: start,
+                    complete: false,
+                    unavailable_ranges: vec![CanonicalByteRange::new(start, canonical.exact_bytes)],
+                    error: Some(format!("failed to stage {label}`{}`: {error}", path.display())),
+                }
+            })?;
+            (segments, base_lease)
+        };
+        let prepared = PreparedCanonicalCommit::new(
+            &canonical, id, &metadata_budget, existing_bytes, &segments, None,
+        ).map_err(failed)?;
+        Ok(Self {
+            canonical,
+            metadata_budget,
+            existing_bytes,
+            prepared,
+            segments,
+            base_lease,
+            _residency: residency,
+            owner,
+            _admission: admission,
+        })
+    }
+
     fn failed_install(&self, start: u64, staged_path: &Path, err: std::io::Error) -> CanonicalOutputArtifact {
         CanonicalOutputArtifact {
-            id: Some(self.id),
+            id: Some(self.owner.id),
             retained_bytes: start,
             complete: false,
             unavailable_ranges: vec![CanonicalByteRange::new(start, self.canonical.exact_bytes)],
@@ -171,16 +277,7 @@ impl StagedCanonicalOutput {
     }
 
     pub(super) fn failed(&self, error: String) -> CanonicalOutputArtifact {
-        let retained_bytes = self.existing_bytes.unwrap_or_default();
-        CanonicalOutputArtifact {
-            id: Some(self.id),
-            retained_bytes,
-            complete: false,
-            unavailable_ranges: normalized_unavailable_ranges(
-                self.canonical.exact_bytes, &self.canonical.unavailable_ranges, retained_bytes,
-            ),
-            error: Some(error),
-        }
+        failed_stage(&self.canonical, self.owner.id, self.existing_bytes.unwrap_or_default(), error)
     }
 
     // Creation and attachment hold their own leases through the transaction
@@ -207,7 +304,7 @@ impl StagedCanonicalOutput {
             }
         };
         CanonicalOutputArtifact {
-            id: Some(self.id),
+            id: Some(self.owner.id),
             retained_bytes: prepared.retained_bytes,
             complete: error.is_none() && prepared.complete,
             unavailable_ranges: std::mem::take(&mut prepared.unavailable_ranges),
@@ -225,7 +322,7 @@ impl StagedCanonicalOutput {
         }
         self.prepared.metadata_bytes = Vec::new();
         match PreparedCanonicalCommit::new(
-            &self.canonical, self.id, &self.metadata_budget, self.existing_bytes,
+            &self.canonical, self.owner.id, &self.metadata_budget, self.existing_bytes,
             &self.segments, Some(retained_bytes),
         ) {
             Ok(prepared) => {
@@ -243,8 +340,8 @@ pub(super) async fn commit_staged_canonical_output(
         StagedCanonicalOutput, OwnedSemaphorePermit, tokio::time::Instant,
     ) -> Result<CanonicalOutputArtifact, Box<StagedCanonicalOutput>>
         + Copy + Send + 'static,
-) -> Result<(CanonicalOutputArtifact, Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>), tokio::task::JoinError> {
-    let (root, semaphore) = retention_sweep_admission_for_directory(&staged.directory).await?;
+) -> Result<CanonicalOutputArtifact, tokio::task::JoinError> {
+    let (root, semaphore) = retention_sweep_admission_for_directory(&staged.owner.directory).await?;
     let deadline = tokio::time::Instant::now() + ARTIFACT_STAGE_ADMISSION_WAIT;
     loop {
         let admission_started = std::time::Instant::now();
@@ -261,22 +358,14 @@ pub(super) async fn commit_staged_canonical_output(
                 record_retention_sweep_permit_failure(&root, &error);
                 // Dropping staged also cleans its files and releases the native
                 // slot. Keep that I/O off the asynchronous executor.
-                return tokio::task::spawn_blocking(move || (staged.failed(error), None)).await;
+                return tokio::task::spawn_blocking(move || staged.failed(error)).await;
             }
         };
-        // The blocking worker owns admission even if the async coordinator is
-        // cancelled. Release it after commit and staging cleanup, not after
-        // the separate registration or receipt-completion callback.
-        let (result, admission) = tokio::task::spawn_blocking(move || {
-            let admission = staged._stage_owner._admission.take();
-            (commit(staged, permit, deadline), admission)
-        }).await?;
-        match result {
-            Ok(artifact) => return Ok((artifact, admission)),
-            Err(mut retry) => {
-                retry._stage_owner._admission = admission;
-                staged = *retry;
-            }
+        // Keep admission on the staged value through any retry. A detached
+        // worker cleans it up before completion can run on the coordinator.
+        match tokio::task::spawn_blocking(move || commit(staged, permit, deadline)).await? {
+            Ok(artifact) => return Ok(artifact),
+            Err(retry) => staged = *retry,
         }
     }
 }

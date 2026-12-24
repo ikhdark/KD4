@@ -3,7 +3,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use codex_tools::CanonicalByteRange;
 use codex_utils_string::TokenCountEstimate;
-use codex_utils_string::approx_token_count_exceeds;
+use codex_protocol::artifact::script_pages::serialized_len;
 use serde::Serialize;
 
 use crate::{
@@ -12,8 +12,8 @@ use crate::{
 };
 
 pub(crate) fn response_fits_recovery_token_ceiling(value: &impl Serialize, token_ceiling: usize) -> bool {
-    serde_json::to_string(value)
-        .is_ok_and(|rendered| !approx_token_count_exceeds(&rendered, token_ceiling))
+    serialized_len(value)
+        .is_ok_and(|bytes| TokenCountEstimate::from_byte_count(bytes).tokens() <= token_ceiling)
 }
 
 pub(crate) fn response_fits_recovery_retry_avoidance_ceiling(
@@ -48,8 +48,8 @@ pub(crate) struct SelectorPartCost {
 pub(crate) fn selector_serialized_cost(value: &ToolOutputSelectorResult) -> SelectorPartCost {
     // These typed JSON values contain no fallible map keys or custom payloads.
     SelectorPartCost {
-        serialized: TokenCountEstimate::new(
-            &serde_json::to_string(value).expect("selector value serializes"),
+        serialized: TokenCountEstimate::from_byte_count(
+            serialized_len(value).expect("selector value serializes"),
         ),
         successful: value.status == ToolOutputSelectorStatus::Ok,
         complete: value.complete,
@@ -73,7 +73,7 @@ pub(crate) fn selector_envelope_cost(
 impl SelectorResponseCost {
     #[expect(
         clippy::expect_used,
-        reason = "empty-result envelopes serialize only strings, integer ranges, booleans and a fixed status enum to an in-memory string; fallback costs could admit oversized output"
+        reason = "empty-result envelopes serialize only strings, integer ranges, booleans and a fixed status enum; fallback costs could admit oversized output"
     )]
     pub(crate) fn new(metadata: &LogicalArtifactMetadata, previous: &[ToolOutputSelectorResult]) -> Self {
         let mut envelope = ReadToolOutputResult {
@@ -86,15 +86,15 @@ impl SelectorResponseCost {
             unavailable_ranges: metadata.unavailable_ranges.clone(),
             results: Vec::new(),
         };
-        let incomplete = TokenCountEstimate::new(
-            &serde_json::to_string(&envelope).expect("envelope serializes"),
+        let incomplete = TokenCountEstimate::from_byte_count(
+            serialized_len(&envelope).expect("envelope serializes"),
         );
         envelope.complete = true;
         let mut cost = Self {
             envelopes: [
                 incomplete,
-                TokenCountEstimate::new(
-                    &serde_json::to_string(&envelope).expect("envelope serializes"),
+                TokenCountEstimate::from_byte_count(
+                    serialized_len(&envelope).expect("envelope serializes"),
                 ),
             ],
             results: TokenCountEstimate::default(),

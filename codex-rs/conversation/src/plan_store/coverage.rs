@@ -8,6 +8,7 @@ use super::InventoryUpdate;
 use super::PlanLineage;
 use super::PlanRequirement;
 use super::PlanScopeInputs;
+use super::PlanSpawnBinding;
 use super::PlanStore;
 use super::StagedPlanUpdate;
 use codex_protocol::plan_tool::StepStatus;
@@ -15,7 +16,114 @@ use sha2::Digest;
 use sha2::Sha256;
 use std::sync::Arc;
 
+fn delegation_id(turn_id: &str, call_id: &str) -> Result<String, serde_json::Error> {
+    let dispatch = serde_json::to_vec(&(turn_id, call_id))?;
+    Ok(format!("{DELEGATION_ID_PREFIX}{}", hex::encode(Sha256::digest(dispatch))))
+}
+
+enum DispatchOutcome<'a> {
+    Open,
+    Unlaunched(&'a str),
+    Delivered(&'a str),
+}
+
+impl PlanLineage {
+    fn delegations(&self) -> impl Iterator<Item = (&str, &PlanRequirement)> {
+        let prefix = format!("{INVENTORY_ID_PREFIX}{DELEGATION_ID_PREFIX}");
+        self.requirements.range(prefix.clone()..)
+            .take_while(move |(key, _)| key.starts_with(&prefix))
+            .map(|(key, row)| (key.as_str(), row))
+    }
+
+    pub fn open_spawn_bindings<'a>(
+        &'a self, sender_thread_id: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a PlanSpawnBinding)> {
+        self.delegations().filter_map(move |(key, row)| {
+            if Self::requirement_completed(row) || self.authorized_supersession(key).is_some() {
+                return None;
+            }
+            let item = row.inventory.as_ref()?;
+            let id = key.strip_prefix(INVENTORY_ID_PREFIX)?;
+            let binding = item.spawn.as_ref()?;
+            (!item.native_followup && binding.sender_thread_id == sender_thread_id)
+                .then_some((id, binding))
+        })
+    }
+
+    /// Closing a row transfers responsibility, not ownership of its effects.
+    /// An unbound dispatch still needs an exact durable follow-up identity.
+    pub fn review_delegations<'a>(
+        &'a self, prior_tasks: &'a std::collections::BTreeSet<String>,
+    ) -> impl Iterator<Item = (&'a str, Option<&'a PlanSpawnBinding>)> {
+        self.delegations().filter_map(move |(key, row)| {
+            let item = row.inventory.as_ref()?;
+            if item.unlaunched || (prior_tasks.contains(key) && Self::requirement_completed(row)) {
+                return None;
+            }
+            Some((key.strip_prefix(INVENTORY_ID_PREFIX)?, item.spawn.as_ref()))
+        })
+    }
+}
+
+impl StagedPlanUpdate<'_> {
+    /// Only an actual transition in this stage can take custody from an open spawn.
+    pub fn newly_completed_spawns<'a>(
+        &'a self, sender_thread_id: &'a str,
+    ) -> impl Iterator<Item = &'a PlanSpawnBinding> {
+        self.current.lineage.open_spawn_bindings(sender_thread_id).filter_map(|(id, binding)| {
+            self.update.lineage.requirements.get(&format!("{INVENTORY_ID_PREFIX}{id}"))
+                .is_some_and(PlanLineage::requirement_completed).then_some(binding)
+        })
+    }
+}
+
 impl PlanStore {
+    /// Bind before launching the child. A rollback, closed row or different
+    /// dispatch owner cannot acquire a new assignment through this operation.
+    pub async fn stage_spawn_binding(
+        &self,
+        binding: PlanSpawnBinding,
+    ) -> std::io::Result<StagedPlanUpdate<'_>> {
+        let id = delegation_id(&binding.turn_id, &binding.call_id)?;
+        let key = format!("{INVENTORY_ID_PREFIX}{id}");
+        let current = self.current.lock().await;
+        let mut next = current.clone();
+        let unavailable = || std::io::Error::other("no unbound open spawn coverage for this dispatch");
+        let item = Arc::make_mut(&mut next.lineage).requirements.get_mut(&key)
+            .filter(|row| !PlanLineage::requirement_completed(row)
+                && current.lineage.authorized_supersession(&key).is_none())
+            .and_then(|row| row.inventory.as_mut())
+            .filter(|item| !item.native_followup && item.spawn.is_none())
+            .ok_or_else(unavailable)?;
+        item.spawn = Some(binding);
+        StagedPlanUpdate::host(current, next, HostEdit::Delegation { settled: None })
+            .ok_or_else(unavailable)
+    }
+
+    /// Recover only sender-owned links from the active lineage, never from
+    /// rendered task output, a fork's inherited plan or a guessed task name.
+    pub async fn open_spawn_bindings(
+        &self,
+        sender_thread_id: &str,
+    ) -> std::collections::BTreeMap<String, PlanSpawnBinding> {
+        self.current.lock().await.lineage.open_spawn_bindings(sender_thread_id)
+            .map(|(id, binding)| (id.to_owned(), binding.clone())).collect()
+    }
+
+    pub async fn stage_completed_spawn(
+        &self,
+        binding: &PlanSpawnBinding,
+        evidence: &str,
+    ) -> Result<Option<StagedPlanUpdate<'_>>, serde_json::Error> {
+        let (id, staged) = self.stage_delegation_coverage(
+            &binding.turn_id, &binding.call_id, Default::default(), Some(evidence),
+        ).await?;
+        // The lineage can change between initial selection and publication.
+        Ok(staged.filter(|update| update.current.lineage.requirements
+            .get(&format!("{INVENTORY_ID_PREFIX}{id}"))
+            .and_then(|row| row.inventory.as_ref()?.spawn.as_ref()) == Some(binding)))
+    }
+
     /// Distinguish opening a row from retrying its publication. Even a retry
     /// can have a staged edit, e.g. to retain another authenticated input pin.
     pub async fn stage_delegation_dispatch(
@@ -43,7 +151,7 @@ impl PlanStore {
         // Only a follow-up has a durable, exact retry identity. The task store
         // must confirm that binding before even a legacy row can be reused.
         if let Some(row) = prior
-            && (!native_followup || row.inventory.is_none()
+            && (!native_followup || row.inventory.as_ref().is_none_or(|item| item.spawn.is_some())
                 || PlanLineage::requirement_completed(row)
                 || before.lineage.authorized_supersession(&key).is_some())
         {
@@ -60,7 +168,8 @@ impl PlanStore {
         inputs: PlanScopeInputs,
         verified_evidence: Option<&str>,
     ) -> Result<(String, Option<StagedPlanUpdate<'_>>), serde_json::Error> {
-        self.stage_delegation(turn_id, call_id, inputs, verified_evidence, false).await
+        let outcome = verified_evidence.map_or(DispatchOutcome::Open, DispatchOutcome::Delivered);
+        self.stage_delegation(turn_id, call_id, inputs, outcome, false).await
     }
 
     /// Resolve existing delegation IDs with the same alias precedence as
@@ -84,7 +193,7 @@ impl PlanStore {
         call_id: &str,
         inputs: PlanScopeInputs,
     ) -> Result<(String, Option<StagedPlanUpdate<'_>>), serde_json::Error> {
-        self.stage_delegation(turn_id, call_id, inputs, None, true).await
+        self.stage_delegation(turn_id, call_id, inputs, DispatchOutcome::Open, true).await
     }
 
     /// Settle only a fresh dispatch that its owner knows never launched.
@@ -96,7 +205,7 @@ impl PlanStore {
     ) -> Result<(String, Option<StagedPlanUpdate<'_>>), serde_json::Error> {
         // The dispatch owner verified that nothing was delegated. This settles
         // only its coverage row; a model's not_applicable never settles work.
-        self.stage_delegation_coverage(turn_id, call_id, Default::default(), Some(evidence)).await
+        self.stage_delegation(turn_id, call_id, Default::default(), DispatchOutcome::Unlaunched(evidence), false).await
     }
 
     /// Non-admission proves nothing about a different owner restored by rollback.
@@ -107,7 +216,7 @@ impl PlanStore {
         evidence: &str,
     ) -> Result<Option<StagedPlanUpdate<'_>>, serde_json::Error> {
         let (id, staged) = self.stage_delegation(
-            turn_id, call_id, Default::default(), Some(evidence), true,
+            turn_id, call_id, Default::default(), DispatchOutcome::Unlaunched(evidence), true,
         ).await?;
         Ok(staged.filter(|update| update.current.lineage.requirements
             .get(&format!("{INVENTORY_ID_PREFIX}{id}"))
@@ -124,7 +233,7 @@ impl PlanStore {
         evidence: &str,
     ) -> Result<Option<StagedPlanUpdate<'_>>, serde_json::Error> {
         self.stage_delegation(
-            turn_id, call_id, Default::default(), Some(evidence), true,
+            turn_id, call_id, Default::default(), DispatchOutcome::Delivered(evidence), true,
         ).await.map(|(_, staged)| staged)
     }
 
@@ -133,18 +242,23 @@ impl PlanStore {
         turn_id: &str,
         call_id: &str,
         inputs: PlanScopeInputs,
-        verified_evidence: Option<&str>,
+        outcome: DispatchOutcome<'_>,
         native_followup: bool,
     ) -> Result<(String, Option<StagedPlanUpdate<'_>>), serde_json::Error> {
-        let dispatch = serde_json::to_vec(&(turn_id, call_id))?;
-        let id = format!("{DELEGATION_ID_PREFIX}{}", hex::encode(Sha256::digest(dispatch)));
+        let verified_evidence = match outcome {
+            DispatchOutcome::Open => None,
+            DispatchOutcome::Unlaunched(text) | DispatchOutcome::Delivered(text) => Some(text),
+        };
+        let id = delegation_id(turn_id, call_id)?;
         let key = format!("{INVENTORY_ID_PREFIX}{id}");
         let current = self.current.lock().await;
         // Only dispatch opens coverage. A late settlement must not recreate a
         // plan or row that disappeared during a rollback or branch change.
         if verified_evidence.is_some() && current.lineage.requirements.get(&key).is_none_or(|row| {
-            // Ordinary spawn proof must never close a native follow-up.
-            !native_followup && row.inventory.as_ref().is_some_and(|item| item.native_followup)
+            // The two native settlement paths must not cross ownership.
+            row.inventory.as_ref().is_some_and(|item| {
+                if native_followup { item.spawn.is_some() } else { item.native_followup }
+            })
         }) {
             return Ok((id, None));
         }
@@ -194,6 +308,11 @@ impl PlanStore {
             && !PlanLineage::requirement_completed(requirement)
             && !retired
         {
+            if matches!(outcome, DispatchOutcome::Unlaunched(_))
+                && let Some(item) = requirement.inventory.as_mut()
+            {
+                item.unlaunched = true;
+            }
             requirement.record_inventory_disposition(InventoryDisposition {
                 status: InventoryStatus::Verified,
                 evidence: evidence.to_string(),

@@ -125,23 +125,7 @@ impl ResponsesWebsocketClient {
     /// not send a request frame. After the HTTP 101 upgrade succeeds, it waits
     /// briefly for an immediate server close frame so diagnostics can distinguish
     /// a usable connection from a policy rejection that closes right away.
-    pub async fn probe_handshake(
-        &self,
-        http_client_factory: &HttpClientFactory,
-        extra_headers: HeaderMap,
-        default_headers: HeaderMap,
-        immediate_close_timeout: Duration,
-    ) -> Result<ResponsesWebsocketProbe, ResponsesWebsocketProbeError> {
-        self.probe_handshake_inner(
-            http_client_factory,
-            extra_headers,
-            default_headers,
-            immediate_close_timeout,
-            /*setup_deadline*/ None,
-        )
-        .await
-    }
-
+    ///
     /// Uses the caller's absolute setup deadline for the dial. The caller can still
     /// bound the entire probe, including its post-upgrade observation.
     pub async fn probe_handshake_with_deadline(
@@ -152,31 +136,13 @@ impl ResponsesWebsocketClient {
         immediate_close_timeout: Duration,
         deadline: Instant,
     ) -> Result<ResponsesWebsocketProbe, ResponsesWebsocketProbeError> {
-        self.probe_handshake_inner(
-            http_client_factory,
-            extra_headers,
-            default_headers,
-            immediate_close_timeout,
-            Some(deadline),
-        )
-        .await
-    }
-
-    async fn probe_handshake_inner(
-        &self,
-        http_client_factory: &HttpClientFactory,
-        extra_headers: HeaderMap,
-        default_headers: HeaderMap,
-        immediate_close_timeout: Duration,
-        setup_deadline: Option<Instant>,
-    ) -> Result<ResponsesWebsocketProbe, ResponsesWebsocketProbeError> {
         let connected = self
             .handshake(
                 http_client_factory,
                 extra_headers,
                 default_headers,
                 /*turn_state*/ None,
-                setup_deadline,
+                deadline,
             )
             .await?;
         let status = connected.response.status();

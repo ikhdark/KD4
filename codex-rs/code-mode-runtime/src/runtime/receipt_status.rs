@@ -1,18 +1,21 @@
 //! The private V8 factories consume the same wire spellings as native receipts.
-//! Only enum values cross this boundary, never user objects or command output.
+//! Only protocol constants cross this boundary, never user objects or command output.
 
 use std::sync::LazyLock;
 
 use codex_code_mode_protocol::PatchChangeKind;
 use codex_code_mode_protocol::PatchOutcome;
 use codex_code_mode_protocol::RetrievalAvailability;
-use codex_code_mode_protocol::command_outcome::ExecShutdownStatus;
-use codex_code_mode_protocol::command_outcome::ExecutionState;
-use codex_protocol::artifact::{
-    ContinuationStopReason, FeatureStatus, HistoricalAuthenticity, PathStatus, ReadMode,
-    SelectionStatus, ToolOutputSelectorStatus,
+use codex_code_mode_protocol::command_outcome::{
+    DependencyCoverage, ExecObservationReason, ExecShutdownStatus, ExecutionState, GroupWaitMode,
+    GroupWaitStatus, NESTED_POLL_MARGIN, OUTPUT_FINALIZATION_RESERVE, ValidationReceiptStatus,
 };
-use codex_protocol::plan_tool::StepStatus;
+use codex_protocol::artifact::{
+    ContinuationStopReason, EnclosureStatus, FeatureStatus, FreshnessReason, FreshnessStatus,
+    HistoricalAuthenticity, PathStatus, ReadMode, SelectionStatus, StructuralExtension,
+    ToolOutputSelectorStatus,
+};
+use codex_protocol::plan_tool::{ReviewVerdict, StepStatus};
 use codex_protocol::tool_failure::ToolDispatchState;
 use codex_protocol::tool_failure::ToolEffectsState;
 use codex_protocol::tool_failure::ToolExecutionState;
@@ -44,18 +47,25 @@ macro_rules! wire_values {
 }
 
 static VALUES: LazyLock<String> = LazyLock::new(|| {
-    wire_values!(
+    let mut values = wire_values!(
         BatchStatus { Fulfilled, Rejected, Skipped },
         ContinuationStopReason { Budget, PageLimit },
+        DependencyCoverage { Complete },
+        EnclosureStatus { NotFound },
+        ExecObservationReason { NoOutputObserved },
         ExecShutdownStatus { ShutdownConfirmed, ShutdownUncertain },
         ExecutionState { Running, Exited, Unknown, NotStarted },
         FeatureStatus { Verified, Regressed, Indeterminate, NotExercised, ExercisedButUnverified },
+        FreshnessReason { RepresentationUnavailable },
+        FreshnessStatus { Matches, Changed, Unknown },
+        GroupWaitMode { Any, All },
         HistoricalAuthenticity { Authenticated, Unverified },
         PatchChangeKind { Add, Delete, Update },
         PatchOutcome { Committed, Unchanged, Failed },
         PathStatus { NotFound, Resolved },
         ReadMode { NotFound, UnsupportedText, ByteRanges },
         RetrievalAvailability { Available },
+        ReviewVerdict { Clean },
         SelectionStatus { Failed },
         ToolOutputSelectorStatus { Ok, Invalid, SelectorTooLarge, AggregateOmitted },
         StepStatus { Pending, InProgress, Completed },
@@ -63,8 +73,13 @@ static VALUES: LazyLock<String> = LazyLock::new(|| {
         ToolEffectsState { None, Unknown },
         ToolExecutionState { NotStarted, Completed, Unknown },
         ToolFailureCode { Failed, UncertainEffects, TimedOut, StaleInput, InvalidSyntax },
-    )
-    .to_string()
+        ValidationReceiptStatus { Reused },
+    );
+    values["GroupWaitStatuses"] = serde_json::json!(GroupWaitStatus::ALL);
+    values["StructuralExtensions"] = serde_json::json!(StructuralExtension::ALL);
+    values["CommandReturnMarginMs"] =
+        serde_json::json!((OUTPUT_FINALIZATION_RESERVE + NESTED_POLL_MARGIN).as_millis());
+    values.to_string()
 });
 
 pub(super) fn prepare<'s>(

@@ -178,7 +178,6 @@ client_request_definitions! {
     },
     ThreadFork => "thread/fork" {
         params: v2::ThreadForkParams,
-        inspect_params: true,
         serialization: rollout_source(params.thread_id, params.path),
         response: v2::ThreadForkResponse,
     },
@@ -524,7 +523,6 @@ client_request_definitions! {
     },
     TurnStart => "turn/start" {
         params: v2::TurnStartParams,
-        inspect_params: true,
         serialization: thread_id(params.thread_id),
         response: v2::TurnStartResponse,
     },
@@ -535,7 +533,6 @@ client_request_definitions! {
     },
     TurnSteer => "turn/steer" {
         params: v2::TurnSteerParams,
-        inspect_params: true,
         serialization: thread_id(params.thread_id),
         response: v2::TurnSteerResponse,
     },
@@ -651,7 +648,6 @@ client_request_definitions! {
 
     LoginAccount => "account/login/start" {
         params: v2::LoginAccountParams,
-        inspect_params: true,
         serialization: global("account-auth"),
         response: v2::LoginAccountResponse,
     },
@@ -701,7 +697,6 @@ client_request_definitions! {
     /// Execute a standalone command (argv vector) subject to server permission checks, without sandbox isolation.
     OneOffCommandExec => "command/exec" {
         params: v2::CommandExecParams,
-        inspect_params: true,
         serialization: optional_command_process_id(params.process_id),
         response: v2::CommandExecResponse,
     },

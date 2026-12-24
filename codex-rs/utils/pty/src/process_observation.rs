@@ -14,12 +14,22 @@ use serde::Serialize;
 #[cfg(windows)]
 mod cargo;
 
+/// Diagnostic only. A claimed channel does not imply a complete trace.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CargoChannelStatus {
+    Unavailable,
+    Unclaimed,
+    Claimed,
+}
+
 #[derive(Serialize)]
 pub struct CargoObservation {
     pub version: u8,
     pub instance_id: String,
     pub execution_id: Option<String>,
     pub root_pid: Option<u32>,
+    pub channel_status: CargoChannelStatus,
     pub writer_pid: Option<u64>,
     pub attempted: Option<u64>,
     pub rows: Vec<[u64; 7]>,
@@ -250,14 +260,21 @@ impl ProcessObservationContext {
                     && r.creation.execution_id.as_ref() == Some(&self.execution_id))?;
                 (Arc::clone(&root.creation), root.cargo.take()?)
             };
-            let (writer, count, rows) = channel.map(cargo::Channel::read).unwrap_or_default();
+            let (channel_status, writer_pid, attempted, rows) = match channel.map(cargo::Channel::read) {
+                None => (CargoChannelStatus::Unavailable, None, None, Vec::new()),
+                Some((0, _, rows)) => (CargoChannelStatus::Unclaimed, None, None, rows),
+                Some((writer, count, rows)) => {
+                    (CargoChannelStatus::Claimed, Some(writer), Some(count), rows)
+                }
+            };
             Some(CargoObservation {
                 version: 1,
                 instance_id: start.instance_id.clone(),
                 execution_id: start.execution_id.clone(),
                 root_pid: start.os_pid,
-                writer_pid: (writer != 0).then_some(writer),
-                attempted: (writer != 0).then_some(count),
+                channel_status,
+                writer_pid,
+                attempted,
                 rows,
             })
         }

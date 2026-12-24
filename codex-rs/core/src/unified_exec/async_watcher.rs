@@ -17,12 +17,14 @@ use crate::session::turn_execution::SamplingToolOutcomeKind;
 use crate::tools::command_execution::CommandExecutionId;
 use crate::tools::command_execution::CommandExecutionLedger;
 use crate::tools::command_execution::CompletionApplyResult;
+use crate::tools::context::CommandExitEvidence;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::context::ToolCallSource;
 use crate::tools::events::ToolEmitter;
 use crate::tools::events::ToolEventCtx;
 use crate::tools::events::ToolEventStage;
 use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
+use codex_code_mode::command_outcome::{CommandExit, CommandOutcome};
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::exec_output::StreamOutput;
@@ -469,29 +471,21 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     let failure_cause = failure_cause.or_else(|| process.failure_message());
     let streams_are_exact = snapshot.streams_are_exact && !tty;
     let shutdown = process.shutdown_status();
-    let outcome = if process_exited && output_drained && !tty && !timed_out
-        && failure_cause.is_none() && shutdown.is_none()
-    {
-        process.result_scope.get().and_then(|scope| scope.outcome(exit_code, &snapshot))
-    } else { None };
-    let search_no_match = outcome == Some(codex_code_mode::command_outcome::CommandResult::NoMatch) ||
-        crate::tools::context::ExecCommandToolOutput::classified_search_no_match_is_success(
-            classified_search && shutdown.is_none() && !timed_out,
-            exit_code,
-            failure_cause.as_deref(),
-            process_exited,
-            output_drained && !tty,
-            Some(&snapshot),
-        );
-    let facts = codex_code_mode::command_outcome::CommandOutcome {
-        exit: codex_code_mode::command_outcome::CommandExit::classify(
-            exit_code.map(i64::from), search_no_match, outcome,
-        ),
-        result: outcome,
+    let failure = failure_cause.is_some() || timed_out;
+    let eligible = process_exited && output_drained && !tty && !failure && shutdown.is_none();
+    let evidence = CommandExitEvidence {
+        code: exit_code,
+        classified_search,
+        snapshot: eligible.then_some(&snapshot),
+    };
+    let result = evidence.result(process.result_scope.get().map(Arc::as_ref));
+    let facts = CommandOutcome {
+        exit: evidence.classify(result),
+        result,
         exited: process_exited,
         has_handle: false,
         drained: Some(output_drained),
-        failure: failure_cause.is_some() || timed_out,
+        failure,
         shutdown,
         pending: false,
     };
@@ -512,8 +506,8 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         streams_are_exact,
         decoding_lossy: false,
         display_reduced: false,
-        search_no_match,
-        outcome: outcome.map(|result| result.as_str().to_owned()),
+        search_no_match: facts.exit == CommandExit::SearchMiss,
+        outcome: facts.result.map(|result| result.as_str().to_owned()),
         sandbox_denied: None,
         failure_cause,
         // Preserve a readable partial command-log locator too. Recovery

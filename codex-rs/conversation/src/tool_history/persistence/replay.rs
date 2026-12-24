@@ -18,6 +18,8 @@ use crate::digest_writer::DigestWriter;
 use crate::tool_history::ArtifactOrigin;
 use crate::tool_history::ToolHistoryMutation;
 use crate::tool_history::ToolHistoryState;
+use crate::tool_history::retention::DirectoryKind;
+use crate::tool_history::retention::interrupted_input_members;
 use crate::tool_history::sha256;
 
 use super::JOURNAL_VERSION;
@@ -437,11 +439,10 @@ pub(super) async fn hydrate_legacy_artifact_directories(
     let directories = state
         .internal_artifact_origins
         .iter()
-        .filter(|(id, ArtifactOrigin(source, _, _, _))| {
-            source == "context:artifact_directory"
-                && !state.artifact_directory_members.contains_key(*id)
+        .filter(|(id, _)| !state.artifact_directory_members.contains_key(*id))
+        .filter_map(|(id, ArtifactOrigin(source, bytes, sha, _))| {
+            Some((id.clone(), *bytes, sha.clone(), DirectoryKind::for_origin(source)?))
         })
-        .map(|(id, ArtifactOrigin(_, bytes, sha, _))| (id.clone(), *bytes, sha.clone()))
         .collect::<Vec<_>>();
     // Tiny directories are cheaper to parse inline. Limit the number of
     // large owned snapshots in flight across concurrent loads as well as
@@ -449,7 +450,7 @@ pub(super) async fn hydrate_legacy_artifact_directories(
     const BLOCKING_HYDRATION_MIN_BYTES: u64 = 64 * 1024;
     static LARGE_LEGACY_HYDRATIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
-    for (id, expected_bytes, expected_sha) in directories {
+    for (id, expected_bytes, expected_sha, kind) in directories {
         let permit = if expected_bytes >= BLOCKING_HYDRATION_MIN_BYTES {
             let Ok(permit) = LARGE_LEGACY_HYDRATIONS.acquire().await else {
                 return;
@@ -472,13 +473,13 @@ pub(super) async fn hydrate_legacy_artifact_directories(
             tokio::task::spawn_blocking(move || {
                 // Keep the permit with the work if the loading task is dropped.
                 let _permit = permit;
-                legacy_artifact_directory_members(&bytes, expected_bytes, &expected_sha)
+                legacy_artifact_directory_members(&bytes, expected_bytes, &expected_sha, kind)
             })
             .await
             .ok()
             .flatten()
         } else {
-            legacy_artifact_directory_members(&bytes, expected_bytes, &expected_sha)
+            legacy_artifact_directory_members(&bytes, expected_bytes, &expected_sha, kind)
         };
         if let Some(members) = members {
             state.artifact_directory_members.insert(id, members);
@@ -490,6 +491,7 @@ fn legacy_artifact_directory_members(
     bytes: &[u8],
     expected_bytes: u64,
     expected_sha: &str,
+    kind: DirectoryKind,
 ) -> Option<BTreeSet<String>> {
     if bytes.len() as u64 != expected_bytes || sha256(bytes) != expected_sha {
         return None;
@@ -499,7 +501,13 @@ fn legacy_artifact_directory_members(
     // nested metadata isn't materialized as a second owned JSON tree. Map
     // decoding retains the prior last-field-wins and per-pin skip behavior.
     let directory = serde_json::from_slice::<BTreeMap<String, &RawValue>>(bytes).ok()?;
-    let items = serde_json::from_str::<Vec<&RawValue>>(directory.get("items")?.get()).ok()?;
+    let items = directory.get("items")?.get();
+    if matches!(kind, DirectoryKind::InterruptedInput) {
+        let archive = serde_json::from_str::<BTreeMap<String, &RawValue>>(items).ok()?;
+        let context = serde_json::from_str(archive.get("additional_context")?.get()).ok()?;
+        return Some(interrupted_input_members(&context));
+    }
+    let items = serde_json::from_str::<Vec<&RawValue>>(items).ok()?;
     Some(
         items
             .into_iter()

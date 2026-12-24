@@ -1,5 +1,5 @@
+use codex_app_server_protocol_projection::turn_error_from_event;
 use codex_app_server_protocol_types::AccountRateLimitsUpdatedNotification;
-use codex_app_server_protocol_types::CodexErrorInfo as V2CodexErrorInfo;
 use codex_app_server_protocol_types::ErrorNotification;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::RawResponseItemCompletedNotification;
@@ -28,7 +28,7 @@ use codex_protocol::protocol::TokenCountEvent;
 use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnDiffEvent;
-use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_core::ThreadConfigSnapshot;
 use crate::error_code::invalid_request;
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 use crate::request_processors::normalize_thread_turns_status;
@@ -195,11 +195,7 @@ pub(super) async fn handle_turn_complete(
 ) {
     let turn_summary = find_and_remove_turn_summary(&event_turn_id, thread_state).await;
 
-    let embedded_error = turn_complete_event.error.as_ref().map(|error| TurnError {
-        message: error.message.clone(),
-        codex_error_info: error.codex_error_info.clone().map(V2CodexErrorInfo::from),
-        additional_details: None,
-    });
+    let embedded_error = turn_complete_event.error.map(turn_error_from_event);
 
     let (status, error) = match embedded_error.or(turn_summary.last_error) {
         Some(error) => (TurnStatus::Failed, Some(error)),
@@ -275,13 +271,14 @@ pub(super) async fn handle_thread_rollback_failed(
 pub(super) fn thread_rollback_response_from_stored_thread(
     stored_thread: codex_thread_store::StoredThread,
     session_id: String,
-    fallback_cwd: &AbsolutePathBuf,
+    config_snapshot: &ThreadConfigSnapshot,
     loaded_status: ThreadStatus,
     live_turn_id: Option<&str>,
 ) -> std::result::Result<ThreadRollbackResponse, String> {
     let thread_id = stored_thread.thread_id;
     let (mut thread, history) =
-        thread_from_stored_thread(stored_thread, fallback_cwd);
+        thread_from_stored_thread(stored_thread, config_snapshot.cwd());
+    crate::request_processors::apply_live_subagent_model(&mut thread, config_snapshot);
     thread.session_id = session_id;
     let Some(history) = history else {
         return Err(format!(

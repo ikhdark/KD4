@@ -179,7 +179,11 @@ fn record_provider_read(
 ) {
     let mut receipt = entry.receipt.clone();
     if let Some(ranges) = inline_ranges {
-        receipt["ranges"] = serde_json::json!(ranges);
+        let ranges = serde_json::json!(ranges);
+        if receipt["ranges"] != ranges {
+            receipt["selectionComplete"] = serde_json::Value::Bool(false);
+        }
+        receipt["ranges"] = ranges;
         receipt["basis"] = serde_json::json!(basis);
     }
     timing.record_native_operation(
@@ -279,22 +283,9 @@ fn unique_read_output<'a>(input: &'a [ResponseItem], id: &str) -> Option<(usize,
 pub(super) type ReadOutputIndex<'a> =
     std::collections::HashMap<&'a str, Option<(usize, &'a str)>>;
 
-fn provider_inputs(prompt: &Prompt) -> [&Arc<[ResponseItem]>; 4] {
-    [
-        &prompt.input, &prompt.stable_context_fallback_input,
-        &prompt.tool_history_fallback_input, &prompt.stable_context_tool_history_fallback_input,
-    ]
-}
-
 pub(super) fn provider_read_indexes(prompt: &Prompt) -> [Arc<ReadOutputIndex<'_>>; 4] {
     use codex_protocol::models::FunctionCallOutputBody;
-    let inputs = provider_inputs(prompt);
-    let mut indexes: [Arc<ReadOutputIndex<'_>>; 4] = std::array::from_fn(|_| Arc::default());
-    for (i, input) in inputs.iter().enumerate() {
-        if let Some(j) = inputs[..i].iter().position(|prior| Arc::ptr_eq(prior, input)) {
-            indexes[i] = Arc::clone(&indexes[j]);
-            continue;
-        }
+    prompt.map_input_sources(|input| {
         let mut index_map = ReadOutputIndex::new();
         for (index, item) in input.iter().enumerate() {
             if let ResponseItem::FunctionCallOutput { call_id, output, .. } = item {
@@ -305,9 +296,8 @@ pub(super) fn provider_read_indexes(prompt: &Prompt) -> [Arc<ReadOutputIndex<'_>
                 index_map.entry(call_id.as_str()).and_modify(|entry| *entry = None).or_insert(position);
             }
         }
-        indexes[i] = Arc::new(index_map);
-    }
-    indexes
+        Arc::new(index_map)
+    })
 }
 
 pub(super) fn project_provider_read_outputs(
@@ -326,38 +316,16 @@ fn apply_provider_read_outputs(
     replacements: &[(&str, &str, &str)],
 ) {
     use codex_protocol::models::FunctionCallOutputBody;
-    let mut slots = [
-        Some(std::mem::take(&mut prompt.input)),
-        Some(std::mem::take(&mut prompt.stable_context_fallback_input)),
-        Some(std::mem::take(&mut prompt.tool_history_fallback_input)),
-        Some(std::mem::take(&mut prompt.stable_context_tool_history_fallback_input)),
-    ];
-    let mut completed = std::array::from_fn::<_, 4, _>(|_| Arc::<[ResponseItem]>::default());
-    for i in 0..slots.len() {
-        let Some(mut input) = slots[i].take() else { continue; };
-        let mut alias = [false; 4];
-        for j in i + 1..slots.len() {
-            if slots[j].as_ref().is_some_and(|other| Arc::ptr_eq(other, &input)) {
-                let _ = slots[j].take();
-                alias[j] = true;
-            }
-        }
+    prompt.update_input_sources(|i, input| {
         for &(call_id, original, replacement) in replacements {
             if let Some((index, text)) = indexes[i].get(call_id).copied().flatten()
                 && text == original
-                && let ResponseItem::FunctionCallOutput { output, .. } = &mut Arc::make_mut(&mut input)[index]
+                && let ResponseItem::FunctionCallOutput { output, .. } = &mut Arc::make_mut(input)[index]
             {
                 output.body = FunctionCallOutputBody::Text(replacement.to_owned());
             }
         }
-        for j in i + 1..alias.len() {
-            if alias[j] { completed[j] = Arc::clone(&input); }
-        }
-        completed[i] = input;
-    }
-    [prompt.input, prompt.stable_context_fallback_input, prompt.tool_history_fallback_input,
-        prompt.stable_context_tool_history_fallback_input] = completed;
-    prompt.digests.history = None;
+    });
 }
 
 fn read_offer_replacement(entry: &ProviderReadOffer) -> (&str, &str, &str) {
@@ -537,7 +505,7 @@ pub(super) async fn admit_prepared_prompt(
         }
         let requires_compaction = terminal_read_projection || (prompt.tool_calls_disabled
             && turn.extension_data.get::<ProviderReadOffers>().is_some_and(|offers| {
-                provider_inputs(prompt).into_iter().any(|input| offers.applies_to(input))
+                prompt.input_sources().into_iter().any(|input| offers.applies_to(input))
             }));
         turn.extension_data.insert(AdmissionRefusedProjection {
             // Keep the crossing that refused dispatch, including an upward

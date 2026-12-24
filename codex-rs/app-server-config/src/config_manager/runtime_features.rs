@@ -11,28 +11,9 @@ use std::collections::BTreeSet;
 use tracing::warn;
 
 impl ConfigManager {
-    pub fn extend_runtime_feature_enablement<I>(&self, enablement: I) -> std::io::Result<()>
-    where
-        I: IntoIterator<Item = (String, bool)>,
-    {
-        self.extend_runtime_feature_enablement_inner(None, enablement)
-            .map(|_| ())
-    }
-
     pub fn extend_runtime_feature_enablement_for_generation<I>(
         &self,
         generation: u64,
-        enablement: I,
-    ) -> std::io::Result<bool>
-    where
-        I: IntoIterator<Item = (String, bool)>,
-    {
-        self.extend_runtime_feature_enablement_inner(Some(generation), enablement)
-    }
-
-    fn extend_runtime_feature_enablement_inner<I>(
-        &self,
-        generation: Option<u64>,
         enablement: I,
     ) -> std::io::Result<bool>
     where
@@ -43,9 +24,7 @@ impl ConfigManager {
         let enablement = enablement.into_iter().collect::<BTreeMap<_, _>>();
         let _policy = self.cloud_config_bundle.write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(generation) = generation {
-            self.check_generation_locked(generation)?;
-        }
+        self.check_generation_locked(generation)?;
         let mut runtime_feature_enablement = self
             .runtime_feature_enablement
             .write()

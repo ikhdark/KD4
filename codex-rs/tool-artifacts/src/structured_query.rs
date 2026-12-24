@@ -1,4 +1,5 @@
 //! Bounded analytical projections. A prefix digest is never an edit guard.
+use codex_protocol::artifact::script_pages::serialized_len;
 use crate::structured::{Filter, Format, MalformedRows};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -639,7 +640,7 @@ impl Query {
                         .filter(|id| !id.is_null() && !id.is_array() && !id.is_object())
                 {
                     let k = id.to_string();
-                    let cost = k.len() + event.to_string().len() + 512 + fields.len() * 128;
+                    let cost = k.len() + serialized_len(&event).map_err(|err| err.to_string())? + 512 + fields.len() * 128;
                     let previous = lag.remove(&k);
                     lag_bytes += cost;
                     if let Some((_, n)) = &previous {
@@ -655,7 +656,7 @@ impl Query {
                     }
                 }
                 if rows.len() < limit {
-                    retained += event.to_string().len();
+                    retained += serialized_len(&event).map_err(|err| err.to_string())?;
                     if retained > MIB {
                         return Err("reduce limit or projection".into());
                     }
@@ -666,7 +667,7 @@ impl Query {
                 {
                     let i = top.partition_point(|(score, _)| *score >= x);
                     if i < t.k {
-                        top_sizes.insert(i, event.to_string().len());
+                        top_sizes.insert(i, serialized_len(&event).map_err(|err| err.to_string())?);
                         top_bytes += top_sizes[i];
                         if top_sizes.len() > t.k {
                             top_bytes -= top_sizes.pop().unwrap_or_default();
@@ -703,7 +704,7 @@ impl Query {
             "status":codex_protocol::artifact::FeatureStatus::ExercisedButUnverified
         });
         let result = json!({"feature_evidence":evidence,"derived":true,"pins":pins,"scanned":scanned,"matched":matched,"pairs":pairs,"malformed":malformed,"errors":errors,"rows_omitted":matched-rows.len(),"rows":rows,"groups":stats,"top":top});
-        if result.to_string().len() > MIB {
+        if serialized_len(&result).map_err(|err| err.to_string())? > MIB {
             return Err("result over 1 MiB; narrow projection/groups".into());
         }
         Ok(result)

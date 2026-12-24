@@ -20,23 +20,23 @@ help:
 # `codex`
 alias c := codex
 codex *args:
-    cargo run --bin codex -- {args}
+    $target_args = @(); if ($env:CODEX_CARGO_LANE_TARGET_DIR) { $target_args = @("--target-dir", $env:CODEX_CARGO_LANE_TARGET_DIR); Remove-Item Env:CODEX_CARGO_LANE_TARGET_DIR }; if (!$env:CODEX_CODE_MODE_HOST_PATH) { cargo build @target_args --bin codex-code-mode-host; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }; cargo run @target_args --bin codex -- {args}; exit $LASTEXITCODE
 
-# Prefer the already-built debug binary (may be stale); fall back to `cargo run`.
+# Prefer the already-built debug pair (may be stale); otherwise build both.
 [windows]
 alias codex-fast := codex-stale-ok
 
 [windows]
 codex-lane *args:
-    just cargo-lane codex cargo run --bin codex -- {args}; exit $LASTEXITCODE
+    just cargo-lane codex just codex {args}; exit $LASTEXITCODE
 
 [windows]
 codex-stale-ok *args:
-    $forwarded_args = @($args | Select-Object -Skip 1); $bin = "target\debug\codex.exe"; if (Test-Path -Path $bin -PathType Leaf) { & $bin @forwarded_args; exit $LASTEXITCODE }; cargo run --bin codex -- @forwarded_args
+    $forwarded_args = @($args | Select-Object -Skip 1); $bin = "target\debug\codex.exe"; if ((Test-Path -LiteralPath $bin -PathType Leaf) -and ($env:CODEX_CODE_MODE_HOST_PATH -or (Test-Path -LiteralPath "target\debug\codex-code-mode-host.exe" -PathType Leaf))) { & $bin @forwarded_args; exit $LASTEXITCODE }; just codex @forwarded_args; exit $LASTEXITCODE
 
 # `codex exec`
 exec *args:
-    cargo run --bin codex -- exec {args}
+    just codex exec {args}; exit $LASTEXITCODE
 
 # Run the CLI version of the file-search crate.
 file-search *args:
@@ -49,7 +49,7 @@ app-server-test-client *args:
 
 [windows]
 _app-server-test-client-reserved *args:
-    $forwarded_args = @($args | Select-Object -Skip 1); $target_dir = $env:CODEX_CARGO_LANE_TARGET_DIR; Remove-Item Env:CODEX_CARGO_LANE_TARGET_DIR -ErrorAction SilentlyContinue; if ([string]::IsNullOrWhiteSpace($target_dir)) { throw "missing Cargo lane reservation" }; cargo build --target-dir $target_dir -p codex-cli; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo run --target-dir $target_dir -p codex-app-server-test-client -- --codex-bin (Join-Path $target_dir "debug\codex.exe") @forwarded_args
+    $forwarded_args = @($args | Select-Object -Skip 1); $target_dir = $env:CODEX_CARGO_LANE_TARGET_DIR; Remove-Item Env:CODEX_CARGO_LANE_TARGET_DIR -ErrorAction SilentlyContinue; if ([string]::IsNullOrWhiteSpace($target_dir)) { throw "missing Cargo lane reservation" }; cargo build --target-dir $target_dir -p codex-cli -p codex-code-mode-host; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo run --target-dir $target_dir -p codex-app-server-test-client -- --codex-bin (Join-Path $target_dir "debug\codex.exe") @forwarded_args
 
 # Format the justfile and Rust code; --rust-package scopes Rust to one package.
 [script("python")]

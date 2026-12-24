@@ -34,6 +34,10 @@ impl FollowupStatus {
         self.attempt_state.is_some()
     }
 
+    pub fn observed_attempt(&self) -> Option<(AssignmentId, AttemptId)> {
+        self.observed().then_some((self.assignment_id, self.attempt_id))
+    }
+
     pub fn needs_gate_review(&self) -> bool {
         self.attempt_state == Some(AttemptState::Completed) && !self.pending_gates.is_empty()
     }
@@ -50,6 +54,8 @@ impl FollowupStatus {
 }
 
 pub struct FollowupSettlement {
+    pub assignment_id: AssignmentId,
+    pub attempt_id: AttemptId,
     pub turn_id: String,
     pub call_id: String,
     pub message_id: String,
@@ -68,9 +74,9 @@ async fn followup_seal_tx(
     assignment_id: AssignmentId,
     attempt_id: AttemptId,
 ) -> StoreResult<FollowupSeal> {
-    let assignment = load_assignment_tx(tx, assignment_id).await?;
-    let attempt = load_attempt_tx(tx, attempt_id).await?;
-    if attempt.assignment_id != assignment_id {
+    let assignment = load_assignment_for_tx(tx, assignment_id, RecordAccess::Settlement).await?;
+    let attempt = load_current_attempt_for_tx(tx, assignment_id, RecordAccess::Settlement).await?;
+    if attempt.attempt_id != attempt_id || attempt.assignment_id != assignment_id {
         return Err(StoreError::CorruptData(
             "follow-up coverage attempt belongs to another assignment".into(),
         ));
@@ -81,18 +87,22 @@ async fn followup_seal_tx(
     if !receipt.completes_current_contract(&assignment, &attempt) {
         return Ok(FollowupSeal::Ineligible);
     }
-    let (assessed, live) = source_inspection::assess_tx_with_freshness(
+    let (assessed, observed) = source_inspection::assess_tx_with_freshness(
         tx, &assignment, &attempt, &receipt.criterion_results, &receipt.validation_call_ids, false,
     ).await?;
-    if assessed.iter().any(|criterion| !criterion.satisfied) {
-        return Ok(if live { FollowupSeal::Deferred } else { FollowupSeal::Ineligible });
+    if observed.fixed_gap {
+        return Ok(FollowupSeal::Ineligible);
     }
     let admitted = load_dependency_admissions_tx(tx, assignment_id).await?;
-    let mut live_dependency = false;
-    let blockers = observe_dependency_authority_tx(tx, &assignment, &admitted, &mut live_dependency).await?;
-    if !blockers.is_empty() {
-        let pending = blockers.iter().any(|blocker| blocker.state == crate::DependencyState::Incomplete);
-        return Ok(if live_dependency || pending { FollowupSeal::Deferred } else { FollowupSeal::Ineligible });
+    let mut rechecks = dependencies::DependencyRechecks::default();
+    let invalid = dependencies::pinned_dependency_failures_tx(
+        tx, &assignment, &admitted, &mut rechecks, &mut DependencyObservation::settlement(),
+    ).await?;
+    if !invalid.is_empty() {
+        return Ok(FollowupSeal::Ineligible);
+    }
+    if !rechecks.deferred.is_empty() || assessed.iter().any(|criterion| !criterion.satisfied) {
+        return Ok(FollowupSeal::Deferred);
     }
     Ok(FollowupSeal::Accepted(assignment.assignment_kind, receipt.criterion_results.len()))
 }
@@ -100,20 +110,10 @@ async fn followup_seal_tx(
 impl LocalAgentTaskStore {
     /// Register custody before mailbox admission. The same identity can be
     /// retried, but never rebound to a different receiver or attempt.
-    pub async fn register_followup_coverage(&self, record: FollowupCoverage<'_>) -> StoreResult<()> {
-        self.register_coverage(record, None).await
-    }
-
     /// A missing sender row and an existing registration can mean rollback.
     /// Neither that mismatch nor the converse authorizes a new dispatch.
     pub async fn register_followup_dispatch(
         &self, record: FollowupCoverage<'_>, new_coverage: bool,
-    ) -> StoreResult<()> {
-        self.register_coverage(record, Some(new_coverage)).await
-    }
-
-    async fn register_coverage(
-        &self, record: FollowupCoverage<'_>, new_coverage: Option<bool>,
     ) -> StoreResult<()> {
         let mut tx = self.pool.begin().await?;
         let assignment_id = record.assignment_id.to_string();
@@ -141,7 +141,7 @@ impl LocalAgentTaskStore {
         .execute(&mut *tx)
         .await?;
         let fresh = inserted.rows_affected() != 0;
-        if new_coverage.is_some_and(|expected| expected != fresh) {
+        if new_coverage != fresh {
             return Err(StoreError::InvalidAssignment(
                 "follow-up registration and sender coverage disagree; recover the original dispatch".into(),
             ));
@@ -219,6 +219,17 @@ impl LocalAgentTaskStore {
         sender_thread_id: &str,
     ) -> StoreResult<Vec<FollowupSettlement>> {
         let mut tx = self.pool.begin().await?;
+        let ready = Self::followup_settlements_tx(&mut tx, root_session_id, sender_thread_id, None).await?;
+        tx.commit().await?;
+        Ok(ready)
+    }
+
+    async fn followup_settlements_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        root_session_id: &str,
+        sender_thread_id: &str,
+        exact: Option<&str>,
+    ) -> StoreResult<Vec<FollowupSettlement>> {
         const PAGE_SIZE: usize = 64;
         let [review, verification] = GateKind::ATTEMPT_SCOPED;
         let mut results = Vec::new();
@@ -231,10 +242,15 @@ impl LocalAgentTaskStore {
                  FROM followup_coverage f JOIN attempts a ON a.attempt_id = f.attempt_id
                  JOIN assignments s ON s.assignment_id = f.assignment_id
                  WHERE f.root_session_id = ? AND f.sender_thread_id = ?
+                   AND (? IS NULL OR f.message_id = ?)
                    AND s.root_session_id = f.root_session_id
                    AND (? IS NULL OR f.message_id > ?)
                    AND CASE WHEN json_valid(s.body_json)
                             THEN json_extract(s.body_json, '$.assignment_record_version') = ?
+                            OR (json_extract(s.body_json, '$.assignment_record_version') = ?
+                                AND json_extract(s.body_json, '$.assignment_kind') IN ('scoped_write', 'read_only')
+                                AND json_extract(s.body_json, '$.relation') IS NULL
+                                AND NOT COALESCE(json_extract(s.body_json, '$.independent_review'), 0))
                             ELSE 0 END
                    AND f.consumed_turn_id IS NOT NULL AND f.reviewed = 0
                    AND a.state = ?
@@ -249,16 +265,18 @@ impl LocalAgentTaskStore {
             )
             .bind(root_session_id)
             .bind(sender_thread_id)
+            .bind(exact).bind(exact)
             .bind(after.as_deref())
             .bind(after.as_deref())
             .bind(ASSIGNMENT_RECORD_VERSION)
+            .bind(RETIRED_ASSIGNMENT_RECORD_VERSION)
             .bind(encode(&AttemptState::Completed)?)
             .bind(encode(&GateStatus::Passed)?)
             .bind(encode(&GateStatus::Waived)?)
             .bind(encode(&review)?)
             .bind(encode(&verification)?)
             .bind(PAGE_SIZE as i64)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut **tx)
             .await?;
             let full_page = rows.len() == PAGE_SIZE;
             after = rows.last().map(|row| row.try_get("message_id")).transpose()?;
@@ -268,7 +286,7 @@ impl LocalAgentTaskStore {
                 let seal = match seals.entry((assignment_id, attempt_id)) {
                     hash_map::Entry::Occupied(entry) => *entry.get(),
                     hash_map::Entry::Vacant(entry) => {
-                        *entry.insert(followup_seal_tx(&mut tx, assignment_id, attempt_id).await?)
+                        *entry.insert(followup_seal_tx(tx, assignment_id, attempt_id).await?)
                     }
                 };
                 let message_id: String = row.try_get("message_id")?;
@@ -283,6 +301,8 @@ impl LocalAgentTaskStore {
                     )),
                 };
                 results.push(FollowupSettlement {
+                    assignment_id,
+                    attempt_id,
                     turn_id: row.try_get("turn_id")?,
                     call_id: row.try_get("call_id")?,
                     message_id,
@@ -294,7 +314,6 @@ impl LocalAgentTaskStore {
                 break;
             }
         }
-        tx.commit().await?;
         Ok(results)
     }
     /// Read the original bindings even for unconsumed, superseded or already
@@ -328,6 +347,10 @@ impl LocalAgentTaskStore {
              LEFT JOIN assignments s ON s.assignment_id = f.assignment_id AND s.root_session_id = f.root_session_id
                AND CASE WHEN json_valid(s.body_json)
                         THEN json_extract(s.body_json, '$.assignment_record_version') = ?
+                            OR (json_extract(s.body_json, '$.assignment_record_version') = ?
+                                AND json_extract(s.body_json, '$.assignment_kind') IN ('scoped_write', 'read_only')
+                                AND json_extract(s.body_json, '$.relation') IS NULL
+                                AND NOT COALESCE(json_extract(s.body_json, '$.independent_review'), 0))
                         ELSE 0 END
              LEFT JOIN attempts a ON a.attempt_id = f.attempt_id AND a.assignment_id = s.assignment_id
              WHERE f.root_session_id = ? AND f.sender_thread_id = ?
@@ -342,6 +365,7 @@ impl LocalAgentTaskStore {
         .bind(encode(&verification)?)
         .bind(encode(&GateStatus::Pending)?)
         .bind(ASSIGNMENT_RECORD_VERSION)
+        .bind(RETIRED_ASSIGNMENT_RECORD_VERSION)
         .bind(root_session_id)
         .bind(sender_thread_id)
         .bind(encode(&ids)?)
@@ -383,24 +407,30 @@ impl LocalAgentTaskStore {
         .await?)
     }
 
-    pub async fn mark_followup_reviewed(
-        &self,
-        root_session_id: &str,
-        sender_thread_id: &str,
-        message_id: &str,
-    ) -> StoreResult<()> {
-        sqlx::query(
-            "UPDATE followup_coverage SET reviewed = 1
-             WHERE root_session_id = ? AND sender_thread_id = ? AND message_id = ?
-             AND EXISTS (SELECT 1 FROM assignments s WHERE s.assignment_id = followup_coverage.assignment_id
-                         AND CASE WHEN json_valid(s.body_json) THEN json_extract(s.body_json, '$.assignment_record_version') = ? ELSE 0 END)",
-        )
-        .bind(root_session_id)
-        .bind(sender_thread_id)
-        .bind(message_id)
-        .bind(ASSIGNMENT_RECORD_VERSION)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+    /// Caller owns plan publication and history. Recheck the exact row and
+    /// promote its snapshot before publishing. A failed publication drops
+    /// this transaction without acknowledging the delivery.
+    pub async fn guard_followup_settlement(
+        &self, root: &str, sender: &str, expected: &FollowupSettlement,
+    ) -> StoreResult<Option<(FollowupSettlement, sqlx::Transaction<'static, sqlx::Sqlite>)>> {
+        source_sensitive_write(|eager| Box::pin(async move {
+            let mut tx = self.pool.begin_with(
+                if eager { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" }
+            ).await?;
+            let Some(row) = Self::followup_settlements_tx(
+                &mut tx, root, sender, Some(&expected.message_id),
+            ).await?.pop() else { return Ok(None); };
+            if row.assignment_id != expected.assignment_id || row.attempt_id != expected.attempt_id
+                || row.turn_id != expected.turn_id || row.call_id != expected.call_id
+            {
+                return Ok(None);
+            }
+            if !eager {
+                lock_attempt_for_tx(&mut tx, row.attempt_id, RecordAccess::Settlement).await.map_err(source_promotion_error)?;
+            }
+            sqlx::query("UPDATE followup_coverage SET reviewed = 1 WHERE message_id = ?")
+                .bind(&row.message_id).execute(&mut *tx).await?;
+            Ok(Some((row, tx)))
+        })).await
     }
 }

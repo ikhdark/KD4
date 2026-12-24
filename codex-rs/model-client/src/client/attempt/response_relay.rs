@@ -37,15 +37,13 @@ const RESPONSE_STREAM_CHANNEL_CAPACITY: usize = 1600;
 pub(in crate::client) fn map_response_stream(
     api_stream: codex_api::ResponseStream,
     session_telemetry: SessionTelemetry,
-    attempt: Option<ModelAttemptState>,
+    attempt: ModelAttemptState,
     delivery: ModelStreamDeliveryObserver,
     cache_comparison: Option<CacheComparisonCompletion>,
     retain_ancestry: bool,
 ) -> (ResponseStream, Option<oneshot::Receiver<LastResponse>>) {
     let codex_api::ResponseStream { mut rx_event, .. } = api_stream;
-    if let Some(attempt) = attempt.as_ref() {
-        attempt.observe_response_queue(&mut rx_event, ResponseQueueStage::ApiToMapper);
-    }
+    attempt.observe_response_queue(&mut rx_event, ResponseQueueStage::ApiToMapper);
     let api_stream = futures::stream::poll_fn(move |cx| rx_event.poll_recv_charged(cx))
     .inspect(move |event| {
         // Publish only admitted completions. This brief existing-owner lock has
@@ -79,7 +77,7 @@ pub(in crate::client) fn map_response_stream(
 fn map_response_events<S>(
     api_stream: S,
     session_telemetry: SessionTelemetry,
-    mut attempt: Option<ModelAttemptState>,
+    mut attempt: ModelAttemptState,
     mut delivery: ModelStreamDeliveryObserver,
     retain_ancestry: bool,
 ) -> (ResponseStream, Option<oneshot::Receiver<LastResponse>>)
@@ -90,27 +88,22 @@ where
         + 'static,
     S::Item: Into<codex_api::response_event_channel::ChargedResponseEvent<ApiError>> + Send + 'static,
 {
-    let attempt_identity = attempt.as_ref().map(ModelAttemptState::response_identity);
-    let prepared_attempt_identity = attempt_identity.clone();
-    let attempt_clock = attempt.as_ref().map(ModelAttemptState::clock);
+    let attempt_identity = attempt.response_identity();
+    let attempt_clock = attempt.clock();
     let (tx_event, mut rx_event) =
         codex_api::response_event_channel::response_event_channel(RESPONSE_STREAM_CHANNEL_CAPACITY);
-    if let Some(attempt) = attempt.as_ref() {
-        attempt.observe_response_queue(&mut rx_event, ResponseQueueStage::MapperToTurn);
-    }
+    attempt.observe_response_queue(&mut rx_event, ResponseQueueStage::MapperToTurn);
     let (tx_last_response, rx_last_response) = if retain_ancestry {
         let (tx, rx) = oneshot::channel();
         (Some(tx), Some(rx))
     } else {
         (None, None)
     };
-    let measure_selected_tools = attempt.is_some() && session_telemetry.model_attempt_telemetry_enabled();
+    let measure_selected_tools = session_telemetry.model_attempt_telemetry_enabled();
     let consumer_dropped = CancellationToken::new();
     let consumer_dropped_for_stream = consumer_dropped.clone();
     let terminal_delivery_identity = attempt_identity.clone();
-    let delivery_turn_timing = attempt.as_ref().and_then(|attempt| {
-        attempt.essential.turn_timing.clone()
-    });
+    let delivery_turn_timing = attempt.essential.turn_timing.clone();
     let text_delivery = delivery_turn_timing
         .as_ref()
         .filter(|timing| timing.begin_text_delivery_stream())
@@ -199,23 +192,20 @@ where
                 {
                     event.set_delivery_tag(tag);
                 }
-                if let Ok(response_event) = event.event()
-                    && let Some(clock) = attempt_clock.as_ref()
-                {
+                if let Ok(response_event) = event.event() {
                     if !first_model_output_recorded && response_event_records_model_output(response_event) {
-                        clock.mark_first_model_output();
+                        attempt_clock.mark_first_model_output();
                         first_model_output_recorded = true;
                     }
                     delivery.observe(response_event);
                     if !first_actionable_output_recorded
                         && response_event_records_actionable_output(response_event)
                     {
-                        clock.mark_first_actionable_output();
+                        attempt_clock.mark_first_actionable_output();
                         first_actionable_output_recorded = true;
                     }
                 }
                 let records_visible_output = !first_visible_output_recorded
-                    && attempt_clock.is_some()
                     && event
                         .event()
                         .as_ref()
@@ -235,15 +225,11 @@ where
                     }) => {
                         let response_id = response_id.clone();
                         let token_usage = token_usage.clone();
-                        if let Some(clock) = attempt_clock.as_ref() {
-                            clock.mark_completed();
-                        }
-                        if let Some(attempt) = attempt.as_mut() {
-                            // Provider truth must exist before optional trace IO or
-                            // a backpressured relay can suspend this task. Pending
-                            // diagnostics enrich it; they do not own its existence.
-                            attempt.record_success_before_relay(&response_id, token_usage.as_ref());
-                        }
+                        attempt_clock.mark_completed();
+                        // Provider truth must exist before optional trace IO or
+                        // a backpressured relay can suspend this task. Pending
+                        // diagnostics enrich it; they do not own its existence.
+                        attempt.record_success_before_relay(&response_id, token_usage.as_ref());
                         // Publish authoritative WebSocket history before releasing
                         // the consumer. Diagnostics retain selected tool keys only.
                         if let Some(sender) =
@@ -262,18 +248,16 @@ where
                             .await
                             .is_err()
                         {
-                            if let Some(identity) = terminal_delivery_identity.as_ref() {
-                                tracing::info!(target: "codex_core::client",
-                                    { event.name = "codex.model_terminal_delivery",
-                                    sampling_request_id = %identity.sampling_request_id,
-                                    physical_attempt_id = %identity.physical_attempt_id,
-                                    provider_completed = true,
-                                    delivery = "abandoned" },
-                                    "completed provider response was not delivered"
-                                );
-                            }
+                            tracing::info!(target: "codex_core::client",
+                                { event.name = "codex.model_terminal_delivery",
+                                sampling_request_id = %terminal_delivery_identity.sampling_request_id,
+                                physical_attempt_id = %terminal_delivery_identity.physical_attempt_id,
+                                provider_completed = true,
+                                delivery = "abandoned" },
+                                "completed provider response was not delivered"
+                            );
                             finish_with_deferred_diagnostics(
-                                &mut attempt,
+                                attempt,
                                 selected_tools,
                                 Some(response_id),
                                 token_usage,
@@ -283,14 +267,12 @@ where
                         }
                         drop(tx_event);
                         drop(api_stream);
-                        if let Some(attempt) = attempt.take() {
-                            attempt.finish(
-                                ModelAttemptOutcome::Success,
-                                Some(response_id),
-                                token_usage,
-                                selected_tools,
-                            ).await;
-                        }
+                        attempt.finish(
+                            ModelAttemptOutcome::Success,
+                            Some(response_id),
+                            token_usage,
+                            selected_tools,
+                        ).await;
                         // Completion is terminal. Dropping the upstream stream here
                         // releases it without recording a second, failed terminal state.
                         return;
@@ -312,17 +294,15 @@ where
                         if tx_event.send_charged(event.map_err(map_api_error)).await.is_err() {
                             return;
                         }
-                        if records_visible_output && let Some(clock) = attempt_clock.as_ref() {
-                            clock.mark_first_visible_output();
+                        if records_visible_output {
+                            attempt_clock.mark_first_visible_output();
                             first_visible_output_recorded = true;
                         }
                     }
                     Err(_) => {
                         delivery.publish(false);
                         let Err(err) = event.into_event() else { unreachable!() };
-                        if let Some(clock) = attempt_clock.as_ref() {
-                            clock.mark_completed();
-                        }
+                        attempt_clock.mark_completed();
                         let mut mapped = map_api_error(err);
                         // A throttling frame before any response began refuses the
                         // request. After acceptance the generation's outcome is unknown.
@@ -333,7 +313,7 @@ where
                             error.refused_before_acceptance = true;
                         }
                         finish_with_deferred_diagnostics(
-                            &mut attempt,
+                            attempt,
                             selected_tools,
                             mapped.terminal_response_id().map(str::to_owned),
                             mapped.terminal_usage().and_then(Clone::clone),
@@ -347,16 +327,14 @@ where
                     }
                 }
             }
-            if let Some(clock) = attempt_clock.as_ref() {
-                clock.mark_completed();
-            }
+            attempt_clock.mark_completed();
             delivery.publish(false);
             let mapped = map_api_error(ApiError::Stream(
                 "stream closed before response.completed".to_string(),
             ));
             let _ = tx_event.send(Err(mapped)).await;
             drop(tx_event);
-            finish_failed_model_attempt(&mut attempt, selected_tools);
+            finish_failed_model_attempt(attempt, selected_tools);
         }
         .in_current_span(),
     );
@@ -364,8 +342,7 @@ where
     (
         ResponseStream {
             rx_event,
-            attempt_identity,
-            prepared_attempt_identity,
+            attempt_identity: Some(attempt_identity),
             consumer_dropped: consumer_dropped_for_stream,
             text_delivery,
             received_nonempty_text: false,

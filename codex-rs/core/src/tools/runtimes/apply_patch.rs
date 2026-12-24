@@ -231,13 +231,14 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
             let sandbox = Self::file_system_sandbox_context_for_attempt(req, attempt);
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
-            let result = codex_apply_patch::apply_verified_patch_with_cancellation(
+            let result = codex_apply_patch::apply_checked_patch_with_cancellation(
                 &req.action,
                 &mut stdout,
                 &mut stderr,
                 fs.as_ref(),
                 sandbox.as_ref(),
                 &|| req.cancellation_token.is_cancelled(),
+                Some(crate::tools::handlers::apply_patch::publication_refusal),
             )
             .await;
             let stdout = String::from_utf8_lossy(&stdout).into_owned();
@@ -258,7 +259,7 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
                 }
             };
             self.committed_delta.append(delta);
-            if (!failed || !self.committed_delta.is_empty() || !self.committed_delta.is_exact())
+            if (!failed || !self.committed_delta.has_no_effects())
                 && let Err(error) = req.native_checkpoint.publish(
                     &format!("{stdout}{stderr}"), !failed, &self.committed_delta,
                     &req.turn_environment.environment_id, self.failure.clone(),
@@ -275,7 +276,7 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
                 // A failure to persist must not turn this into a patch replay.
                 tracing::warn!(%error, "could not checkpoint managed patch at native settlement");
             }
-            let retry_safe = self.committed_delta.is_empty() && self.committed_delta.is_exact();
+            let retry_safe = self.committed_delta.has_no_effects();
             // A patch that provably wrote nothing adds nothing to the ledger.
             if let Some((attempt_id, paths)) = self.admitted_writes.take()
                 && !retry_safe
@@ -285,7 +286,9 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
                     .flat_map(|change| std::iter::once(change.path_uri()).chain(change.move_path_uri()))
                     .map(|path| paths.get(path).cloned())
                     .collect::<Option<Vec<_>>>();
-                if self.committed_delta.is_exact() && let Some(written) = written {
+                if self.committed_delta.is_exact() && !self.committed_delta.has_cleanup()
+                    && let Some(written) = written
+                {
                     coordinator.record_attempt_writes(attempt_id, written);
                 } else {
                     coordinator.forget_attempt_writes(attempt_id);
@@ -307,7 +310,7 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
                 &[
                     ("outcome", if failed { "failed" } else { "success" }),
                     ("failure_kind", failure_kind),
-                    ("mutation", if self.committed_delta.is_empty() && self.committed_delta.is_exact() {
+                    ("mutation", if retry_safe {
                         "none"
                     } else if self.committed_delta.is_exact() {
                         "exact"

@@ -71,6 +71,10 @@ OUTPUT_SCHEMA = {
 
 
 async def main() -> None:
+    print(
+        "Both turns inherit the configured permissions. KD4 does not enforce read-only access.",
+        file=sys.stderr,
+    )
     async with AsyncCodex(config=runtime_config()) as codex:
         models = await codex.models(include_hidden=True)
         selected_model = _pick_visible_upgrade_endpoint(models.data)
@@ -101,7 +105,6 @@ async def main() -> None:
             model=selected_model.model,
             output_schema=OUTPUT_SCHEMA,
             personality=Personality.pragmatic,
-            permissions=":read-only",
             summary=ReasoningSummary.model_validate("concise"),
         )
         second = await second_turn.run()

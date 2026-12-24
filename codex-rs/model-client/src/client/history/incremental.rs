@@ -25,7 +25,6 @@ impl ModelClientSession {
     /// history replacement, and any model-visible state change. Reconnects and
     /// request-property/model changes are also guarded locally below.
     pub fn invalidate_incremental_history(&mut self, reason: &'static str) {
-        self.prepared_startup_websocket_attempt = None;
         if let Some(baseline) = self.websocket_session.last_request_history.as_ref() {
             trace!(target: "codex_core::client",
                 reason,
@@ -40,7 +39,6 @@ impl ModelClientSession {
         self.websocket_session.history_seed = None;
         self.websocket_session.last_response_rx = None;
         self.websocket_session.last_response = None;
-        self.websocket_session.last_response_from_untraced_warmup = false;
         self.websocket_session.next_history_generation = self
             .websocket_session
             .next_history_generation
@@ -74,8 +72,7 @@ impl ModelClientSession {
     fn get_incremental_items_with_history(
         &self,
         request: &ResponsesApiRequest,
-        last_response: Option<&LastResponse>,
-        allow_empty_delta: bool,
+        last_response: &LastResponse,
     ) -> Option<(Vec<ResponseItem>, Option<VerifiedRequestHistory>)> {
         let previous_request = self.websocket_session.last_request.as_ref()?;
         // Responses Lite carries the catalog in input, where the prefix check
@@ -110,9 +107,7 @@ impl ModelClientSession {
             let current_properties_fingerprint = baseline.request_properties_fingerprint;
 
             let mut expected_prefix = baseline.request_prefix;
-            if let Some(response) = last_response
-                && let Err(err) = expected_prefix.extend_items(&response.items_added)
-            {
+            if let Err(err) = expected_prefix.extend_items(&last_response.items_added) {
                 trace!(target: "codex_core::client",
                     ?err,
                     "response-prefix hashing unavailable; using full comparison"
@@ -121,7 +116,6 @@ impl ModelClientSession {
                     previous_request,
                     request,
                     last_response,
-                    allow_empty_delta,
                 )
                 .map(|items| (items, None));
             }
@@ -133,7 +127,7 @@ impl ModelClientSession {
             // serializing it again. Extend the already trusted digest only for
             // new response/input items, and carry it through remember().
             let incremental_items = self.get_incremental_items_full_compare(
-                previous_request, request, last_response, allow_empty_delta,
+                previous_request, request, last_response,
             )?;
             let mut prefix = expected_prefix;
             let verified = prefix
@@ -153,7 +147,6 @@ impl ModelClientSession {
             previous_request,
             request,
             last_response,
-            allow_empty_delta,
         )
         .map(|items| (items, None))
     }
@@ -164,11 +157,9 @@ impl ModelClientSession {
         &self,
         previous_request: &ResponsesApiRequest,
         request: &ResponsesApiRequest,
-        last_response: Option<&LastResponse>,
-        allow_empty_delta: bool,
+        last_response: &LastResponse,
     ) -> Option<Vec<ResponseItem>> {
-        let response_items =
-            last_response.map_or(&[][..], |response| response.items_added.as_ref());
+        let response_items = last_response.items_added.as_ref();
         let previous_len = previous_request
             .input
             .len()
@@ -185,9 +176,6 @@ impl ModelClientSession {
             .all(|(previous, current)| websocket_history_items_match(previous, current))
         {
             trace!(target: "codex_core::client", "incremental request failed, items didn't match");
-            return None;
-        }
-        if !allow_empty_delta && request.input.len() == previous_len {
             return None;
         }
         Some(request.input.iter().skip(previous_len).cloned().collect())
@@ -345,8 +333,7 @@ impl ModelClientSession {
                 if let Some((incremental_items, verified_history)) = self
                     .get_incremental_items_with_history(
                         &fallback_request,
-                        Some(&last_response),
-                        true,
+                        &last_response,
                     )
                     && !last_response.response_id.is_empty()
                 {
@@ -370,8 +357,7 @@ impl ModelClientSession {
         }
         let Some((incremental_items, verified_history)) = self.get_incremental_items_with_history(
             effective_request,
-            Some(&last_response),
-            /*allow_empty_delta*/ true,
+            &last_response,
         ) else {
             return Ok((
                 ResponsesWsRequest::ResponseCreate(payload),

@@ -67,6 +67,10 @@ OUTPUT_SCHEMA = {
     "additionalProperties": False,
 }
 
+print(
+    "Both turns inherit the configured permissions. KD4 does not enforce read-only access.",
+    file=sys.stderr,
+)
 with Codex(config=runtime_config()) as codex:
     models = codex.models(include_hidden=True)
     selected_model = _pick_visible_upgrade_endpoint(models.data)
@@ -96,7 +100,6 @@ with Codex(config=runtime_config()) as codex:
         model=selected_model.model,
         output_schema=OUTPUT_SCHEMA,
         personality=Personality.pragmatic,
-        permissions=":read-only",
         summary=ReasoningSummary.model_validate("concise"),
     ).run()
 

@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::path::PathBuf;
 
 use codex_git_utils::RepositoryContext;
@@ -17,7 +16,6 @@ use super::read_thread;
 use super::search_threads;
 use super::unarchive_thread;
 use super::update_thread_metadata;
-use crate::AppendThreadItemsParams;
 use crate::ArchiveThreadParams;
 use crate::CreateProjectParams;
 use crate::CreateThreadParams;
@@ -29,9 +27,7 @@ use crate::ListThreadsParams;
 use crate::LoadThreadHistoryParams;
 use crate::MoveProjectParams;
 use crate::ProjectMoveOutcome;
-use crate::ReadThreadByRolloutPathParams;
 use crate::ReadThreadParams;
-use crate::ResumeThreadParams;
 use crate::SearchThreadsParams;
 use crate::StoredProject;
 use crate::StoredProjectsPage;
@@ -46,47 +42,18 @@ use crate::UpdateProjectParams;
 use crate::UpdateThreadMetadataParams;
 use crate::UpdatedProject;
 
-#[derive(Clone, Copy)]
-enum ProjectionCommit {
-    Pending,
-    Flush,
-}
-
-async fn append_raw(
-    store: &LocalThreadStore,
-    params: AppendThreadItemsParams,
-    commit: ProjectionCommit,
-) -> crate::ThreadStoreResult<()> {
-    let items = codex_rollout::persisted_rollout_items(&params.items);
-    let context = match commit {
-        ProjectionCommit::Pending => "ordered append projection handoff",
-        ProjectionCommit::Flush => "append projection handoff",
-    };
-    append_to_projection(
-        store,
-        params.thread_id,
-        Cow::Owned(items),
-        DiagnosticOriginSource::Unknown,
-        commit,
-        context,
-    )
-    .await
-}
-
 async fn append_to_projection(
     store: &LocalThreadStore,
     thread_id: ThreadId,
-    items: Cow<'_, [RolloutItem]>,
+    items: &[RolloutItem],
     origins: DiagnosticOriginSource,
-    commit: ProjectionCommit,
-    context: &'static str,
 ) -> crate::ThreadStoreResult<()> {
     if items.is_empty() {
         return Ok(());
     }
     let (recorder, projection, operation) = projection::live_entry(store, thread_id).await?;
     let store = store.clone();
-    let items = items.into_owned();
+    let items = items.to_vec();
     // The operation permit bounds this to one admitted worker per thread.
     // Cancellation may drop the observer, never the queue/projection handoff.
     tokio::spawn(async move {
@@ -96,32 +63,15 @@ async fn append_to_projection(
         )
         .await?;
         projection.append_pending(items).await;
-        match commit {
-            ProjectionCommit::Pending => Ok(()),
-            ProjectionCommit::Flush => {
-                live_writer::flush_thread(&store, thread_id, &recorder, false).await?;
-                projection.commit_pending().await
-            }
-        }
+        Ok(())
     })
     .await
     .map_err(|error| ThreadStoreError::Internal {
-        message: format!("{context} failed: {error}"),
+        message: format!("append handoff failed: {error}"),
     })?
 }
 
 impl ThreadStore for LocalThreadStore {
-    fn create_thread(&self, params: CreateThreadParams) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(async move {
-            let thread_id = params.thread_id;
-            live_writer::initialize(self.clone(), thread_id, |store| async move {
-                live_writer::create_thread(&store, params).await
-            })
-            .await
-            .map(drop)
-        })
-    }
-
     fn create_thread_with_repository_context(
         &self,
         params: CreateThreadParams,
@@ -142,55 +92,13 @@ impl ThreadStore for LocalThreadStore {
         })
     }
 
-    fn resume_thread(&self, params: ResumeThreadParams) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(async move { self.resume_thread_with_history(params).await.map(drop) })
-    }
-
-    fn append_items(&self, params: AppendThreadItemsParams) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(append_raw(self, params, ProjectionCommit::Flush))
-    }
-
-    fn append_items_ordered(&self, params: AppendThreadItemsParams) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(append_raw(self, params, ProjectionCommit::Pending))
-    }
-
-    fn append_persisted_items<'a>(
-        &'a self,
-        thread_id: ThreadId,
-        items: &'a [RolloutItem],
-    ) -> ThreadStoreFuture<'a, ()> {
-        Box::pin(append_to_projection(
-            self,
-            thread_id,
-            Cow::Borrowed(items),
-            DiagnosticOriginSource::Unknown,
-            ProjectionCommit::Flush,
-            "persisted append projection handoff",
-        ))
-    }
-
-    fn append_persisted_items_ordered<'a>(
-        &'a self,
-        thread_id: ThreadId,
-        items: &'a [RolloutItem],
-    ) -> ThreadStoreFuture<'a, ()> {
-        self.append_persisted_items_ordered_with_origins(thread_id, items, DiagnosticOriginSource::Unknown)
-    }
-
     fn append_persisted_items_ordered_with_origins<'a>(
         &'a self,
         thread_id: ThreadId,
         items: &'a [RolloutItem],
         origins: DiagnosticOriginSource,
     ) -> ThreadStoreFuture<'a, ()> {
-        Box::pin(append_to_projection(
-            self,
-            thread_id,
-            Cow::Borrowed(items),
-            origins,
-            ProjectionCommit::Pending,
-            "append handoff",
-        ))
+        Box::pin(append_to_projection(self, thread_id, items, origins))
     }
 
     fn persist_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()> {
@@ -245,15 +153,6 @@ impl ThreadStore for LocalThreadStore {
 
     fn read_thread(&self, params: ReadThreadParams) -> ThreadStoreFuture<'_, StoredThread> {
         Box::pin(async move { read_thread::read_thread(self, params).await })
-    }
-
-    fn read_thread_by_rollout_path(
-        &self,
-        params: ReadThreadByRolloutPathParams,
-    ) -> ThreadStoreFuture<'_, StoredThread> {
-        Box::pin(LocalThreadStore::read_thread_by_rollout_path_params(
-            self, params,
-        ))
     }
 
     fn thread_id_at_rollout_path(
@@ -337,15 +236,6 @@ impl ThreadStore for LocalThreadStore {
         Box::pin(async move { update_thread_metadata::update_thread_metadata(self, params).await })
     }
 
-    fn update_thread_metadata_ack(
-        &self,
-        params: UpdateThreadMetadataParams,
-    ) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(
-            async move { update_thread_metadata::update_thread_metadata_ack(self, params).await },
-        )
-    }
-
     fn update_thread_metadata_applied(
         &self,
         params: UpdateThreadMetadataParams,
@@ -361,10 +251,6 @@ impl ThreadStore for LocalThreadStore {
 
     fn unarchive_thread(&self, params: ArchiveThreadParams) -> ThreadStoreFuture<'_, StoredThread> {
         Box::pin(async move { unarchive_thread::unarchive_thread(self, params).await })
-    }
-
-    fn delete_thread(&self, params: DeleteThreadParams) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(async move { delete_thread::delete_thread(self, params).await })
     }
 
     fn preflight_delete_thread(&self, params: DeleteThreadParams) -> ThreadStoreFuture<'_, ()> {

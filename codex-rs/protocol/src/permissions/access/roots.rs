@@ -1,4 +1,4 @@
-//! Project resolved access rules into concrete roots and compare enforcement semantics.
+//! Project resolved access rules into writable roots and unreadable globs.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -11,93 +11,18 @@ use crate::permissions::FileSystemPath;
 use crate::permissions::FileSystemSandboxKind;
 use crate::permissions::FileSystemSandboxPolicy;
 use crate::permissions::GitdirCache;
-use crate::permissions::NetworkSandboxPolicy;
 use crate::permissions::PROTECTED_METADATA_PATH_NAMES;
 use crate::permissions::ResolvedFileSystemEntry;
-use crate::permissions::absolute_root_path_for_cwd;
 use crate::permissions::dedup_absolute_paths;
-use crate::permissions::legacy::SandboxPolicy;
 use crate::permissions::legacy::WritableRoot;
 use crate::permissions::normalize_effective_absolute_path;
-use crate::permissions::projection::legacy_runtime_file_system_policy_for_cwd;
 
 use super::PathAccessIndex;
 use super::RestrictionIndex;
 use super::restriction_path_components;
 use super::strip_denied_root_prefix;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileSystemSemanticSignature {
-    has_full_disk_read_access: bool,
-    has_full_disk_write_access: bool,
-    include_platform_defaults: bool,
-    readable_roots: Vec<AbsolutePathBuf>,
-    writable_roots: Vec<WritableRoot>,
-    unreadable_roots: Vec<AbsolutePathBuf>,
-    unreadable_globs: Vec<String>,
-}
-
 impl FileSystemSandboxPolicy {
-    pub fn needs_direct_runtime_enforcement(
-        &self,
-        network_policy: NetworkSandboxPolicy,
-        cwd: &Path,
-    ) -> bool {
-        if !matches!(self.kind, FileSystemSandboxKind::Restricted) {
-            return false;
-        }
-
-        let Ok(legacy_policy) = self.to_legacy_sandbox_policy(network_policy, cwd) else {
-            return true;
-        };
-
-        let mut gitdirs = GitdirCache::default();
-        let signature = self.semantic_signature(cwd, &mut gitdirs);
-        if protected_metadata_names_need_direct_runtime_enforcement(
-            &signature.writable_roots,
-            &legacy_policy,
-            cwd,
-            &mut gitdirs,
-        ) {
-            return true;
-        }
-
-        signature
-            != legacy_runtime_file_system_policy_for_cwd(&legacy_policy, cwd, &mut gitdirs)
-                .semantic_signature(cwd, &mut gitdirs)
-    }
-
-    /// Returns true when two policies resolve to the same filesystem access
-    /// model for `cwd`, ignoring incidental entry ordering.
-    pub fn is_semantically_equivalent_to(&self, other: &Self, cwd: &Path) -> bool {
-        let mut gitdirs = GitdirCache::default();
-        self.semantic_signature(cwd, &mut gitdirs) == other.semantic_signature(cwd, &mut gitdirs)
-    }
-
-    /// Returns the explicit readable roots resolved against the provided cwd.
-    pub fn get_readable_roots_with_cwd(&self, cwd: &Path) -> Vec<AbsolutePathBuf> {
-        if self.has_full_disk_read_access() {
-            return Vec::new();
-        }
-        let entries = self.resolved_entries_with_cwd(cwd);
-        Self::readable_roots(&entries, &PathAccessIndex::new(&entries))
-    }
-
-    fn readable_roots(
-        entries: &[ResolvedFileSystemEntry],
-        index: &PathAccessIndex,
-    ) -> Vec<AbsolutePathBuf> {
-        dedup_absolute_paths(
-            entries
-                .iter()
-                .filter(|entry| entry.access.can_read())
-                .filter(|entry| index.resolve(entry.path.as_path()).can_read())
-                .map(|entry| entry.path.clone())
-                .collect(),
-            /*normalize_effective_paths*/ true,
-        )
-    }
-
     /// Returns the writable roots together with read-only carveouts resolved
     /// against the provided cwd.
     pub fn get_writable_roots_with_cwd(&self, cwd: &Path) -> Vec<WritableRoot> {
@@ -258,44 +183,10 @@ impl FileSystemSandboxPolicy {
                     // Preserve literal in-root protected paths like `.git` and
                     // `.codex` so downstream sandboxes can still detect and mask
                     // the symlink itself instead of only its resolved target.
-                    read_only_subpaths: dedup_absolute_paths(
-                        read_only_subpaths,
-                        /*normalize_effective_paths*/ false,
-                    ),
+                    read_only_subpaths: dedup_absolute_paths(read_only_subpaths),
                 }
             })
             .collect()
-    }
-
-    /// Returns explicit unreadable roots resolved against the provided cwd.
-    pub fn get_unreadable_roots_with_cwd(&self, cwd: &Path) -> Vec<AbsolutePathBuf> {
-        if !matches!(self.kind, FileSystemSandboxKind::Restricted) {
-            return Vec::new();
-        }
-
-        let entries = self.resolved_entries_with_cwd(cwd);
-        Self::unreadable_roots(cwd, &entries)
-    }
-
-    fn unreadable_roots(cwd: &Path, entries: &[ResolvedFileSystemEntry]) -> Vec<AbsolutePathBuf> {
-        let root = AbsolutePathBuf::from_absolute_path(cwd)
-            .ok()
-            .map(|cwd| absolute_root_path_for_cwd(&cwd));
-
-        dedup_absolute_paths(
-            entries
-                .iter()
-                // A deny is at least as specific as any rule at its own path,
-                // and wins equal-specificity conflicts without another lookup.
-                .filter(|entry| entry.access == FileSystemAccessMode::Deny)
-                // Restricted policies already deny reads outside explicit allow roots,
-                // so materializing the filesystem root here would erase narrower
-                // readable carveouts when downstream sandboxes apply deny masks last.
-                .filter(|entry| root.as_ref() != Some(&entry.path))
-                .map(|entry| entry.path.clone())
-                .collect(),
-            /*normalize_effective_paths*/ true,
-        )
     }
 
     /// Returns unreadable glob patterns resolved against the provided cwd.
@@ -324,45 +215,6 @@ impl FileSystemSandboxPolicy {
         patterns.sort();
         patterns.dedup();
         patterns
-    }
-
-    fn semantic_signature(
-        &self,
-        cwd: &Path,
-        gitdirs: &mut GitdirCache,
-    ) -> FileSystemSemanticSignature {
-        let has_full_disk_read_access = self.has_full_disk_read_access();
-        let has_full_disk_write_access = self.has_full_disk_write_access();
-        let entries = if self.kind == FileSystemSandboxKind::Restricted {
-            self.resolved_entries_with_cwd(cwd)
-        } else {
-            Vec::new()
-        };
-        let index = PathAccessIndex::new(&entries);
-        let readable_roots = if has_full_disk_read_access {
-            Vec::new()
-        } else {
-            Self::readable_roots(&entries, &index)
-        };
-        let writable_roots = if has_full_disk_write_access {
-            Vec::new()
-        } else {
-            Self::writable_roots(cwd, &entries, &index, gitdirs)
-        };
-        let unreadable_roots = if self.kind == FileSystemSandboxKind::Restricted {
-            Self::unreadable_roots(cwd, &entries)
-        } else {
-            Vec::new()
-        };
-        FileSystemSemanticSignature {
-            has_full_disk_read_access,
-            has_full_disk_write_access,
-            include_platform_defaults: self.include_platform_defaults(),
-            readable_roots: sorted_absolute_paths(readable_roots),
-            writable_roots: sorted_writable_roots(writable_roots),
-            unreadable_roots: sorted_absolute_paths(unreadable_roots),
-            unreadable_globs: self.get_unreadable_globs_with_cwd(cwd),
-        }
     }
 }
 
@@ -417,22 +269,6 @@ fn writable_root_carveouts<'a>(
         .collect()
 }
 
-fn sorted_absolute_paths(mut paths: Vec<AbsolutePathBuf>) -> Vec<AbsolutePathBuf> {
-    paths.sort_by(|left, right| left.as_path().cmp(right.as_path()));
-    paths
-}
-
-fn sorted_writable_roots(mut roots: Vec<WritableRoot>) -> Vec<WritableRoot> {
-    for root in &mut roots {
-        root.read_only_subpaths =
-            sorted_absolute_paths(std::mem::take(&mut root.read_only_subpaths));
-        root.protected_metadata_names.sort();
-        root.protected_metadata_names.dedup();
-    }
-    roots.sort_by(|left, right| left.root.as_path().cmp(right.root.as_path()));
-    roots
-}
-
 fn protected_metadata_names_for_writable_root(
     index: &PathAccessIndex,
     root: &AbsolutePathBuf,
@@ -455,32 +291,4 @@ fn protected_metadata_names_for_writable_root(
         }
     }
     protected_names
-}
-
-fn protected_metadata_names_need_direct_runtime_enforcement(
-    writable_roots: &[WritableRoot],
-    legacy_policy: &SandboxPolicy,
-    cwd: &Path,
-    gitdirs: &mut GitdirCache,
-) -> bool {
-    let legacy_roots = legacy_policy.get_writable_roots_with_gitdirs(cwd, gitdirs);
-    writable_roots.iter().any(|writable_root| {
-        let Some(legacy_root) = legacy_roots
-            .iter()
-            .find(|candidate| candidate.root == writable_root.root)
-        else {
-            return !writable_root.protected_metadata_names.is_empty();
-        };
-
-        writable_root
-            .protected_metadata_names
-            .iter()
-            .any(|metadata_name| {
-                let metadata_path = writable_root.root.join(metadata_name);
-                !legacy_root
-                    .read_only_subpaths
-                    .iter()
-                    .any(|subpath| subpath == &metadata_path)
-            })
-    })
 }

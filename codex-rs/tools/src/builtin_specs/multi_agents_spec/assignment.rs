@@ -13,9 +13,7 @@ pub fn criterion_evidence_policy_schema() -> JsonSchema {
 }
 
 fn assignment_scope_constraints() -> Vec<JsonSchema> {
-    [(true, false), (false, false), (false, true)]
-    .into_iter()
-    .map(|(writable, review)| {
+    [true, false].into_iter().map(|writable| {
         let mut properties = BTreeMap::from([(
             "write_scope".into(),
             JsonSchema {
@@ -24,26 +22,19 @@ fn assignment_scope_constraints() -> Vec<JsonSchema> {
                 ..JsonSchema::default()
             },
         )]);
-        let mut required = Vec::new();
         if writable {
             // The owned source criterion must bind at least one declared entry.
             properties.insert("required_evidence".into(), JsonSchema {
                 min_items: Some(1),
                 ..JsonSchema::default()
             });
-        } else if !review {
+        } else {
             properties.insert("read_scope".into(), JsonSchema {
                 min_items: Some(1),
                 ..JsonSchema::default()
             });
         }
-        if review {
-            required.push("relation".into());
-        } else {
-            // The outer relation schema requires an object when supplied.
-            properties.insert("relation".into(), JsonSchema::null(None));
-        }
-        JsonSchema::object(properties, (!required.is_empty()).then_some(required), None)
+        JsonSchema::object(properties, None, None)
     })
     .collect()
 }
@@ -71,7 +62,7 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
     ]), Some(vec!["kind".into(), "required_evidence".into()]), Some(false.into()));
     let validation_command = JsonSchema {
         pattern: Some(r"^\[".into()),
-        ..JsonSchema::string(Some("Exact argv as a JSON array string. Current proof supports only absolute node.exe, --check or -c, and one literal .cjs path; no parent components. Use report_only for other permitted checks. Relative source operands are resolved from the assignment repository root; use an absolute operand for launches from another directory. Include the identical string in required_evidence.".into()))
+        ..JsonSchema::string(Some(format!("Exact argv as a JSON array string. {} Use report_only for other checks. Resolve relative sources from the assignment repository root. Include the identical string in required_evidence.", codex_protocol::validation::NATIVE_VALIDATION_HELP)))
     };
     let validation_policy = JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("validation_execution")], None)),
@@ -98,22 +89,10 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
         ("kind".into(), JsonSchema::string_enum(vec![json!("create"), json!("delete"), json!("move")], None)),
     ]), Some(vec!["kind".into()]), Some(false.into()));
     let strings = JsonSchema::array(JsonSchema::string(None), None);
-    let relation = JsonSchema::object(BTreeMap::from([
-        ("kind".into(), JsonSchema::string_enum(vec![json!("review")], None)),
-        ("target_assignment_ids".into(), JsonSchema {
-            min_items: Some(1),
-            max_items: Some(1),
-            ..strings.clone()
-        }),
-    ]), Some(vec!["kind".into(), "target_assignment_ids".into()]), Some(false.into()));
     JsonSchema {
         one_of: Some(assignment_scope_constraints()),
-        description: Some("Required typed contract for every spawn. Declare the outcome, read and write scopes, nonempty assignment-specific criteria with evidence policies, required evidence, and stop condition. Writable assignments must declare owned source inspection and can specify typed path/create/delete/move prohibitions. Writable launch requires a valid bounded source manifest; the observed delta is checked at handoff. Investigation manifests cover supplied handles only. Independent review checkpoints the declared read scope and same-checkout target writes at dispatch and completed handoff; unavailable coverage is not proof. Opaque commands and external IO cannot enforce this footprint. Workers can run permitted builds, benchmarks and verification within their assignment; collect other results with report_only criteria. Native input-bound validation criteria are additive to owned source inspection. Root owns integration and acceptance. Historical evidence is never promoted to current correctness.".into()),
+        description: Some("Required typed contract for every spawn. Declare the outcome, read and write scopes, nonempty assignment-specific criteria with evidence policies, required evidence, and stop condition. Writable assignments must declare owned source inspection and can specify typed path/create/delete/move prohibitions. Writable launch requires a valid bounded source manifest; the observed delta is checked at handoff. Investigation manifests cover supplied handles only. Opaque commands and external IO cannot enforce this footprint. Workers can run permitted builds, benchmarks and verification within their assignment; collect other results with report_only criteria. Native input-bound validation criteria are additive to owned source inspection. Root owns integration and acceptance. Historical evidence is never promoted to current correctness.".into()),
         ..JsonSchema::object(BTreeMap::from([
-            ("relation".into(), JsonSchema {
-                description: Some("For read-only review name exactly one same-root target whose current receipt is sealed, even if not accepted. The target must be a declared dependency. Otherwise omit.".into()),
-                ..relation
-            }),
             ("objective".into(), nonblank_text_schema()),
             ("acceptance_criteria".into(), JsonSchema {
                 min_items: Some(1),
@@ -123,7 +102,7 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
                 description: Some("Primary inputs and overlap identity for this assignment. Not a read restriction: the worker may read and search any other relevant, permitted file; only write_scope and prohibitions limit changes.".into()),
                 ..scopes.clone()
             }),
-            ("write_scope".into(), JsonSchema { description: Some("Required array. Empty means read-only. Declare the entire authorized write scope for edits. Scope, deliverable and relation determine the contract; they cannot expand permissions.".into()), ..scopes }),
+            ("write_scope".into(), JsonSchema { description: Some("Required array. Empty means read-only. Declare the entire authorized write scope for edits. Scope and deliverable determine the contract; they cannot expand permissions.".into()), ..scopes }),
             ("stop_condition".into(), nonblank_text_schema()),
             ("required_evidence".into(), JsonSchema::array(JsonSchema::one_of(vec![inspection, validation_command], None), Some("Writable assignments must include owned source inspection. Each entry must bind an exact source_inspection or current validation_execution criterion; report_only does not bind entries.".into()))),
             ("prohibited_changes".into(), JsonSchema::array(JsonSchema::one_of(vec![paths, operations], None), Some("Typed prohibitions only, e.g. [{\"kind\":\"delete\"},{\"kind\":\"move\"}]; omit or use [] when no extra prohibition is needed. Free-text strings are not valid write contracts.".into()))),

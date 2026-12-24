@@ -76,6 +76,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
     };
     let mut outcome = WalkOutcome {
         no_follow_enforced: !options.follow_directory_symlinks,
+        all_entries_classified: true,
         unexplored_omitted: Some(0),
         gitignore_applied: options.apply_gitignore,
         metadata_included: options.include_metadata,

@@ -38,8 +38,6 @@ impl ImageRequestTelemetry {
                 cancelled,
                 // This can include per-attempt auth and body collection, not just headers.
                 attempt_duration_ms,
-                // Compatibility alias for older log readers; not a header-only measurement.
-                headers_duration_ms = attempt_duration_ms,
                 "standalone image HTTP attempt settled"
             )
         });

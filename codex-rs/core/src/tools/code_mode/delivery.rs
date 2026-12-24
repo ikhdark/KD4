@@ -44,11 +44,13 @@ pub(super) enum DeliveryRefusal {
     OutputBudgetChanged,
     RetainedAnswerStale,
     EvidenceRecoveryPending,
+    CandidateReviewGap,
 }
 
 pub(super) struct ValidatedDelivery {
     pub(super) text: String,
     pub(super) text_tokens: usize,
+    review: Option<crate::session::candidate_review::DeliveryScope>,
 }
 
 fn direct_delivery_text(
@@ -116,6 +118,7 @@ fn direct_delivery_text(
     Ok(ValidatedDelivery {
         text: message,
         text_tokens,
+        review: None,
     })
 }
 
@@ -167,6 +170,9 @@ fn attach_delivery_decision(
             {
                 // Unlike a sealed-receipt handoff, this answer passed the cell owner's
                 // command and artifact settlement checks.
+                if let Some(scope) = delivery.review {
+                    scope.admit(&exec.turn, call_id);
+                }
                 signal.insert("explicit_completion_delivery_verified".into(), true.into());
                 signal.insert("explicit_completion_message".into(), delivery.text.into());
                 signal.insert("explicit_completion_text_tokens".into(), delivery.text_tokens.into());
@@ -244,6 +250,7 @@ pub(super) struct CodeModeDeliveryIntent {
     input_activity: tokio::sync::watch::Receiver<crate::session::InputQueueActivity>,
     schema: Option<Arc<crate::session::turn_context::PreparedOutputSchema>>,
     limit: usize,
+    tracker: crate::tools::context::SharedTurnDiffTracker,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -251,6 +258,20 @@ pub(super) enum DeliveryObservation {
     CancelledPassiveWait((u32, uuid::Uuid)),
     CollectedTerminalStreams((u32, uuid::Uuid)),
     ScopedArtifactRecovery,
+}
+
+impl super::CodeModePacketAdmission {
+    fn review_gap_refusal(&mut self, turn_id: &str, gap: String, prior: Option<JsonValue>) -> JsonValue {
+        // Recovery alone cannot make an answer valid after a review gap.
+        // Preserve other diagnostics and exact selectors, not an empty retry.
+        self.retained_answers.remove(turn_id);
+        if let Some(mut refusal) = prior {
+            refusal["candidate_review"] = serde_json::json!({"gap":gap});
+            refusal
+        } else {
+            serde_json::json!({"category":DeliveryRefusal::CandidateReviewGap, "reason":gap})
+        }
+    }
 }
 
 impl CodeModeService {
@@ -292,6 +313,7 @@ impl CodeModeService {
         cell_id: &CellId,
         turn: &TurnContext,
         input_activity: tokio::sync::watch::Receiver<crate::session::InputQueueActivity>,
+        tracker: crate::tools::context::SharedTurnDiffTracker,
     ) {
         if let Some(metrics) = self.lock_packets()
             .metrics_mut(cell_id.as_str())
@@ -303,12 +325,38 @@ impl CodeModeService {
                 turn_id: turn.sub_id.clone(),
                 input_activity,
                 schema: turn.final_output_json_schema.clone(),
+                tracker,
                 limit: metrics
                     .output_budget
                     .unwrap_or(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL),
             });
             metrics.turn_id = Some(turn.sub_id.clone());
         }
+    }
+
+    // The last plan response may have been printed in another cell, superseded,
+    // or followed by edits. Recheck at terminal delivery, including empty retries.
+    pub(super) async fn delivery_review(
+        &self,
+        cell_id: &str,
+        exec: &super::ExecContext,
+    ) -> Option<Result<crate::session::candidate_review::DeliveryScope, String>> {
+        if exec.turn.session_source.is_non_root_agent() {
+            return None;
+        }
+        let tracker = {
+            let mut admission = self.lock_packets();
+            let cell = admission.metrics_mut(cell_id)?;
+            let intent = cell.delivery_intent.as_ref()?;
+            if intent.turn_id != exec.turn.sub_id {
+                return None;
+            }
+            if !cell.pending_calls.is_empty() {
+                return Some(Err("Nested work was unsettled when review coverage was checked.".into()));
+            }
+            Arc::clone(&intent.tracker)
+        };
+        Some(crate::session::candidate_review::current(&exec.session, &exec.turn, &tracker).await.0)
     }
 
     // Called while the plan update itself is the only unsettled nested call.
@@ -333,6 +381,7 @@ impl CodeModeService {
         turn: &TurnContext,
         response: &RuntimeResponse,
         command_states: &[JsonValue],
+        review: Option<Result<crate::session::candidate_review::DeliveryScope, String>>,
     ) -> Result<Option<ValidatedDelivery>, JsonValue> {
         let mut admission = self.lock_packets();
         admission.restore_terminal(cell_id.as_str());
@@ -363,25 +412,25 @@ impl CodeModeService {
         {
             // A partial visible answer cannot safely be delivered again, or
             // reconstructed from an incomplete tail. Empty yields retain intent.
-            let requested = metrics.delivery_intent.is_some();
+            if metrics.delivery_intent.is_none() {
+                return Ok(None);
+            }
+            let category = if content_items.is_empty() {
+                DeliveryRefusal::CellRunning
+            } else {
+                DeliveryRefusal::PartialOutput
+            };
             if !content_items.is_empty() {
                 metrics.delivery_intent = None;
             }
-            return if requested {
-                let category = if content_items.is_empty() {
-                    DeliveryRefusal::CellRunning
-                } else {
-                    DeliveryRefusal::PartialOutput
-                };
-                Err(serde_json::json!({"category":category, "cell_id":cell_id.as_str()}))
-            } else {
-                Ok(None)
-            };
+            return Err(serde_json::json!({"category":category, "cell_id":cell_id.as_str()}));
         }
-        let Some(intent) = metrics.delivery_intent.take() else {
+        // Consume the intent only at the final admission check after rendering.
+        let Some(intent) = metrics.delivery_intent.as_ref() else {
             return Ok(None);
         };
         let limit = intent.limit.min(metrics.output_budget.unwrap_or(intent.limit));
+        let schema = intent.schema.clone();
         drop(admission);
 
         let command_refusal = command_states.iter().find_map(|state| {
@@ -412,11 +461,18 @@ impl CodeModeService {
         // validator. Recheck the live turn state under the admission lock
         // before using that result or saving it for a later empty retry.
         let delivery = command_refusal.is_none().then(|| {
-            schema_validated_delivery(response, limit, intent.schema.as_deref())
+            schema_validated_delivery(response, limit, schema.as_deref())
         });
         let mut admission = self.lock_packets();
-        let Some(metrics) = admission.metrics(cell_id.as_str()) else {
+        let Some(metrics) = admission.metrics_mut(cell_id.as_str()) else {
             return Ok(None);
+        };
+        let Some(intent) = metrics.delivery_intent.take() else {
+            return if metrics.delivery_retired {
+                Err(serde_json::json!({"category":DeliveryRefusal::TurnChanged}))
+            } else {
+                Ok(None)
+            };
         };
         let refusal = if intent.turn_id != turn.sub_id || metrics.delivery_retired || metrics.turn_id.as_deref() != Some(turn.sub_id.as_str()) {
             Some(DeliveryRefusal::TurnChanged)
@@ -436,18 +492,10 @@ impl CodeModeService {
         } else {
             None
         };
-        if let Some(category) = refusal {
-            return Err(serde_json::json!({"category":category}));
-        }
-        if let Some(refusal) = command_refusal {
-            return Err(refusal);
-        }
-        if metrics.output_budget.is_some_and(|budget| budget < limit) {
-            return Err(serde_json::json!({"category":DeliveryRefusal::OutputBudgetChanged}));
-        }
-        let Some(delivery) = delivery else {
-            return Ok(None);
-        };
+        let primary = refusal.map(|category| serde_json::json!({"category":category}))
+            .or(command_refusal)
+            .or_else(|| metrics.output_budget.is_some_and(|budget| budget < limit)
+                .then(|| serde_json::json!({"category":DeliveryRefusal::OutputBudgetChanged})));
 
         let obligations = || {
             admission.turn_cells(&turn.sub_id)
@@ -457,10 +505,43 @@ impl CodeModeService {
                         .flat_map(|cell| cell.iter()),
                 )
         };
-        if obligations().any(|(_, coverage)| !coverage.recovered()) {
-            let mut refusal = delivery_recovery_refusal(obligations());
+        let recovery = (primary.is_none() && obligations().any(|(_, coverage)| !coverage.recovered()))
+            .then(|| delivery_recovery_refusal(obligations()));
+        let review = review.transpose();
+        if refusal != Some(DeliveryRefusal::TurnChanged)
+            && let Err(gap) = review
+        {
+            let prior = primary.or(recovery).or_else(|| {
+                delivery.and_then(Result::err).filter(|error| {
+                    super::receipt_status(&error["category"]) != Some(DeliveryRefusal::EmptyOutput)
+                })
+            });
+            return Err(admission.review_gap_refusal(&turn.sub_id, gap, prior));
+        }
+        if let Some(refusal) = primary {
+            return Err(refusal);
+        }
+        let Some(mut delivery) = delivery else {
+            return Ok(None);
+        };
+        if let Ok(answer) = &mut delivery {
+            answer.review = review.as_ref().ok().cloned().flatten();
+        }
+        let retained_answers = &mut admission.retained_answers;
+        let stale = delivery.is_err() && retained_answers.get(&turn.sub_id).is_some_and(|retained| {
+            let same_review = match (&retained.delivery.review, review.as_ref().ok().and_then(Option::as_ref)) {
+                (None, None) => true,
+                (Some(old), Some(current)) => old.matches(current),
+                _ => false,
+            };
+            !same_review || retained.schema != intent.schema || retained.input_activity.has_changed().unwrap_or(true)
+        });
+        if stale {
+            retained_answers.remove(&turn.sub_id);
+        }
+        if let Some(mut refusal) = recovery {
             if let Ok(delivery) = delivery {
-                admission.retained_answers.insert(
+                retained_answers.insert(
                     turn.sub_id.clone(),
                     RetainedDeliveryAnswer {
                         delivery,
@@ -469,12 +550,13 @@ impl CodeModeService {
                     },
                 );
             }
-            if admission.retained_answers.contains_key(&turn.sub_id) {
+            if stale {
+                refusal["retained_answer"] = "discarded as stale; recover the evidence and print a new answer.".into();
+            } else if retained_answers.contains_key(&turn.sub_id) {
                 refusal["retained_answer"] = "kept; once recovered, a deliver cell that prints nothing delivers it unchanged. Print a new answer instead if the recovered evidence changes it.".into();
             }
             return Err(refusal);
         }
-        let retained_answers = &mut admission.retained_answers;
         let mut refusal = match delivery {
             Ok(delivery) => {
                 retained_answers.remove(&turn.sub_id);
@@ -482,23 +564,18 @@ impl CodeModeService {
             }
             Err(refusal) => refusal,
         };
-        let Some(retained) = retained_answers.get(&turn.sub_id) else {
-            return Err(refusal);
-        };
-
         let empty_retry = super::receipt_status(&refusal["category"]) == Some(DeliveryRefusal::EmptyOutput);
-        // A retained answer is usable only while the input and schema it
-        // was validated against are still current, regardless of retry output.
-        if retained.schema != intent.schema || retained.input_activity.has_changed().unwrap_or(true)
-        {
-            retained_answers.remove(&turn.sub_id);
+        if stale {
             return if empty_retry {
                 Err(serde_json::json!({"category":DeliveryRefusal::RetainedAnswerStale,
-                    "reason":"input or the output schema changed after the refusal; print the answer"}))
+                    "reason":"input, candidate, review scope or output schema changed after the refusal; print the answer"}))
             } else {
                 Err(refusal)
             };
         }
+        let Some(retained) = retained_answers.get(&turn.sub_id) else {
+            return Err(refusal);
+        };
         if !empty_retry {
             // Refuse invalid replacement output without consuming the prior answer.
             refusal["retained_answer"] = "kept".into();
@@ -517,22 +594,17 @@ impl CodeModeService {
 
 // These checks apply only to native write_stdin, never to a script-provided
 // status object, another tool's success, or a replay of stdin.
-fn passive_delivery_args(tool: &ToolName, payload: &ToolPayload) -> Option<JsonValue> {
+fn passive_delivery_args(
+    tool: &ToolName,
+    payload: &ToolPayload,
+) -> Option<(JsonValue, codex_code_mode::interaction::InteractionIntent)> {
     if tool != &ToolName::plain("write_stdin") {
         return None;
     }
     let ToolPayload::Function { arguments } = payload else { return None };
     let args: JsonValue = serde_json::from_str(arguments).ok()?;
-    (args["chars"].as_str().is_none_or(str::is_empty)
-        && args["terminate"] != true
-        && args["close_stdin"] != true
-        && args["status_only"] != true
-        && args["event_filter"].is_null()).then_some(args)
-}
-
-fn delivery_process_handle(args: &JsonValue) -> Option<(u32, uuid::Uuid)> {
-    Some((u32::try_from(args["session_id"].as_u64()?).ok()?,
-        uuid::Uuid::parse_str(args["incarnation"].as_str()?).ok()?))
+    let intent = codex_code_mode::interaction::ordinary_interaction(&args)?;
+    intent.passive.then_some((args, intent))
 }
 
 pub(super) fn cancelled_passive_delivery_wait(
@@ -541,10 +613,10 @@ pub(super) fn cancelled_passive_delivery_wait(
     failure: &codex_protocol::tool_failure::ToolFailure,
 ) -> Option<DeliveryObservation> {
     use codex_protocol::tool_failure::{ToolEffectsState, ToolFailureCode};
-    let args = passive_delivery_args(tool, payload)?;
+    let (args, intent) = passive_delivery_args(tool, payload)?;
     if failure.code != ToolFailureCode::Cancelled
         || failure.effects == ToolEffectsState::Reported
-        || !args["wait_for_output"].as_bool().unwrap_or_else(|| args["yield_time_ms"].is_null())
+        || !intent.waits_for_output()
     {
         return None;
     }
@@ -553,8 +625,8 @@ pub(super) fn cancelled_passive_delivery_wait(
     if interaction["chars"] != "" {
         return None;
     }
-    let handle = delivery_process_handle(&args)?;
-    (delivery_process_handle(interaction) == Some(handle))
+    let handle = crate::tools::operation_history::process_handle(&args)?;
+    (crate::tools::operation_history::process_handle(interaction) == Some(handle))
         .then_some(DeliveryObservation::CancelledPassiveWait(handle))
 }
 
@@ -563,8 +635,8 @@ pub(super) fn collected_delivery_streams(
     payload: &ToolPayload,
     result: &JsonValue,
 ) -> Option<DeliveryObservation> {
-    let args = passive_delivery_args(tool, payload)?;
-    let handle = delivery_process_handle(&args)?;
+    let (args, _) = passive_delivery_args(tool, payload)?;
+    let handle = crate::tools::operation_history::process_handle(&args)?;
     // A retired owner always omits the combined display. Only the native
     // ledger can instead supply exact cumulative streams for this incarnation.
     let ledger_streams = result["completion_recovered"] == true

@@ -344,27 +344,15 @@ pub(super) async fn run_remote_compact_v2_attempt(
 
 fn largest_compaction_request_input(prompt: &Prompt) -> Arc<[ResponseItem]> {
     // WebSocket reseeding and history repair need a complete representation.
-    // Shared representations need only one estimate.
-    let mut measured: Vec<(&Arc<[ResponseItem]>, i64)> = Vec::with_capacity(4);
-    for input in [
-        &prompt.input,
-        &prompt.stable_context_fallback_input,
-        &prompt.tool_history_fallback_input,
-        &prompt.stable_context_tool_history_fallback_input,
-    ] {
-        let tokens = measured
-            .iter()
-            .find(|(previous, _)| Arc::ptr_eq(previous, input))
-            .map(|(_, tokens)| *tokens)
-            .unwrap_or_else(|| {
-                input
-                    .iter()
-                    .map(|item| prompt.estimate_history_item_tokens(item))
-                    .fold(0_i64, i64::saturating_add)
-            });
-        measured.push((input, tokens));
-    }
-    measured
+    // Estimate shared sources once, but keep aliases in the last-wins tie order.
+    prompt
+        .map_input_sources(|input| {
+            let tokens = input
+                .iter()
+                .map(|item| prompt.estimate_history_item_tokens(item))
+                .fold(0_i64, i64::saturating_add);
+            (input, tokens)
+        })
         .into_iter()
         .max_by_key(|(_, tokens)| *tokens)
         .map(|(input, _)| Arc::clone(input))
@@ -381,29 +369,9 @@ fn append_compaction_trigger(prompt: &mut Prompt, effort_update: Option<Response
     prompt.prompt_provenance = prompt
         .prompt_provenance
         .with_appended_items(&suffix, &prompt.stable_context_manifest);
-    // The suffix changes History even though the projected prefix is unchanged.
-    prompt.digests.history = None;
-    // Preserve sharing established by prompt projection. Pointer identity is
-    // sufficient; do not compare large distinct transcripts for equality.
-    type SharedInput = Arc<[ResponseItem]>;
-    let mut appended: Vec<(SharedInput, SharedInput)> = Vec::with_capacity(4);
-    for input in [
-        &mut prompt.input,
-        &mut prompt.stable_context_fallback_input,
-        &mut prompt.tool_history_fallback_input,
-        &mut prompt.stable_context_tool_history_fallback_input,
-    ] {
-        if let Some((_, replacement)) = appended
-            .iter()
-            .find(|(original, _)| Arc::ptr_eq(original, input))
-        {
-            *input = Arc::clone(replacement);
-        } else {
-            let mut items = input.to_vec();
-            items.extend(suffix.iter().cloned());
-            let replacement: Arc<[ResponseItem]> = items.into();
-            appended.push((Arc::clone(input), Arc::clone(&replacement)));
-            *input = replacement;
-        }
-    }
+    prompt.update_input_sources(|_, input| {
+        let mut items = input.to_vec();
+        items.extend(suffix.iter().cloned());
+        *input = items.into();
+    });
 }

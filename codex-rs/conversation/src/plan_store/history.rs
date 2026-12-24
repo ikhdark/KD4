@@ -203,22 +203,6 @@ fn plan_snapshot_text(item: &ResponseItem) -> Option<&str> {
     (role == "developer").then_some(text)
 }
 
-/// Metadata for locators and fork filtering, not a replay authority. Even an
-/// unreadable reserved envelope must not be inherited as a developer message.
-#[derive(Default, Deserialize)]
-pub struct PlanSnapshotProjection {
-    #[serde(default)]
-    pub revision: String,
-}
-
-pub fn plan_snapshot_from_item(item: &ResponseItem) -> Option<PlanSnapshotProjection> {
-    let text = plan_snapshot_text(item)?;
-    let json = text.strip_prefix(PLAN_HISTORY_PREFIX)?;
-    Some(json.strip_suffix(PLAN_HISTORY_SUFFIX)
-        .and_then(|json| serde_json::from_str(json).ok())
-        .unwrap_or_default())
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum PlanHistoryBody<C, D> {

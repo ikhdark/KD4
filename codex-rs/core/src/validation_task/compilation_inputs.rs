@@ -34,6 +34,47 @@ pub(crate) fn compilation_input_fingerprints(paths: Vec<PathBuf>) -> BTreeMap<Pa
     result
 }
 
+// Hash exactly the bytes used to discover module edges. A missing input is
+// evidence; an unavailable or unstable read is not.
+fn read_module(
+    path: &Path, remaining: &mut u64, fingerprints: &mut BTreeMap<PathBuf, String>,
+) -> Option<(Vec<u8>, [u8; 32])> {
+    const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            fingerprints.insert(path.to_path_buf(), "missing".into());
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let before = file.metadata().ok()?;
+    let allowance = (MAX_FILE_BYTES + 1).min(*remaining);
+    let mut limited = (&mut file).take(allowance);
+    let mut bytes = Vec::new();
+    let read = limited.read_to_end(&mut bytes);
+    *remaining -= allowance - limited.limit();
+    if *remaining == 0 || read.is_err() || bytes.len() as u64 > MAX_FILE_BYTES { return None; }
+    let after = file.metadata().ok()?;
+    if before.len() != after.len() || before.len() != bytes.len() as u64
+        || before.modified().ok() != after.modified().ok() { return None; }
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    fingerprints.insert(path.to_path_buf(), hex::encode(digest));
+    Some((bytes, digest))
+}
+
+pub(super) fn compilation_typescript_inputs(
+    options: codex_command_analysis::validation::TypeScriptOptions, cwd: &Path, roots: Vec<PathBuf>,
+) -> Option<(Vec<PathBuf>, BTreeMap<PathBuf, String>)> {
+    let mut remaining = 128 * 1024 * 1024u64;
+    let mut fingerprints = BTreeMap::new();
+    let paths = options.discover(cwd, roots, |path| {
+        let (bytes, _) = read_module(path, &mut remaining, &mut fingerprints)?;
+        String::from_utf8(bytes).ok()
+    })?;
+    (remaining > 0).then_some((paths, fingerprints))
+}
+
 /// Follow only selected Cargo manifests and declared Rust module links. This
 /// names inputs before the first compilation, including missing generated
 /// modules, so external repairs need neither an apply_patch receipt nor a
@@ -43,7 +84,6 @@ pub(super) fn compilation_rust_inputs(
 ) -> Option<(Vec<PathBuf>, BTreeMap<PathBuf, String>)> {
     const MAX_INPUTS: usize = 16_384;
     const MAX_PATH_BYTES: usize = 16 * 1024 * 1024;
-    const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
     const MAX_DISCOVERY_TIME: Duration = Duration::from_secs(10);
     let deadline = Instant::now() + MAX_DISCOVERY_TIME;
     let mut paths_left = MAX_INPUTS;
@@ -74,35 +114,9 @@ pub(super) fn compilation_rust_inputs(
         let Ok(path) = codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path_checked(path) else { continue; };
         let path = path.to_path_buf();
         if !named.insert(path.clone()) { continue; }
-        let bytes = match File::open(&path) {
-            Ok(mut file) => {
-                // Two failed metadata reads are not evidence of a stable input.
-                let Ok(before) = file.metadata() else { continue; };
-                let mut bytes = Vec::new();
-                let allowance = (MAX_FILE_BYTES + 1).min(read_bytes_left);
-                if allowance == 0 {
-                    return None;
-                }
-                let mut limited = (&mut file).take(allowance);
-                let read = limited.read_to_end(&mut bytes);
-                read_bytes_left -= allowance - limited.limit();
-                if read_bytes_left == 0 {
-                    return None;
-                }
-                if read.is_err() || bytes.len() as u64 > MAX_FILE_BYTES { continue; }
-                let Ok(after) = file.metadata() else { continue; };
-                if before.len() != after.len() || before.len() != bytes.len() as u64
-                    || before.modified().ok() != after.modified().ok() { continue; }
-                bytes
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                fingerprints.insert(path, "missing".into());
-                continue;
-            }
-            Err(_) => continue,
-        };
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        fingerprints.insert(path.clone(), hex::encode(digest));
+        let module = read_module(&path, &mut read_bytes_left, &mut fingerprints);
+        if read_bytes_left == 0 { return None; }
+        let Some((bytes, digest)) = module else { continue; };
         if path.extension().is_some_and(|extension| extension == "rs")
             && expanded.insert(dunce::canonicalize(&path).unwrap_or_else(|_| path.clone()))
             && let Ok(source) = std::str::from_utf8(&bytes) {

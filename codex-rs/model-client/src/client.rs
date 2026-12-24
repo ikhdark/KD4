@@ -12,16 +12,8 @@
 //! requests during that turn. It caches a Responses WebSocket connection (opened lazily) and stores
 //! per-turn state such as the `x-codex-turn-state` token used for sticky routing.
 //!
-//! WebSocket prewarm is a v2-only `response.create` with `generate=false`; it waits for completion
-//! so the next request can reuse the same connection and `previous_response_id`.
-//!
-//! Turn execution performs prewarm as a best-effort step before the first stream request so the
-//! subsequent request can reuse the same connection.
-//!
-//! ## Retry-Budget Tradeoff
-//!
-//! WebSocket prewarm is treated as the first websocket connection attempt for a turn. If it
-//! fails, the retry owner can reconnect before any generation has been dispatched.
+//! Speculative WebSocket setup is transport-only. The turn may adopt a startup dial,
+//! but only an ordinary dispatch sends a request and establishes response ancestry.
 
 mod attempt;
 mod auth_recovery;
@@ -49,7 +41,6 @@ pub(crate) use retained_capture::PendingRequestCapture;
 
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -74,7 +65,6 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::protocol::SessionSource;
-use codex_turn_timing::TurnTimingGuard;
 use codex_turn_timing::TurnTimingState;
 use http::HeaderMap as ApiHeaderMap;
 use http::HeaderValue;
@@ -129,12 +119,12 @@ pub fn request_effort_for_model(
 ) -> Option<ReasoningEffortConfig> {
     effort
         .or_else(|| model_info.default_reasoning_level.clone())
-        .and_then(|effort| {
+        .map(|effort| {
             if !matches!(
                 effort,
                 ReasoningEffortConfig::Ultra | ReasoningEffortConfig::Max
             ) {
-                return Some(effort);
+                return effort;
             }
             let supported = &model_info.supported_reasoning_levels;
             if effort == ReasoningEffortConfig::Ultra
@@ -143,7 +133,7 @@ pub fn request_effort_for_model(
                 && supported.iter().any(|level| level.effort == ReasoningEffortConfig::Ultra)
                 && supported.iter().any(|level| &level.effort == preferred)
             {
-                return Some(preferred.clone());
+                return preferred.clone();
             }
             // Ultra otherwise falls back to Max. Older catalogs stop at xhigh;
             // do not send an unsupported Max merely because a preset requested it.
@@ -155,7 +145,7 @@ pub fn request_effort_for_model(
                     )
                 })
             {
-                return Some(ReasoningEffortConfig::Max);
+                return ReasoningEffortConfig::Max;
             }
             [
                 ReasoningEffortConfig::XHigh,
@@ -168,6 +158,9 @@ pub fn request_effort_for_model(
             .into_iter()
             .find(|candidate| supported.iter().any(|level| &level.effort == candidate))
             .or_else(|| model_info.default_reasoning_level.clone())
+            // A custom-only catalog without a default has no known fallback.
+            // Keep the selection so validation rejects it rather than sending None.
+            .unwrap_or(effort)
         })
 }
 
@@ -388,7 +381,6 @@ pub type AttemptPreparedCallback = Arc<
 #[derive(Debug, Clone)]
 pub struct ModelClient {
     state: Arc<ModelClientState>,
-    expected_managed_auth_epoch: Option<u64>,
     http_client_factory: HttpClientFactory,
     models_manager: Option<SharedModelsManager>,
 }
@@ -419,7 +411,6 @@ pub struct ModelClientSession {
     // This stream-open result only; never search older turn entries for a source.
     stream_retry_source: Option<ResponseAttemptIdentity>,
     preconnect_failure_credit: bool,
-    prepared_startup_websocket_attempt: Option<PreparedStartupWebsocketAttempt>,
     /// A receipt-bearing request invalidated provider inheritance. Subsequent
     /// requests must keep using the unreplaced logical history while those
     /// substitutions remain, though they may inherit a replacement response.
@@ -447,22 +438,14 @@ pub struct ModelClientSession {
     prompt_context_measurements: Arc<StdMutex<PromptContextMeasurements>>,
     /// Turn state for sticky routing.
     ///
-    /// This is an `OnceLock` that stores the turn state value received from the server
-    /// on turn start via the `x-codex-turn-state` response header. Once set, this value
-    /// should be sent back to the server in the `x-codex-turn-state` request header for
-    /// all subsequent requests within the same turn to maintain sticky routing.
+    /// A turn-local `OnceLock` retains the server's `x-codex-turn-state` token
+    /// from the upgrade or response metadata. Replay it in client metadata and
+    /// on reconnect for the same provider setup and model.
     ///
     /// This is a contract between the client and server: we receive it at turn start,
     /// keep sending it unchanged between turn requests (e.g., for retries, incremental
     /// appends, or continuation requests), and must not send it between different turns.
-    turn_state: Arc<OnceLock<String>>,
-    predecessor_repair_affinity: Option<PredecessorRepairAffinity>,
-}
-
-struct PredecessorRepairAffinity {
-    setup: WebsocketSetupFingerprint,
-    model: String,
-    turn_state: String,
+    turn_state: session::TurnRouting,
 }
 
 #[derive(Debug, Clone)]
@@ -500,7 +483,6 @@ struct WebsocketSession {
     next_history_generation: u64,
     last_response_rx: Option<oneshot::Receiver<LastResponse>>,
     last_response: Option<Arc<LastResponse>>,
-    last_response_from_untraced_warmup: bool,
     connection_reused: StdMutex<bool>,
 }
 
@@ -519,19 +501,6 @@ impl From<CodexErr> for StartupWebsocketPreconnectFailure {
     }
 }
 
-struct PreparedStartupWebsocketAttempt {
-    client_setup: CurrentClientSetup,
-    transport_readiness_guard: Option<TurnTimingGuard>,
-    request_transformation_guard: Option<TurnTimingGuard>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StartupPrewarmClaim {
-    ResponseChain,
-    TransportOnly,
-    Rejected,
-}
-
 impl WebsocketSession {
     fn into_transport_only(mut self) -> Self {
         self.last_request = None;
@@ -542,7 +511,6 @@ impl WebsocketSession {
         self.next_history_generation = 0;
         self.last_response_rx = None;
         self.last_response = None;
-        self.last_response_from_untraced_warmup = false;
         self.set_connection_reused(/*connection_reused*/ false);
         self
     }
@@ -607,7 +575,6 @@ impl ModelClient {
                 startup_timing: None,
                 retained_capture: StdMutex::default(),
             }),
-            expected_managed_auth_epoch: None,
             http_client_factory,
             models_manager: None,
         }
@@ -616,24 +583,6 @@ impl ModelClient {
     pub fn with_models_manager(mut self, manager: SharedModelsManager) -> Self {
         self.models_manager = Some(manager);
         self
-    }
-
-    /// Pin auxiliary work to its admitted managed identity. Provider-owned auth
-    /// does not use this fence. Same-identity credential refresh remains allowed.
-    pub fn with_expected_managed_auth_epoch(mut self, epoch: Option<u64>) -> Self {
-        self.expected_managed_auth_epoch = epoch;
-        self
-    }
-
-    fn check_expected_managed_auth_epoch(&self) -> Result<()> {
-        if let Some(epoch) = self.expected_managed_auth_epoch {
-            let manager = self.state.provider.auth_manager().ok_or_else(|| {
-                std::io::Error::other("admitted managed model route has no authentication manager")
-            })?;
-            manager.check_auth_load()?;
-            manager.with_policy_auth_epoch(epoch, || ())?;
-        }
-        Ok(())
     }
 
     /// Synchronous scheduling hint; the dial rechecks the resolved auth snapshot.
@@ -652,15 +601,11 @@ impl ModelClient {
     /// This centralizes setup used by both prewarm and normal request paths so they stay in
     /// lockstep when auth/provider resolution changes.
     async fn current_client_setup(&self) -> Result<CurrentClientSetup> {
-        self.check_expected_managed_auth_epoch()?;
         let setup = self
             .state
             .provider
             .resolve_client_setup()
             .await?;
-        // Setup can await login/refresh. Do not publish results for a new
-        // identity; an accepted managed setup also carries its epoch at send.
-        self.check_expected_managed_auth_epoch()?;
         let include_attestation = self.state.provider.supports_attestation_for_auth(setup.auth.as_ref());
         Ok(CurrentClientSetup {
             auth: setup.auth,
@@ -693,6 +638,7 @@ pub fn add_originator_header(headers: &mut ApiHeaderMap, originator: &str) {
 }
 
 struct WebsocketConnectParams<'a> {
+    model: &'a str,
     session_telemetry: &'a SessionTelemetry,
     api_provider: codex_api::Provider,
     api_auth: SharedAuthProvider,

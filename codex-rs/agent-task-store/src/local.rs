@@ -11,7 +11,6 @@ mod nonproductive_recovery;
 mod observations;
 mod partial_results;
 mod receipts;
-mod review;
 mod source_inspection;
 mod task_reads;
 mod terminal_outcomes;
@@ -39,7 +38,7 @@ pub use terminal_outcomes::PendingTerminalOutcome;
 use bindings::binding_from_row;
 use capsules::{hydrate_task_capsule, task_capsule_path, try_capsule_lease};
 use dependencies::{
-    DependencyObservation, dependency_authority_blockers_tx, judged_dependency_targets,
+    DependencyObservation, dependency_authority_blockers_tx,
     load_dependency_admissions_tx, observe_dependency_authority_observed_tx,
     observe_dependency_authority_tx, validate_dependencies_tx,
 };
@@ -126,7 +125,26 @@ const DATABASE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 const EXTERNAL_WAKE_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 const DATABASE_FILENAME: &str = "agent_tasks.sqlite";
 const DATABASE_MAX_CONNECTIONS: u32 = 4;
-const ASSIGNMENT_RECORD_VERSION: i64 = 1;
+// Only the current assignment contract participates in recovery and admission.
+const ASSIGNMENT_RECORD_VERSION: i64 = 2;
+const RETIRED_ASSIGNMENT_RECORD_VERSION: i64 = 1;
+
+// Archived contracts may substantiate a surviving plan, never admission or scheduling.
+#[derive(Clone, Copy, Default)]
+enum RecordAccess {
+    #[default]
+    Live,
+    Settlement,
+}
+
+impl RecordAccess {
+    fn additional_version(self) -> Option<i64> {
+        match self {
+            Self::Live => None,
+            Self::Settlement => Some(RETIRED_ASSIGNMENT_RECORD_VERSION),
+        }
+    }
+}
 
 fn record_coordination_timing(
     operation: &'static str,
@@ -265,14 +283,6 @@ impl LocalAgentTaskStore {
     fn notify_wake_waiters(&self) {
         self.wake_revision
             .send_modify(|revision| *revision = revision.saturating_add(1));
-    }
-
-    pub async fn task_state_revision(&self) -> StoreResult<i64> {
-        Ok(
-            sqlx::query_scalar("SELECT revision FROM task_state_revision WHERE id = 1")
-                .fetch_one(&self.pool)
-                .await?,
-        )
     }
 
     /// Durable, dependency-aware freshness fence for one wait owner.
@@ -416,13 +426,22 @@ async fn lock_attempt_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     attempt_id: AttemptId,
 ) -> StoreResult<()> {
+    lock_attempt_for_tx(transaction, attempt_id, RecordAccess::Live).await
+}
+
+async fn lock_attempt_for_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    attempt_id: AttemptId,
+    access: RecordAccess,
+) -> StoreResult<()> {
     let result = sqlx::query(
         "UPDATE attempts SET state = state WHERE attempt_id = ?
          AND EXISTS (SELECT 1 FROM assignments a WHERE a.assignment_id = attempts.assignment_id
-                     AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END)",
+                     AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') IN (?, ?) ELSE 0 END)",
     )
         .bind(attempt_id.to_string())
         .bind(ASSIGNMENT_RECORD_VERSION)
+        .bind(access.additional_version())
         .execute(&mut **transaction)
         .await?;
     if result.rows_affected() == 0 {
@@ -454,12 +473,20 @@ async fn load_assignment_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment_id: AssignmentId,
 ) -> StoreResult<Assignment> {
+    load_assignment_for_tx(transaction, assignment_id, RecordAccess::Live).await
+}
+
+async fn load_assignment_for_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment_id: AssignmentId,
+    access: RecordAccess,
+) -> StoreResult<Assignment> {
     let row = sqlx::query("SELECT a.root_session_id, a.body_json, ar.repository_id, ar.workspace_id FROM assignments a LEFT JOIN assignment_repositories ar ON ar.assignment_id = a.assignment_id WHERE a.assignment_id = ?")
         .bind(assignment_id.to_string())
         .fetch_optional(&mut **transaction)
         .await?
         .ok_or(StoreError::AssignmentNotFound(assignment_id))?;
-    let assignment = decode_assignment(row.get::<String, _>("body_json").as_str())?;
+    let assignment = decode_assignment_for(access, row.get::<String, _>("body_json").as_str())?;
     reconcile_assignment_binding(
         assignment,
         assignment_id,
@@ -526,14 +553,23 @@ async fn load_current_attempt_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment_id: AssignmentId,
 ) -> StoreResult<Attempt> {
+    load_current_attempt_for_tx(transaction, assignment_id, RecordAccess::Live).await
+}
+
+async fn load_current_attempt_for_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment_id: AssignmentId,
+    access: RecordAccess,
+) -> StoreResult<Attempt> {
     let Some(row) = sqlx::query(
         "SELECT attempt_id, assignment_id, ordinal, amendment_json, state,
                 attempts.created_at, sealed_at FROM attempts JOIN assignments a USING (assignment_id)
-         WHERE assignment_id = ? AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END
+         WHERE assignment_id = ? AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') IN (?, ?) ELSE 0 END
          ORDER BY ordinal DESC LIMIT 1",
     )
         .bind(assignment_id.to_string())
         .bind(ASSIGNMENT_RECORD_VERSION)
+        .bind(access.additional_version())
         .fetch_optional(&mut **transaction)
         .await?
     else {
@@ -802,6 +838,10 @@ struct StoredAssignment<A> {
 }
 
 fn decode_assignment(body: &str) -> StoreResult<Assignment> {
+    decode_assignment_for(RecordAccess::Live, body)
+}
+
+fn decode_assignment_for(access: RecordAccess, body: &str) -> StoreResult<Assignment> {
     #[derive(serde::Deserialize)]
     struct AssignmentRecord {
         assignment_record_version: i64,
@@ -812,13 +852,19 @@ fn decode_assignment(body: &str) -> StoreResult<Assignment> {
     }
 
     let mut stored: AssignmentRecord = decode(body)?;
-    if stored.assignment_record_version != ASSIGNMENT_RECORD_VERSION {
+    if Some(stored.assignment_record_version) == access.additional_version() {
+        // Only ordinary assignments had no review relation. The same strict
+        // contract decoder below rejects the retired review kind and unknown fields.
+        for field in ["independent_review", "independent_verification"] {
+            if stored.assignment.remove(field).is_some_and(|value| value != false) {
+                return Err(StoreError::CorruptData("retired review assignment".into()));
+            }
+        }
+        if stored.assignment.remove("relation").is_some_and(|value| !value.is_null()) {
+            return Err(StoreError::CorruptData("retired review relation".into()));
+        }
+    } else if stored.assignment_record_version != ASSIGNMENT_RECORD_VERSION {
         return Err(StoreError::CorruptData("unsupported assignment record version".into()));
-    }
-    // Older records emitted this null slot even for ordinary workers. Never
-    // discard a non-null constraint or relax strict decoding of other fields.
-    if stored.assignment.get("architecture_contract_ref").is_some_and(serde_json::Value::is_null) {
-        stored.assignment.remove("architecture_contract_ref");
     }
     Ok(serde_json::from_value(serde_json::Value::Object(stored.assignment))?)
 }

@@ -33,10 +33,6 @@ impl ContextualUserFragment for RenderedContextFragment {
         ("", "")
     }
 
-    fn can_truncate_body(&self) -> bool {
-        false
-    }
-
     fn into(self) -> ResponseItem {
         ResponseItem::Message {
             id: None,

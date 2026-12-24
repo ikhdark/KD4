@@ -36,6 +36,28 @@ pub(crate) async fn verify_plan_validation_receipt(
     proof.verify_current(argv, environment.native_cwd().as_path(), turn.config.cwd.as_path(), Some(&sandbox)).await
 }
 
+impl crate::session::Session {
+    /// Registration, publication and live settlement use the same root and checkout.
+    pub(crate) fn plan_worker_owner(
+        &self,
+        turn: &crate::session::turn_context::TurnContext,
+    ) -> Result<(Arc<codex_agent_task_store::LocalAgentTaskStore>, String, std::path::PathBuf), &'static str> {
+        let control = &self.services.agent_control;
+        let coordinator = control.task_coordinator();
+        let root = control.session_id().to_string();
+        if turn.session_source.is_non_root_agent()
+            || coordinator.root_session_id().as_deref() != Some(root.as_str())
+        {
+            return Err("worker proof requires this root's durable task store");
+        }
+        let store = coordinator.store().ok_or("worker proof requires initialized durable coordination")?;
+        let cwd = turn.environments.primary().ok_or("worker proof requires a local root workspace")?
+            .native_cwd().to_path_buf();
+        let repository = codex_git_utils::get_git_repo_root(&cwd).unwrap_or(cwd);
+        Ok((store, root, repository))
+    }
+}
+
 pub(crate) async fn observe_plan_validation(
     session: &crate::session::Session,
     turn: &crate::session::turn_context::TurnContext,
@@ -44,22 +66,52 @@ pub(crate) async fn observe_plan_validation(
     if plan.validation_receipts.is_empty() {
         return;
     }
+    use codex_agent_task_store::StoreError;
+    use codex_conversation::plan_store::PlanValidationEvidence;
+
     let receipts = Arc::clone(&plan.validation_receipts);
+    let targets = receipts.iter().filter_map(|receipt| receipt.worker_target()).collect::<Vec<_>>();
+    let workers = if targets.is_empty() {
+        Ok(Default::default())
+    } else {
+        match session.plan_worker_owner(turn) {
+            Ok((store, root, repository)) => store.observe_plan_worker_proofs(
+                &root, &repository, &targets,
+            ).await.map_err(|_| "worker proof store or repository unavailable"),
+            Err(reason) => Err(reason),
+        }
+    };
     let mut observed = BTreeMap::new();
     for receipt in receipts.iter() {
         // One native observation per exact proof/workload at this decision. Do
         // not carry a positive result across decisions: the local edit counter
         // misses outside writers and the native file revision is not a checksum.
-        let key = (receipt.artifact_id.as_str(), receipt.argv.as_slice());
-        let observation = if let Some(observation) = observed.get(&key) {
-            *observation
-        } else {
-            let observation = match load_plan_validation_receipt(session, turn, &receipt.artifact_id).await {
-                Ok(proof) => verify_plan_validation_receipt(turn, &proof, &receipt.argv).await,
-                Err(error) => Err(error.model_reason()),
-            };
-            observed.insert(key, observation);
-            observation
+        let observation = match &receipt.evidence {
+            PlanValidationEvidence::Command { artifact_id, argv } => {
+                let key = (artifact_id.as_str(), argv.as_slice());
+                if let Some(observation) = observed.get(&key) {
+                    *observation
+                } else {
+                    let observation = match load_plan_validation_receipt(session, turn, artifact_id).await {
+                        Ok(proof) => verify_plan_validation_receipt(turn, &proof, argv).await,
+                        Err(error) => Err(error.model_reason()),
+                    };
+                    observed.insert(key, observation);
+                    observation
+                }
+            }
+            PlanValidationEvidence::Worker(proof) => match &workers {
+                Err(reason) => Err(*reason),
+                Ok(verified) => match verified.get(&proof.target) {
+                    Some(Ok(current)) if current == proof.as_ref() => Ok(()),
+                    Some(Ok(_)) => Err("worker receipt or source identity differs from the retained proof"),
+                    Some(Err(StoreError::AttemptNotActive(_))) => Err("worker proof attempt was superseded"),
+                    Some(Err(StoreError::DependencyBlocked { .. })) => Err("worker proof dependencies no longer verify"),
+                    Some(Err(StoreError::CriterionResultsInvalid(_))) => Err("worker proof source inspection no longer verifies"),
+                    _ => Err("worker proof could not be confirmed for the current assignment and workspace"),
+                },
+            },
+            PlanValidationEvidence::InvalidBinding => Err("retained proof does not match the inventory policy"),
         };
         if let Err(reason) = observation {
             plan.reopen_stale_validation(receipt);

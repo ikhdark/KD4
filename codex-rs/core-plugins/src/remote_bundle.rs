@@ -16,7 +16,6 @@ use http::StatusCode;
 use serde_json::Value as JsonValue;
 use std::fmt;
 use std::fs;
-use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -282,44 +281,6 @@ pub async fn download_and_install_remote_plugin_bundle(
     let mutation = acquire_install_mutation(&codex_home, &bundle).await?;
     download_and_install_remote_plugin_bundle_with_guard(codex_home, bundle, http_clients, mutation)
         .await
-}
-
-/// Installs a bundle, returning `Ok(None)` if canceled before the blocking install is admitted.
-///
-/// Drive this future to completion rather than dropping it to cancel. Once the blocking install is
-/// admitted, this future waits for it to finish and returns its result, even after cancellation.
-pub async fn download_and_install_remote_plugin_bundle_until_cancelled(
-    codex_home: PathBuf,
-    bundle: ValidatedRemotePluginBundle,
-    http_clients: &RouteAwareClientPool,
-    cancellation: impl Future<Output = ()>,
-) -> Result<Option<PluginInstallResult>, RemotePluginBundleInstallError> {
-    tokio::pin!(cancellation);
-    let mutation = tokio::select! {
-        biased;
-        () = cancellation.as_mut() => return Ok(None),
-        result = acquire_install_mutation(&codex_home, &bundle) => result?,
-    };
-    let bundle_bytes = tokio::select! {
-        biased;
-        () = cancellation.as_mut() => return Ok(None),
-        result = download_remote_plugin_bundle_with_limit(
-            &bundle.bundle_download_url,
-            /*max_bytes*/ REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES,
-            http_clients,
-        ) => result?,
-    };
-
-    // The download's last poll may have made cancellation ready. Check once more before admitting
-    // the blocking task, then await it without racing cancellation.
-    tokio::select! {
-        biased;
-        () = cancellation.as_mut() => return Ok(None),
-        () = std::future::ready(()) => {}
-    }
-    install_downloaded_remote_plugin_bundle(codex_home, bundle, bundle_bytes, mutation)
-        .await
-        .map(Some)
 }
 
 async fn acquire_install_mutation(

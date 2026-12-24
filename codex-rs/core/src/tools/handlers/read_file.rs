@@ -420,6 +420,11 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             if selected.as_ref().is_none_or(|(result, _, _, errors, bindings, _)| {
                 errors.is_empty() && result.selection_outcome() == SelectionStatus::Complete
                     && bindings.iter().all(|binding| binding["parse_complete"] != false)
+                    // Outline pages are exact directories, not symbol bindings.
+                    // A delivered directory can still describe a partial parse.
+                    && !result.results.iter().any(|row|
+                        matches!(row.selector, ToolOutputSelector::Section { .. })
+                            && row.value.as_ref().is_some_and(|value| value["details"]["parse_complete"] == false))
                     && if_source_hash.as_deref().is_some_and(|hash| source_hash.starts_with(hash))
             }) {
                 let mut output = json!({
@@ -475,7 +480,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 });
             }
             let mut successful = result.selection_outcome() == SelectionStatus::Complete;
-            let file_complete = selector_errors.is_empty() && file_selection_complete(&result);
+            let file_complete = file_selection_complete(&result);
             // Explicit selections retain the existing immutable-snapshot contract.
             // Complete default reads stay inline; omitted bytes need one durable
             // snapshot, but selecting them never rereads the file just written.
@@ -592,7 +597,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             // A complete original UTF-8 byte selection already computed this
             // digest. Expose the same readback contract as the encoded route
             // without forcing a second read or hashing the source again.
-            if file_complete && original_utf8
+            if successful && file_complete && original_utf8
                 && matches!(output["results"].as_array().map(Vec::as_slice), Some([row])
                     if row["selector"]["kind"] == "bytes" && row["text"].is_string()
                     && row["complete"] == true && row["canonical_range"]["start"] == 0
@@ -654,7 +659,6 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                     successful = false;
                     projected["complete"] = json!(false);
                     projected["delivered_selection_complete"] = json!(false);
-                    projected["file_complete"] = json!(false);
                     if let Some(fields) = projected.as_object_mut() {
                         fields.remove("readback_sha256");
                     }
@@ -687,6 +691,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                         // A refit is incomplete for the original request and
                         // may have omitted every successful selector.
                         prefix.complete = false;
+                        projected["file_complete"] = json!(file_selection_complete(&prefix));
                         projected["selection_status"] = json!(prefix.selection_outcome());
                         projected["results"] = serde_json::to_value(&prefix).map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?["results"].take();
                         if let Some(fields) = projected.as_object_mut() {
@@ -783,12 +788,14 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             let terminal_read_eligible = ordinary_snapshot && !successful && artifact_id.is_some()
                 && matches!(&invocation.source, ToolCallSource::Direct)
                 && crate::session::turn::terminal_read_delivery::is_clipped_selection(&projected);
-            if delivered_identity.is_some() || terminal_read_eligible {
-                // The display projection may omit a reconstructible URI. Both
-                // delivery routes identify the same source; only ranges vary.
-                let scope = json!({
-                    "path": resolved_path, "environment": environment_id, "canonical_uri": canonical_uri,
-                });
+            // The display projection may omit a reconstructible URI. Both
+            // delivery routes identify the same source; only ranges vary.
+            let scope = json!({
+                "path": resolved_path, "environment": environment_id, "canonical_uri": canonical_uri,
+            });
+            let delivered = if script_consumer { output.value() } else { &projected };
+            let receipt = native_read_measurement(delivered, &scope);
+            if delivered_identity.is_some() || terminal_read_eligible || receipt.is_some() {
                 let mut signal = delivered_identity.map(|identity| {
                     crate::tools::context::semantic_evidence_sampling_signal(json!({
                         "source": "read_file",
@@ -816,8 +823,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 {
                     signal["provider_exact_read_offer_eligible"] = json!(true);
                 }
-                let delivered = if script_consumer { output.value() } else { &projected };
-                if let Some(receipt) = native_read_measurement(delivered, &scope) {
+                if let Some(receipt) = receipt {
                     complete_obligation_read = ordinary_snapshot && successful
                         && invocation.step_context.environments.primary().is_some_and(|primary| primary.environment_id == environment_id)
                         // Search hydration is measurable, not an exact whole-file read obligation.

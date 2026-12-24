@@ -21,7 +21,6 @@ use crate::request_serialization::RequestAdmission;
 use crate::request_serialization::RequestSerializationAccess;
 use crate::request_serialization::RequestSerializationQueueKey;
 use crate::request_serialization::ThreadPreparationIdentity;
-use crate::thread_state::ConnectionCapabilities;
 use futures::FutureExt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -111,19 +110,11 @@ impl MessageProcessor {
             if connection_initialized {
                 self.thread_processor
                     .thread_state_manager
-                    .connection_initialized(
-                        connection_id,
-                        ConnectionCapabilities {
-                            request_attestation: session.request_attestation(),
-                            experimental_api: session.experimental_api_enabled(),
-                        },
-                        &session.rpc_gate,
-                        || {
-                            if let Some(ready) = outbound_initialized {
-                                ready.store(true, std::sync::atomic::Ordering::Release);
-                            }
-                        },
-                    )
+                    .connection_initialized(connection_id, &session, || {
+                        if let Some(ready) = outbound_initialized {
+                            ready.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    })
                     .await;
             }
             return Ok(());

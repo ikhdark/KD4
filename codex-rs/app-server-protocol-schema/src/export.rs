@@ -65,12 +65,6 @@ use ts_rs::TS;
 
 const JSON_V1_ALLOWLIST: &[&str] = &["InitializeParams", "InitializeResponse"];
 
-// This request-only union has a runtime capability gate on one of its
-// variants. Shared enums used by responses must not be filtered this way.
-const LOGIN_ACCOUNT_PARAMS: &str = "LoginAccountParams";
-const LOGIN_ACCOUNT_TAG: &str = "type";
-const EXPERIMENTAL_LOGIN_ACCOUNT_TAGS: &[&str] = &[];
-
 // normalize_desktop_params consumes these legacy no-ops before decoding the
 // request. KD4 has no sandbox: it ignores every sandbox value, and full access
 // is the only one that describes execution. Only user review is accepted.

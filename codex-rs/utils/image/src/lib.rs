@@ -11,16 +11,10 @@ const DATA_URL_PREFIX: &str = "data:";
 pub const PROMPT_IMAGE_PATCH_SIZE: u32 = 32;
 /// Maximum width or height used when resizing images before uploading.
 pub const MAX_DIMENSION: u32 = 2048;
-/// Maximum accepted byte length for prompt image input representations.
-///
-/// This is a high sanity guard against pathological inputs, not a protocol
-/// requirement or target upload size.
-pub const MAX_PROMPT_IMAGE_INPUT_BYTES: usize = 1024 * 1024 * 1024;
 /// Maximum source byte length accepted by local tools before prompt-image processing.
 ///
 /// Source bytes can coexist with a base64 representation and downstream copies,
-/// so this memory-safety bound is intentionally tighter than the high sanity
-/// guard for already-materialized prompt input representations.
+/// so bound their size before processing.
 pub const MAX_PROMPT_IMAGE_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -173,11 +167,6 @@ pub fn load_region_for_prompt_bytes(
     load_selected_for_prompt_bytes(path, file_bytes, mode, Some(region))
 }
 
-/// Dimension-only probes share the constructor metadata bound with preparation.
-pub fn prompt_image_dimensions(bytes: &[u8]) -> image::ImageResult<(u32, u32)> {
-    prompt_image_dimensions_with_checkpoint(bytes, &|| Ok(()))
-}
-
 /// Keep dimension probes responsive without changing decoder formats or limits.
 /// The decoder retains its existing allocation bound; input and ICC expansion
 /// have bounded spans between checkpoints.
@@ -218,12 +207,6 @@ impl<F: Fn() -> std::io::Result<()>> std::io::Seek for CheckpointImageInput<'_, 
         (self.checkpoint)()?;
         std::io::Seek::seek(&mut self.cursor, position)
     }
-}
-
-pub fn prompt_image_dimensions_from_path(path: &Path) -> image::ImageResult<(u32, u32)> {
-    // Decoder construction can read past the header (JPEG reads to EOF).
-    // Acquire the same bounded, stable snapshot for every format.
-    prompt_image_dimensions(&read_image_source(path)?)
 }
 
 pub fn load_data_url_for_prompt(

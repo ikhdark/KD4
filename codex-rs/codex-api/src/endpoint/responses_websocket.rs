@@ -3,11 +3,8 @@
 use crate::auth::SharedAuthProvider;
 use crate::error::ApiError;
 use crate::provider::Provider;
-use crate::responses::ResponseStream;
-use crate::responses::ResponsesWsRequest;
 use crate::responses_stream::ResponsesStreamMetadata;
 use crate::telemetry::WebsocketTelemetry;
-use bytes::Bytes;
 use codex_client::TransportError;
 use codex_http_client::HttpClientFactory;
 use codex_websocket_client::WebSocketConnector;
@@ -112,126 +109,6 @@ impl ResponsesWebsocketConnection {
     pub fn has_active_response(&self) -> bool {
         self.stream.try_lock().is_err()
     }
-
-    pub async fn stream_request(
-        &self,
-        request: ResponsesWsRequest,
-        connection_reused: bool,
-        turn_state: Option<Arc<OnceLock<String>>>,
-    ) -> Result<ResponseStream, ApiError> {
-        self.stream_request_with_dispatch_ready(
-            &request,
-            connection_reused,
-            turn_state,
-            || {},
-            |_| {},
-            || {},
-        )
-        .await
-    }
-
-    pub async fn stream_request_with_dispatch_ready(
-        &self,
-        request: &ResponsesWsRequest,
-        connection_reused: bool,
-        turn_state: Option<Arc<OnceLock<String>>>,
-        queue_started: impl FnOnce(),
-        dispatch_ready: impl FnOnce(Bytes) + Send + 'static,
-        stream_established: impl FnOnce() + Send + 'static,
-    ) -> Result<ResponseStream, ApiError> {
-        self.stream_request_with_response_idle_timeout(
-            request,
-            connection_reused,
-            turn_state,
-            /*response_idle_timeout*/ None,
-            queue_started,
-            dispatch_ready,
-            stream_established,
-        )
-        .await
-    }
-
-    /// Like [`Self::stream_request_with_dispatch_ready`], but bounds silence
-    /// while waiting for response progress by `response_idle_timeout` when set.
-    /// Queueing and sending keep the connection's idle timeout.
-    #[allow(clippy::too_many_arguments)]
-    #[instrument(
-        name = "responses_websocket.stream_request",
-        level = "info",
-        skip_all,
-        fields(transport = "responses_websocket", api.path = "responses")
-    )]
-    pub async fn stream_request_with_response_idle_timeout(
-        &self,
-        request: &ResponsesWsRequest,
-        connection_reused: bool,
-        turn_state: Option<Arc<OnceLock<String>>>,
-        response_idle_timeout: Option<Duration>,
-        queue_started: impl FnOnce(),
-        dispatch_ready: impl FnOnce(Bytes) + Send + 'static,
-        stream_established: impl FnOnce() + Send + 'static,
-    ) -> Result<ResponseStream, ApiError> {
-        self.stream_request_with_transport_attempt(
-            request,
-            connection_reused,
-            turn_state,
-            response_idle_timeout,
-            queue_started,
-            dispatch_ready,
-            stream_established,
-            None,
-        )
-        .await
-    }
-
-    /// Per-request observer, invoked only when the selected send future is
-    /// polled. Queue readiness and successful send retain their own callbacks.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn stream_request_with_transport_attempt(
-        &self,
-        request: &ResponsesWsRequest,
-        connection_reused: bool,
-        turn_state: Option<Arc<OnceLock<String>>>,
-        response_idle_timeout: Option<Duration>,
-        queue_started: impl FnOnce(),
-        dispatch_ready: impl FnOnce(Bytes) + Send + 'static,
-        stream_established: impl FnOnce() + Send + 'static,
-        transport_attempt: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Result<ResponseStream, ApiError> {
-        self.stream_request_with_observers(
-            request,
-            connection_reused,
-            turn_state,
-            response_idle_timeout,
-            queue_started,
-            dispatch_ready,
-            stream_established,
-            transport_attempt,
-            None,
-        )
-        .await
-    }
-
-    /// Override the connection observer for this physical request only.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn stream_request_with_observers(
-        &self,
-        request: &ResponsesWsRequest,
-        connection_reused: bool,
-        turn_state: Option<Arc<OnceLock<String>>>,
-        response_idle_timeout: Option<Duration>,
-        queue_started: impl FnOnce(),
-        dispatch_ready: impl FnOnce(Bytes) + Send + 'static,
-        stream_established: impl FnOnce() + Send + 'static,
-        transport_attempt: Option<Arc<dyn Fn() + Send + Sync>>,
-        request_telemetry: Option<Arc<dyn WebsocketTelemetry>>,
-    ) -> Result<ResponseStream, ApiError> {
-        self.stream_request_with_payload_observer(
-            request, connection_reused, turn_state, response_idle_timeout, queue_started,
-            false, move |bytes, _| dispatch_ready(bytes), stream_established,
-            transport_attempt, request_telemetry,
-        ).await
-    }
 }
 
 /// Client for connecting to the Responses WebSocket endpoint for one provider.
@@ -246,26 +123,13 @@ impl ResponsesWebsocketClient {
         Self { provider, auth }
     }
 
-    pub async fn connect(
-        &self,
-        http_client_factory: &HttpClientFactory,
-        extra_headers: HeaderMap,
-        default_headers: HeaderMap,
-        turn_state: Option<Arc<OnceLock<String>>>,
-        telemetry: Option<Arc<dyn WebsocketTelemetry>>,
-    ) -> Result<ResponsesWebsocketConnection, ApiError> {
-        self.connect_inner(
-            http_client_factory,
-            extra_headers,
-            default_headers,
-            turn_state,
-            telemetry,
-            /*setup_deadline*/ None,
-        )
-        .await
-    }
-
     /// Opens the connection using the caller's absolute setup deadline for the dial.
+    #[instrument(
+        name = "responses_websocket.connect",
+        level = "info",
+        skip_all,
+        fields(transport = "responses_websocket", api.path = "responses")
+    )]
     pub async fn connect_with_deadline(
         &self,
         http_client_factory: &HttpClientFactory,
@@ -275,39 +139,13 @@ impl ResponsesWebsocketClient {
         telemetry: Option<Arc<dyn WebsocketTelemetry>>,
         deadline: Instant,
     ) -> Result<ResponsesWebsocketConnection, ApiError> {
-        self.connect_inner(
-            http_client_factory,
-            extra_headers,
-            default_headers,
-            turn_state,
-            telemetry,
-            Some(deadline),
-        )
-        .await
-    }
-
-    #[instrument(
-        name = "responses_websocket.connect",
-        level = "info",
-        skip_all,
-        fields(transport = "responses_websocket", api.path = "responses")
-    )]
-    async fn connect_inner(
-        &self,
-        http_client_factory: &HttpClientFactory,
-        extra_headers: HeaderMap,
-        default_headers: HeaderMap,
-        turn_state: Option<Arc<OnceLock<String>>>,
-        telemetry: Option<Arc<dyn WebsocketTelemetry>>,
-        setup_deadline: Option<Instant>,
-    ) -> Result<ResponsesWebsocketConnection, ApiError> {
         let connected = self
             .handshake(
                 http_client_factory,
                 extra_headers,
                 default_headers,
                 turn_state,
-                setup_deadline,
+                deadline,
             )
             .await
             .map_err(|failure| *failure.error)?;
@@ -328,7 +166,7 @@ impl ResponsesWebsocketClient {
         extra_headers: HeaderMap,
         default_headers: HeaderMap,
         turn_state: Option<Arc<OnceLock<String>>>,
-        setup_deadline: Option<Instant>,
+        setup_deadline: Instant,
     ) -> Result<ConnectedWebsocket, ResponsesWebsocketProbeError> {
         let ws_url = self
             .provider
@@ -377,7 +215,7 @@ async fn connect_websocket(
     headers: HeaderMap,
     http_client_factory: &HttpClientFactory,
     turn_state: Option<Arc<OnceLock<String>>>,
-    setup_deadline: Option<Instant>,
+    setup_deadline: Instant,
 ) -> Result<ConnectedWebsocket, ResponsesWebsocketProbeError> {
     info!("connecting to responses websocket");
 
@@ -404,14 +242,9 @@ async fn connect_websocket(
                 )
             })?
             .with_tcp_nodelay();
-    let response = match setup_deadline {
-        Some(deadline) => {
-            connector
-                .connect_with_deadline(request, websocket_config(), deadline)
-                .await
-        }
-        None => connector.connect(request, websocket_config()).await,
-    };
+    let response = connector
+        .connect_with_deadline(request, websocket_config(), setup_deadline)
+        .await;
 
     let (stream, response) = match response {
         Ok((stream, response)) => {
@@ -437,7 +270,7 @@ async fn connect_websocket(
             // The dialer can finish with the same timeout before the caller's
             // outer timer is polled. Keep that failure in the timeout category.
             let error = if matches!(&err, WsError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut)
-                && setup_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                && Instant::now() >= setup_deadline
             {
                 ApiError::Transport(TransportError::ConnectionTimeout)
             } else {
@@ -447,8 +280,7 @@ async fn connect_websocket(
         }
     };
 
-    let metadata = ResponsesStreamMetadata::from_headers(response.headers());
-    metadata.apply_turn_state(turn_state.as_deref());
+    let metadata = ResponsesStreamMetadata::from_headers(response.headers(), turn_state.as_ref());
     // The handshake already rejected any extension this client did not offer.
     let compressed = response
         .headers()

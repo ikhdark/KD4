@@ -67,13 +67,6 @@ fn initial_response_lost(_: oneshot::error::RecvError) -> String {
 }
 
 impl StartedCell {
-    pub fn new(cell_id: CellId, initial_response_rx: oneshot::Receiver<RuntimeResponse>) -> Self {
-        Self::from_result_future(
-            cell_id,
-            Box::pin(async move { initial_response_rx.await.map_err(initial_response_lost) }),
-        )
-    }
-
     pub fn from_result_receiver(
         cell_id: CellId,
         initial_response_rx: oneshot::Receiver<Result<RuntimeResponse, String>>,
@@ -132,6 +125,8 @@ pub trait CodeModeSessionDelegate: Send + Sync {
         _resumed_at: Instant,
     ) {
     }
+
+    fn nested_parent_unavailable(&self, _cell_id: &CellId, _call: &str, _reason: crate::host::NestedParentGap) {}
 
     /// Releases delegate state associated with a cell after it reaches a terminal state.
     ///
@@ -204,30 +199,4 @@ pub trait CodeModeSessionProvider: Send + Sync {
         &'a self,
         delegate: Arc<dyn CodeModeSessionDelegate>,
     ) -> CodeModeSessionProviderFuture<'a>;
-}
-
-pub struct NoopCodeModeSessionDelegate;
-
-impl CodeModeSessionDelegate for NoopCodeModeSessionDelegate {
-    fn invoke_tool<'a>(
-        &'a self,
-        _invocation: CodeModeNestedToolCall,
-        _cancellation: NestedCancellation,
-    ) -> ToolInvocationFuture<'a> {
-        Box::pin(async {
-            Err("code mode nested tools are unavailable".to_string())
-        })
-    }
-
-    fn notify<'a>(
-        &'a self,
-        _call_id: String,
-        _cell_id: CellId,
-        _text: String,
-        _cancellation_token: CancellationToken,
-    ) -> NotificationFuture<'a> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn cell_closed(&self, _cell_id: &CellId) {}
 }

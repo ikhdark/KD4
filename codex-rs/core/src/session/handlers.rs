@@ -14,7 +14,6 @@ use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InterAgentCommunication;
-use codex_protocol::protocol::McpServerRefreshConfig;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::ThreadRolledBackEvent;
@@ -315,15 +314,6 @@ pub async fn dynamic_tool_response(
 ) {
     sess.notify_dynamic_tool_response(&turn_id, &id, response)
         .await;
-}
-
-pub async fn refresh_mcp_servers(sess: &Arc<Session>, refresh_config: McpServerRefreshConfig) {
-    let mut guard = sess.pending_mcp_server_refresh_config.lock().await;
-    *guard = Some(Arc::new(refresh_config));
-}
-
-pub async fn reload_user_config(sess: &Arc<Session>) {
-    sess.reload_user_config_layer().await;
 }
 
 async fn cancel_preparation(

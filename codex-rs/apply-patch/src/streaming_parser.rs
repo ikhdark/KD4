@@ -288,6 +288,21 @@ impl StreamingPatchParser {
             StreamingParserMode::GuardFile => {
                 let expected = trimmed.strip_prefix(EXPECT_MARKER).ok_or_else(||
                     InvalidPatchError(format!("Guard File must be followed by *** Expect: {} or *** Expect: absent", SourceHashRef::FORM)))?;
+                let (expected, endpoint) = match expected.split_once(" endpoint:") {
+                    Some((revision, uri)) => {
+                        let endpoint = codex_utils_path_uri::PathUri::parse(uri)
+                            .map_err(|e| InvalidPatchError(format!("Invalid guard endpoint: {e}")))?;
+                        (revision, Some(endpoint))
+                    }
+                    None => (expected, None),
+                };
+                let (expected, object) = match expected.split_once(" object:") {
+                    Some((hash, key)) if endpoint.is_some() && hash.starts_with("sha256:")
+                        && matches!(key.len(), 40 | 64) && key.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                        (hash, Some(key.to_owned())),
+                    Some(_) => return Err(InvalidPatchError("invalid publication object guard".into())),
+                    None => (expected, None),
+                };
                 let expected_sha256 = if expected == "absent" {
                     None
                 } else if let Some(hash) = expected.strip_prefix("sha256:") {
@@ -297,7 +312,7 @@ impl StreamingPatchParser {
                 };
                 let path = self.state.pending_guard.take().ok_or_else(||
                     InvalidPatchError("Revision guard is missing its path".into()))?;
-                self.state.revision_guards.push(FileRevisionGuard { path, expected_sha256 });
+                self.state.revision_guards.push(FileRevisionGuard { path, expected_sha256, endpoint, object });
                 self.state.mode = StreamingParserMode::StartedPatch;
                 Ok(())
             }

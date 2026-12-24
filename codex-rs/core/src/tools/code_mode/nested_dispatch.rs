@@ -230,6 +230,9 @@ pub(super) async fn call_nested_tool(
         Err(error) => {
             use codex_protocol::tool_failure::{ToolEffectsState, ToolExecutionState};
             let owner_failure = error.failure();
+            if native_command {
+                exec.session.services.code_mode_service.record_process_handles(&cell_id, &owner_failure);
+            }
             let settled_without_effects = no_dispatch_hooks
                 && owner_failure.live_operations.is_empty()
                 && ((native_read_without_hooks && owner_failure.effects != ToolEffectsState::Reported)
@@ -378,9 +381,13 @@ pub(super) async fn call_nested_tool(
 
     // Wrapper cancellation is an ordinary response carrying the same
     // native live-operation identity as the structured error path.
-    let cancelled_wait = (no_dispatch_hooks && native_name == Some("write_stdin"))
-        .then(|| result.result.tool_failure()).flatten()
-        .and_then(|failure| cancelled_passive_delivery_wait(&tool_name, &payload, &failure));
+    let command_failure = native_command.then(|| result.result.tool_failure()).flatten();
+    if let Some(failure) = &command_failure {
+        exec.session.services.code_mode_service.record_process_handles(&cell_id, failure);
+    }
+    let cancelled_wait = command_failure.as_ref()
+        .filter(|_| no_dispatch_hooks && native_name == Some("write_stdin"))
+        .and_then(|failure| cancelled_passive_delivery_wait(&tool_name, &payload, failure));
     let (result_value, operation_history) = result.code_mode_result_with_budget(budget);
     tracing::info!(event.name = "codex.code_mode_nested_tool.semantic_result",
         turn_id = %exec.turn.sub_id, runtime_cell_id = %cell_id,
@@ -600,12 +607,14 @@ pub(super) async fn call_nested_tool(
             value
         }
     });
-    if patch_input_unchanged
-        && script_result["outcome"] == codex_code_mode::PatchOutcome::Failed.as_str()
+    // Helpers may use a publication for readback or a compensating
+    // mutation only when it belongs to their exact request. Keep the
+    // executed receipt and operation history intact on a hook rewrite.
+    if native_name == Some("apply_patch")
         && script_result["historical_receipt"] != true
         && script_result["manifest"].is_array()
     {
-        script_result["patch_input_unchanged"] = JsonValue::Bool(true);
+        script_result["patch_input_unchanged"] = JsonValue::Bool(patch_input_unchanged);
     }
     let (retained_output, preview_truncated, overflow_controls) =
         retained_nested_output(native_command, &result_value, retained_output);

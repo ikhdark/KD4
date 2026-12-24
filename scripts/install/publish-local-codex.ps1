@@ -3372,7 +3372,6 @@ function Set-ProcessEnvironmentVariable {
 
 function Enable-SccacheForPublish {
     param(
-        [string]$RepoRoot,
         [bool]$DisableSccache = [bool]$NoSccache
     )
 
@@ -4199,7 +4198,7 @@ function Invoke-CodexBuild {
             Set-ProcessEnvironmentVariable -Name "CARGO_TARGET_DIR" -Value $null
             Write-ProofLine "staticMsvcCrt" "configured for all windows-msvc profiles via scripts/build/cargo-config.toml"
             Enable-BuildMetadataForPublish -RepoRoot $RepoRoot -Profile $Profile -Previous $previousBuildMetadataEnv
-            Enable-SccacheForPublish -RepoRoot $RepoRoot -DisableSccache $effectiveNoSccache
+            Enable-SccacheForPublish -DisableSccache $effectiveNoSccache
             Set-CodexRustMsvcLinkerEnvironment
             Write-ProofLine "cargoTargetDir" $publishTargetDir
             Push-Location -LiteralPath $codexRs

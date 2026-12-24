@@ -72,10 +72,11 @@ use codex_app_server_protocol_types::TurnError;
 use codex_app_server_protocol_types::TurnItemsView;
 use codex_app_server_protocol_types::TurnModerationMetadataNotification;
 use codex_app_server_protocol_types::TurnStartedNotification;
-use codex_app_server_protocol_types::TurnStatus;
 use codex_app_server_protocol_types::WarningNotification;
 use codex_app_server_protocol_projection::item_event_to_server_notification;
 use codex_app_server_protocol_projection::stream_item_event_to_server_notification;
+use codex_app_server_protocol_projection::turn_error_from_event;
+use codex_app_server_protocol_projection::turn_start_acknowledgment;
 use codex_core::CodexThread;
 use codex_protocol::protocol::AgentStatus;
 use codex_core::ThreadManager;
@@ -155,16 +156,8 @@ pub(crate) async fn apply_bespoke_event_handling(
             let turn = {
                 let state = thread_state.lock().await;
                 let mut turn = state.active_turn_snapshot().unwrap_or_else(|| Turn {
-                    id: payload.turn_id.clone(),
-                    items: Vec::new(),
-                    items_view: TurnItemsView::NotLoaded,
-                    error: None,
-                    status: TurnStatus::InProgress,
                     started_at: payload.started_at,
-                    completed_at: None,
-                    duration_ms: None,
-                    timing: None,
-                    surfaced_result: None,
+                    ..turn_start_acknowledgment(payload.turn_id)
                 });
                 turn.items.clear();
                 turn.items_view = TurnItemsView::NotLoaded;
@@ -723,19 +716,17 @@ pub(crate) async fn apply_bespoke_event_handling(
                     .await;
                 return;
             }
-            let message = ev.message.clone();
-            let codex_error_info = ev.codex_error_info.clone();
             // If this error belongs to an in-flight `thread/rollback` request, fail that request
             // (and clear pending state) so subsequent rollbacks are unblocked.
             //
             // Don't send a notification for this error.
             if matches!(
-                codex_error_info,
+                &ev.codex_error_info,
                 Some(CoreCodexErrorInfo::ThreadRollbackFailed)
             ) {
                 return handle_thread_rollback_failed(
                     conversation_id,
-                    message,
+                    ev.message,
                     &thread_state,
                     &outgoing,
                 )
@@ -755,15 +746,10 @@ pub(crate) async fn apply_bespoke_event_handling(
                     .await;
             }
 
-            let turn_error = TurnError {
-                message: ev.message,
-                codex_error_info: ev.codex_error_info.map(V2CodexErrorInfo::from),
-                additional_details: None,
-            };
             handle_error_notification(
                 conversation_id,
                 &event_turn_id,
-                turn_error,
+                turn_error_from_event(ev),
                 &outgoing,
                 &thread_state,
             )
@@ -974,7 +960,7 @@ pub(crate) async fn apply_bespoke_event_handling(
                     .acquire_thread_delivery_key(conversation_id)
                     .await;
                 let thread_list_state_guard = thread_list_state_permit.acquire().await;
-                let fallback_cwd = conversation.config_snapshot().await.cwd().clone();
+                let config_snapshot = conversation.config_snapshot().await;
                 let stored_thread = match conversation
                     .read_thread(
                         /*include_archived*/ true, /*include_history*/ true,
@@ -1013,7 +999,7 @@ pub(crate) async fn apply_bespoke_event_handling(
                 let response = match thread_rollback_response_from_stored_thread(
                     stored_thread,
                     conversation.session_configured().session_id.to_string(),
-                    &fallback_cwd,
+                    &config_snapshot,
                     loaded_status,
                     live_turn_id.as_deref(),
                 ) {

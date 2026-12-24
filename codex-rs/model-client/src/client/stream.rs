@@ -1,4 +1,4 @@
-//! Logical sampling requests, retry accounting and prewarm stream entry points.
+//! Logical sampling requests and retry accounting.
 
 use std::sync::Arc;
 
@@ -6,17 +6,14 @@ use codex_otel::ModelAttemptRequestKind;
 use codex_otel::SessionTelemetry;
 use codex_otel::current_span_w3c_trace_context;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
-use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::models::CLIENT_TOOL_EXECUTION;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
-use futures::StreamExt;
 use tracing::warn;
 
 use crate::client_common::Prompt;
-use crate::client_common::ResponseEvent;
 use crate::client_common::ResponseStream;
 use crate::responses_metadata::CodexResponsesMetadata;
 use super::transport::websocket_setup_fingerprint;
@@ -52,57 +49,6 @@ impl ModelClientSession {
         if std::mem::take(&mut self.last_logical_request_counted) {
             self.logical_sampling_request_count =
                 self.logical_sampling_request_count.saturating_sub(1);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn prewarm_websocket(
-        &mut self,
-        prompt: &Prompt,
-        model_info: &ModelInfo,
-        session_telemetry: &SessionTelemetry,
-        effort: Option<ReasoningEffortConfig>,
-        summary: ReasoningSummaryConfig,
-        service_tier: Option<String>,
-        responses_metadata: &CodexResponsesMetadata,
-    ) -> Result<()> {
-        self.finish_websocket_preconnect().await?;
-        if self.websocket_session.last_request.is_some() {
-            return Ok(());
-        }
-
-        match self
-            .stream_responses_websocket(
-                prompt,
-                model_info,
-                session_telemetry,
-                "",
-                ModelAttemptRequestKind::Initial,
-                effort,
-                summary,
-                service_tier,
-                responses_metadata,
-                /*warmup*/ true,
-                current_span_w3c_trace_context(),
-                None,
-            )
-            .await
-        {
-            Ok(mut stream) => {
-                // Wait for the v2 warmup request to complete before sending the first turn request.
-                while let Some(event) = stream.next().await {
-                    match event {
-                        Ok(ResponseEvent::Completed { .. }) => return Ok(()),
-                        Err(err) => return Err(err),
-                        _ => {}
-                    }
-                }
-                Err(CodexErr::Stream(
-                    "stream closed before response.completed".to_string(),
-                    None,
-                ))
-            }
-            Err(err) => Err(err),
         }
     }
 
@@ -244,7 +190,6 @@ impl ModelClientSession {
                 summary,
                 service_tier,
                 responses_metadata,
-                /*warmup*/ false,
                 request_trace,
                 attempt_prepared,
             )).await;
@@ -256,10 +201,6 @@ impl ModelClientSession {
             }
             result
         })
-    }
-
-    pub fn effective_input(&self) -> Option<&[ResponseItem]> {
-        self.effective_input.as_ref().map(|input| input.as_ref())
     }
 
     /// Fail closed on any new catalog kind, including tools dynamically
@@ -280,10 +221,6 @@ impl ModelClientSession {
                 execution == CLIENT_TOOL_EXECUTION && tools.iter().all(local),
             _ => true,
         }))
-    }
-
-    pub fn effective_input_shared(&self) -> Option<Arc<[ResponseItem]>> {
-        self.effective_input.as_deref().cloned()
     }
 
     /// The formatted provider history without synthetic policy or tool prefix

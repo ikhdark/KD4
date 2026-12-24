@@ -138,17 +138,15 @@ pub(super) fn deferred_catalog_key(
     runtime_context: &McpRuntimeContext,
     elicitation_capability: &ElicitationCapability,
     supports_openai_form_elicitation: bool,
-) -> Option<DeferredCatalogKey> {
-    let config = server;
-    runtime_context.local_stdio_environment()?;
-    Some(DeferredCatalogKey {
+) -> DeferredCatalogKey {
+    DeferredCatalogKey {
         server_name: server_name.to_owned(),
-        config: config.clone(),
-        fallback_cwd: config
+        config: server.clone(),
+        fallback_cwd: server
             .cwd
             .is_none()
             .then(|| runtime_context.local_fallback_cwd()),
         elicitation_capability: elicitation_capability.clone(),
         supports_openai_form_elicitation,
-    })
+    }
 }

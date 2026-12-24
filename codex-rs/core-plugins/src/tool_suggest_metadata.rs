@@ -13,7 +13,6 @@ use codex_plugin::PluginIdError;
 use codex_plugin::app_connector_ids_from_declarations;
 use codex_plugin::find_plugin_manifest_path;
 use codex_plugin::prompt_safe_plugin_description;
-use codex_protocol::auth::AuthMode;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use tokio::sync::Semaphore;
 use tokio::sync::watch;
@@ -151,20 +150,15 @@ pub(crate) struct ToolSuggestMetadataFragment {
 }
 
 impl ToolSuggestMetadataFragment {
-    pub(crate) fn project(
-        &self,
-        auth_mode: Option<AuthMode>,
-    ) -> PluginCapabilitySummary {
-        let mut app_declarations = self.app_declarations.clone();
-        let mcp_server_names =
-            projected_mcp_server_names(&mut app_declarations, self.mcp_servers.clone(), auth_mode);
+    pub(crate) fn project(&self) -> PluginCapabilitySummary {
+        let mcp_server_names = projected_mcp_server_names(&self.mcp_servers);
 
         PluginCapabilitySummary {
             config_name: self.config_name.clone(),
             display_name: self.display_name.clone(),
             description: self.description.clone(),
             mcp_server_names,
-            app_connector_ids: app_connector_ids_from_declarations(&app_declarations),
+            app_connector_ids: app_connector_ids_from_declarations(&self.app_declarations),
         }
     }
 }

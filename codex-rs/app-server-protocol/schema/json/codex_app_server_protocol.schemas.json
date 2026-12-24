@@ -18142,7 +18142,6 @@
         "oneOf": [
           {
             "enum": [
-              "review",
               "compact"
             ],
             "type": "string"
@@ -22175,8 +22174,8 @@
           "vscode",
           "exec",
           "appServer",
+          "custom",
           "subAgent",
-          "subAgentReview",
           "subAgentCompact",
           "subAgentThreadSpawn",
           "subAgentOther",

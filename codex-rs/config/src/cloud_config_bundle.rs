@@ -15,7 +15,6 @@ use crate::RequirementSource;
 use crate::RequirementsLayerEntry;
 use crate::cloud_config_layers::CloudConfigLayerError;
 use crate::cloud_config_layers::CloudConfigTier;
-use crate::cloud_config_layers::cloud_config_layers_from_fragments_for_tier;
 use crate::cloud_config_layers::cloud_config_layers_from_shared_fragments_for_tier;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Deserialize;
@@ -92,33 +91,10 @@ pub struct CloudConfigBundleLayers {
 }
 
 impl CloudConfigBundleLayers {
-    pub fn from_bundle(
-        bundle: CloudConfigBundle,
-        base_dir: &AbsolutePathBuf,
-    ) -> Result<Self, CloudConfigLayerError> {
-        Self::from_bundle_impl(bundle, base_dir, /*strict_config*/ false)
-    }
-
-    pub fn from_bundle_strict_config(
-        bundle: CloudConfigBundle,
-        base_dir: &AbsolutePathBuf,
-    ) -> Result<Self, CloudConfigLayerError> {
-        Self::from_bundle_impl(bundle, base_dir, /*strict_config*/ true)
-    }
-
-    /// Build candidate layers with the same non-strict semantics as `from_bundle`,
-    /// without taking or cloning the raw configuration bundle.
+    /// Validate candidate layers without taking or cloning the raw bundle.
     pub fn from_borrowed_bundle(
         bundle: &CloudConfigBundle,
         base_dir: &AbsolutePathBuf,
-    ) -> Result<Self, CloudConfigLayerError> {
-        Self::from_shared_bundle(bundle, base_dir, /*strict_config*/ false)
-    }
-
-    pub(crate) fn from_shared_bundle(
-        bundle: &CloudConfigBundle,
-        base_dir: &AbsolutePathBuf,
-        strict_config: bool,
     ) -> Result<Self, CloudConfigLayerError> {
         let CloudConfigBundle {
             config_toml:
@@ -151,47 +127,8 @@ impl CloudConfigBundleLayers {
                     fragments,
                     base_dir,
                     tier,
-                    strict_config,
+                    /*strict_config*/ false,
                 )
-            },
-        )
-    }
-
-    fn from_bundle_impl(
-        bundle: CloudConfigBundle,
-        base_dir: &AbsolutePathBuf,
-        strict_config: bool,
-    ) -> Result<Self, CloudConfigLayerError> {
-        // Keep these destructurings exhaustive so new buckets have explicit placement.
-        let CloudConfigBundle {
-            config_toml:
-                CloudConfigTomlBundle {
-                    baseline: config_baseline,
-                    enterprise_managed: config_enterprise_managed,
-                    system_overlay: config_system_overlay,
-                },
-            requirements_toml:
-                CloudRequirementsTomlBundle {
-                    baseline: requirements_baseline,
-                    enterprise_managed: requirements_enterprise_managed,
-                    system_overlay: requirements_system_overlay,
-                },
-        } = bundle;
-
-        Self::from_buckets(
-            [
-                config_baseline,
-                config_enterprise_managed,
-                config_system_overlay,
-            ],
-            [
-                requirements_baseline.into_iter().map(own_requirements_fragment),
-                requirements_enterprise_managed.into_iter().map(own_requirements_fragment),
-                requirements_system_overlay.into_iter().map(own_requirements_fragment),
-            ],
-            base_dir,
-            |fragments, tier| {
-                cloud_config_layers_from_fragments_for_tier(fragments, base_dir, tier, strict_config)
             },
         )
     }
@@ -234,10 +171,6 @@ impl CloudConfigBundleLayers {
 
 fn borrow_requirements_fragment(fragment: &CloudRequirementsFragment) -> (String, String, &str) {
     (fragment.id.clone(), fragment.name.clone(), fragment.contents.as_str())
-}
-
-fn own_requirements_fragment(fragment: CloudRequirementsFragment) -> (String, String, String) {
-    (fragment.id, fragment.name, fragment.contents)
 }
 
 fn requirements_layers_from_fragments<R: Into<Arc<str>>>(

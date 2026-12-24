@@ -180,20 +180,6 @@ impl OutgoingMessageSender {
         None
     }
 
-    pub fn try_send_server_notification(&self, notification: ServerNotification) -> bool {
-        tracing::trace!(target: "codex_app_server_rpc::outgoing_message", "app-server event: {notification}");
-        if let Err(err) = self
-            .notification_sender()
-            .try_send(OutgoingEnvelope::Broadcast {
-                message: OutgoingMessage::AppServerNotification(notification),
-            })
-        {
-            warn!(target: "codex_app_server_rpc::outgoing_message", "failed to enqueue server notification to client: {err:?}");
-            return false;
-        }
-        true
-    }
-
     /// Reserve notification capacity while a resource owner independently drains
     /// its pipes. Keep this future in that owner's select loop, never await it
     /// instead of draining; unadmitted bytes belong in the terminal suffix.

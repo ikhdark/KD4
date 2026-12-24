@@ -125,6 +125,12 @@ impl RequestPluginInstallHandler {
             ));
         }
 
+        if !session.services.plugins_manager.workspace_plugins_enabled().await {
+            return Err(FunctionCallError::RespondToModel(
+                "plugin install requests are disabled by this workspace".to_string(),
+            ));
+        }
+
         let candidates = match self {
             Self::OnDemand => discover_plugin_install_candidates(session.as_ref(), step_context.as_ref()).await?,
             Self::Recommended(tools) => tools.clone(),
@@ -463,10 +469,10 @@ fn verified_remote_plugin_install_completed(
         .flat_map(|marketplace| marketplace.plugins.iter())
         .any(|plugin| {
             plugin.installed
-                && (plugin.id == requested_config_id
-                    || requested_remote_plugin_id.is_some_and(|remote_plugin_id| {
-                        plugin.remote_plugin_id == remote_plugin_id
-                    }))
+                && match requested_remote_plugin_id {
+                    Some(id) => plugin.remote_plugin_id == id,
+                    None => plugin.id == requested_config_id,
+                }
         })
 }
 
@@ -486,6 +492,15 @@ async fn refresh_requested_mcp_servers_after_install(
     let manager = runtime.manager();
     let ready = tokio::time::timeout(PLUGIN_MCP_READY_TIMEOUT, async {
         for server_name in expected_mcp_server_names {
+            let Some(server) = runtime.config().mcp_server_catalog.server(server_name) else {
+                return false;
+            };
+            if !server.config().enabled
+                || !matches!(server.source(), codex_mcp::McpServerSource::Plugin(owner)
+                    if owner.plugin_id() == tool_id)
+            {
+                return false;
+            }
             if !manager
                 .wait_for_server_ready(server_name, PLUGIN_MCP_READY_TIMEOUT)
                 .await

@@ -30,7 +30,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
-use tracing::instrument;
 
 impl PluginsManager {
     fn restriction_product_matches(&self, products: Option<&[Product]>) -> bool {
@@ -174,22 +173,6 @@ impl PluginsManager {
         })
     }
 
-    #[instrument(target = "codex_core_plugins::manager", level = "trace", skip_all)]
-    pub async fn read_plugin_detail_for_marketplace_plugin(
-        &self,
-        config: &PluginsConfigInput,
-        marketplace_name: &str,
-        plugin: ConfiguredMarketplacePlugin,
-    ) -> Result<PluginDetail, MarketplaceError> {
-        self.read_plugin_detail_with_curated_snapshot(
-            config,
-            marketplace_name,
-            plugin,
-            /*curated_snapshot*/ None,
-        )
-        .await
-    }
-
     async fn read_plugin_detail_with_curated_snapshot(
         &self,
         config: &PluginsConfigInput,
@@ -316,7 +299,7 @@ impl PluginsManager {
         let manifest_paths = manifest.paths.clone();
         // The read task owns the leases, including when the caller is cancelled
         // while its blocking hook read is still running.
-        let ((hook_result, mut app_declarations, mcp_servers), manifest) =
+        let ((hook_result, app_declarations, mcp_servers), manifest) =
             tokio::spawn(async move {
                 let source_path_for_hooks = source_path.clone();
                 let plugin_id_for_hooks = plugin_id.clone();
@@ -352,8 +335,7 @@ impl PluginsManager {
                 event_name: hook.event_name,
             })
             .collect();
-        let mcp_server_names =
-            projected_mcp_server_names(&mut app_declarations, mcp_servers, self.auth_mode());
+        let mcp_server_names = projected_mcp_server_names(&mcp_servers);
         let apps = app_connector_ids_from_declarations(&app_declarations);
         let mut seen_app_connector_ids = HashSet::new();
         let mut app_category_by_id = HashMap::new();

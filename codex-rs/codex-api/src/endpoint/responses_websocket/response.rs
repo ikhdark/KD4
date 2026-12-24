@@ -36,8 +36,8 @@ pub(super) async fn run_websocket_response_stream(
     observe_catalog: impl Fn(ModelCatalogHint) + Send + Sync,
 ) -> Result<(), ApiError> {
     let history = std::mem::take(&mut ws_stream.response_history);
-    let mut interpreter =
-        ResponsesEventInterpreter::new(&metadata, turn_state, history);
+    let owns_upgrade = turn_state.as_ref().is_some_and(|state| metadata.owns_upgrade(state));
+    let mut interpreter = ResponsesEventInterpreter::new(&metadata, history);
     let mut progress_deadline = tokio::time::Instant::now() + idle_timeout;
     let mut received_text = false;
     let mut response_accepted = false;
@@ -122,12 +122,14 @@ pub(super) async fn run_websocket_response_stream(
         let mut raw_ingress_residence = None;
         // Every successful message below replaces this value with its original receipt.
         let mut received_at = dequeued_at;
+        let mut current_write = false;
         let mut socket_ended = false;
         let response = response.map(|result| {
             result.and_then(|result| match result {
                 Ok(staged) => {
                     raw_ingress_residence = Some(dequeued_at.duration_since(staged.received_at));
                     received_at = staged.received_at;
+                    current_write = staged.write_id == request_write_id;
                     Some(Ok(staged.message))
                 }
                 Err(WsReceiveFailure::Socket(error)) => {
@@ -197,6 +199,9 @@ pub(super) async fn run_websocket_response_stream(
                 let events = match interpreter.process_payload(
                     &text,
                     received_at,
+                    // A pre-write sideband from a startup or cached socket
+                    // can carry connection metadata, not this turn's token.
+                    turn_state.as_deref().filter(|_| current_write || owns_upgrade),
                     |envelope, interpreter| {
                         map_wrapped_websocket_error_event(envelope, &text, received_at, |id| {
                             interpreter.admits_error_response_id(id)

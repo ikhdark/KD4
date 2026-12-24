@@ -1236,6 +1236,8 @@ dependencies = [
  "codex-arg0",
  "codex-backend-client",
  "codex-chatgpt",
+ "codex-code-mode",
+ "codex-code-mode-protocol",
  "codex-config",
  "codex-core",
  "codex-core-plugins",
@@ -1452,7 +1454,6 @@ name = "codex-connectors"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "codex-config",
  "codex-file-system",
  "codex-plugin",
  "codex-utils-string",
@@ -1860,7 +1861,6 @@ dependencies = [
  "serde",
  "sha2",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -2171,11 +2171,8 @@ name = "codex-plugin"
 version = "0.0.0"
 dependencies = [
  "codex-config",
- "codex-file-system",
  "codex-utils-absolute-path",
  "codex-utils-path-uri",
- "serde",
- "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -2553,7 +2550,6 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "codex-protocol",
- "codex-shell-command",
  "serde",
  "toml",
 ]

@@ -10,7 +10,6 @@ use crate::FunctionCallOutputContentItem;
 use crate::ToolDefinition;
 
 pub const DEFAULT_EXEC_YIELD_TIME_MS: u64 = 10_000;
-pub const DEFAULT_WAIT_YIELD_TIME_MS: u64 = 10_000;
 /// Reserved internal wait value that asks the runtime to wake only when a cell
 /// produces output or reaches a terminal state. Model-facing schemas cap
 /// ordinary yield intervals far below this value.

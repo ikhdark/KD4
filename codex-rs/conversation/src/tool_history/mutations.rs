@@ -24,6 +24,8 @@ use super::ToolHistoryState;
 use super::WorkspaceEvidenceObservation;
 use super::canonical_model_visible_output_text;
 use super::read_evidence::merge_recovered_selectors;
+use super::retention::DirectoryKind;
+use super::retention::interrupted_input_members;
 use super::sha256;
 use super::textual_output_body;
 
@@ -91,6 +93,20 @@ pub enum ToolHistoryMutation {
 }
 
 impl ToolHistoryMutation {
+    pub fn context_source_directory(
+        source: &str,
+        artifact_id: &str,
+        items: &serde_json::Value,
+    ) -> Option<Self> {
+        let members = match DirectoryKind::for_source(source)? {
+            DirectoryKind::Pins => items.as_array()?.iter()
+                .filter_map(|pin| pin["artifact_id"].as_str().map(str::to_owned))
+                .collect(),
+            DirectoryKind::InterruptedInput => interrupted_input_members(&items["additional_context"]),
+        };
+        Some(Self::RegisterArtifactDirectory { artifact_id: artifact_id.to_owned(), members })
+    }
+
     pub fn apply(&self, state: &mut ToolHistoryState) -> bool {
         match self {
             Self::RecordOperationAttempt { attempt } => {
@@ -136,7 +152,7 @@ impl ToolHistoryMutation {
                     .internal_artifact_origins
                     .get(artifact_id)
                     .is_some_and(|ArtifactOrigin(source, _, _, _)| {
-                        source == "context:artifact_directory"
+                        DirectoryKind::for_origin(source).is_some()
                     })
                 {
                     return false;

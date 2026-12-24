@@ -21,8 +21,8 @@ fn all_thread_source_kinds() -> Vec<ThreadSourceKind> {
         ThreadSourceKind::VsCode,
         ThreadSourceKind::Exec,
         ThreadSourceKind::AppServer,
+        ThreadSourceKind::Custom,
         ThreadSourceKind::SubAgent,
-        ThreadSourceKind::SubAgentReview,
         ThreadSourceKind::SubAgentCompact,
         ThreadSourceKind::SubAgentThreadSpawn,
         ThreadSourceKind::SubAgentOther,
@@ -148,7 +148,9 @@ pub(super) async fn resolve_resume_thread_id(
             .await?;
         for thread in titled_threads {
             // A first-message fallback is not a thread name.
-            if thread.thread_name() != Some(session_id) {
+            if thread.thread_name() != Some(session_id)
+                || !thread.session_source().accepts_direct_user_input()
+            {
                 continue;
             }
             if args.all || cwds_match(config.cwd.as_path(), &thread.cwd) {
@@ -162,7 +164,9 @@ pub(super) async fn resolve_resume_thread_id(
     loop {
         let response = list_resume_candidates(client, cursor, Some(session_id)).await?;
         for thread in response.data {
-            if thread.name.as_deref() != Some(session_id) {
+            if thread.name.as_deref() != Some(session_id)
+                || !resume_candidate_accepts_direct_input(&thread)
+            {
                 continue;
             }
             if args.all || cwds_match(config.cwd.as_path(), latest_thread_cwd(&thread)) {

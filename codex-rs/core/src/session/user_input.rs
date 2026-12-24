@@ -386,7 +386,7 @@ impl Session {
             Some(key) => {
                 let (scope, client_id) = key.parts(&active_turn_id);
                 let mut receipt = codex_state::InputReceipt { kind: ReceiptKind::Steer.as_str().into(), scope: scope.to_owned(),
-                    client_id: client_id.to_owned(), fingerprint, turn_id: active_turn_id.clone(), payload: None };
+                    client_id: client_id.to_owned(), fingerprint, turn_id: active_turn_id.clone(), payload: None, repair_only: false };
                 let (payload, item_id_suffix) = self.receipt_payload(&receipt, &input, &additional_context)
                     .map_err(|error| SteerInputError::ReceiptUnavailable { message: error.to_string() })?;
                 let identity = UserInputIdentity::Receipted(

@@ -13,7 +13,6 @@ use super::response_item_fingerprint_with_checkpoint;
 use tool_results::RetainedToolResultTokenLookup;
 use codex_otel::ModelToolResultTelemetry;
 use codex_protocol::models::ResponseItem;
-use serde_json::value::RawValue;
 use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
@@ -98,22 +97,7 @@ impl PromptContextBreakdown {
         Ok(origins)
     }
 
-    pub fn from_response_items(
-        items: &[ResponseItem],
-        sidecar: &PromptProvenanceSidecar,
-    ) -> serde_json::Result<Self> {
-        Self::from_response_items_with_embedded_base(items, sidecar, None)
-    }
-
     /// Logical measurement with the same indexed BaseSystem override as wire measurement.
-    pub fn from_response_items_with_embedded_base(
-        items: &[ResponseItem],
-        sidecar: &PromptProvenanceSidecar,
-        embedded_base_index: Option<usize>,
-    ) -> serde_json::Result<Self> {
-        Self::from_response_items_with_checkpoint(items, sidecar, embedded_base_index, &|| Ok(()))
-    }
-
     pub fn from_response_items_with_checkpoint(
         items: &[impl Borrow<ResponseItem>],
         sidecar: &PromptProvenanceSidecar,
@@ -172,37 +156,6 @@ impl PromptContextBreakdown {
     /// serializer. The sidecar's aligned provenance was established while the
     /// prompt was assembled, so the diagnostic path does not serialize items
     /// again merely to recover category identities.
-    pub fn from_serialized_response_items(
-        items: &[ResponseItem],
-        serialized_items: &[&RawValue],
-        sidecar: &PromptProvenanceSidecar,
-        embedded_base_index: Option<usize>,
-    ) -> serde_json::Result<Self> {
-        Self::from_serialized_response_items_with_checkpoint(
-            items,
-            serialized_items,
-            sidecar,
-            embedded_base_index,
-            &|| Ok(()),
-        )
-    }
-
-    pub fn from_serialized_response_items_with_checkpoint(
-        items: &[impl Borrow<ResponseItem>],
-        serialized_items: &[&RawValue],
-        sidecar: &PromptProvenanceSidecar,
-        embedded_base_index: Option<usize>,
-        checkpoint: &impl Fn() -> serde_json::Result<()>,
-    ) -> serde_json::Result<Self> {
-        let slices = serialized_items.iter().map(|item| {
-            checkpoint()?;
-            Ok(item.get().as_bytes())
-        }).collect::<serde_json::Result<Vec<_>>>()?;
-        Self::from_serialized_response_slices_with_checkpoint(
-            items, &slices, sidecar, embedded_base_index, checkpoint,
-        )
-    }
-
     pub fn from_serialized_response_slices_with_checkpoint(
         items: &[impl Borrow<ResponseItem>],
         serialized_items: &[&[u8]],
@@ -293,15 +246,6 @@ impl PromptContextBreakdown {
         self.categories
             .get(&category)
             .map_or(0, |entry| entry.estimated_tokens)
-    }
-
-    pub fn record_sequence_envelope(
-        &mut self,
-        category: PromptContextCategory,
-        item_count: usize,
-        stable_source: &[u8],
-    ) {
-        self.record_overhead(category, sequence_envelope_bytes(item_count), stable_source);
     }
 
     pub fn total_bytes(&self) -> u64 {

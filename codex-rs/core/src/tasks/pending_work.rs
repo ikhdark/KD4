@@ -202,8 +202,7 @@ impl Session {
                 turn_context,
                 Vec::new(),
                 RegularTask::new(),
-                /*pending_work_start*/ true,
-                )
+            )
             .await;
         startup_guard.disarm();
         if matches!(result, Err(CodexErr::AgentLimitReached { .. })) {

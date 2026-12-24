@@ -12,6 +12,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use codex_code_mode::ProcessOwnedCodeModeSessionProvider;
+use codex_code_mode_protocol::CodeModeSessionProvider;
 use codex_install_context::InstallContext;
 use codex_install_context::InstallMethod;
 use codex_utils_build_info::BuildInfo;
@@ -261,46 +263,67 @@ pub(super) async fn local_publish_check(
     .details(details)
 }
 
-/// Verifies that the search command selected by the install context is usable.
-///
-/// Packages and pinned local builds use bundled ripgrep. Unpinned local
-/// builds can resolve rg from PATH. A warning here
-/// means features that depend on file search may degrade even when the CLI
-/// launches.
+/// Use the same override and sibling discovery as the runtime. Finding the host
+/// is necessary for tool calls, but does not prove a compatible IPC handshake.
+pub(super) fn code_mode_check() -> DoctorCheck {
+    match ProcessOwnedCodeModeSessionProvider::default().availability() {
+        Ok(()) => DoctorCheck::new(
+            "runtime.code_mode",
+            "code-mode",
+            CheckStatus::Ok,
+            "Code Mode host located",
+        ),
+        Err(error) => DoctorCheck::new(
+            "runtime.code_mode",
+            "code-mode",
+            CheckStatus::Fail,
+            "Code Mode host not found; tool calls are unavailable",
+        )
+        .detail(format!("host discovery: {error}"))
+        .remediation(
+            "Restore codex-code-mode-host.exe beside codex.exe or correct CODEX_CODE_MODE_HOST_PATH.",
+        ),
+    }
+}
+
+/// Native file search requires the same trusted helper used at tool admission.
+/// A legacy command on PATH is not a substitute; never run it for this check.
 pub(super) async fn search_check() -> DoctorCheck {
-    let current_exe = env::current_exe().ok();
-    let install_context = doctor_install_context(current_exe.as_deref());
-    let (rg_command, _lease) = match install_context.rg_command_for_launch() {
+    const REPAIR: &str = "Restore the bundled ripgrep from the same package or local publish as codex.exe.";
+    let (rg_command, _lease) = match InstallContext::current().open_bundled_rg() {
         Ok(command) => command,
         Err(err) => {
+            let mut details = vec![
+                "search provider: bundled".to_string(),
+                format!("search command readiness: {err}"),
+            ];
+            // Thread search can still use PATH on an unpinned build. Report
+            // that candidate separately without executing an untrusted helper.
+            if let Ok((command, _lease)) = InstallContext::current().rg_command_for_launch() {
+                match which::which(&command) {
+                    Ok(path) => details.push(format!(
+                        "thread search command (not executed): {}",
+                        path.display()
+                    )),
+                    Err(error) => details.push(format!("thread search command: {error}")),
+                }
+            }
             return DoctorCheck::new(
                 "runtime.search",
                 "search",
                 CheckStatus::Warning,
-                "bundled ripgrep could not be verified",
+                "native file search unavailable: no verified bundled ripgrep",
             )
-            .details(vec![
-                "search provider: bundled".to_string(),
-                format!("search command readiness: {err}"),
-            ])
-            .remediation("Restore codex-rg.exe from the same local build as codex.exe.");
+            .details(details)
+            .remediation(REPAIR);
         }
     };
-    let provider = if rg_command.is_absolute() {
-        "bundled"
-    } else {
-        "system"
-    };
-    search_check_for_command(&rg_command, provider).await
-}
-
-async fn search_check_for_command(rg_command: &Path, provider: &str) -> DoctorCheck {
     let mut details = vec![
         format!("search command: {}", rg_command.display()),
-        format!("search provider: {provider}"),
+        "search provider: bundled".to_string(),
     ];
 
-    let status = match command_version_lines(rg_command).await {
+    let status = match command_version_lines(&rg_command).await {
         Ok(lines) => {
             details.push(format!("search command readiness: {}", lines[0]));
             CheckStatus::Ok
@@ -312,13 +335,13 @@ async fn search_check_for_command(rg_command: &Path, provider: &str) -> DoctorCh
     };
 
     let summary = match status {
-        CheckStatus::Ok => format!("search is OK ({provider})"),
+        CheckStatus::Ok => "search is OK (bundled)".to_string(),
         CheckStatus::Warning => "search command could not be verified".to_string(),
         CheckStatus::Fail => unreachable!(),
     };
     let mut check = DoctorCheck::new("runtime.search", "search", status, summary).details(details);
     if status != CheckStatus::Ok {
-        check = check.remediation("Install ripgrep or repair the bundled Codex package.");
+        check = check.remediation(REPAIR);
     }
     check
 }

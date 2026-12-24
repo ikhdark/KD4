@@ -29,7 +29,7 @@ pub struct SandboxState {
 /// its working directory inherits the session's local fallback cwd.
 #[derive(Clone)]
 pub struct McpRuntimeContext {
-    environment: Option<Arc<Environment>>,
+    environment: Arc<Environment>,
     local_stdio_fallback_cwd: PathBuf,
     defer_optional_stdio_startup: bool,
 }
@@ -40,16 +40,8 @@ impl McpRuntimeContext {
         local_stdio_fallback_cwd: PathBuf,
     ) -> Self {
         Self {
-            environment: Some(environment_manager.environment()),
+            environment: environment_manager.environment(),
             local_stdio_fallback_cwd,
-            defer_optional_stdio_startup: false,
-        }
-    }
-
-    pub(crate) fn uninitialized() -> Self {
-        Self {
-            environment: None,
-            local_stdio_fallback_cwd: PathBuf::new(),
             defer_optional_stdio_startup: false,
         }
     }
@@ -84,14 +76,11 @@ impl McpRuntimeContext {
     }
 
     pub(crate) fn is_compatible_with(&self, other: &Self) -> bool {
-        self.environment
-            .as_ref()
-            .zip(other.environment.as_ref())
-            .is_some_and(|(left, right)| Arc::ptr_eq(left, right))
+        Arc::ptr_eq(&self.environment, &other.environment)
     }
 
-    pub(crate) fn local_stdio_environment(&self) -> Option<&Environment> {
-        self.environment.as_deref()
+    pub(crate) fn local_stdio_environment(&self) -> &Environment {
+        &self.environment
     }
 }
 

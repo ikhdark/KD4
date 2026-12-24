@@ -63,32 +63,6 @@ impl McpConnectionManager {
         .await
     }
 
-    /// Report when a transport attempt becomes possible for pre-dispatch
-    /// compensation and turn cleanup. This is not a wire receipt.
-    pub async fn call_tool_observing_dispatch(
-        &self,
-        server: &str,
-        tool: &str,
-        arguments: Option<serde_json::Value>,
-        meta: Option<serde_json::Value>,
-        dispatch_started: &AtomicBool,
-        on_dispatch: &(dyn Fn() + Sync),
-    ) -> Result<CallToolResult> {
-        self.call_tool_inner(
-            server,
-            tool,
-            None,
-            arguments,
-            meta,
-            ToolCallObservation {
-                dispatch_started: Some(dispatch_started),
-                on_dispatch: Some(on_dispatch),
-                ..Default::default()
-            },
-        )
-        .await
-    }
-
     /// Match the approved model-facing contract against the catalog selected for dispatch.
     pub async fn call_tool_with_contract_observing_dispatch(
         &self,

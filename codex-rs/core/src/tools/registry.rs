@@ -57,7 +57,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use feedback::apply_post_tool_use_outcome;
-pub(crate) use feedback::is_model_delivery_unavailable_receipt;
 pub(crate) use feedback::model_delivery_unavailable_receipt;
 use feedback::PostToolUseFeedbackOutput;
 use feedback::UnavailableModelProjectionOutput;
@@ -151,8 +150,7 @@ pub(crate) struct AnyToolResult {
     pub(crate) workspace_source_invalidated: bool,
     pub(crate) provider_read_offer_eligible: bool,
 }
-pub(crate) const UNAVAILABLE_MODEL_PROJECTION: &str =
-    "Tool execution completed, but its full result could not be preserved for model delivery.";
+pub(crate) use crate::tool_history::UNAVAILABLE_MODEL_PROJECTION;
 
 pub struct ToolRegistry {
     tools: HashMap<ToolName, RegisteredTool>,
@@ -236,6 +234,12 @@ impl ToolRegistry {
                 && tool.runtime().permits_shared_workspace_observation(&invocation.payload)
         }) {
             attempt.mark_observation_only();
+        }
+        if registered.is_some_and(|tool| {
+            tool.authorization_class() == TypedToolClass::RootTaskControl
+                && tool.runtime().semantic_tool_name() == ToolName::plain("spawn_agent")
+        }) {
+            attempt.mark_native_spawn();
         }
         attempt
     }

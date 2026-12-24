@@ -114,7 +114,6 @@ def prepare_recipe_environment(
             shared_rust_tool_env.local_rust_env(
                 os.environ,
                 which=which,
-                repo_root=repo_root,
             )
         )
 

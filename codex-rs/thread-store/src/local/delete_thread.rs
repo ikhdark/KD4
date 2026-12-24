@@ -194,7 +194,6 @@ struct StagedRolloutFile {
 pub struct StagedThreadDelete<'a> {
     store: &'a LocalThreadStore,
     thread_ids: Vec<codex_protocol::ThreadId>,
-    found_thread_ids: Vec<codex_protocol::ThreadId>,
     files: StagingCustody,
 }
 
@@ -248,10 +247,6 @@ impl Drop for StagingCustody {
 }
 
 impl StagedThreadDelete<'_> {
-    pub fn found_thread(&self, thread_id: codex_protocol::ThreadId) -> bool {
-        self.found_thread_ids.contains(&thread_id)
-    }
-
     /// Check actual aliases under the held move and writer fences. A stale
     /// archive row must never authorize deletion of an active rollout.
     pub async fn verify_archived_only(&self) -> ThreadStoreResult<()> {
@@ -548,40 +543,6 @@ pub(super) async fn rollback_created_thread(
     .await
     .map_err(|err| ThreadStoreError::Internal {
         message: format!("thread rollback persistence task failed: {err}"),
-    })?
-}
-
-pub(super) async fn delete_thread(
-    store: &LocalThreadStore,
-    params: DeleteThreadParams,
-) -> ThreadStoreResult<()> {
-    let thread_id = params.thread_id;
-    let staged = stage_thread_deletes(store, &[thread_id]).await?;
-    if !staged.found_thread(thread_id) {
-        staged.rollback().await;
-        return Err(ThreadStoreError::ThreadNotFound { thread_id });
-    }
-    // Cancellation during staging still restores files. Once SQLite deletion
-    // starts, an owned task must finish the same commit path as rollback.
-    let StagedThreadDelete {
-        store,
-        thread_ids,
-        found_thread_ids,
-        files,
-    } = staged;
-    let store = store.clone();
-    tokio::spawn(async move {
-        let staged = StagedThreadDelete {
-            store: &store,
-            thread_ids,
-            found_thread_ids,
-            files,
-        };
-        commit_thread_delete(staged, thread_id).await
-    })
-    .await
-    .map_err(|err| ThreadStoreError::Internal {
-        message: format!("thread deletion persistence task failed: {err}"),
     })?
 }
 

@@ -413,13 +413,6 @@ impl fmt::Debug for WorldState {
 type WorldStateFragments = Vec<(&'static str, Box<dyn ContextualUserFragment>)>;
 
 impl WorldState {
-    /// Refresh one section while retaining the immutable owners of every other section.
-    pub fn replacing_section<S: WorldStateSection>(&self, section: S) -> Self {
-        let mut sections = self.sections.clone();
-        sections.insert(S::ID, std::sync::Arc::new(section));
-        Self { sections }
-    }
-
     pub fn add_section<S: WorldStateSection>(&mut self, section: S) {
         self.add_unique_section(S::ID, section);
     }

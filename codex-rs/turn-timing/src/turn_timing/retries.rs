@@ -293,16 +293,6 @@ impl TurnTimingState {
     }
 
     /// A policy choice is resolved only by a physical transport-entry callback.
-    pub fn record_retry_decision(
-        &self,
-        trigger: RetryTrigger,
-        http_status: Option<u16>,
-        action: RetryAction,
-        backoff: Option<Duration>,
-    ) {
-        self.record_retry_decision_with_stream_failure(trigger, http_status, None, action, backoff);
-    }
-
     /// Legacy attribution for callers without result-bound source plumbing.
     pub fn record_retry_decision_with_stream_failure(
         &self,

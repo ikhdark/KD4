@@ -144,8 +144,29 @@ pub(super) async fn thread_id_at_rollout_path(
     store: &LocalThreadStore,
     rollout_path: PathBuf,
 ) -> ThreadStoreResult<ThreadId> {
-    let path = resolve_requested_rollout_path(store, rollout_path).await?;
-    Ok(indexed_metadata_at_path(store, &path, true).await?.id)
+    let resolved = resolve_requested_rollout_path(store, rollout_path).await;
+    match resolved {
+        Ok(path) => match indexed_metadata_at_path(store, &path, true).await {
+            Ok(metadata) => Ok(metadata.id),
+            Err(ThreadStoreError::ThreadNotFound { thread_id })
+                if store.live_recorders.lock().await.contains_key(&thread_id) => Ok(thread_id),
+            Err(error) => Err(error),
+        },
+        Err(ThreadStoreError::RolloutNotMaterialized { path, reason }) => {
+            // Queue admission may identify a deferred file by its exact writer
+            // path. Only the handler may materialize it and verify the header.
+            let logical = |path: &Path| {
+                codex_utils_absolute_path::normalize_for_native_workdir(
+                    codex_rollout::plain_rollout_path(path),
+                )
+            };
+            let requested = logical(&path);
+            store.live_recorders.lock().await.iter()
+                .find_map(|(id, entry)| (logical(entry.recorder.rollout_path()) == requested).then_some(*id))
+                .ok_or(ThreadStoreError::RolloutNotMaterialized { path, reason })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn rollout_identity(path: &Path) -> ThreadStoreResult<ThreadId> {

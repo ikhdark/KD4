@@ -1,23 +1,16 @@
 use anyhow::Context;
 use codex_config::CONFIG_TOML_FILE;
-use codex_config::types::McpServerConfig;
-use codex_config::types::SessionPickerViewMode;
 use codex_config::types::ToolSuggestDisabledTool;
 use codex_config::version_for_toml;
 use codex_file_system::acquire_resolved_atomic_write_lock;
 use codex_file_system::write_atomically;
-use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::TrustLevel;
-use codex_protocol::openai_models::ReasoningEffort;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use tokio::task;
 use toml_edit::DocumentMut;
 use toml_edit::Item as TomlItem;
-use toml_edit::value;
 
 use document::ConfigDocument;
 
@@ -27,23 +20,6 @@ mod toml_values;
 /// Discrete config mutations supported by the persistence engine.
 #[derive(Clone, Debug)]
 pub enum ConfigEdit {
-    /// Update the active (or default) model selection and optional reasoning effort.
-    SetModel {
-        model: Option<String>,
-        effort: Option<ReasoningEffort>,
-    },
-    /// Update the service tier preference for future turns.
-    SetServiceTier { service_tier: Option<String> },
-    /// Update the active (or default) model personality.
-    SetModelPersonality { personality: Option<Personality> },
-    /// Toggle the Windows world-writable directories warning acknowledgement flag.
-    SetNoticeHideWorldWritableWarning(bool),
-    /// Toggle the rate limit model nudge acknowledgement flag.
-    SetNoticeHideRateLimitModelNudge(bool),
-    /// Record that a migration prompt was shown for an old->new model mapping.
-    RecordModelMigrationSeen { from: String, to: String },
-    /// Replace the entire `[mcp_servers]` table.
-    ReplaceMcpServers(BTreeMap<String, McpServerConfig>),
     /// Add a disabled tool suggestion under `[tool_suggest].disabled_tools`.
     AddToolSuggestDisabledTool(ToolSuggestDisabledTool),
     /// Set trust_level under `[projects."<path>"]`,
@@ -61,134 +37,10 @@ pub enum ConfigEdit {
     ClearPath { segments: Vec<String> },
 }
 
-/// Produces a config edit that sets `[tui].theme = "<name>"`.
-pub fn syntax_theme_edit(name: &str) -> ConfigEdit {
-    ConfigEdit::SetPath {
-        segments: vec!["tui".to_string(), "theme".to_string()],
-        value: value(name.to_string()),
-    }
-}
-
-/// Produces a config edit that sets [tui].pet = "<name>".
-pub fn tui_pet_edit(name: &str) -> ConfigEdit {
-    ConfigEdit::SetPath {
-        segments: vec!["tui".to_string(), "pet".to_string()],
-        value: value(name.to_string()),
-    }
-}
-
-/// Produces a config edit that sets `[tui].session_picker_view = "<mode>"`.
-pub fn session_picker_view_edit(mode: SessionPickerViewMode) -> ConfigEdit {
-    ConfigEdit::SetPath {
-        segments: vec!["tui".to_string(), "session_picker_view".to_string()],
-        value: value(mode.to_string()),
-    }
-}
-
-/// Produces a config edit that sets `[tui].status_line` to an explicit ordered list.
-///
-/// The array is written even when it is empty so "hide the status line" stays
-/// distinct from "unset, so use defaults".
-pub fn status_line_items_edit(items: &[String]) -> ConfigEdit {
-    let array = items.iter().cloned().collect::<toml_edit::Array>();
-
-    ConfigEdit::SetPath {
-        segments: vec!["tui".to_string(), "status_line".to_string()],
-        value: TomlItem::Value(array.into()),
-    }
-}
-
-/// Produces a config edit that sets `[tui].status_line_use_colors`.
-pub fn status_line_use_colors_edit(enabled: bool) -> ConfigEdit {
-    ConfigEdit::SetPath {
-        segments: vec!["tui".to_string(), "status_line_use_colors".to_string()],
-        value: value(enabled),
-    }
-}
-
-/// Produces a config edit that sets `[tui].terminal_title` to an explicit ordered list.
-///
-/// The array is written even when it is empty so "disabled title updates" stays
-/// distinct from "unset, so use defaults".
-pub fn terminal_title_items_edit(items: &[String]) -> ConfigEdit {
-    let array = items.iter().cloned().collect::<toml_edit::Array>();
-
-    ConfigEdit::SetPath {
-        segments: vec!["tui".to_string(), "terminal_title".to_string()],
-        value: TomlItem::Value(array.into()),
-    }
-}
-
-fn keymap_binding_value(keys: &[String]) -> TomlItem {
-    if let [key] = keys {
-        value(key.to_string())
-    } else {
-        let array = keys.iter().cloned().collect::<toml_edit::Array>();
-        TomlItem::Value(array.into())
-    }
-}
-
-/// Produces a config edit that replaces one root-level TUI keymap binding list.
-pub fn keymap_bindings_edit(context: &str, action: &str, keys: &[String]) -> ConfigEdit {
-    ConfigEdit::SetPath {
-        segments: vec![
-            "tui".to_string(),
-            "keymap".to_string(),
-            context.to_string(),
-            action.to_string(),
-        ],
-        value: keymap_binding_value(keys),
-    }
-}
-
-/// Produces a config edit that replaces one root-level TUI keymap binding.
-pub fn keymap_binding_edit(context: &str, action: &str, key: &str) -> ConfigEdit {
-    keymap_bindings_edit(context, action, &[key.to_string()])
-}
-
-/// Produces a config edit that removes one root-level TUI keymap binding.
-pub fn keymap_binding_clear_edit(context: &str, action: &str) -> ConfigEdit {
-    ConfigEdit::ClearPath {
-        segments: vec![
-            "tui".to_string(),
-            "keymap".to_string(),
-            context.to_string(),
-            action.to_string(),
-        ],
-    }
-}
-
-pub fn model_availability_nux_count_edits(shown_count: &HashMap<String, u32>) -> Vec<ConfigEdit> {
-    let mut shown_count_entries: Vec<_> = shown_count.iter().collect();
-    shown_count_entries.sort_unstable_by_key(|(left, _)| *left);
-
-    let mut edits = vec![ConfigEdit::ClearPath {
-        segments: vec!["tui".to_string(), "model_availability_nux".to_string()],
-    }];
-    for (model_slug, count) in shown_count_entries {
-        edits.push(ConfigEdit::SetPath {
-            segments: vec![
-                "tui".to_string(),
-                "model_availability_nux".to_string(),
-                model_slug.clone(),
-            ],
-            value: value(i64::from(*count)),
-        });
-    }
-
-    edits
-}
-
 fn config_base_dir(config_path: &Path) -> anyhow::Result<AbsolutePathBuf> {
     AbsolutePathBuf::relative_to_current_dir(config_path)?
         .parent()
         .context("config path has no parent")
-}
-
-/// Persist edits using a blocking strategy.
-pub fn apply_blocking(codex_home: &Path, edits: &[ConfigEdit]) -> anyhow::Result<()> {
-    let config_path = codex_home.join(CONFIG_TOML_FILE);
-    apply_blocking_to_resolved_file(&config_path, edits, None).map(|_| ())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -317,17 +169,6 @@ fn prepare_blocking_to_resolved_file_with_snapshot<T>(
     Ok(prepare(Some(snapshot(&updated, None)?), Some(updated)))
 }
 
-/// Persist edits asynchronously by offloading the blocking writer.
-///
-pub async fn apply(codex_home: &Path, edits: Vec<ConfigEdit>) -> anyhow::Result<()> {
-    let codex_home = codex_home.to_path_buf();
-    let config_path = codex_home.join(CONFIG_TOML_FILE);
-    task::spawn_blocking(move || apply_blocking_to_resolved_file(&config_path, &edits, None))
-        .await
-        .context("config persistence task panicked")??;
-    Ok(())
-}
-
 /// Fluent builder to batch config edits and apply them atomically.
 #[derive(Default)]
 pub struct ConfigEditsBuilder {
@@ -357,58 +198,6 @@ impl ConfigEditsBuilder {
         }
     }
 
-    pub fn set_model(mut self, model: Option<&str>, effort: Option<ReasoningEffort>) -> Self {
-        self.edits.push(ConfigEdit::SetModel {
-            model: model.map(ToOwned::to_owned),
-            effort,
-        });
-        self
-    }
-
-    pub fn set_service_tier(mut self, service_tier: Option<String>) -> Self {
-        self.edits.push(ConfigEdit::SetServiceTier { service_tier });
-        self
-    }
-
-    pub fn set_personality(mut self, personality: Option<Personality>) -> Self {
-        self.edits
-            .push(ConfigEdit::SetModelPersonality { personality });
-        self
-    }
-
-    pub fn set_hide_world_writable_warning(mut self, acknowledged: bool) -> Self {
-        self.edits
-            .push(ConfigEdit::SetNoticeHideWorldWritableWarning(acknowledged));
-        self
-    }
-
-    pub fn set_hide_rate_limit_model_nudge(mut self, acknowledged: bool) -> Self {
-        self.edits
-            .push(ConfigEdit::SetNoticeHideRateLimitModelNudge(acknowledged));
-        self
-    }
-
-    pub fn record_model_migration_seen(mut self, from: &str, to: &str) -> Self {
-        self.edits.push(ConfigEdit::RecordModelMigrationSeen {
-            from: from.to_string(),
-            to: to.to_string(),
-        });
-        self
-    }
-
-    pub fn set_model_availability_nux_count(mut self, shown_count: &HashMap<String, u32>) -> Self {
-        self.edits
-            .extend(model_availability_nux_count_edits(shown_count));
-        self
-    }
-
-    /// Refuses to overwrite or remove an undecodable server entry. Repair it before retrying.
-    pub fn replace_mcp_servers(mut self, servers: &BTreeMap<String, McpServerConfig>) -> Self {
-        self.edits
-            .push(ConfigEdit::ReplaceMcpServers(servers.clone()));
-        self
-    }
-
     pub fn set_project_trust_level<P: Into<PathBuf>>(
         mut self,
         project_path: P,
@@ -433,11 +222,6 @@ impl ConfigEditsBuilder {
         self
     }
 
-    pub fn set_session_picker_view(mut self, mode: SessionPickerViewMode) -> Self {
-        self.edits.push(session_picker_view_edit(mode));
-        self
-    }
-
     pub fn with_edits<I>(mut self, edits: I) -> Self
     where
         I: IntoIterator<Item = ConfigEdit>,
@@ -449,26 +233,6 @@ impl ConfigEditsBuilder {
     pub fn with_expected_version(mut self, expected_version: Option<String>) -> Self {
         self.expected_version = expected_version;
         self
-    }
-
-    /// Apply edits on a blocking thread, returning an error on version conflict.
-    pub fn apply_blocking(self) -> anyhow::Result<()> {
-        self.apply_blocking_with_outcome()?.require_applied()
-    }
-
-    pub fn apply_blocking_with_outcome(self) -> anyhow::Result<ConfigApplyOutcome> {
-        apply_blocking_to_resolved_file(
-            &self.config_path,
-            &self.edits,
-            self.expected_version.as_deref(),
-        )
-    }
-
-    /// Return the loader-canonical semantic document of this commit (or None
-    /// on version conflict), including a no-op's locked current document.
-    /// All fallible receipt construction completes before persistence.
-    pub fn apply_blocking_with_config(self) -> anyhow::Result<Option<toml::Value>> {
-        self.prepare_blocking_with_config()?()
     }
 
     /// Stage the receipt and bytes under the writer lock. The returned operation

@@ -16,7 +16,8 @@ use std::sync::Arc;
 struct AssignmentEndpointCheck {
     path: PathUri,
     operation: SourceWriteOperation,
-    move_path: Option<PathUri>,
+    verified: Option<PathUri>,
+    additional: &'static [SourceWriteOperation],
 }
 
 enum AssignmentEndpointError {
@@ -98,7 +99,8 @@ impl ApplyPatchRuntime {
                 let endpoints = paths.into_iter().map(|path| AssignmentEndpointCheck {
                     path,
                     operation: SourceWriteOperation::Update,
-                    move_path: None,
+                    verified: None,
+                    additional: &[],
                 }).collect();
                 tokio::task::spawn_blocking(move || {
                     Self::check_assignment_endpoints(&authorization, endpoints).is_ok()
@@ -112,22 +114,25 @@ impl ApplyPatchRuntime {
         let Some(authorization) = self.write_authority(ctx).await? else {
             return Ok(());
         };
-        // Keep the verified action's iteration order without copying patch contents.
-        let endpoints = req
-            .action
-            .changes()
-            .iter()
-            .map(|(path, change)| {
-                let (operation, move_path) = match change {
-                    ApplyPatchFileChange::Add { .. } => (SourceWriteOperation::Create, None),
-                    ApplyPatchFileChange::Delete { .. } => (SourceWriteOperation::Delete, None),
-                    ApplyPatchFileChange::Update { move_path, .. } => {
-                        (SourceWriteOperation::Update, move_path.clone())
-                    }
-                };
-                AssignmentEndpointCheck { path: path.clone(), operation, move_path }
-            })
-            .collect::<Vec<_>>();
+        // Never infer move semantics from a live lookup during authorization.
+        let destinations = req.action.changes().values().filter_map(|change| match change {
+            ApplyPatchFileChange::Update { move_path, .. } => move_path.as_ref(),
+            _ => None,
+        }).collect::<std::collections::HashSet<_>>();
+        let endpoints = req.action.mutation_endpoints().map(|(path, verified)| {
+            use SourceWriteOperation as Op;
+            let (operation, additional): (_, &'static [SourceWriteOperation]) = match req.action.changes().get(path) {
+                Some(ApplyPatchFileChange::Add { .. }) => (Op::Create, &[]),
+                Some(ApplyPatchFileChange::Delete { .. }) => (Op::Delete, &[]),
+                Some(ApplyPatchFileChange::Update { move_path: Some(_), .. }) => (Op::Delete, &[Op::Move, Op::Update]),
+                None if destinations.contains(path) => {
+                    let write = if req.action.destination_preimage(path).is_some() { Op::Update } else { Op::Create };
+                    (write, &[Op::Move])
+                }
+                _ => (Op::Update, &[]),
+            };
+            AssignmentEndpointCheck { path: path.clone(), operation, verified: Some(verified.clone()), additional }
+        }).collect::<Vec<_>>();
         let permit = Arc::clone(&req.workspace_lease);
         let attempt_id = authorization.current_attempt.attempt_id;
         let result = tokio::task::spawn_blocking(move || {
@@ -154,7 +159,6 @@ impl ApplyPatchRuntime {
         authorization: &AgentTaskAuthorization,
         endpoints: Vec<AssignmentEndpointCheck>,
     ) -> Result<std::collections::HashMap<PathUri, String>, AssignmentEndpointError> {
-        use SourceWriteOperation as Op;
 
         let assignment = &authorization.assignment;
         let amendment = authorization.current_attempt.amendment.as_ref();
@@ -180,23 +184,23 @@ impl ApplyPatchRuntime {
         };
 
         let mut admitted = std::collections::HashMap::new();
-        for AssignmentEndpointCheck { path, operation, move_path } in endpoints {
+        let canonical_root = std::fs::canonicalize(root)
+            .map_err(|error| AssignmentEndpointError::Rejected(error.to_string()))?;
+        for AssignmentEndpointCheck { path, operation, verified, additional } in endpoints {
             let absolute = path.to_abs_path()
                 .map_err(|error| AssignmentEndpointError::Rejected(error.to_string()))?;
             let relative = normalize(&absolute)?;
-            authorize(&relative, operation)?;
-            if let Some(target) = move_path {
-                let absolute = target.to_abs_path()
+            if let Some(expected) = verified {
+                let live = PathUri::from_host_native_path(canonical_root.join(&relative))
                     .map_err(|error| AssignmentEndpointError::Rejected(error.to_string()))?;
-                let destination = normalize(&absolute)?;
-                let destination_operation = if absolute.exists() { Op::Update } else { Op::Create };
-                for (path, operation) in [(&relative, Op::Move), (&relative, Op::Delete),
-                    (&destination, Op::Move), (&destination, destination_operation)]
-                {
-                    authorize(path, operation)?;
+                if live != expected {
+                    return Err(AssignmentEndpointError::Refused {
+                        endpoint: relative, reason: "patch endpoint changed since verification".into(),
+                    });
                 }
-                admitted.insert(target, destination);
             }
+            authorize(&relative, operation)?;
+            for &extra in additional { authorize(&relative, extra)?; }
             admitted.insert(path, relative);
         }
         Ok(admitted)

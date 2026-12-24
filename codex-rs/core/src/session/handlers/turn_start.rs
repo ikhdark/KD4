@@ -11,7 +11,7 @@ pub async fn update_thread_settings(
     sub_id: String,
     thread_settings: ThreadSettingsOverrides,
 ) {
-    let updates = thread_settings_update(thread_settings);
+    let updates = SessionSettingsUpdate::from(thread_settings);
     match sess.update_settings_durable(&updates).await {
         Ok(msg) => {
             sess.select_reasoning_effort_for_unsampled_turn().await;
@@ -40,41 +40,6 @@ pub async fn update_thread_settings(
             )
             .await;
         }
-    }
-}
-
-fn thread_settings_update(
-    thread_settings: ThreadSettingsOverrides,
-) -> SessionSettingsUpdate {
-    let ThreadSettingsOverrides {
-        open_remote_project: _,
-        cwd,
-        workspace_roots,
-        profile_workspace_roots,
-        approval_policy,
-        permission_profile,
-        active_permission_profile,
-        windows_sandbox_level,
-        model,
-        effort,
-        summary,
-        service_tier,
-        personality,
-    } = thread_settings;
-    SessionSettingsUpdate {
-        cwd,
-        workspace_roots,
-        profile_workspace_roots,
-        approval_policy,
-        permission_profile,
-        active_permission_profile,
-        windows_sandbox_level,
-        model,
-        reasoning_effort: effort,
-        reasoning_summary: summary,
-        service_tier,
-        personality,
-        ..Default::default()
     }
 }
 
@@ -157,6 +122,16 @@ pub(in crate::session) async fn user_input_or_turn_inner(
         return;
     }
 
+    if items.is_empty() && client_user_message_id.is_some()
+        && let Some((permit, admission)) = start_only_admission.take()
+    {
+        drop(permit);
+        let _ = admission.send(Err(CodexErr::InvalidRequest(
+            "turn/start input must not be empty with clientUserMessageId".into(),
+        )));
+        return;
+    }
+
     let final_output_json_schema = match final_output_json_schema
         .map(crate::session::turn_context::PreparedOutputSchema::prepare)
         .transpose()
@@ -197,11 +172,7 @@ pub(in crate::session) async fn user_input_or_turn_inner(
         }
     }
     let emit_thread_settings_applied = thread_settings != ThreadSettingsOverrides::default();
-    let updates = if emit_thread_settings_applied {
-        thread_settings_update(thread_settings)
-    } else {
-        SessionSettingsUpdate::default()
-    };
+    let updates = SessionSettingsUpdate::from(thread_settings);
     let mut session_configuration = match sess.apply_turn_settings(&sub_id, &updates).await {
         Ok(session_configuration) => session_configuration,
         Err(err) => {

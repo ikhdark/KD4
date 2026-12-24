@@ -9,7 +9,8 @@ For a single command-log search, combine initial.results[0].value.hydrated_range
 
 pub(super) fn retained_output() -> serde_json::Value {
     serde_json::json!({
-        "helpers": ["select_output", "recover_output", "save_selected_text"],
+        "helpers": ["select_output", "recover_output", "recovery_directory", "save_selected_text"],
+        "recovery_directory": "await recovery_directory(notice) selects nested_result_directory v1 from that cell artifact with select_output limits. Also accepts an intact directory object or its JSON text. Returns historical rows in original order; compact read_rows expand, object rows retain their fields; owner-relative artifact routes inherit the selected directory’s source_thread_id. For retained outcomes use select_output(outcome.recovery.arguments, {expected_sha256:outcome.canonical_sha256,expected_bytes:outcome.canonical_bytes}); pending or incomplete custody is not completion. Never replay producers.",
         "native": {"read_tool_output": ["arguments", "structured", "selection_receipt"]},
         "save_selected_text": "await save_selected_text(selection, path, index) (default index 0) saves one complete UTF-8 lines or bytes result (up to 1 MiB) from an unmodified native read_tool_output receipt with a complete retained artifact. Creates a new file and verifies exact bytes with revision-guarded raw readback. Returns {patch,source,readback} without rereading the artifact. On failure keep error.evidence; never replay an uncertain or committed write.",
         "boundary": "Use the original retained artifact and intended selectors, not a producer replay. Recover exact resumable pages only; preserve source identity and failures."

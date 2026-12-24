@@ -37,7 +37,6 @@ use crate::request_processors::ThreadQueueRequestProcessor;
 use crate::request_processors::ThreadRequestProcessor;
 use crate::request_processors::TurnRequestProcessor;
 use crate::request_serialization::RequestSerializationQueues;
-use crate::thread_state::ConnectionCapabilities;
 use crate::thread_state::DirectTurnStartCancellation;
 use crate::thread_state::DirectTurnStartRegistration;
 use crate::thread_state::ThreadStateManager;
@@ -197,15 +196,7 @@ impl MessageProcessor {
     ) {
         self.thread_processor
             .thread_state_manager
-            .connection_initialized(
-                connection_id,
-                ConnectionCapabilities {
-                    request_attestation: session.request_attestation(),
-                    experimental_api: session.experimental_api_enabled(),
-                },
-                &session.rpc_gate,
-                || {},
-            )
+            .connection_initialized(connection_id, session, || {})
             .await;
     }
 
@@ -315,6 +306,21 @@ impl MessageProcessor {
         let thread_list_state_permit = Arc::new(crate::request_processors::ThreadListState::default());
         let workspace_settings_cache =
             Arc::new(workspace_settings::WorkspaceSettingsCache::default());
+        thread_manager.plugins_manager().set_workspace_policy({
+            let config = Arc::clone(&config);
+            let auth_manager = Arc::clone(&auth_manager);
+            let cache = Arc::clone(&workspace_settings_cache);
+            move || {
+                let config = Arc::clone(&config);
+                let auth = auth_manager.auth_cached();
+                let cache = Arc::clone(&cache);
+                async move {
+                    workspace_settings::codex_plugins_enabled_for_workspace_or_default(
+                        &config, auth.as_ref(), Some(&cache),
+                    ).await
+                }
+            }
+        });
         let account_processor = AccountRequestProcessor::new(
             auth_manager.clone(),
             Arc::clone(&thread_manager),

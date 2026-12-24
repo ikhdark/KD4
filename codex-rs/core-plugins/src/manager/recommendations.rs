@@ -338,6 +338,9 @@ impl PluginsManager {
         self: &Arc<Self>,
         input: RecommendedPluginCandidatesInput<'_>,
     ) -> Option<Vec<DiscoverablePluginInfo>> {
+        if !self.workspace_plugins_enabled().await {
+            return Some(Vec::new());
+        }
         let RecommendedPluginsMode::Endpoint { plugins } = self
             .recommended_plugins_mode_for_config(input.plugins_config, input.auth)
             .await
@@ -363,6 +366,9 @@ impl PluginsManager {
         self: &Arc<Self>,
         input: RecommendedPluginCandidatesInput<'_>,
     ) -> Option<Vec<DiscoverablePluginInfo>> {
+        if !self.workspace_allowed.load(Ordering::Acquire) {
+            return Some(Vec::new());
+        }
         if !input.auth.is_some() {
             return None;
         }
@@ -423,6 +429,7 @@ impl PluginsManager {
                 !installed_plugin_ids.contains(plugin.config_id.as_str())
                     && !installed_remote_plugin_ids.contains(plugin.remote_plugin_id.as_str())
                     && !disabled_plugin_ids.contains(plugin.config_id.as_str())
+                    && !disabled_plugin_ids.contains(plugin.remote_plugin_id.as_str())
             })
             .map(|plugin| {
                 DiscoverablePluginInfo {

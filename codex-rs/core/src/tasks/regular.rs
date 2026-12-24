@@ -155,7 +155,7 @@ impl SessionTask for RegularTask {
                         };
                         if published {
                             crate::stream_events_utils::publish_deferred_final_output(
-                                &sess, &ctx, &message.item_id,
+                                &sess, &ctx, message,
                             ).await;
                         }
                         drop(guard);
@@ -207,8 +207,10 @@ impl SessionTask for RegularTask {
                     // A native final is a local suffix, not part of the provider's
                     // completed response. The next request must still prove the exact
                     // preceding provider prefix before sending that suffix as a delta.
+                    // An authorized NoProse success carries the final client
+                    // session but deliberately has no publishable message.
                     if published
-                        && has_canonical_final
+                        && (has_canonical_final || (compact_final && turn_result.surfaced_result.is_none()))
                         && let Some(client_session) = final_response_client_session.as_mut()
                         && !cancellation_token.is_cancelled()
                         && ctx.terminal_error.lock().await.is_none()
@@ -224,6 +226,12 @@ impl SessionTask for RegularTask {
                         } else {
                             client_session.mark_accepted_websocket_ancestry();
                         }
+                    } else if compact_final && !cancellation_token.is_cancelled() {
+                        sess.send_event(&ctx, codex_protocol::protocol::EventMsg::Warning(
+                            codex_protocol::protocol::WarningEvent {
+                                message: "Manual compaction was not performed: this turn ended without an eligible checkpoint boundary.".into(),
+                            },
+                        )).await;
                     }
                     return Ok(turn_result);
                 }

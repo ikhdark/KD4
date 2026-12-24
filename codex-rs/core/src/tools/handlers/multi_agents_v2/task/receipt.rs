@@ -83,9 +83,7 @@ pub(super) async fn handle_submit_agent_receipt(
     };
     // Same order as patch publication: workspace lease, then SQLite writer.
     // Cancellation/timeout withdraws this wait only; no other writer is interrupted.
-    let _handoff_lease = if !task.assignment.write_scope.is_empty()
-        || (draft.status == AgentStatusClaim::Completed && task.assignment.has_review_candidate())
-    {
+    let _handoff_lease = if !task.assignment.write_scope.is_empty() {
         let primary = crate::tools::handlers::wait_for_observed_tool_environment(
             &step_context.environments, &cancellation_token,
         ).await?.ok_or_else(|| FunctionCallError::RequiredOperationBlocked("receipt: local source environment unavailable".into()))?;
@@ -242,9 +240,8 @@ impl SubmitAgentReceiptArgs {
                         CriterionEvidenceKind::ValidationExecution,
                     _ => continue,
                 };
-                let Some(requirement) = policy.required_evidence.as_deref() else { continue; };
                 let matching = || task.validation_calls.iter().filter(|call| {
-                    call.attempt_id == attempt.attempt_id && call.command_summary == requirement
+                    call.attempt_id == attempt.attempt_id && policy.matches_summary(&call.command_summary)
                 });
                 let mut selected = matching()
                     .filter(|call| call.verified_evidence_kind() == Some(kind)

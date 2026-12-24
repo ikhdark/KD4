@@ -131,20 +131,6 @@ pub fn code_mode_tool_search_output_schema() -> serde_json::Value {
     })
 }
 
-/// Convert a supported nested tool spec into the code-mode runtime shape,
-/// including the code-mode-specific description sample. Namespaces must contain
-/// exactly one callable; use `collect_code_mode_tool_definitions` for catalogs.
-pub fn tool_spec_to_code_mode_tool_definition(spec: &ToolSpec) -> Option<CodeModeToolDefinition> {
-    single_code_mode_tool_definition(spec)
-        .map(codex_code_mode_protocol::augment_tool_definition)
-}
-
-pub fn collect_code_mode_tool_definitions<'a>(
-    specs: impl IntoIterator<Item = &'a ToolSpec>,
-) -> Vec<CodeModeToolDefinition> {
-    collect_code_mode_tool_definitions_with_input_schemas(specs, &std::collections::HashMap::new())
-}
-
 pub fn collect_code_mode_tool_definitions_with_input_schemas<'a>(
     specs: impl IntoIterator<Item = &'a ToolSpec>,
     canonical_input_schemas: &std::collections::HashMap<ToolName, serde_json::Value>,
@@ -166,10 +152,6 @@ pub fn collect_code_mode_tool_definitions_with_input_schemas<'a>(
 }
 
 pub fn code_mode_tool_definition_for_spec(spec: &ToolSpec) -> Option<CodeModeToolDefinition> {
-    single_code_mode_tool_definition(spec)
-}
-
-fn single_code_mode_tool_definition(spec: &ToolSpec) -> Option<CodeModeToolDefinition> {
     if matches!(spec, ToolSpec::Namespace(namespace) if namespace.tools.len() != 1) {
         return None;
     }

@@ -174,6 +174,13 @@ impl LiveThread {
                 ),
             });
         }
+        // A first-turn snapshot already incorporates overrides. Otherwise
+        // record the resolved creation policy before anything can publish a header.
+        if metadata_sync.creation_settings.is_some()
+            && !items.iter().any(|item| matches!(item, RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(_))))
+        {
+            self.queue_creation_settings(&mut metadata_sync).await?;
+        }
         let observation_was_uncertain = metadata_sync.history_observation_uncertain;
         if metadata_sync.append_ordering_uncertain {
             // Settle any previously admitted write before submitting a successor,
@@ -219,6 +226,21 @@ impl LiveThread {
         // A failed projection recovery must not prevent a distinct canonical
         // append. The store still owns stream ordering; do not replay the
         // uncertain batch or acknowledge metadata derived from a partial prefix.
+        // Startup can recover accepted input and close unfinished turns. A
+        // failed or cancelled append may still have reached the writer.
+        if !metadata_sync.history_changed_since_open {
+            metadata_sync.history_changed_since_open = items.iter().any(|item| matches!(
+                item,
+                RolloutItem::ResponseItem(_)
+                    | RolloutItem::EventMsg(
+                        EventMsg::ItemStarted(_) | EventMsg::ItemCompleted(_)
+                            | EventMsg::TurnStarted(_) | EventMsg::TurnAborted(_)
+                            | EventMsg::TurnComplete(_) | EventMsg::ImportedTurnClosed(_)
+                            | EventMsg::ThreadRolledBack(_) | EventMsg::Error(_)
+                            | EventMsg::TokenCount(_)
+                    )
+            ));
+        }
         metadata_sync.history_observation_uncertain = true;
         metadata_sync.append_ordering_uncertain = true;
         match barrier {

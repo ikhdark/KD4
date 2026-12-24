@@ -18,7 +18,7 @@ use codex_extension_api::ToolExecutor;
 use codex_extension_api::ToolName;
 use codex_extension_api::ToolOutput;
 use codex_extension_api::ToolSpec;
-use codex_extension_api::parse_tool_input_schema_without_compaction;
+use codex_extension_api::parse_tool_input_schema;
 use codex_extension_items::ExtensionItem;
 use codex_extension_items::web_search::WebSearchAction;
 use codex_extension_items::web_search::WebSearchItem;
@@ -101,7 +101,7 @@ const WEB_EVENT_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn web_search_spec() -> &'static ToolSpec {
     static SPEC: LazyLock<ToolSpec> = LazyLock::new(|| {
-        let parameters = match parse_tool_input_schema_without_compaction(&commands_schema()) {
+        let parameters = match parse_tool_input_schema(&commands_schema()) {
             Ok(parameters) => parameters,
             Err(err) => panic!("search command schema should parse: {err}"),
         };

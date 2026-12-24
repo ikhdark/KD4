@@ -56,12 +56,6 @@ pub trait ContextualUserFragment {
         (body.len() <= max_bytes).then_some(body)
     }
 
-    /// Whether aggregate budgeting may truncate the rendered body as plain text.
-    /// Structured bodies and escaped payloads must opt out to remain intact.
-    fn can_truncate_body(&self) -> bool {
-        true
-    }
-
     fn type_markers() -> (&'static str, &'static str)
     where
         Self: Sized;

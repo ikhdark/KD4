@@ -518,47 +518,6 @@ impl PromptProvenanceSidecar {
         attributed
     }
 
-    /// Assigns one already-rendered response item to a category without
-    /// matching equal text in any other item. The assembled sequence must be
-    /// an unchanged suffix of `items`, optionally preceded by transport context.
-    pub fn with_response_item_category(
-        &self,
-        items: &[ResponseItem],
-        index: usize,
-        category: PromptContextCategory,
-    ) -> Self {
-        let Some(item @ ResponseItem::Message { content, .. }) = items.get(index) else {
-            return self.clone();
-        };
-        let offset = items.len().saturating_sub(self.aligned_items.len);
-        let mut aligned_items = vec![PromptItemProvenance::default(); offset];
-        aligned_items.extend(self.aligned_items.iter().cloned());
-        let Some(aligned) = aligned_items.get_mut(index) else {
-            return self.clone();
-        };
-        aligned.categories = vec![Some(category); content.len()].into();
-        aligned.exact_categories = None;
-        let mut contributions_by_item = Arc::clone(&self.contributions_by_item);
-        let mut exact_contributions = self.exact_contributions.clone();
-        if let Some(fingerprint) = response_item_fingerprint(item) {
-            Arc::make_mut(&mut contributions_by_item)
-                .insert(fingerprint, Arc::clone(&aligned.categories));
-            if let Some(exact) = &mut exact_contributions
-                && exact.contains_key(&fingerprint)
-            {
-                Arc::make_mut(exact).remove(&fingerprint);
-            }
-        }
-        Self {
-            contributions_by_item,
-            exact_contributions,
-            aligned_items: aligned_items.into(),
-            current_turn_id: self.current_turn_id.clone(),
-            current_input_fingerprint: self.current_input_fingerprint,
-            tool_result_token_source: self.tool_result_token_source.clone(),
-        }
-    }
-
     // Missing alignment must stay distinct from an aligned default entry:
     // logical measurement can use fingerprints only for the former.
     fn aligned_items_with_offset(

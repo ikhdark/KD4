@@ -5,6 +5,51 @@ use codex_utils_output_truncation::approx_token_count;
 use codex_utils_output_truncation::truncate_text_to_token_ceiling;
 
 use super::CompactedUserMessage;
+use crate::agent::control::completion::AgentAttemptResult;
+use crate::agent::control::completion::COMPLETE_ATTEMPT;
+use crate::agent::control::completion::PARTIAL_ATTEMPT;
+
+/// Never feed an automatic handoff through line outlining: that can leave
+/// the exact-snapshot header above an incomplete seal. Keep recovery atomic.
+/// If even the locator cannot fit, history's omission receipt owns recovery.
+fn bounded_agent_text(text: &str, remaining: usize) -> String {
+    let Some((header, body)) = text.split_once("\nFull result recovery: ")
+        .filter(|(header, _)| header.starts_with("Message Type: FINAL_ANSWER\n"))
+    else {
+        return truncate_text_to_token_ceiling(text, remaining);
+    };
+    let Some((locator, report)) = body.split_once('\n') else {
+        return String::new();
+    };
+    let mut partial = format!(
+        "{header}\nFull result recovery: {locator}\nPartial handoff; recover the complete report and diagnostics before integration."
+    );
+    if header.contains("\nReceipt: agent_task(") {
+        partial.push('\n');
+        partial.push_str(PARTIAL_ATTEMPT);
+        // Independent terminal warnings can precede the seal. Do not
+        // interpret any authored payload as a host snapshot.
+        let mut lines = report.lines().take_while(|line| !line.starts_with("Host handoff checkpoint:"));
+        let label = lines.find(|line| matches!(*line, COMPLETE_ATTEMPT | PARTIAL_ATTEMPT));
+        let verdict = match (label, lines.next()) {
+            (Some(COMPLETE_ATTEMPT), Some(line)) => serde_json::from_str::<AgentAttemptResult>(line)
+                .ok().and_then(|snapshot| snapshot.verdict()),
+            (Some(PARTIAL_ATTEMPT), Some(line)) => serde_json::from_str(line).ok(),
+            _ => None,
+        };
+        if let Some(verdict) = verdict {
+            let projected = format!("{partial}\n{verdict}");
+            if approx_token_count(&projected) <= remaining {
+                return projected;
+            }
+        }
+    }
+    if approx_token_count(&partial) <= remaining {
+        partial
+    } else {
+        String::new()
+    }
+}
 
 pub(super) fn append_bounded_agent_messages(
     indexed_items: &mut Vec<(usize, ResponseItem)>,
@@ -34,7 +79,7 @@ pub(super) fn append_bounded_agent_messages(
                         remaining = remaining.saturating_sub(tokens);
                         text.clone()
                     } else {
-                        let text = truncate_text_to_token_ceiling(text, remaining);
+                        let text = bounded_agent_text(text, remaining);
                         remaining = 0;
                         text
                     };

@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use super::Config;
 use super::Constrained;
 use super::ConstraintError;
 use super::ConstraintResult;
@@ -48,23 +47,6 @@ pub struct Permissions {
 }
 
 impl Permissions {
-    /// Build permissions from the constrained values required for a minimal
-    /// in-process configuration.
-    pub fn from_approval_and_profile(
-        approval_policy: Constrained<AskForApproval>,
-        permission_profile: Constrained<PermissionProfile>,
-    ) -> ConstraintResult<Self> {
-        Ok(Self {
-            approval_policy,
-            permission_profile_state: PermissionProfileState::from_constrained_legacy(
-                permission_profile,
-            )?,
-            workspace_roots: Vec::new(),
-            allow_login_shell: true,
-            shell_environment_policy: ShellEnvironmentPolicy::default(),
-        })
-    }
-
     pub fn permission_profile_state(&self) -> &PermissionProfileState {
         &self.permission_profile_state
     }
@@ -89,33 +71,10 @@ impl Permissions {
             .set_permission_profile_snapshot(snapshot)
     }
 
-    /// Replace the current permission constraints with a trusted session
-    /// snapshot. This is only for clients that must mirror core session state
-    /// after their local config constraints reject the snapshot.
-    pub fn replace_permission_profile_from_session_snapshot(
-        &mut self,
-        snapshot: PermissionProfileSnapshot,
-    ) -> ConstraintResult<()> {
-        let permission_profile = Constrained::allow_only(snapshot.permission_profile().clone());
-        self.permission_profile_state = PermissionProfileState::from_constrained_resolved(
-            permission_profile,
-            snapshot.into_resolved_permission_profile(),
-        )?;
-        Ok(())
-    }
-
     /// Borrow the canonical profile before runtime workspace-root
     /// materialization has been applied.
     pub fn permission_profile(&self) -> &PermissionProfile {
         self.permission_profile_state.permission_profile()
-    }
-
-    pub fn can_set_permission_profile(
-        &self,
-        permission_profile: &PermissionProfile,
-    ) -> ConstraintResult<()> {
-        self.permission_profile_state
-            .can_set_legacy_permission_profile(permission_profile)
     }
 
     pub fn set_workspace_roots(&mut self, workspace_roots: Vec<AbsolutePathBuf>) {
@@ -123,12 +82,6 @@ impl Permissions {
     }
 
     pub fn workspace_roots(&self) -> &[AbsolutePathBuf] {
-        &self.workspace_roots
-    }
-
-    /// Workspace roots that came from user-visible configuration or runtime
-    /// selection. Internal Codex-only writable roots are intentionally excluded.
-    pub fn user_visible_workspace_roots(&self) -> &[AbsolutePathBuf] {
         &self.workspace_roots
     }
 
@@ -173,41 +126,6 @@ impl Permissions {
     pub fn legacy_sandbox_policy(&self, cwd: &Path) -> SandboxPolicy {
         let permission_profile = self.materialized_permission_profile();
         compatibility_sandbox_policy_for_permission_profile(&permission_profile, cwd)
-    }
-
-    /// Set permissions from the canonical profile.
-    pub fn set_permission_profile(
-        &mut self,
-        permission_profile: PermissionProfile,
-    ) -> ConstraintResult<()> {
-        self.permission_profile_state
-            .set_legacy_permission_profile(permission_profile)
-    }
-}
-
-// A profile override only inherits the selected profile's proxy/allowlist config
-// when Codex is still responsible for the network policy. `Disabled` means no
-// outer sandbox, so starting the managed proxy would narrow the override.
-
-impl Config {
-    pub fn managed_network_requirements_enabled(&self) -> bool {
-        !matches!(
-            self.permissions.permission_profile(),
-            PermissionProfile::Disabled
-        ) && self
-            .config_layer_stack
-            .requirements_toml()
-            .network
-            .is_some()
-    }
-
-    /// Returns whether effective requirements allow selecting a concrete profile.
-    pub fn is_permission_profile_allowed(
-        &self,
-        profile_id: &str,
-        permission_profile: &PermissionProfile,
-    ) -> bool {
-        permission_profile_is_available(&self.config_layer_stack, profile_id, permission_profile)
     }
 }
 

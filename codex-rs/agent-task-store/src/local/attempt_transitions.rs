@@ -138,14 +138,7 @@ impl LocalAgentTaskStore {
                 updated_at: gate_now,
                 sealed_at: None,
             };
-            sqlx::query("INSERT INTO gates (assignment_id, kind, status, body_json, updated_at, sealed_at) VALUES (?, ?, ?, ?, ?, NULL) ON CONFLICT(assignment_id, kind) DO UPDATE SET status = excluded.status, body_json = excluded.body_json, updated_at = excluded.updated_at, sealed_at = NULL")
-                .bind(assignment_id.to_string())
-                .bind(encode(&kind)?)
-                .bind(encode(&GateStatus::Pending)?)
-                .bind(encode(&correction_gate)?)
-                .bind(encode(&gate_now)?)
-                .execute(&mut *transaction)
-                .await?;
+            gates::upsert_gate_tx(&mut transaction, next.attempt_id, &correction_gate).await?;
         }
         append_observation_tx(
             &mut transaction,
@@ -190,53 +183,10 @@ impl LocalAgentTaskStore {
         if attempt.state.is_terminal() || attempt.sealed_at.is_some() {
             return Err(StoreError::AttemptSealed(attempt.attempt_id));
         }
-        let criterion_results = effective_criteria(&assignment, attempt.amendment.as_ref())
-            .iter()
-            .map(|criterion| crate::CriterionResult {
-                evidence_ref: None,
-                criterion_id: criterion.id.clone(),
-                status: CriterionStatus::NotRun,
-                evidence: None,
-            })
-            .collect();
-        let receipt = AgentReceipt {
-            assignment_id,
-            attempt_id: attempt.attempt_id,
-            status: AgentStatusClaim::Abandoned,
-            preserved_amendment_contract: None,
-            summary: reason,
-            criterion_results,
-            declared_changes: Vec::new(),
-            validation_call_ids: Vec::new(),
-            blockers: Vec::new(),
-            risks: Vec::new(),
-            next_action: None,
-            evidence_epoch: 0,
-            dispatch_manifest_sha256: None,
-            handoff_source_manifest: None,
-            review_checkpoint: None,
-            sealed_at: Utc::now(),
-        };
-        sqlx::query("INSERT INTO receipts (attempt_id, assignment_id, status, body_json, sealed_at) VALUES (?, ?, ?, ?, ?)")
-            .bind(attempt.attempt_id.to_string())
-            .bind(assignment_id.to_string())
-            .bind(encode(&receipt.status)?)
-            .bind(encode(&receipt)?)
-            .bind(encode(&receipt.sealed_at)?)
-            .execute(&mut *transaction)
-            .await?;
-        let updated = sqlx::query(
-            "UPDATE attempts SET state = ?, sealed_at = ? WHERE attempt_id = ? AND state = ?",
-        )
-        .bind(encode(&AttemptState::Abandoned)?)
-        .bind(encode(&receipt.sealed_at)?)
-        .bind(attempt.attempt_id.to_string())
-        .bind(encode(&AttemptState::Active)?)
-        .execute(&mut *transaction)
-        .await?;
-        if updated.rows_affected() != 1 {
-            return Err(StoreError::AttemptSealed(attempt.attempt_id));
-        }
+        let receipt = receipts::abandoned_receipt(
+            &assignment, &attempt, reason, Vec::new(), Utc::now(),
+        );
+        receipts::seal_active_receipt_tx(&mut transaction, &receipt, AttemptState::Abandoned).await?;
         finish_task_actor(&mut transaction, assignment_id).await?;
         append_observation_tx(
             &mut transaction,

@@ -837,13 +837,9 @@ pub(crate) fn populate_thread_turns_from_history(
 pub(super) fn populate_thread_turns_from_history_with_token_usage(
     thread: &mut Thread,
     items: &[RolloutItem],
-    active_turn: Option<&Turn>,
 ) -> Option<TokenUsageReplaySnapshot> {
-    let (mut turns, token_usage_replay) =
+    let (turns, token_usage_replay) =
         super::token_usage_replay::build_turns_with_token_usage_replay(items);
-    if let Some(active_turn) = active_turn {
-        merge_turn_history_with_active_turn(&mut turns, active_turn.clone());
-    }
     let token_usage_snapshot = token_usage_replay.into_snapshot(&turns);
     thread.turns = turns;
     token_usage_snapshot

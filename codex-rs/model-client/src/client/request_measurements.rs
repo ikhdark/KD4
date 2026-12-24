@@ -7,7 +7,7 @@ mod tool_schemas;
 
 pub(super) use logical_input::LogicalInputMeasurementCache;
 pub(super) use post_dispatch::{
-    PostDispatchRequestMeasurements, SelectedInputRepresentation,
+    PostDispatchRequestMeasurements,
     measure_responses_request_after_dispatch,
 };
 pub(super) use tool_schemas::{SelectedOutputTools, selected_tool_schema_breakdown};
@@ -28,6 +28,7 @@ use codex_protocol::timing::prompt_token_residual;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use crate::client_common::SelectedInputRepresentation;
 use encoding::{EncodedRequestFields, serialized_digest};
 
 /// Independent component serialization adds small JSON wrappers that are represented as envelope

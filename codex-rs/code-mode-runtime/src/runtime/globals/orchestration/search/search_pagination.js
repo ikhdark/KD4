@@ -1,5 +1,5 @@
 const __codex_search_inventory_limit = 128;
-const FreshnessStatus = Object.freeze({Unknown: "unknown", Changed: "changed", Matches: "matches"});
+const {FreshnessStatus, FreshnessReason} = statuses;
 // Intended scope comes from the existing launch/path owner, never match paths.
 // Missing old-host provenance remains unknown, including on empty searches.
 const __codex_search_scope = (options, result) => {
@@ -177,7 +177,7 @@ const __codex_paginate_search = (search) => {
         if (result?.input_index !== index || result.path !== checks[index].path ||
             result.environment_id !== environment || result.source_sha256 !== source.sha256)
           throw new Error("search source freshness identity unavailable");
-        if (result.status === FreshnessStatus.Unknown && result.reason === "representation_unavailable") {
+        if (result.status === FreshnessStatus.Unknown && result.reason === FreshnessReason.RepresentationUnavailable) {
           // Hashes here came from checksum_file, not a rendered snapshot.
           // This hash-only batch reports representation uncertainty only after
           // a raw mismatch. Do not let a later read erase that observation.

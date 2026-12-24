@@ -226,6 +226,20 @@ impl InputQueue {
         .await
     }
 
+    pub(crate) async fn pending_passive_mail(&self) -> Vec<codex_protocol::protocol::InterAgentCommunication> {
+        self.observe_recovery_and_mailbox(
+            |_| None,
+            |recovered, mailbox| {
+                recovered.iter().filter_map(|item| match item {
+                    TurnInput::InterAgentCommunication(mail) => Some(mail),
+                    _ => None,
+                }).chain(mailbox.pending_mails.iter().map(|(mail, _)| mail))
+                    .filter(|mail| !mail.trigger_turn && mail.progress.is_none() && !mail.is_recorded())
+                    .map(|mail| mail.communication.clone()).collect()
+            },
+        ).await
+    }
+
     pub(crate) async fn has_trigger_turn_mailbox_items(&self) -> bool {
         self.observe_recovery_and_mailbox(
             |recovered| {

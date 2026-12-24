@@ -131,20 +131,6 @@ pub(super) async fn remove_current_recorder(
     drop(removed);
 }
 
-pub(super) async fn create_thread(
-    store: &LocalThreadStore,
-    params: CreateThreadParams,
-) -> ThreadStoreResult<StartedRecorder> {
-    let thread_id = params.thread_id;
-    store.ensure_live_recorder_absent(thread_id).await?;
-    let recorder = create_thread::create_thread(store, params).await?;
-    reject_pending_git_on_create(store, thread_id).await?;
-    Ok(StartedRecorder {
-        recorder,
-        history: None,
-    })
-}
-
 pub(super) async fn create_thread_with_repository_context(
     store: &LocalThreadStore,
     params: CreateThreadParams,
@@ -273,7 +259,7 @@ async fn resume_thread_owned(
         &config,
         rollout_path,
         params.thread_id,
-        Some(lease),
+        lease,
     )
     .instrument(debug_span!("resume_writer.open_and_load"))
     .await

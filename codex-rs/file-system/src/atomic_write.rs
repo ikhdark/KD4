@@ -196,7 +196,7 @@ pub fn write_atomically_with(
     write_path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
-    stage_and_replace(write_path, true, true, false, write)
+    stage_and_replace(write_path, true, true, write)
 }
 
 /// Durable replacement retaining the destination's permissions and Windows DACL.
@@ -214,7 +214,7 @@ pub fn write_bytes_atomically_preserving_permissions(
 /// The caller resolves symlinks first. Replacement changes only the addressed
 /// directory entry: other hardlinks deliberately retain the original bytes.
 pub fn write_bytes_atomically_without_sync(write_path: &Path, contents: &[u8]) -> io::Result<()> {
-    write_bytes_atomically_impl(write_path, contents, false)
+    stage_and_replace(write_path, false, false, |temporary| temporary.write_all(contents))
 }
 
 /// Replace the addressed directory entry after syncing its staged contents.
@@ -224,19 +224,7 @@ pub fn write_bytes_atomically_without_sync(write_path: &Path, contents: &[u8]) -
 /// returned error is before publication. Intended for credential stores whose
 /// error handling must not mistake installed credentials for a failed write.
 pub fn write_bytes_atomically_with_file_sync(write_path: &Path, contents: &[u8]) -> io::Result<()> {
-    stage_and_replace(write_path, true, false, false, |temporary| temporary.write_all(contents))
-}
-
-/// Replace credential bytes with write-through publication on Windows and a
-/// directory sync on Unix, retaining the addressed entry's access permissions.
-/// Use `atomic_write_error_was_published` to detect an uncertain publication:
-/// such an error is not permission to switch to a different credential store.
-pub fn write_credential_bytes_durably(write_path: &Path, contents: &[u8]) -> io::Result<()> {
-    stage_and_replace(write_path, true, false, true, |temporary| temporary.write_all(contents))
-}
-
-fn write_bytes_atomically_impl(write_path: &Path, contents: &[u8], sync: bool) -> io::Result<()> {
-    stage_and_replace(write_path, sync, sync, false, |temporary| temporary.write_all(contents))
+    stage_and_replace(write_path, true, false, |temporary| temporary.write_all(contents))
 }
 
 /// Atomically replaces an existing file, preserving the security of its
@@ -249,7 +237,7 @@ pub fn replace_bytes_preserving_security(
     contents: &[u8],
 ) -> io::Result<()> {
     stage_and_replace_with_metadata(
-        write_path, true, true, false, Some(original),
+        write_path, true, true, Some(original),
         |temporary| temporary.write_all(contents),
     )
 }
@@ -258,17 +246,15 @@ fn stage_and_replace(
     write_path: &Path,
     sync: bool,
     sync_parent: bool,
-    write_through: bool,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
-    stage_and_replace_with_metadata(write_path, sync, sync_parent, write_through, None, write)
+    stage_and_replace_with_metadata(write_path, sync, sync_parent, None, write)
 }
 
 fn stage_and_replace_with_metadata(
     write_path: &Path,
     sync: bool,
     sync_parent: bool,
-    write_through: bool,
     original: Option<&File>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -314,49 +300,12 @@ fn stage_and_replace_with_metadata(
             },
         )
     };
-    if write_through {
-        if let Err(error) = rename_write_through(&path, write_path, parent) {
-            // A same-directory move takes away the staged name. If we cannot
-            // prove the source still exists, leave reconciliation to the caller.
-            return Err(if path.try_exists().unwrap_or(false) { error } else {
-                uncertain_publication(error)
-            });
-        }
-    } else {
-        // std's Windows rename supports replacing a file held by an open reader.
-        std::fs::rename(&path, write_path)?;
-    }
+    // std's Windows rename supports replacing a file held by an open reader.
+    std::fs::rename(&path, write_path)?;
     if sync_parent {
         sync_parent_directory(parent).map_err(uncertain_publication)?;
     }
     Ok(())
-}
-
-#[cfg(windows)]
-fn rename_write_through(source: &Path, destination: &Path, parent: &Path) -> io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING;
-    use windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-
-    let parent = std::fs::canonicalize(parent)?;
-    let wide_child = |path: &Path| -> io::Result<Vec<u16>> {
-        let name = path.file_name().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "credential path has no file name")
-        })?;
-        crate::persist_synced::windows_path_z(&parent.join(name))
-    };
-    let source = wide_child(source)?;
-    let destination = wide_child(destination)?;
-    // SAFETY: Both pointers address live NUL-terminated path buffers.
-    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn rename_write_through(source: &Path, destination: &Path, _parent: &Path) -> io::Result<()> {
-    std::fs::rename(source, destination)
 }
 
 #[cfg(not(windows))]

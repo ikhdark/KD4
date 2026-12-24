@@ -1,5 +1,11 @@
-//! Shared document loading for user configuration edits. Each editor holds its resolved
-//! write lock across the read, domain-specific changes and atomic publication.
+//! User configuration edits hold the resolved target lock from read through publication.
+
+use codex_file_system::acquire_resolved_atomic_write_lock;
+use codex_file_system::write_atomically;
+use std::path::Path;
+use toml_edit::DocumentMut;
+
+use crate::CONFIG_TOML_FILE;
 
 pub(super) mod marketplace;
 pub(super) mod mcp;
@@ -12,17 +18,36 @@ pub fn new_implicit_table() -> toml_edit::Table {
     table
 }
 
-pub(crate) fn read_or_create_config_document(
-    config_path: Option<&std::path::Path>,
-) -> std::io::Result<toml_edit::DocumentMut> {
+enum ConfigEdit<T> {
+    Unchanged(T),
+    Write(T),
+}
+
+fn edit_user_config<T>(
+    codex_home: &Path,
+    edit: impl FnOnce(&mut DocumentMut) -> std::io::Result<ConfigEdit<T>>,
+) -> std::io::Result<T> {
+    let config_path = codex_home.join(CONFIG_TOML_FILE);
+    let (write_paths, _lock) = acquire_resolved_atomic_write_lock(&config_path)?;
+    let mut doc = read_or_create_config_document(write_paths.read_path.as_deref())?;
+    let outcome = match edit(&mut doc)? {
+        ConfigEdit::Unchanged(outcome) => return Ok(outcome),
+        ConfigEdit::Write(outcome) => outcome,
+    };
+    let contents = doc.to_string();
+    write_atomically(&write_paths.write_path, &contents)?;
+    Ok(outcome)
+}
+
+fn read_or_create_config_document(config_path: Option<&Path>) -> std::io::Result<DocumentMut> {
     let Some(config_path) = config_path else {
-        return Ok(toml_edit::DocumentMut::new());
+        return Ok(DocumentMut::new());
     };
     match std::fs::read_to_string(config_path) {
         Ok(raw) => raw
-            .parse::<toml_edit::DocumentMut>()
+            .parse::<DocumentMut>()
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(toml_edit::DocumentMut::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(DocumentMut::new()),
         Err(err) => Err(err),
     }
 }

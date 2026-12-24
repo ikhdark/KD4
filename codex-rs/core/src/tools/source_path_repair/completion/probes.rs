@@ -63,8 +63,8 @@ pub(crate) async fn begin_probe(
     let observations = bounded(move || matches.into_iter().filter_map(|(key, _, index)| {
         let operation = composed_operation(&entries, index)?;
         let mut issues = Vec::new();
-        let revision = observe(&operation, true, &mut issues);
-        issues.is_empty().then_some((key, revision))
+        let (revision, gap) = observe(&operation, true, &mut issues);
+        (gap.is_none() && issues.is_empty()).then_some((key, revision))
     }).collect::<Vec<_>>()).await?;
     (!observations.is_empty()).then_some(Probe { version, expected, observations })
 }

@@ -517,19 +517,29 @@ impl Session {
         if let (InitialHistory::Resumed(resumed), Some(history)) =
             (&mut initial_history, resume_snapshot)
         {
-            // The first SessionMeta supplies identity/configuration before the
-            // parallel setup. A changed metadata owner requires a fresh open,
-            // not a mixture of old configuration and new history.
-            fn initial_metadata(items: &[RolloutItem]) -> serde_json::Result<Option<serde_json::Value>> {
-                items.iter().find_map(|item| match item {
-                    RolloutItem::SessionMeta(line) => Some(serde_json::to_value(&line.meta)),
-                    _ => None,
-                }).transpose()
-            }
-            anyhow::ensure!(
-                initial_metadata(&resumed.history)? == initial_metadata(&history)?,
-                "session metadata changed while opening the resumed history; retry resume"
-            );
+            // Settings, ancestry and response pages were derived before writer
+            // admission. Compare the actual open prefix, not just its first header.
+            let prepared = Arc::clone(&resumed.history);
+            let history = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                const CHANGED: &str = "history changed while opening the resumed thread; retry resume";
+                anyhow::ensure!(prepared.len() == history.len(), "{CHANGED}");
+                for (before, opened) in prepared.iter().zip(history.iter()) {
+                    // Loader-generated gap notices have a fresh ID on every read.
+                    // Their contents, including payload integrity, still have to match.
+                    if let (
+                        RolloutItem::ResponseItem(left @ ResponseItem::Message { content: a, .. }),
+                        RolloutItem::ResponseItem(right @ ResponseItem::Message { content: b, .. }),
+                    ) = (before, opened)
+                        && codex_rollout::is_rollout_reconstruction_notice(left)
+                        && codex_rollout::is_rollout_reconstruction_notice(right)
+                    {
+                        anyhow::ensure!(serde_json::to_value(a)? == serde_json::to_value(b)?, "{CHANGED}");
+                    } else {
+                        anyhow::ensure!(serde_json::to_value(before)? == serde_json::to_value(opened)?, "{CHANGED}");
+                    }
+                }
+                Ok(history)
+            }).await??;
             resumed.history = history;
         }
         let mut runtime_init = SessionRuntimeInitGuard::default();
@@ -908,6 +918,11 @@ impl Session {
             phases.mark("hooks_services");
             sess.install_retained_request_capture();
             runtime_init.0 = Some(Arc::clone(&sess));
+            if matches!(&initial_history, InitialHistory::New | InitialHistory::Cleared)
+                && let EventMsg::ThreadSettingsApplied(settings) = sess.thread_settings_applied_event().await
+            {
+                sess.live_thread().defer_creation_settings(settings).await;
+            }
             sess.schedule_startup_transport_preconnect().await;
             // Dispatch the SessionConfiguredEvent first and then report any errors.
             // If resuming, include converted initial messages in the payload so UIs can render them immediately.

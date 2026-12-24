@@ -12,6 +12,8 @@ pub struct InputReceipt {
     pub fingerprint: String,
     pub turn_id: String,
     pub payload: Option<String>,
+    /// Execution was revoked; retain only for canonical-to-UI repair.
+    pub repair_only: bool,
 }
 
 impl InputReceipt {
@@ -23,6 +25,7 @@ impl InputReceipt {
             fingerprint: row.get("fingerprint"),
             turn_id: row.get("turn_id"),
             payload: row.get("payload"),
+            repair_only: row.get::<bool, _>("consumed") && row.get::<&str, _>("kind") == "steer",
         }
     }
 }
@@ -94,7 +97,7 @@ impl StateRuntime {
     pub async fn input_receipt(
         &self, thread_id: ThreadId, kind: &str, scope: &str, client_id: &str,
     ) -> anyhow::Result<Option<InputReceipt>> {
-        let row = sqlx::query("SELECT kind, scope, client_id, fingerprint, turn_id, payload FROM input_receipts WHERE thread_id = ? AND kind = ? AND scope = ? AND client_id = ?")
+        let row = sqlx::query("SELECT kind, scope, client_id, fingerprint, turn_id, payload, consumed FROM input_receipts WHERE thread_id = ? AND kind = ? AND scope = ? AND client_id = ?")
             .bind(thread_id.to_string()).bind(kind).bind(scope).bind(client_id)
             .fetch_optional(self.pool.as_ref()).await?;
         Ok(row.map(InputReceipt::from_row))
@@ -157,7 +160,7 @@ impl StateRuntime {
     }
 
     pub async fn pending_input_receipts(&self, thread_id: ThreadId) -> anyhow::Result<Vec<InputReceipt>> {
-        let rows = sqlx::query("SELECT kind, scope, client_id, fingerprint, turn_id, payload FROM input_receipts WHERE thread_id = ? AND (payload IS NOT NULL OR kind = 'start') AND consumed = 0 ORDER BY rowid")
+        let rows = sqlx::query("SELECT kind, scope, client_id, fingerprint, turn_id, payload, consumed FROM input_receipts WHERE thread_id = ? AND (payload IS NOT NULL OR (kind = 'start' AND consumed = 0)) ORDER BY rowid")
             .bind(thread_id.to_string()).fetch_all(self.pool.as_ref()).await?;
         Ok(rows.into_iter().map(InputReceipt::from_row).collect())
     }
@@ -175,13 +178,38 @@ impl StateRuntime {
     /// Consume several original admissions in one durable commit: all of them
     /// or none. The caller's history barrier must already cover every receipt.
     pub async fn consume_input_receipts(&self, thread_id: ThreadId, receipts: &[&InputReceipt]) -> anyhow::Result<()> {
-        if receipts.is_empty() {
+        self.settle_input_receipts(thread_id, receipts, None).await
+    }
+
+    /// A successor can own steers admitted on earlier turns. Revoke only
+    /// those exact pending keys, never a recorded prompt's UI-repair source.
+    pub async fn cancel_pending_turn_input(
+        &self, thread_id: ThreadId, turn_id: &str, steers: &[&InputReceipt],
+    ) -> anyhow::Result<()> {
+        self.settle_input_receipts(thread_id, steers, Some(turn_id)).await
+    }
+
+    async fn settle_input_receipts(
+        &self, thread_id: ThreadId, receipts: &[&InputReceipt], cancelled_turn: Option<&str>,
+    ) -> anyhow::Result<()> {
+        if receipts.is_empty() && cancelled_turn.is_none() {
             return Ok(());
         }
         let thread_id = thread_id.to_string();
         let mut tx = self.input_receipts_pool().await?.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(turn_id) = cancelled_turn {
+            sqlx::query("UPDATE input_receipts SET consumed = 1 WHERE thread_id = ? AND turn_id = ? AND kind = 'start' AND payload IS NULL")
+                .bind(&thread_id).bind(turn_id).execute(&mut *tx).await?;
+        }
+        // Mark cancelled steers non-runnable immediately, without discarding
+        // spans needed by a racing append. Only durable UI settlement clears them.
+        let settle = if cancelled_turn.is_some() {
+            "UPDATE input_receipts SET consumed = 1 WHERE thread_id = ? AND kind = ? AND scope = ? AND client_id = ? AND turn_id = ? AND fingerprint = ?"
+        } else {
+            CONSUME_INPUT_RECEIPT_SQL
+        };
         for receipt in receipts {
-            sqlx::query(CONSUME_INPUT_RECEIPT_SQL)
+            sqlx::query(settle)
                 .bind(&thread_id).bind(&receipt.kind).bind(&receipt.scope).bind(&receipt.client_id)
                 .bind(&receipt.turn_id).bind(&receipt.fingerprint)
                 .execute(&mut *tx).await?;
@@ -194,7 +222,7 @@ impl StateRuntime {
         // Accepted start payloads must reach the nonexecuting cold-recovery
         // history/artifact barrier before consumption. Revoke steering and
         // unaccepted reservations without erasing that accepted source.
-        sqlx::query("UPDATE input_receipts SET consumed = 1, payload = NULL WHERE thread_id = ? AND turn_id = ? AND (kind != 'start' OR payload IS NULL)")
+        sqlx::query("UPDATE input_receipts SET consumed = 1 WHERE thread_id = ? AND turn_id = ? AND (kind != 'start' OR payload IS NULL)")
             .bind(thread_id.to_string()).bind(turn_id)
             .execute(&self.input_receipts_pool().await?).await?;
         Ok(())

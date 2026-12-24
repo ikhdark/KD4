@@ -1,4 +1,4 @@
-//! Record, renew, and verify native validation and source inspection evidence.
+//! Record and verify settled native validation and source inspection evidence.
 use super::*;
 use codex_protocol::validation::ValidationTerminalStatus;
 use codex_protocol::validation::validate_direct_validation_values;
@@ -8,19 +8,11 @@ fn validate_call_id(call_id: &str) -> StoreResult<()> {
 }
 
 impl LocalAgentTaskStore {
-    async fn record_validation_call_impl(&self, call: ValidationCall) -> StoreResult<()> {
-        if native_command_result(&call).is_some_and(|result| !result.input_fingerprints.is_empty()) {
-            return Err(StoreError::InvalidAssignment("native syntax proof must come from the settled exec owner".into()));
-        }
-        self.record_validation_call_transaction(call, false, None).await
-    }
-
     async fn record_validation_call_transaction(
         &self,
         mut call: ValidationCall,
-        completed_native_observation: bool,
         native_worker: Option<(&str, &str)>,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<String> {
         validate_call_id(&call.call_id)?;
         crate::model::validate_nonempty("validation command summary", &call.command_summary)?;
         let mut transaction = self.pool.begin().await?;
@@ -66,24 +58,20 @@ impl LocalAgentTaskStore {
                     call.call_id
                 )));
             }
-            if completed_native_observation {
-                call.recorded_at = existing.recorded_at;
-                call.evidence.start_epoch = existing.evidence.start_epoch;
-                call.evidence.end_epoch = existing.evidence.end_epoch;
-                call.evidence.lease_expires_at = existing.evidence.lease_expires_at;
-            }
+            call.recorded_at = existing.recorded_at;
+            call.evidence.start_epoch = existing.evidence.start_epoch;
+            call.evidence.end_epoch = existing.evidence.end_epoch;
+            call.evidence.lease_expires_at = existing.evidence.lease_expires_at;
             if existing == call {
                 transaction.commit().await?;
-                return Ok(());
+                return Ok(call.call_id);
             }
             if existing.status.is_terminal()
                 || !call.status.is_terminal()
                 || existing.command_summary != call.command_summary
-                || call.recorded_at < existing.recorded_at
             {
                 return Err(StoreError::ValidationCallImmutable(call.call_id));
             }
-            call.evidence.start_epoch = existing.evidence.start_epoch;
             call.evidence.end_epoch = attempt_is_active.then_some(existing.evidence.start_epoch);
             call.evidence.lease_expires_at = None;
             if call.evidence.retained_output_ref.is_none() {
@@ -111,17 +99,8 @@ impl LocalAgentTaskStore {
             if !attempt_is_active {
                 return Err(StoreError::AttemptNotActive(call.attempt_id));
             }
-            if call.status != crate::ValidationCallStatus::Running && !completed_native_observation {
-                return Err(StoreError::ValidationCallImmutable(call.call_id));
-            }
             let assignment = load_assignment_tx(&mut transaction, attempt.assignment_id).await?;
             // Publishing an already observed native receipt grants no execution authority.
-            if !completed_native_observation && assignment.assignment_kind != AssignmentKind::ScopedWrite {
-                return Err(StoreError::InvalidAssignment(format!(
-                    "{:?} assignments are not authorized to run validation",
-                    assignment.assignment_kind
-                )));
-            }
             if !assignment
                 .required_evidence
                 .iter()
@@ -132,33 +111,40 @@ impl LocalAgentTaskStore {
                     call.command_summary
                 )));
             }
-            // Reserve capacity only for a new call; a replay or settlement
-            // of existing immutable history must still work at the bound.
-            let full = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM validation_calls WHERE attempt_id = ? LIMIT 1 OFFSET ?)",
-            )
-            .bind(call.attempt_id.to_string())
-            .bind((crate::MAX_VALIDATION_CALLS_PER_TASK - 1) as i64)
-            .fetch_one(&mut *transaction).await?;
-            if full {
-                return Err(StoreError::InvalidAssignment(format!(
-                    "validation history limit reached ({} calls for this attempt)",
-                    crate::MAX_VALIDATION_CALLS_PER_TASK,
-                )));
-            }
             call.evidence.start_epoch = 0;
-            call.evidence.end_epoch = completed_native_observation.then_some(0);
-            call.evidence.lease_expires_at = (!completed_native_observation).then(||
-                comparison_now() + chrono::Duration::seconds(crate::MAX_VALIDATION_LEASE_SECONDS),
-            );
-            sqlx::query("INSERT INTO validation_calls (call_id, attempt_id, body_json, status, recorded_at) VALUES (?, ?, ?, ?, ?)")
-                .bind(&call.call_id)
+            call.evidence.end_epoch = Some(0);
+            call.evidence.lease_expires_at = None;
+            // A repeat acquisition of the same current bytes can cite the
+            // existing immutable proof. Keep progress and ownership checks;
+            // never substitute a different path, attempt or source revision.
+            if crate::inspection_path(&call.command_summary).is_some()
+                && let Some(id) = reusable_inspection_tx(&mut transaction, &call).await?
+            {
+                call.call_id = id;
+            } else {
+                // Reserve capacity only for a new call; a replay or settlement
+                // of existing immutable history must still work at the bound.
+                let full = sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM validation_calls WHERE attempt_id = ? LIMIT 1 OFFSET ?)",
+                )
                 .bind(call.attempt_id.to_string())
-                .bind(encode(&call)?)
-                .bind(encode(&call.status)?)
-                .bind(encode(&call.recorded_at)?)
-                .execute(&mut *transaction)
-                .await?;
+                .bind((crate::MAX_VALIDATION_CALLS_PER_TASK - 1) as i64)
+                .fetch_one(&mut *transaction).await?;
+                if full {
+                    return Err(StoreError::InvalidAssignment(format!(
+                        "validation history limit reached ({} calls for this attempt)",
+                        crate::MAX_VALIDATION_CALLS_PER_TASK,
+                    )));
+                }
+                sqlx::query("INSERT INTO validation_calls (call_id, attempt_id, body_json, status, recorded_at) VALUES (?, ?, ?, ?, ?)")
+                    .bind(&call.call_id)
+                    .bind(call.attempt_id.to_string())
+                    .bind(encode(&call)?)
+                    .bind(encode(&call.status)?)
+                    .bind(encode(&call.recorded_at)?)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
         }
         if attempt_is_active && call.status.is_success() {
             let workspace_id =
@@ -180,10 +166,10 @@ impl LocalAgentTaskStore {
             .await?;
         }
         transaction.commit().await?;
-        Ok(())
+        Ok(call.call_id)
     }
 
-    async fn get_validation_call_impl(
+    async fn get_validation_call(
         &self,
         call_id: String,
     ) -> StoreResult<Option<ValidationCall>> {
@@ -194,80 +180,6 @@ impl LocalAgentTaskStore {
             .await?
             .map(|body| decode(&body))
             .transpose()
-    }
-
-    async fn heartbeat_validation_call_impl(
-        &self,
-        call_id: String,
-        _lease_expires_at: chrono::DateTime<Utc>,
-    ) -> StoreResult<bool> {
-        // Reserve the writer before reading; see heartbeat_typed_workspace_actor_impl.
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let body = sqlx::query_scalar::<_, String>(
-            "SELECT validation_calls.body_json FROM validation_calls
-             JOIN attempts USING (attempt_id) JOIN assignments a USING (assignment_id)
-             WHERE call_id = ? AND status = ? AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END",
-        )
-        .bind(&call_id)
-        .bind(encode(&crate::ValidationCallStatus::Running)?)
-        .bind(ASSIGNMENT_RECORD_VERSION)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        let Some(body) = body else {
-            transaction.commit().await?;
-            return Ok(false);
-        };
-        let mut call: ValidationCall = decode(&body)?;
-        let binding = sqlx::query(
-            "SELECT assignment_id, attempt_id, root_session_id, agent_path, task_name, thread_id,
-                    bound_at, updated_at
-             FROM agent_task_bindings
-             WHERE attempt_id = ?",
-        )
-        .bind(call.attempt_id.to_string())
-        .fetch_optional(&mut *transaction)
-        .await?
-        .map(|row| binding_from_row(&row))
-        .transpose()?;
-        if let Some(binding) = binding {
-            let workspace_id =
-                assignment_workspace_id_tx(&mut transaction, binding.assignment_id).await?;
-            if !heartbeat_typed_workspace_actor_tx(
-                &mut transaction,
-                &workspace_id,
-                &binding,
-                /*progress*/ false,
-            )
-            .await?
-            {
-                transaction.commit().await?;
-                return Ok(false);
-            }
-        }
-        let lease_expires_at =
-            comparison_now() + chrono::Duration::seconds(crate::MAX_VALIDATION_LEASE_SECONDS);
-        call.evidence.lease_expires_at = Some(lease_expires_at);
-        let updated = sqlx::query(
-            "UPDATE validation_calls SET body_json = ?
-             WHERE call_id = ? AND status = ?",
-        )
-        .bind(encode(&call)?)
-        .bind(&call_id)
-        .bind(encode(&crate::ValidationCallStatus::Running)?)
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        Ok(updated.rows_affected() == 1)
-    }
-
-    pub fn record_validation_call(&self, call: ValidationCall) -> TaskStoreFuture<'_, ()> {
-        Box::pin(async move {
-            let result = self.record_validation_call_impl(call).await;
-            if result.is_ok() {
-                self.notify_wake_waiters();
-            }
-            result
-        })
     }
 
     /// Only immutable assignment requirements in the explicit `inspect:path`
@@ -369,7 +281,7 @@ impl LocalAgentTaskStore {
             };
             // The read already completed. Publish its result atomically; a
             // cancelled publisher must never leave a durable Running row.
-            self.record_validation_call_transaction(call, true, None).await?;
+            let call_id = self.record_validation_call_transaction(call, None).await?;
             self.notify_wake_waiters();
             let recorded = self
                 .get_validation_call(call_id.clone())
@@ -398,10 +310,14 @@ impl LocalAgentTaskStore {
         let rows = sqlx::query_scalar::<_, String>(
             "SELECT b.attempt_id
                FROM agent_task_bindings b JOIN attempts t ON t.attempt_id = b.attempt_id
-              WHERE b.root_session_id = ? AND b.thread_id IS NOT NULL AND t.state = ?",
+               JOIN assignments a ON a.assignment_id = b.assignment_id AND a.root_session_id = b.root_session_id
+              WHERE b.root_session_id = ? AND b.thread_id IS NOT NULL AND t.state = ?
+                AND CASE WHEN json_valid(a.body_json)
+                         THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END",
         )
         .bind(root_session_id)
         .bind(encode(&AttemptState::Active)?)
+        .bind(ASSIGNMENT_RECORD_VERSION)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter().map(|id| AttemptId::parse(&id)
@@ -425,7 +341,8 @@ impl LocalAgentTaskStore {
             return Ok(None);
         }
         let Some(requirement) = context.assignment.required_evidence.iter().find(|requirement|
-            crate::required_command_argv(requirement).as_ref() == Some(&evidence.argv))
+            !requirement.starts_with("inspect:")
+                && crate::required_command_argv(requirement).as_ref() == Some(&evidence.argv))
         else { return Ok(None); };
         if evidence.verify_current(&evidence.argv, &context.repo_root, &context.repo_root, None)
             .await.is_err()
@@ -444,7 +361,7 @@ impl LocalAgentTaskStore {
             },
             status: ValidationCallStatus::Succeeded,
             recorded_at: Utc::now(),
-        }, true, worker_thread_id.map(|thread| (root_session_id, thread))).await?;
+        }, worker_thread_id.map(|thread| (root_session_id, thread))).await?;
         self.notify_wake_waiters();
         Ok(Some(crate::CriterionEvidenceRef {
             call_id,
@@ -453,24 +370,38 @@ impl LocalAgentTaskStore {
             kind: crate::CriterionEvidenceKind::ValidationExecution,
         }))
     }
+}
 
-    pub fn get_validation_call(
-        &self,
-        call_id: String,
-    ) -> TaskStoreFuture<'_, Option<ValidationCall>> {
-        Box::pin(async move { self.get_validation_call_impl(call_id).await })
-    }
-
-    pub fn heartbeat_validation_call(
-        &self,
-        call_id: String,
-        lease_expires_at: chrono::DateTime<Utc>,
-    ) -> TaskStoreFuture<'_, bool> {
-        Box::pin(async move {
-            self.heartbeat_validation_call_impl(call_id, lease_expires_at)
-                .await
-        })
-    }
+// Compare only the most recent observation used by automatic citation. After
+// A -> B -> A, recording A again must supersede B without mutating history.
+async fn reusable_inspection_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    call: &ValidationCall,
+) -> StoreResult<Option<String>> {
+    let previous = sqlx::query_scalar::<_, String>(
+        "SELECT body_json FROM validation_calls WHERE attempt_id = ?
+         AND json_extract(body_json, '$.command_summary') = ?
+         ORDER BY julianday(json_extract(recorded_at, '$')) DESC, call_id DESC LIMIT 1",
+    )
+    .bind(call.attempt_id.to_string())
+    .bind(&call.command_summary)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    let Some(body) = previous else { return Ok(None); };
+    let prior: ValidationCall = decode(&body)?;
+    let inspection = |value: &ValidationCall| {
+        if value.verified_evidence_kind() != Some(crate::CriterionEvidenceKind::SourceInspection) {
+            return None;
+        }
+        serde_json::from_value::<crate::SourceInspectionResult>(
+            value.evidence.validation_result.as_ref()?.clone(),
+        ).ok()
+    };
+    Ok((prior.attempt_id == call.attempt_id && prior.command_summary == call.command_summary
+        && prior.evidence.end_epoch == call.evidence.end_epoch
+        && inspection(&prior).zip(inspection(call)).is_some_and(|(old, new)|
+            old.source_sha256 == new.source_sha256 && old.bytes == new.bytes))
+        .then_some(prior.call_id))
 }
 
 // Keep the historical row shape separate from live ValidationResult decoding:

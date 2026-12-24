@@ -23,9 +23,9 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TokenUsageInfo;
 use codex_protocol::protocol::W3cTraceContext;
@@ -65,34 +65,16 @@ pub struct ThreadConfigSnapshot {
     pub originator: String,
 }
 
-/// Explains why `CodexThread::try_start_turn_if_idle` rejected an automatic
-/// idle turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TryStartTurnIfIdleRejectionReason {
-    /// Recovered user input or trigger-enabled mailbox work must take
-    /// priority over extension-initiated idle work.
-    PendingTurnStartWork,
-    /// Another turn or task is active, or the idle reservation was lost before
-    /// the automatic turn could start.
-    Busy,
-    /// The session already holds the maximum pending input item or byte budget.
-    PendingInputLimitExceeded,
-    /// Verified model metadata was unavailable before dispatch.
-    ModelCatalogUnavailable,
-}
-
 /// A start observer timed out without settling or cancelling the terminal owner.
 #[derive(Debug)]
 pub struct TurnFinalizationTimeout {
     pub turn_id: String,
 }
 
-/// Failed live admission retains the caller's items for an explicit retry.
 #[derive(Debug)]
-pub enum InjectResponseItemsError {
+pub(crate) enum InjectResponseItemsError {
     NoActiveTurn(Vec<ResponseItem>),
     PendingInputLimitExceeded {
-        input: Vec<ResponseItem>,
         max_items: usize,
         max_bytes: usize,
     },
@@ -105,7 +87,6 @@ impl std::fmt::Display for InjectResponseItemsError {
             Self::PendingInputLimitExceeded {
                 max_items,
                 max_bytes,
-                ..
             } => write!(
                 f,
                 "pending input limit exceeded ({max_items} items or {max_bytes} bytes); retry after input is consumed"
@@ -116,31 +97,6 @@ impl std::fmt::Display for InjectResponseItemsError {
 
 impl std::error::Error for InjectResponseItemsError {}
 
-/// Rejection returned when an extension asks to start automatic idle work but
-/// the thread is not eligible to run it.
-#[derive(Debug)]
-pub struct TryStartTurnIfIdleError {
-    reason: TryStartTurnIfIdleRejectionReason,
-    input: Vec<ResponseItem>,
-}
-
-impl TryStartTurnIfIdleError {
-    pub(crate) fn new(reason: TryStartTurnIfIdleRejectionReason, input: Vec<ResponseItem>) -> Self {
-        Self { reason, input }
-    }
-
-    /// Returns the stable reason the automatic idle turn was rejected.
-    pub fn reason(&self) -> TryStartTurnIfIdleRejectionReason {
-        self.reason
-    }
-
-    /// Consumes the rejection and returns the original model-visible input
-    /// unchanged, so callers can retry, drop, or log it explicitly.
-    pub fn into_input(self) -> Vec<ResponseItem> {
-        self.input
-    }
-}
-
 impl ThreadConfigSnapshot {
     pub fn cwd(&self) -> &AbsolutePathBuf {
         &self.cwd
@@ -148,7 +104,7 @@ impl ThreadConfigSnapshot {
 }
 
 /// Thread settings overrides that app-server validates before starting a turn.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct CodexThreadSettingsOverrides {
     pub cwd: Option<AbsolutePathBuf>,
     pub workspace_roots: Option<Vec<AbsolutePathBuf>>,
@@ -162,6 +118,40 @@ pub struct CodexThreadSettingsOverrides {
     pub summary: Option<ReasoningSummary>,
     pub service_tier: Option<Option<String>>,
     pub personality: Option<Personality>,
+}
+
+impl From<CodexThreadSettingsOverrides> for ThreadSettingsOverrides {
+    fn from(overrides: CodexThreadSettingsOverrides) -> Self {
+        let CodexThreadSettingsOverrides {
+            cwd,
+            workspace_roots,
+            profile_workspace_roots,
+            approval_policy,
+            permission_profile,
+            active_permission_profile,
+            windows_sandbox_level,
+            model,
+            effort,
+            summary,
+            service_tier,
+            personality,
+        } = overrides;
+        Self {
+            open_remote_project: false,
+            cwd,
+            workspace_roots,
+            profile_workspace_roots,
+            approval_policy,
+            permission_profile,
+            active_permission_profile,
+            windows_sandbox_level,
+            model,
+            effort,
+            summary,
+            service_tier,
+            personality,
+        }
+    }
 }
 
 /// A generation can be safe to replace even though its loop did not exit cleanly.
@@ -255,17 +245,6 @@ impl CodexThread {
     /// Wait until the underlying session loop has terminated.
     pub async fn wait_until_terminated(&self) {
         let _ = self.codex.session_loop_termination.clone().await;
-    }
-
-    /// The settled failure of the session loop, if it ended abnormally. The
-    /// completion is immutable: `wait_until_drained` reports this same failure
-    /// on every later call, so retrying a drain that failed on it can never
-    /// confirm retirement.
-    pub fn session_loop_failure(&self) -> Option<&'static str> {
-        self.codex
-            .submission_loop_termination()
-            .peek()
-            .and_then(|termination| termination.as_ref().err().copied())
     }
 
     /// Confirm orderly shutdown including the exact generation's accepted
@@ -436,42 +415,8 @@ impl CodexThread {
         &self,
         overrides: CodexThreadSettingsOverrides,
     ) -> ConstraintResult<ThreadConfigSnapshot> {
-        let updates = Self::thread_settings_update(overrides);
+        let updates = SessionSettingsUpdate::from(ThreadSettingsOverrides::from(overrides));
         self.codex.session.preview_settings(&updates).await
-    }
-
-    fn thread_settings_update(
-        overrides: CodexThreadSettingsOverrides,
-    ) -> SessionSettingsUpdate {
-        let CodexThreadSettingsOverrides {
-            cwd,
-            workspace_roots,
-            profile_workspace_roots,
-            approval_policy,
-            permission_profile,
-            active_permission_profile,
-            windows_sandbox_level,
-            model,
-            effort,
-            summary,
-            service_tier,
-            personality,
-        } = overrides;
-        SessionSettingsUpdate {
-            cwd,
-            workspace_roots,
-            profile_workspace_roots,
-            approval_policy,
-            permission_profile,
-            active_permission_profile,
-            windows_sandbox_level,
-            model,
-            reasoning_effort: effort,
-            reasoning_summary: summary,
-            service_tier,
-            personality,
-            ..Default::default()
-        }
     }
 
     pub async fn next_event(&self) -> CodexResult<Event> {
@@ -586,12 +531,6 @@ impl CodexThread {
     ) -> ThreadStoreResult<StoredThread> {
         let live_thread = self.codex.session.live_thread();
         live_thread.update_metadata(patch, include_archived).await
-    }
-
-    /// Appends rollout items through the live thread so derived metadata stays in sync.
-    pub async fn append_rollout_items(&self, items: &[RolloutItem]) -> ThreadStoreResult<()> {
-        let live_thread = self.codex.session.live_thread();
-        live_thread.append_items(items).await
     }
 
     pub fn state_db(&self) -> Option<StateDbHandle> {

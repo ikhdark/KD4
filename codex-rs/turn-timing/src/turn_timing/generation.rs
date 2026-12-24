@@ -145,23 +145,13 @@ impl TurnTimingState {
     }
 
     pub fn begin_compaction_generation(&self) {
-        self.begin_compaction_generation_with_purpose(
-            TurnTimingGenerationPurpose::CompactionRecovery,
-        );
-    }
-
-    pub fn begin_compaction_repair_generation(&self) {
-        self.begin_compaction_generation_with_purpose(TurnTimingGenerationPurpose::Repair);
-    }
-
-    fn begin_compaction_generation_with_purpose(&self, purpose: TurnTimingGenerationPurpose) {
         let mut state = self.state();
         let sample = self.clock.sample();
         state.advance(sample.time.monotonic_ns);
         state.start_generation(
             sample.time.monotonic_ns,
             TurnTimingGenerationReason::Compaction,
-            Some(purpose),
+            Some(TurnTimingGenerationPurpose::CompactionRecovery),
             TurnTimingGenerationDisposition::DecisionBearing,
             None,
         );
@@ -243,10 +233,6 @@ impl TurnTimingState {
             .counters
             .owner_drained_continuation_count
             .saturating_add(1);
-    }
-
-    pub fn record_executed_validation_duration(&self, duration: Duration) {
-        self.record_validation_exit(None, duration, None);
     }
 
     pub fn record_validation_exit(&self, call: Option<&str>, duration: Duration, exit: Option<i32>) {

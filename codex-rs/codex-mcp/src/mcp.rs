@@ -206,22 +206,6 @@ pub struct McpServerStatusSnapshot {
     pub server_names: Vec<String>,
 }
 
-pub async fn collect_mcp_server_status_snapshot_with_detail(
-    config: &McpConfig,
-    submit_id: String,
-    runtime_context: McpRuntimeContext,
-    detail: McpSnapshotDetail,
-) -> McpServerStatusSnapshot {
-    collect_mcp_server_status_snapshot_impl(
-        config,
-        submit_id,
-        runtime_context,
-        detail,
-        None,
-    )
-    .await
-}
-
 pub async fn collect_mcp_server_status_snapshot_for_servers_with_detail(
     config: &McpConfig,
     submit_id: String,
@@ -229,27 +213,7 @@ pub async fn collect_mcp_server_status_snapshot_for_servers_with_detail(
     detail: McpSnapshotDetail,
     selected_server_names: &[String],
 ) -> McpServerStatusSnapshot {
-    collect_mcp_server_status_snapshot_impl(
-        config,
-        submit_id,
-        runtime_context,
-        detail,
-        Some(selected_server_names),
-    )
-    .await
-}
-
-async fn collect_mcp_server_status_snapshot_impl(
-    config: &McpConfig,
-    submit_id: String,
-    runtime_context: McpRuntimeContext,
-    detail: McpSnapshotDetail,
-    selected_server_names: Option<&[String]>,
-) -> McpServerStatusSnapshot {
-    let mcp_servers = match selected_server_names {
-        Some(names) => selected_mcp_servers(config, names.iter().map(String::as_str)),
-        None => configured_mcp_servers(config),
-    };
+    let mcp_servers = selected_mcp_servers(config, selected_server_names.iter().map(String::as_str));
     if mcp_servers.is_empty() {
         return McpServerStatusSnapshot {
             server_infos: HashMap::new(),

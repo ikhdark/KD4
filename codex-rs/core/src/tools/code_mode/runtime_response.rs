@@ -157,11 +157,18 @@ pub(super) async fn handle_runtime_response(
     }
     // Ready-only settlement stays outside the packet-admission lock. Eligibility
     // consumes the owner's refreshed proof, never a guessed process-exit flag.
-    let delivery = exec.session.services.code_mode_service.delivery_for_response(
+    let service = &exec.session.services.code_mode_service;
+    let review = if terminal {
+        service.delivery_review(cell_id, exec).await
+    } else {
+        None
+    };
+    let delivery = service.delivery_for_response(
         &CellId::new(cell_id.to_string()),
         &exec.turn,
         &response,
         &packet.command_states,
+        review,
     );
     tracing::info!(
         target: "codex.code_mode.packet",
@@ -258,6 +265,7 @@ pub(super) async fn handle_runtime_response(
     let needs_retained_results = !completed_cleanly || response.content_items().is_empty();
     let mut nested_presentations = std::collections::BTreeMap::new();
     let mut nested_recovery_preview = None;
+    let mut directory_identity = None;
     let mut covered_commands = Vec::new();
     let mut preserve_emitted_prefix_offsets = false;
     let nested_results = if needs_retained_results {
@@ -312,7 +320,7 @@ pub(super) async fn handle_runtime_response(
                     continue;
                 }
                 let mut summary = serde_json::json!({"view":"plan_status"});
-                for key in ["revision", "effect", "changed", "step_ids", "unresolved", "completion_authority"] {
+                for key in ["revision", "effect", "changed", "step_ids", "unresolved", "completion_authority", "candidate_review"] {
                     if let Some(value) = raw.get(key) {
                         summary[key] = value.clone();
                     }
@@ -459,6 +467,7 @@ pub(super) async fn handle_runtime_response(
                 "notice": "Inline diagnostics retain at most two results. Recover settled outcomes through this directory; do not rerun successful siblings. Artifact bytes are historical evidence, not fresh execution.",
             });
             let canonical_text = directory.to_string();
+            directory_identity = Some(recovery_index::DirectoryIdentity::new(&canonical_text));
             let mut compacted = false;
             if let Some(entries) = directory["nested_result_recovery_directory"].as_array_mut() {
                 for entry in entries {
@@ -603,6 +612,7 @@ pub(super) async fn handle_runtime_response(
                 "exit_code": state["exit_code"],
                 "execution_state": state["execution_state"],
             });
+            super::command_state::copy_workspace_timeout(state, &mut failure);
             if let Some(outcome) = facts.result {
                 failure["outcome"] = outcome.as_str().into();
             }
@@ -666,6 +676,7 @@ pub(super) async fn handle_runtime_response(
         (packet.tool_output_recovery_count > 0 && !packet.output_budget_explicit)
             .then_some(hard_limit),
         &canonical_states,
+        &packet.process_handles,
         completed_cleanly,
         // A repeated or restored terminal observation can lack the original
         // dispatch packet. Missing counters are not proof of zero effects.
@@ -673,6 +684,13 @@ pub(super) async fn handle_runtime_response(
         packet.owner_observed && !pending_effects_possible && canonical_states.is_empty()
             && packet.settled_no_effect_calls + packet.unsettled_nested_calls.len() == packet.nested_calls_admitted,
     );
+    if output.essential_inline.get(VISIBLE_OUTPUT_TRUNCATED_KEY) == Some(&JsonValue::Bool(true))
+        && let Some(identity) = directory_identity
+        && let Some(items) = &output.canonical_body
+        && let Some(locator) = identity.locator(items)
+    {
+        output.essential_inline.insert("nested_result_directory".into(), locator);
+    }
     budget.boundary = boundary;
     budget.requested = explicit_limit;
     budget.configured = exec.turn.config.tool_output_token_limit.and_then(|n| i64::try_from(n).ok());
@@ -723,6 +741,14 @@ pub(super) async fn handle_runtime_response(
         canonical.push(FunctionCallOutputContentItem::InputText {
             text: serde_json::json!({"nested_commands": canonical_states}).to_string(),
         });
+    }
+    // Cancellation can win even after the host has returned an ordinary
+    // response. Keep identities in native metadata, never infer them from text.
+    if !packet.process_handles.is_empty() {
+        output.essential_inline.insert(
+            super::CodeModeService::NESTED_PROCESS_IDENTITIES.into(),
+            serde_json::json!(packet.process_handles),
+        );
     }
     if let Some(calls) = cancelled_nested_calls {
         output.essential_inline.insert("cancelled_nested_calls".into(), calls);

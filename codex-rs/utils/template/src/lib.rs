@@ -177,15 +177,6 @@ impl Template {
         })
     }
 
-    /// Parse a template embedded in the binary, panicking with its asset name if invalid.
-    #[track_caller]
-    pub fn parse_embedded(source: &str, template_name: &str) -> Self {
-        match Self::parse(source) {
-            Ok(template) => template,
-            Err(err) => panic!("embedded template {template_name} is invalid: {err}"),
-        }
-    }
-
     pub fn placeholders(&self) -> impl ExactSizeIterator<Item = &str> {
         self.placeholders.iter().map(String::as_str)
     }

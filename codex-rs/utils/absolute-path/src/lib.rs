@@ -20,6 +20,7 @@ pub use path_normalization::normalize_for_native_workdir;
 pub use path_normalization::normalize_for_path_comparison;
 use path_normalization::normalize_path_for_platform;
 pub use path_normalization::normalize_windows_device_path;
+pub use path_normalization::ordinary_windows_component_is_safe;
 pub use path_normalization::paths_match_after_normalization;
 
 /// A path that is guaranteed to be absolute and normalized (though it is not

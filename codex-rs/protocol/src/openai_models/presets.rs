@@ -198,20 +198,3 @@ impl From<&ModelInfo> for ModelPreset {
         }
     }
 }
-
-impl ModelPreset {
-
-    /// Recompute the single default preset using picker visibility.
-    ///
-    /// The first picker-visible model wins; if none are picker-visible, the first model wins.
-    pub fn mark_default_by_picker_visibility(models: &mut [ModelPreset]) {
-        for preset in models.iter_mut() {
-            preset.is_default = false;
-        }
-        if let Some(default) = models.iter_mut().find(|preset| preset.show_in_picker) {
-            default.is_default = true;
-        } else if let Some(default) = models.first_mut() {
-            default.is_default = true;
-        }
-    }
-}

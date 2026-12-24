@@ -1,11 +1,8 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 pub use codex_protocol::config_types::OtelHttpProtocol;
 pub use codex_protocol::config_types::OtelTlsConfig;
-use serde::Deserialize;
-use serde::Serialize;
 
 pub(crate) const STATSIG_OTLP_HTTP_ENDPOINT: &str = "https://ab.chatgpt.com/otlp/v1/metrics";
 pub(crate) const STATSIG_API_KEY_HEADER: &str = "statsig-api-key";
@@ -53,20 +50,11 @@ pub struct OtelSettings {
     pub environment: String,
     pub service_name: String,
     pub service_version: String,
-    pub codex_home: PathBuf,
     pub exporter: OtelExporter,
     pub trace_exporter: OtelExporter,
     pub metrics_exporter: OtelExporter,
     pub span_attributes: BTreeMap<String, String>,
     pub tracestate: BTreeMap<String, BTreeMap<String, String>>,
-}
-
-/// Resolved Statsig metrics settings that another process can use to recreate
-/// the built-in metrics exporter configuration without receiving generic
-/// exporter credentials in-process.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StatsigMetricsSettings {
-    pub environment: String,
 }
 
 #[derive(Clone, Debug)]

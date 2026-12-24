@@ -22,10 +22,10 @@ pub(crate) fn inspection_path(requirement: &str) -> Option<&str> {
         .filter(|path| *path != "." && is_normalized_repository_relative_scope(path))
 }
 
-/// New assignments and plan proof bindings exclude colons even in nested names.
-/// Historical inspection results retain their original path rules.
+/// New inspection contracts require a literal, usable Windows filename.
 pub fn is_inspection_requirement(requirement: &str) -> bool {
-    inspection_path(requirement).is_some_and(|path| !path.contains(':'))
+    inspection_path(requirement).is_some_and(|path| path.split('/')
+        .all(codex_utils_absolute_path::ordinary_windows_component_is_safe))
 }
 
 /// Settled native command observation. Only the execution owner can bind
@@ -46,6 +46,8 @@ pub(crate) type NativeInputFingerprints = std::collections::BTreeMap<
     std::path::PathBuf, (String, u64),
 >;
 
+mod project;
+
 impl NativeCommandResult {
     pub const KIND: &'static str = "native_command_execution_v1";
     pub const REVISION_MISMATCH: &'static str = "source or binary revision no longer matches the retained receipt";
@@ -58,22 +60,10 @@ impl NativeCommandResult {
             && has_nonblank_executable(&self.argv)
     }
 
-    /// The native execution owner currently binds only this closed Node syntax workload.
     pub fn closed_syntax_operands(argv: &[String]) -> Option<(&std::path::Path, &std::path::Path)> {
-        use std::path::{Component, Path};
-        let [program, flag, source] = argv else { return None; };
-        let tool = Path::new(program);
-        let source_path = Path::new(source);
-        if !tool.is_absolute() || !tool.file_name()?.to_str()?.eq_ignore_ascii_case("node.exe")
-            || !matches!(flag.as_str(), "--check" | "-c")
-            || source.starts_with('-') || source_path.extension()?.to_str()? != "cjs"
-            || (!source_path.is_absolute()
-                && (source_path.has_root() || matches!(source_path.components().next(), Some(Component::Prefix(_)))))
-            || source_path.components().chain(tool.components()).any(|part| part == Component::ParentDir)
-        {
-            return None;
-        }
-        Some((tool, source_path))
+        let codex_protocol::validation::NativeValidation::Syntax(source) =
+            codex_protocol::validation::NativeValidation::parse(argv)? else { return None; };
+        Some((std::path::Path::new(&argv[0]), source))
     }
 
     /// Bind the criterion's literal source operand separately from repository containment.
@@ -83,15 +73,10 @@ impl NativeCommandResult {
         use codex_utils_absolute_path::AbsolutePathBuf;
         let cwd = AbsolutePathBuf::from_absolute_path_checked(cwd)
             .map_err(|_| "validation working directory unavailable")?;
-        // Closed syntax receipts bind one literal source operand. Equal argv
-        // alone cannot match relative operands launched from different directories.
-        let [binary, _, operand] = argv else {
-            return Err("receipt has no supported source operand binding");
-        };
-        let source = AbsolutePathBuf::resolve_literal_path_against_base(
-            std::path::Path::new(operand), cwd,
-        );
-        if source.as_path() == std::path::Path::new(binary) || !self.input_fingerprints.contains_key(source.as_path()) {
+        let binding = codex_protocol::validation::NativeValidation::parse(argv)
+            .ok_or("receipt has no supported source operand binding")?;
+        let source = AbsolutePathBuf::resolve_literal_path_against_base(binding.source(), cwd);
+        if source.as_path() == std::path::Path::new(&argv[0]) || !self.input_fingerprints.contains_key(source.as_path()) {
             return Err("receipt source does not match the criterion; use an absolute operand for a different working directory");
         }
         Ok(())
@@ -129,6 +114,17 @@ impl NativeCommandResult {
         let repository = AbsolutePathBuf::from_absolute_path_checked(repository)
             .map_err(|_| "repository identity unavailable")?;
         let fs = codex_exec_server::LocalFileSystem::default();
+        if !matches!(codex_protocol::validation::NativeValidation::parse(argv),
+            Some(codex_protocol::validation::NativeValidation::Syntax(_)))
+        {
+            let named = Self::project_operands(argv, &fs, sandbox, repository.as_path()).await
+                .ok_or("project receipt input coverage is unavailable")?;
+            if named.len() != self.input_fingerprints.len()
+                || named.iter().any(|path| !self.input_fingerprints.contains_key(path))
+            {
+                return Err(Self::REVISION_MISMATCH);
+            }
+        }
         let mut remaining = 256 * 1024 * 1024u64;
         for (path, expected) in &self.input_fingerprints {
             let native = AbsolutePathBuf::from_absolute_path_checked(path)

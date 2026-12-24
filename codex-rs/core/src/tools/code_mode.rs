@@ -96,10 +96,14 @@ pub(crate) struct ExecContext {
     pub(super) turn: Arc<TurnContext>,
 }
 
+pub(crate) fn packet_output_limit(turn: &TurnContext) -> usize {
+    let ceiling = codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
+    turn.config.tool_output_token_limit.unwrap_or(ceiling).min(ceiling)
+}
+
 impl ExecContext {
     fn packet_output_limit(&self) -> usize {
-        let ceiling = codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
-        self.turn.config.tool_output_token_limit.unwrap_or(ceiling).min(ceiling)
+        packet_output_limit(&self.turn)
     }
 }
 
@@ -183,6 +187,7 @@ struct CodeModePacketMetrics {
     pending_delivery_observations: std::collections::HashSet<(u32, uuid::Uuid)>,
     delivery_recovery: HashMap<String, DeliveryArtifactCoverage>,
     command_states: Vec<JsonValue>,
+    process_handles: std::collections::BTreeSet<(u32, uuid::Uuid)>,
     next_nested_ordinal: usize,
     // Cumulative owner proof, independent of bounded packet presentation.
     settled_no_effect_calls: usize,
@@ -266,6 +271,7 @@ struct CodeModePacketReceipt {
     owner_observed: bool,
     edit_draft: Option<String>,
     command_states: Vec<JsonValue>,
+    process_handles: std::collections::BTreeSet<(u32, uuid::Uuid)>,
     post_tool_use_feedback: Vec<FunctionCallOutputContentItem>,
     nested_results: Vec<CodeModeNestedResultEvidence>,
     nested_recovery: std::collections::BTreeMap<usize, JsonValue>,

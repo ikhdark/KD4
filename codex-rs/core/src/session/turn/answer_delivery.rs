@@ -2,6 +2,8 @@
 //!
 //! The parent turn loop owns repair admission, hooks and final publication.
 
+use crate::session::turn_context::TurnContext;
+use crate::stream_events_utils::DeferredFinalOutput;
 use crate::stream_events_utils::FinalizedAssistantOutput;
 use codex_protocol::models::MessagePhase;
 
@@ -54,6 +56,16 @@ impl TurnOutputState {
         self.invalidate_answer();
         self.last_visible = None;
         self.revision = None;
+    }
+
+    pub(super) fn discard_held_answer(
+        &mut self,
+        turn_context: &TurnContext,
+        last_agent_message: &mut Option<String>,
+    ) {
+        self.invalidate_for_repair();
+        turn_context.extension_data.remove::<DeferredFinalOutput>();
+        *last_agent_message = None;
     }
 
     pub(super) fn observe(

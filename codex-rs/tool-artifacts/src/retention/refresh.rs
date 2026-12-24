@@ -268,43 +268,6 @@ fn apply_thread_retention_listing(
     (index.records.len() <= capacity).then_some(transactions)
 }
 
-/// Corrects one thread directory's records after its protection markers
-/// changed. Only an indexed root has records to correct.
-pub(crate) fn refresh_retention_thread_directory_blocking(root: &Path, directory: &Path) -> RetentionModeKind {
-    let (generation, capacity) = {
-        let registry = lock_retention_registry();
-        let Some(state) = registry.roots.get(root) else {
-            return RetentionModeKind::Dirty;
-        };
-        if !matches!(state.mode, RetentionRootMode::Indexed(_)) {
-            return root_mode_kind(&state.mode);
-        }
-        (state.generation, MAX_RETENTION_INDEX_RECORDS)
-    };
-    let listing = list_thread_retention_directory_blocking(directory, Some(capacity), 0);
-    let mut registry = lock_retention_registry();
-    let Some(state) = registry.roots.get_mut(root) else {
-        return RetentionModeKind::Dirty;
-    };
-    let mode = root_mode_kind(&state.mode);
-    if state.generation != generation {
-        return mode;
-    }
-    let RetentionRootMode::Indexed(index) = &mut state.mode else {
-        return mode;
-    };
-    if apply_thread_retention_listing(index, directory, listing, capacity).is_some() {
-        if !index.is_near_limit() {
-            index.near_limit_reconciled = false;
-        } else if !index.near_limit_reconciled {
-            index.near_limit_pending = true;
-        }
-        return RetentionModeKind::Indexed;
-    }
-    transition_current_root_to_dirty(&mut registry, root);
-    RetentionModeKind::Dirty
-}
-
 /// Recovers transactions that a scan without the shared lock listed. The caller
 /// now holds that lock, so a marker still present belongs to no running commit.
 /// The scan may have indexed such a family mid-commit or before recovery

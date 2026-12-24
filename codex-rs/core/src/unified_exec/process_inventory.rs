@@ -69,6 +69,11 @@ fn finished_has_compaction_recovery(output: &ExecCommandToolOutput) -> bool {
 }
 
 impl UnifiedExecProcessManager {
+    pub(crate) async fn pending_launch_calls(&self) -> Vec<(String, String)> {
+        self.process_store.lock().await.processes.values()
+            .map(|entry| (entry.launch_turn_id.clone(), entry.parent_call_id.as_ref().unwrap_or(&entry.call_id).clone())).collect()
+    }
+
     pub(crate) async fn list_processes(&self) -> Vec<BackgroundTerminalInfo> {
         let store = self.process_store.lock().await;
         let mut entries = store

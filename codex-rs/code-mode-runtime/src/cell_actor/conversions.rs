@@ -1,4 +1,3 @@
-use codex_code_mode_protocol::CodeModeToolKind;
 use codex_code_mode_protocol::ExecuteRequest;
 use codex_code_mode_protocol::FunctionCallOutputContentItem;
 use codex_code_mode_protocol::ImageDetail;
@@ -6,7 +5,6 @@ use codex_code_mode_protocol::ImageDetail;
 use crate::session_runtime::CreateCellRequest as CellRequest;
 use crate::session_runtime::ImageDetail as CellImageDetail;
 use crate::session_runtime::OutputItem as CellOutputItem;
-use crate::session_runtime::ToolKind as CellToolKind;
 
 pub(super) fn runtime_request(request: CellRequest) -> ExecuteRequest {
     ExecuteRequest {
@@ -17,13 +15,6 @@ pub(super) fn runtime_request(request: CellRequest) -> ExecuteRequest {
         yield_time_ms: None,
         max_output_tokens: None,
         default_tool_timeout_ms: Some(request.default_tool_timeout_ms),
-    }
-}
-
-pub(super) fn cell_tool_kind(kind: CodeModeToolKind) -> CellToolKind {
-    match kind {
-        CodeModeToolKind::Function => CellToolKind::Function,
-        CodeModeToolKind::Freeform => CellToolKind::Freeform,
     }
 }
 

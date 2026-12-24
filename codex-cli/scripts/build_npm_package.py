@@ -105,12 +105,6 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--tmp",
-        dest="staging_dir",
-        type=Path,
-        help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
         "--pack-output",
         type=Path,
         help="Write an npm tarball after packing and running its smoke install.",

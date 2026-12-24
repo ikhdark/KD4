@@ -16,7 +16,6 @@ use std::time::Duration;
 pub struct EncodedJsonBody {
     bytes: Bytes,
     prepared: bool,
-    generated_content_encoding: Option<HeaderValue>,
 }
 
 impl EncodedJsonBody {
@@ -25,7 +24,6 @@ impl EncodedJsonBody {
         serde_json::to_vec(value).map(|bytes| Self {
             bytes: Bytes::from(bytes),
             prepared: false,
-            generated_content_encoding: None,
         })
     }
 
@@ -64,7 +62,6 @@ impl EncodedJsonBody {
         Ok((Self {
             bytes: Bytes::from(writer.bytes),
             prepared: false,
-            generated_content_encoding: None,
         }, hash))
     }
 
@@ -91,29 +88,12 @@ pub enum RequestBody {
     Json(Value),
     EncodedJson(EncodedJsonBody),
     Raw(Bytes),
-    /// A builder serialization failure retained until dispatch rejects the request.
-    InvalidJson(String),
-}
-
-impl RequestBody {
-    pub fn json(&self) -> Option<&Value> {
-        match self {
-            Self::Json(value) => Some(value),
-            Self::EncodedJson(_) | Self::Raw(_) | Self::InvalidJson(_) => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedRequestBody {
     pub headers: HeaderMap,
     pub body: Option<Bytes>,
-}
-
-impl PreparedRequestBody {
-    pub fn body_bytes(&self) -> Bytes {
-        self.body.clone().unwrap_or_default()
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -141,62 +121,13 @@ impl Request {
         }
     }
 
-    pub fn with_json<T: Serialize>(mut self, body: &T) -> Self {
-        self.clear_prepared_body_headers();
-        self.body = Some(match serde_json::to_value(body) {
-            Ok(value) => RequestBody::Json(value),
-            Err(error) => RequestBody::InvalidJson(error.to_string()),
-        });
-        self
-    }
-
-    pub fn with_raw_body(mut self, body: impl Into<Bytes>) -> Self {
-        self.clear_prepared_body_headers();
-        self.body = Some(RequestBody::Raw(body.into()));
-        self
-    }
-
-    fn clear_prepared_body_headers(&mut self) {
-        if let Some(RequestBody::EncodedJson(body)) = &self.body
-            && body.prepared
-        {
-            if let Some(generated) = &body.generated_content_encoding {
-                let mut encodings = self
-                    .headers
-                    .get_all(http::header::CONTENT_ENCODING)
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if let Some(index) = encodings.iter().position(|value| value == generated) {
-                    encodings.remove(index);
-                    self.headers.remove(http::header::CONTENT_ENCODING);
-                    for encoding in encodings {
-                        self.headers
-                            .append(http::header::CONTENT_ENCODING, encoding);
-                    }
-                }
-            }
-            self.headers.remove(http::header::CONTENT_LENGTH);
-        }
-    }
-
-    pub fn with_compression(mut self, compression: RequestCompression) -> Self {
-        self.compression = compression;
-        self
-    }
-
     /// Returns the exact number of body bytes when the request has already
     /// been prepared for dispatch.
     pub fn prepared_body_len(&self) -> Option<u64> {
         let len = match self.body.as_ref()? {
             RequestBody::EncodedJson(body) if body.prepared => body.bytes.len(),
             RequestBody::Raw(body) if self.compression == RequestCompression::None => body.len(),
-            RequestBody::Json(_)
-            | RequestBody::EncodedJson(_)
-            | RequestBody::Raw(_)
-            | RequestBody::InvalidJson(_) => {
-                return None;
-            }
+            RequestBody::Json(_) | RequestBody::EncodedJson(_) | RequestBody::Raw(_) => return None,
         };
         u64::try_from(len).ok()
     }
@@ -223,20 +154,11 @@ impl Request {
             Some(RequestBody::Json(_) | RequestBody::EncodedJson(_))
         );
         let prepared = self.prepare_body_for_send()?;
-        let generated_content_encoding = (self.compression != RequestCompression::None)
-            .then(|| {
-                prepared
-                    .headers
-                    .get(http::header::CONTENT_ENCODING)
-                    .cloned()
-            })
-            .flatten();
         self.headers = prepared.headers;
         self.body = match (is_json, prepared.body) {
             (true, Some(bytes)) => Some(RequestBody::EncodedJson(EncodedJsonBody {
                 bytes,
                 prepared: true,
-                generated_content_encoding,
             })),
             (false, Some(body)) => Some(RequestBody::Raw(body)),
             (_, None) => None,
@@ -316,7 +238,6 @@ impl Request {
                 self.prepare_encoded_json(headers, &body)
             }
             Some(RequestBody::EncodedJson(body)) => self.prepare_encoded_json(headers, body),
-            Some(RequestBody::InvalidJson(error)) => Err(error.clone()),
             None => Ok(PreparedRequestBody {
                 headers,
                 body: None,

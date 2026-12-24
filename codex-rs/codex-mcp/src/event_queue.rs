@@ -37,10 +37,6 @@ pub fn event_fits_budget(event: &Event) -> bool {
 pub enum DeliveryIncomplete {
     /// The queue stayed full until the required-send deadline.
     ConsumerStalled,
-    /// A nonblocking required send met a full queue.
-    QueueFull,
-    /// A nonblocking required event exceeded the live-publication budget.
-    EventOversized,
 }
 
 impl DeliveryIncomplete {
@@ -50,8 +46,6 @@ impl DeliveryIncomplete {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ConsumerStalled => "consumer_stalled",
-            Self::QueueFull => "queue_full",
-            Self::EventOversized => "event_oversized",
         }
     }
 }
@@ -114,38 +108,6 @@ fn close_delivery_incomplete(
         "{}",
         DeliveryIncomplete::RECOVERY
     );
-}
-
-/// A missing required event ends the stream explicitly, never as a successful
-/// terminal receipt. No disk spill or unbounded reply task is needed to fail.
-/// The unsent event is boxed so only failures pay for carrying it back.
-pub fn try_send_event(
-    sender: &Sender<Event>,
-    event: Event,
-) -> Result<(), Box<async_channel::TrySendError<Event>>> {
-    if !event_fits_budget(&event) {
-        close_delivery_incomplete(
-            sender,
-            DeliveryIncomplete::EventOversized,
-            &event.id,
-            &event.msg.to_string(),
-        );
-        return Err(Box::new(async_channel::TrySendError::Closed(event)));
-    }
-    sender
-        .try_send(event)
-        .inspect_err(|error| {
-            // An already closed stream keeps its first reason.
-            let (async_channel::TrySendError::Full(event)
-            | async_channel::TrySendError::Closed(event)) = error;
-            close_delivery_incomplete(
-                sender,
-                DeliveryIncomplete::QueueFull,
-                &event.id,
-                &event.msg.to_string(),
-            );
-        })
-        .map_err(Box::new)
 }
 
 /// At most one optional event can be waiting in a queue, and a busy queue

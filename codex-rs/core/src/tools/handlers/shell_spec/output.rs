@@ -1,4 +1,7 @@
-use codex_code_mode::command_outcome::{CommandResult, ExecShutdownStatus, ExecutionState, RecoveryScope};
+use codex_code_mode::command_outcome::{
+    CommandResult, DependencyCoverage, ExecShutdownStatus, ExecutionState, RecoveryScope,
+    ValidationReceiptStatus,
+};
 use codex_tools::JsonSchema;
 use serde_json::Value;
 use serde_json::json;
@@ -214,7 +217,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
                         "type": "object",
                         "properties": {
                             "silent_for_ms": {"type": "integer", "minimum": 0},
-                            "reason": {"enum": [ExecObservationReason::NoOutputObserved]},
+                            "reason": {"enum": ExecObservationReason::ALL},
                             "process_exited": {"type": "boolean"},
                             "termination_requested": {"type": "boolean"}
                         },
@@ -367,7 +370,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
             "recovery_scope": {
                 "type": "string",
                 "enum": RecoveryScope::ALL,
-                "description": "retained_command_log means recovery selects the whole retained producer log because excerpt coordinates cannot be mapped exactly. It may include already displayed bytes; follow bounded recovery continuations. Capture completeness remains separate."
+                "description": "display_gaps selects only omitted regions, not a whole log. retained_command_log means recovery selects the whole retained producer log because excerpt coordinates cannot be mapped exactly. It may include already displayed bytes; follow bounded recovery continuations. Capture completeness remains separate."
             },
             "completion_recovered": {"type":"boolean"},
             "polled_session_id": {"type":"integer", "description":"Historical process identity, not a live continuation handle."},
@@ -377,8 +380,8 @@ pub(super) fn unified_exec_output_schema() -> Value {
             "validation_receipt_id": {"type":"string", "description":"Optional durable evidence ID minted by the original native owner for an eligible successful validation with exact drained output. The terminal launch or ordinary final collection can return it; live/partial, status-only, event, cancellation and compilation reuse receipts do not. Not a tool call ID."},
             "criterion_evidence": {"type":"object", "description":"Optional separate evidence reference for one matched agent-task attempt.", "additionalProperties":true},
             "compilation_evidence_reused": {"type":"boolean", "description":"Retained reuse result, not a new process or passing execution receipt. original_evidence describes the earlier execution."},
-            "status": {"const":crate::validation_task::ValidationReceiptStatus::Reused.as_str()},
-            "dependency_coverage": {"const":crate::validation_task::COMPLETE_DEPENDENCY_COVERAGE},
+            "status": {"const":ValidationReceiptStatus::Reused},
+            "dependency_coverage": {"const":DependencyCoverage::Complete},
             "original_evidence": {"type":"object", "description":"Original successful command call_id, exact command context and output_reference, unchanged by reuse.", "additionalProperties":true},
             "success": {
                 "type": ["boolean", "null"],
@@ -435,6 +438,9 @@ pub(super) fn unified_exec_output_schema() -> Value {
                 "properties": {
                     "kind": {"const": WORKSPACE_GATE_TIMEOUT_KIND},
                     "did_run": {"const": false},
+                    "wait_ms": {"type": "integer", "minimum": 0},
+                    "holder_count": {"type": "integer", "minimum": 0},
+                    "holder_call_ids": {"type":"array", "items":{"type":"string"}, "description":"Bounded gate-holder sample at expiry."},
                     "execution_state": {"const": ExecutionState::NotStarted},
                     "process_exited": {"const": false},
                     "exit_code": {"type": "null"},

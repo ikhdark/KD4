@@ -44,56 +44,64 @@ pub struct PostCompactRequest {
     pub trigger: String,
 }
 
-pub(crate) fn preview_pre(
-    handlers: &[ConfiguredHandler],
-    request: &PreCompactRequest,
-    gate: &ScopedRunGate<'_>,
-) -> Vec<HookRunSummary> {
-    dispatcher::preview_handlers(
-        handlers,
-        gate,
-        HookEventName::PreCompact,
-        &[request.trigger.as_str()],
-    )
+pub(crate) enum CompactRequest<'a> {
+    Pre(&'a PreCompactRequest),
+    Post(&'a PostCompactRequest),
 }
 
-pub(crate) async fn run_pre(
-    handlers: &[ConfiguredHandler],
-    shell: &CommandShell,
-    request: PreCompactRequest,
-    gate: &ScopedRunGate<'_>,
-) -> StatelessHookOutcome {
-    let matched = dispatcher::claim_handlers(
-        handlers,
-        gate,
-        HookEventName::PreCompact,
-        &[request.trigger.as_str()],
-    );
-    if matched.is_empty() {
-        return no_stop(Vec::new());
+impl CompactRequest<'_> {
+    fn selector(&self) -> (HookEventName, [&str; 1]) {
+        match self {
+            Self::Pre(request) => (HookEventName::PreCompact, [request.trigger.as_str()]),
+            Self::Post(request) => (HookEventName::PostCompact, [request.trigger.as_str()]),
+        }
     }
 
-    let input_json = match pre_command_input_json(&request) {
-        Ok(input_json) => input_json,
-        Err(error) => {
-            return no_stop(common::serialization_failure_hook_events(
-                matched,
-                Some(request.turn_id),
-                format!("failed to serialize pre compact hook input: {error}"),
-            ));
-        }
-    };
+    pub(crate) fn preview(
+        &self,
+        handlers: &[ConfiguredHandler],
+        gate: &ScopedRunGate<'_>,
+    ) -> Vec<HookRunSummary> {
+        let (event, triggers) = self.selector();
+        dispatcher::preview_handlers(handlers, gate, event, &triggers)
+    }
 
-    let results = dispatcher::execute_handlers(
-        shell,
-        matched,
-        input_json,
-        request.cwd.as_path(),
-        Some(request.turn_id),
-        parse_completed,
-    )
-    .await;
-    aggregate_results(results)
+    pub(crate) async fn run(
+        self,
+        handlers: &[ConfiguredHandler],
+        shell: &CommandShell,
+        gate: &ScopedRunGate<'_>,
+    ) -> StatelessHookOutcome {
+        let (event, triggers) = self.selector();
+        let matched = dispatcher::claim_handlers(handlers, gate, event, &triggers);
+        if matched.is_empty() {
+            return no_stop(Vec::new());
+        }
+        let (phase, cwd, turn_id, input) = match self {
+            Self::Pre(r) => ("pre", &r.cwd, &r.turn_id, pre_command_input_json(r)),
+            Self::Post(r) => ("post", &r.cwd, &r.turn_id, post_command_input_json(r)),
+        };
+        let input_json = match input {
+            Ok(json) => json,
+            Err(error) => {
+                return no_stop(common::serialization_failure_hook_events(
+                    matched,
+                    Some(turn_id.clone()),
+                    format!("failed to serialize {phase} compact hook input: {error}"),
+                ));
+            }
+        };
+        let results = dispatcher::execute_handlers(
+            shell,
+            matched,
+            input_json,
+            cwd.as_path(),
+            Some(turn_id.clone()),
+            parse_completed,
+        )
+        .await;
+        aggregate_results(results)
+    }
 }
 
 fn pre_command_input_json(request: &PreCompactRequest) -> Result<String, serde_json::Error> {
@@ -109,58 +117,6 @@ fn pre_command_input_json(request: &PreCompactRequest) -> Result<String, serde_j
         model: request.model.clone(),
         trigger: request.trigger.clone(),
     })
-}
-
-pub(crate) fn preview_post(
-    handlers: &[ConfiguredHandler],
-    request: &PostCompactRequest,
-    gate: &ScopedRunGate<'_>,
-) -> Vec<HookRunSummary> {
-    dispatcher::preview_handlers(
-        handlers,
-        gate,
-        HookEventName::PostCompact,
-        &[request.trigger.as_str()],
-    )
-}
-
-pub(crate) async fn run_post(
-    handlers: &[ConfiguredHandler],
-    shell: &CommandShell,
-    request: PostCompactRequest,
-    gate: &ScopedRunGate<'_>,
-) -> StatelessHookOutcome {
-    let matched = dispatcher::claim_handlers(
-        handlers,
-        gate,
-        HookEventName::PostCompact,
-        &[request.trigger.as_str()],
-    );
-    if matched.is_empty() {
-        return no_stop(Vec::new());
-    }
-
-    let input_json = match post_command_input_json(&request) {
-        Ok(input_json) => input_json,
-        Err(error) => {
-            return no_stop(common::serialization_failure_hook_events(
-                matched,
-                Some(request.turn_id),
-                format!("failed to serialize post compact hook input: {error}"),
-            ));
-        }
-    };
-
-    let results = dispatcher::execute_handlers(
-        shell,
-        matched,
-        input_json,
-        request.cwd.as_path(),
-        Some(request.turn_id),
-        parse_completed,
-    )
-    .await;
-    aggregate_results(results)
 }
 
 fn post_command_input_json(request: &PostCompactRequest) -> Result<String, serde_json::Error> {

@@ -1,6 +1,7 @@
 #[cfg(not(windows))]
 compile_error!("KD4 process execution requires Windows");
 
+mod launch;
 mod managed_process;
 pub mod environment_receipt;
 pub mod pipe;
@@ -26,6 +27,9 @@ pub use stdin::StdinSendError;
 pub use stdin::StdinSender;
 pub use stdin::stdin_channel;
 
+pub use launch::NativeLaunch;
+#[cfg(windows)]
+pub use launch::creation_error_kind;
 pub use managed_process::ManagedRootAdmissionReclaimerGuard;
 pub use managed_process::ManagedRootProcess;
 pub use managed_process::ManagedRootReclaimFuture;
@@ -37,17 +41,9 @@ pub use managed_process::WINDOWS_PROCESS_OPERATION_TIMEOUT;
 pub use managed_process::install_managed_root_admission_reclaimer;
 #[cfg(windows)]
 pub use managed_process::run_windows_process_operation;
-/// Spawn a non-interactive process using regular pipes for stdin/stdout/stderr.
-pub use pipe::spawn_process as spawn_pipe_process;
-/// Spawn a non-interactive process using regular pipes, but close stdin immediately.
-pub use pipe::spawn_process_no_stdin as spawn_pipe_process_no_stdin;
-pub use process::MAX_PROCESS_DRIVER_FRAME_BYTES;
 pub use process::OutputCapture;
-/// Driver-backed process adapter used by integrations with their own process transport.
-pub use process::ProcessDriver;
 /// Handle for interacting with a spawned process (PTY or pipe).
 pub use process::ProcessHandle;
-pub use process::ProcessOutputReceiver;
 /// Process signal supported by spawned-process handles.
 pub use process::ProcessSignal;
 /// Bundle of process handles plus split output and exit receivers returned by spawn helpers.
@@ -56,18 +52,6 @@ pub use process::StdinCloseReceipt;
 pub use process::StdinCloseResult;
 /// Terminal size in character cells used for PTY spawn and resize operations.
 pub use process::TerminalSize;
-/// Combine stdout/stderr into lossy broadcast output; use split receivers for exact delivery.
-pub use process::combine_output_receivers;
-/// Adapt an externally-driven process into the standard spawned-process handle.
-pub use process::spawn_from_driver;
-pub use process::spawn_from_driver_with_eof;
-/// Backwards-compatible alias for ProcessHandle.
-pub type ExecCommandSession = ProcessHandle;
-/// Backwards-compatible alias for SpawnedProcess.
-pub type SpawnedPty = SpawnedProcess;
-/// Spawn a process attached to a PTY for interactive use.
-pub use pty::spawn_process as spawn_pty_process;
-
 #[cfg(windows)]
 pub use win::JobCustodyDiagnostic;
 #[cfg(windows)]
@@ -76,12 +60,6 @@ pub use win::JobCustodyPhase;
 pub use win::JobObject;
 #[cfg(windows)]
 pub use win::set_job_custody_sink;
-
-#[cfg(windows)]
-pub use win::PsuedoCon;
-
-#[cfg(windows)]
-pub use win::conpty::RawConPty;
 
 #[cfg(windows)]
 pub use windows_input::WindowsTtyInputNormalizer;

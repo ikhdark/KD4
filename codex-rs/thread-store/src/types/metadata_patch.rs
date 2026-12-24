@@ -312,30 +312,42 @@ impl ThreadMetadataPatch {
         );
     }
 
+    /// A touch alone may be coalesced. Explicit clears and recency advances are
+    /// facts, while Git origins only qualify their corresponding fields.
+    pub(crate) fn has_metadata_facts(&self) -> bool {
+        !matches!(
+            self,
+            Self {
+                name: None,
+                rollout_path: None,
+                preview: None,
+                title: None,
+                model_provider: None,
+                model: None,
+                reasoning_effort: None,
+                created_at: None,
+                updated_at: _,
+                advance_recency_at: None,
+                source: None,
+                thread_source: None,
+                agent_nickname: None,
+                agent_role: None,
+                agent_path: None,
+                cwd: None,
+                cli_version: None,
+                approval_mode: None,
+                permission_profile: None,
+                token_usage: None,
+                first_user_message: None,
+                git_info: None,
+                git_info_origin: _,
+                project_id: None,
+            }
+        )
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.name.is_none()
-            && self.rollout_path.is_none()
-            && self.preview.is_none()
-            && self.title.is_none()
-            && self.model_provider.is_none()
-            && self.model.is_none()
-            && self.reasoning_effort.is_none()
-            && self.created_at.is_none()
-            && self.updated_at.is_none()
-            && self.advance_recency_at.is_none()
-            && self.source.is_none()
-            && self.thread_source.is_none()
-            && self.agent_nickname.is_none()
-            && self.agent_role.is_none()
-            && self.agent_path.is_none()
-            && self.cwd.is_none()
-            && self.cli_version.is_none()
-            && self.approval_mode.is_none()
-            && self.permission_profile.is_none()
-            && self.token_usage.is_none()
-            && self.first_user_message.is_none()
-            && self.git_info.is_none()
-            && self.project_id.is_none()
+        self.updated_at.is_none() && !self.has_metadata_facts()
     }
 }
 

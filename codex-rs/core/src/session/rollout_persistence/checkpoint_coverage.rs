@@ -72,6 +72,19 @@ fn fingerprint(item: &ResponseItem) -> Option<String> {
     Some(crate::tool_history::sha256(&bytes))
 }
 
+fn policy(item: &ResponseItem) -> Option<bool> {
+    use crate::context::{ContextualUserFragment, MultiAgentModeInstructions};
+    use codex_protocol::models::ContentItem;
+    if let ResponseItem::Message { role, content, .. } = item
+        && role == "developer" && crate::stable_context::is_trusted_stable_context_item(item)
+        && let [ContentItem::InputText { text }] = content.as_slice()
+        && MultiAgentModeInstructions::matches_text(text)
+    {
+        return Some(*text == MultiAgentModeInstructions.render());
+    }
+    None
+}
+
 pub(super) fn measure<'a>(
     history: &[ResponseItem],
     tools: &crate::tool_history::ToolHistoryState,
@@ -88,8 +101,18 @@ pub(super) fn measure<'a>(
     let mut positions: HashMap<String, VecDeque<usize>> = HashMap::new();
     let mut matched = Vec::with_capacity(prefix.len());
     let mut rewrites = HashMap::new();
+    let mut policies = Vec::new();
+    let mut notices = Vec::new();
     for (index, source) in history_positions {
         let digest = fingerprint(logical.get(index)?)?;
+        if policy(source) == Some(true) && policy(&logical[index]) == Some(true) {
+            policies.push((index, digest.clone()));
+        }
+        if crate::session::is_unified_exec_resume_invalidation(source)
+            && crate::session::is_unified_exec_resume_invalidation(&logical[index])
+        {
+            notices.push((index, digest.clone()));
+        }
         let original = fingerprint(source)?;
         if original != digest {
             rewrites.insert(index, digest);
@@ -138,7 +161,26 @@ pub(super) fn measure<'a>(
             }
         }
         if position.is_none() {
-            missing.push(serde_json::json!({"index":index, "sha256":hash, "coverage":"unknown"}));
+            let source = &prefix[index];
+            let replacement = if policy(source) == Some(false)
+                && let [current] = policies.as_slice()
+            {
+                Some(("updated_multi_agent_policy", current))
+            } else if checkpoint.sent.is_none()
+                && crate::unified_exec::process_inventory::is_process_inventory(source)
+                && !history.iter().any(crate::unified_exec::process_inventory::is_process_inventory)
+                && let [notice] = notices.as_slice()
+            {
+                Some(("resume_process_invalidation", notice))
+            } else {
+                None
+            };
+            if let Some((reason, (logical_index, digest))) = replacement {
+                missing.push(serde_json::json!({"index":index, "sha256":hash, "coverage":"superseded",
+                    "reason":reason, "replacement_logical_index":logical_index, "replacement_sha256":digest}));
+            } else {
+                missing.push(serde_json::json!({"index":index, "sha256":hash, "coverage":"unknown"}));
+            }
         }
         matched.push(position);
     }

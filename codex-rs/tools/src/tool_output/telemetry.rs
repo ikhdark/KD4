@@ -11,10 +11,7 @@ pub fn telemetry_preview_body(body: &FunctionCallOutputBody) -> Option<String> {
     match body {
         FunctionCallOutputBody::Text(text) => Some(telemetry_preview(text)),
         FunctionCallOutputBody::ContentItems(items) => telemetry_preview_text_parts(
-            items.iter().filter_map(|item| match item {
-                FunctionCallOutputContentItem::InputText { text } => Some(text.as_str()),
-                _ => None,
-            }),
+            items.iter().filter_map(FunctionCallOutputContentItem::input_text),
         ),
     }
 }

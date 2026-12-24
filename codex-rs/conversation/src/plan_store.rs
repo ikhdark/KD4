@@ -10,12 +10,9 @@ mod staging;
 
 pub use checklist::quoted_step;
 pub use history::PlanHistoryReplay;
-pub use history::PlanSnapshotProjection;
-pub use history::plan_snapshot_from_item;
 
 use history::LineageDigest;
 use history::PlanLineageDelta;
-use codex_protocol::models::ResponseItem;
 use codex_protocol::plan_tool::InventoryStatus;
 use codex_protocol::plan_tool::PlanItemArg;
 use codex_protocol::plan_tool::StepStatus;
@@ -135,12 +132,27 @@ struct WorkerEvidenceRequirement {
     requirement: String,
 }
 
+/// Host-only binding of a sender's dispatch to its assignment. Unlike a
+/// follow-up, the parent can reconcile a spawn with a corrected current attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanSpawnBinding {
+    pub sender_thread_id: String,
+    pub turn_id: String,
+    pub call_id: String,
+    pub assignment_id: AssignmentId,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct InventoryItem {
     // The typed follow-up owner, not model-supplied inventory evidence,
     // settles this row. Persist before accepting the mailbox side effect.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     native_followup: bool,
+    /// Set only by the dispatch owner, never by an inventory disposition.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unlaunched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spawn: Option<PlanSpawnBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disposition: Option<InventoryDisposition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -303,8 +315,30 @@ pub struct PlanExecutionSnapshot {
 pub struct PlanValidationReceipt {
     pub obligation_id: String,
     pub requirement: String,
-    pub argv: Vec<String>,
-    pub artifact_id: String,
+    pub evidence: PlanValidationEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanValidationEvidence {
+    Command { argv: Vec<String>, artifact_id: String },
+    Worker(Box<VerifiedPlanWorkerProof>),
+    InvalidBinding,
+}
+
+impl PlanValidationReceipt {
+    pub fn artifact_id(&self) -> Option<&str> {
+        match &self.evidence {
+            PlanValidationEvidence::Command { artifact_id, .. } => Some(artifact_id),
+            _ => None,
+        }
+    }
+
+    pub fn worker_target(&self) -> Option<&PlanWorkerProofTarget> {
+        match &self.evidence {
+            PlanValidationEvidence::Worker(proof) => Some(&proof.target),
+            _ => None,
+        }
+    }
 }
 
 impl PlanExecutionSnapshot {
@@ -322,6 +356,7 @@ impl PlanExecutionSnapshot {
         obligations.unresolved.insert(start + index, receipt.obligation_id.clone());
         Arc::make_mut(&mut self.requirement_texts)
             .insert(receipt.obligation_id.clone(), receipt.requirement.clone());
+        Arc::make_mut(&mut self.completed_requirement_ids).remove(&receipt.obligation_id);
         self.stale_validation_ids.insert(receipt.obligation_id.clone());
     }
 }
@@ -636,6 +671,11 @@ impl PlanStore {
         args.needs_scope_inputs(&current)
     }
 
+    /// Retain the immutable requirements without cloning the plan or holding its lock across review.
+    pub async fn review_lineage(&self) -> Arc<PlanLineage> {
+        Arc::clone(&self.current.lock().await.lineage)
+    }
+
     pub async fn snapshot(&self) -> Option<UpdatePlanArgs> {
         self.current.lock().await.plan.clone()
     }
@@ -687,14 +727,7 @@ impl PlanStore {
                         .filter(|id| lineage.authorized_supersession(id).is_some())
                         .cloned().collect()),
                     has_steps: !plan.plan.is_empty(),
-                    validation_receipts: lineage.completed_validation_receipts()
-                        .map(|(id, requirement, argv, artifact_id)| PlanValidationReceipt {
-                            obligation_id: id.to_string(),
-                            requirement: requirement.text.clone(),
-                            argv: argv.to_vec(),
-                            artifact_id: artifact_id.to_string(),
-                        })
-                        .collect(),
+                    validation_receipts: lineage.completed_validation_receipts().collect(),
                     stale_validation_ids: BTreeSet::new(),
                     stale_validation_reasons: BTreeMap::new(),
                     changed_validation_dependencies: BTreeSet::new(),
@@ -715,11 +748,6 @@ impl PlanStore {
         let (plan, lineage) = (current.plan.clone()?, Arc::clone(&current.lineage));
         drop(current);
         Some((plan, lineage.as_ref().clone()))
-    }
-
-    /// Identifies the rollout-only envelope independently of JSON validity.
-    pub fn is_rollout_snapshot(item: &ResponseItem) -> bool {
-        PlanHistoryReplay::is_record(item)
     }
 
     /// Replace checklist, lineage and input authority under the same owner lock.

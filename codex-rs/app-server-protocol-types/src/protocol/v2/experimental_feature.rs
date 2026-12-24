@@ -34,8 +34,6 @@ pub enum ExperimentalFeatureStage {
     Stable,
     /// Feature is deprecated and should be avoided.
     Deprecated,
-    /// Feature flag is retained only for backwards compatibility.
-    Removed,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]

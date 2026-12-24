@@ -2,14 +2,13 @@ use super::PluginsConfigInput;
 use super::PluginsManager;
 use super::remote_plugin_service_config;
 use crate::loader::remote_installed_plugin_seed_to_config;
-use crate::loader::remote_installed_plugins_to_config;
+use crate::loader::ProjectedPlugins;
+use crate::loader::project_remote_installed_plugins;
 use crate::remote::RemoteInstalledPlugin;
 use crate::remote::RemoteInstalledPluginSeedEntry;
 use crate::remote::RemotePluginCatalogError;
 use crate::remote::RemotePluginServiceConfig;
-use codex_config::types::PluginConfig;
 use codex_login::CodexAuth;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -42,7 +41,7 @@ pub(super) struct PersistedInstalledSeed {
 }
 
 impl PluginsManager {
-    pub(super) async fn remote_installed_plugin_configs(&self) -> HashMap<String, PluginConfig> {
+    pub(super) async fn remote_installed_plugin_configs(&self) -> ProjectedPlugins {
         loop {
             let plugins = self
                 .remote_installed_plugins_cache
@@ -55,7 +54,7 @@ impl PluginsManager {
                     Some(configs) => return configs,
                     None => continue,
                 },
-                Some(plugins) if plugins.is_empty() => return HashMap::new(),
+                Some(plugins) if plugins.is_empty() => return ProjectedPlugins::default(),
                 Some(plugins) => plugins,
             };
             let snapshot = Arc::clone(&plugins);
@@ -64,7 +63,7 @@ impl PluginsManager {
             let span = tracing::Span::current();
             let configs = tokio::task::spawn_blocking(move || {
                 tracing::dispatcher::with_default(&dispatcher, || {
-                    span.in_scope(|| remote_installed_plugins_to_config(&snapshot, &store))
+                    span.in_scope(|| project_remote_installed_plugins(&snapshot, &store))
                 })
             })
             .await
@@ -87,7 +86,7 @@ impl PluginsManager {
 
     /// Projects the startup seed while no observation is cached. `None` means the
     /// cache or the seed changed meanwhile and the caller must read both again.
-    async fn remote_installed_plugin_seed_configs(&self) -> Option<HashMap<String, PluginConfig>> {
+    async fn remote_installed_plugin_seed_configs(&self) -> Option<ProjectedPlugins> {
         let generation = self
             .remote_installed_plugins_cache_generation
             .load(Ordering::Acquire);
@@ -140,7 +139,7 @@ impl PluginsManager {
                 generation: seed_generation,
                 plugins,
             } if seed_generation == generation && !plugins.is_empty() => plugins,
-            _ => return Some(HashMap::new()),
+            _ => return Some(ProjectedPlugins::default()),
         };
 
         let snapshot = Arc::clone(&plugins);
@@ -160,7 +159,9 @@ impl PluginsManager {
                     target: "codex_core_plugins::manager",
                     "remote installed plugins seed projection task failed: {err}"
                 );
-                return Some(HashMap::new());
+                let mut failed = ProjectedPlugins::default();
+                failed.retryable_failure = true;
+                return Some(failed);
             }
         };
 
@@ -339,27 +340,21 @@ impl PluginsManager {
             auth,
         )
         .await?;
+        let superseded = || RemotePluginCatalogError::UnexpectedResponse(
+            "the installed plugin inventory changed during refresh".to_string(),
+        );
         if !failures.is_empty() {
             // Never let a partial observation mutate the complete account
             // inventory, its persisted seed, or effective plugin state. Honor
             // the same observation fence before returning it to this caller.
-            let cache = self
+            let _cache = self
                 .remote_installed_plugins_cache
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(current) = cache.as_ref() {
-                return Ok(crate::remote::RemoteMarketplaceListOutcome {
-                    marketplaces: crate::remote::group_remote_installed_plugins_by_marketplaces(
-                        current,
-                        visible_marketplaces,
-                    ),
-                    ..Default::default()
-                });
-            }
             if self.remote_installed_plugins_cache_generation.load(Ordering::Acquire) != generation
                 || ticket < self.remote_installed_plugins_accepted_fetch.load(Ordering::Acquire)
             {
-                return Ok(crate::remote::RemoteMarketplaceListOutcome::default());
+                return Err(superseded());
             }
             return Ok(crate::remote::RemoteMarketplaceListOutcome {
                 marketplaces: crate::remote::group_remote_installed_plugins_by_marketplaces(
@@ -371,24 +366,20 @@ impl PluginsManager {
             });
         }
         let seed = crate::remote::remote_installed_plugins_seed_entries(&plugins);
-        let Some(changed) =
-            self.write_remote_installed_plugins_cache_if_generation(plugins, generation, ticket)
-        else {
-            return Ok(crate::remote::RemoteMarketplaceListOutcome {
-                marketplaces: self
-                    .build_remote_installed_plugin_marketplaces_from_cache(visible_marketplaces)
-                    .unwrap_or_default(),
-                ..Default::default()
-            });
-        };
+        let changed = self.write_remote_installed_plugins_cache_if_generation(plugins, generation, ticket)
+            .ok_or_else(superseded)?;
         if changed && let Some(on_effective_plugins_changed) = on_effective_plugins_changed {
             on_effective_plugins_changed();
         }
         self.persist_remote_installed_plugins_seed(&config.chatgpt_base_url, auth, ticket, seed);
+        // Neither a mutation fence nor a different account's snapshot verifies
+        // this caller's fetch. Keep listing and installation verification aligned.
+        let observed = self.remote_installed_plugins_at_observation(Some(generation), Some(ticket))
+            .ok_or_else(superseded)?;
         Ok(crate::remote::RemoteMarketplaceListOutcome {
-            marketplaces: self
-                .build_remote_installed_plugin_marketplaces_from_cache(visible_marketplaces)
-                .unwrap_or_default(),
+            marketplaces: crate::remote::group_remote_installed_plugins_by_marketplaces(
+                &observed, visible_marketplaces,
+            ),
             ..Default::default()
         })
     }

@@ -21,21 +21,6 @@ use super::merge_file_system_permissions;
 use super::merge_glob_scan_max_depth;
 use super::merge_network_permissions;
 use super::merge_permission_entries;
-use super::normalize_file_system_permissions;
-
-/// Normalizes a permission overlay without projecting its paths onto the host.
-pub fn normalize_uri_additional_permissions(
-    additional_permissions: UriAdditionalPermissionProfile,
-) -> Result<UriAdditionalPermissionProfile, String> {
-    let network = additional_permissions
-        .network
-        .filter(|network| !network.is_empty());
-    let file_system = normalize_file_system_permissions(additional_permissions.file_system, Some)?;
-    Ok(UriAdditionalPermissionProfile {
-        network,
-        file_system,
-    })
-}
 
 pub fn merge_uri_permission_profiles(
     base: Option<&UriAdditionalPermissionProfile>,

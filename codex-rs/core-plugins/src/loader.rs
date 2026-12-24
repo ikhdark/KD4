@@ -12,7 +12,6 @@ use codex_plugin::LoadedPlugin;
 use codex_plugin::PluginHookSource;
 use codex_plugin::PluginId;
 use std::collections::HashMap;
-use std::sync::Arc;
 use tracing::instrument;
 use tracing::warn;
 
@@ -28,17 +27,15 @@ pub(crate) use cache_refresh::refresh_non_curated_plugin_cache_if_contents_chang
 use capabilities::discover_plugin_apps_from_manifest;
 use capabilities::discover_plugin_hooks;
 use capabilities::discover_plugin_mcp_servers_from_manifest;
-pub use capabilities::load_plugin_apps;
 pub(crate) use capabilities::load_plugin_apps_from_manifest;
 pub use capabilities::load_plugin_hooks;
-pub use capabilities::load_plugin_mcp_servers;
 pub(crate) use capabilities::load_plugin_mcp_servers_from_manifest;
 pub use capabilities::plugin_app_declarations_from_value;
 pub use capabilities::plugin_capability_summary_from_root;
 pub use materialize::MaterializedMarketplacePluginSource;
 pub use materialize::materialize_marketplace_plugin_source;
 
-/// Hook declarations and warnings resolved without loading other plugin capabilities.
+/// Hook declarations and warnings projected from the active plugin load.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginHookLoadOutcome {
     pub hook_sources: Vec<PluginHookSource>,
@@ -47,12 +44,8 @@ pub struct PluginHookLoadOutcome {
 
 pub(crate) struct LoadedPlugins {
     pub(crate) plugins: Vec<LoadedPlugin<McpServerConfig>>,
+    pub(crate) remote_ids: HashMap<String, String>,
     pub(crate) retryable_failure: bool,
-}
-
-enum PluginLoadScope {
-    Full,
-    HooksOnly,
 }
 
 #[derive(Debug)]
@@ -95,27 +88,11 @@ pub(crate) fn plugin_load_warnings(plugins: &[LoadedPlugin<McpServerConfig>]) ->
 #[instrument(level = "trace", skip_all)]
 pub(crate) async fn load_plugins_from_layer_stack(
     config_layer_stack: &ConfigLayerStack,
-    extra_plugins: HashMap<String, PluginConfig>,
+    extra_plugins: ProjectedPlugins,
     store: &PluginStore,
     remote_global_catalog_active: bool,
 ) -> Result<LoadedPlugins, String> {
-    load_plugins_from_layer_stack_with_scope(
-        config_layer_stack,
-        extra_plugins,
-        store,
-        remote_global_catalog_active,
-        PluginLoadScope::Full,
-    )
-    .await
-}
-
-async fn load_plugins_from_layer_stack_with_scope(
-    config_layer_stack: &ConfigLayerStack,
-    extra_plugins: HashMap<String, PluginConfig>,
-    store: &PluginStore,
-    remote_global_catalog_active: bool,
-    scope: PluginLoadScope,
-) -> Result<LoadedPlugins, String> {
+    let ProjectedPlugins { configs, mut leases, remote_ids, mut retryable_failure } = extra_plugins;
     let stack_for_config = config_layer_stack.clone();
     let store_for_config = store.clone();
     let (configured_plugins, marketplace_sources) = tokio::task::spawn_blocking(move || {
@@ -123,7 +100,7 @@ async fn load_plugins_from_layer_stack_with_scope(
         let configured = configured_plugins_from_stack(&stack_for_config, store_for_config.codex_home().as_path());
         let configured_plugins = merge_configured_plugins_with_remote_installed(
             configured,
-            extra_plugins,
+            configs,
             &store_for_config,
             remote_global_catalog_active,
         );
@@ -152,12 +129,10 @@ async fn load_plugins_from_layer_stack_with_scope(
     .map_err(|err| format!("failed to resolve configured plugins: {err}"))?;
 
     const MAX_CONCURRENT_PLUGIN_LOADS: usize = 4;
-    let scope = Arc::new(scope);
     let plugin_count = configured_plugins.len();
     let mut configured = configured_plugins.into_iter().enumerate();
     let mut in_flight = tokio::task::JoinSet::new();
     let mut completed = Vec::with_capacity(plugin_count);
-    let mut retryable_failure = false;
     loop {
         while in_flight.len() < MAX_CONCURRENT_PLUGIN_LOADS {
             let Some((index, (configured_name, plugin))) = configured.next() else {
@@ -167,10 +142,11 @@ async fn load_plugins_from_layer_stack_with_scope(
                 .ok()
                 .and_then(|id| marketplace_sources.get(id.marketplace_name()).cloned());
             let store = store.clone();
-            let scope = Arc::clone(&scope);
+            let lease = leases.remove(&configured_name);
             in_flight.spawn(async move {
-                let (plugin, retryable_failure) =
-                    load_plugin(configured_name, &plugin, &store, &scope, expected_source).await;
+                let (plugin, retryable_failure) = load_plugin(
+                    configured_name, &plugin, &store, expected_source, lease,
+                ).await;
                 (index, plugin, retryable_failure)
             });
         }
@@ -190,49 +166,13 @@ async fn load_plugins_from_layer_stack_with_scope(
         .collect::<Vec<_>>();
     Ok(LoadedPlugins {
         plugins,
+        remote_ids,
         retryable_failure,
     })
 }
 
-/// Load hooks from enabled plugins without loading their MCP servers, or apps.
-pub async fn load_plugin_hooks_from_layer_stack(
-    config_layer_stack: &ConfigLayerStack,
-    extra_plugins: HashMap<String, PluginConfig>,
-    store: &PluginStore,
-    remote_global_catalog_active: bool,
-) -> PluginHookLoadOutcome {
-    let plugins = load_plugins_from_layer_stack_with_scope(
-        config_layer_stack,
-        extra_plugins,
-        store,
-        remote_global_catalog_active,
-        PluginLoadScope::HooksOnly,
-    )
-    .await;
-    let plugins = match plugins {
-        Ok(loaded) => loaded.plugins,
-        Err(warning) => {
-            return PluginHookLoadOutcome {
-                hook_sources: Vec::new(),
-                hook_load_warnings: vec![warning],
-            };
-        }
-    };
-    let mut hook_load_warnings = plugin_load_warnings(&plugins);
-    hook_load_warnings.extend(
-        plugins
-            .iter()
-            .filter(|plugin| plugin.is_active())
-            .flat_map(|plugin| plugin.hook_load_warnings.iter().cloned()),
-    );
-    PluginHookLoadOutcome {
-        hook_sources: plugins
-            .iter()
-            .filter(|plugin| plugin.is_active())
-            .flat_map(|plugin| plugin.hook_sources.iter().cloned())
-            .collect(),
-        hook_load_warnings,
-    }
+fn remote_plugin_key(key: &str) -> bool {
+    PluginId::parse(key).is_ok_and(|id| crate::remote::is_remote_marketplace(id.marketplace_name()))
 }
 
 fn merge_configured_plugins_with_remote_installed(
@@ -241,6 +181,18 @@ fn merge_configured_plugins_with_remote_installed(
     store: &PluginStore,
     remote_global_catalog_active: bool,
 ) -> HashMap<String, PluginConfig> {
+    // Local settings can restrict an admitted remote installation, never admit one.
+    let mut extra_plugins = extra_plugins;
+    configured_plugins.retain(|key, config| {
+        if !remote_plugin_key(key) {
+            return true;
+        }
+        if let Some(remote) = extra_plugins.get_mut(key) {
+            remote.enabled &= config.enabled;
+            remote.mcp_servers = std::mem::take(&mut config.mcp_servers);
+        }
+        false
+    });
     if remote_global_catalog_active {
         configured_plugins.retain(|plugin_key, _| match PluginId::parse(plugin_key) {
             Ok(plugin_id) => plugin_id.marketplace_name() != crate::OPENAI_CURATED_MARKETPLACE_NAME,
@@ -267,11 +219,9 @@ fn merge_configured_plugins_with_remote_installed(
     }
 
     for (plugin_key, plugin_config) in extra_plugins {
-        let remote_curated_plugin_name = installed_plugin_name_for_marketplace(
-            &plugin_key,
-            REMOTE_GLOBAL_MARKETPLACE_NAME,
-            store,
-        );
+        let remote_curated_plugin_name = PluginId::parse(&plugin_key).ok()
+            .filter(|id| id.marketplace_name() == REMOTE_GLOBAL_MARKETPLACE_NAME)
+            .map(|id| id.plugin_name().to_owned());
         let local_curated_plugin_keys = remote_curated_plugin_name
             .as_ref()
             .and_then(|plugin_name| local_curated_installed_plugin_keys.get(plugin_name));
@@ -286,32 +236,22 @@ fn merge_configured_plugins_with_remote_installed(
     configured_plugins
 }
 
-fn installed_plugin_name_for_marketplace(
-    plugin_key: &str,
-    marketplace_name: &str,
-    store: &PluginStore,
-) -> Option<String> {
-    let plugin_id = PluginId::parse(plugin_key).ok()?;
-    if plugin_id.marketplace_name() != marketplace_name {
-        return None;
-    }
-    store.active_plugin_root(&plugin_id)?;
-    Some(plugin_id.plugin_name().to_string())
+/// A verified remote projection owns the exact committed publications it admitted.
+/// Keep each lease until its corresponding capability load finishes.
+#[derive(Default)]
+pub(crate) struct ProjectedPlugins {
+    configs: HashMap<String, PluginConfig>,
+    leases: HashMap<String, crate::store::PluginReadLease>,
+    remote_ids: HashMap<String, String>,
+    pub(crate) retryable_failure: bool,
 }
 
-pub fn remote_installed_plugins_to_config(
+pub(crate) fn project_remote_installed_plugins(
     plugins: &[RemoteInstalledPlugin],
     store: &PluginStore,
-) -> HashMap<String, PluginConfig> {
-    remote_installed_entries_to_config(
-        plugins.iter().map(|plugin| {
-            (
-                plugin.name.as_str(),
-                plugin.marketplace_name.as_str(),
-                plugin.id.as_str(),
-                plugin.enabled,
-            )
-        }),
+) -> ProjectedPlugins {
+    remote_installed_plugin_seed_to_config(
+        &crate::remote::remote_installed_plugins_seed_entries(plugins),
         store,
     )
 }
@@ -320,64 +260,53 @@ pub fn remote_installed_plugins_to_config(
 pub(crate) fn remote_installed_plugin_seed_to_config(
     plugins: &[RemoteInstalledPluginSeedEntry],
     store: &PluginStore,
-) -> HashMap<String, PluginConfig> {
-    remote_installed_entries_to_config(
-        plugins.iter().map(|plugin| {
-            (
-                plugin.name.as_str(),
-                plugin.marketplace_name.as_str(),
-                plugin.id.as_str(),
-                plugin.enabled,
-            )
-        }),
-        store,
-    )
-}
-
-fn remote_installed_entries_to_config<'a>(
-    plugins: impl Iterator<Item = (&'a str, &'a str, &'a str, bool)>,
-    store: &PluginStore,
-) -> HashMap<String, PluginConfig> {
-    plugins
-        .filter_map(|(name, marketplace_name, remote_id, enabled)| {
-            let plugin_id = match PluginId::new(name.to_string(), marketplace_name.to_string()) {
-                Ok(plugin_id) => plugin_id,
-                Err(err) => {
-                    warn!(
-                        plugin = %name,
-                        remote_id = %remote_id,
-                        error = %err,
-                        "ignoring invalid remote installed plugin name"
-                    );
-                    return None;
-                }
-            };
-            // The same local name/marketplace can refer to different remote
-            // bundles. Only project a committed exact identity, including seeds.
-            if store.committed_remote_plugin_id(&plugin_id).ok().flatten().as_deref() != Some(remote_id) {
-                return None;
+) -> ProjectedPlugins {
+    let mut projected = ProjectedPlugins::default();
+    for entry in plugins {
+        let Ok(id) = PluginId::new(entry.name.clone(), entry.marketplace_name.clone()) else {
+            warn!(plugin = %entry.name, remote_id = %entry.id, "ignoring invalid remote installed plugin name");
+            continue;
+        };
+        if !crate::remote::is_remote_marketplace(id.marketplace_name()) {
+            continue;
+        }
+        let key = id.as_key();
+        let lease = match store.read_plugin(&id) {
+            Ok(lease) => lease,
+            Err(err) => {
+                warn!(plugin = %key, %err, "could not inspect remote plugin installation");
+                projected.retryable_failure = true;
+                continue;
             }
-            Some((
-                plugin_id.as_key(),
-                PluginConfig {
-                    enabled,
-                    mcp_servers: HashMap::new(),
-                },
-            ))
-        })
-        .collect()
+        };
+        // A missing bundle can be installed by sync after this observation.
+        // Never cache an incomplete projection indefinitely.
+        if !matches!(store.remote_plugin_id(&id), Ok(Some(remote_id)) if remote_id == entry.id) {
+            projected.retryable_failure = true;
+            continue;
+        }
+        projected.leases.insert(key.clone(), lease);
+        projected.remote_ids.insert(key.clone(), entry.id.clone());
+        projected.configs.insert(key, PluginConfig {
+            enabled: entry.enabled,
+            mcp_servers: HashMap::new(),
+        });
+    }
+    projected
 }
 
 async fn load_plugin(
     config_name: String,
     plugin: &PluginConfig,
     store: &PluginStore,
-    scope: &PluginLoadScope,
     expected_source: Option<Result<String, String>>,
+    verified: Option<crate::store::PluginReadLease>,
 ) -> (LoadedPlugin<McpServerConfig>, bool) {
     let plugin_id = PluginId::parse(&config_name);
     let installation_retryable = plugin_id.is_ok();
-    let installation = if let Ok(plugin_id) = &plugin_id {
+    let installation = if let Some(lease) = verified {
+        Ok(lease)
+    } else if let Ok(plugin_id) = &plugin_id {
         let plugin_id = plugin_id.clone();
         let store = store.clone();
         tokio::task::spawn_blocking(move || store.read_plugin(&plugin_id)).await
@@ -482,33 +411,26 @@ async fn load_plugin(
         })
         .await
     };
-    let mut retryable_failure = false;
-    let hooks = match scope {
-        PluginLoadScope::Full => {
-            loaded_plugin.manifest_name = Some(manifest.display_name().to_string());
-            loaded_plugin.manifest_description = manifest.description.clone();
-            let mcp = async {
-                discover_plugin_mcp_servers_from_manifest(
-                    plugin_root.as_path(),
-                    manifest_paths,
-                    Some(&plugin.mcp_servers),
-                )
-                .await
-            };
-            let (mcp_servers, apps, hooks) = tokio::join!(
-                mcp,
-                discover_plugin_apps_from_manifest(plugin_root.as_path(), manifest_paths),
-                hooks,
-            );
-            loaded_plugin.mcp_servers = mcp_servers.mcp_servers;
-            loaded_plugin.apps = apps.apps;
-            retryable_failure |= mcp_servers.retryable_failure || apps.retryable_failure;
-            loaded_plugin.load_warnings.extend(mcp_servers.warnings);
-            loaded_plugin.load_warnings.extend(apps.warnings);
-            hooks
-        }
-        PluginLoadScope::HooksOnly => hooks.await,
+    loaded_plugin.manifest_name = Some(manifest.display_name().to_string());
+    loaded_plugin.manifest_description = manifest.description.clone();
+    let mcp = async {
+        discover_plugin_mcp_servers_from_manifest(
+            plugin_root.as_path(),
+            manifest_paths,
+            Some(&plugin.mcp_servers),
+        )
+        .await
     };
+    let (mcp_servers, apps, hooks) = tokio::join!(
+        mcp,
+        discover_plugin_apps_from_manifest(plugin_root.as_path(), manifest_paths),
+        hooks,
+    );
+    loaded_plugin.mcp_servers = mcp_servers.mcp_servers;
+    loaded_plugin.apps = apps.apps;
+    let mut retryable_failure = mcp_servers.retryable_failure || apps.retryable_failure;
+    loaded_plugin.load_warnings.extend(mcp_servers.warnings);
+    loaded_plugin.load_warnings.extend(apps.warnings);
     match hooks {
         Ok(hooks) => {
             loaded_plugin.hook_sources = hooks.sources;

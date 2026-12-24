@@ -699,9 +699,7 @@ fn duplicate_db_paths(rows_by_key: &HashMap<PathBuf, Vec<&ThreadStateAuditRow>>)
 }
 
 fn source_category(source: &str) -> &'static str {
-    let parsed = serde_json::from_str::<SessionSource>(source)
-        .or_else(|_| serde_json::from_value(serde_json::Value::String(source.to_string())));
-    let Ok(source) = parsed else {
+    let Ok(source) = codex_state::thread_metadata_codec::decode::<SessionSource>(source) else {
         return "unparsable";
     };
 
@@ -711,7 +709,6 @@ fn source_category(source: &str) -> &'static str {
         SessionSource::Exec => "exec",
         SessionSource::Mcp => "mcp",
         SessionSource::Custom(_) => "custom",
-        SessionSource::SubAgent(SubAgentSource::Review) => "subagent:review",
         SessionSource::SubAgent(SubAgentSource::Compact) => "subagent:compact",
         SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }) => "subagent:thread_spawn",
         SessionSource::SubAgent(SubAgentSource::Other(_)) => "subagent:other",

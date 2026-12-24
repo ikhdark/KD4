@@ -11,6 +11,39 @@ use super::ToolHistoryState;
 use super::operation_archive;
 use super::output_call_id;
 
+#[derive(Clone, Copy)]
+pub(super) enum DirectoryKind {
+    Pins,
+    InterruptedInput,
+}
+
+impl DirectoryKind {
+    pub(super) fn for_source(source: &str) -> Option<Self> {
+        match source {
+            "artifact_directory" | "additional_context_directory" => Some(Self::Pins),
+            "interrupted_input" => Some(Self::InterruptedInput),
+            _ => None,
+        }
+    }
+
+    pub(super) fn for_origin(origin: &str) -> Option<Self> {
+        Self::for_source(origin.strip_prefix("context:")?)
+    }
+}
+
+// Only follow the host's recovery envelope, never arbitrary IDs in the
+// interrupted user's prompt. A collision can suffix the reserved key.
+pub(super) fn interrupted_input_members(context: &serde_json::Value) -> BTreeSet<String> {
+    context.as_object().into_iter().flatten().filter_map(|(key, entry)| {
+        if !key.starts_with("__codex_additional_context_recovery__") {
+            return None;
+        }
+        let notice = entry["value"].as_str()?.strip_prefix("INCOMPLETE INLINE CONTEXT:")?;
+        let reference = serde_json::from_str::<serde_json::Value>(&notice[notice.find('{')?..]).ok()?;
+        reference["artifact_id"].as_str().map(str::to_owned)
+    }).collect()
+}
+
 impl ToolHistoryState {
     /// Retired steering is archived on a UI lifecycle item, not in the
     /// sampling history. Rebuild its reachability only from the selected
@@ -28,6 +61,31 @@ impl ToolHistoryState {
         }
     }
 
+    /// Pending prompts also live outside the model history. These roots
+    /// must survive pre-input compaction and cold installation before the
+    /// receipt can be archived. Like UI roots they are not inherited by forks.
+    pub fn pin_pending_context_sources<'a>(&mut self, payloads: impl IntoIterator<Item = &'a str>) {
+        for id in self.internal_artifact_references(payloads) {
+            if self.internal_artifact_origins.get(&id).is_some_and(|origin| {
+                matches!(origin.0.as_str(), "context:additional_context" | "context:additional_context_directory")
+            }) {
+                self.interrupted_steer_artifacts.insert(id);
+            }
+        }
+    }
+
+    /// Ledger custody is not permission to expose a pending (or rejected)
+    /// prompt through the compactor's overflow directory. Its source must
+    /// first become reachable through recorded history or a UI archive.
+    pub fn for_artifact_directory(&self, items: &[ResponseItem]) -> Self {
+        let mut retained = self.clone();
+        retained.interrupted_steer_artifacts.retain(|id| {
+            self.internal_artifact_origins.get(id).is_some_and(|origin| origin.0 == "context:interrupted_input")
+        });
+        retained.retain_for_history(items);
+        retained
+    }
+
     pub fn retain_for_history(&mut self, items: &[ResponseItem]) {
         let serialized = if self.internal_artifact_origins.is_empty() {
             String::new()
@@ -35,26 +93,13 @@ impl ToolHistoryState {
             serde_json::to_string(items).unwrap_or_default()
         };
         let references = self.internal_artifact_references([serialized.as_str()]);
-        // Legacy directories are hydrated on load. If exact membership could
-        // not be read/authenticated, do not guess and delete their dependencies.
-        if self
-            .internal_artifact_origins
-            .iter()
-            .any(|(id, ArtifactOrigin(source, _, _, _))| {
-                source == "context:artifact_directory"
-                    && references.contains(id)
-                    && !self.artifact_directory_members.contains_key(id)
-            })
-        {
-            return;
-        }
-        // Candidate references require typed receipts or explicit reads, not
-        // coincidental IDs in prose. Host context directories keep their path.
+        // Include UI-only recovery roots in the same transitive closure.
         let mut artifacts = references.clone();
+        artifacts.extend(self.interrupted_steer_artifacts.iter().cloned());
         let mut pending = artifacts.iter().cloned().collect::<Vec<_>>();
         while let Some(id) = pending.pop() {
             if self.internal_artifact_origins.get(&id).is_some_and(
-                |ArtifactOrigin(source, _, _, _)| source == "context:artifact_directory",
+                |ArtifactOrigin(source, _, _, _)| DirectoryKind::for_origin(source).is_some(),
             ) && !self.artifact_directory_members.contains_key(&id)
             {
                 return;
@@ -65,6 +110,13 @@ impl ToolHistoryState {
                 .into_iter()
                 .flatten()
             {
+                if self.internal_artifact_origins.get(&id).is_some_and(|origin| origin.0 == "context:interrupted_input")
+                    && !self.internal_artifact_origins.get(member).is_some_and(|origin| {
+                        matches!(origin.0.as_str(), "context:additional_context" | "context:additional_context_directory")
+                    })
+                {
+                    continue;
+                }
                 if artifacts.insert(member.clone()) {
                     pending.push(member.clone());
                 }
@@ -146,7 +198,6 @@ impl ToolHistoryState {
         self.internal_artifact_origins
             .retain(|id, ArtifactOrigin(call_id, _, _, _)| {
                 artifacts.contains(id)
-                    || self.interrupted_steer_artifacts.contains(id)
                     || nested_references.contains(id)
                     || (!call_id.starts_with("context:") && live.contains(call_id))
             });

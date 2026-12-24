@@ -8,7 +8,6 @@ use crate::context::TaskCapsuleFragment;
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::Assignment;
 use codex_agent_task_store::AssignmentId;
-use codex_agent_task_store::AssignmentKind;
 use codex_agent_task_store::Attempt;
 use codex_agent_task_store::CriterionStatus;
 use codex_agent_task_store::DependencyAdmission;
@@ -36,16 +35,12 @@ pub(super) async fn construct_and_attach_task_capsule(
         .chain(&assignment.write_scope)
         .cloned()
         .collect::<Vec<_>>();
-    let normalized_handles = normalize_relevant_handles(repo_root, &scopes, handles).await?;
+    let (normalized_handles, diagnostic_scopes) = normalize_relevant_handles(repo_root, &scopes, handles).await?;
 
-    // Review the proposed integrated sources, not just optional navigation hints.
-    // Ordinary investigation keeps its handle-only diagnostic footprint.
-    let manifest_scopes = if assignment.independent_review {
-        store.review_candidate_scopes(assignment).await?
-    } else if assignment.write_scope.is_empty() {
-        normalized_handles.iter().map(|handle| RepoScope { path: match handle {
-            TaskCapsuleHandle::File { path, .. } | TaskCapsuleHandle::Symbol { path, .. } => path.clone(),
-        }, recursive: false }).collect::<Vec<_>>()
+    // Only writers need a complete scope baseline. Investigation handles
+    // supply diagnostic identities without expanding read authority.
+    let manifest_scopes = if assignment.write_scope.is_empty() {
+        diagnostic_scopes
     } else { assignment.write_scope.clone() };
     let manifest_root = repo_root.to_path_buf();
     let capture = tokio::task::spawn_blocking(move ||
@@ -53,10 +48,6 @@ pub(super) async fn construct_and_attach_task_capsule(
         .await;
     let (source_manifest, source_manifest_error) = match capture {
         Ok(Ok(manifest)) => (Some(manifest), None),
-        Ok(Err(StoreError::InvalidScope(reason))) if assignment.independent_review => (
-            None,
-            Some(format!("review candidate unavailable: {reason}")),
-        ),
         Ok(Err(StoreError::Io(error))) if assignment.write_scope.is_empty() => (
             None,
             Some(format!("diagnostic source manifest unavailable: {}", error.kind())),
@@ -82,7 +73,6 @@ pub(super) async fn construct_and_attach_task_capsule(
         dependencies: assignment.dependencies.clone(),
         risk_hints: assignment.risk_hints.clone(),
         contract_claims: assignment.contract_claims.clone(),
-        relation: assignment.relation.clone(),
         integration_plan: assignment.integration_plan,
         relevant_handles: normalized_handles,
         workspace_epoch: assignment.start_epoch,
@@ -116,7 +106,7 @@ pub(super) async fn construct_and_attach_task_capsule(
 }
 
 /// Keep the canonical capsule complete. Large recursive write scopes need
-/// entry compaction; review manifests can also repeat the entire read scope.
+/// entry compaction; diagnostic handles can also repeat declared paths.
 pub(super) fn model_capsule_payload(payload: String) -> String {
     if ModelContextBudget::default().try_take(&TaskCapsuleFragment::new(payload.clone()).render()) {
         return payload;
@@ -187,8 +177,10 @@ async fn normalize_relevant_handles(
     repo_root: &Path,
     scopes: &[RepoScope],
     handles: Vec<RelevantHandle>,
-) -> Result<Vec<TaskCapsuleHandle>, StoreError> {
+) -> Result<(Vec<TaskCapsuleHandle>, Vec<RepoScope>), StoreError> {
     let mut normalized_handles = Vec::with_capacity(handles.len());
+    let mut manifest_paths = HashSet::new();
+    let mut diagnostic_scopes = Vec::new();
     let mut file_handles = HashSet::new();
     let mut symbol_handles = HashSet::new();
 
@@ -240,6 +232,9 @@ async fn normalize_relevant_handles(
             Err(error) => return Err(StoreError::Io(error)),
         };
 
+        if manifest_paths.insert(path_key.clone()) {
+            diagnostic_scopes.push(RepoScope { path: path.clone(), recursive: false });
+        }
         match handle {
             RelevantHandle::File { .. } => {
                 if !file_handles.insert(path_key) {
@@ -274,23 +269,9 @@ async fn normalize_relevant_handles(
             }
         }
     }
-    Ok(normalized_handles)
+    Ok((normalized_handles, diagnostic_scopes))
 }
 
-// Select from the admitted contract, never the task name or objective text.
-// Independent review can also cover root-owned work without a sealed target.
-fn append_assignment_guidance(instructions: &mut String, assignment: &Assignment) {
-    instructions.push_str(guidance::ASSIGNMENT_PRIORITIES);
-    match assignment.assignment_kind {
-        AssignmentKind::ScopedWrite => instructions.push_str(guidance::IMPLEMENTER),
-        AssignmentKind::ReadOnly | AssignmentKind::Review => {
-            instructions.push_str(guidance::REVIEWER);
-            if assignment.independent_review || assignment.assignment_kind == AssignmentKind::Review {
-                instructions.push_str(guidance::INDEPENDENT_REVIEW);
-            }
-        }
-    }
-}
 // Keep receipt instructions in child configuration, not the canonical capsule.
 // Select access guidance and its matching receipt example together.
 pub(super) fn append_worker_instructions(
@@ -302,17 +283,16 @@ pub(super) fn append_worker_instructions(
         instructions.push_str("\n\n");
     }
     instructions.push_str(guidance::TYPED_RECEIPT_LIFECYCLE);
-    append_assignment_guidance(instructions, assignment);
+    instructions.push_str(guidance::ASSIGNMENT_PRIORITIES);
     let declared_changes = if assignment.write_scope.is_empty() {
+        instructions.push_str(guidance::INVESTIGATOR);
         instructions.push_str(guidance::TYPED_READ_ONLY);
         serde_json::json!([])
     } else {
+        instructions.push_str(guidance::IMPLEMENTER);
         instructions.push_str(guidance::TYPED_WRITABLE_VALIDATION);
         serde_json::json!([{"path": "<repository-relative path>", "summary": "<change>"}])
     };
-    if assignment.relation.is_some() {
-        instructions.push_str(guidance::TYPED_RELATION_HANDOFF);
-    }
     if !assignment.dependencies.is_empty() {
         instructions.push_str(guidance::TYPED_DEPENDENCY_RECEIPTS);
     }

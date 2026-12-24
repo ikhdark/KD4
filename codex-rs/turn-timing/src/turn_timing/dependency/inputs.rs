@@ -9,7 +9,7 @@ use codex_protocol::protocol::{
 use serde_json::Value;
 
 use super::{NS_PER_MS, Span, ns};
-use crate::turn_timing::{ToolDispatchOutcome, labels::AttemptRetention};
+use crate::turn_timing::{NestedParentGap, ToolDispatchOutcome, labels::AttemptRetention};
 use codex_protocol::timing::ModelAttemptOutcome;
 
 type Unique<'a, K, V> = HashMap<K, Option<&'a V>>;
@@ -40,8 +40,27 @@ pub(super) fn nested_key(call: &TurnTimingToolCall) -> Option<(&str, &str)> {
 fn closure_rows<'a>(timing: &'a TurnTiming, name: &str) -> Option<&'a [Value]> {
     let packet = timing.measurement_evidence.as_ref()?.get(name)?;
     let rows = packet["rows"].as_array()?;
-    (packet["complete"] == true && packet["schemaVersion"] == 1
-        && packet["actualCount"].as_u64()? == rows.len() as u64).then_some(rows)
+    let actual = packet["actualCount"].as_u64()?;
+    if packet["schemaVersion"] != 1 || actual == u64::MAX { return None; }
+    // Legacy incomplete maps could overwrite a duplicate key. Only the
+    // keyed producer accounts for every duplicate, including at capacity.
+    let (duplicates, dropped) = match (packet.get("duplicateCount"), packet.get("droppedCount")) {
+        (None, None) => (0, 0),
+        (Some(duplicates), Some(dropped)) => (duplicates.as_u64()?, dropped.as_u64()?),
+        _ => return None,
+    };
+    let ambiguous = rows.iter().filter(|row| row["ambiguous"] == true).count() as u64;
+    (packet["complete"].as_bool()? == (actual == rows.len() as u64)
+        && (duplicates == 0) == (ambiguous == 0) && ambiguous <= duplicates
+        && (rows.len() as u64).checked_add(duplicates)?.checked_add(dropped)? == actual)
+        .then_some(rows)
+}
+
+fn index_closure<'a, K: Eq + std::hash::Hash>(
+    index: &mut Unique<'a, K, Value>, key: K, row: &'a Value,
+) {
+    index.entry(key).and_modify(|value| *value = None)
+        .or_insert_with(|| row.get("ambiguous").is_none().then_some(row));
 }
 
 impl<'a> Inputs<'a> {
@@ -71,7 +90,7 @@ impl<'a> Inputs<'a> {
         }
         for row in closure_rows(timing, "nestedParentJoins").into_iter().flatten() {
             if let Some(key) = row["cellId"].as_str().zip(row["runtimeCallId"].as_str()) {
-                index_unique(&mut indexing.parent_joins, key, row);
+                index_closure(&mut indexing.parent_joins, key, row);
             }
         }
         for tool in &timing.tool_calls {
@@ -89,12 +108,18 @@ impl<'a> Inputs<'a> {
         }
         for row in closure_rows(timing, "requestOwnerClosures").into_iter().flatten() {
             if let Some(id) = row["samplingRequestId"].as_str() {
-                index_unique(&mut indexing.requests, id, row);
+                index_closure(&mut indexing.requests, id, row);
+            }
+        }
+        let mut seen_requests = HashSet::new();
+        for id in timing.model_requests.iter().filter_map(|request| request.sampling_request_id.as_deref()) {
+            if id.is_empty() || !seen_requests.insert(id) {
+                indexing.requests.remove(id);
             }
         }
         for row in closure_rows(timing, "toolOwnerClosures").into_iter().flatten() {
             if let Some(id) = row["executionId"].as_str() {
-                index_unique(&mut indexing.tools, id, row);
+                index_closure(&mut indexing.tools, id, row);
             }
         }
         if let Some(rows) = timing.recovery_telemetry.as_ref()
@@ -173,14 +198,40 @@ impl<'a> Inputs<'a> {
     // completion. Bind to both the sampling identity and its physical inventory.
     pub(in crate::turn_timing) fn request_end(&self, request: &TurnTimingModelRequest) -> Option<u64> {
         if request.completed_ms.is_some() { return request.completed_ms; }
+        let dispatch = request.dispatch_ms?;
         let row = self.requests.get(request.sampling_request_id.as_deref()?).copied().flatten()?;
         if row["basis"] != "sampling_future_scope_exit" || row["providerCompleted"] != false
-            || row["dispatchMs"].as_u64() != request.dispatch_ms
+            || row["dispatchMs"].as_u64()? != dispatch
             || !row["physicalAttemptIds"].as_array().is_some_and(|ids| ids.iter()
                 .map(Value::as_str)
                 .eq(request.physical_attempt_ids.iter().map(|id| Some(id.as_str()))))
         { return None; }
-        row["ownerEndMs"].as_u64()
+        row["ownerEndMs"].as_u64().filter(|end| *end >= dispatch)
+    }
+
+    pub(super) fn missing_join_reason(
+        &self, child: &TurnTimingToolCall, parent: Option<&TurnTimingToolCall>,
+    ) -> &'static str {
+        let join = nested_key(child).and_then(|key| self.parent_joins.get(&key));
+        let gap = self.nested_row(child).and_then(|row| row.get("parentJoinGap"));
+        if join.is_some_and(Option::is_none) || (join.is_some() && gap.is_some()) {
+            return NestedParentGap::Ambiguous.as_str();
+        }
+        if let Some(gap) = gap {
+            return gap.as_str().and_then(NestedParentGap::from_wire)
+                .map_or("nested_parent_join_invalid", NestedParentGap::as_str);
+        }
+        let cancelled = |call: &TurnTimingToolCall| matches!(
+            call.outcome.as_deref().and_then(ToolDispatchOutcome::from_wire),
+            Some(ToolDispatchOutcome::Cancelled | ToolDispatchOutcome::Interrupted | ToolDispatchOutcome::Aborted)
+        );
+        if cancelled(child) || parent.is_some_and(cancelled) {
+            NestedParentGap::Cancelled.as_str()
+        } else if join.is_some() {
+            "nested_parent_join_not_usable"
+        } else {
+            "nested_parent_join_not_recorded"
+        }
     }
 
     // A cancelled/interrupted dispatch owner can close its own work envelope;

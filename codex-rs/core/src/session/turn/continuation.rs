@@ -98,11 +98,7 @@ pub(super) fn settle_continuation(
                 // Same ceiling chain as the exec cell budget: a message
                 // that survived cell projection must not bounce to a
                 // model re-emission turn here.
-                turn_context
-                    .config
-                    .tool_output_token_limit
-                    .unwrap_or(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
-                    .min(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL),
+                crate::tools::code_mode::packet_output_limit(turn_context),
             )
         });
     if authoritative_wait_terminal_surface.is_none()

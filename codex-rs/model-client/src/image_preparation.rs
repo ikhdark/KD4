@@ -49,7 +49,7 @@ static IMAGE_HISTORY_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::c
 
 #[derive(Clone, Copy)]
 enum IngressPass {
-    /// [`prepare_required_user_images`] on each message, or only on user ones.
+    /// Require successful image preparation on each message, or only on user ones.
     Required { user_only: bool },
     /// [`prepare_response_items`].
     BestEffort,
@@ -96,8 +96,7 @@ impl IngressPass {
     }
 }
 
-/// [`prepare_required_user_images`] for an async owner: the same required
-/// ingress contract, with a cold conversion kept off the async runtime.
+/// Require successful ingress and keep cold image conversion off the async runtime.
 pub async fn prepare_required_user_images_async(item: ResponseItem) -> std::io::Result<ResponseItem> {
     let pass = IngressPass::Required { user_only: false };
     let (mut items, prepared) = prepare_off_runtime(&IMAGE_INGRESS_PERMITS, vec![item], pass).await;
@@ -169,21 +168,6 @@ async fn prepare_off_runtime(
 
 // Select wire detail after choosing the complete fallback representation.
 type PromptItemOverrides = crate::client_common::PromptItemOverrides;
-
-pub fn for_model_image_detail(
-    items: Arc<[ResponseItem]>,
-    supports_original: bool,
-) -> std::io::Result<codex_api::ResponsesInput> {
-    project_model_image_detail(
-        items,
-        EMPTY_OVERRIDES.clone(),
-        supports_original,
-        None,
-    )
-}
-
-static EMPTY_OVERRIDES: std::sync::LazyLock<Arc<PromptItemOverrides>> =
-    std::sync::LazyLock::new(Arc::default);
 
 fn cached_image_projection(
     items: &Arc<[ResponseItem]>,
@@ -408,13 +392,6 @@ pub fn response_items_need_preparation(items: &[ResponseItem]) -> bool {
         | ResponseItem::ConfigurationUpdate { .. }
         | ResponseItem::Other => false,
     })
-}
-
-pub fn prepare_required_user_images(item: &mut ResponseItem) -> std::io::Result<()> {
-    if let ResponseItem::Message { content, .. } = item {
-        try_prepare_message_content(content, MessageImagePolicy::RequiredIngress, None)?;
-    }
-    Ok(())
 }
 
 pub fn image_input_count(items: &[ResponseItem]) -> usize {

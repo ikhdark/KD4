@@ -13,8 +13,7 @@ use crate::startup_sync::curated_plugins_repo_path;
 use crate::startup_sync::read_curated_plugins_sha;
 use crate::store::PluginStoreError;
 use codex_config::ConfigLayerStack;
-use codex_config::PluginConfigEdit;
-use codex_config::apply_user_plugin_config_edits_blocking;
+use codex_config::clear_user_plugin_config_blocking;
 use codex_config::restore_user_plugin_enabled_blocking;
 use codex_config::set_user_plugin_enabled_blocking_with_restore;
 use codex_plugin::PluginCapabilitySummary;
@@ -134,17 +133,6 @@ impl PluginsManager {
             None => None,
         };
         metadata
-    }
-
-    pub fn telemetry_metadata_for_plugin_id(
-        &self,
-        plugin_id: &PluginId,
-    ) -> PluginTelemetryMetadata {
-        PluginTelemetryMetadata {
-            plugin_id: Some(plugin_id.clone()),
-            remote_plugin_id: self.remote_plugin_id_for(plugin_id),
-            capability_summary: None,
-        }
     }
 
     pub fn telemetry_metadata_for_plugin_id_with_remote_id(
@@ -354,7 +342,7 @@ impl PluginsManager {
         if let Some(analytics_events_client) = analytics_events_client {
             analytics_events_client.track_plugin_install_failed(
                 self.telemetry_metadata_for_plugin_id_async(plugin_id).await,
-                self.plugin_install_source,
+                codex_analytics::PluginInstallSource::Manual,
                 error_type.to_string(),
             );
         }
@@ -536,11 +524,9 @@ impl PluginsManager {
         let retired = tokio::task::spawn_blocking(move || -> Result<_, PluginUninstallError> {
             let mut pending_uninstall = store.begin_uninstall(&uninstall_id)?;
             pending_uninstall.prepare_config_clear(codex_home.as_path(), &uninstall_id)?;
-            let clear_result = apply_user_plugin_config_edits_blocking(
+            let clear_result = clear_user_plugin_config_blocking(
                 codex_home.as_path(),
-                vec![PluginConfigEdit::Clear {
-                    plugin_key: uninstall_id.as_key(),
-                }],
+                &uninstall_id.as_key(),
             );
             if let Err(err) = clear_result {
                 if codex_file_system::atomic_write_error_was_published(&err) {

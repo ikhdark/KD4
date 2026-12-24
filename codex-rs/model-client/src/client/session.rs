@@ -13,7 +13,39 @@ use crate::client_common::ResponseAttemptIdentity;
 use super::logical_context_hash;
 use super::request_measurements::LogicalInputMeasurementCache;
 use super::transport::websocket_connection_expiring;
-use super::{ModelClient, ModelClientSession, PredecessorRepairAffinity, WebsocketSession};
+use super::{ModelClient, ModelClientSession, WebsocketSession, WebsocketSetupFingerprint};
+
+/// Belongs to the live turn, never the cached socket. A replacement after
+/// predecessor eviction may receive a fresh token that supersedes the old route.
+#[derive(Default)]
+pub(super) struct TurnRouting {
+    setup: Option<WebsocketSetupFingerprint>,
+    model: String,
+    pub(super) issued: Arc<OnceLock<String>>,
+    predecessor: Option<String>,
+}
+
+impl TurnRouting {
+    pub(super) fn bind(&mut self, setup: Option<WebsocketSetupFingerprint>, model: &str) {
+        if setup.is_none() || self.setup != setup || self.model != model {
+            *self = Self { setup, model: model.to_owned(), ..Default::default() };
+        }
+    }
+
+    pub(super) fn get(&self) -> Option<&str> {
+        self.issued.get().map(String::as_str).or(self.predecessor.as_deref())
+    }
+
+    /// Losing speculative dials must not populate the live once-lock.
+    pub(super) fn detached(&self) -> Self {
+        Self {
+            setup: self.setup,
+            model: self.model.clone(),
+            issued: Arc::new(self.issued.as_ref().clone()),
+            predecessor: self.predecessor.clone(),
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct WebsocketTransportCache {
@@ -103,7 +135,6 @@ impl ModelClient {
             dispatched_account: None,
             stream_retry_source: None,
             preconnect_failure_credit: false,
-            prepared_startup_websocket_attempt: None,
             tool_history_fail_open_pending: false,
             request_entered_transport: false,
             steer_redial: None,
@@ -117,8 +148,7 @@ impl ModelClient {
             logical_context_hash: logical_context_hash::LogicalContextHash::default(),
             logical_input_measurements: LogicalInputMeasurementCache::default(),
             prompt_context_measurements: Arc::clone(&self.state.prompt_context_measurements),
-            turn_state: Arc::new(OnceLock::new()),
-            predecessor_repair_affinity: None,
+            turn_state: TurnRouting::default(),
         }
     }
 
@@ -187,7 +217,6 @@ impl Drop for ModelClientSession {
             )
             && self.dispatched_account.is_some()
             && !self.tool_history_fail_open_pending
-            && !self.websocket_session.last_response_from_untraced_warmup
             && self.websocket_session.setup_fingerprint.is_some()
             && self.get_last_response().is_some_and(|response| !response.response_id.is_empty());
         let websocket_session = std::mem::take(&mut self.websocket_session);
@@ -199,12 +228,6 @@ impl Drop for ModelClientSession {
 }
 
 impl ModelClientSession {
-    /// Re-evaluate at the decision boundary, after tool execution. A freshly
-    /// admitted full replay can warm the next increment even at zero cached input.
-    pub fn cache_forecast(&mut self) -> &'static str {
-        self.current_cache_forecast().as_str()
-    }
-
     /// Replays and missing receipts cannot qualify a warm or cold decision.
     pub fn cache_warmth(&mut self) -> Option<bool> {
         match self.current_cache_forecast() {
@@ -317,7 +340,7 @@ impl ModelClientSession {
             // request. Only dispatch publishes the current scope on handoff.
             let route = self.dispatched_cache_scope.and_then(|scope| {
                 let request = socket.last_request.as_ref()?;
-                if socket.last_response_from_untraced_warmup || socket.cached_accepted_ancestry {
+                if socket.cached_accepted_ancestry {
                     return None;
                 }
                 Some(SteerRoute {
@@ -348,8 +371,9 @@ impl ModelClientSession {
     /// request back to the backend that rejected it or closed the stream.
     pub fn replace_websocket_for_recovery(&mut self) {
         self.reset_websocket_session();
-        self.turn_state = Arc::new(OnceLock::new());
-        self.predecessor_repair_affinity = None;
+        self.pending_websocket_preconnect = None;
+        self.preconnect_failure_setup = None;
+        self.turn_state = TurnRouting::default();
     }
 
     /// A missing predecessor invalidates response history, not the turn's route.
@@ -359,20 +383,20 @@ impl ModelClientSession {
             .websocket_session
             .setup_fingerprint
             .zip(self.websocket_session.last_request.as_ref())
+            .filter(|(setup, request)| {
+                self.turn_state.setup == Some(*setup) && self.turn_state.model == request.model
+            })
             .and_then(|(setup, request)| {
-                let turn_state = self.turn_state.get().or_else(|| {
-                    self.predecessor_repair_affinity
-                        .as_ref()
-                        .filter(|affinity| affinity.setup == setup && affinity.model == request.model)
-                        .map(|affinity| &affinity.turn_state)
-                })?;
-                Some(PredecessorRepairAffinity {
-                    setup,
+                Some(TurnRouting {
+                    setup: Some(setup),
                     model: request.model.clone(),
-                    turn_state: turn_state.clone(),
+                    predecessor: Some(self.turn_state.get()?.to_owned()),
+                    ..Default::default()
                 })
             });
         self.replace_websocket_for_recovery();
-        self.predecessor_repair_affinity = affinity;
+        if let Some(affinity) = affinity {
+            self.turn_state = affinity;
+        }
     }
 }

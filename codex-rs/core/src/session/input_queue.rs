@@ -154,23 +154,24 @@ pub(crate) struct TurnInputQueue {
 /// charges because history can commit a prefix before interruption.
 #[derive(Default)]
 pub(crate) struct InFlightTurnInput {
-    items: VecDeque<(TurnInput, Option<usize>)>,
+    // The marker belongs only to context injected by the preceding prompt.
+    items: VecDeque<(TurnInput, Option<usize>, bool)>,
     bytes: usize,
 }
 
 impl InFlightTurnInput {
-    pub(crate) fn inspected(items: &[TurnInput]) -> Self {
+    pub(crate) fn inspected(items: &[TurnInput], prompt_context: &HashSet<usize>) -> Self {
         let mut bytes = 0usize;
-        let items = items.iter().map(|item| {
+        let items = items.iter().enumerate().map(|(index, item)| {
             let charge = turn_input_size_bytes(item);
             bytes = bytes.saturating_add(charge);
-            (item.clone(), Some(charge))
+            (item.clone(), Some(charge), prompt_context.contains(&index))
         }).collect();
         Self { items, bytes }
     }
 
     fn retain_batch(&mut self, items: &[TurnInput], bytes: usize) {
-        self.items.extend(items.iter().cloned().map(|item| (item, None)));
+        self.items.extend(items.iter().cloned().map(|item| (item, None, false)));
         self.bytes = self.bytes.saturating_add(bytes);
     }
 
@@ -179,22 +180,48 @@ impl InFlightTurnInput {
     }
 
     pub(crate) fn front(&self) -> Option<&TurnInput> {
-        self.items.front().map(|(item, _)| item)
+        self.items.front().map(|(item, ..)| item)
     }
 
     pub(crate) fn acknowledge_front(&mut self) {
-        if let Some((item, charge)) = self.items.pop_front() {
+        if let Some((item, charge, _)) = self.items.pop_front() {
             // Only a stop before inspection can acknowledge an unpriced
             // entry; it subtracts that one item, never the uncommitted tail.
             self.bytes = self.bytes.saturating_sub(charge.unwrap_or_else(|| turn_input_size_bytes(&item)));
         }
     }
 
-    fn into_queue(self) -> TurnInputQueue {
-        let mut queue = TurnInputQueue {
-            items: self.items.into_iter().map(|(item, _)| item).collect(),
-            bytes: self.bytes,
+    /// Prior vetoes may have shortened the prefix. The not-yet-inspected
+    /// suffix still identifies this occurrence even for identical prompts.
+    pub(super) fn reject_prompt(&mut self, input: &[TurnInput], index: usize) {
+        let Some(end) = self.items.len().checked_sub(input.len() - index - 1) else {
+            return;
         };
+        let count = if index > 0 && matches!(&input[index - 1], TurnInput::AdditionalContext { .. }) {
+            2
+        } else {
+            1
+        };
+        let Some(start) = end.checked_sub(count) else { return };
+        let end = end + self.items.range(end..).take_while(|entry| entry.2).count();
+        for (item, charge, _) in self.items.drain(start..end) {
+            self.bytes = self.bytes.saturating_sub(charge.unwrap_or_else(|| turn_input_size_bytes(&item)));
+        }
+    }
+
+    fn into_queue(self) -> TurnInputQueue {
+        // A retained prompt will run inspection again. Only a leading
+        // injected suffix already has a committed prompt and needs replay.
+        let mut leading = true;
+        let mut queue = TurnInputQueue { items: Vec::new(), bytes: self.bytes };
+        for (item, charge, injected) in self.items {
+            leading &= injected;
+            if injected && !leading {
+                queue.bytes = queue.bytes.saturating_sub(charge.unwrap_or_default());
+            } else {
+                queue.items.push(item);
+            }
+        }
         queue.retain_live_starts();
         queue
     }
@@ -353,6 +380,36 @@ impl InputQueue {
         })
     }
 
+    /// Cancellation also owns detached turns. Never use this for input admission.
+    pub(super) async fn cancellation_state(
+        &self,
+        active_turn: &Mutex<Option<ActiveTurn>>,
+        sub_id: &str,
+    ) -> Option<Arc<Mutex<TurnState>>> {
+        let active = active_turn.lock().await;
+        active.as_ref().and_then(|active_turn| {
+            let matches = active_turn.task.as_ref().is_some_and(|task| task.turn_context.sub_id == sub_id)
+                || active_turn.terminal.as_ref().is_some_and(|terminal| terminal.turn_id() == sub_id);
+            matches.then(|| Arc::clone(&active_turn.turn_state))
+        })
+    }
+
+    pub(super) async fn unrecorded_steers(
+        &self,
+        turn_state: &Mutex<TurnState>,
+    ) -> Vec<Arc<super::input_receipts::AcceptedInputReceipt>> {
+        let state = turn_state.lock().await;
+        state.input_in_flight.items.iter().map(|(item, ..)| item)
+            .chain(&state.pending_input.items)
+            .filter_map(|item| match item {
+                TurnInput::UserInput { identity: UserInputIdentity::Receipted(receipt), .. }
+                    if !receipt.recorded.load(Ordering::Acquire) && receipt.is_steer() =>
+                    Some(Arc::clone(receipt)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Stop cancelled turn work without discarding independently accepted mail.
     #[expect(
         clippy::await_holding_invalid_type,
@@ -364,7 +421,7 @@ impl InputQueue {
         turn_state.clear_pending_waiters();
         let in_flight = std::mem::take(&mut turn_state.input_in_flight);
         let pending = std::mem::take(&mut turn_state.pending_input);
-        let mail = in_flight.items.into_iter().map(|(item, _)| item).chain(pending.items).filter_map(|item| {
+        let mail = in_flight.items.into_iter().map(|(item, ..)| item).chain(pending.items).filter_map(|item| {
             let TurnInput::InterAgentCommunication(mut mail) = item else { return None };
             if mail.is_recorded() { return None; }
             mail.may_start_turn = false;

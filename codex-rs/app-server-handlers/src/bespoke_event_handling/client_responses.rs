@@ -75,6 +75,24 @@ pub(super) fn recommended_user_input_response(
     })
 }
 
+// Keep the active flag until the listener has retired the request (or failed to do so).
+async fn finish_client_request(
+    thread_state: &Arc<Mutex<ThreadState>>,
+    pending_request_id: Option<RequestId>,
+    guard: ThreadWatchActiveGuard,
+) {
+    if let Some(pending_request_id) = pending_request_id
+        && let Err(error) =
+            resolve_server_request_on_thread_listener(thread_state, pending_request_id).await
+    {
+        error!(target: "codex_app_server_handlers::bespoke_event_handling",
+            ?error,
+            "failed to resolve server request on thread listener"
+        );
+    }
+    drop(guard);
+}
+
 pub(super) async fn on_request_user_input_response(
     event_turn_id: String,
     call_id: String,
@@ -84,16 +102,7 @@ pub(super) async fn on_request_user_input_response(
     thread_state: Arc<Mutex<ThreadState>>,
     user_input_guard: ThreadWatchActiveGuard,
 ) {
-    if let Some(pending_request_id) = pending_request_id
-        && let Err(error) =
-            resolve_server_request_on_thread_listener(&thread_state, pending_request_id).await
-    {
-        error!(target: "codex_app_server_handlers::bespoke_event_handling",
-            ?error,
-            "failed to resolve server request on thread listener"
-        );
-    }
-    drop(user_input_guard);
+    finish_client_request(&thread_state, pending_request_id, user_input_guard).await;
     let Some(response) = response else {
         return;
     };
@@ -238,16 +247,7 @@ pub(super) async fn on_mcp_server_elicitation_response(
     thread_state: Arc<Mutex<ThreadState>>,
     permission_guard: ThreadWatchActiveGuard,
 ) {
-    if let Some(pending_request_id) = pending_request_id
-        && let Err(error) =
-            resolve_server_request_on_thread_listener(&thread_state, pending_request_id).await
-    {
-        error!(target: "codex_app_server_handlers::bespoke_event_handling",
-            ?error,
-            "failed to resolve server request on thread listener"
-        );
-    }
-    drop(permission_guard);
+    finish_client_request(&thread_state, pending_request_id, permission_guard).await;
 
     let (response, failure) = match reply {
         Ok(response) => (response, None),
@@ -397,16 +397,12 @@ pub(super) async fn on_request_permissions_response(
         request_permissions_guard,
     } = pending_response;
     let response = receiver.await;
-    if let Some(pending_request_id) = pending_request_id.clone()
-        && let Err(error) =
-            resolve_server_request_on_thread_listener(&thread_state, pending_request_id).await
-    {
-        error!(target: "codex_app_server_handlers::bespoke_event_handling",
-            ?error,
-            "failed to resolve server request on thread listener"
-        );
-    }
-    drop(request_permissions_guard);
+    finish_client_request(
+        &thread_state,
+        pending_request_id.clone(),
+        request_permissions_guard,
+    )
+    .await;
     let Some(response) = request_permissions_response_from_client_result(
         requested_permissions,
         response,
@@ -520,16 +516,7 @@ pub(super) async fn on_file_change_request_approval_response(
     permission_guard: ThreadWatchActiveGuard,
 ) {
     let response = receiver.await;
-    if let Some(pending_request_id) = pending_request_id
-        && let Err(error) =
-            resolve_server_request_on_thread_listener(&thread_state, pending_request_id).await
-    {
-        error!(target: "codex_app_server_handlers::bespoke_event_handling",
-            ?error,
-            "failed to resolve server request on thread listener"
-        );
-    }
-    drop(permission_guard);
+    finish_client_request(&thread_state, pending_request_id, permission_guard).await;
     let decision = match response {
         Ok(Ok(value)) => {
             let response = serde_json::from_value::<FileChangeRequestApprovalResponse>(value)
@@ -590,16 +577,7 @@ pub(super) async fn on_command_execution_request_approval_response(
             "response_received": matches!(&response, Ok(Ok(_))),
         }),
     );
-    if let Some(pending_request_id) = pending_request_id
-        && let Err(error) =
-            resolve_server_request_on_thread_listener(&thread_state, pending_request_id).await
-    {
-        error!(target: "codex_app_server_handlers::bespoke_event_handling",
-            ?error,
-            "failed to resolve server request on thread listener"
-        );
-    }
-    drop(permission_guard);
+    finish_client_request(&thread_state, pending_request_id, permission_guard).await;
     let decision = match response {
         Ok(Ok(value)) => {
             let response = serde_json::from_value::<CommandExecutionRequestApprovalResponse>(value)

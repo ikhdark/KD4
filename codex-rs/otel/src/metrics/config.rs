@@ -5,16 +5,11 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
-pub enum MetricsExporter {
-    Otlp(OtelExporter),
-}
-
-#[derive(Clone, Debug)]
 pub struct MetricsConfig {
     pub(crate) environment: String,
     pub(crate) service_name: String,
     pub(crate) service_version: String,
-    pub(crate) exporter: MetricsExporter,
+    pub(crate) exporter: OtelExporter,
     pub(crate) export_interval: Option<Duration>,
     pub(crate) runtime_reader: bool,
     pub(crate) default_tags: BTreeMap<String, String>,
@@ -31,7 +26,7 @@ impl MetricsConfig {
             environment: environment.into(),
             service_name: service_name.into(),
             service_version: service_version.into(),
-            exporter: MetricsExporter::Otlp(exporter),
+            exporter,
             export_interval: None,
             runtime_reader: false,
             default_tags: BTreeMap::new(),

@@ -150,11 +150,14 @@ pub(crate) fn recoverable_command_log_byte_omissions(value: &JsonValue) -> Optio
     let mut omitted = Vec::new();
     let mut previous_end = None;
     let mut delivered_bytes = false;
-    for row in rows {
+    // The producer orders by delivered coordinates. An empty window has
+    // coordinates even when a preceding omitted window has none.
+    let mut ordered = rows.iter().collect::<Vec<_>>();
+    ordered.sort_unstable_by_key(|row| row["selector"]["start"].as_u64());
+    for row in ordered {
         let selector = &row["selector"];
         let start = selector["start"].as_u64()?;
         let end = selector["end"].as_u64()?;
-        // The owner normalizes byte windows and orders disjoint results.
         if selector["kind"] != "bytes"
             || start > end
             || end > bytes

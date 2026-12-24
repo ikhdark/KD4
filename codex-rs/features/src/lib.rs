@@ -28,7 +28,6 @@ mod feature_configs;
 mod warnings;
 
 pub use feature_configs::MultiAgentV2ConfigToml;
-pub use warnings::unknown_features_warning_event;
 pub use warnings::unknown_features_warning_event_with_origins;
 pub use warnings::unstable_features_warning_event;
 
@@ -63,13 +62,6 @@ pub enum FeatureConsumer {
 }
 
 impl Stage {
-    pub fn experimental_menu_name(self) -> Option<&'static str> {
-        match self {
-            Stage::Experimental { name, .. } => Some(name),
-            Stage::UnderDevelopment | Stage::Stable | Stage::Deprecated | Stage::Internal => None,
-        }
-    }
-
     pub fn experimental_menu_description(self) -> Option<&'static str> {
         match self {
             Stage::Experimental {
@@ -78,22 +70,11 @@ impl Stage {
             Stage::UnderDevelopment | Stage::Stable | Stage::Deprecated | Stage::Internal => None,
         }
     }
-
-    pub fn experimental_announcement(self) -> Option<&'static str> {
-        match self {
-            Stage::Experimental {
-                announcement: "", ..
-            } => None,
-            Stage::Experimental { announcement, .. } => Some(announcement),
-            Stage::UnderDevelopment | Stage::Stable | Stage::Deprecated | Stage::Internal => None,
-        }
-    }
 }
 
 /// Unique features toggled via configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Feature {
-    // Experimental
     /// Allow the in-app chat pane in desktop apps.
     ///
     /// Requirements-only gate: this should be set from requirements, not user config.
@@ -132,12 +113,10 @@ pub enum Feature {
     ComputerUse,
     /// Prompt Codex Apps connector auth failures through MCP URL elicitations.
     AuthElicitation,
-    /// Enable personality selection in the TUI.
+    /// Enable personality selection for model requests.
     Personality,
-    /// Enable Fast mode selection in the TUI and request layer.
+    /// Enable Fast mode selection for model requests.
     FastMode,
-
-    // Internal-only features retained after removal from user configuration.
 }
 
 impl Feature {
@@ -149,14 +128,6 @@ impl Feature {
         self.info().stage
     }
 
-    pub fn default_enabled(self) -> bool {
-        self.info().default_enabled
-    }
-
-    pub fn consumer(self) -> FeatureConsumer {
-        self.info().consumer
-    }
-
     fn info(self) -> FeatureSpec {
         feature_info(self)
     }
@@ -166,11 +137,6 @@ impl Feature {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Features {
     enabled: u128,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct FeatureConfigSource<'a> {
-    pub features: Option<&'a FeaturesToml>,
 }
 
 impl Features {
@@ -220,39 +186,22 @@ impl Features {
         }
     }
 
-    /// Apply a table of key -> bool toggles (e.g. from TOML).
-    pub fn apply_map(&mut self, m: &BTreeMap<String, bool>) {
-        self.apply_entries(m.iter().map(|(key, enabled)| (key.as_str(), *enabled)));
-    }
-
-    fn apply_entries<'a>(&mut self, entries: impl IntoIterator<Item = (&'a str, bool)>) {
-        for (key, enabled) in entries {
+    /// Profiles and overrides are merged by the config loader before feature resolution.
+    pub fn from_toml(config: Option<&FeaturesToml>) -> Self {
+        let mut features = Self::with_defaults();
+        for (key, enabled) in config.into_iter().flat_map(FeaturesToml::iter_entries) {
             match canonical_feature_for_key(key) {
                 Some(feature) if matches!(feature.stage(), Stage::Internal) => {
                     tracing::warn!("internal feature key cannot be set in user config: {key}");
                 }
                 Some(feature) => {
-                    self.set_enabled(feature, enabled);
+                    features.set_enabled(feature, enabled);
                 }
                 None => {
                     tracing::warn!("unknown feature key in config: {key}");
                 }
             }
         }
-    }
-
-    pub fn from_sources(
-        base: FeatureConfigSource<'_>,
-        profile: FeatureConfigSource<'_>,
-    ) -> Self {
-        let mut features = Features::with_defaults();
-
-        for source in [base, profile] {
-            if let Some(feature_entries) = source.features {
-                features.apply_toml(feature_entries);
-            }
-        }
-
         features
     }
 
@@ -382,12 +331,6 @@ where
     Ok(entries)
 }
 
-impl Features {
-    fn apply_toml(&mut self, features: &FeaturesToml) {
-        self.apply_entries(features.iter_entries());
-    }
-}
-
 impl FeaturesToml {
     /// Keep only values that the current registry can resolve.
     pub fn retain_supported_entries(&mut self) {
@@ -395,11 +338,7 @@ impl FeaturesToml {
             .retain(|key, _| feature_requirement_for_key(key).is_some());
     }
 
-    pub fn entries(&self) -> BTreeMap<String, bool> {
-        self.entries.clone()
-    }
-
-    fn iter_entries(&self) -> impl Iterator<Item = (&str, bool)> {
+    pub fn iter_entries(&self) -> impl Iterator<Item = (&str, bool)> {
         self.entries.iter().map(|(key, enabled)| (key.as_str(), *enabled))
     }
 
@@ -407,12 +346,6 @@ impl FeaturesToml {
         self.entries = user_settable_features()
             .map(|spec| (spec.key.to_string(), features.enabled(spec.id)))
             .collect();
-    }
-}
-
-impl From<BTreeMap<String, bool>> for FeaturesToml {
-    fn from(entries: BTreeMap<String, bool>) -> Self {
-        Self { multi_agent_v2: None, entries }
     }
 }
 

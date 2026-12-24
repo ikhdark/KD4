@@ -26,8 +26,7 @@ use std::sync::Arc;
 
 use super::super::shell_spec::create_write_stdin_tool_with_max_timeout;
 use super::post_unified_exec_tool_use_payload;
-use super::search_diagnostics::attach_hidden_rg_directory_advisory;
-use super::search_diagnostics::attach_missing_rg_path_advisory;
+use super::search_diagnostics::attach_search_advisories;
 
 mod outcome;
 
@@ -71,10 +70,12 @@ struct WriteStdinArgs {
 }
 
 impl WriteStdinArgs {
-    fn waits_for_output(&self) -> bool {
-        self.wait_for_output.unwrap_or_else(|| {
-            self.chars.is_empty() && self.yield_time_ms.is_none() && !self.terminate && !self.close_stdin
-        })
+    fn intent(&self) -> codex_code_mode::interaction::InteractionIntent {
+        codex_code_mode::interaction::InteractionIntent {
+            passive: codex_code_mode::interaction::is_passive(&self.chars, self.terminate, self.close_stdin),
+            explicit_wait: self.wait_for_output,
+            has_yield: self.yield_time_ms.is_some(),
+        }
     }
 
     fn has_interaction_options(&self) -> bool {
@@ -168,7 +169,7 @@ impl WriteStdinHandler {
 
         let args: WriteStdinArgs = parse_arguments(&arguments)?;
         if args.recover_streams
-            && (!args.chars.is_empty() || args.terminate || args.close_stdin
+            && (!args.intent().passive
                 || args.acknowledge_only || args.status_only || args.event_filter.is_some()
                 || args.record_build_wait_timeout || args.quiet_on_success)
         {
@@ -326,9 +327,7 @@ impl WriteStdinHandler {
         let launch_turn_id = identity.and_then(|(_, turn_id)| turn_id);
         let mut durable_error = None;
         if live_incarnation.is_none()
-            && args.chars.is_empty()
-            && !args.terminate
-            && !args.close_stdin
+            && args.intent().passive
             && let Some(incarnation) = args.incarnation
         {
             match session.retained_process_result_with_streams(args.session_id, incarnation, args.recover_streams).await {
@@ -354,7 +353,7 @@ impl WriteStdinHandler {
                 )));
             }
         };
-        let wait_for_output = args.waits_for_output();
+        let wait_for_output = args.intent().waits_for_output();
         if args.terminate && !args.chars.is_empty() {
             return Err(argument_refusal(
                 "terminate requires empty chars; send input separately",
@@ -485,9 +484,7 @@ impl WriteStdinHandler {
                         if let Some(cwd) = session.services.command_execution
                             .process_local_cwd(args.session_id, incarnation).await
                         {
-                            attach_missing_rg_path_advisory(
-                                &mut output, &cwd, &turn,
-                            ).await;
+                            attach_search_advisories(&mut output, &cwd, &turn, /*workspace*/ None).await;
                         }
                     }).await;
                 } else {
@@ -526,7 +523,7 @@ impl WriteStdinHandler {
         let mut unreadable_history = None;
         let response = match response {
             Err(crate::unified_exec::UnifiedExecError::UnknownProcessId { process_id })
-                if args.chars.is_empty() && !args.terminate && !args.close_stdin =>
+                if args.intent().passive =>
             {
                 match super::bounded_failure_read(
                     failure_bound,
@@ -546,6 +543,14 @@ impl WriteStdinHandler {
         };
         let mut response = match response {
             Ok(response) => response,
+            Err(err @ UnifiedExecError::StdinQueueTimeout) => {
+                return Err(stdin_failure(
+                    &session,
+                    ToolFailureCode::RetryableFailure,
+                    format!("write_stdin failed: {err}"),
+                    args.session_id, incarnation, failure_bound,
+                ).await);
+            }
             Err(err @ (UnifiedExecError::StdinClosed
                 | UnifiedExecError::StdinInputTooLarge { .. }
                 | UnifiedExecError::StdinProcessExited { .. }
@@ -592,13 +597,11 @@ impl WriteStdinHandler {
             && let Some(cwd) = session.services.command_execution
                 .process_local_cwd(args.session_id, incarnation).await
         {
-            attach_missing_rg_path_advisory(&mut response, &cwd, &turn)
-                .await;
-            attach_hidden_rg_directory_advisory(
+            attach_search_advisories(
                 &mut response,
                 &cwd,
                 &turn,
-                &session.services.git_workspace,
+                Some(&session.services.git_workspace),
             )
             .await;
         }
@@ -694,7 +697,7 @@ impl CoreToolRuntime for WriteStdinHandler {
             return false;
         };
         serde_json::from_str::<WriteStdinArgs>(arguments)
-            .is_ok_and(|args| args.chars.is_empty() && !args.terminate && !args.close_stdin)
+            .is_ok_and(|args| args.intent().passive)
     }
 
     fn matches_kind(&self, payload: &ToolPayload) -> bool {

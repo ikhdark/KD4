@@ -203,6 +203,13 @@ pub enum HostToClient {
         runtime_tool_call_id: String,
         observation: WireNestedParentJoin,
     },
+    #[serde(rename = "cell/nestedParentUnavailable")]
+    NestedParentUnavailable {
+        session_id: SessionId,
+        cell_id: WireCellId,
+        runtime_tool_call_id: String,
+        reason: super::NestedParentGap,
+    },
     #[serde(rename = "cell/closed")]
     CellClosed {
         session_id: SessionId,

@@ -413,12 +413,6 @@ pub(super) fn parse_with_powershell_ast(executable: &str, script: &str) -> Power
     syntax_for_host(&host, script, deadline)
 }
 
-/// Only a positive syntax-error report is a rejection. An unavailable parser
-/// or an unsupported (but possibly valid) AST remains the target shell's job.
-pub fn powershell_command_has_syntax_error(command: &[String]) -> bool {
-    powershell_command_syntax_error(command).is_some()
-}
-
 /// Bounded diagnostics from the same cached parse used for admission. `None`
 /// means no positive syntax-error report, not proof that execution is safe.
 pub fn powershell_command_syntax_error(command: &[String]) -> Option<String> {

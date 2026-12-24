@@ -98,20 +98,34 @@ impl ConnectionDriver {
                     && !runtime_tool_call_id.is_empty()
                     && runtime_tool_call_id.len() <= 256
                     && let Ok(target) = self.sessions.delegate_target(&session_id, &cell_id)
-                    && let Some((suspended_at, resumed_at)) = observation.to_local()
                     && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        target.delegate.nested_parent_joined(
-                            &target.cell_id,
-                            &runtime_tool_call_id,
-                            suspended_at,
-                            resumed_at,
-                        );
+                        match observation.to_local() {
+                            Some((start, end)) => target.delegate.nested_parent_joined(
+                                &target.cell_id, &runtime_tool_call_id, start, end,
+                            ),
+                            None => target.delegate.nested_parent_unavailable(
+                                &target.cell_id, &runtime_tool_call_id, codex_code_mode_protocol::host::NestedParentGap::TimingUnavailable,
+                            ),
+                        }
                     }))
                     .is_err()
                 {
                     // Timing is observational. Losing one sample must not
                     // disrupt the cell or other sessions on this connection.
                     tracing::warn!(%session_id, cell_id = cell_id.as_str(), "code-mode nested parent join callback panicked");
+                }
+                true
+            }
+            HostToClient::NestedParentUnavailable { session_id, cell_id, runtime_tool_call_id, reason } => {
+                if self.capabilities.nested_parent_gap
+                    && !runtime_tool_call_id.is_empty()
+                    && runtime_tool_call_id.len() <= 256
+                    && let Ok(target) = self.sessions.delegate_target(&session_id, &cell_id)
+                    && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        target.delegate.nested_parent_unavailable(&target.cell_id, &runtime_tool_call_id, reason);
+                    })).is_err()
+                {
+                    tracing::warn!(%session_id, "nested parent gap callback panicked");
                 }
                 true
             }

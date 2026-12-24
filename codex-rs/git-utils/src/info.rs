@@ -11,8 +11,6 @@ use codex_file_system::FindUpErrorPolicy;
 use codex_file_system::find_nearest_native_ancestor_with_markers;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
-use serde::Deserialize;
-use serde::Serialize;
 use tokio::time::Duration as TokioDuration;
 use tokio::time::timeout;
 
@@ -21,7 +19,6 @@ pub(crate) use command::is_dubious_ownership_stderr;
 use command::run_git_command_with_timeout;
 pub use codex_protocol::protocol::GitInfo;
 pub use remote_diff::GitDiffToRemote;
-pub use remote_diff::git_diff_to_remote;
 pub use remote_diff::git_diff_to_remote_result;
 
 /// Return `true` if the project folder specified by the `Config` is inside a
@@ -70,7 +67,6 @@ pub async fn get_git_repo_root_with_fs(
 /// Timeout for git commands to prevent freezing on large repositories
 const GIT_COMMAND_TIMEOUT: TokioDuration = TokioDuration::from_secs(5);
 const GIT_REMOTE_WORKFLOW_TIMEOUT: TokioDuration = TokioDuration::from_secs(30);
-const MAX_RECENT_COMMITS: usize = 1_000;
 
 /// Confirmed, runtime-only repository identity plus stable Git metadata.
 /// Mutable worktree, index, and untracked-file observations stay external.
@@ -268,11 +264,6 @@ pub async fn get_git_remote_urls_result(
     Ok(remotes)
 }
 
-/// Return the current HEAD commit hash without checking whether `cwd` is in a git repo.
-pub async fn get_head_commit_hash(cwd: &Path) -> Option<GitSha> {
-    get_head_commit_hash_result(cwd).await.ok().flatten()
-}
-
 /// Distinguishes an unborn HEAD from command, decoding, and timeout failures.
 pub async fn get_head_commit_hash_result(cwd: &Path) -> std::io::Result<Option<GitSha>> {
     let output = run_git_command_with_timeout(&["rev-parse", "--verify", "--quiet", "HEAD"], cwd)
@@ -440,66 +431,6 @@ fn parse_git_remote_urls(stdout: &str) -> Option<BTreeMap<String, String>> {
     }
 }
 
-/// A minimal commit summary entry used for pickers (subject + timestamp + sha).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CommitLogEntry {
-    pub sha: String,
-    /// Unix timestamp (seconds since epoch) of the commit time (committer time).
-    pub timestamp: i64,
-    /// Single-line subject of the commit message.
-    pub subject: String,
-}
-
-/// Return at most `limit` (capped at 1,000) commits reachable from HEAD.
-/// Each entry contains the SHA, commit timestamp (seconds), and subject line.
-/// Returns an empty vector for a zero limit, outside a repository, or on error/timeout.
-pub async fn recent_commits(cwd: &Path, limit: usize) -> Vec<CommitLogEntry> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    let limit = limit.min(MAX_RECENT_COMMITS).to_string();
-    let args = [
-        "log",
-        "-n",
-        &limit,
-        "--no-show-signature",
-        "--no-notes",
-        "--no-decorate",
-        "--no-color",
-        "--no-patch",
-        "--encoding=UTF-8",
-        "--pretty=format:%H%x1f%ct%x1f%s",
-    ];
-    // The log result supplies the repository/error discriminator without a
-    // separate membership subprocess.
-    let Some(log_out) = run_git_command_with_timeout(&args, cwd).await else {
-        return Vec::new();
-    };
-    if !log_out.status.success() {
-        return Vec::new();
-    }
-
-    let text = String::from_utf8_lossy(&log_out.stdout);
-    let mut entries: Vec<CommitLogEntry> = Vec::new();
-    for line in text.lines() {
-        let mut parts = line.splitn(3, '\u{001f}');
-        let sha = parts.next().unwrap_or("").trim();
-        let ts_s = parts.next().unwrap_or("").trim();
-        let subject = parts.next().unwrap_or("").trim();
-        if sha.is_empty() || ts_s.is_empty() {
-            continue;
-        }
-        let timestamp = ts_s.parse::<i64>().unwrap_or(0);
-        entries.push(CommitLogEntry {
-            sha: sha.to_string(),
-            timestamp,
-            subject: subject.to_string(),
-        });
-    }
-
-    entries
-}
-
 async fn get_git_remotes(cwd: &Path) -> Option<Vec<String>> {
     let output = run_git_command_with_timeout(&["remote"], cwd).await?;
     if !output.status.success() {
@@ -550,22 +481,6 @@ async fn get_default_branch(cwd: &Path, remotes: &[String]) -> Option<String> {
 
     // No remote-derived default; try common local defaults if they exist
     get_default_branch_local(cwd).await
-}
-
-/// Determine the repository's default branch name, if available.
-///
-/// This inspects remote configuration first (including the symbolic `HEAD`
-/// reference) and falls back to common local defaults such as `main` or
-/// `master`. Returns `None` when the information cannot be determined, for
-/// example when the current directory is not inside a Git repository.
-pub async fn default_branch_name(cwd: &Path) -> Option<String> {
-    timeout(GIT_REMOTE_WORKFLOW_TIMEOUT, async {
-        let remotes = get_git_remotes(cwd).await.unwrap_or_default();
-        get_default_branch(cwd, &remotes).await
-    })
-    .await
-    .ok()
-    .flatten()
 }
 
 /// Attempt to determine the repository's default branch name from local branches.
@@ -703,16 +618,3 @@ fn find_ancestor_git_entry(base_dir: &Path) -> Option<PathBuf> {
 
     None
 }
-
-/// Returns the current checked out branch name.
-pub async fn current_branch_name(cwd: &Path) -> Option<String> {
-    let out = run_git_command_with_timeout(&["branch", "--show-current"], cwd).await?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8(out.stdout)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|name| !name.is_empty())
-}
-

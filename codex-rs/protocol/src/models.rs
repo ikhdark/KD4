@@ -326,11 +326,6 @@ impl ResponseItem {
         }
     }
 
-    /// Returns whether this item is an ordinary user-role message.
-    pub fn is_user_message(&self) -> bool {
-        matches!(self, Self::Message { role, .. } if role == "user")
-    }
-
     /// Returns the Responses API item ID, if present.
     pub fn id(&self) -> Option<&ResponseItemId> {
         let (id, _, _) = response_item_slots!(self)?;

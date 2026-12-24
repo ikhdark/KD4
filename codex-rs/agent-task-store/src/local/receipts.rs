@@ -87,11 +87,6 @@ impl LocalAgentTaskStore {
         let handoff_source_manifest = if draft.status == AgentStatusClaim::Completed {
             validate_declared_changes_tx(&mut transaction, &assignment, &attempt, &mut draft).await?
         } else { None };
-        let review_checkpoint = if assignment.independent_review && draft.status == AgentStatusClaim::Completed {
-            Some(super::review::verify_candidate_tx(&mut transaction, &assignment).await?)
-        } else {
-            None
-        };
         let dispatch_manifest_sha256 = if handoff_source_manifest.is_some() {
             Some(crate::dispatch_manifest(&assignment, attempt.amendment.as_ref())?.sha256)
         } else { None };
@@ -114,7 +109,6 @@ impl LocalAgentTaskStore {
             evidence_epoch,
             dispatch_manifest_sha256,
             handoff_source_manifest,
-            review_checkpoint,
             sealed_at: Utc::now(),
         };
         let mut state = receipt.status.attempt_state();
@@ -123,26 +117,7 @@ impl LocalAgentTaskStore {
         {
             state = AttemptState::NeedsMain;
         }
-        sqlx::query("INSERT INTO receipts (attempt_id, assignment_id, status, body_json, sealed_at) VALUES (?, ?, ?, ?, ?)")
-            .bind(attempt_id.to_string())
-            .bind(attempt.assignment_id.to_string())
-            .bind(encode(&receipt.status)?)
-            .bind(encode(&receipt)?)
-            .bind(encode(&receipt.sealed_at)?)
-            .execute(&mut *transaction)
-            .await?;
-        let updated = sqlx::query(
-            "UPDATE attempts SET state = ?, sealed_at = ? WHERE attempt_id = ? AND state = ?",
-        )
-        .bind(encode(&state)?)
-        .bind(encode(&receipt.sealed_at)?)
-        .bind(attempt_id.to_string())
-        .bind(encode(&AttemptState::Active)?)
-        .execute(&mut *transaction)
-        .await?;
-        if updated.rows_affected() != 1 {
-            return Err(StoreError::AttemptSealed(attempt_id));
-        }
+        seal_active_receipt_tx(&mut transaction, &receipt, state).await?;
         // A pre-seal negative verdict ends the actor just like a later rejection.
         if state != AttemptState::Completed
             || pending_gate_count(&mut transaction, attempt.assignment_id).await? == 0
@@ -184,6 +159,78 @@ impl LocalAgentTaskStore {
             result
         })
     }
+}
+
+pub(super) fn abandoned_receipt(
+    assignment: &Assignment,
+    attempt: &Attempt,
+    summary: String,
+    risks: Vec<String>,
+    sealed_at: chrono::DateTime<Utc>,
+) -> AgentReceipt {
+    let criterion_results = effective_criteria(assignment, attempt.amendment.as_ref())
+        .iter()
+        .map(|criterion| crate::CriterionResult {
+            evidence_ref: None,
+            criterion_id: criterion.id.clone(),
+            status: CriterionStatus::NotRun,
+            evidence: None,
+        })
+        .collect();
+    AgentReceipt {
+        assignment_id: assignment.assignment_id,
+        attempt_id: attempt.attempt_id,
+        status: AgentStatusClaim::Abandoned,
+        preserved_amendment_contract: None,
+        summary,
+        criterion_results,
+        declared_changes: Vec::new(),
+        validation_call_ids: Vec::new(),
+        blockers: Vec::new(),
+        risks,
+        next_action: None,
+        evidence_epoch: 0,
+        dispatch_manifest_sha256: None,
+        handoff_source_manifest: None,
+        sealed_at,
+    }
+}
+
+/// Recovery shares the immutable insert but has its own eligibility check and rollback.
+pub(super) async fn insert_receipt_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    receipt: &AgentReceipt,
+) -> StoreResult<()> {
+    sqlx::query("INSERT INTO receipts (attempt_id, assignment_id, status, body_json, sealed_at) VALUES (?, ?, ?, ?, ?)")
+        .bind(receipt.attempt_id.to_string())
+        .bind(receipt.assignment_id.to_string())
+        .bind(encode(&receipt.status)?)
+        .bind(encode(receipt)?)
+        .bind(encode(&receipt.sealed_at)?)
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn seal_active_receipt_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    receipt: &AgentReceipt,
+    state: AttemptState,
+) -> StoreResult<()> {
+    insert_receipt_tx(transaction, receipt).await?;
+    let updated = sqlx::query(
+        "UPDATE attempts SET state = ?, sealed_at = ? WHERE attempt_id = ? AND state = ?",
+    )
+    .bind(encode(&state)?)
+    .bind(encode(&receipt.sealed_at)?)
+    .bind(receipt.attempt_id.to_string())
+    .bind(encode(&AttemptState::Active)?)
+    .execute(&mut **transaction)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(StoreError::AttemptSealed(receipt.attempt_id));
+    }
+    Ok(())
 }
 
 /// Receipt bodies are evidence only when they agree with their relational seal.

@@ -141,20 +141,6 @@ impl std::fmt::Debug for ToolCall {
 }
 
 impl ToolCall {
-    /// Returns the response-content budget, bounded by the tool's own size limit.
-    ///
-    /// Direct calls use the host's effective text-output allowance. Code Mode receives
-    /// typed results without that truncation, so only the tool's limit applies.
-    /// Callers must include serialization overhead when fitting a response to this budget.
-    pub fn response_byte_budget(&self, max_response_bytes: usize) -> usize {
-        match &self.source {
-            ToolCallSource::Direct => {
-                max_response_bytes.min((self.truncation_policy * 1.2).byte_budget())
-            }
-            ToolCallSource::CodeMode { .. } => max_response_bytes,
-        }
-    }
-
     pub fn function_arguments(&self) -> Result<&str, FunctionCallError> {
         match &self.payload {
             ToolPayload::Function { arguments } => Ok(arguments),

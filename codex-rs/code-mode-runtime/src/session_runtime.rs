@@ -98,7 +98,7 @@ struct Inner<D: SessionRuntimeDelegate> {
     shutdown_token: CancellationToken,
     shutdown_cancellation: NestedCancellation,
     delegate: Arc<D>,
-    task_failure_handler: Option<TaskFailureHandler>,
+    task_failure_handler: TaskFailureHandler,
     cell_id_namespace: uuid::Uuid,
     next_cell_id: AtomicU64,
 }
@@ -116,14 +116,7 @@ fn cell_id_sequence(id: &str) -> Option<u64> {
 }
 
 impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
-    pub(crate) fn new(delegate: Arc<D>) -> Self {
-        Self::new_with_task_failure_handler(delegate, /*task_failure_handler*/ None)
-    }
-
-    pub(crate) fn new_with_task_failure_handler(
-        delegate: Arc<D>,
-        task_failure_handler: Option<TaskFailureHandler>,
-    ) -> Self {
+    pub(crate) fn new(delegate: Arc<D>, task_failure_handler: TaskFailureHandler) -> Self {
         crate::runtime::prewarm_runtime();
         let active_cell_capacity = std::thread::available_parallelism()
             .map(usize::from)
@@ -555,11 +548,9 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
                     inner.cells.lock().await.remove(&failed_cell_id);
                     cell_state.mark_close_failed();
                     tracing::error!(cell_id = %failed_cell_id, %err, "code-mode cell task failed");
-                    if let Some(task_failure_handler) = task_failure_handler {
-                        task_failure_handler(format!(
-                            "code-mode cell {failed_cell_id} task failed: {err}"
-                        ));
-                    }
+                    task_failure_handler(format!(
+                        "code-mode cell {failed_cell_id} task failed: {err}"
+                    ));
                 }
             });
         }

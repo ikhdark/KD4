@@ -5,6 +5,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use codex_protocol::artifact::StructuralExtension;
 use serde::Serialize;
 
 use super::structural_metrics::{CacheRejection, Limit, Mode};
@@ -76,36 +77,58 @@ fn has_extension(path: &str, extension: &str) -> bool {
         .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(extension))
 }
 
-// Keep these extensions in sync with Code Mode's search_hydration.js.
-pub(super) fn is_powershell(path: &str) -> bool {
-    has_extension(path, "ps1") || has_extension(path, "psm1")
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    Rust,
+    Python,
+    PowerShell,
+    JavaScript,
+    TypeScript,
+    Tsx,
 }
 
-fn is_typescript(path: &str) -> bool {
-    ["ts", "mts", "cts", "tsx"].iter().any(|extension| has_extension(path, extension))
+impl SourceKind {
+    fn is_typescript(self) -> bool {
+        matches!(self, Self::TypeScript | Self::Tsx)
+    }
+
+    fn is_javascript(self) -> bool {
+        self.is_typescript() || self == Self::JavaScript
+    }
+}
+
+fn source_kind(path: &str) -> Option<SourceKind> {
+    use StructuralExtension as Ext;
+
+    let (_, suffix) = path.rsplit_once('.')?;
+    let extension = Ext::ALL.iter().find(|ext| suffix.eq_ignore_ascii_case(ext.as_str()))?;
+    Some(match extension {
+        Ext::Rs => SourceKind::Rust,
+        Ext::Py => SourceKind::Python,
+        Ext::Ps1 | Ext::Psm1 => SourceKind::PowerShell,
+        Ext::Js | Ext::Mjs | Ext::Cjs | Ext::Jsx => SourceKind::JavaScript,
+        Ext::Ts | Ext::Mts | Ext::Cts => SourceKind::TypeScript,
+        Ext::Tsx => SourceKind::Tsx,
+    })
+}
+
+pub(super) fn is_powershell(path: &str) -> bool {
+    source_kind(path) == Some(SourceKind::PowerShell)
 }
 
 fn is_javascript(path: &str) -> bool {
-    is_typescript(path)
-        || ["js", "mjs", "cjs", "jsx"].iter().any(|extension| has_extension(path, extension))
+    source_kind(path).is_some_and(SourceKind::is_javascript)
 }
 
 pub(super) fn source_language(path: &str) -> Option<(&'static str, tree_sitter::Language)> {
-    if has_extension(path, "rs") {
-        Some(("Rust", tree_sitter_rust::LANGUAGE.into()))
-    } else if is_powershell(path) {
-        Some(("PowerShell", tree_sitter_powershell::LANGUAGE.into()))
-    } else if has_extension(path, "py") {
-        Some(("Python", tree_sitter_python::LANGUAGE.into()))
-    } else if has_extension(path, "tsx") {
-        Some(("TSX", tree_sitter_typescript::LANGUAGE_TSX.into()))
-    } else if is_typescript(path) {
-        Some(("TypeScript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()))
-    } else if is_javascript(path) {
-        Some((JAVASCRIPT, tree_sitter_javascript::LANGUAGE.into()))
-    } else {
-        None
-    }
+    Some(match source_kind(path)? {
+        SourceKind::Rust => ("Rust", tree_sitter_rust::LANGUAGE.into()),
+        SourceKind::Python => ("Python", tree_sitter_python::LANGUAGE.into()),
+        SourceKind::PowerShell => ("PowerShell", tree_sitter_powershell::LANGUAGE.into()),
+        SourceKind::JavaScript => (JAVASCRIPT, tree_sitter_javascript::LANGUAGE.into()),
+        SourceKind::TypeScript => ("TypeScript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        SourceKind::Tsx => ("TSX", tree_sitter_typescript::LANGUAGE_TSX.into()),
+    })
 }
 
 mod frontend_bindings;
@@ -279,42 +302,8 @@ fn reparse_observed(
     (!tree.root_node().has_error()).then_some(tree)
 }
 
-/// Qualified function bodies for bounded, evidence-scoped change assessment.
-/// Reuses selector parsing; ambiguity/recovery is not a preservation verdict.
-pub fn function_bodies<'a>(
-    path: &str, source: &'a str, deadline: Instant,
-) -> Option<Vec<(String, &'a str)>> {
-    if source.len() > 256 * 1024 { return None; }
-    // JavaScript functions assigned to properties or passed as arguments are
-    // not indexed, so its items cannot stand for every function body.
-    if is_javascript(path) { return None; }
-    let (items, complete) = parse_with_completeness(path, source, "", deadline)?;
-    if !complete || items.len() > 2048 { return None; }
-    Some(items.into_iter().filter(|item| matches!(item.kind, "fn" | "def"))
-        .map(|item| (item.qualified_name, &source[item.start..item.end])).collect())
-}
-
-pub(super) fn parse_with_completeness(
-    path: &str,
-    source: &str,
-    sha256: &str,
-    deadline: Instant,
-) -> Option<(Vec<CodeItem>, bool)> {
-    // Non-selector callers require a complete function or module inventory.
-    if is_powershell(path) { return None; }
-    let tree = parse_source(path, source, deadline)?;
-    let mut items = Vec::new();
-    let complete = index_tree(path, source, sha256, deadline, &tree, |item, _, _| {
-        items.push(item);
-    })?;
-    Some((items, complete))
-}
-
-/// `parse_with_completeness` for a caller that keeps trees between versions of
-/// one file. `basis` is an earlier tree with the exact text it was parsed
-/// from; the parse starts from it when that is sound. The new tree is returned
-/// for the next version to start from. The items are indexed from the whole
-/// tree either way.
+/// Index the whole file, reusing the earlier `basis` tree and its exact text
+/// when safe. Return the new tree for the next version.
 pub(super) fn parse_with_basis(
     path: &str,
     source: &str,
@@ -383,10 +372,11 @@ fn walk_items<'tree>(
     };
     let mut test_end = 0;
     let selecting = metrics.is_some();
-    let rust = has_extension(path, "rs");
-    let typescript = is_typescript(path);
-    let javascript = is_javascript(path);
-    let shell = is_powershell(path);
+    let kind = source_kind(path)?;
+    let rust = kind == SourceKind::Rust;
+    let typescript = kind.is_typescript();
+    let javascript = kind.is_javascript();
+    let shell = kind == SourceKind::PowerShell;
     // Borrow names along the current traversal path. PowerShell blocks need
     // no parent rewalk or inference about runtime command visibility.
     let mut shell_owners: Vec<(u32, powershell::Declaration<'_>)> = Vec::new();

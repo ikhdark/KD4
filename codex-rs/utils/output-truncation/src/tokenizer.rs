@@ -35,30 +35,6 @@ pub fn warm_model_tokenizer() {
     let _ = tiktoken_rs::o200k_base_singleton();
 }
 
-/// Keep the head and failure tail, counting the complete rendered packet.
-pub fn truncate_model_text(text: &str, limit: usize) -> String {
-    truncate_model_text_at_lines(text, limit, 0, text.lines().count())
-}
-
-pub fn truncate_model_text_at_lines(
-    text: &str,
-    limit: usize,
-    line_offset: usize,
-    total_lines: usize,
-) -> String {
-    truncate_model_text_at_lines_with_artifact(text, limit, line_offset, total_lines, None)
-}
-
-pub fn truncate_model_text_at_lines_with_artifact(
-    text: &str,
-    limit: usize,
-    line_offset: usize,
-    total_lines: usize,
-    artifact_id: Option<&str>,
-) -> String {
-    truncate_model_text_at_lines_with_recovery(text, limit, line_offset, total_lines, artifact_id).0
-}
-
 /// Returns the actual omitted source lines alongside presentation, even when
 /// the budget is too small to display a coordinate marker.
 pub fn truncate_model_text_at_lines_with_recovery(

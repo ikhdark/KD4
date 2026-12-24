@@ -29,6 +29,7 @@ use super::response_fits_recovery_token_ceiling;
 use super::search_logical_artifact;
 use super::select_tool_output_snapshot;
 use crate::selector::exact::snapshot_tail_result;
+use crate::selector::line_index::SelectorSource;
 use super::structured;
 use super::successful_byte_selector_result;
 use super::too_large_result;
@@ -87,8 +88,7 @@ fn producer_snapshot_metadata(
         unavailable_ranges: canonical.unavailable_ranges.clone(),
         json_pointers: canonical.json_pointers.clone(),
         sections: canonical.sections.clone(),
-        // A newline-dense result keeps byte, pointer and section selection;
-        // only its line and search selectors fail, explicitly.
+        // An absent dense table uses batch-local checkpoints on demand.
         line_starts: producer_line_starts(canonical),
         segments: Vec::new(),
     }
@@ -190,10 +190,10 @@ pub fn select_current_file_snapshot(
         })
         && result.results.iter().all(|row| row.exact_bytes.unwrap_or(0) <= 256 * 1024)
         && let Ok(encoded) = script_pages::serialized_len(&result)
-        && let Ok(inputs) = serde_json::to_vec(&key.inputs)
-        && encoded.saturating_add(inputs.len()) <= 256 * 1024
+        && let Ok(inputs) = script_pages::serialized_len(&key.inputs)
+        && encoded.saturating_add(inputs) <= 256 * 1024
     {
-        let charge = encoded + inputs.len() + 1024;
+        let charge = encoded + inputs + 1024;
         cache.insert(key, Arc::new((result.clone(), continuation.clone())), charge);
     }
     Ok((result, continuation))
@@ -257,9 +257,11 @@ pub fn select_file_snapshot_for_script(
     // serializing the growing prefix (up to 64 times).
     let mut cost = SelectorResponseCost::new(&metadata, &[]);
     let envelope_bytes = script_pages::serialized_len(&response).unwrap_or(selection_limit);
-    let selectors = normalize_tool_output_selectors_with_fit(selectors, &metadata, |selector| {
+    let checkpoints = OnceLock::new();
+    let source = SelectorSource::new(&metadata, &canonical.bytes, &selectors, &checkpoints, None)?;
+    let selectors = normalize_tool_output_selectors_with_fit(selectors, &source, |selector| {
         exact_script_fragment_price(
-            &metadata, &canonical.bytes, selector,
+            &source, selector,
             script_pages::CONTENT_BYTES.saturating_sub(envelope_bytes),
         ).is_some_and(|(_, fits)| fits)
     });
@@ -280,10 +282,10 @@ pub fn select_file_snapshot_for_script(
         } else if matches!(selector, ToolOutputSelector::Structured { .. }) {
             let coverage_complete = metadata.coverage_complete();
             structured::select_snapshot(&canonical.bytes, &metadata.line_starts, None, selector.clone(), coverage_complete, None,
-                |frame| serde_json::to_vec(frame).map_or(0, |bytes| remaining.saturating_sub(bytes.len())))
+                |frame| script_pages::serialized_len(frame).map_or(0, |bytes| remaining.saturating_sub(bytes)))
         } else if selector.is_search() {
             search_logical_artifact(
-                (&metadata, &canonical.bytes),
+                &source,
                 selector.clone(),
                 SearchBudget::SelectorBytes(remaining),
                 usize::MAX,
@@ -292,9 +294,9 @@ pub fn select_file_snapshot_for_script(
                 None,
             )
         } else if let Some(range) = oversized_json_selection(
-            &metadata, &canonical.bytes, &selector, remaining, None,
+            &source, &selector, remaining, None,
         ).or_else(|| {
-            exact_script_fragment_price(&metadata, &canonical.bytes, &selector, remaining)
+            exact_script_fragment_price(&source, &selector, remaining)
                 .filter(|(_, fits)| !fits)
                 .map(|(range, _)| range)
         }) {
@@ -306,7 +308,7 @@ pub fn select_file_snapshot_for_script(
             result.canonical_range = Some(range);
             result
         } else {
-            exact_selector_result(&metadata, &canonical.bytes, selector.clone())
+            exact_selector_result(&source, selector.clone())
         };
         loop {
             // Reserve enough room for all remaining selectors' overflow metadata.
@@ -350,7 +352,9 @@ pub fn select_file_snapshot_for_script(
                             end += text[low..].chars().next().map_or(0, char::len_utf8);
                         }
                         let candidate = successful_byte_selector_result(CanonicalByteRange::new(0, end as u64), &canonical.bytes[..end]);
-                        let fits = serde_json::to_vec(&candidate).map_err(|error| ReadToolOutputError::InvalidRange(error.to_string()))?.len() <= remaining;
+                        let fits = script_pages::serialized_len(&candidate)
+                            .map_err(|error| ReadToolOutputError::InvalidRange(error.to_string()))?
+                            <= remaining;
                         if fits { low = end; best = candidate; } else {
                             high = end.saturating_sub(1);
                             while high > low && !text.is_char_boundary(high) { high -= 1; }

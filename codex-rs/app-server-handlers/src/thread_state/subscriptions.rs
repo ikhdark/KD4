@@ -1,6 +1,7 @@
 use super::ThreadState;
 use super::ThreadStateManager;
 use super::ThreadStateManagerInner;
+use codex_app_server_rpc::connection_session::ConnectionSessionState;
 use codex_core::CodexThread;
 use codex_core::OutOfBandElicitationLeaseId;
 use codex_protocol::ThreadId;
@@ -125,12 +126,15 @@ impl ThreadStateManager {
     pub(crate) async fn connection_initialized(
         &self,
         connection_id: ConnectionId,
-        capabilities: ConnectionCapabilities,
-        rpc_gate: &crate::connection_rpc_gate::ConnectionRpcGate,
+        session: &ConnectionSessionState,
         publish_ready: impl FnOnce(),
     ) {
+        let capabilities = ConnectionCapabilities {
+            request_attestation: session.request_attestation(),
+            experimental_api: session.experimental_api_enabled(),
+        };
         let mut state = self.state.lock().await;
-        rpc_gate.try_commit(|| {
+        session.rpc_gate.try_commit(|| {
             let previous = state.live_connections.insert(connection_id, capabilities);
             self.track_attestation_capable_connection(
                 previous.is_some_and(|previous| previous.request_attestation),

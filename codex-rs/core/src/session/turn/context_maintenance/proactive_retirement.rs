@@ -15,6 +15,8 @@ use crate::session::turn_context::TurnContext;
 use super::CONTEXT_PRESSURE_KEPT_GENERATIONS;
 use super::RetirementAttemptObservation;
 use super::RetirementOutcome;
+use super::RetirementRewriteCost;
+use super::project_retirement_checkpoint;
 
 // Demand substantial absolute and relative savings before rewriting an old prefix.
 // In particular, switching back may still find the old model's prefix warm.
@@ -69,11 +71,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_model_switch(
         observation.trigger,
         observation.checkpoint_evidence(),
     );
-    let mut projected = history.clone();
-    projected.record_items(
-        std::iter::once(&checkpoint),
-        turn_context.model_info.truncation_policy.into(),
-    );
+    let projected = project_retirement_checkpoint(&history, turn_context, &checkpoint);
     let Some(after) = projected.estimate_token_count(modalities, instructions) else {
         observation.outcome = RetirementOutcome::EstimateUnavailable;
         return;
@@ -313,24 +311,17 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         if ids.is_empty() || ids == call_ids || estimate < excess || ids.len() > max_calls {
             continue;
         }
-        let project = |ids: &[String]| {
-            let mut projected = history.clone();
+        let cost = |ids: &[String]| {
             let checkpoint = crate::tool_history::pressure_retirement_checkpoint(
                 ids,
                 observation.trigger,
                 history.reasoning_retirement_evidence(serde_json::Value::Null),
             );
-            projected.record_items(
-                std::iter::once(&checkpoint),
-                turn_context.model_info.truncation_policy.into(),
-            );
-            projected
+            let projected = project_retirement_checkpoint(&history, turn_context, &checkpoint);
+            RetirementRewriteCost::measure(&history, &projected, turn_context)
         };
-        let modalities = &turn_context.model_info.input_modalities;
-        let (baseline_prefix, baseline_tokens, baseline_suffix) =
-            history.retirement_sampling_rewrite(&project(&call_ids), modalities);
-        let (later_prefix, later_tokens, later_suffix) =
-            history.retirement_sampling_rewrite(&project(&ids), modalities);
+        let baseline = cost(&call_ids);
+        let later = cost(&ids);
         // A later cut cannot spend rent paid by the output it leaves inline.
         let later_carried = {
             let state = sess.state.lock().await;
@@ -339,10 +330,9 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
                 .copied()
                 .fold(0_u64, u64::saturating_add)
         };
-        if later_prefix > baseline_prefix
-            && later_tokens <= baseline_tokens
-            && later_suffix < baseline_suffix
-            && rent_covers_rewrite(later_carried, later_suffix)
+        if later.improves_prefix_and_suffix(&baseline)
+            && later.total_tokens <= baseline.total_tokens
+            && rent_covers_rewrite(later_carried, later.suffix_tokens)
         {
             observation.output_decisions = decisions;
             observation.selected_outputs = ids.len();
@@ -353,16 +343,16 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
             observation.supporting_state["baseline_rewritten_tokens"] = rewritten.into();
             observation.supporting_state["selection_saved_tokens_estimate"] = estimate.into();
             carried = later_carried;
-            rewritten = later_suffix;
+            rewritten = later.suffix_tokens;
             observation.supporting_state["carried_tokens"] = carried.into();
             observation.supporting_state["rewritten_tokens"] = rewritten.into();
             observation.supporting_state["later_cut"] = serde_json::json!({
-                "baseline_shared_prefix_items":baseline_prefix,
-                "shared_prefix_items":later_prefix,
-                "baseline_prompt_tokens_estimate":baseline_tokens,
-                "prompt_tokens_estimate":later_tokens,
+                "baseline_shared_prefix_items":baseline.shared_prefix_items,
+                "shared_prefix_items":later.shared_prefix_items,
+                "baseline_prompt_tokens_estimate":baseline.total_tokens,
+                "prompt_tokens_estimate":later.total_tokens,
                 "carried_tokens":later_carried,
-                "rewritten_tokens_estimate":later_suffix,
+                "rewritten_tokens_estimate":later.suffix_tokens,
             });
             selected_estimate = estimate;
             call_ids = ids;
@@ -381,11 +371,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         observation.outcome = RetirementOutcome::EstimateUnavailable;
         return false;
     };
-    let mut projected = history.clone();
-    projected.record_items(
-        std::iter::once(&checkpoint),
-        turn_context.model_info.truncation_policy.into(),
-    );
+    let projected = project_retirement_checkpoint(&history, turn_context, &checkpoint);
     let Some(after) = projected.estimate_token_count(modalities, instructions) else {
         observation.outcome = RetirementOutcome::EstimateUnavailable;
         return false;

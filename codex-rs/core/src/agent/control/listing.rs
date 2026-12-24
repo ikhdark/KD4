@@ -96,27 +96,16 @@ impl AgentControl {
 
     pub(crate) async fn list_agents_with_task_snapshots(
         &self,
-        current_session_source: &SessionSource,
-        path_prefix: Option<&str>,
+        resolved_prefix: Option<&AgentPath>,
     ) -> CodexResult<(Vec<ListedAgent>, HashMap<codex_agent_task_store::AssignmentId, codex_agent_task_store::AgentTask>)> {
         let state = self.upgrade()?;
         let mut task_snapshots = HashMap::new();
-        let resolved_prefix = path_prefix
-            .map(|prefix| {
-                current_session_source
-                    .get_agent_path()
-                    .unwrap_or_else(AgentPath::root)
-                    .resolve(prefix)
-                    .map_err(CodexErr::UnsupportedOperation)
-            })
-            .transpose()?;
-
         let root_id = self
             .state
             .agent_id_for_path(&AgentPath::root())
             .unwrap_or_else(|| ThreadId::from(self.session_id));
         if let Err(error) = self
-            .restore_cold_descendants_inner(root_id, true, resolved_prefix.as_ref())
+            .restore_cold_descendants_inner(root_id, true, resolved_prefix)
             .await
         {
             tracing::warn!(target: "codex_core::agent::control", %error, "could not recover an unavailable descendant");
@@ -141,7 +130,6 @@ impl AgentControl {
             let path = AgentPath::try_from(binding.agent_path.as_str())
                 .map_err(CodexErr::InvalidRequest)?;
             if resolved_prefix
-                .as_ref()
                 .is_some_and(|prefix| !agent_matches_prefix(Some(&path), prefix))
             {
                 continue;
@@ -160,7 +148,6 @@ impl AgentControl {
         let closed_ids = if !candidates.is_empty() {
             let graph = Self::require_agent_graph(&state)?;
             let branch_root = resolved_prefix
-                .as_ref()
                 .and_then(|prefix| self.state.agent_id_for_path(prefix))
                 .unwrap_or(root_id);
             let retained = graph
@@ -216,7 +203,6 @@ impl AgentControl {
         let root_path = AgentPath::root();
         let mut agents = Vec::with_capacity(live_agents.len().saturating_add(1));
         if resolved_prefix
-            .as_ref()
             .is_none_or(|prefix| agent_matches_prefix(Some(&root_path), prefix))
             && let Some(root_thread_id) = self.state.agent_id_for_path(&root_path)
             && let Ok(root_thread) = state.get_thread(root_thread_id).await
@@ -235,8 +221,7 @@ impl AgentControl {
                 continue;
             };
             if resolved_prefix
-                .as_ref()
-                .is_some_and(|prefix| !agent_matches_prefix(metadata.agent_path.as_ref(), prefix))
+                .is_some_and(|prefix| !agent_matches_prefix(metadata.agent_path.as_deref(), prefix))
             {
                 continue;
             }

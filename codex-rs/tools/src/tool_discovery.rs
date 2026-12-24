@@ -46,11 +46,6 @@ pub struct RequestPluginInstallEntry {
     pub mcp_server_names: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub struct ListAvailablePluginsToInstallResult {
-    pub tools: Vec<RequestPluginInstallEntry>,
-}
-
 pub fn collect_request_plugin_install_entries(
     discoverable_tools: &[DiscoverablePluginInfo],
 ) -> Vec<RequestPluginInstallEntry> {

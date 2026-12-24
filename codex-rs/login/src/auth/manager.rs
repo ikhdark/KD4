@@ -25,7 +25,6 @@ use crate::outbound_proxy::AuthRouteConfig;
 pub use credentials::CodexAuth;
 pub(crate) use credentials::PreparedAuthCommit;
 pub use credentials::load_auth_dot_json;
-pub use credentials::save_auth;
 pub use policy::AuthConfig;
 pub use policy::AuthManagerConfig;
 pub use policy::enforce_login_restrictions;

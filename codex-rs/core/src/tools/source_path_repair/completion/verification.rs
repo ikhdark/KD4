@@ -21,7 +21,9 @@ use super::read_manifest;
 use super::rust_cargo_proof;
 use super::rust_restoration;
 
-pub(super) fn observe(operation: &Operation, runtime: bool, issues: &mut Vec<String>) -> Hash {
+pub(super) fn observe(
+    operation: &Operation, runtime: bool, issues: &mut Vec<String>,
+) -> (Hash, Option<super::CoverageGap>) {
     let root = &operation.root;
     // A changed or removed declaration with no replacement yields only lexical
     // spellings of its name. The patch result already reports them; they are
@@ -30,7 +32,7 @@ pub(super) fn observe(operation: &Operation, runtime: bool, issues: &mut Vec<Str
         .filter(|reference| !matches!(reference.kind, ReferenceKind::Symbol) || reference.new.is_some())
         .cloned().map(Transition::from).collect();
     let directories: Vec<_> = operation.directories.iter().cloned().map(Transition::from).collect();
-    let scan = inventory::scan(root, &transitions, &BTreeMap::new(), &directories);
+    let scan = inventory::scan(root, &transitions, &BTreeMap::new(), &directories, &operation.scope);
     issues.extend(scan.diagnostics.iter().cloned());
     issues.extend(scan.edits.iter().take(12).map(|edit| {
         format!("{:?}: a live reference still needs reconciliation", edit.path)
@@ -66,30 +68,14 @@ pub(super) fn observe(operation: &Operation, runtime: bool, issues: &mut Vec<Str
         };
         digest.update(hash);
     }
-    digest.finalize().into()
+    (digest.finalize().into(), scan.gap)
 }
 
 pub(super) fn exact_absence(root: &Path, path: &str) -> bool {
     // A missing descendant is evidence only if all inspected ancestors were
     // ordinary local directories. Never treat a reparse/error as absence.
-    if !inventory::diagnostic_path(path) {
-        return false;
-    }
-    let mut current = root.to_path_buf();
-    let parts = path.split('/').collect::<Vec<_>>();
-    for (index, part) in std::iter::once("").chain(parts.iter().copied()).enumerate() {
-        if !part.is_empty() {
-            current.push(part);
-        }
-        match std::fs::symlink_metadata(&current) {
-            Err(error) if index != 0 && error.kind() == io::ErrorKind::NotFound => return true,
-            Ok(metadata) if index != parts.len() && metadata.is_dir()
-                && !metadata.file_type().is_symlink()
-                && !is_windows_reparse(&metadata) => {}
-            _ => return false,
-        }
-    }
-    false
+    inventory::guarded_metadata(root, path)
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 pub(super) fn is_windows_reparse(metadata: &std::fs::Metadata) -> bool {
@@ -222,7 +208,10 @@ pub(super) fn current(
             }
         }
         let before = issues.len();
-        let revision = observe(&op, true, &mut issues);
+        let (revision, gap) = observe(&op, true, &mut issues);
+        if let Some(gap) = gap && issues.len() == before {
+            issues.push(gap.0);
+        }
         digest.update(revision);
         let reconciled = issues.len() == before;
         for (index, spec) in op.contracts.iter().enumerate() {

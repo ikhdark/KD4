@@ -1,4 +1,5 @@
 use crate::model::ThreadMetadata;
+use crate::thread_metadata_codec;
 use chrono::DateTime;
 use chrono::Utc;
 use codex_protocol::ThreadId;
@@ -10,13 +11,6 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::strip_user_message_prefix;
-use serde::Serialize;
-use serde_json::Value;
-
-/// Apply a rollout item to the metadata structure.
-pub fn apply_rollout_item(metadata: &mut ThreadMetadata, item: &RolloutItem) {
-    apply_rollout_items(metadata, std::slice::from_ref(item));
-}
 
 /// Apply a rollout batch while reducing persistent settings across the whole
 /// supplied history prefix in order.
@@ -162,7 +156,7 @@ fn apply_session_meta_from_item(metadata: &mut ThreadMetadata, meta_line: &Sessi
     metadata.session_id.get_or_insert(meta_line.meta.session_id);
     metadata.forked_from_id = metadata.forked_from_id.or(meta_line.meta.forked_from_id);
     metadata.rollout_parent_thread_id = metadata.rollout_parent_thread_id.or(meta_line.meta.parent_thread_id);
-    metadata.source = enum_to_string(&meta_line.meta.source);
+    metadata.source = thread_metadata_codec::encode(&meta_line.meta.source);
     metadata.thread_source = meta_line.meta.thread_source.clone();
     metadata.agent_nickname = meta_line.meta.agent_nickname.clone();
     metadata.agent_role = meta_line.meta.agent_role.clone();
@@ -202,7 +196,7 @@ fn apply_reduced_persisted_thread_settings(
         metadata.sandbox_policy = serde_json::to_string(&permission_profile).unwrap_or_default();
     }
     if let Some(approval_policy) = settings.approval_policy {
-        metadata.approval_mode = enum_to_string(&approval_policy);
+        metadata.approval_mode = thread_metadata_codec::encode(&approval_policy);
     }
 }
 
@@ -251,14 +245,6 @@ fn apply_user_message(metadata: &mut ThreadMetadata, user: &UserMessageItem) {
 fn set_preview_if_empty(metadata: &mut ThreadMetadata, preview: Option<String>) {
     if metadata.preview.is_none() {
         metadata.preview = preview;
-    }
-}
-
-pub(crate) fn enum_to_string<T: Serialize>(value: &T) -> String {
-    match serde_json::to_value(value) {
-        Ok(Value::String(s)) => s,
-        Ok(other) => other.to_string(),
-        Err(_) => String::new(),
     }
 }
 

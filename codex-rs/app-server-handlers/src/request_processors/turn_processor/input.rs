@@ -170,7 +170,14 @@ impl TurnRequestProcessor {
 
     pub(super) fn validate_v2_input_limit(items: &[V2UserInput]) -> Result<(), JSONRPCErrorError> {
         let actual_chars: usize = items.iter().map(V2UserInput::text_char_count).sum();
-        if actual_chars > MAX_USER_INPUT_TEXT_CHARS {
+        if actual_chars > MAX_USER_INPUT_TEXT_CHARS
+            || !codex_protocol::models::ResponseInputItem::local_path_content_fits(
+                items.iter().filter_map(|item| match item {
+                    V2UserInput::LocalPath { path, content } => Some((path.as_path(), content.as_str())),
+                    _ => None,
+                }),
+            )
+        {
             // Never infer an attachment from unstructured user directions.
             let mut directions = 0;
             let mut bytes = 0usize;

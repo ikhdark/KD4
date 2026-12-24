@@ -1,4 +1,5 @@
 //! Select and budget complete responses over producer or retained snapshots.
+use codex_protocol::artifact::script_pages::serialized_len;
 use codex_tools::CanonicalByteRange;
 use tokio_util::sync::CancellationToken;
 
@@ -9,6 +10,7 @@ use crate::{
     check_selection_cancelled, selection_cancelled, source, structured,
 };
 use crate::json_pointers::ValidatedJsonPointers;
+use crate::selector::line_index::SelectorSource;
 use crate::selector::exact::{
     exact_selector_result, internally_drain_exact_subdivisions, json_overflow_children,
     oversized_json_selection, snapshot_tail_result, successful_exact_selector_result, too_large_result,
@@ -53,15 +55,13 @@ fn individual_response(
 /// This runs the same selection the read itself performs, on the real bytes, so
 /// normalization and selection cannot disagree about what fits.
 fn merged_selector_still_completes(
-    metadata: &LogicalArtifactMetadata,
-    snapshot: &[u8],
+    source: &SelectorSource<'_>,
     selector: &ToolOutputSelector,
     fragment_token_ceiling: usize,
     final_token_ceiling: usize,
 ) -> bool {
     let selected = select_logical_artifact(
-        metadata,
-        snapshot,
+        source,
         selector.clone(),
         fragment_token_ceiling,
         final_token_ceiling,
@@ -78,15 +78,14 @@ fn merged_selector_still_completes(
             // drained result, which is the same ceiling the read applies.
             let Some(completed) =
                 internally_drain_exact_subdivisions(
-                    metadata,
-                    snapshot,
+                    source,
                     &selected,
                     final_token_ceiling.saturating_add(RECOVERY_RETRY_AVOIDANCE_TOKEN_MARGIN),
                 )
             else {
                 return false;
             };
-            let individual = individual_response(metadata, true, vec![completed]);
+            let individual = individual_response(source.metadata, true, vec![completed]);
             response_fits_recovery_retry_avoidance_ceiling(&individual, final_token_ceiling)
         }
         _ => false,
@@ -95,15 +94,13 @@ fn merged_selector_still_completes(
 
 fn normalize_tool_output_selectors(
     selectors: Vec<ToolOutputSelector>,
-    metadata: &LogicalArtifactMetadata,
-    snapshot: &[u8],
+    source: &SelectorSource<'_>,
     fragment_token_ceiling: usize,
     final_token_ceiling: usize,
 ) -> Vec<ToolOutputSelector> {
-    normalize_tool_output_selectors_with_fit(selectors, metadata, |selector| {
+    normalize_tool_output_selectors_with_fit(selectors, source, |selector| {
         merged_selector_still_completes(
-            metadata,
-            snapshot,
+            source,
             selector,
             fragment_token_ceiling,
             final_token_ceiling,
@@ -113,8 +110,7 @@ fn normalize_tool_output_selectors(
 
 #[allow(clippy::too_many_arguments)]
 fn select_logical_artifact(
-    metadata: &LogicalArtifactMetadata,
-    snapshot: &[u8],
+    source: &SelectorSource<'_>,
     selector: ToolOutputSelector,
     fragment_token_ceiling: usize,
     final_token_ceiling: usize,
@@ -124,6 +120,7 @@ fn select_logical_artifact(
     structured_cache: Option<&structured::SnapshotRows>,
     cancellation: Option<&CancellationToken>,
 ) -> ToolOutputSelectorResult {
+    let (metadata, snapshot) = (source.metadata, source.snapshot);
     if matches!(selector, ToolOutputSelector::Structured { .. }) {
         let owned_cost;
         let previous_cost = match previous_cost {
@@ -146,15 +143,15 @@ fn select_logical_artifact(
             let projected = frame
                 .value
                 .as_ref()
-                .and_then(|value| serde_json::to_vec(value).ok())
-                .map_or(usize::MAX, |value| value.len());
+                .and_then(|value| serialized_len(value).ok())
+                .unwrap_or(usize::MAX);
             codex_utils_string::approx_bytes_for_tokens(final_token_ceiling.saturating_sub(tokens))
                 .min(structured_source_bytes.saturating_sub(projected))
         });
     }
     if selector.is_search() {
         return search_logical_artifact(
-            (metadata, snapshot),
+            source,
             selector,
             SearchBudget::ResponseTokens(final_token_ceiling),
             structured_source_bytes,
@@ -164,19 +161,19 @@ fn select_logical_artifact(
         );
     }
     if matches!(selector, ToolOutputSelector::JsonPointer { .. })
-        && let Ok(Some(range)) = selector_range(&selector, metadata)
+        && let Ok(Some(range)) = selector_range(&selector, source)
         && let Ok(bytes) = validated_snapshot_range(snapshot, range)
     {
         let mut individual = individual_response(metadata, true, Vec::new());
         // The first complete success replaces the empty envelope's failed
         // status, with no comma inside the results array.
-        let envelope_bytes = serde_json::to_vec(&individual).map_or(0, |bytes| {
-            bytes.len().saturating_sub(crate::SelectionStatus::Failed.as_str().len())
+        let envelope_bytes = serialized_len(&individual).map_or(0, |bytes| {
+            bytes.saturating_sub(crate::SelectionStatus::Failed.as_str().len())
                 .saturating_add(crate::SelectionStatus::Complete.as_str().len())
         });
         let available = codex_utils_string::approx_bytes_for_tokens(final_token_ceiling)
             .saturating_sub(envelope_bytes);
-        if oversized_json_selection(metadata, snapshot, &selector, available, cancellation).is_none()
+        if oversized_json_selection(source, &selector, available, cancellation).is_none()
             && !selection_cancelled(cancellation) {
             individual.results.push(successful_exact_selector_result(
                 selector.clone(), range, Vec::new(), bytes,
@@ -200,7 +197,7 @@ fn select_logical_artifact(
     // Exact text and base64 cannot serialize to fewer bytes than their source.
     // Validate the range before this lower-bound rejection.
     if !matches!(selector, ToolOutputSelector::JsonPointer { .. })
-        && let Ok((Some(range), children, _)) = selector_range_and_children(&selector, metadata)
+        && let Ok((Some(range), children, _)) = selector_range_and_children(&selector, source)
         && validated_snapshot_range(snapshot, range).is_ok()
         && range.len() > (final_token_ceiling as u64).saturating_mul(4)
     {
@@ -209,7 +206,7 @@ fn select_logical_artifact(
     let mut result = if matches!(selector, ToolOutputSelector::Tail { .. }) {
         snapshot_tail_result(&selector, snapshot, structured_source_bytes)
     } else {
-        exact_selector_result(metadata, snapshot, selector.clone())
+        exact_selector_result(source, selector.clone())
     };
     let range = result.canonical_range;
     let children = result.child_selectors.clone();
@@ -268,8 +265,8 @@ pub(crate) fn recovery_source_charge(result: &ToolOutputSelectorResult) -> u64 {
         return result
             .value
             .as_ref()
-            .and_then(|value| serde_json::to_vec(value).ok())
-            .map_or(0, |value| value.len() as u64);
+            .and_then(|value| serialized_len(value).ok())
+            .unwrap_or(0) as u64;
     }
     if result.selector.is_search() {
         return result
@@ -345,10 +342,11 @@ pub(crate) fn select_tool_output_snapshot_indexed(
     check_selection_cancelled(cancellation)?;
     // Normalization decides merges against the same fragment ceiling selection
     // enforces, so it needs the bytes those merges would have to return.
+    let checkpoints = std::sync::OnceLock::new();
+    let source = SelectorSource::new(metadata, snapshot, &selectors, &checkpoints, cancellation)?;
     let selectors = normalize_tool_output_selectors(
         selectors,
-        metadata,
-        snapshot,
+        &source,
         token_ceiling.min(RECOVERY_FRAGMENT_TOKEN_CEILING),
         token_ceiling,
     );
@@ -418,8 +416,7 @@ pub(crate) fn select_tool_output_snapshot_indexed(
                 invalid
             } else {
                 select_logical_artifact(
-                    metadata,
-                    snapshot,
+                    &source,
                     selector.clone(),
                     fragment_ceiling,
                     selection_ceiling,
@@ -433,7 +430,7 @@ pub(crate) fn select_tool_output_snapshot_indexed(
         check_selection_cancelled(cancellation)?;
         if selected.status == ToolOutputSelectorStatus::SelectorTooLarge
             && let Some(completed) =
-                internally_drain_exact_subdivisions(metadata, snapshot, &selected, retry_ceiling)
+                internally_drain_exact_subdivisions(&source, &selected, retry_ceiling)
         {
             let completed_cost = selector_serialized_cost(&completed);
             let complete = (response.results.is_empty() || response.complete)

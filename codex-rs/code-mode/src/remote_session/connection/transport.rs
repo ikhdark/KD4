@@ -30,6 +30,7 @@ pub(super) struct NegotiatedCapabilities {
     pub(super) timeout_pause: bool,
     pub(super) interrupt_cause_supported: bool,
     pub(super) nested_parent_join: bool,
+    pub(super) nested_parent_gap: bool,
 }
 
 pub(super) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -66,6 +67,7 @@ pub(super) async fn negotiate<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 timeout_pause: enabled(TIMEOUT_PAUSE_CAPABILITY)?,
                 interrupt_cause_supported: enabled(HostRequest::INTERRUPT_CAUSE_CAPABILITY)?,
                 nested_parent_join: enabled(NESTED_PARENT_JOIN_CAPABILITY)?,
+                nested_parent_gap: enabled(codex_code_mode_protocol::host::NESTED_PARENT_GAP_CAPABILITY)?,
             })
         }
         Some(HostToClient::HandshakeRejected { reason }) => {

@@ -4,7 +4,6 @@ use crate::SortKey;
 use crate::ThreadMetadata;
 use crate::ThreadsPage;
 use crate::model::ThreadRow;
-use crate::model::anchor_from_item;
 use crate::model::datetime_to_epoch_millis;
 use std::sync::LazyLock;
 
@@ -74,6 +73,14 @@ fn decode_thread_with_clear_mask(
 const LEGACY_NAME_ELIGIBLE: &str = "NOT threads.title_is_explicit AND
     (trim(threads.title) = '' OR trim(threads.title) = trim(threads.first_user_message))";
 
+impl ThreadMetadata {
+    /// Decode canonical and legacy source spellings consistently for listing and direct resume.
+    pub fn session_source(&self) -> codex_protocol::protocol::SessionSource {
+        crate::thread_metadata_codec::decode(&self.source)
+            .unwrap_or(codex_protocol::protocol::SessionSource::Unknown)
+    }
+}
+
 impl StateRuntime {
     pub async fn get_thread(&self, id: ThreadId) -> anyhow::Result<Option<crate::ThreadMetadata>> {
         let mut connection = self.pool.acquire().await?;
@@ -83,12 +90,9 @@ impl StateRuntime {
     /// Decode metadata as strictly as individual reads before deletion staging.
     /// The caller bounds the batch and may fall back to individual reads if
     /// the batch cannot establish a result in the original staging order.
-    pub async fn get_threads_for_staged_deletion(
-        &self,
-        ids: &[ThreadId],
-    ) -> anyhow::Result<std::collections::HashSet<ThreadId>> {
+    pub async fn validate_threads_for_staged_deletion(&self, ids: &[ThreadId]) -> anyhow::Result<()> {
         if ids.is_empty() {
-            return Ok(std::collections::HashSet::new());
+            return Ok(());
         }
         static QUERY: LazyLock<String> =
             LazyLock::new(|| thread_by_id_sql("IN (SELECT value FROM json_each(?))"));
@@ -97,8 +101,7 @@ impl StateRuntime {
             .fetch_all(self.pool.as_ref())
             .await?
             .iter()
-            .map(|row| decode_thread_with_clear_mask(row).map(|(metadata, _)| metadata.id))
-            .collect()
+            .try_for_each(|row| decode_thread_with_clear_mask(row).map(drop))
     }
 
     async fn get_thread_on_connection(
@@ -256,9 +259,7 @@ impl StateRuntime {
             if let Some(overflow_item) = items.pop() {
                 parent_thread_ids.remove(&overflow_item.id);
             }
-            items
-                .last()
-                .and_then(|item| anchor_from_item(item, filters.sort_key))
+            items.last().map(|item| item.sort_anchor(filters.sort_key))
         } else {
             None
         };
@@ -514,25 +515,27 @@ pub(super) fn push_thread_filters<'a>(
     if !include_empty_preview && !archived_only {
         builder.push(" AND threads.preview <> ''");
     }
+    // One SQLite variable per collection, independent of duplicate filters
+    // and the number of legacy source spellings.
     if !allowed_sources.is_empty() {
-        builder.push(" AND threads.source IN (");
-        let mut separated = builder.separated(", ");
-        for source in allowed_sources {
-            separated.push_bind(source);
-        }
-        separated.push_unseparated(")");
+        builder
+            .push(" AND threads.source IN (SELECT value FROM json_each(")
+            .push_bind(sqlx::types::Json(allowed_sources))
+            .push("))");
     }
     match cwd_filters {
         Some([]) => {
             builder.push(" AND 1 = 0");
         }
-        Some(cwd_filters) => {
-            builder.push(" AND threads.cwd IN (");
-            let mut separated = builder.separated(", ");
-            for cwd in cwd_filters {
-                separated.push_bind(cwd.display().to_string());
-            }
-            separated.push_unseparated(")");
+        Some([cwd]) => {
+            builder.push(" AND threads.cwd = ").push_bind(cwd.display().to_string());
+        }
+        Some(cwds) => {
+            let paths = cwds.iter().map(|cwd| cwd.display().to_string()).collect::<Vec<_>>();
+            builder
+                .push(" AND threads.cwd IN (SELECT value FROM json_each(")
+                .push_bind(sqlx::types::Json(paths))
+                .push("))");
         }
         None => {}
     }

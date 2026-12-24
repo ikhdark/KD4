@@ -1,6 +1,5 @@
 use serde::Deserialize;
 use serde::Serialize;
-use serde::de::value;
 use strum_macros::Display;
 use thiserror::Error;
 
@@ -17,15 +16,6 @@ pub enum AuthMode {
 pub enum PlanType {
     Known(KnownPlan),
     Unknown(String),
-}
-
-impl PlanType {
-    pub fn from_raw_value(raw: &str) -> Self {
-        let normalized = value::StringDeserializer::<value::Error>::new(raw.to_ascii_lowercase());
-        KnownPlan::deserialize(normalized)
-            .map(Self::Known)
-            .unwrap_or_else(|_| Self::Unknown(raw.to_string()))
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

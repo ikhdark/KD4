@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::agent::control::completion::CompletionReason;
+use crate::agent::control::is_self_or_descendant;
 use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::WakeEvent;
 use codex_agent_task_store::WakeRead;
@@ -50,7 +51,9 @@ pub(crate) use authority::inspect_authoritative_wait_snapshot;
 use receivers::WaitReceivers;
 use receivers::annotate_wait_receivers;
 use result::SETTLED_OWNER_MESSAGE;
+use result::DeltaReceiver;
 pub(crate) use result::WaitAgentResult;
+use result::WaitDelta;
 use result::decode_previous_delivery;
 use result::durable_receipt_pointer;
 use result::input_only_result;
@@ -302,10 +305,7 @@ impl Handler {
                     ).await.map_err(|error| task_store_context_error("wait_agent", "selected completion wait failed", error))?,
                     Err(reason) => return unopened_wait_result(&turn, &args, parsed_cursor, wait_started, reason),
                 };
-                let reason = completion.reason;
-                let completion = serde_json::to_value(completion)
-                    .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
-                let recovery = if reason == CompletionReason::Completed {
+                let recovery = if completion.reason == CompletionReason::Completed {
                     receivers::observe_wait_enrichment(
                         deadline, &cancellation_token, batch.retain(&session, &call_id),
                     ).await.flatten()
@@ -316,20 +316,13 @@ impl Handler {
                 // publishes its terminal metric. Reconcile those exact attempts
                 // before the parent gets a plan revision, subject to the same
                 // cancellation/deadline as other wait enrichment.
-                if let Some(outcomes) = completion["outcomes"].as_array() {
-                    let attempts = outcomes.iter().filter_map(|row| {
-                        Some((
-                            serde_json::from_value(row.get("assignment_id")?.clone()).ok()?,
-                            serde_json::from_value(row.get("attempt_id")?.clone()).ok()?,
-                        ))
-                    }).collect::<std::collections::HashMap<_, _>>();
-                    if !attempts.is_empty() {
-                        let _ = receivers::observe_wait_enrichment(
-                            deadline, &cancellation_token, session.settle_spawn_rows(Some(&attempts), Some(&cancellation_token), deadline),
-                        ).await;
-                    }
+                let attempts = completion.terminal_attempts();
+                if !attempts.is_empty() {
+                    let _ = receivers::observe_wait_enrichment(
+                        deadline, &cancellation_token, session.settle_spawn_rows(Some(&attempts), Some(&cancellation_token), deadline),
+                    ).await;
                 }
-                return Ok(WaitAgentResult::selected(reason, completion, recovery));
+                return Ok(WaitAgentResult::selected(completion, recovery));
             }
             let mut previous_delivery_at_start = None;
             let mut folded_admission_events = 0_usize;
@@ -422,8 +415,7 @@ impl Handler {
             if let Some(targets) = &args.acceptance {
                 let root = coordinator.root_session_id().ok_or_else(||
                     FunctionCallError::RespondToModel("acceptance wait requires durable coordination".into()))?;
-                let caller = turn.session_source.get_agent_path().unwrap_or_else(AgentPath::root).to_string();
-                let prefix = format!("{caller}/");
+                let caller = turn.session_source.get_agent_path().unwrap_or_else(AgentPath::root);
                 let bindings = coordinator.bindings_for_recovery();
                 let caller_binding = current_binding();
                 if turn.session_source.is_non_root_agent() && caller_binding.is_none() {
@@ -439,7 +431,7 @@ impl Handler {
                 for target in targets {
                     if !bindings.iter().any(|binding| binding.assignment_id == target.assignment_id
                         && binding.attempt_id == target.attempt_id && binding.root_session_id == root
-                        && (binding.agent_path == caller || binding.agent_path.starts_with(&prefix)
+                        && (is_self_or_descendant(&binding.agent_path, caller.as_str())
                             || dependencies.contains(&binding.assignment_id)))
                     {
                         return Err(FunctionCallError::RespondToModel(
@@ -456,7 +448,7 @@ impl Handler {
                     .map_err(|error| task_store_context_error("wait_agent", "acceptance observation failed", error))?;
                 return Ok(WaitAgentResult {
                     message: "Selected criteria observed; this neither completes the whole task nor cancels any required work. Revalidate evidence before consumption.".into(),
-                    typed_deltas: vec![json!({"acceptance_readiness": readiness})],
+                    typed_deltas: vec![WaitDelta::new(json!({"acceptance_readiness": readiness}), None)],
                     ..Default::default()
                 });
             }
@@ -475,7 +467,7 @@ impl Handler {
                     } else {
                         "Dependency readiness is invalid: recover the returned blockers before consuming prerequisites."
                     }.into(),
-                    typed_deltas: vec![json!({"dependency_readiness": readiness})],
+                    typed_deltas: vec![WaitDelta::new(json!({"dependency_readiness": readiness}), None)],
                     ..Default::default()
                 });
             }
@@ -1004,19 +996,23 @@ impl Handler {
                     delta["next_required_action"] = json!(status.next_required_action);
                     delta["nudge_sent_at"] = json!(status.nudge_sent_at);
                 }
-                typed_deltas.push(delta);
+                typed_deltas.push(WaitDelta::new(delta, Some(DeltaReceiver::Assignment(event.assignment_id))));
             }
             let mut failures = hydrated_assignments.failures.clone();
             failures.extend(owner_assignments.failures.clone());
             for (assignment_id, error) in failures {
-                typed_deltas.push(json!({"assignment_id": assignment_id, "health": TaskHealth::Unavailable,
+                typed_deltas.push(WaitDelta::new(json!({
+                    "assignment_id": assignment_id, "health": TaskHealth::Unavailable,
                     "obligation_resolved": false, "receipt": durable_receipt_pointer(assignment_id.to_string(), false, None),
-                    "error": error}));
+                    "error": error,
+                }), Some(DeltaReceiver::Assignment(assignment_id))));
             }
             let unresolved_descendants = coordinator.unavailable_descendants();
             for (thread_id, error) in &unresolved_descendants {
-                typed_deltas.push(json!({"thread_id": thread_id, "health": TaskHealth::Unavailable,
-                    "obligation_resolved": false, "error": error}));
+                typed_deltas.push(WaitDelta::new(json!({
+                    "thread_id": thread_id, "health": TaskHealth::Unavailable,
+                    "obligation_resolved": false, "error": error,
+                }), Some(DeltaReceiver::Thread(*thread_id))));
             }
             let mut result = WaitAgentResult::from_outcome(
                 outcome,

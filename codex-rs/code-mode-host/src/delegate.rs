@@ -102,6 +102,20 @@ impl CodeModeSessionDelegate for RemoteDelegate {
                 },
             );
         }
+        else if self.peer.nested_parent_join {
+            self.nested_parent_unavailable(cell_id, runtime_tool_call_id, codex_code_mode_protocol::host::NestedParentGap::TimingUnavailable);
+        }
+    }
+
+    fn nested_parent_unavailable(&self, cell_id: &CellId, call: &str, reason: codex_code_mode_protocol::host::NestedParentGap) {
+        if self.peer.nested_parent_gap {
+            self.peer.send_optional_observation(
+                codex_code_mode_protocol::host::HostToClient::NestedParentUnavailable {
+                    session_id: self.session_id.clone(), cell_id: cell_id.into(),
+                    runtime_tool_call_id: call.to_owned(), reason,
+                },
+            );
+        }
     }
 
     fn cell_closed(&self, cell_id: &CellId) {

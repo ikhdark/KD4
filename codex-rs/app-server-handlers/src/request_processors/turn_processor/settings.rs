@@ -73,22 +73,7 @@ impl TurnRequestProcessor {
             personality,
         } = params;
 
-        let runtime_workspace_roots_request = runtime_workspace_roots;
-        // `thread/settings/update` only acknowledges that the update was queued.
-        // Clients that send dependent partial updates should wait for
-        // `thread/settings/updated` or combine the fields in one request.
-        let has_any_overrides = cwd.is_some()
-            || runtime_workspace_roots_request.is_some()
-            || approval_policy.is_some()
-            || permissions.is_some()
-            || model.is_some()
-            || service_tier.is_some()
-            || effort.is_some()
-            || summary.is_some()
-            || personality.is_some();
-
-        let runtime_workspace_roots =
-            runtime_workspace_roots_request.map(resolve_runtime_workspace_roots);
+        let runtime_workspace_roots = runtime_workspace_roots.map(resolve_runtime_workspace_roots);
         let approval_policy =
             approval_policy.map(codex_app_server_protocol_types::AskForApproval::to_core);
         let (permission_profile, active_permission_profile, profile_workspace_roots) =
@@ -121,32 +106,7 @@ impl TurnRequestProcessor {
             } else {
                 (None, None, None)
             };
-        let effort = effort.map(Some);
-
-        if has_any_overrides {
-            thread
-                .preview_thread_settings_overrides(CodexThreadSettingsOverrides {
-                    cwd: cwd.clone(),
-                    workspace_roots: runtime_workspace_roots.clone(),
-                    approval_policy,
-                    permission_profile: permission_profile.clone(),
-                    active_permission_profile: active_permission_profile.clone(),
-                    profile_workspace_roots: profile_workspace_roots.clone(),
-                    windows_sandbox_level: None,
-                    model: model.clone(),
-                    effort: effort.clone(),
-                    summary,
-                    service_tier: service_tier.clone(),
-                    personality,
-                })
-                .await
-                .map_err(|err| {
-                    invalid_request(format!("invalid thread settings override: {err}"))
-                })?;
-        }
-
-        Ok(codex_protocol::protocol::ThreadSettingsOverrides {
-            open_remote_project: false,
+        let overrides = CodexThreadSettingsOverrides {
             cwd,
             workspace_roots: runtime_workspace_roots,
             profile_workspace_roots,
@@ -155,11 +115,25 @@ impl TurnRequestProcessor {
             active_permission_profile,
             windows_sandbox_level: None,
             model,
-            effort,
+            effort: effort.map(Some),
             summary,
             service_tier,
             personality,
-        })
+        };
+
+        // `thread/settings/update` only acknowledges that the update was queued.
+        // Clients that send dependent partial updates should wait for
+        // `thread/settings/updated` or combine the fields in one request.
+        if overrides != CodexThreadSettingsOverrides::default() {
+            thread
+                .preview_thread_settings_overrides(overrides.clone())
+                .await
+                .map_err(|err| {
+                    invalid_request(format!("invalid thread settings override: {err}"))
+                })?;
+        }
+
+        Ok(overrides.into())
     }
 
     pub(crate) async fn thread_settings_update(

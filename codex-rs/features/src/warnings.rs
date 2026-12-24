@@ -14,22 +14,14 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use toml::Table;
 
-pub fn unknown_features_warning_event(
-    effective_features: Option<&Table>,
-    config_path: &str,
-) -> Option<Event> {
-    unknown_features_warning_event_with_origins(effective_features, config_path, |_| None)
-}
-
-/// As [`unknown_features_warning_event`], but attributing each key to the
-/// configuration layer that actually set it.
+/// Report unknown feature keys against the layers that set them.
 ///
 /// `feature_key_origin` maps a feature key to a rendered layer description (for
 /// example `"enterprise-managed (Acme, 42)"`), or `None` when the key came from
 /// the user's own `config_path`. The layering forbids a direct dependency here
 /// — `codex-config` already depends on `codex-features` — so the caller, which
-/// holds the `ConfigLayerStack`, resolves provenance via `origins()` and
-/// `format_config_layer_source` and passes the result in.
+/// holds the `ConfigLayerStack`, resolves the producer of each key via
+/// `feature_warning_origin` and passes the result in.
 ///
 /// Without this, every unknown key was reported against the user's
 /// `config.toml` and advised "check the spelling", even for keys injected by a

@@ -11,6 +11,10 @@ pub(super) async fn thread_title_from_thread_store(live_thread: &LiveThread) -> 
     (!title.is_empty() && thread.preview.trim() != title).then(|| title.to_string())
 }
 
+// A rollback reloads durable history, not these runtime-only observations.
+// Keep the cold owner boundary separate: later calls and handles are live.
+struct ColdRecoveryNotices(Vec<ResponseItem>);
+
 pub(super) struct StartupRolloutFacts {
     pub(super) initial_messages: Option<Vec<EventMsg>>,
     pub(super) mailbox_communication_ids: Vec<codex_protocol::ResponseItemId>,
@@ -96,7 +100,7 @@ fn unfinished_turn_boundary_items(
     };
     let mut calls = std::collections::HashSet::new();
     let mut results = std::collections::HashSet::new();
-    for item in &rollout_items[start..] {
+    for (index, item) in rollout_items.iter().enumerate().skip(start) {
         match item {
             RolloutItem::ResponseItem(
                 ResponseItem::FunctionCall { call_id, .. }
@@ -110,15 +114,21 @@ fn unfinished_turn_boundary_items(
             }) => {
                 calls.insert(call_id.as_str());
             }
-            RolloutItem::ResponseItem(
+            RolloutItem::ResponseItem(result @ (
                 ResponseItem::FunctionCallOutput { call_id, .. }
                 | ResponseItem::CustomToolCallOutput { call_id, .. }
                 | ResponseItem::ToolSearchOutput {
                     call_id: Some(call_id),
                     ..
-                },
-            ) => {
-                results.insert(call_id);
+                }
+            )) => {
+                let next = match rollout_items.get(index + 1) {
+                    Some(RolloutItem::ResponseItem(next)) => Some(next),
+                    _ => None,
+                };
+                if !crate::tool_history::is_unavailable_tool_result(result, next) {
+                    results.insert(call_id);
+                }
             }
             _ => {}
         }
@@ -189,6 +199,9 @@ impl Session {
                     Some(RolloutItem::ResponseItem(marker)) => Some((marker_index, marker)),
                     _ => None,
                 };
+                // Even a gapped history must retain spilled receipt sources before
+                // replacement prunes the ledger. Only complete histories may replay.
+                let pending = self.pending_receipts_for_reconstruction().await?;
                 let previous_turn_settings = self
                     .apply_rollout_reconstruction_with_marker(
                         &turn_context,
@@ -204,7 +217,7 @@ impl Session {
                     self.persist_rollout_items(&unfinished_turn_boundary).await;
                 }
                 if complete_history {
-                    self.reconcile_input_receipts(&rollout_items, &turn_context).await?;
+                    self.reconcile_input_receipts(&rollout_items, &turn_context, pending).await?;
                 } else {
                     self.send_event_raw(Event {
                         id: turn_context.sub_id.clone(),
@@ -367,7 +380,13 @@ impl Session {
                 &mut history,
                 rollout_items,
             );
-            rollout_reconstruction::append_unsettled_tool_recovery(&mut history, rollout_items);
+            let mut notices = history.last()
+                .filter(|item| rollout_reconstruction::is_unified_exec_resume_invalidation(item))
+                .cloned().into_iter().collect::<Vec<_>>();
+            if let Some(notice) = rollout_reconstruction::unsettled_tool_recovery_notice(rollout_items) {
+                notices.push(notice);
+            }
+            self.services.session_extension_data.insert(ColdRecoveryNotices(notices));
         } else if let Some(position) = history
             .iter()
             .position(crate::unified_exec::process_inventory::is_process_inventory)
@@ -386,12 +405,40 @@ impl Session {
                 history.insert(position, inventory);
             }
         }
+        if let Some(notices) = self.services.session_extension_data.get::<ColdRecoveryNotices>() {
+            for notice in &notices.0 {
+                if rollout_reconstruction::is_unified_exec_resume_invalidation(notice) {
+                    // A persisted checkpoint can still contain the previous
+                    // owner's older version of this notice.
+                    if !invalidate_unified_exec_sessions {
+                        if let Some(existing) = history.iter_mut()
+                            .find(|item| rollout_reconstruction::is_unified_exec_resume_invalidation(item))
+                        {
+                            *existing = notice.clone();
+                        } else {
+                            history.push(notice.clone());
+                        }
+                    }
+                } else if !history.iter().any(|item| {
+                    crate::stable_context::is_unsettled_tool_recovery_notice(item)
+                        && matches!((item, notice),
+                            (ResponseItem::Message { content: old, .. }, ResponseItem::Message { content: new, .. })
+                                if old == new)
+                }) {
+                    // A different inherited warning may be the only surviving
+                    // record of its invocations; do not silently retire it.
+                    history.push(notice.clone());
+                }
+            }
+        }
         // Keep the recorded rollout unchanged. Prepare its reconstructed history before
         // installing it, so legacy images are processed once for this resume or fork and
         // will be processed again if the rollout is reconstructed in a future session.
         // This meets image resizing requirements without modifying persisted rollouts.
         // Those cold decodes run on the bounded blocking stage, not on this task.
         let history = crate::image_preparation::prepare_response_items_async(history).await;
+        // Rollback can reinstall an earlier unfinished plan in this same session.
+        super::candidate_review::forget_reconstructed_work(self);
         self.services
             .plan_store
             .restore_reconstructed(plan, plan_lineage)

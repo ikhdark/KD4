@@ -19,7 +19,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionSource;
 pub use codex_state::LogEntry;
 use codex_utils_absolute_path::normalize_for_path_comparison;
-use serde_json::Value;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -255,88 +254,12 @@ fn emit_startup_warning(message: &str) {
     }
 }
 
-/// Open the DB if it exists and its startup backfill has already completed.
-///
-/// Unlike [`init`], this helper does not run rollout backfill. It is for
-/// optional local reads from non-owning contexts such as remote app-server mode.
-pub async fn get_state_db(config: &impl RolloutConfigView) -> Option<StateDbHandle> {
-    let state_path = codex_state::state_db_path(config.sqlite_home());
-    if !tokio::fs::try_exists(&state_path).await.unwrap_or(false) {
-        codex_state::record_fallback(
-            "get_state_db",
-            "db_unavailable",
-            /*telemetry_override*/ None,
-        );
-        return None;
-    }
-    let runtime = match codex_state::StateRuntime::init_for_read(config.sqlite_home().to_path_buf()).await
-    {
-        Ok(runtime) => runtime,
-        Err(_) => {
-            codex_state::record_fallback(
-                "get_state_db",
-                "db_error",
-                /*telemetry_override*/ None,
-            );
-            return None;
-        }
-    };
-    let root = match tokio::fs::canonicalize(config.codex_home()).await {
-        Ok(root) => root,
-        Err(error) => {
-            warn!(%error, "failed to resolve rollout home for the SQLite thread index");
-            return None;
-        }
-    };
-    if let Err(error) = runtime.verify_thread_index_rollout_root(&root).await {
-        warn!(%error, "SQLite thread index belongs to a different or unbound rollout home");
-        return None;
-    }
-    require_backfill_complete(runtime, config.codex_home()).await
-}
-
 /// Build a SQLite telemetry recorder backed by an OTEL metrics client.
 pub fn sqlite_telemetry_recorder(
     metrics: codex_otel::MetricsClient,
     originator: &str,
 ) -> codex_state::DbTelemetryHandle {
     sqlite_metrics::recorder(metrics, originator)
-}
-
-/// Periodic refresh keeps a valid certificate while reconciling newer rows, but
-/// a known session-metadata gap revokes it: missing lineage is not absence.
-async fn require_backfill_complete(
-    runtime: StateDbHandle,
-    codex_home: &Path,
-) -> Option<StateDbHandle> {
-    match runtime.get_backfill_state().await {
-        Ok(state) if state.coverage_certified() => Some(runtime),
-        Ok(state) => {
-            warn!(
-                "state db backfill not complete at {} (status: {})",
-                codex_home.display(),
-                state.status.as_str()
-            );
-            codex_state::record_fallback(
-                "get_state_db",
-                "backfill_incomplete",
-                /*telemetry_override*/ None,
-            );
-            None
-        }
-        Err(err) => {
-            warn!(
-                "failed to read backfill state at {}: {err}",
-                codex_home.display()
-            );
-            codex_state::record_fallback(
-                "get_state_db",
-                "db_error",
-                /*telemetry_override*/ None,
-            );
-            None
-        }
-    }
 }
 
 fn cursor_to_anchor(cursor: Option<&Cursor>) -> Option<codex_state::Anchor> {
@@ -352,6 +275,32 @@ fn cursor_to_anchor(cursor: Option<&Cursor>) -> Option<codex_state::Anchor> {
 
 pub fn normalize_cwd_for_state_db(cwd: &Path) -> PathBuf {
     normalize_for_path_comparison(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+}
+
+fn cwd_filter_spellings(cwd: &Path) -> impl Iterator<Item = PathBuf> {
+    use codex_utils_absolute_path::normalize_for_native_workdir;
+
+    let canonical = normalize_for_path_comparison(cwd);
+    let alternate = if canonical.is_err() {
+        // A missing directory can still have an indexed canonical spelling.
+        // Only expand prefixes that round-trip through the API's safe simplifier.
+        let native = normalize_for_native_workdir(cwd);
+        if native != cwd {
+            Some(native)
+        } else {
+            cwd.to_str().and_then(|raw| {
+                let verbatim = if let Some(tail) = raw.strip_prefix(r"\\") {
+                    PathBuf::from(format!(r"\\?\UNC\{tail}"))
+                } else {
+                    PathBuf::from(format!(r"\\?\{raw}"))
+                };
+                (normalize_for_native_workdir(&verbatim) == cwd).then_some(verbatim)
+            })
+        }
+    } else {
+        None
+    };
+    std::iter::once(canonical.unwrap_or_else(|_| cwd.to_path_buf())).chain(alternate)
 }
 
 /// List thread metadata from SQLite without rollout directory traversal.
@@ -412,16 +361,12 @@ async fn list_threads_db_matching(
     let anchor = cursor_to_anchor(cursor);
     let allowed_sources: Vec<String> = allowed_sources
         .iter()
-        .map(|value| match serde_json::to_value(value) {
-            Ok(Value::String(s)) => s,
-            Ok(other) => other.to_string(),
-            Err(_) => String::new(),
-        })
+        .flat_map(codex_state::thread_metadata_codec::source_filter_values)
         .collect();
     let normalized_cwd_filters = cwd_filters.map(|filters| {
         filters
             .iter()
-            .map(|cwd| normalize_cwd_for_state_db(cwd))
+            .flat_map(|cwd| cwd_filter_spellings(cwd))
             .collect::<Vec<_>>()
     });
     let filters = codex_state::ThreadFilterOptions {

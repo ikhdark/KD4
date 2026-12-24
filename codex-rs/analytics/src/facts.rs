@@ -336,19 +336,6 @@ impl From<InputError> for TurnSteerRejectionReason {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum InvocationType {
-    Explicit,
-    Implicit,
-}
-
-pub struct AppInvocation {
-    pub connector_id: Option<String>,
-    pub app_name: Option<String>,
-    pub invocation_type: Option<InvocationType>,
-}
-
 #[derive(Clone)]
 pub struct SubAgentThreadStartedInput {
     pub session_id: String,
@@ -425,7 +412,6 @@ pub(crate) enum TurnRequestFact {
     Steer { thread_id: String, expected_turn_id: String, num_input_images: usize },
 }
 
-#[allow(dead_code)]
 pub(crate) enum AnalyticsFact {
     AuthBound { epoch: u64, fact: Box<AnalyticsFact> },
     ConnectionClosed {
@@ -520,23 +506,11 @@ pub(crate) enum CustomAnalyticsFact {
     TurnProfile(Box<TurnProfileFact>),
     TurnDelivery(Box<TurnDeliveryFact>),
     TurnCodexError(Box<TurnCodexErrorFact>),
-    AppMentioned(AppMentionedInput),
-    AppUsed(AppUsedInput),
     HookRun(HookRunInput),
     PluginUsed(PluginUsedInput),
     PluginInstallRequested(PluginInstallRequestedInput),
     PluginStateChanged(PluginStateChangedInput),
     PluginInstallFailed(PluginInstallFailedInput),
-}
-
-pub(crate) struct AppMentionedInput {
-    pub tracking: TrackEventsContext,
-    pub mentions: Vec<AppInvocation>,
-}
-
-pub(crate) struct AppUsedInput {
-    pub tracking: TrackEventsContext,
-    pub app: AppInvocation,
 }
 
 pub(crate) struct HookRunInput {

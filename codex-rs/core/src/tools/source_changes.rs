@@ -43,16 +43,28 @@ pub(crate) fn published(turn: &TurnContext, paths: &BTreeSet<PathBuf>) {
     }));
 }
 
-pub(crate) fn schedule(turn: &TurnContext, command: &[String], known_write: bool) {
+pub(crate) fn schedule(
+    turn: &TurnContext,
+    command: &[String],
+    cwd: Option<&std::path::Path>,
+    known_write: bool,
+) {
     let Some(recent) = turn.extension_data.get::<Recent>() else { return };
+    // Match only against authorized snapshots. Never open an operand or
+    // treat a basename as evidence about a different directory.
+    let wrapped = codex_command_analysis::command_mutation::wrapped_source_hints(command);
+    let endpoints = command.iter().skip(1).chain(wrapped.iter().skip(1)).filter_map(|arg| {
+        let path = std::path::Path::new(arg);
+        if path.is_absolute() {
+            Some(source_path_key(path))
+        } else {
+            Some(source_path_key(&cwd?.join(path)))
+        }
+    }).collect::<BTreeSet<_>>();
     let mut sources = recent.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    // A mention restricts which already-authorized snapshots to check, never
-    // which path to open. Limit implicit discovery for pathless mutations.
-    let command = command.iter().map(|arg| arg.to_ascii_lowercase()).collect::<Vec<_>>();
+    // A matching operand does not bound the write set (e.g. rustfmt modules).
     for (index, source) in sources.iter_mut().enumerate() {
-        let name = source.key.rsplit('/').next().unwrap_or_default();
-        source.pending |= (known_write && index < 4)
-            || (!name.is_empty() && command.iter().any(|arg| arg.contains(name)));
+        source.pending |= endpoints.contains(&source.key) || (known_write && index < 4);
     }
 }
 

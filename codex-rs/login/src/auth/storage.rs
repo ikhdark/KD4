@@ -629,12 +629,6 @@ impl AuthStorage {
         })
     }
 
-    pub(super) fn save(&self, auth: &AuthDotJson) -> std::io::Result<()> {
-        self.transaction(Duration::ZERO, |transaction| {
-            self.save_replacement(transaction, auth, true)
-        })
-    }
-
     pub(super) fn delete(&self) -> std::io::Result<bool> {
         self.transaction(Duration::ZERO, |transaction| {
             transaction.advance()?;

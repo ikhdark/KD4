@@ -555,20 +555,6 @@ impl ModelInfo {
         let style = messages.personality_message(personality).unwrap_or_default();
         Some(template.replace(PERSONALITY_PLACEHOLDER, style))
     }
-
-    pub fn get_model_instructions(&self, personality: Option<Personality>) -> String {
-        if let Some(instructions) = self.render_instructions_template(personality) {
-            return instructions;
-        }
-        if let Some(personality) = personality {
-            warn!(
-                model = %self.slug,
-                %personality,
-                "Model personality requested but model_messages is missing, falling back to base instructions."
-            );
-        }
-        self.base_instructions.clone()
-    }
 }
 
 /// A strongly-typed template for assembling model instructions and developer messages. If

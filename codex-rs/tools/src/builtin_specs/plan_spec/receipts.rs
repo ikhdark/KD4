@@ -45,6 +45,7 @@ pub(super) fn update_plan_output_schema() -> Value {
     let pin_state = json!({"enum":with_superseded(StepStatus::ALL)});
     let status_output = json!({
         "type":"object","properties":{
+            "candidate_review":{"type":"object","description":"Root self-report and host-observed revision coverage. Not independent proof."},
             "receipt":{"const":"status_v1"},"changed":changed,"unresolved":unresolved,
             "obligations":obligations,"pending":pending,
             "pinned_requirements":{"type":"object","description":"Current pin states by ID. Text and source are in display receipts. Use unresolved for open obligations.","additionalProperties":{
@@ -62,6 +63,7 @@ pub(super) fn update_plan_output_schema() -> Value {
                 {"properties":{"receipt":{"const":"full_v1"}},"required":["receipt","step_revisions"]}
             ],
             "properties":{
+                "candidate_review":{"type":"object","description":"Root self-report and host-observed revision coverage. Not independent proof."},
                 "receipt":{"enum":["summary_v1","full_v1"],"description":"summary_v1 indicates unrelated direct inventory rows were omitted. full_v1 includes all display rows and per-step CAS revisions. Standard output without filtering has no receipt tag unless full_v1 was requested."},
                 "current_plan":{"type":"object","properties":{
                     "explanation":{"type":["string","null"]},

@@ -87,40 +87,48 @@ impl PlanLineage {
         Ok(targets)
     }
 
-    /// Summary prose is not a transition. Only the checklist owner can retire
-    /// an identified or unambiguous legacy anchor, including authorized supersession.
-    pub fn compaction_anchor_closed(&self, anchor: &str, superseded: bool) -> bool {
-        let anchor = anchor.trim().trim_start_matches("- ").trim();
-        let (id, requirement) = if anchor.starts_with('[') {
-            let Some((id, text)) = anchor.strip_prefix('[').and_then(|rest| rest.split_once(']')) else {
-                return false;
-            };
-            let Some(requirement) = self.requirements.get(id) else {
-                return false;
-            };
-            if text.trim() != requirement.text.trim() {
-                return false;
-            }
-            (id, requirement)
-        } else {
-            // Older checkpoints did not carry IDs. Match only unique text
-            // after trimming display whitespace; never guess between requirements
-            // or accept summary prose as a completion/scope-change transition.
-            let mut matches = self.requirements.iter()
-                .filter(|(_, requirement)| requirement.text.trim() == anchor);
-            let Some((id, requirement)) = matches.next() else {
-                return false;
-            };
-            if matches.next().is_some() {
-                return false;
-            }
-            (id.as_str(), requirement)
-        };
-        if superseded {
-            self.requirement_superseded(id, requirement)
-        } else {
-            Self::requirement_completed(requirement)
+    /// Checklist progress and explanations do not change the review target.
+    /// New requirements, changed bindings and authorized retirements do.
+    pub fn same_review_scope(&self, prior: &Self) -> bool {
+        if std::ptr::eq(self, prior) {
+            return true;
         }
+        self.lineage_gap == prior.lineage_gap
+            && self.accepted_supersessions == prior.accepted_supersessions
+            && self.requirements.len() == prior.requirements.len()
+            && self.requirements.iter().zip(&prior.requirements).all(|((id, row), (old_id, old))| {
+                id == old_id && row.text == old.text && row.source == old.source
+                    && match (&row.inventory, &old.inventory) {
+                        (Some(a), Some(b)) => a.validation_argv == b.validation_argv
+                            && a.worker_evidence == b.worker_evidence
+                            && a.spawn == b.spawn && a.native_followup == b.native_followup
+                            && a.unlaunched == b.unlaunched,
+                        (None, None) => true,
+                        _ => false,
+                    }
+            })
+    }
+
+    /// These populations describe requirements, not acceptance of the code.
+    pub fn review_counts(&self, inherited: &BTreeSet<String>) -> serde_json::Value {
+        let mut prior = 0;
+        let mut dispatch = 0;
+        let mut bound = 0;
+        for (id, row) in &self.requirements {
+            if inherited.contains(id) {
+                prior += 1;
+            } else if id.strip_prefix(INVENTORY_ID_PREFIX).is_some_and(|name| name.starts_with(DELEGATION_ID_PREFIX)) {
+                dispatch += 1;
+            } else if row.inventory.as_ref().is_some_and(|entry| {
+                entry.validation_argv.is_some() || entry.worker_evidence.is_some()
+            }) {
+                bound += 1;
+            }
+        }
+        serde_json::json!({
+            "inherited":prior, "current_dispatch":dispatch, "current_evidence_bound":bound,
+            "current_declared":self.requirements.len() - prior - dispatch - bound,
+        })
     }
 
     pub fn obligation_summary(&self, plan: &UpdatePlanArgs) -> PlanObligationSummary {

@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use codex_utils_pty::ExecCommandSession;
+use codex_utils_pty::ProcessHandle;
 use codex_utils_pty::ProcessSignal as PtyProcessSignal;
 use tokio::sync::watch;
 
@@ -225,7 +225,7 @@ impl LocalProcess {
         tokio::spawn(async move {
             let worker_session = Arc::clone(&session);
             let result = tokio::task::spawn_blocking(move || worker_session.signal(signal)).await;
-            maybe_emit_closed(process_id, inner, Some(&session)).await;
+            maybe_emit_closed(process_id, inner, &session, true).await;
             result
                 .map_err(|error| internal_error(format!("process signal worker failed: {error}")))?
                 .map_err(|err| internal_error(format!("failed to signal process: {err}")))?;
@@ -235,52 +235,25 @@ impl LocalProcess {
         .map_err(|error| internal_error(format!("process signal task failed: {error}")))?
     }
 
-
-    async fn terminate_admitted(
-        &self,
-        process_id: &ProcessId,
-        identity: &ProcessStartIdentity,
-    ) -> Result<bool, ExecServerError> {
-        let session = {
-            let mut process_map = self.inner.processes.lock().await;
-            if !process_map.get(process_id).is_some_and(|entry| identity.matches(entry)) {
-                return Ok(false);
-            }
-            match process_map.get_mut(process_id) {
-                Some(ProcessEntry::Running(process)) => {
-                    Arc::clone(&process.session)
-                }
-                Some(ProcessEntry::Starting(start)) => {
-                    start.preparation_cancelled.cancel();
-                    process_map.remove(process_id);
-                    return Ok(true);
-                }
-                None => return Ok(false),
-            }
-        };
-        self.terminate_session(process_id.clone(), session).await
-    }
-
-    async fn terminate_session(
+    pub(super) async fn terminate_session(
         &self,
         process_id: ProcessId,
-        session: Arc<ExecCommandSession>,
+        session: Arc<ProcessHandle>,
     ) -> Result<bool, ExecServerError> {
         // Once native termination starts, the process owner must also recheck
         // closure after confirmation, even if the RPC or local caller goes away.
+        session.begin_termination();
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             let worker_session = Arc::clone(&session);
             let termination = tokio::task::spawn_blocking(move || worker_session.request_terminate())
                 .await
                 .map_err(|error| internal_error(format!("shutdown uncertain: termination worker failed: {error}")))?;
-            let running = !session.has_exited();
-            maybe_emit_closed(process_id.clone(), Arc::clone(&inner), None).await;
-            let closed = {
-                let processes = inner.processes.lock().await;
-                matches!(processes.get(&process_id), Some(ProcessEntry::Running(process))
-                    if process.closed && Arc::ptr_eq(&process.session, &session))
-            };
+            let lost = session.exit_observation_lost();
+            if lost && session.termination_is_confirmed() {
+                session.finish();
+            }
+            maybe_emit_closed(process_id.clone(), Arc::clone(&inner), &session, false).await;
             termination.map_err(|error| {
                 internal_error(format!("shutdown uncertain: failed to confirm process tree cleanup: {error}"))
             })?;
@@ -289,10 +262,15 @@ impl LocalProcess {
                     "shutdown uncertain: native cancellation did not confirm tree shutdown".to_string(),
                 ));
             }
-            if closed {
+            let draining = {
+                let processes = inner.processes.lock().await;
+                matches!(processes.get(&process_id), Some(ProcessEntry::Running(process))
+                    if !process.retirement_started && Arc::ptr_eq(&process.session, &session))
+            };
+            if !lost && !draining {
                 session.finish();
             }
-            Ok(running)
+            Ok(!lost && !session.has_exited())
         })
         .await
         .map_err(|error| internal_error(format!("shutdown uncertain: termination task failed: {error}")))?
@@ -341,7 +319,7 @@ impl LocalExecProcess {
             let mut wake = self.wake_tx.subscribe();
             loop {
                 let running = self.backend
-                    .terminate_admitted(&self.process_id, &self.identity)
+                    .terminate_session(self.process_id.clone(), Arc::clone(&self.session))
                     .await?;
                 if !running {
                     return Ok(());

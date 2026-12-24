@@ -37,6 +37,8 @@ impl TurnAborted {
         history: &[ResponseItem],
         plan: Option<&codex_protocol::plan_tool::UpdatePlanArgs>,
         developer: bool,
+        current_turn_id: &str,
+        pending: &std::collections::BTreeSet<(String, String)>,
     ) -> String {
         let mut guidance = String::from(if developer {
             Self::INTERRUPTED_DEVELOPER_GUIDANCE
@@ -62,7 +64,7 @@ impl TurnAborted {
             }
             guidance.push_str("A terminal turn does not complete the task; consult the retained task state and acceptance obligations before claiming completion.");
         }
-        let calls = recent_tool_calls(history);
+        let calls = recent_tool_calls(history, current_turn_id, pending);
         if !calls.is_empty() {
             guidance.push_str("\nRecent tool-result index (at most 32 calls; a result is an observation, not proof of success or completed effects; absent results remain uncertain):\n");
             guidance.push_str(&serde_json::Value::Array(calls).to_string());
@@ -71,10 +73,11 @@ impl TurnAborted {
         guidance
     }
 
-    pub fn shutdown_guidance(
+    pub fn append_retained_history(
+        notice: &mut String,
         history: &[ResponseItem],
         plan: Option<&codex_protocol::plan_tool::UpdatePlanArgs>,
-    ) -> String {
+    ) {
         let checkpoint = history.iter().rev().find_map(|item| match item {
             ResponseItem::Message { role, content, .. } if role == "developer" => {
                 content.iter().rev().find_map(|part| match part {
@@ -92,10 +95,17 @@ impl TurnAborted {
             _ => None,
         });
         let plan = plan.and_then(|plan| serde_json::to_string(plan).ok());
+        append_retained_work(notice, checkpoint, plan.as_deref());
+    }
+
+    pub fn shutdown_guidance(
+        history: &[ResponseItem],
+        plan: Option<&codex_protocol::plan_tool::UpdatePlanArgs>,
+    ) -> String {
         let mut guidance = String::from(
             "The previous turn stopped because the session was shutting down, not because the user interrupted the task. Shutdown requested cancellation of its processes and code-mode cells; recorded results remain evidence, but unfinished effects and cleanup may be uncertain. After restart, old exec session IDs are no longer registered: do not poll them. Use read_file on context:resume-state for a read-only inventory. With full read access its work_graph identifies open plan IDs, stale validations and historical patch gaps. Inspect only affected state before repeating work, reuse unaffected evidence, and continue with the user's latest direction.",
         );
-        append_retained_work(&mut guidance, checkpoint, plan.as_deref());
+        Self::append_retained_history(&mut guidance, history, plan);
         guidance
     }
 
@@ -122,13 +132,18 @@ impl TurnAborted {
     }
 }
 
-fn recent_tool_calls(history: &[ResponseItem]) -> Vec<serde_json::Value> {
+fn recent_tool_calls(
+    history: &[ResponseItem], current_turn_id: &str,
+    pending: &std::collections::BTreeSet<(String, String)>,
+) -> Vec<serde_json::Value> {
     const MAX_RECENT_CALLS: usize = 32;
-    use crate::tool_occurrence::history_identity;
-
-    let mut calls = Vec::new();
+    // Pair before filtering. A duplicate outside the display window can make
+    // a selected call ambiguous; a synthetic output does not restore delivery.
+    let pairs = crate::tool_occurrence::pairs(history);
+    let mut current = Vec::new();
+    let mut older = Vec::new();
     for (index, item) in history.iter().enumerate().rev() {
-        let Some((kind, true, call_id)) = history_identity(item) else {
+        let Some((_, true, call_id)) = crate::tool_occurrence::history_identity(item) else {
             continue;
         };
         let name = match item {
@@ -147,58 +162,42 @@ fn recent_tool_calls(history: &[ResponseItem]) -> Vec<serde_json::Value> {
             }
             _ => continue,
         };
-        calls.push((index, (kind, call_id), name));
-        if calls.len() == MAX_RECENT_CALLS {
-            break;
+        let current_turn = item.turn_id() == Some(current_turn_id);
+        if !current_turn && older.len() + current.len() >= MAX_RECENT_CALLS {
+            continue;
         }
-    }
-    if calls.is_empty() {
-        return Vec::new();
-    }
-    calls.reverse();
-
-    // Pair only identities selected for display. An older or undisplayed call
-    // with the same identity can still make a selected occurrence ambiguous;
-    // scan the whole history for those keys and clear on every matching output.
-    // The pending flag also represents an ambiguous or undisplayed call.
-    let mut pending_by_identity = calls
-        .iter()
-        .map(|&(_, identity, _)| (identity, (false, None)))
-        .collect::<std::collections::HashMap<_, _>>();
-    let mut recorded_results = [false; MAX_RECENT_CALLS];
-    let mut next_call = 0;
-    for (index, item) in history.iter().enumerate() {
-        let Some((kind, is_call, call_id)) = history_identity(item) else {
-            continue;
-        };
-        let Some((pending, row)) = pending_by_identity.get_mut(&(kind, call_id)) else {
-            continue;
-        };
-        if is_call {
-            let selected = calls.get(next_call).is_some_and(|call| call.0 == index);
-            *row = (selected && !*pending).then_some(next_call);
-            *pending = true;
-            if selected {
-                next_call += 1;
+        let recorded_result = pairs[index].is_some_and(|output_index| {
+            let output = &history[output_index];
+            !matches!(output, ResponseItem::ToolSearchOutput { execution, .. }
+                if execution != CodeModeToolSearchStatus::EXECUTION)
+                && !item.turn_id().zip(output.turn_id()).is_some_and(|(call, result)| call != result)
+                && !crate::tool_history::is_unavailable_tool_result(output, history.get(output_index + 1))
+        });
+        let row = (call_id, name, current_turn, recorded_result);
+        if current_turn {
+            current.push(row);
+            if current.len() == MAX_RECENT_CALLS {
+                break;
             }
-        } else {
-            *pending = false;
-            if let Some(row) = row.take() {
-                recorded_results[row] = match item {
-                    ResponseItem::ToolSearchOutput { execution, .. } => execution == CodeModeToolSearchStatus::EXECUTION,
-                    _ => true,
-                };
-            }
+        } else if !recorded_result || item.turn_id().is_some_and(|id| {
+            pending.contains(&(id.to_owned(), call_id.to_owned()))
+        }) {
+            older.push(row);
         }
     }
 
-    calls
+    // Retain current calls first. Remaining slots identify uncertain earlier
+    // deliveries, not a verdict on settlement of the omitted operations.
+    older.truncate(MAX_RECENT_CALLS - current.len());
+    current
         .into_iter()
-        .zip(recorded_results)
-        .map(|((_, (_, call_id), name), recorded_result)| {
+        .chain(older)
+        .rev()
+        .map(|(call_id, name, current_turn, recorded_result)| {
             serde_json::json!({
                 "call_id": codex_utils_string::truncate_middle_chars(call_id, 160),
                 "tool": codex_utils_string::truncate_middle_chars(name, 80),
+                "current_turn": current_turn,
                 "recorded_result": recorded_result,
             })
         })

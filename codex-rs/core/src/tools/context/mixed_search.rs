@@ -1,5 +1,7 @@
 //! Supplemental evidence only. A mixed result is still a failed search.
 use super::ExecCommandToolOutput;
+use crate::unified_exec::ProcessOutputSnapshot;
+use codex_code_mode::command_outcome::{CommandExit, CommandResult};
 use codex_command_analysis::command_search::RgRecordKind;
 use codex_command_analysis::command_search::RgRecordScope;
 use codex_utils_pty::environment_receipt::SearchRoot;
@@ -38,6 +40,29 @@ impl ExecCommandToolOutput {
         let mut summary = self.mixed_search(stdout, stderr)?;
         summary.as_object_mut()?.remove("stdout_ref");
         Some(summary)
+    }
+}
+
+/// The collector and watcher each decide whether they have a terminal,
+/// failure-free observation. Only those observations may supply a snapshot.
+pub(crate) struct CommandExitEvidence<'a> {
+    pub(crate) code: Option<i32>,
+    pub(crate) classified_search: bool,
+    pub(crate) snapshot: Option<&'a ProcessOutputSnapshot>,
+}
+
+impl CommandExitEvidence<'_> {
+    pub(crate) fn result(&self, scope: Option<&BoundSearch>) -> Option<CommandResult> {
+        scope?.outcome(self.code, self.snapshot?)
+    }
+
+    pub(crate) fn classify(&self, result: Option<CommandResult>) -> CommandExit {
+        // PowerShell can map native rg errors to exit 1 too. A classified
+        // command alone cannot turn stderr or lost streams into a search miss.
+        let search_miss = result == Some(CommandResult::NoMatch)
+            || (self.classified_search
+                && self.snapshot.is_some_and(|s| s.streams_are_exact && s.stderr.is_empty()));
+        CommandExit::classify(self.code.map(i64::from), search_miss, result)
     }
 }
 
@@ -95,11 +120,8 @@ impl BoundSearch {
         })
     }
 
-    pub(crate) fn outcome(&self, exit: Option<i32>, snapshot: &crate::unified_exec::ProcessOutputSnapshot)
-        -> Option<codex_code_mode::command_outcome::CommandResult>
-    {
+    fn outcome(&self, exit: Option<i32>, snapshot: &ProcessOutputSnapshot) -> Option<CommandResult> {
         use codex_command_analysis::command_search::ExitOne;
-        use codex_code_mode::command_outcome::CommandResult;
         if !snapshot.output_closed || !snapshot.streams_are_exact { return None; }
         if exit == Some(1) {
             match self {

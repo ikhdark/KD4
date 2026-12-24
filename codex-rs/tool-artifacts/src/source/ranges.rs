@@ -64,6 +64,14 @@ pub struct RangeReadOptions<'a> {
     pub delivery_fits: Option<&'a (dyn Fn(&Value) -> bool + Sync)>,
 }
 
+impl RangeReadOptions<'_> {
+    fn fits(&self, output: &Value) -> bool {
+        codex_protocol::artifact::script_pages::serialized_len(output)
+            .is_ok_and(|bytes| bytes <= MAX_SERIALIZED_RANGE_BYTES)
+            && self.delivery_fits.is_none_or(|fits| fits(output))
+    }
+}
+
 pub async fn read_ranges(
     args: RangeReadOptions<'_>,
     cancellation_token: &CancellationToken,
@@ -194,11 +202,7 @@ pub async fn read_ranges(
             .ok_or_else(|| error("invalid byte range coverage metadata".into()))
     };
     update(&mut output)?;
-    let fits = |output: &Value| {
-        serde_json::to_vec(output).is_ok_and(|bytes| bytes.len() <= MAX_SERIALIZED_RANGE_BYTES)
-            && args.delivery_fits.is_none_or(|fits| fits(output))
-    };
-    if fits(&output) {
+    if args.fits(&output) {
         return Ok(output);
     }
 
@@ -220,7 +224,7 @@ pub async fn read_ranges(
             .ok_or_else(missing_rows)?
             .truncate(keep);
         update(&mut output)?;
-        if fits(&output) {
+        if args.fits(&output) {
             return Ok(output);
         }
     }
@@ -248,7 +252,7 @@ pub async fn read_ranges(
                 path, revision.as_deref(),
             );
             update(&mut output)?;
-            if fits(&output) {
+            if args.fits(&output) {
                 return Ok(output);
             }
         }
@@ -302,6 +306,36 @@ fn range_row(
     row
 }
 
+// Live text and raw pages share the same exact-coverage rule. Coordinates
+// on omitted rows and search matches without a delivered body do not count.
+fn live_file_complete(rows: &[Value], size: u64) -> bool {
+    let mut delivered = Vec::new();
+    let mut include = |row: &Value| {
+        if (row["text"].is_string() || row["data_base64"].is_string() || row["data_hex"].is_string())
+            && let Some(start) = row["canonical_range"]["start"].as_u64()
+            && let Some(end) = row["canonical_range"]["end"].as_u64()
+            && start <= end && end <= size
+        {
+            delivered.push((start, end));
+        }
+    };
+    for row in rows {
+        if crate::ToolOutputSelectorResult::row_status(row) != Some(ToolOutputSelectorStatus::Ok) {
+            continue;
+        }
+        include(row);
+        if row["selector"]["kind"] == "search"
+            && let Some(ranges) = row["value"]["hydrated_ranges"].as_array()
+        {
+            for range in ranges {
+                include(range);
+            }
+        }
+    }
+    delivered.sort_unstable();
+    super::snapshot::covers_file(delivered, size)
+}
+
 fn update_range_coverage(
     output: &mut Value,
     requested: &[(u64, u64)],
@@ -316,20 +350,7 @@ fn update_range_coverage(
         json!({"kind":"bytes", "start":start, "end":end})
     }));
 
-    let mut delivered = results.iter().map(|row| {
-        let range = &row["canonical_range"];
-        Some((range["start"].as_u64()?, range["end"].as_u64()?))
-    }).collect::<Option<Vec<_>>>()?;
-    delivered.sort_unstable();
-    let file_complete = delivered.first().is_some_and(|&(start, _)| start == 0)
-        && file_bytes.is_some_and(|size| {
-            let mut covered = 0;
-            for (start, end) in delivered {
-                if start > covered { break; }
-                covered = covered.max(end);
-            }
-            covered == size
-        });
+    let file_complete = file_bytes.is_some_and(|size| live_file_complete(results, size));
     let complete = pending.is_empty();
     output["complete"] = json!(complete);
     output["delivered_selection_complete"] = json!(complete);

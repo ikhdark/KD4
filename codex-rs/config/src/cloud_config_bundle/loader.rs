@@ -73,14 +73,14 @@ struct SharedBundleFragments {
 }
 
 struct CloudBundleSnapshot {
-    bundle: Arc<CloudConfigBundle>,
+    bundle: CloudConfigBundle,
     fragments: OnceLock<SharedBundleFragments>,
 }
 
 impl CloudBundleSnapshot {
     fn new(bundle: CloudConfigBundle) -> Self {
         Self {
-            bundle: Arc::new(bundle),
+            bundle,
             fragments: OnceLock::new(),
         }
     }
@@ -219,7 +219,7 @@ impl CloudConfigBundleLoader {
     }
 
     /// Creates a scope for one effective-config load. Clones of this scope record
-    /// the generation acquired by `get`, not whichever attempt is current later.
+    /// the generation acquired by `get_snapshot`, not whichever attempt is current later.
     pub fn for_load(&self) -> Self {
         let mut loader = self.clone();
         loader.loaded_generation = Some(std::sync::Arc::new(std::sync::Mutex::new(None)));
@@ -258,22 +258,6 @@ impl CloudConfigBundleLoader {
             state.generation += 1;
             state.future = None;
         }
-    }
-
-    /// Fetch an owned copy for callers that need to mutate the bundle.
-    pub async fn get(&self) -> Result<Option<CloudConfigBundle>, CloudConfigBundleLoadError> {
-        self.get_shared()
-            .await
-            .map(|bundle| bundle.as_deref().cloned())
-    }
-
-    /// Read the immutable cached candidate without copying its payload.
-    pub async fn get_shared(
-        &self,
-    ) -> Result<Option<Arc<CloudConfigBundle>>, CloudConfigBundleLoadError> {
-        self.get_snapshot()
-            .await
-            .map(|snapshot| snapshot.map(|snapshot| Arc::clone(&snapshot.bundle)))
     }
 
     pub(crate) async fn load_layers(

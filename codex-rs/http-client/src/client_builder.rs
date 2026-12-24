@@ -8,9 +8,7 @@ use std::time::Duration;
 use crate::BuildCustomCaTransportError;
 use crate::BuildRouteAwareHttpClientError;
 use crate::ClientRouteClass;
-use crate::HttpClientFactory;
 use crate::OutboundProxyRoute;
-use crate::chatgpt_cloudflare_cookies::ChatGptCookieStore;
 use crate::client::RequestLogging;
 use crate::client::ResolvedHttpClient;
 use crate::custom_ca::CustomCaPolicy;
@@ -38,7 +36,6 @@ pub struct HttpClientBuilder {
     identity: Option<reqwest::Identity>,
     https_only: bool,
     chatgpt_cloudflare_cookie_store: bool,
-    chatgpt_cookie_store: Option<Arc<ChatGptCookieStore>>,
     request_logging: RequestLogging,
 }
 
@@ -129,11 +126,9 @@ impl HttpClientBuilder {
 
     pub(crate) fn build_for_resolved_route(
         mut self,
-        http_client_factory: &HttpClientFactory,
         route_class: ClientRouteClass,
         route: &OutboundProxyRoute,
     ) -> Result<ResolvedHttpClient, BuildRouteAwareHttpClientError> {
-        self.chatgpt_cookie_store = http_client_factory.chatgpt_cookie_store();
         // The pool applies defaults to the initial request only. Redirect hops
         // carry only the headers that survived redirect transformations.
         self.default_headers = None;
@@ -223,10 +218,7 @@ impl HttpClientBuilder {
         }
         builder = builder.https_only(self.https_only);
         if self.chatgpt_cloudflare_cookie_store {
-            builder = match self.chatgpt_cookie_store {
-                Some(store) => builder.cookie_provider(store),
-                None => with_chatgpt_cloudflare_cookie_store(builder),
-            };
+            builder = with_chatgpt_cloudflare_cookie_store(builder);
         }
         builder
     }
@@ -244,7 +236,6 @@ impl Default for HttpClientBuilder {
             identity: None,
             https_only: false,
             chatgpt_cloudflare_cookie_store: false,
-            chatgpt_cookie_store: None,
             request_logging: RequestLogging::Enabled,
         }
     }

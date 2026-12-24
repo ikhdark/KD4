@@ -198,33 +198,6 @@ impl SessionTelemetry {
         result
     }
 
-    pub fn log_tool_failed(&self, tool_name: &str, error: &str) {
-        if !tool_result_events_enabled() {
-            return;
-        }
-        let output_line_count = error.lines().count() as i64;
-        log_and_trace_event!(
-            self,
-            common: {
-                event.name = "codex.tool_result",
-                tool_name = %tool_name,
-                duration_ms = %Duration::ZERO.as_millis(),
-                success = %false,
-                output_length = error.len() as i64,
-                output_utf8_bytes = error.len() as i64,
-                length_unit = "utf8_bytes",
-                output_line_count = output_line_count,
-            },
-            log: {
-                mcp_server = "",
-                mcp_server_origin = "",
-            },
-            trace: {
-                tool_origin = %"builtin",
-            },
-        );
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn tool_result_with_tags(
         &self,

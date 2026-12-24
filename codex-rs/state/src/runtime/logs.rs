@@ -229,7 +229,7 @@ impl StateRuntime {
             .transpose()?;
         let observation_started = tracing::enabled!(target: "codex_state::log_batch_observation", tracing::Level::TRACE)
             .then(Instant::now);
-        let pool = self.logs_pool().await?;
+        let pool = &self.logs_pool;
         let started = Instant::now();
         let connection_result = pool.acquire().await.map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
@@ -382,7 +382,7 @@ impl StateRuntime {
                     else {
                         return Ok(AgeRetention::Finished);
                     };
-                    let id = max_log_id(self.logs_pool().await?, &LogQuery::default()).await?;
+                    let id = max_log_id(&self.logs_pool, &LogQuery::default()).await?;
                     Ok(AgeRetention::Through { cutoff, id })
                 }
                 .await;
@@ -431,11 +431,7 @@ impl StateRuntime {
             }
             if let Some((partition, keys)) = scope.size_batch() {
                 let started = Instant::now();
-                let plan = async {
-                    let pool = self.logs_pool().await?;
-                    plan_log_partition_size(pool, partition, &keys).await
-                }
-                .await;
+                let plan = plan_log_partition_size(&self.logs_pool, partition, &keys).await;
                 crate::telemetry::record_log_phase(
                     self.db_telemetry.as_deref(),
                     LogOperation::Retention,
@@ -517,7 +513,7 @@ impl StateRuntime {
         after: Option<&str>,
         through: Option<String>,
     ) -> anyhow::Result<Option<(BTreeSet<String>, String)>> {
-        let pool = self.logs_pool().await?;
+        let pool = &self.logs_pool;
         let key = partition.key();
         let predicate = partition.predicate();
         let through = match through {
@@ -572,7 +568,7 @@ impl StateRuntime {
         &self,
         deletion: RetentionDeletion<'_>,
     ) -> anyhow::Result<RetentionBatchResult> {
-        let pool = self.logs_pool().await?;
+        let pool = &self.logs_pool;
         let started = Instant::now();
         let connection_result = pool.acquire().await.map_err(anyhow::Error::from);
         crate::telemetry::record_log_phase(
@@ -637,7 +633,7 @@ impl StateRuntime {
     async fn reclaim_free_log_pages(&self) -> anyhow::Result<bool> {
         let started = Instant::now();
         let result = async {
-            let pool = self.logs_pool().await?;
+            let pool = &self.logs_pool;
             let mut free_pages = log_freelist_count(pool).await?;
             for _ in 0..RETENTION_STEPS_PER_PASS {
                 if free_pages == 0 {

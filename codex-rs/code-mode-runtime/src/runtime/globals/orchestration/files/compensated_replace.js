@@ -1,6 +1,6 @@
 function installCompensatedReplace({patchPath, patchHash}, {
   rawByteLimit, smallBytes, readRawHex, completeRawHex, rawIdentity, verifyBytes,
-}) {
+}, applyInverse) {
   // Explicit compensation for an existing, bounded UTF-8 file. It is a
   // second conditional patch, not a rollback of unknown effects or a transaction.
   Object.defineProperty(globalThis, "replace_with_compensation", {
@@ -40,6 +40,7 @@ function installCompensatedReplace({patchPath, patchHash}, {
       if (postHash === null)
         throw Object.assign(new Error("write not confirmed; do not retry or compensate"), {evidence: patch});
 
+      const [endpoint, object] = patch.changes[0].write_receipt.publication ?? [];
       let verdict, restore;
       try {
         // Only an explicit false reports the declared failure. A thrown or
@@ -52,7 +53,9 @@ function installCompensatedReplace({patchPath, patchHash}, {
           throw Object.assign(new Error("readback does not bind to the committed revision"), {evidence: readback});
         }
         if (verdict !== false) throw new Error("check must return true or the declared failure false");
-        restore = await apply_patch_plan({replace:[[path, postHash, text, preimage]]});
+        if (!endpoint || !object) throw new Error("missing native object identity; refusing compensation");
+        restore = await applyInverse({replace:[[path, postHash, text, preimage]]},
+          new Map([[path, [endpoint, object]]]));
         if (committed(restore, source.file_bytes) !== source_sha256)
           throw new Error("compensation not confirmed; do not retry");
         const readback = await verifyBytes(path, smallBytes(preimage));

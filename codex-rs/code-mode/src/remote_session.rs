@@ -29,7 +29,6 @@ use self::connection::SessionCleanup;
 use self::host_pool::HostSessionLease;
 use self::host_pool::ProcessHosts;
 use self::host_pool::default_host_program;
-use crate::NoopCodeModeSessionDelegate;
 
 mod connection;
 mod host_pool;
@@ -185,13 +184,6 @@ pub struct ProcessOwnedCodeModeSession {
 }
 
 impl ProcessOwnedCodeModeSession {
-    pub fn new() -> Self {
-        Self::with_hosts(
-            Arc::new(NoopCodeModeSessionDelegate),
-            Arc::new(ProcessHosts::new(default_host_program())),
-        )
-    }
-
     fn with_hosts(delegate: Arc<dyn CodeModeSessionDelegate>, hosts: Arc<ProcessHosts>) -> Self {
         Self {
             inner: Arc::new(SessionInner {
@@ -419,12 +411,6 @@ impl SessionInner {
         if !matches!(&*state, SessionState::Open(binding) if binding.remote.generation == generation) {
             self.note_runtime_loss(generation);
         }
-    }
-}
-
-impl Default for ProcessOwnedCodeModeSession {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

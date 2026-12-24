@@ -34,6 +34,16 @@ pub fn apply_env_overlay(env: &mut HashMap<String, String>, overlay: HashMap<Str
     env.extend(overlay);
 }
 
+/// Runtime defaults and reserved names are case-insensitive. Match native
+/// Windows identity even when a caller supplies a non-ASCII spelling.
+pub fn env_name_eq_ignore_case(left: &str, right: &str) -> bool {
+    #[cfg(windows)]
+    if !left.is_ascii() || !right.is_ascii() {
+        return WindowsEnvironmentKey::new(left.as_ref()) == WindowsEnvironmentKey::new(right.as_ref());
+    }
+    left.eq_ignore_ascii_case(right)
+}
+
 /// The identity of a Windows environment name, with its UTF-16 representation
 /// prepared once for ordered lookups.
 #[cfg(windows)]

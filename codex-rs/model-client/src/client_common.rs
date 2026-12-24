@@ -1,8 +1,10 @@
 mod calibration;
 mod repeated_bodies;
+mod representations;
 
-pub use calibration::{PromptCalibrationBasis, RequestOutputSchema, output_schema_tokens};
+pub use calibration::{PromptCalibrationBasis, RequestOutputSchema};
 pub use codex_api::ResponseEvent;
+pub(crate) use representations::SelectedInputRepresentation;
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
@@ -310,35 +312,16 @@ impl Prompt {
 
     /// Sparse views of each distinct admission candidate, including fallbacks.
     pub fn get_formatted_admission_views(&self) -> Vec<ResponsesInput> {
-        self.distinct_admission_sources()
+        self.distinct_input_sources()
             .map(|source| self.history_projection(source).admission_view(source))
             .collect()
     }
 
-    fn distinct_admission_sources(&self) -> impl Iterator<Item = &Arc<[ResponseItem]>> {
-        let sources = [
-            &self.input,
-            &self.stable_context_fallback_input,
-            &self.tool_history_fallback_input,
-            &self.stable_context_tool_history_fallback_input,
-        ];
-        sources.into_iter().enumerate().filter_map(move |(index, source)| {
-            (!sources[..index].iter().any(|previous| Arc::ptr_eq(previous, source)))
-                .then_some(source)
-        })
-    }
-
     pub(crate) fn formatted_request_projection(
         &self,
-        stable_context_fallback: bool,
-        tool_history_fallback: bool,
+        selection: SelectedInputRepresentation,
     ) -> (Arc<[ResponseItem]>, Arc<PromptItemOverrides>) {
-        let source = match (stable_context_fallback, tool_history_fallback) {
-            (false, false) => &self.input,
-            (true, false) => &self.stable_context_fallback_input,
-            (false, true) => &self.tool_history_fallback_input,
-            (true, true) => &self.stable_context_tool_history_fallback_input,
-        };
+        let source = selection.source_input(self);
         // Dispatch needs the original detail to choose whether to resize an image.
         let projection = self.history_projection(source);
         (Arc::clone(source), Arc::clone(&projection.dispatch_overrides))
@@ -417,7 +400,6 @@ pub(crate) fn strip_image_details(items: &mut [ResponseItem]) {
 pub struct ResponseStream {
     pub rx_event: ResponseEventReceiver<codex_protocol::error::CodexErr>,
     pub attempt_identity: Option<ResponseAttemptIdentity>,
-    pub(crate) prepared_attempt_identity: Option<ResponseAttemptIdentity>,
     /// Signals the mapper task that the consumer stopped polling before the
     /// provider stream reached its own terminal event.
     pub consumer_dropped: CancellationToken,
@@ -435,12 +417,6 @@ pub use codex_api::ResponseAttemptIdentity;
 impl ResponseStream {
     pub fn attempt_identity(&self) -> Option<&ResponseAttemptIdentity> {
         self.attempt_identity.as_ref()
-    }
-
-    /// The pre-send context/replay identity. Safe HTTP redispatch can use a
-    /// different physical ID without rebuilding the admitted request.
-    pub fn prepared_attempt_identity(&self) -> Option<&ResponseAttemptIdentity> {
-        self.prepared_attempt_identity.as_ref()
     }
 }
 

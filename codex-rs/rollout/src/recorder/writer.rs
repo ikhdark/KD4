@@ -89,7 +89,7 @@ struct RolloutWriterState {
     pending_items: Vec<CapturedRolloutItem>,
     meta: Option<SessionMeta>,
     prepared_meta: Option<CapturedRolloutItem>,
-    thread_id: Option<ThreadId>,
+    thread_id: ThreadId,
     cwd: PathBuf,
     known_repository_context: Option<Option<RepositoryContext>>,
     rollout_path: PathBuf,
@@ -110,7 +110,7 @@ impl RolloutWriterState {
         cwd: PathBuf,
         known_repository_context: Option<Option<RepositoryContext>>,
         rollout_path: PathBuf,
-        thread_id: Option<ThreadId>,
+        thread_id: ThreadId,
         tool_manifests: crate::ToolManifestDictionary,
     ) -> Self {
         let residency = writer.as_ref().map(|writer| {
@@ -209,7 +209,7 @@ impl RolloutWriterState {
         use std::time::Instant;
 
         let wait_ns = requested_at.map(|start| start.elapsed().as_nanos());
-        let thread = self.thread_id.map(|id| id.to_string()).unwrap_or_default();
+        let thread = self.thread_id.to_string();
         let observation = observations::TerminalSpan::start_durable_rollout(&thread);
         let detail = observations::runtime_async_enabled().then(|| {
             observations::Span::start_queued(
@@ -566,7 +566,7 @@ impl RolloutWriterState {
             return Ok(());
         }
         let committed_end = writer
-            .write_rollout_items_locked(&items, &write_lock, Some(prefix_len))
+            .write_rollout_items_locked(&items, &write_lock, prefix_len)
             .await?;
         // End the borrowed write view before releasing the retained originals.
         drop(items);
@@ -622,7 +622,7 @@ pub(super) async fn rollout_writer(
     cwd: PathBuf,
     known_repository_context: Option<Option<RepositoryContext>>,
     rollout_path: PathBuf,
-    thread_id: Option<ThreadId>,
+    thread_id: ThreadId,
     tool_manifests: crate::ToolManifestDictionary,
     writer_task: Arc<RolloutWriterTask>,
     lifecycle: &mut Option<codex_protocol::timing::observations::Span>,

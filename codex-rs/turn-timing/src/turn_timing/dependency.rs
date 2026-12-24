@@ -283,6 +283,10 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
         let Some(row) = nested_key(child).and_then(|key| inputs.parent_joins.get(&key).copied().flatten()) else {
             continue;
         };
+        if inputs.nested_row(child).is_some_and(|row| row.get("parentJoinGap").is_some()) {
+            reasons.insert(super::NestedParentGap::Ambiguous.as_str());
+            continue;
+        }
         let Some(parent) = inputs.nested_parent(child, false) else { continue; };
         let Some((outer, inner)) = lanes.get(&parent.execution_id.0).zip(lanes.get(&child.execution_id.0)) else {
             continue;
@@ -333,7 +337,7 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
     parent_joins.retain(|_, joins| {
         joins.sort_unstable_by_key(|join| join.suspended);
         let disjoint = joins.windows(2).all(|pair| pair[0].resumed <= pair[1].suspended);
-        if !disjoint { reasons.insert("ambiguous_nested_parent_join"); }
+        if !disjoint { reasons.insert(super::NestedParentGap::Ambiguous.as_str()); }
         disjoint
     });
     // Earlier children linked by exact runtime predecessor edges are also
@@ -374,7 +378,11 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
             let predecessors = row.and_then(|row| row["predecessors"].as_array());
             if predecessors.is_none() { reasons.insert("nested_async_dependencies_not_recorded"); }
             let child_lane = lanes.get(&call.execution_id.0);
-            let parent = inputs.nested_parent(call, false)
+            let parent = inputs.nested_parent(call, false);
+            if !joined_children.contains(call.execution_id.0.as_str()) {
+                reasons.insert(inputs.missing_join_reason(call, parent));
+            }
+            let parent = parent
                 .filter(|parent| child_lane.zip(lanes.get(&parent.execution_id.0))
                     .is_some_and(|(child, outer)| outer.start <= child.start && child.start <= outer.end));
             let Some(parent) = parent else {
@@ -388,9 +396,6 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
                 .map(|join| join.suspended);
             dependencies.bind(&mut lanes, &mut reasons, &call.execution_id.0,
                 &parent.execution_id.0, DependencyRelation::NestedEmittedBy, fork_not_after);
-            if !joined_children.contains(call.execution_id.0.as_str()) {
-                reasons.insert("nested_parent_join_not_recorded");
-            }
             for prior in predecessors.into_iter().flatten() {
                 let prior = call.parent_cell_id.as_deref().zip(prior.as_str())
                     .and_then(|key| inputs.nested_calls.get(&key)).copied().flatten();

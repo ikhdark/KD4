@@ -1,7 +1,5 @@
-//! Legacy sandbox policy and its writable-root projection.
+//! Legacy sandbox policy wire types and the writable-root projection.
 
-use std::path::Path;
-use std::path::PathBuf;
 use std::str::FromStr;
 
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -9,10 +7,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use strum_macros::Display;
-use tracing::error;
 use ts_rs::TS;
-
-use super::GitdirCache;
 
 /// Represents whether outbound network access is available to the agent.
 #[derive(
@@ -24,12 +19,6 @@ pub enum NetworkAccess {
     #[default]
     Restricted,
     Enabled,
-}
-
-impl NetworkAccess {
-    pub fn is_enabled(self) -> bool {
-        matches!(self, NetworkAccess::Enabled)
-    }
 }
 
 /// Determines execution restrictions for model shell commands.
@@ -99,55 +88,6 @@ pub struct WritableRoot {
     pub protected_metadata_names: Vec<String>,
 }
 
-impl WritableRoot {
-    /// Checks lexical membership and read-only carveouts of a normalized path.
-    /// This does not resolve symlinks or authorize access to a filesystem object.
-    pub fn is_path_writable(&self, path: &Path) -> bool {
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|component| component == std::path::Component::ParentDir)
-        {
-            return false;
-        }
-
-        // Check if the path is under the root.
-        if !path.starts_with(&self.root) {
-            return false;
-        }
-
-        // Check if the path is under any of the read-only subpaths.
-        for subpath in &self.read_only_subpaths {
-            if crate::permissions::path_is_within_denied_root(path, subpath.as_path()) {
-                return false;
-            }
-        }
-
-        if self.path_contains_protected_metadata_name(path) {
-            return false;
-        }
-
-        true
-    }
-
-    fn path_contains_protected_metadata_name(&self, path: &Path) -> bool {
-        let Ok(relative_path) = path.strip_prefix(&self.root) else {
-            return false;
-        };
-
-        let Some(first_component) = relative_path.components().next() else {
-            return false;
-        };
-
-        self.protected_metadata_names.iter().any(|name| {
-            crate::permissions::path_component_matches(
-                first_component.as_os_str(),
-                std::ffi::OsStr::new(name),
-            )
-        })
-    }
-}
-
 impl FromStr for SandboxPolicy {
     type Err = serde_json::Error;
 
@@ -161,121 +101,6 @@ impl SandboxPolicy {
     pub fn new_read_only_policy() -> Self {
         SandboxPolicy::ReadOnly {
             network_access: false,
-        }
-    }
-
-    /// Returns a policy that can read the entire disk, but can only write to
-    /// the current working directory and configured Windows temporary roots.
-    /// It does not allow network access.
-    pub fn new_workspace_write_policy() -> Self {
-        SandboxPolicy::WorkspaceWrite {
-            writable_roots: vec![],
-            network_access: false,
-            exclude_tmpdir_env_var: false,
-        }
-    }
-
-    pub fn has_full_disk_read_access(&self) -> bool {
-        true
-    }
-
-    pub fn has_full_disk_write_access(&self) -> bool {
-        match self {
-            SandboxPolicy::DangerFullAccess => true,
-            SandboxPolicy::ExternalSandbox { .. } => true,
-            SandboxPolicy::ReadOnly { .. } => false,
-            SandboxPolicy::WorkspaceWrite { .. } => false,
-        }
-    }
-
-    pub fn has_full_network_access(&self) -> bool {
-        match self {
-            SandboxPolicy::DangerFullAccess => true,
-            SandboxPolicy::ExternalSandbox { network_access } => network_access.is_enabled(),
-            SandboxPolicy::ReadOnly { network_access, .. } => *network_access,
-            SandboxPolicy::WorkspaceWrite { network_access, .. } => *network_access,
-        }
-    }
-
-    /// Returns the list of writable roots (tailored to the current working
-    /// directory) together with subpaths that should remain read‑only under
-    /// each writable root.
-    pub fn get_writable_roots_with_cwd(&self, cwd: &Path) -> Vec<WritableRoot> {
-        self.get_writable_roots_with_gitdirs(cwd, &mut GitdirCache::default())
-    }
-
-    pub(crate) fn get_writable_roots_with_gitdirs(
-        &self,
-        cwd: &Path,
-        gitdirs: &mut GitdirCache,
-    ) -> Vec<WritableRoot> {
-        match self {
-            SandboxPolicy::DangerFullAccess => Vec::new(),
-            SandboxPolicy::ExternalSandbox { .. } => Vec::new(),
-            SandboxPolicy::ReadOnly { .. } => Vec::new(),
-            SandboxPolicy::WorkspaceWrite {
-                writable_roots,
-                exclude_tmpdir_env_var,
-                network_access: _,
-            } => {
-                // Start from explicitly configured writable roots.
-                let mut roots: Vec<AbsolutePathBuf> = writable_roots.clone();
-
-                // Always include the Windows working directory.
-                // TODO(mbolin): cwd param should be AbsolutePathBuf.
-                let cwd_absolute = AbsolutePathBuf::from_absolute_path(cwd);
-                match cwd_absolute {
-                    Ok(cwd) => {
-                        roots.push(cwd);
-                    }
-                    Err(e) => {
-                        error!(
-                            target: "codex_protocol::protocol",
-                            "Ignoring invalid cwd {:?} for sandbox writable root: {}",
-                            cwd, e
-                        );
-                    }
-                }
-
-                // Include the configured temporary directory unless explicitly excluded.
-                // TMPDIR is not guaranteed to be defined on Windows, but
-                // supporting it gives users a configurable temporary root.
-                if !exclude_tmpdir_env_var
-                    && let Some(tmpdir) = std::env::var_os("TMPDIR")
-                    && !tmpdir.is_empty()
-                {
-                    match AbsolutePathBuf::from_absolute_path(PathBuf::from(&tmpdir)) {
-                        Ok(tmpdir_path) => {
-                            roots.push(tmpdir_path);
-                        }
-                        Err(e) => {
-                            error!(
-                                target: "codex_protocol::protocol",
-                                "Ignoring invalid TMPDIR value {tmpdir:?} for sandbox writable root: {e}",
-                            );
-                        }
-                    }
-                }
-
-                // For each root, compute subpaths that should remain read-only.
-                let cwd_root = AbsolutePathBuf::from_absolute_path(cwd).ok();
-                roots
-                    .into_iter()
-                    .map(|writable_root| {
-                        let protect_missing_dot_codex = cwd_root
-                            .as_ref()
-                            .is_some_and(|cwd_root| cwd_root == &writable_root);
-                        WritableRoot {
-                            read_only_subpaths: gitdirs.default_read_only_subpaths(
-                                &writable_root,
-                                protect_missing_dot_codex,
-                            ),
-                            protected_metadata_names: Vec::new(),
-                            root: writable_root,
-                        }
-                    })
-                    .collect()
-            }
         }
     }
 }

@@ -269,7 +269,7 @@ impl ConfigRequestProcessor {
                 let Ok(thread) = self.thread_manager.get_thread(thread_id).await else {
                     return None;
                 };
-                let current_config = thread.config().await;
+                let current_config = thread.config_for_project_discovery().await;
                 let next_config = match self
                     .config_manager
                     .load_latest_config_for_thread(current_config.as_ref())

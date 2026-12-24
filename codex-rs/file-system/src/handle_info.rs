@@ -22,6 +22,11 @@ pub(super) fn file_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMA
     Ok(unsafe { info.assume_init() })
 }
 
+/// Query the same opened handle without inferring identity or a link policy.
+pub fn file_link_count(file: &File) -> io::Result<u32> {
+    Ok(file_information(file)?.nNumberOfLinks)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeFileIdentity {
     pub volume_serial_number: u64,

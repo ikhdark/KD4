@@ -1,6 +1,7 @@
 //! Native threshold and packet-fit decisions. No prompt or output content.
 //! A hit records a comparison, not successful compaction, delivery or recovery.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -50,19 +51,67 @@ struct Observation {
     after_request_id: Option<String>,
 }
 
+// The detail prefix carries order and request attribution. Totals cover
+// later decisions too, without treating an unavailable comparison as a miss.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Outcome {
+    owner: &'static str,
+    budget_id: &'static str,
+    kind: &'static str,
+    unit: &'static str,
+    boundary: &'static str,
+    hit: Option<bool>,
+    truncated: Option<bool>,
+    recovery: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Counts {
+    count: u64,
+    overflow_count: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Inventory {
     actual: u64,
     rows: Vec<Arc<Observation>>,
+    totals: BTreeMap<Outcome, Counts>,
+    unaggregated: u64,
 }
 
 impl Inventory {
+    fn count(&mut self, decision: BudgetDecision) {
+        self.actual = self.actual.saturating_add(1);
+        let BudgetDecision { owner, budget_id, kind, unit, boundary, hit, truncated, recovery, .. } = decision;
+        let key = Outcome { owner, budget_id, kind, unit, boundary, hit, truncated, recovery };
+        if self.totals.len() >= LIMIT && !self.totals.contains_key(&key) {
+            self.unaggregated = self.unaggregated.saturating_add(1);
+            return;
+        }
+        let counts = self.totals.entry(key).or_default();
+        counts.count = counts.count.saturating_add(1);
+        if self.rows.len() >= LIMIT {
+            counts.overflow_count = counts.overflow_count.saturating_add(1);
+        }
+    }
+
     pub(super) fn snapshot(&self) -> Value {
+        let totals = self.totals.iter().map(|(key, counts)| {
+            let mut row = json!(key);
+            row["count"] = json!(counts.count);
+            row["overflowCount"] = json!(counts.overflow_count);
+            row
+        }).collect::<Vec<_>>();
         json!({
             "schemaVersion": 1,
             "scope": "context thresholds, worker compactions, structured query row projections and code-mode packet fits before terminal freeze",
             "actualCount": self.actual,
             "complete": self.actual == self.rows.len() as u64,
+            "overflowCount": self.actual.saturating_sub(self.rows.len() as u64),
+            "totalsComplete": self.unaggregated == 0 && self.actual != u64::MAX,
+            "unaggregatedCount": self.unaggregated,
+            "totals": totals,
             "rows": self.rows.iter().map(Arc::as_ref).collect::<Vec<_>>(),
         })
     }
@@ -119,16 +168,12 @@ impl TurnTimingState {
             return;
         }
         let at = state.event_offset_ns(self.clock.sample().time.monotonic_ns);
-        let after_request_id = at.and_then(|at| {
-            state.model_requests.iter().rev()
-                .find(|request| request.dispatch_ns.is_some_and(|start| start <= at))?
-                .sampling_request_id.as_deref().and_then(identifier)
-        });
+        let after_request_id = at.and_then(|at| state.preceding_request_id(at)).and_then(identifier);
         let capture = &mut state.measurements;
         capture.enabled = true;
         let inventory = &mut capture.budgets;
         for &decision in decisions {
-            inventory.actual = inventory.actual.saturating_add(1);
+            inventory.count(decision);
             if inventory.rows.len() >= LIMIT {
                 continue;
             }

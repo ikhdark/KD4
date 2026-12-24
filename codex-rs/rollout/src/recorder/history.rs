@@ -1,21 +1,17 @@
 use std::io::Error as IoError;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::CURRENT_ROLLOUT_FORMAT_VERSION;
 use codex_protocol::protocol::DiagnosticOrigin;
 use codex_protocol::protocol::DiagnosticOrigins;
-use codex_protocol::protocol::InitialHistory;
-use codex_protocol::protocol::ResumedHistory;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::RolloutLine;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
-use tracing::info;
 use tracing::trace;
 use tracing::warn;
 
@@ -39,21 +35,6 @@ impl RolloutRecorder {
     ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>, usize)> {
         let (items, thread_id, errors, _, _) = Self::load_rollout_items_inner(path, false, false).await?;
         Ok((items, thread_id, errors))
-    }
-
-    /// Load canonical history and dependency versions observed before hydration,
-    /// without a separate discovery/decompression pass.
-    pub async fn load_rollout_items_with_payload_versions(
-        path: &Path,
-    ) -> std::io::Result<(
-        Vec<RolloutItem>,
-        Option<ThreadId>,
-        usize,
-        Vec<crate::PayloadDependencyVersion>,
-    )> {
-        let (items, thread_id, errors, versions, _) =
-            Self::load_rollout_items_inner(path, true, false).await?;
-        Ok((items, thread_id, errors, versions))
     }
 
     /// Operational history and exact diagnostic origins observed by one reader.
@@ -499,31 +480,6 @@ impl RolloutRecorder {
             reader.unresolved_payloads(),
             reader.take_payload_versions(),
         ))
-    }
-
-    pub async fn get_rollout_history(path: &Path) -> std::io::Result<InitialHistory> {
-        let (items, thread_id, parse_errors, _, diagnostic_origins) =
-            Self::load_rollout_items_with_origins(path, false).await?;
-        if parse_errors > 0 {
-            warn!(target: super::LOG_TARGET,
-                ?path,
-                parse_errors, "rollout history is incomplete: malformed records were skipped"
-            );
-        }
-        let conversation_id = thread_id
-            .ok_or_else(|| IoError::other("failed to parse thread ID from rollout file"))?;
-
-        if items.is_empty() {
-            return Ok(InitialHistory::New);
-        }
-
-        info!(target: super::LOG_TARGET, "Resumed rollout successfully from {path:?}");
-        Ok(InitialHistory::Resumed(ResumedHistory {
-            conversation_id,
-            history: Arc::new(items),
-            rollout_path: Some(compression::plain_rollout_path(path)),
-            diagnostic_origins,
-        }))
     }
 }
 

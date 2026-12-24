@@ -1,7 +1,6 @@
 use codex_config::McpServerConfig;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
-use serde_json::Map as JsonMap;
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -85,7 +84,14 @@ fn parse_plugin_mcp_config_from(
     contents: &str,
     source: PluginMcpSource<'_>,
 ) -> Result<PluginMcpConfigParseOutcome, serde_json::Error> {
-    let parsed = serde_json::from_str::<BTreeMap<String, JsonValue>>(contents)?;
+    let parsed = serde_json::from_str::<BTreeMap<String, JsonValue>>(contents).map_err(|err| {
+        // A top-level type mismatch can quote the entire offending string.
+        if err.is_data() {
+            <serde_json::Error as serde::de::Error>::custom("expected a plugin MCP config object")
+        } else {
+            err
+        }
+    })?;
     let mut outcome = PluginMcpConfigParseOutcome::default();
 
     for (name, config_value) in plugin_mcp_server_map(parsed)? {
@@ -93,9 +99,14 @@ fn parse_plugin_mcp_config_from(
             Ok(config) => {
                 outcome.servers.insert(name, config);
             }
-            Err(message) => outcome
-                .errors
-                .push(PluginMcpServerParseError { name, message }),
+            Err(message) => {
+                let name = if crate::rmcp_client::is_valid_mcp_server_name(&name) {
+                    name
+                } else {
+                    "<invalid server name>".to_string()
+                };
+                outcome.errors.push(PluginMcpServerParseError { name, message });
+            }
         }
     }
 
@@ -106,27 +117,40 @@ fn normalize_plugin_mcp_server(
     value: JsonValue,
     source: PluginMcpSource<'_>,
 ) -> Result<McpServerConfig, String> {
-    let mut object = normalize_plugin_mcp_server_value(value, source);
-    if let PluginMcpSource::SelectedRoot { root } = source
-        && object.contains_key("command")
-    {
-        match object.remove("cwd") {
-            Some(JsonValue::String(cwd)) => object.insert(
-                "cwd".to_string(),
-                JsonValue::String(environment_cwd(root, Some(&cwd))?.into_string()),
-            ),
-            Some(JsonValue::Null) | None => object.insert(
-                "cwd".to_string(),
-                JsonValue::String(
-                    environment_cwd(root, /*configured_cwd*/ None)?.into_string(),
-                ),
-            ),
-            Some(value) => object.insert("cwd".to_string(), value),
-        };
+    let JsonValue::Object(mut object) = value else {
+        return Err("expected an MCP server object".to_string());
+    };
+    match source {
+        PluginMcpSource::Host { root } => {
+            if let Some(JsonValue::String(cwd)) = object.get("cwd")
+                && !Path::new(cwd).is_absolute()
+            {
+                object.insert(
+                    "cwd".to_string(),
+                    JsonValue::String(root.join(cwd).display().to_string()),
+                );
+            }
+        }
+        PluginMcpSource::SelectedRoot { root } => {
+            if object.contains_key("command") {
+                match object.remove("cwd") {
+                    Some(JsonValue::String(cwd)) => object.insert(
+                        "cwd".to_string(),
+                        JsonValue::String(environment_cwd(root, Some(&cwd))?.into_string()),
+                    ),
+                    Some(JsonValue::Null) | None => object.insert(
+                        "cwd".to_string(),
+                        JsonValue::String(
+                            environment_cwd(root, /*configured_cwd*/ None)?.into_string(),
+                        ),
+                    ),
+                    Some(value) => object.insert("cwd".to_string(), value),
+                };
+            }
+        }
     }
 
-    serde_json::from_value::<McpServerConfig>(JsonValue::Object(object))
-        .map_err(|err| err.to_string())
+    McpServerConfig::from_plugin_json(object)
 }
 
 fn environment_cwd(
@@ -138,34 +162,9 @@ fn environment_cwd(
     };
     let cwd = PathUri::parse(configured_cwd)
         .or_else(|_| root.join(configured_cwd))
-        .map_err(|err| format!("invalid cwd `{configured_cwd}`: {err}"))?;
+        .map_err(|_| "invalid `cwd` for selected plugin".to_string())?;
     if !cwd.starts_with(root) {
-        return Err(format!(
-            "cwd `{configured_cwd}` must remain within plugin root `{root}`"
-        ));
+        return Err("`cwd` must remain within the plugin root".to_string());
     }
     Ok(cwd.into())
 }
-
-fn normalize_plugin_mcp_server_value(
-    value: JsonValue,
-    source: PluginMcpSource<'_>,
-) -> JsonMap<String, JsonValue> {
-    let mut object = match value {
-        JsonValue::Object(object) => object,
-        _ => return JsonMap::new(),
-    };
-
-    if let PluginMcpSource::Host { root } = source
-        && let Some(JsonValue::String(cwd)) = object.get("cwd")
-        && !Path::new(cwd).is_absolute()
-    {
-        object.insert(
-            "cwd".to_string(),
-            JsonValue::String(root.join(cwd).display().to_string()),
-        );
-    }
-
-    object
-}
-

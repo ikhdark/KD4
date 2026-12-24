@@ -71,11 +71,6 @@ fn single_unknown_for_command(command: &[String]) -> ParsedCommand {
     }
 }
 
-
-pub fn parse_command_impl(command: &[String]) -> Vec<ParsedCommand> {
-    parse_command_impl_with_path_rebase(command, None)
-}
-
 fn parse_command_impl_with_path_rebase(
     command: &[String],
     rebase: Option<&PathRebase<'_>>,
@@ -209,11 +204,6 @@ fn parse_shell_lc_commands(
     // Only handle bash/zsh here; PowerShell is stripped separately without bash parsing.
     let (_, script) = extract_bash_command(original)?;
     Some(parse_shell_script_with_path_rebase(script, rebase))
-}
-
-/// Parses command metadata from a Bash-compatible shell script.
-pub fn parse_shell_script(script: &str) -> Vec<ParsedCommand> {
-    parse_shell_script_with_path_rebase(script, None)
 }
 
 fn parse_shell_script_with_path_rebase(

@@ -69,6 +69,15 @@ pub struct ConfigLayerEntry {
     pub disabled_reason: Option<String>,
     raw_toml: Option<RawTomlLayer>,
     hooks_config_folder_override: Option<AbsolutePathBuf>,
+    session_flag_overlay: Option<SessionFlagOverlay>,
+}
+
+// Preserve the common SessionFlags precedence and wire identity. Only the
+// startup diagnostic needs to distinguish overrides from thread config.
+#[derive(Debug, Clone, PartialEq)]
+enum SessionFlagOverlay {
+    ThreadConfig,
+    Request(Vec<Vec<String>>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -87,7 +96,14 @@ impl ConfigLayerEntry {
             disabled_reason: None,
             raw_toml: None,
             hooks_config_folder_override: None,
+            session_flag_overlay: None,
         }
+    }
+
+    pub(crate) fn thread_session(config: TomlValue) -> Self {
+        let mut entry = Self::new(ConfigLayerSource::SessionFlags, config);
+        entry.session_flag_overlay = Some(SessionFlagOverlay::ThreadConfig);
+        entry
     }
 
     pub fn new_with_raw_toml(
@@ -164,7 +180,6 @@ impl ConfigLayerEntry {
     // Get the `.codex/` folder associated with this config layer, if any.
     pub fn config_folder(&self) -> Option<AbsolutePathBuf> {
         match &self.name {
-            ConfigLayerSource::Mdm { .. } => None,
             ConfigLayerSource::System { file } => file.parent(),
             ConfigLayerSource::CloudBaseline { .. }
             | ConfigLayerSource::EnterpriseManaged { .. }
@@ -173,7 +188,6 @@ impl ConfigLayerEntry {
             ConfigLayerSource::Project { dot_codex_folder } => Some(dot_codex_folder.clone()),
             ConfigLayerSource::SessionFlags => None,
             ConfigLayerSource::LegacyManagedConfigTomlFromFile { .. } => None,
-            ConfigLayerSource::LegacyManagedConfigTomlFromMdm => None,
         }
     }
 
@@ -371,11 +385,7 @@ impl ConfigLayerStack {
                     .rev()
                     .filter(|layer| {
                         !layer.is_disabled()
-                            && !matches!(
-                                layer.name,
-                                ConfigLayerSource::Project { .. }
-                                    | ConfigLayerSource::LegacyManagedConfigTomlFromMdm
-                            )
+                            && !matches!(layer.name, ConfigLayerSource::Project { .. })
                     })
                     .find(|layer| layer.config.get("project_root_markers").is_some())
                     .map(|layer| {
@@ -469,26 +479,6 @@ impl ConfigLayerStack {
             .into_iter()
             .filter(|layer| matches!(layer.name, ConfigLayerSource::User { .. }))
             .collect()
-    }
-
-    /// Returns the merged config from enabled user layers only.
-    ///
-    /// When profile config is active, this includes the base user config followed
-    /// by the profile override config.
-    pub fn effective_user_config(&self) -> Option<TomlValue> {
-        let user_layers = self.get_user_layers(
-            ConfigLayerStackOrdering::LowestPrecedenceFirst,
-            /*include_disabled*/ false,
-        );
-        if user_layers.is_empty() {
-            return None;
-        }
-
-        let mut merged = TomlValue::Table(toml::map::Map::new());
-        for layer in user_layers {
-            merge_toml_values(&mut merged, &layer.config);
-        }
-        Some(merged)
     }
 
     /// Returns whether any enabled ordinary layer defines `key` at its top level.
@@ -618,6 +608,44 @@ impl ConfigLayerStack {
             merge_toml_values(&mut merged, &layer.config);
         }
         merged
+    }
+
+    /// The app server appends request overrides to the CLI layer. Retain their
+    /// parsed feature paths, never values, on that layer across session rebuilds.
+    pub fn record_request_feature_overrides(&mut self, paths: Vec<Vec<String>>) {
+        if let Some(layer) = self.layers.iter_mut().find(|layer| {
+            matches!(layer.name, ConfigLayerSource::SessionFlags)
+                && !matches!(layer.session_flag_overlay, Some(SessionFlagOverlay::ThreadConfig))
+        }) {
+            layer.session_flag_overlay = Some(SessionFlagOverlay::Request(paths));
+        }
+    }
+
+    /// Locate the highest-precedence declaration of an effective feature.
+    /// Structured settings have only leaf entries in the general origins map.
+    pub fn feature_warning_origin(&self, key: &str) -> Option<String> {
+        let layer = self.layers.iter().rev().find(|layer| {
+            !layer.is_disabled()
+                && layer.config.get("features").and_then(|table| table.get(key)).is_some()
+        })?;
+        match &layer.name {
+            ConfigLayerSource::User { profile: None, .. } => None,
+            ConfigLayerSource::SessionFlags => {
+                let producer = match &layer.session_flag_overlay {
+                    Some(SessionFlagOverlay::ThreadConfig) => "thread config",
+                    // A request can replace the entire features table or set
+                    // one feature (including a dotted subfield) within it.
+                    Some(SessionFlagOverlay::Request(paths))
+                        if paths.iter().any(|path| {
+                            path.first().is_some_and(|root| root == "features")
+                                && path.get(1).is_none_or(|feature| feature == key)
+                        }) => "app-server request",
+                    Some(SessionFlagOverlay::Request(_)) | None => "CLI overrides",
+                };
+                Some(format!("session-flags: {producer}"))
+            }
+            source => Some(crate::format_config_layer_source(source, crate::CONFIG_TOML_FILE)),
+        }
     }
 
     /// Returns field origins for the merged config-layer view.

@@ -215,15 +215,14 @@ pub(crate) fn run_turn<'a>(
         if run_pending_session_start_hooks(&sess, &turn_context).await {
             return Ok(finish_stopped_session_start(&sess, &turn_context, input).await);
         }
-        let inspected = inspect_inputs(&sess, &turn_context, &input).await?;
-        if let Some(state) = sess
-            .input_queue
+        let state = sess.input_queue
             .turn_state_for_sub_id(&sess.active_turn, &turn_context.sub_id)
-            .await
-        {
-            let replay = super::InFlightTurnInput::inspected(&inspected.items);
+            .await;
+        let inspected = inspect_inputs(&sess, &turn_context, &input, state.as_deref()).await?;
+        if let Some(state) = state {
+            let replay = super::InFlightTurnInput::inspected(&inspected.items, &inspected.prompt_context);
             let mut state = state.lock().await;
-            if !state.input_in_flight.is_empty() {
+            if !input.is_empty() || !state.input_in_flight.is_empty() {
                 state.input_in_flight = replay;
             }
         }
@@ -235,9 +234,19 @@ pub(crate) fn run_turn<'a>(
         if turn_context.extension_data.remove::<OpenedRemoteProject>().is_some() {
             return finish_opened_remote_project(&sess, &turn_context, &input).await;
         }
-        let turn_diff_tracker = Arc::new(tokio::sync::Mutex::new(
-            TurnDiffTracker::with_environment_display_roots([]),
+        // A late input can re-enter run_turn on this very same root turn.
+        // Reuse the hook and tool owner, including any incomplete patch state.
+        let history = sess.services.session_extension_data.get_or_init(
+            crate::turn_diff_tracker::SessionEditHistory::default,
+        );
+        let new_tracker = || Arc::new(tokio::sync::Mutex::new(
+            TurnDiffTracker::with_environment_display_roots([]).with_edit_history(history.as_ref().clone()),
         ));
+        let turn_diff_tracker = if turn_context.session_source.is_non_root_agent() {
+            new_tracker()
+        } else {
+            Arc::clone(turn_context.extension_data.get_or_init(new_tracker).as_ref())
+        };
         let mut preparation_timing_guard = None;
         let mut client_session =
             continuing_client_session.unwrap_or_else(|| sess.services.model_client.new_session());
@@ -378,6 +387,7 @@ pub(crate) fn run_turn<'a>(
         // Keep each proof only for the immediately following admitted sample.
         let mut blocked_delivery: Option<BlockedNativeDelivery> = None;
         let mut accepted_final_message = None;
+        let mut accepted_no_prose = false;
         let mut completion_assessment: Option<codex_protocol::protocol::TurnCompletionAssessment>;
         let mut stop_hook_active = false;
         let mut pending_continuation_cause = None;
@@ -405,6 +415,9 @@ pub(crate) fn run_turn<'a>(
         let mut turn_execution =
             TurnExecutionControl::new_with_timing(Arc::clone(&turn_context.turn_timing_state))
                 .with_active_plan(sess.services.plan_store.execution_snapshot().await);
+        super::candidate_review::remember_inherited(
+            &sess, &turn_context, turn_execution.plan_snapshot(), &mut *turn_diff_tracker.lock().await,
+        );
         turn_execution.rehydrate_argument_failures(sess.state.lock().await.history.raw_items());
 
 
@@ -671,7 +684,10 @@ pub(crate) fn run_turn<'a>(
             // Terminal hooks can veto the provisional answer even without plan receipts.
             let request_hooks = sess.hooks();
             let hold_stop_final = completion_stop_hook_event(&turn_context.session_source)
-                .is_some_and(|event| request_hooks.has_handler_for(event));
+                .is_some_and(|event| {
+                    crate::hook_runtime::lifecycle_hooks(&turn_context)
+                        .as_ref().unwrap_or(&request_hooks).has_handler_for(event)
+                });
             let hold_final_at_dispatch = ordinary_root || hold_stop_final || has_validation_receipts;
             if hold_final_at_dispatch {
                 let _ = turn_context.extension_data.get_or_init(
@@ -919,9 +935,7 @@ pub(crate) fn run_turn<'a>(
                                 None, &cancellation_token,
                             ).await? {
                                 plan_blocker::Handoff::Resume => {
-                                    output_state.invalidate_for_repair();
-                                    turn_context.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
-                                    last_agent_message = None;
+                                    output_state.discard_held_answer(&turn_context, &mut last_agent_message);
                                     pending_generation_request = None;
                                     pending_continuation_cause = Some(ContinuationCause::PendingInput);
                                     continue 'sampling_loop;
@@ -1039,9 +1053,7 @@ pub(crate) fn run_turn<'a>(
                                 Some((blocked.plan_call_id(), blocked.question())), &cancellation_token,
                             ).await? {
                                 plan_blocker::Handoff::Resume => {
-                                    output_state.invalidate_for_repair();
-                                    turn_context.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
-                                    last_agent_message = None;
+                                    output_state.discard_held_answer(&turn_context, &mut last_agent_message);
                                     pending_generation_request = None;
                                     pending_continuation_cause = Some(ContinuationCause::PendingInput);
                                     continue 'sampling_loop;
@@ -1118,6 +1130,11 @@ pub(crate) fn run_turn<'a>(
                     {
                         request_signals.offer_direct_receipt_handoff(&sealed, &request_hooks);
                     }
+                    let delivery_scope = if ordinary_root {
+                        request_signals.settle_delivery_scope(&sess, &turn_context, &turn_diff_tracker).await
+                    } else {
+                        None
+                    };
                     let draft_reconciliation_eligible = ordinary_root
                         && allows_ordinary_final_reconciliation()
                         && unsteered_request;
@@ -1143,6 +1160,7 @@ pub(crate) fn run_turn<'a>(
                         && proof.scope.same_draft_scope(&request_baselines)
                         && proof.scope.same_draft_scope(&settled_draft_scope())
                         && request_signals.reconciled_only_plan_status(&plan.revision)
+                        && proof.review.is_current(&sess, &turn_context, &turn_diff_tracker).await
                     {
                         Some(SamplingConvergenceDecision {
                             continuation: ContinuationDisposition::SurfaceExistingResult,
@@ -1162,6 +1180,7 @@ pub(crate) fn run_turn<'a>(
                             let plan = turn_execution.unresolved_plan()?;
                             Some(BlockedNativeDelivery {
                                 result: request_signals.explicit_completion()?,
+                                review: delivery_scope.clone()?,
                                 user_intent_epoch: step_context.user_intent_epoch,
                                 scope: settled_draft_scope(),
                                 plan_revision: plan.revision.clone(),
@@ -1418,27 +1437,17 @@ pub(crate) fn run_turn<'a>(
                                     "If the owner cannot deliver a terminal result, report the pending validation honestly.",
                                 ).to_string(),
                             ).await?;
-                            output_state.invalidate_for_repair();
-                            let _ = turn_context.extension_data
-                                .remove::<crate::stream_events_utils::DeferredFinalOutput>();
-                            last_agent_message = None;
-                            pending_generation_request = Some(GenerationRequestDisposition {
-                                purpose: Some(TurnTimingGenerationPurpose::Repair),
-                                relevant_state_fingerprint: turn_execution
-                                    .baselines_with_tool_exposure_revision(
-                                        settled_state.mutation_revision,
-                                        settled_state.tool_exposure_revision,
-                                    ).relevant_state_fingerprint(),
-                                failure_fingerprint: None,
-                                terminal_completion_only: false,
-                            });
+                            output_state.discard_held_answer(&turn_context, &mut last_agent_message);
+                            pending_generation_request = Some(GenerationRequestDisposition::repair(
+                                &turn_execution,
+                                settled_state.mutation_revision,
+                                settled_state.tool_exposure_revision,
+                            ));
                             pending_continuation_cause = Some(ContinuationCause::StopHook);
                             continue 'sampling_loop;
                         }
                         if gate_plan_final && turn_execution.has_pending_validation_for_stop() {
-                            output_state.invalidate_for_repair();
-                            turn_context.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
-                            last_agent_message = None;
+                            output_state.discard_held_answer(&turn_context, &mut last_agent_message);
                             completion_assessment = Some(turn_execution.obligation_stop_assessment(
                                 settled_state.mutation_revision, None,
                             ));
@@ -1478,16 +1487,11 @@ pub(crate) fn run_turn<'a>(
                                             validation,
                                         ),
                                     ).await?;
-                                    pending_generation_request = Some(GenerationRequestDisposition {
-                                        purpose: Some(TurnTimingGenerationPurpose::Repair),
-                                        relevant_state_fingerprint: turn_execution
-                                            .baselines_with_tool_exposure_revision(
-                                                settled_state.mutation_revision,
-                                                settled_state.tool_exposure_revision,
-                                            ).relevant_state_fingerprint(),
-                                        failure_fingerprint: None,
-                                        terminal_completion_only: false,
-                                    }.require_terminal_completion());
+                                    pending_generation_request = Some(GenerationRequestDisposition::repair(
+                                        &turn_execution,
+                                        settled_state.mutation_revision,
+                                        settled_state.tool_exposure_revision,
+                                    ).require_terminal_completion());
                                     pending_continuation_cause = Some(ContinuationCause::StopHook);
                                     continue 'sampling_loop;
                                 }
@@ -1519,16 +1523,14 @@ pub(crate) fn run_turn<'a>(
                                     "missing_answer_repair",
                                     MISSING_ANSWER_REPAIR_DIRECTIVE.to_string(),
                                 ).await?;
-                                let fingerprint = turn_execution.baselines_with_tool_exposure_revision(
-                                    repair_revision, settled_state.tool_exposure_revision,
-                                ).relevant_state_fingerprint();
-                                missing_answer_terminal_repair_revision = Some(fingerprint.clone());
-                                pending_generation_request = Some(GenerationRequestDisposition {
-                                    purpose: Some(TurnTimingGenerationPurpose::Repair),
-                                    relevant_state_fingerprint: fingerprint,
-                                    failure_fingerprint: None,
-                                    terminal_completion_only: false,
-                                }.require_terminal_completion());
+                                let repair = GenerationRequestDisposition::repair(
+                                    &turn_execution,
+                                    repair_revision,
+                                    settled_state.tool_exposure_revision,
+                                ).require_terminal_completion();
+                                missing_answer_terminal_repair_revision =
+                                    Some(repair.relevant_state_fingerprint.clone());
+                                pending_generation_request = Some(repair);
                                 pending_continuation_cause = Some(ContinuationCause::StopHook);
                                 continue 'sampling_loop;
                             }
@@ -1565,9 +1567,7 @@ pub(crate) fn run_turn<'a>(
                         let completion_mutation_revision =
                             turn_diff_tracker.lock().await.current_mutation_revision();
                         if let Some(message) = completion_stop_report.failure.as_deref() {
-                            output_state.invalidate_for_repair();
-                            turn_context.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
-                            last_agent_message = None;
+                            output_state.discard_held_answer(&turn_context, &mut last_agent_message);
                             let mut assessment = turn_execution.obligation_stop_assessment(
                                 completion_mutation_revision, None,
                             );
@@ -1594,16 +1594,25 @@ pub(crate) fn run_turn<'a>(
                             validation_stale_after_hooks = turn_execution.plan_snapshot()
                                 .is_some_and(|plan| !plan.stale_validation_ids.is_empty());
                         }
-                        completion_assessment = Some(Box::pin(assess_completion_state(
+                        let admitted = if used_carried_delivery {
+                            prior_delivery.as_ref().map(|proof| &proof.review)
+                        } else {
+                            delivery_scope.as_ref()
+                        };
+                        let (assessment, stale_delivery) = Box::pin(assess_completion_state(
                             &sess,
                             &turn_context,
                             &turn_execution,
                             &turn_diff_tracker,
                             completion_mutation_revision,
                             hook_may_have_changed_state,
+                            candidate.as_ref().filter(|result| {
+                                result.adapter == WaitOwnerAdapter::CodeModeDelivery.as_str()
+                            }).and(admitted),
                             candidate.as_ref().and_then(|_| step_context.environments.primary()),
                             &cancellation_token,
-                        )).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?);
+                        )).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
+                        completion_assessment = Some(assessment);
                         if let Some(hook_prompt_message) =
                             completion_stop_report.continuation_prompt
                         {
@@ -1766,7 +1775,8 @@ pub(crate) fn run_turn<'a>(
                         // A native result and an assistant answer share the
                         // same settled revision, including the hook exception.
                         let stale_candidate = candidate.is_some()
-                            && output_state.revision.as_deref() != Some(completion_output_revision.as_str());
+                            && (output_state.revision.as_deref() != Some(completion_output_revision.as_str())
+                                || stale_delivery);
                         output_state.reconcile_revision(&completion_output_revision);
                         if stale_candidate
                             || (candidate.is_none()
@@ -1776,8 +1786,12 @@ pub(crate) fn run_turn<'a>(
                             emit_status_affecting_turn_error(
                                 sess.as_ref(),
                                 turn_context.as_ref(),
-                                "completion_hooks_changed_state",
-                                "Completion hooks changed the answer's task state. A current final answer is unavailable; effectful hooks were not replayed.",
+                                if stale_delivery { "delivery_scope_changed" } else { "completion_hooks_changed_state" },
+                                if stale_delivery {
+                                    "The reviewed candidate changed before publication. The stale answer was withheld."
+                                } else {
+                                    "Completion hooks changed the answer's task state. A current final answer is unavailable; effectful hooks were not replayed."
+                                },
                             ).await;
                             return Ok(rejected_completion_result(defer_pending_input));
                         }
@@ -1802,6 +1816,7 @@ pub(crate) fn run_turn<'a>(
                         }
                         accepted_final_message = if surfaced_result.is_none() {
                             last_agent_message = output_state.answer_text();
+                            accepted_no_prose = matches!(output_state.answer, answer_delivery::AnswerDelivery::NoProse);
                             output_state.take_answer()
                         } else {
                             None
@@ -1978,7 +1993,7 @@ pub(crate) fn run_turn<'a>(
             }
         }
 
-        if (accepted_final_message.is_some() || surfaced_result.is_some())
+        if (accepted_final_message.is_some() || surfaced_result.is_some() || accepted_no_prose)
             && !subagent_context_budget_reached
             && !defer_pending_input
             && turn_context.post_tool_stop_reason.get().is_none()
@@ -2036,6 +2051,7 @@ async fn collect_post_sampling_state<A, B>(
 /// Tool-owned final text held for one ordinary plan-only reconciliation.
 struct BlockedNativeDelivery {
     result: AuthoritativeWaitOwnerResult,
+    review: super::candidate_review::DeliveryScope,
     user_intent_epoch: u64,
     scope: SamplingRequestBaselines,
     plan_revision: String,

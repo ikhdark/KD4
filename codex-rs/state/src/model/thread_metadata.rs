@@ -1,3 +1,4 @@
+use crate::thread_metadata_codec;
 use anyhow::Result;
 use chrono::DateTime;
 use chrono::Utc;
@@ -209,9 +210,9 @@ impl ThreadMetadataBuilder {
 
     /// Build canonical thread metadata, filling missing values from defaults.
     pub fn build(&self) -> ThreadMetadata {
-        let source = crate::extract::enum_to_string(&self.source);
-        let sandbox_policy = crate::extract::enum_to_string(&self.sandbox_policy);
-        let approval_mode = crate::extract::enum_to_string(&self.approval_mode);
+        let source = thread_metadata_codec::encode(&self.source);
+        let sandbox_policy = thread_metadata_codec::encode(&self.sandbox_policy);
+        let approval_mode = thread_metadata_codec::encode(&self.approval_mode);
         let created_at = canonicalize_datetime(self.created_at);
         let updated_at = self
             .updated_at
@@ -264,6 +265,19 @@ impl ThreadMetadataBuilder {
 }
 
 impl ThreadMetadata {
+    /// The keyset position of this row, including the tie-breaker for equal timestamps.
+    pub fn sort_anchor(&self, sort_key: SortKey) -> Anchor {
+        let ts = match sort_key {
+            SortKey::CreatedAt => self.created_at,
+            SortKey::UpdatedAt => self.updated_at,
+            SortKey::RecencyAt => self.recency_at,
+        };
+        Anchor {
+            ts,
+            id: Some(self.id),
+        }
+    }
+
     /// Resolve a canonical name without confusing a derived first-message title with one.
     pub fn thread_name(&self) -> Option<&str> {
         let title = self.title.trim();
@@ -470,18 +484,6 @@ impl TryFrom<ThreadRow> for ThreadMetadata {
             git_origin_url,
         })
     }
-}
-
-pub(crate) fn anchor_from_item(item: &ThreadMetadata, sort_key: SortKey) -> Option<Anchor> {
-    let ts = match sort_key {
-        SortKey::CreatedAt => item.created_at,
-        SortKey::UpdatedAt => item.updated_at,
-        SortKey::RecencyAt => item.recency_at,
-    };
-    Some(Anchor {
-        ts,
-        id: Some(item.id),
-    })
 }
 
 pub(crate) fn datetime_to_epoch_millis(dt: DateTime<Utc>) -> i64 {

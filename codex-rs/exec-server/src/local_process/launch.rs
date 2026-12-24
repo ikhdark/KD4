@@ -12,21 +12,14 @@ use crate::error::invalid_params;
 use crate::error::process_start_permission_denied;
 
 pub(crate) struct PreparedExecRequest {
-    pub(crate) command: Vec<String>,
-    pub(crate) cwd: AbsolutePathBuf,
-    pub(crate) env: HashMap<String, String>,
-    pub(crate) arg0: Option<String>,
+    command: Vec<String>,
+    cwd: AbsolutePathBuf,
+    env: HashMap<String, String>,
+    arg0: Option<String>,
 }
 
 impl PreparedExecRequest {
     pub(crate) async fn spawn(self, tty: bool, pipe_stdin: bool) -> Result<SpawnedProcess, ExecServerError> {
-        let mut request = self;
-        // Canonicalize the final map before either pipe or PTY launch consumes it.
-        codex_protocol::shell_environment::apply_env_overlay(&mut request.env, HashMap::new());
-        request.spawn_direct(tty, pipe_stdin).await
-    }
-
-    async fn spawn_direct(self, tty: bool, pipe_stdin: bool) -> Result<SpawnedProcess, ExecServerError> {
         let (program, args) = self
             .command
             .split_first()
@@ -76,49 +69,26 @@ impl PreparedExecRequest {
                 )));
             }
         }
-        let spawned = if tty {
-            codex_utils_pty::spawn_pty_process(
-                program,
-                args,
-                self.cwd.as_path(),
-                &self.env,
-                &self.arg0,
-                TerminalSize::default(),
-            )
-            .await
-        } else if pipe_stdin {
-            codex_utils_pty::spawn_pipe_process(
-                program,
-                args,
-                self.cwd.as_path(),
-                &self.env,
-                &self.arg0,
-            )
-            .await
-        } else {
-            codex_utils_pty::spawn_pipe_process_no_stdin(
-                program,
-                args,
-                self.cwd.as_path(),
-                &self.env,
-                &self.arg0,
-            )
-            .await
-        };
+        let spawned = codex_utils_pty::NativeLaunch {
+            program,
+            args,
+            cwd: self.cwd.as_path(),
+            env: &self.env,
+            arg0: &self.arg0,
+            inherited_fds: &[],
+            terminal: tty.then(TerminalSize::default),
+            pipe_stdin,
+        }
+        .spawn()
+        .await;
         spawned.map_err(|err| {
             let message = format!(
                 "process spawn failed: stage=spawn program={program:?} cwd={} tty={tty}: {err}",
                 self.cwd.as_path().display()
             );
-            // Only the typed Windows creation errors prove that no process
-            // started. Setup and post-creation errors must remain distinct.
             #[cfg(windows)]
-            if let Some(error) = err.downcast_ref::<codex_utils_pty::pipe::PipeSpawnError>() {
-                return process_launch_io_error(error.0.kind(), "process_launch", message);
-            }
-            #[cfg(windows)]
-            if let Some(error) = err.downcast_ref::<codex_utils_pty::pty::ConPtySpawnError>() {
-                return process_launch_io_error(error.0.kind(), "process_launch", message);
+            if let Some(kind) = codex_utils_pty::creation_error_kind(&err) {
+                return process_launch_io_error(kind, "process_launch", message);
             }
             internal_error(message)
         })
@@ -137,8 +107,7 @@ fn process_launch_io_error(
 }
 
 pub(crate) fn prepare_exec_request_cancellable(
-    params: &ExecParams,
-    env: HashMap<String, String>,
+    params: ExecParams,
     cancelled: &tokio_util::sync::CancellationToken,
 ) -> Result<PreparedExecRequest, ExecServerError> {
     let check_cancelled = || {
@@ -151,6 +120,10 @@ pub(crate) fn prepare_exec_request_cancellable(
         }
     };
     check_cancelled()?;
+    // Fold the complete caller layer once, before either native backend sees it.
+    let mut env = HashMap::new();
+    codex_protocol::shell_environment::apply_env_overlay(&mut env, params.env);
+    check_cancelled()?;
     if params.enforce_managed_network || params.managed_network.is_some() {
         return Err(invalid_params(
             "managed network proxy support was removed; refusing unsupported network enforcement".to_string(),
@@ -159,10 +132,10 @@ pub(crate) fn prepare_exec_request_cancellable(
     // Legacy sandbox contexts are accepted as compatibility metadata. They
     // never require native paths, policy validation, helpers or setup.
     Ok(PreparedExecRequest {
-        command: params.argv.clone(),
+        command: params.argv,
         cwd: native_path(&params.cwd, "cwd")?,
         env,
-        arg0: params.arg0.clone(),
+        arg0: params.arg0,
     })
 }
 

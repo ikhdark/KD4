@@ -101,19 +101,6 @@ fn lane_entrypoint(cwd: &Path) -> String {
     String::new()
 }
 
-pub async fn check_managed_cargo_lane(
-    command: &[String],
-    cwd: &Path,
-    env: &HashMap<String, String>,
-    allow_native_filesystem_reads: bool,
-) -> Result<(), String> {
-    check_managed_cargo_admission(command, cwd, env, allow_native_filesystem_reads)
-        .await
-        .map_err(|error| match error {
-            CargoAdmissionError::Refused(message) | CargoAdmissionError::Worker(message) => message,
-        })
-}
-
 #[derive(Debug)]
 pub enum CargoAdmissionError {
     Refused(String),
@@ -601,6 +588,24 @@ pub fn cargo_operation(argv: &[String]) -> Option<&'static str> {
         Some("doc" | "d") => "doc",
         _ => "other",
     })
+}
+
+/// Explicit source/manifest edits are distinct from compilation artifacts.
+/// Use Cargo's argument boundaries; a plugin operand is not a subcommand.
+pub(crate) fn requests_source_changes(argv: &[String]) -> bool {
+    let Some((program, args)) = argv.split_first() else { return false };
+    if !is_cargo_program(program) { return false; }
+    let Some((index, name)) = cargo_subcommand(args) else { return false };
+    let options = cargo_option_args(args, index);
+    if options.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V" | "--dry-run")) {
+        return false;
+    }
+    match name {
+        "fix" | "add" | "remove" | "rm" | "init" | "new" | "update" | "generate-lockfile" | "vendor" => true,
+        "clippy" => options.iter().skip(index + 1).any(|arg| arg == "--fix"),
+        "fmt" => !args.iter().any(|arg| arg == "--check"),
+        _ => false,
+    }
 }
 
 fn raw_build(argv: &[String]) -> bool {

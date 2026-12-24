@@ -2,6 +2,7 @@
 pub(super) mod authentication;
 pub(super) mod selection;
 
+use codex_protocol::artifact::script_pages::serialized_len;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -192,10 +193,10 @@ impl ToolOutputSnapshot {
             )?;
             check_selection_cancelled(cancellation)?;
             if let Some(key) = key && result.complete
-                && let Ok(bytes) = serde_json::to_vec(&result)
-                && bytes.len() <= 256 * 1024
+                && let Ok(bytes) = serialized_len(&result)
+                && bytes <= 256 * 1024
             {
-                let charge = bytes.len() + serde_json::to_vec(&key.inputs).map_or(0, |bytes| bytes.len());
+                let charge = bytes + serialized_len(&key.inputs).unwrap_or(0);
                 snapshot.selections.insert(key, Arc::new(result.clone()), charge);
             }
             Ok(result)

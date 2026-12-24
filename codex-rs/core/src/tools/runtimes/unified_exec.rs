@@ -33,6 +33,7 @@ use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
 use codex_utils_path_uri::PathUri;
 use futures::future::BoxFuture;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -56,7 +57,8 @@ pub struct UnifiedExecRequest {
     pub turn_environment: TurnEnvironment,
     pub env: HashMap<String, String>,
     pub explicit_env_overrides: HashMap<String, String>,
-    pub has_command_env_overrides: bool,
+    /// Command names are a subset of the requested policy + command overlay.
+    pub command_env_names: BTreeSet<String>,
     pub tty: bool,
     pub pipe_stdin: bool,
     pub sandbox_permissions: SandboxPermissions,
@@ -103,6 +105,9 @@ pub struct UnifiedExecApprovalKey {
     pub approval_scope_id: String,
     pub command: crate::command_canonicalization::ApprovalCommand,
     pub environment_overrides: std::collections::BTreeMap<String, String>,
+    // A command can restore an otherwise filtered policy entry with the same
+    // name and value. The merged requested map alone cannot identify that grant.
+    pub command_env_names: BTreeSet<String>,
     pub cwd: PathUri,
     pub tty: bool,
     pub pipe_stdin: bool,
@@ -149,6 +154,7 @@ impl Approvable<UnifiedExecRequest> for UnifiedExecRuntime<'_> {
                 .to_string(),
             command: approval_command_for_cache(&req.command_for_approval),
             environment_overrides: req.explicit_env_overrides.clone().into_iter().collect(),
+            command_env_names: req.command_env_names.clone(),
             cwd: req.cwd.clone(),
             tty: req.tty,
             pipe_stdin: req.pipe_stdin,
@@ -176,22 +182,16 @@ impl Approvable<UnifiedExecRequest> for UnifiedExecRuntime<'_> {
         // Legacy structured approvals are host-native. The existing reason is
         // preserved by all clients and must show every URI grant, including foreign paths.
         let reason = unified_exec_approval_reason(reason, permissions.as_ref());
-        let reason = if req.has_command_env_overrides {
-            let mut names = req
-                .explicit_env_overrides
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>();
-            names.sort();
+        let reason = if req.command_env_names.is_empty() {
+            reason
+        } else {
             Some(format!(
                 "{}Command-scoped environment overrides: {}",
                 reason
                     .map(|reason| format!("{reason}\n"))
                     .unwrap_or_default(),
-                names.join(", ")
+                serde_json::json!(&req.command_env_names)
             ))
-        } else {
-            reason
         };
         Box::pin(async move {
             with_cached_approval(&session.services, "unified_exec", keys, || async move {
@@ -231,10 +231,14 @@ impl Approvable<UnifiedExecRequest> for UnifiedExecRuntime<'_> {
         &self,
         req: &UnifiedExecRequest,
     ) -> Option<PermissionRequestPayload> {
-        Some(PermissionRequestPayload::bash(
+        let mut payload = PermissionRequestPayload::bash(
             req.hook_command.clone(),
             req.justification.clone(),
-        ))
+        );
+        if !req.command_env_names.is_empty() {
+            payload.tool_input["command_env_names"] = serde_json::json!(&req.command_env_names);
+        }
+        Some(payload)
     }
 
     fn permission_request_cwd(&self, req: &UnifiedExecRequest) -> Option<PathUri> {

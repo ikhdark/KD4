@@ -109,16 +109,11 @@ impl UnifiedExecContext {
         }
     }
 
-    pub(crate) fn apply_env_overrides(&self, env: &mut std::collections::HashMap<String, String>) {
-        for (key, value) in &self.env_overrides {
-            if cfg!(windows) {
-                env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
-            }
-            env.insert(key.clone(), value.clone());
-        }
+    pub(crate) fn apply_env_overrides(&self, env: &mut HashMap<String, String>) {
+        codex_protocol::shell_environment::apply_env_overlay(env, self.env_overrides.clone());
     }
 
-    pub(crate) fn explicit_env_overrides(&self) -> std::collections::HashMap<String, String> {
+    pub(crate) fn explicit_env_overrides(&self) -> HashMap<String, String> {
         let mut env = self
             .turn
             .config
@@ -558,6 +553,7 @@ struct ProcessEntry {
     command_execution_id: crate::tools::command_execution::CommandExecutionId,
     parent_tool_execution_id: codex_protocol::protocol::ToolExecutionId,
     call_id: String,
+    parent_call_id: Option<String>,
     launch_turn_id: String,
     process_id: u32,
     cwd: PathUri,

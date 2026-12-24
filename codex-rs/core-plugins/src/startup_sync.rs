@@ -360,13 +360,6 @@ fn lock_snapshot_until(codex_home: &Path, deadline: Deadline) -> Result<File, Sy
     wait_for_lock(file, true, "sync", deadline)
 }
 
-pub fn has_local_curated_plugins_snapshot(codex_home: &Path) -> bool {
-    curated_plugins_repo_path(codex_home)
-        .join(".agents/plugins/marketplace.json")
-        .is_file()
-        && codex_home.join(CURATED_PLUGINS_SHA_FILE).is_file()
-}
-
 fn prepare_curated_repo_parent_and_temp_dir(repo_path: &Path) -> Result<TempDir, String> {
     let Some(parent) = repo_path.parent() else {
         return Err(format!(

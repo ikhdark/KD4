@@ -21,15 +21,15 @@ use crate::{
 };
 use crate::artifact_family::{logical_artifact_family_exists, remove_logical_artifact_files};
 use crate::canonical::{
-    PreparedCanonicalCommit, StagedCanonicalOutput, commit_staged_canonical_output,
+    StageSource, StagedCanonicalOutput, commit_staged_canonical_output,
 };
 use crate::canonical::metadata::{
-    CanonicalMetadataBudget, canonical_storage_snapshot, normalized_unavailable_ranges,
+    CanonicalMetadataBudget, canonical_storage_snapshot,
 };
 use crate::canonical::staging::{
-    ARTIFACT_STAGE_ADMISSION_WAIT, NativeStageSlot, StageOwner, StagedLogicalSegment,
+    ARTIFACT_STAGE_ADMISSION_WAIT, NativeStageSlot, StageAdmission, StageOwner, StagedLogicalSegment,
     admit_artifact_stage, install_staged_logical_segments_blocking, reserve_native_stage_slot,
-    stage_logical_segments_blocking, staged_logical_segment_path,
+    staged_logical_segment_path,
 };
 use crate::history_protection::create_new_protection_marker;
 use crate::logical_transaction::{
@@ -158,29 +158,19 @@ where
     // permit or pending-path guard while its filesystem operation is still running.
     tokio::spawn(async move {
         let staged = tokio::task::spawn_blocking(move || {
-            let mut staged = stage_create_canonical_output_artifact(
-                codex_home,
-                thread_id,
-                canonical,
-                id,
-                shared_slot,
-                backing,
-            )?;
-            staged._stage_owner._admission = Some(stage_admission);
-            Ok(staged)
+            stage_create_canonical_output_artifact(
+                stage_admission, codex_home, thread_id, canonical, id, shared_slot, backing,
+            )
         })
         .await?;
         let staged = match staged {
             Ok(staged) => staged,
             Err(result) => return Ok(result),
         };
-        let (artifact, admission) = commit_staged_canonical_output(staged, move |staged, permit, deadline| {
+        let artifact = commit_staged_canonical_output(staged, move |staged, permit, deadline| {
             commit_create_canonical_output_artifact(staged, permit, deadline, protection, require_vacant)
         }).await?;
-        // A committed artifact no longer owns staging files, workspace or a
-        // native slot. The detached coordinator still owns completion; its
-        // history/receipt gate must not occupy the filesystem staging pool.
-        drop(admission);
+        // Completion remains detached and cannot occupy the staging pool.
         Ok(completion(artifact).await)
     })
     .await
@@ -195,11 +185,12 @@ where
 }
 
 fn stage_create_canonical_output_artifact(
+    stage_admission: StageAdmission,
     codex_home: PathBuf,
     thread_id: String,
     canonical: CanonicalToolResult,
     id: ToolOutputArtifactId,
-    mut shared_slot: NativeStageSlot,
+    shared_slot: NativeStageSlot,
     backing: Option<String>,
 ) -> Result<StagedCanonicalOutput, CanonicalOutputArtifact> {
     let metadata_budget = CanonicalMetadataBudget::new(&canonical).map_err(|error| CanonicalOutputArtifact {
@@ -235,86 +226,13 @@ fn stage_create_canonical_output_artifact(
             error: Some(crate::artifact_creation_error(&directory, err)),
         });
     }
-    let staged_end = metadata_budget
-        .staged_end(canonical.bytes.len(), None)
-        .map_err(|error| CanonicalOutputArtifact {
-            id: Some(id),
-            retained_bytes: 0,
-            complete: false,
-            unavailable_ranges: normalized_unavailable_ranges(
-                canonical.exact_bytes, &canonical.unavailable_ranges, 0,
-            ),
-            error: Some(error),
-        })?;
-    let staged_bytes = &canonical.bytes[..staged_end];
-    let mut stage_owner =
-        StageOwner::acquire(&directory, id, true).map_err(|error| CanonicalOutputArtifact {
-            id: Some(id),
-            retained_bytes: 0,
-            complete: false,
-            unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
-            error: Some(error.to_string()),
-        })?;
-    shared_slot
-        .record(&directory, id, stage_owner.tag)
-        .map_err(|error| CanonicalOutputArtifact {
-            id: Some(id),
-            retained_bytes: 0,
-            complete: false,
-            unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
-            error: Some(error.to_string()),
-        })?;
-    stage_owner._shared_slot = Some(shared_slot);
-    let shared = if staged_end == canonical.bytes.len() {
-        backing.as_deref().and_then(|backing| stage_shared_source_backing(&stage_owner, backing, &canonical))
-    } else {
-        None
-    };
-    let (staged_segments, base_lease) = if let Some((segments, lease)) = shared {
-        (segments, Some(lease))
-    } else { (match stage_logical_segments_blocking(&stage_owner, staged_bytes, 0, 0) {
-        Ok(segments) => segments,
-        Err((start, staged_path, err)) => {
-            return Err(CanonicalOutputArtifact {
-                id: Some(id),
-                retained_bytes: start,
-                complete: false,
-                unavailable_ranges: vec![CanonicalByteRange::new(start, canonical.exact_bytes)],
-                error: Some(format!(
-                    "failed to stage `{}`: {err}",
-                    staged_path.display()
-                )),
-            });
-        }
-    }, None) };
-
-    let existing_bytes = None;
-    let prepared = PreparedCanonicalCommit::new(
-        &canonical, id, &metadata_budget, existing_bytes, &staged_segments, None,
-    ).map_err(|error| CanonicalOutputArtifact {
-        id: Some(id),
-        retained_bytes: 0,
-        complete: false,
-        unavailable_ranges: normalized_unavailable_ranges(
-            canonical.exact_bytes, &canonical.unavailable_ranges, 0,
-        ),
-        error: Some(error),
-    })?;
-    Ok(StagedCanonicalOutput {
-        directory,
-        id,
-        canonical,
-        metadata_budget,
-        existing_bytes,
-        prepared,
-        segments: staged_segments,
-        base_lease,
-        _residency: residency,
-        _stage_owner: stage_owner,
-    })
+    StagedCanonicalOutput::stage(
+        stage_admission, directory, id, canonical, metadata_budget, residency,
+        StageSource::Create { slot: shared_slot, backing: backing.as_deref() },
+    )
 }
 
-fn stage_shared_source_backing(owner: &StageOwner, backing: &str, canonical: &CanonicalToolResult) -> Option<(Vec<StagedLogicalSegment>, File)> {
+pub(super) fn stage_shared_source_backing(owner: &StageOwner, backing: &str, canonical: &CanonicalToolResult) -> Option<(Vec<StagedLogicalSegment>, File)> {
     if !canonical.complete || canonical.bytes.len() > MAX_RAW_OUTPUT_ARTIFACT_BYTES { return None; }
     let id = backing.parse::<ToolOutputArtifactId>().ok()?;
     if id == owner.id { return None; }
@@ -364,8 +282,8 @@ fn commit_create_canonical_output_artifact(
     protection: Option<ArtifactProtection>,
     require_vacant: bool,
 ) -> Result<CanonicalOutputArtifact, Box<StagedCanonicalOutput>> {
-    let directory = &staged.directory;
-    let id = staged.id;
+    let directory = &staged.owner.directory;
+    let id = staged.owner.id;
     let canonical = &staged.canonical;
     let failed = |error| CanonicalOutputArtifact {
         id: Some(id),
@@ -516,7 +434,7 @@ fn commit_create_canonical_output_artifact(
         }
     }
 
-    staged._stage_owner.pending_segments_installed = true;
+    staged.owner.pending_segments_installed = true;
     if let Err(err) = write_bytes_atomically(&logical_metadata_path(&path), &staged.prepared.metadata_bytes) {
         rollback_logical_artifact_creation(&retention_token, &path);
         return Ok(failed(super::metadata_write_error(err)));

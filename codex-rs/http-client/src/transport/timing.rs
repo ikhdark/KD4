@@ -104,7 +104,7 @@ impl TransportTimingContext {
             let observer = observer.clone();
             std::sync::Arc::new(move |event: reqwest::kd4_timing::Event| {
                 // Close only when the last callback owner (including a
-                // returned body or timing handoff) actually releases it.
+                // returned body) actually releases it.
                 let _window = &window;
                 observer(TransportIntervalObservation { phase: event.phase,
                     started_at: event.started_at, completed_at: event.completed_at,
@@ -135,15 +135,6 @@ impl TransportTimingContext {
             add_duration(&mut timing.client_pool_selection, duration);
         }
         timing
-    }
-
-    fn snapshot_for_handoff(&self) -> Self {
-        Self {
-            timing: std::cell::Cell::new(self.snapshot()),
-            preparation: Arc::default(),
-            interval_observer: self.interval_observer.clone(),
-            connector_observer: self.connector_observer.clone(),
-        }
     }
 }
 
@@ -245,17 +236,11 @@ pub fn current_transport_interval_observer() -> Option<TransportIntervalObserver
     TRANSPORT_TIMING.try_with(|context| context.interval_observer.clone()).ok().flatten()
 }
 
-pub fn observe_transport_interval(observation: TransportIntervalObservation) {
-    if let Some(observer) = current_transport_interval_observer() { observer(observation); }
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TransportTiming {
     /// Concrete reqwest handoff, not proof of a socket write or provider receipt.
     pub send_started_at: Option<std::time::Instant>,
     pub response_headers_at: Option<std::time::Instant>,
-    /// First nonempty raw response-body chunk, before SSE framing/decoding.
-    pub first_response_body_byte_at: Option<std::time::Instant>,
     pub response_headers: Option<std::time::Duration>,
     pub proxy_resolution: Option<std::time::Duration>,
     pub client_pool_selection: Option<std::time::Duration>,
@@ -268,18 +253,7 @@ pub struct TransportTiming {
 /// request encoding and response body reads. This cumulative interval includes
 /// route selection, redirects, connection setup and upload; it is not a DNS, TCP or TLS measurement.
 /// The task-local scope isolates concurrent requests and is dropped on cancellation.
-pub async fn capture_transport_timing<F: std::future::Future>(
-    future: F,
-) -> (F::Output, TransportTiming) {
-    capture_transport_timing_observed(future, None).await
-}
-
-pub async fn capture_transport_timing_observed<F: std::future::Future>(
-    future: F, observer: Option<TransportIntervalObserver>,
-) -> (F::Output, TransportTiming) {
-    capture_transport_timing_with_health(future, observer, None).await
-}
-
+///
 /// Captures the existing transport observation scope with a caller-owned
 /// delivery health window. The returned timing and transport result are
 /// independent of that window's delivery status.
@@ -344,47 +318,4 @@ pub(crate) fn record_headers_received() {
             .response_headers_at
             .get_or_insert_with(std::time::Instant::now);
     });
-}
-
-/// Same-task scalar observations only: no locks, atomics, logging, or IO.
-pub fn record_first_response_body_byte() {
-    record_timing(|timing| {
-        timing
-            .first_response_body_byte_at
-            .get_or_insert_with(std::time::Instant::now);
-    });
-}
-
-pub fn current_transport_timing() -> TransportTiming {
-    TRANSPORT_TIMING
-        .try_with(TransportTimingContext::snapshot)
-        .unwrap_or_default()
-}
-
-/// A snapshot transferred from the request that produced a stream to its owner.
-pub struct TransportTimingHandoff(TransportTimingContext);
-
-impl TransportTimingHandoff {
-    /// Capture before leaving the originating request's timing scope.
-    pub fn capture() -> Self {
-        Self(
-            TRANSPORT_TIMING
-                .try_with(TransportTimingContext::snapshot_for_handoff)
-                .unwrap_or_else(|_| TransportTimingContext::new(None, None)),
-        )
-    }
-
-    /// Install the captured timing and observer for the consumer future.
-    pub fn scope<F: std::future::Future>(self, future: F) -> impl std::future::Future<Output = F::Output> {
-        TRANSPORT_TIMING.scope(self.0, future)
-    }
-}
-
-/// Copies the active request's timing snapshot and observer into a future
-/// before handing it to another task. Subsequent scalar updates are local to
-/// the wrapped task. Without an active request timing scope, it starts empty.
-pub fn with_transport_timing<F: std::future::Future>(
-    future: F,
-) -> impl std::future::Future<Output = F::Output> {
-    TransportTimingHandoff::capture().scope(future)
 }

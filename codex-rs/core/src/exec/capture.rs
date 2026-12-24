@@ -2,8 +2,6 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
@@ -49,8 +47,6 @@ struct OutputCapture {
     truncated: bool,
     omitted_bytes: usize,
     drain_timed_out: bool,
-    raw: Option<crate::tools::command_output_artifact::capture::SharedLegacyRawCapture>,
-    raw_gap: Option<Arc<AtomicBool>>,
 }
 
 impl OutputCapture {
@@ -66,25 +62,6 @@ impl OutputCapture {
             truncated: false,
             omitted_bytes: 0,
             drain_timed_out: false,
-            raw: None,
-            raw_gap: None,
-        }
-    }
-
-    fn aggregate(max_bytes: Option<usize>) -> Self {
-        let mut capture = Self::new(max_bytes);
-        capture.raw = crate::tools::command_output_artifact::capture::current_legacy_capture();
-        capture.raw_gap = capture.raw.as_ref().map(|raw| {
-            raw.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .output_gap_flag()
-        });
-        capture
-    }
-
-    fn mark_raw_gap(&self) {
-        if let Some(gap) = &self.raw_gap {
-            gap.store(true, Ordering::Release);
         }
     }
 
@@ -115,7 +92,6 @@ impl OutputCapture {
     }
 
     fn mark_drain_timeout(&mut self) {
-        self.mark_raw_gap();
         self.truncated = true;
         if !self.drain_timed_out {
             self.drain_timed_out = true;
@@ -160,51 +136,13 @@ impl OutputCapture {
 
 type SharedOutputCapture = Arc<Mutex<OutputCapture>>;
 
-struct RawCaptureChunk {
-    bytes: Vec<u8>,
-    retained: SharedOutputCapture,
-    returned: tokio::sync::oneshot::Sender<Vec<u8>>,
-}
-
-fn raw_capture_worker(
-    aggregate: &SharedOutputCapture,
-) -> Option<tokio::sync::mpsc::Sender<RawCaptureChunk>> {
-    let raw = aggregate.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-        .raw.clone()?;
-    let aggregate = Arc::clone(aggregate);
-    let (sender, mut receiver) = tokio::sync::mpsc::channel::<RawCaptureChunk>(2);
-    tokio::task::spawn_blocking(move || {
-        while let Some(chunk) = receiver.blocking_recv() {
-            let mut raw = raw.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if aggregate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain_timed_out {
-                raw.mark_output_gap();
-                continue;
-            }
-            raw.write_chunk(&chunk.bytes);
-            let mut display = aggregate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !display.drain_timed_out {
-                display.append(&chunk.bytes);
-            }
-            drop(display);
-            let mut display = chunk.retained.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !display.drain_timed_out {
-                display.append(&chunk.bytes);
-            }
-            // Each pipe waits for its reusable buffer. The bounded receiver
-            // orders both streams identically for raw and aggregate output.
-            let _ = chunk.returned.send(chunk.bytes);
-        }
-    });
-    Some(sender)
-}
-
 /// Consumes the output of a child process according to the configured capture
 /// policy.
 pub(super) async fn consume_output(
     mut child: Child,
     expiration: ExecExpiration,
     capture_policy: ExecCapturePolicy,
-    stdout_stream: Option<StdoutStream>,
+    stdout_stream: StdoutStream,
     managed_root: ManagedRootProcess,
 ) -> Result<RawExecToolCallOutput> {
     // Both stdout and stderr were configured with `Stdio::piped()`
@@ -226,8 +164,7 @@ pub(super) async fn consume_output(
     let output_delta_limiter = Arc::new(OutputDeltaLimiter::default());
     let stdout_capture = Arc::new(Mutex::new(OutputCapture::new(retained_bytes_cap)));
     let stderr_capture = Arc::new(Mutex::new(OutputCapture::new(retained_bytes_cap)));
-    let aggregate_capture = Arc::new(Mutex::new(OutputCapture::aggregate(retained_bytes_cap)));
-    let raw_capture = raw_capture_worker(&aggregate_capture);
+    let aggregate_capture = Arc::new(Mutex::new(OutputCapture::new(retained_bytes_cap)));
     let stdout_handle = tokio::spawn(read_output_into_capture(
         BufReader::new(stdout_reader),
         stdout_stream.clone(),
@@ -235,7 +172,6 @@ pub(super) async fn consume_output(
         Arc::clone(&stdout_capture),
         Arc::clone(&aggregate_capture),
         output_delta_limiter.clone(),
-        raw_capture.clone(),
     ));
     let stderr_handle = tokio::spawn(read_output_into_capture(
         BufReader::new(stderr_reader),
@@ -244,7 +180,6 @@ pub(super) async fn consume_output(
         Arc::clone(&stderr_capture),
         Arc::clone(&aggregate_capture),
         output_delta_limiter,
-        raw_capture,
     ));
 
     let stdout_handle = tokio_util::task::AbortOnDropHandle::new(stdout_handle);
@@ -355,7 +290,6 @@ async fn await_captured_output_until_deadline(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         retained.truncated = true;
-                        retained.mark_raw_gap();
                         retained.append(notice.as_bytes());
                     }
                 }
@@ -393,17 +327,15 @@ async fn await_captured_output_until_deadline(
 
 async fn read_output_into_capture<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
-    stream: Option<StdoutStream>,
+    stream: StdoutStream,
     is_stderr: bool,
     capture: SharedOutputCapture,
     aggregate_capture: SharedOutputCapture,
     output_delta_limiter: Arc<OutputDeltaLimiter>,
-    raw_capture: Option<tokio::sync::mpsc::Sender<RawCaptureChunk>>,
 ) -> io::Result<()> {
     let mut tmp = [0u8; READ_CHUNK_SIZE];
     let mut live_output_enabled = true;
     let mut pending_delta = Vec::with_capacity(READ_CHUNK_SIZE);
-    let mut raw_buffer = Vec::new();
 
     loop {
         let n = reader.read(&mut tmp).await?;
@@ -411,64 +343,40 @@ async fn read_output_into_capture<R: AsyncRead + Unpin + Send + 'static>(
             break;
         }
 
-        if let Some(raw) = &raw_capture {
-            raw_buffer.clear();
-            raw_buffer.extend_from_slice(&tmp[..n]);
-            let (returned, receive) = tokio::sync::oneshot::channel();
-            raw.send(RawCaptureChunk {
-                bytes: raw_buffer,
-                retained: Arc::clone(&capture),
-                returned,
-            }).await.map_err(|_| io::Error::other("raw capture worker stopped"))?;
-            raw_buffer = receive.await.map_err(|_| io::Error::other("raw capture worker stopped"))?;
-        } else {
-            aggregate_capture
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .append(&tmp[..n]);
-            capture
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .append(&tmp[..n]);
-        }
+        aggregate_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .append(&tmp[..n]);
+        capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .append(&tmp[..n]);
 
-        if let Some(stream) = &stream
-            && live_output_enabled
-        {
+        if live_output_enabled {
             pending_delta.extend_from_slice(&tmp[..n]);
             while let Some(chunk) =
                 take_utf8_safe_output_chunk(&mut pending_delta, /*flush_incomplete*/ false)
             {
                 live_output_enabled =
-                    try_send_limited_output_delta(stream, is_stderr, chunk, &output_delta_limiter)
+                    try_send_limited_output_delta(&stream, is_stderr, chunk, &output_delta_limiter)
                         == OutputDeltaSendOutcome::Continue;
                 if !live_output_enabled {
-                    if let Some(recovery) = &stream.delivery_recovery {
-                        recovery.record_unretained(is_stderr, pending_delta.len());
-                    }
                     pending_delta.clear();
                     break;
                 }
             }
-        } else if let Some(recovery) = stream.as_ref().and_then(|stream| stream.delivery_recovery.as_ref()) {
-            recovery.record_unretained(is_stderr, n);
         }
 
         // Continue reading to EOF to avoid back-pressure
     }
 
-    if let Some(stream) = &stream
-        && live_output_enabled
-    {
+    if live_output_enabled {
         while let Some(chunk) =
             take_utf8_safe_output_chunk(&mut pending_delta, /*flush_incomplete*/ true)
         {
-            if try_send_limited_output_delta(stream, is_stderr, chunk, &output_delta_limiter)
+            if try_send_limited_output_delta(&stream, is_stderr, chunk, &output_delta_limiter)
                 == OutputDeltaSendOutcome::Stop
             {
-                if let Some(recovery) = &stream.delivery_recovery {
-                    recovery.record_unretained(is_stderr, pending_delta.len());
-                }
                 break;
             }
         }
@@ -513,7 +421,7 @@ fn complete_utf8_prefix_len(bytes: &[u8]) -> usize {
     bytes.len()
 }
 
-pub(super) fn output_delta_event(stream: &StdoutStream, is_stderr: bool, chunk: Vec<u8>) -> Event {
+fn output_delta_event(stream: &StdoutStream, is_stderr: bool, chunk: Vec<u8>) -> Event {
     let msg = EventMsg::ExecCommandOutputDelta(ExecCommandOutputDeltaEvent {
         call_id: stream.call_id.clone(),
         stream: if is_stderr {
@@ -535,14 +443,6 @@ fn try_send_limited_output_delta(
     chunk: Vec<u8>,
     limiter: &OutputDeltaLimiter,
 ) -> OutputDeltaSendOutcome {
-    if let Some(recovery) = &stream.delivery_recovery {
-        let admit = matches!(limiter.claim(chunk.len()), OutputDeltaDecision::Emit);
-        return if recovery.publish(stream, is_stderr, chunk, admit) {
-            OutputDeltaSendOutcome::Continue
-        } else {
-            OutputDeltaSendOutcome::Stop
-        };
-    }
     let (chunk, outcome) = match limiter.claim(chunk.len()) {
         OutputDeltaDecision::Emit => (chunk, OutputDeltaSendOutcome::Continue),
         OutputDeltaDecision::EmitCapNotice => (

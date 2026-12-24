@@ -62,6 +62,9 @@ impl ParseError {
 pub struct FileRevisionGuard {
     pub path: PathBuf,
     pub expected_sha256: Option<SourceHashRef>,
+    /// Ledger inversions must publish to this regular endpoint without following links.
+    pub endpoint: Option<PathUri>,
+    pub object: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Clone)]

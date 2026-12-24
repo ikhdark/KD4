@@ -49,11 +49,6 @@ impl RetryAfter {
             .or_else(|| Self::from_header_at(headers.get(RETRY_AFTER)?.to_str().ok()?, received_at))
     }
 
-    /// Reads a `Retry-After` value, including values carried inside a streamed error.
-    pub fn from_header(value: &str) -> Option<Self> {
-        Self::from_header_at(value, Instant::now())
-    }
-
     fn from_header_at(value: &str, received_at: Instant) -> Option<Self> {
         if let Some(delay) = parse_decimal_delay(value, 1_000_000_000) {
             return Some(Self::from_delay_at(delay, received_at));

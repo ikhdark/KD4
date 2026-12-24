@@ -18,21 +18,41 @@ const MAX_BYTES: usize = 8 * 1024 * 1024;
 const OUTSIDE_MOVE: &str = "move destination is outside the checkout";
 const MAX_TRANSITIONS: usize = 128;
 
-/// Only a single verified in-place JavaScript edit can use the larger
-/// reconciliation budget. Moves, creates, deletes, and batches retain the
-/// ordinary budgets; all dependency and endpoint checks still run.
-pub(super) fn large_js_in_place(root: &Path, action: &ApplyPatchAction) -> bool {
-    let mut changes = action.changes().iter();
-    let Some((path, ApplyPatchFileChange::Update { move_path: None, .. })) = changes.next()
-    else {
-        return false;
-    };
-    changes.next().is_none()
-        && relative_path(root, path).is_some_and(|path| super::inventory::is_js_source(&path))
+/// Keep the large-image allowance local to in-place JS. A workspace
+/// manifest may accompany its JS sources in the same bounded transaction;
+/// it never inherits their per-image allowance.
+fn large_js_sources(root: &Path, action: &ApplyPatchAction) -> Option<BTreeSet<String>> {
+    let mut manifest = None;
+    let mut sources = BTreeSet::new();
+    for (endpoint, change) in action.changes() {
+        if !matches!(change, ApplyPatchFileChange::Update { move_path: None, .. }) {
+            return None;
+        }
+        let path = relative_path(root, endpoint)?;
+        if super::inventory::is_js_source(&path) {
+            sources.insert(path);
+        } else if Path::new(&path).file_name()?.eq_ignore_ascii_case("patch-workspace.json")
+            && manifest.is_none()
+        {
+            manifest = Some(path);
+        } else {
+            return None;
+        }
+    }
+    if action.changes().len() > 1 {
+        let workspace = manifest?;
+        let directory = Path::new(&workspace).parent()?;
+        if !sources.iter().all(|path| Path::new(path).starts_with(directory)) {
+            return None;
+        }
+    }
+    (!sources.is_empty()).then_some(sources)
 }
 
 pub(super) struct Impact {
     pub transitions: Vec<Transition>,
+    pub scope: super::inventory::SourceScope,
+    pub gap: Option<super::CoverageGap>,
     pub projected: BTreeMap<String, Option<String>>,
     pub diagnostics: Vec<String>,
     pub rust_consumers: BTreeSet<String>,
@@ -63,6 +83,8 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
         }
     }
     let mut impact = Impact {
+        scope: super::inventory::SourceScope::default(),
+        gap: None,
         transitions: Vec::new(),
         projected: BTreeMap::new(),
         diagnostics: Vec::new(),
@@ -70,7 +92,18 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
     };
     let mut added = BTreeMap::<&str, Vec<String>>::new();
     let mut deleted = BTreeMap::<&str, Vec<String>>::new();
-    let max_bytes = if managed && large_js_in_place(root, action) {
+    if managed {
+        impact.scope.large_js = large_js_sources(root, action).unwrap_or_default();
+    }
+    let generated = super::inventory::GENERATED_RESULTS;
+    let requested = |path: &str| case.strip_prefix(path, generated).is_some();
+    impact.scope.prune_results = !endpoints.iter().any(|path| requested(path))
+        && !relative_path(root, &action.cwd).is_some_and(|path| requested(&path))
+        && !action.revision_guards().iter().any(|guard| {
+            guard.path.to_str().and_then(|path| action.cwd.join(path).ok())
+                .and_then(|path| relative_path(root, &path)).is_some_and(|path| requested(&path))
+        });
+    let max_bytes = if !impact.scope.large_js.is_empty() {
         2 * super::inventory::LARGE_JS_IMAGE_LIMIT
     } else {
         MAX_BYTES
@@ -215,6 +248,8 @@ pub(super) fn no_net_declaration_change(
         return false;
     }
     let mut impact = Impact {
+        scope: super::inventory::SourceScope::default(),
+        gap: None,
         transitions: Vec::new(),
         projected: BTreeMap::new(),
         diagnostics: Vec::new(),
@@ -260,9 +295,12 @@ fn declaration_changes(
                     ));
                 }
             }
-            Err(reason) => impact.diagnostics.push(format!(
-                "{path}: Rust interface coverage unavailable: {reason}; affected consumers are not validated",
-            )),
+            Err(reason) => {
+                impact.gap.get_or_insert_with(|| super::CoverageGap::new(reason));
+                impact.diagnostics.push(format!(
+                    "{path}: Rust interface coverage unavailable: {reason}; affected consumers are not validated",
+                ));
+            }
         }
     }
     // Lexical locators are evidence for a diagnostic, not proof of binding or

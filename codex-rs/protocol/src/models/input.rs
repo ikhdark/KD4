@@ -456,17 +456,20 @@ impl LocalPathDemand {
     }
 }
 
+fn local_path_budget(count: usize) -> usize {
+    if count == 1 {
+        LOCAL_PATH_CONTEXT_TOKEN_BUDGET + LOCAL_PATH_CONTEXT_RETRY_AVOIDANCE_TOKEN_MARGIN
+    } else {
+        LOCAL_PATH_CONTEXT_TOKEN_BUDGET
+    }
+}
+
 fn local_path_budgets(demands: &[LocalPathDemand]) -> Vec<Option<usize>> {
     let budget = LOCAL_PATH_CONTEXT_TOKEN_BUDGET;
-    if let [demand] = demands
-        && demand.full_tokens <= budget + LOCAL_PATH_CONTEXT_RETRY_AVOIDANCE_TOKEN_MARGIN
-    {
-        return vec![Some(demand.full_tokens)];
-    }
     let sum = |cost: fn(&LocalPathDemand) -> usize| {
         demands.iter().map(cost).fold(0usize, usize::saturating_add)
     };
-    if sum(|demand| demand.full_tokens) <= budget {
+    if sum(|demand| demand.full_tokens) <= local_path_budget(demands.len()) {
         return demands.iter().map(|demand| Some(demand.full_tokens)).collect();
     }
 
@@ -516,12 +519,14 @@ pub fn attachment_locator_estimate(bytes: usize) -> String {
 
 pub fn attachment_locators_fit<'a>(items: impl Iterator<Item = (&'a Path, usize)>) -> bool {
     let mut cost = 0usize;
+    let mut count = 0;
     for (path, bytes) in items {
+        count += 1;
         let content = if bytes == 0 { String::new() } else {
             attachment_locator_estimate(bytes)
         };
         cost = cost.saturating_add(LocalPathDemand::new(path, &content).full_tokens);
-        if cost > LOCAL_PATH_CONTEXT_TOKEN_BUDGET {
+        if cost > local_path_budget(count) {
             return false;
         }
     }
@@ -530,16 +535,28 @@ pub fn attachment_locators_fit<'a>(items: impl Iterator<Item = (&'a Path, usize)
 
 /// Do not admit a preview if the shared context allocator would elide its locator.
 pub fn local_path_context_fits(items: &[UserInput]) -> bool {
-    let mut cost = 0usize;
-    for item in items {
-        if let UserInput::LocalPath { path, content } = item {
-            cost = cost.saturating_add(LocalPathDemand::new(path, content).full_tokens);
-        }
-    }
-    cost <= LOCAL_PATH_CONTEXT_TOKEN_BUDGET
+    ResponseInputItem::local_path_content_fits(items.iter().filter_map(|item| match item {
+        UserInput::LocalPath { path, content } => Some((path.as_path(), content.as_str())),
+        _ => None,
+    }))
 }
 
 impl ResponseInputItem {
+    /// Use the same escaped content, path envelopes and single-path margin
+    /// as model projection, without copying the source at transport admission.
+    pub fn local_path_content_fits<'a>(items: impl Iterator<Item = (&'a Path, &'a str)>) -> bool {
+        let mut cost = 0usize;
+        let mut count = 0;
+        for (path, content) in items {
+            count += 1;
+            cost = cost.saturating_add(LocalPathDemand::new(path, content).full_tokens);
+            if cost > local_path_budget(count) {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn from_user_input(
         items: Vec<UserInput>,
         local_image_preparation: LocalImagePreparation,

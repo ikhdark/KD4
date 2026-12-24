@@ -60,6 +60,7 @@ pub(super) struct OutgoingFrame {
 pub(super) struct HostPeer {
     pub(super) causal_inputs: bool,
     pub(super) nested_parent_join: bool,
+    pub(super) nested_parent_gap: bool,
     pub(super) output_attribution: bool,
     outgoing_tx: mpsc::Sender<OutgoingFrame>,
     outgoing_bytes: Arc<Semaphore>,
@@ -150,11 +151,13 @@ impl HostPeer {
         outgoing_tx: mpsc::Sender<OutgoingFrame>,
         causal_inputs: bool,
         nested_parent_join: bool,
+        nested_parent_gap: bool,
         output_attribution: bool,
     ) -> Self {
         Self {
             causal_inputs,
             nested_parent_join,
+            nested_parent_gap,
             output_attribution,
             outgoing_tx,
             outgoing_bytes: Arc::new(Semaphore::new(OUTGOING_DATA_BYTES)),

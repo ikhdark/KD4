@@ -37,10 +37,6 @@ use crate::types::WindowsSandboxModeToml;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RequirementSource {
     Unknown,
-    MdmManagedPreferences {
-        domain: String,
-        key: String,
-    },
     /// Multiple requirements layers contributed to the final value. Sources are
     /// stored highest-priority first, matching the order surfaced in errors.
     Composite {
@@ -66,7 +62,6 @@ pub enum RequirementSource {
     LegacyManagedConfigTomlFromFile {
         file: AbsolutePathBuf,
     },
-    LegacyManagedConfigTomlFromMdm,
 }
 
 impl RequirementSource {
@@ -110,9 +105,6 @@ impl fmt::Display for RequirementSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RequirementSource::Unknown => write!(f, "<unspecified>"),
-            RequirementSource::MdmManagedPreferences { domain, key } => {
-                write!(f, "MDM {domain}:{key}")
-            }
             RequirementSource::Composite { sources } => {
                 write!(f, "requirements layers: ")?;
                 for (index, source) in sources.iter().enumerate() {
@@ -137,9 +129,6 @@ impl fmt::Display for RequirementSource {
             }
             RequirementSource::LegacyManagedConfigTomlFromFile { file } => {
                 write!(f, "{}", file.as_path().display())
-            }
-            RequirementSource::LegacyManagedConfigTomlFromMdm => {
-                write!(f, "MDM managed_config.toml (legacy)")
             }
         }
     }
@@ -276,43 +265,7 @@ impl AppsRequirementsToml {
     }
 }
 
-/// Merge app requirements from a lower-precedence source into an existing higher-precedence set.
-/// This lets managed sources (for example Cloud/MDM) enforce setting disablement across layers,
-/// while exact tool approval settings keep the higher-precedence value when present.
-/// Returns whether the lower-precedence source contributed a policy rule.
-pub(crate) fn merge_app_requirements_descending(
-    base: &mut AppsRequirementsToml,
-    incoming: AppsRequirementsToml,
-) -> bool {
-    let mut changed = false;
-    for (app_id, incoming_requirement) in incoming.apps {
-        let base_requirement = base.apps.entry(app_id).or_default();
-        let higher_precedence = base_requirement.enabled;
-        let lower_precedence = incoming_requirement.enabled;
-        let enabled = if higher_precedence == Some(false) || lower_precedence == Some(false) {
-            Some(false)
-        } else {
-            higher_precedence.or(lower_precedence)
-        };
-        changed |= enabled != higher_precedence;
-        base_requirement.enabled = enabled;
-
-        let Some(incoming_tools) = incoming_requirement.tools else {
-            continue;
-        };
-        let base_tools = base_requirement.tools.get_or_insert_with(Default::default);
-        for (tool_name, incoming_tool) in incoming_tools.tools {
-            let base_tool = base_tools.tools.entry(tool_name).or_default();
-            if base_tool.approval_mode.is_none() && incoming_tool.approval_mode.is_some() {
-                base_tool.approval_mode = incoming_tool.approval_mode;
-                changed = true;
-            }
-        }
-    }
-    changed
-}
-
-/// Base config deserialized from system `requirements.toml` or MDM.
+/// Base config deserialized from system `requirements.toml`.
 #[derive(Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigRequirementsToml {
@@ -470,88 +423,6 @@ impl ConfigRequirementsWithSources {
                 .models
                 .as_deref()
                 .is_none_or(ModelsRequirementsToml::is_empty)
-    }
-
-    pub fn merge_unset_fields(&mut self, source: RequirementSource, other: ConfigRequirementsToml) {
-        // For every field in `other` that is `Some`, if the corresponding field
-        // in `self` is `None`, copy the value from `other` into `self`.
-        macro_rules! fill_missing_take {
-            ($base:expr, $other:expr, $source:expr, { $($field:ident),+ $(,)? }) => {
-                $(
-                    if $base.$field.is_none()
-                        && let Some(value) = $other.$field.take()
-                    {
-                        $base.$field = Some(Sourced::new(value, $source.clone()));
-                    }
-                )+
-            };
-        }
-
-        // Destructure without `..` so adding fields to `ConfigRequirementsToml`
-        // forces this merge logic to be updated.
-        let ConfigRequirementsToml {
-            allowed_approval_policies: _,
-            allowed_sandbox_modes: _,
-            allowed_permission_profiles: _,
-            default_permissions: _,
-            remote_sandbox_config: _,
-            allow_managed_hooks_only: _,
-            allow_appshots: _,
-            allow_remote_control: _,
-            allow_chatgpt_login: _,
-            computer_use: _,
-            windows: _,
-            feature_requirements: _,
-            hooks: _,
-            mcp_servers: _,
-            plugins: _,
-            marketplaces: _,
-            apps: _,
-            rules: _,
-            enforce_residency: _,
-            network: _,
-            permissions: _,
-            models: _,
-        } = &other;
-
-        let mut other = other;
-        fill_missing_take!(
-            self,
-            other,
-            source,
-            {
-                allowed_approval_policies,
-                allowed_sandbox_modes,
-                allowed_permission_profiles,
-                default_permissions,
-                allow_managed_hooks_only,
-                allow_appshots,
-                allow_remote_control,
-                allow_chatgpt_login,
-                computer_use,
-                windows,
-                feature_requirements,
-                hooks,
-                mcp_servers,
-                plugins,
-                marketplaces,
-                rules,
-                enforce_residency,
-                network,
-                permissions,
-                models,
-            }
-        );
-
-        if let Some(incoming_apps) = other.apps.take() {
-            if let Some(existing_apps) = self.apps.as_mut() {
-                if merge_app_requirements_descending(&mut existing_apps.value, incoming_apps) {
-                    existing_apps.source.merge_lower_priority(source);
-                }
-            } else {
-                self.apps = Some(Sourced::new(incoming_apps, source));
-            }
-        }
     }
 
     pub fn into_toml(self) -> ConfigRequirementsToml {

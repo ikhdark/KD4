@@ -8,12 +8,10 @@ mod reducer;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-pub use accepted_lines::fingerprint_hash;
 pub use client::AnalyticsEventsClient;
 pub use events::AppServerRpcTransport;
 pub use facts::AcceptedLineFingerprint;
 pub use facts::AnalyticsJsonRpcError;
-pub use facts::AppInvocation;
 pub use facts::CodexCompactionEvent;
 pub use facts::CodexErrKind;
 
@@ -28,7 +26,6 @@ pub use facts::CompactionTrigger;
 
 pub use facts::HookRunFact;
 pub use facts::InputError;
-pub use facts::InvocationType;
 pub use facts::PluginInstallRequestSource;
 pub use facts::PluginInstallRequested;
 pub use facts::PluginInstallRequestedPlugin;

@@ -91,14 +91,6 @@ impl ApiError {
         }
     }
 
-    /// True when this is a provider-silence timeout rather than a broken stream.
-    ///
-    /// A post-dispatch stall consumes the bounded generation retry budget; it
-    /// is not proof that no provider work occurred.
-    pub fn is_stream_idle_timeout(&self) -> bool {
-        matches!(self, Self::Stream(message) if is_stream_idle_timeout_message(message))
-    }
-
     /// Builds the stream error for a mid-response close that invites a retry.
     ///
     /// `message` keeps the human-readable close code and reason; the marker is
@@ -110,9 +102,7 @@ impl ApiError {
 }
 
 /// True when a stream-error message reports provider silence.
-///
-/// Separate from [`ApiError::is_stream_idle_timeout`] so a caller that has
-/// already destructured the variant can classify without rebuilding the error.
+/// Post-dispatch stalls count against the generation retry budget.
 pub fn is_stream_idle_timeout_message(message: &str) -> bool {
     // Match the producer's complete envelope, never quoted provider text such
     // as a policy-close reason that happens to mention a timeout.

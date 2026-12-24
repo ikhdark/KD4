@@ -115,6 +115,7 @@ impl ToolRegistry {
             &tool.semantic_tool_name().name,
             false,
         ).await?;
+        let spawn_hook = payload.tool_name == crate::tools::hook_names::HookToolName::spawn_agent();
         let tool_cwd = tool.pre_tool_use_cwd(&invocation);
         let started = Instant::now();
         let hook_invocation = invocation.clone();
@@ -160,6 +161,13 @@ impl ToolRegistry {
             PreToolUseHookResult::Continue {
                 updated_input: Some(updated),
             } => {
+                // Check the actual hook, not a possibly reloaded hook configuration.
+                if spawn_hook && updated.get("assignments").is_some() {
+                    return Err(FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::new(
+                        codex_protocol::tool_failure::ToolFailureCode::UncertainEffects,
+                        "A single-spawn hook cannot rewrite its input into a batch. No worker was launched.",
+                    )));
+                }
                 let notice = format!(
                     "PreToolUse hook changed the input for tool `{}` (call `{}`). The tool will receive this input: {}",
                     invocation.tool_name,

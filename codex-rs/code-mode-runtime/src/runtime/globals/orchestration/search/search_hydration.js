@@ -1,3 +1,23 @@
+const {EnclosureStatus, StructuralExtensions} = statuses;
+
+function supportsEnclosure(path) {
+  const dot = path.lastIndexOf(".");
+  return dot >= 0 && StructuralExtensions.includes(path.slice(dot + 1).toLowerCase());
+}
+
+// Native results may coalesce neighboring byte selectors. Both consumers
+// require the exact binding and complete delivery, not a nearby candidate.
+function deliveredEnclosure(source, binding, line) {
+  const span = binding?.resolved_selectors?.[0];
+  if (span?.kind !== "bytes" || binding.resolved_selectors.length !== 1 ||
+      binding.parse_complete !== true || binding.syntax_error ||
+      !(binding.start_line <= line && line <= binding.end_line)) return;
+  const item = source.results?.find(part => selectorComplete(part) &&
+    typeof part.text === "string" && part.canonical_range?.start <= span.start &&
+    part.canonical_range.end >= span.end);
+  if (item) return {span, item};
+}
+
 function createSearchHydrator({hydrationHits, enclosing, context_lines, read, encoder}) {
   const hydrateFile = async (entry, canRead) => {
     const hits = hydrationHits.get(entry) ?? [];
@@ -9,8 +29,7 @@ function createSearchHydrator({hydrationHits, enclosing, context_lines, read, en
       reasons.push("file_limit");
       truncated = true;
     } else {
-      // Match the native structural parser's source extensions (code_sections.rs).
-      const structural = enclosing && /\.(rs|py|js|mjs|cjs|jsx|ts|mts|cts|tsx|ps1|psm1)$/i.test(entry.path);
+      const structural = enclosing && supportsEnclosure(entry.path);
       if (enclosing && !structural) reasons.push("enclosing_unsupported");
       if (entry.count > hits.length) {
         reasons.push("match_limit");
@@ -41,60 +60,96 @@ function createSearchHydrator({hydrationHits, enclosing, context_lines, read, en
               selectorOmitted(row.status)))) {
           // The incomplete union cannot establish the requested coverage.
           // Retain it on drift or a failed split; don't combine snapshots.
-          const split = await read({ path: entry.path, selectors });
-          if (source.source_sha256 && source.source_sha256 === split.source_sha256 &&
-              source.canonical_sha256 === split.canonical_sha256 &&
-              source.canonical_uri && source.canonical_uri === split.canonical_uri &&
-              source.environment_id && source.environment_id === split.environment_id)
-            source = entry.source = split;
-          else reasons.push("source_changed");
+          const revision = liveFileRevision(source);
+          if ((!revision && !source.source_sha256) || !source.canonical_uri || !source.environment_id) {
+            reasons.push("source_unavailable");
+          } else {
+            const split = await read({ path: entry.path, selectors,
+              ...(revision && { if_file_revision: revision }) });
+            if (!split.canonical_uri || !split.environment_id ||
+                (revision ? !liveFileRevision(split) : !split.source_sha256)) {
+              reasons.push("source_unavailable");
+            } else if (source.canonical_uri !== split.canonical_uri ||
+                source.environment_id !== split.environment_id ||
+                (revision ? revision !== split.file_revision || source.file_bytes !== split.file_bytes :
+                  source.source_sha256 !== split.source_sha256 || source.canonical_sha256 !== split.canonical_sha256)) {
+              reasons.push("source_changed");
+            } else {
+              source = entry.source = split;
+            }
+          }
+        }
+        // Offsets alone do not establish line identity: an equal-size edit
+        // before a hit can move the same bytes onto another line.
+        const verified = new Set();
+        const byLine = new Map(hits.map(hit => [hit.line, hit]));
+        for (const row of source.results ?? []) {
+          if (!selectorComplete(row) || row.selector?.kind !== "lines" ||
+              typeof row.text !== "string" || !row.canonical_range) continue;
+          const {start, end} = row.canonical_range;
+          const bytes = encoder.encode(row.text);
+          if (bytes.length !== end - start) continue;
+          let at = 0;
+          let line = row.selector.start;
+          while (at < bytes.length) {
+            const lf = bytes.indexOf(10, at);
+            const next = lf < 0 ? bytes.length : lf + 1;
+            const hit = byLine.get(line);
+            if (hit) {
+              const expected = encoder.encode(hit.text);
+              if (start + at === hit.start && next - at === expected.length &&
+                  expected.every((byte, i) => byte === bytes[at + i])) {
+                verified.add(line);
+              } else if (!reasons.includes("source_changed")) reasons.push("source_changed");
+            }
+            at = next;
+            ++line;
+          }
         }
         // An explicit enclosing selector is strict, but search hydration
         // can use the requested line context where a complete index has
         // no item. Keep the native receipt (including its errors) intact.
         let selectionComplete = source.complete === true;
+        const contextOnly = [];
         if (structural) {
           const spans = new Map();
-          const contextOnly = [];
           const bound = new Set();
           for (const binding of source.selector_bindings ?? []) {
             const hit = selectors[binding.selector_index];
-            const range = binding.resolved_selectors?.[0];
-            if (hit?.kind !== "enclosing" || range?.kind !== "bytes" ||
-                !source.results?.some(row => selectorComplete(row) &&
-                  typeof row.text === "string" && row.canonical_range?.start <= range.start &&
-                  row.canonical_range.end >= range.end)) continue;
-            if (binding.parse_complete !== true || binding.syntax_error === true) {
+            if (hit?.kind !== "enclosing") continue;
+            if (!verified.has(hit.line)) continue;
+            const delivered = deliveredEnclosure(source, binding, hit.line);
+            if (!delivered) {
               if (!reasons.includes("enclosing_incomplete")) reasons.push("enclosing_incomplete");
               continue;
             }
+            const {span: range} = delivered;
             bound.add(hit.line);
             const key = range.start + ":" + range.end;
             if (!spans.has(key)) spans.set(key, { start: range.start, end: range.end, lines: [] });
             spans.get(key).lines.push(hit.line);
           }
           entry.enclosures = [...spans.values()];
-          // Match only the complete-index miss emitted by structure.rs;
-          // ambiguity, parser recovery, timeouts and omissions stay failures.
+          // Explicit selection stays strict. Only a native complete miss
+          // with delivered line context may satisfy search hydration.
           const errors = source.selector_errors ?? [];
+          const covered = request => request?.kind === "lines" && source.results?.some(row =>
+            selectorComplete(row) && typeof row.text === "string" && row.selector?.kind === "lines" &&
+            row.selector.start <= request.start && row.selector.end >= Math.min(request.end, source.total_lines));
           for (const error of errors) {
             const hit = selectors[error.selector_index];
-            if (hit?.kind !== "enclosing" || error.parse_complete !== true ||
-                error.selector?.line !== hit.line || error.selector.kind !== "enclosing") continue;
-            const miss = `no enclosing code item at line ${hit.line}`;
-            if (error.message === miss ||
-                error.message === miss + " Candidates are nearby code items, not verified enclosures.")
+            if (hit?.kind === "enclosing" && error.enclosure_status === EnclosureStatus.NotFound &&
+                error.parse_complete === true && !error.selector_excerpt &&
+                error.selector?.kind === "enclosing" && error.selector.line === hit.line &&
+                hit.line <= source.total_lines && covered(selectors[error.selector_index - 1]))
               contextOnly.push(hit.line);
           }
-          if (contextOnly.length) {
-            entry.context_only_lines = contextOnly;
+          if (errors.length) {
             selectionComplete = errors.length === contextOnly.length &&
               !source.selector_errors_omitted && !source.selector_bindings_omitted &&
               !source.continuation && source.results?.every(row =>
-                row.complete === true && row.status === SelectorStatus.Ok && typeof row.text === "string") &&
-              selectors.every(request => request.kind === "enclosing" ||
-                source.results.some(({ selector }) => selector.kind === "lines" &&
-                  selector.start <= request.start && selector.end >= Math.min(request.end, source.total_lines)));
+                selectorComplete(row) && typeof row.text === "string" && !row.continuation) &&
+              selectors.every(request => request.kind === "enclosing" || covered(request));
           }
           if (hits.some(hit => !bound.has(hit.line) && !contextOnly.includes(hit.line))) {
             selectionComplete = false;
@@ -104,25 +159,10 @@ function createSearchHydrator({hydrationHits, enclosing, context_lines, read, en
         truncated ||= source.continuation != null || source.results?.some(row =>
           selectorOmitted(row.status) ||
           row.continuation != null) === true;
-        // rg and read_file observe mutable files at different instants.
-        // Bind only exact hit bytes at their original UTF-8 offsets to
-        // this hash; never stamp the rg previews with an unverified hash.
-        const ranges = (source.results ?? []).filter(row =>
-          row.status === SelectorStatus.Ok && typeof row.text === "string" && row.canonical_range
-        ).map(row => ({ ...row.canonical_range, bytes: encoder.encode(row.text) }));
-        let verified = 0;
-        for (const hit of hits) {
-          if (!Number.isSafeInteger(hit.start) || hit.start < 0) continue;
-          const expected = encoder.encode(hit.text);
-          const range = ranges.find(range => range.start <= hit.start &&
-            range.end >= hit.start + expected.length);
-          if (!range) continue;
-          const offset = hit.start - range.start;
-          if (expected.every((byte, i) => byte === range.bytes[offset + i])) ++verified;
-          else if (!reasons.includes("source_changed")) reasons.push("source_changed");
-        }
-        entry.matches_verified = verified;
-        if (verified !== hits.length && !reasons.includes("source_changed"))
+        entry.matches_verified = verified.size;
+        const misses = contextOnly.filter(line => verified.has(line));
+        if (misses.length) entry.context_only_lines = misses;
+        if (verified.size !== hits.length && !reasons.includes("source_changed"))
           reasons.push("match_unavailable");
       } catch (cause) {
         reasons.push("read_error");

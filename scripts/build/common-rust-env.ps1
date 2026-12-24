@@ -144,16 +144,6 @@ function Test-CodexRustSccacheCacheSize {
     return $actualBytes -eq $expectedBytes
 }
 
-function Ensure-CodexRustSccacheServer {
-    param(
-        [string]$RepoRoot
-    )
-
-    # Legacy publisher entrypoint: direct compilation must not contact or
-    # auto-start the shared cache, even to query statistics.
-    Set-CodexRustDirectCompilerEnvironment
-}
-
 function Get-CodexRustCargoPath {
     # Use the installed dispatcher, not cargo-real.exe: the dispatcher applies
     # Rustup's toolchain selection even when the caller has an older PATH.

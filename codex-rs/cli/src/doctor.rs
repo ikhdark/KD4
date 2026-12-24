@@ -258,6 +258,10 @@ pub async fn run_doctor(
     interactive: &RootOptions,
     arg0_paths: &Arg0DispatchPaths,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !command.runtime_only || interactive.cwd.is_none(),
+        "`--cd` is not supported for `codex doctor --runtime-only`"
+    );
     let report = build_report(&command, root_config_overrides, interactive, arg0_paths).await;
 
     if command.json {
@@ -335,6 +339,7 @@ async fn build_report(
             checks,
         };
     }
+    checks.push(run_sync_check("code mode", progress.clone(), runtime::code_mode_check));
     checks.push(run_async_check("search", progress.clone(), search_check()).await);
 
     progress.begin("config");

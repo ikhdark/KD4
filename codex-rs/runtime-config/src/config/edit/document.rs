@@ -1,6 +1,5 @@
 use codex_config::new_implicit_table;
 use codex_config::types::ToolSuggestDisabledTool;
-use codex_protocol::config_types::ServiceTier;
 use std::collections::HashSet;
 use toml_edit::DocumentMut;
 use toml_edit::Item as TomlItem;
@@ -9,8 +8,6 @@ use toml_edit::value;
 
 use super::ConfigEdit;
 use super::toml_values;
-
-const NOTICE_TABLE_KEY: &str = "notice";
 
 pub(super) struct ConfigDocument {
     pub(super) doc: DocumentMut,
@@ -36,48 +33,6 @@ impl ConfigDocument {
             self.disabled_tool_index = None;
         }
         match edit {
-            ConfigEdit::SetModel { model, effort } => Ok({
-                let mut mutated = false;
-                mutated |= self.write_optional_value(
-                    &["model"],
-                    model.as_ref().map(|model_value| value(model_value.clone())),
-                );
-                mutated |= self.write_optional_value(
-                    &["model_reasoning_effort"],
-                    effort.as_ref().map(|effort| value(effort.to_string())),
-                );
-                mutated
-            }),
-            ConfigEdit::SetServiceTier { service_tier } => Ok(self.write_optional_value(
-                &["service_tier"],
-                service_tier.as_ref().map(|service_tier| {
-                    let config_value = match ServiceTier::from_request_value(service_tier) {
-                        Some(ServiceTier::Fast) => "priority",
-                        Some(ServiceTier::Flex) => "flex",
-                        None => service_tier.as_str(),
-                    };
-                    value(config_value)
-                }),
-            )),
-            ConfigEdit::SetModelPersonality { personality } => Ok(self.write_optional_value(
-                &["personality"],
-                personality.map(|personality| value(personality.to_string())),
-            )),
-            ConfigEdit::SetNoticeHideWorldWritableWarning(acknowledged) => Ok(self.write_value(
-                &[NOTICE_TABLE_KEY, "hide_world_writable_warning"],
-                value(*acknowledged),
-            )),
-            ConfigEdit::SetNoticeHideRateLimitModelNudge(acknowledged) => Ok(self.write_value(
-                &[NOTICE_TABLE_KEY, "hide_rate_limit_model_nudge"],
-                value(*acknowledged),
-            )),
-            ConfigEdit::RecordModelMigrationSeen { from, to } => Ok(self.write_value(
-                &[NOTICE_TABLE_KEY, "model_migrations", from.as_str()],
-                value(to.clone()),
-            )),
-            ConfigEdit::ReplaceMcpServers(servers) => {
-                Ok(codex_config::replace_mcp_servers(&mut self.doc, servers)?)
-            }
             ConfigEdit::AddToolSuggestDisabledTool(disabled_tool) => {
                 Ok(self.add_tool_suggest_disabled_tool(disabled_tool))
             }
@@ -94,27 +49,12 @@ impl ConfigDocument {
         }
     }
 
-    fn write_optional_value(&mut self, segments: &[&str], value: Option<TomlItem>) -> bool {
-        match value {
-            Some(item) => self.write_value(segments, item),
-            None => self.clear(segments),
-        }
-    }
-
     fn write_value(&mut self, segments: &[&str], value: TomlItem) -> bool {
         let resolved = segments
             .iter()
             .map(|segment| (*segment).to_string())
             .collect::<Vec<_>>();
         self.insert(&resolved, value)
-    }
-
-    fn clear(&mut self, segments: &[&str]) -> bool {
-        let resolved = segments
-            .iter()
-            .map(|segment| (*segment).to_string())
-            .collect::<Vec<_>>();
-        self.remove(&resolved)
     }
 
     // Index the current batch's normalized IDs without rewriting stored entries.

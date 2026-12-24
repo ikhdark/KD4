@@ -9,11 +9,6 @@ use std::path::Path;
 /// Both paths must be canonical absolute paths in the Windows verbatim path
 /// representation returned by `std::fs::canonicalize`. Callers should check
 /// confinement before calling; this helper checks again using the opened handle.
-pub fn open_confined_file(root: &Path, path: &Path) -> io::Result<File> {
-    open_confined_file_with_metadata(root, path).map(|(file, _)| file)
-}
-
-/// Like [`open_confined_file`], retaining the opened file's validation metadata.
 pub fn open_confined_file_with_metadata(
     root: &Path,
     path: &Path,
@@ -52,13 +47,8 @@ fn outside_root_error() -> io::Error {
 pub fn directory_case_sensitive(path: &Path) -> io::Result<Option<bool>> {
     use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::FILE_CASE_SENSITIVE_INFO;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
     use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
-    use windows_sys::Win32::Storage::FileSystem::FileCaseSensitiveInfo;
-    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
     use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 
     let directory = OpenOptions::new()
@@ -67,6 +57,16 @@ pub fn directory_case_sensitive(path: &Path) -> io::Result<Option<bool>> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .security_qos_flags(SECURITY_IDENTIFICATION)
         .open(path)?;
+    directory_case_sensitive_by_handle(&directory)
+}
+
+pub(crate) fn directory_case_sensitive_by_handle(directory: &File) -> io::Result<Option<bool>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::FILE_CASE_SENSITIVE_INFO;
+    use windows_sys::Win32::Storage::FileSystem::FileCaseSensitiveInfo;
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
+
     if !directory.metadata()?.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotADirectory,
@@ -183,12 +183,6 @@ fn open_no_follow<G>(
     path: &Path,
     guard: impl FnOnce(&File) -> io::Result<G>,
 ) -> io::Result<(File, std::fs::Metadata)> {
-    use std::os::windows::fs::MetadataExt;
-    use windows_sys::Win32::Foundation::GENERIC_READ;
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
-
     let normalized = crate::directory_guard::normalize_guarded_path(path)?;
     let parent = normalized.parent().ok_or_else(outside_root_error)?;
     let name = normalized.file_name().ok_or_else(outside_root_error)?;
@@ -204,7 +198,21 @@ fn open_no_follow<G>(
     let directory = parents
         .last()
         .ok_or_else(crate::directory_guard::missing_guarded_root)?;
-    let _guard = guard(directory)?;
+    let _guard = guard(directory).map_err(crate::directory_guard::non_lookup_error)?;
+    open_pinned_regular_file(directory, name, path)
+}
+
+pub(crate) fn open_pinned_regular_file(
+    directory: &File,
+    name: &std::ffi::OsStr,
+    path: &Path,
+) -> io::Result<(File, std::fs::Metadata)> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+
     let file = crate::directory_guard::open_pinned_existing(
         directory,
         name,
@@ -212,9 +220,16 @@ fn open_no_follow<G>(
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         false,
     )?;
-    let (file, metadata) = ensure_regular_file(file, path)?;
+    // Windows may classify a symlink as non-regular before the attribute
+    // check below. Preserve that first handle's evidence across path swaps.
+    let (file, metadata) = validate_regular_file(file, || {
+        crate::directory_guard::path_mismatch(
+            io::ErrorKind::InvalidInput,
+            format!("path `{}` is not a regular file", path.display()),
+        )
+    }).map_err(crate::directory_guard::non_lookup_error)?;
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(
+        return Err(crate::directory_guard::path_mismatch(
             io::ErrorKind::PermissionDenied,
             "regular file read refuses a reparse point",
         ));

@@ -1,10 +1,8 @@
 //! Optional receiver and mailbox attribution. A deadline here must not replace a settled result.
 use super::activity::{deadline_elapsed, wait_until_deadline};
-use super::result::{MAILBOX_WAKE_MESSAGE, WaitAgentResult};
+use super::result::{DeltaReceiver, MAILBOX_WAKE_MESSAGE, WaitAgentResult};
 use crate::agent::AgentStatus;
-use codex_agent_task_store::AssignmentId;
 use codex_protocol::AgentPath;
-use serde_json::Value as JsonValue;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -113,22 +111,15 @@ async fn wait_receivers(
             thread_ids.push(thread_id);
         }
     };
-    let completion_rows = ["outcomes", "pending"].into_iter().flat_map(|key| {
-        result.completion.as_ref()
-            .and_then(|completion| completion.get(key))
-            .and_then(JsonValue::as_array)
-            .into_iter()
-            .flatten()
-    });
-    for delta in result.typed_deltas.iter().chain(completion_rows) {
-        let thread_id = if let Some(thread_id) = delta.get("thread_id").and_then(JsonValue::as_str)
-        {
-            codex_protocol::ThreadId::from_string(thread_id).ok()
-        } else if let Some(assignment_id) = delta
-            .get("assignment_id")
-            .and_then(JsonValue::as_str)
-            .and_then(|value| AssignmentId::parse(value).ok())
-        {
+    for receiver in result.typed_deltas.iter().filter_map(|delta| delta.receiver) {
+        let assignment_id = match receiver {
+            DeltaReceiver::Thread(id) => {
+                add_receiver(Some(id));
+                continue;
+            }
+            DeltaReceiver::Assignment(id) => id,
+        };
+        let thread_id = {
             if !seen_assignments.insert(assignment_id) {
                 continue;
             }
@@ -147,10 +138,13 @@ async fn wait_receivers(
                     None
                 }
             }
-        } else {
-            None
         };
         add_receiver(thread_id);
+    }
+    if let Some(completion) = &result.completion {
+        for id in completion.receiver_threads() {
+            add_receiver(Some(id));
+        }
     }
     let enrichment_closed = || cancellation_token.is_cancelled() || deadline_elapsed(deadline);
     for author in mailbox_authors {

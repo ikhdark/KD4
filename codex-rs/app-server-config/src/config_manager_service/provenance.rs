@@ -123,7 +123,6 @@ fn provenance_value(segments: &[String], value: &TomlValue) -> JsonValue {
 
 fn provenance_layer_kind(source: &ConfigLayerSource) -> &'static str {
     match source {
-        ConfigLayerSource::Mdm { .. } => "mdm",
         ConfigLayerSource::System { .. } => "system",
         ConfigLayerSource::CloudBaseline { .. } => "cloudBaseline",
         ConfigLayerSource::EnterpriseManaged { .. } => "enterpriseManaged",
@@ -133,6 +132,5 @@ fn provenance_layer_kind(source: &ConfigLayerSource) -> &'static str {
         ConfigLayerSource::Project { .. } => "project",
         ConfigLayerSource::SessionFlags => "sessionFlags",
         ConfigLayerSource::LegacyManagedConfigTomlFromFile { .. } => "legacyManagedConfig",
-        ConfigLayerSource::LegacyManagedConfigTomlFromMdm => "legacyManagedMdm",
     }
 }

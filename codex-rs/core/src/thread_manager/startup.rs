@@ -1,6 +1,23 @@
 use super::*;
 use tracing::instrument;
 
+impl CodexThread {
+    /// Reattachment requires both a readable prefix and its indexed metadata.
+    pub async fn persist_for_reattachment(&self) -> codex_thread_store::ThreadStoreResult<()> {
+        self.codex.session.live_thread().persist().await
+    }
+
+    /// Reuse the checked pre-open snapshot unless recovery published visible history.
+    pub async fn history_after_startup_recovery(&self) -> codex_thread_store::ThreadStoreResult<Option<codex_thread_store::StoredThreadHistory>> {
+        let live = self.codex.session.live_thread();
+        if !live.history_changed_since_open().await {
+            return Ok(None);
+        }
+        live.flush().await?;
+        live.load_history(/*include_archived*/ true).await.map(Some)
+    }
+}
+
 impl ThreadManager {
     /// Builds the default option set used by [`Self::start_thread`].
     ///

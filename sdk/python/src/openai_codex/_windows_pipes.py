@@ -101,7 +101,8 @@ def read_chunks(
     while not stopped.is_set():
         if proc.poll() is not None:
             try:
-                remaining = _winapi.PeekNamedPipe(handle)[1]
+                # Byte-mode pipes have no current-message remainder.
+                remaining, _ = _winapi.PeekNamedPipe(handle)
             except OSError as error:
                 if error.winerror in _EOF_ERRORS:
                     yield b""

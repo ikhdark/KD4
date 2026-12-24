@@ -5,14 +5,9 @@ mod rpc;
 use crate::dispatch::DISPATCH_QUEUE_BATCHES;
 use crate::dispatch::DispatchEvent;
 use crate::dispatch::DispatchEvents;
-use crate::dispatch::MAX_BATCH_BYTES;
 use crate::dispatch::MAX_BATCH_EVENTS;
 use crate::dispatch::RepositoryEnricher;
 use crate::facts::AnalyticsFact;
-use crate::facts::AppInvocation;
-use crate::facts::AppMentionedInput;
-use crate::facts::AppUsedInput;
-
 use crate::facts::CustomAnalyticsFact;
 use crate::facts::HookRunFact;
 use crate::facts::HookRunInput;
@@ -68,7 +63,6 @@ pub(crate) struct AnalyticsEventsQueue {
     pub(crate) auth_manager: Arc<AuthManager>,
     pub(crate) loss_epoch: Arc<AtomicU64>,
     pub(crate) sender: mpsc::Sender<AnalyticsFact>,
-    app_used_emitted_keys: Arc<Mutex<UsageEventDedupe>>,
     plugin_used_emitted_keys: Arc<Mutex<UsageEventDedupe>>,
 }
 
@@ -242,7 +236,6 @@ impl AnalyticsEventsQueue {
             auth_manager: queue_auth_manager,
             sender,
             loss_epoch,
-            app_used_emitted_keys: Arc::new(Mutex::new(UsageEventDedupe::default())),
             plugin_used_emitted_keys: Arc::new(Mutex::new(UsageEventDedupe::default())),
         }
     }
@@ -276,13 +269,9 @@ impl AnalyticsEventsQueue {
         record_delivery_loss(&self.loss_epoch);
     }
 
-    fn try_reserve_usage(
-        &self,
-        emitted: &Mutex<UsageEventDedupe>,
-        key: Option<UsageEventKey>,
-    ) -> Option<AnalyticsPermit<'_>> {
+    fn try_reserve_plugin_usage(&self, key: Option<UsageEventKey>) -> Option<AnalyticsPermit<'_>> {
         let Some(key) = key else { return self.try_reserve(); };
-        let mut emitted = emitted.lock()
+        let mut emitted = self.plugin_used_emitted_keys.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let epoch = self.admission_epoch().ok()?;
         if emitted.epoch != Some(epoch) {
@@ -319,35 +308,6 @@ fn record_delivery_loss(epoch: &AtomicU64) {
     });
 }
 
-fn bounded_invocations<T>(
-    queue: &AnalyticsEventsQueue,
-    tracking: &TrackEventsContext,
-    items: Vec<T>,
-    item_bytes: impl Fn(&T) -> usize,
-) -> Vec<T> {
-    let mut accepted = Vec::new();
-    let tracking_bytes = [
-        &tracking.thread_id, &tracking.turn_id, &tracking.model_slug, &tracking.product_client_id,
-    ].iter().fold(0usize, |total, value| total.saturating_add(value.capacity()));
-    let mut remaining = MAX_BATCH_BYTES.saturating_sub(tracking_bytes);
-    let candidate_limit = MAX_BATCH_EVENTS * DISPATCH_QUEUE_BATCHES;
-    let mut dropped = items.len() > candidate_limit;
-    for item in items.into_iter().take(candidate_limit) {
-        let bytes = item_bytes(&item).saturating_add(std::mem::size_of::<T>());
-        if bytes > remaining {
-            dropped = true;
-        } else {
-            remaining -= bytes;
-            accepted.push(item);
-        }
-    }
-    if dropped {
-        queue.record_delivery_loss();
-        tracing::warn!("dropping analytics invocations: fact event or byte budget exhausted");
-    }
-    accepted
-}
-
 impl AnalyticsEventsClient {
     pub fn new(
         auth_manager: Arc<AuthManager>,
@@ -377,35 +337,6 @@ impl AnalyticsEventsClient {
         ));
     }
 
-    pub fn track_app_mentioned(&self, tracking: TrackEventsContext, mentions: Vec<AppInvocation>) {
-        if mentions.is_empty() {
-            return;
-        }
-        let Some(queue) = self.queue.as_ref() else { return; };
-        let Some(permit) = queue.try_reserve() else { return; };
-        let mentions = bounded_invocations(queue, &tracking, mentions, |item| {
-            item.connector_id.as_ref().map_or(0, String::capacity)
-                .saturating_add(item.app_name.as_ref().map_or(0, String::capacity))
-        });
-        if !mentions.is_empty() {
-            permit.send(AnalyticsFact::Custom(CustomAnalyticsFact::AppMentioned(
-                AppMentionedInput { tracking, mentions },
-            )));
-        }
-    }
-
-    pub fn track_app_used(&self, tracking: TrackEventsContext, app: AppInvocation) {
-        let Some(queue) = self.queue.as_ref() else {
-            return;
-        };
-        let key = app.connector_id.as_ref().map(|id|
-            (tracking.thread_id.clone(), tracking.turn_id.clone(), id.clone()));
-        let Some(permit) = queue.try_reserve_usage(&queue.app_used_emitted_keys, key) else { return; };
-        permit.send(AnalyticsFact::Custom(CustomAnalyticsFact::AppUsed(
-            AppUsedInput { tracking, app },
-        )));
-    }
-
     pub fn track_hook_run(&self, tracking: TrackEventsContext, hook: HookRunFact) {
         self.record_fact(AnalyticsFact::Custom(CustomAnalyticsFact::HookRun(
             HookRunInput { tracking, hook },
@@ -419,7 +350,7 @@ impl AnalyticsEventsClient {
         let key = plugin.plugin_id.as_ref().map(PluginId::as_key)
             .or_else(|| plugin.remote_plugin_id.clone())
             .map(|id| (tracking.thread_id.clone(), tracking.turn_id.clone(), id));
-        let Some(permit) = queue.try_reserve_usage(&queue.plugin_used_emitted_keys, key) else { return; };
+        let Some(permit) = queue.try_reserve_plugin_usage(key) else { return; };
         permit.send(AnalyticsFact::Custom(CustomAnalyticsFact::PluginUsed(
             crate::facts::PluginUsedInput { tracking, plugin },
         )));

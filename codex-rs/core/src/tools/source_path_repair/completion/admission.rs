@@ -34,6 +34,7 @@ pub(in crate::tools::source_path_repair) async fn prepare(
     transitions: Vec<Transition>,
     directories: Vec<Transition>,
     rust_consumers: BTreeSet<String>,
+    scope: inventory::SourceScope,
 ) -> Result<Preparation, &'static str> {
     bounded(move || {
         let mut contracts = Vec::new();
@@ -102,7 +103,7 @@ pub(in crate::tools::source_path_repair) async fn prepare(
             rust_consumer_workspaces.entry(workspace).or_default().insert(path);
         }
         Ok(Preparation(Operation {
-            root, references: transitions.into_iter().map(Reference::from).collect(),
+            root, scope, references: transitions.into_iter().map(Reference::from).collect(),
             directories: directories.into_iter().map(Reference::from).collect(),
             contracts, preservation, rust_consumers: BTreeSet::new(), rust_consumer_workspaces,
         }))
@@ -125,18 +126,14 @@ fn patch_revision(action: &ApplyPatchAction) -> Hash {
 }
 
 fn endpoints(
-    root: &Path, action: &ApplyPatchAction,
+    root: &Path, action: &ApplyPatchAction, scope: &inventory::SourceScope,
 ) -> Option<BTreeMap<String, Endpoint>> {
     let mut endpoints = BTreeMap::new();
     let mut keys = std::collections::BTreeSet::new();
     let case = inventory::CaseKeys::new(root);
-    let image_limit = if super::super::transitions::large_js_in_place(root, action) {
-        inventory::LARGE_JS_IMAGE_LIMIT
-    } else {
-        inventory::PER_FILE_LIMIT
-    };
     let mut insert = |path: &PathUri, before: Option<&str>, after: Option<&str>| {
         let relative = super::super::relative_path(root, path)?;
+        let image_limit = scope.image_limit(&relative);
         if relative.len() > 2048 || !inventory::diagnostic_path(&relative)
             || before.into_iter().chain(after).any(|text| text.len() > image_limit)
             || !keys.insert(case.path(&relative)) || endpoints.len() == MAX_ENDPOINTS
@@ -171,7 +168,7 @@ fn endpoints(
 
 pub(in crate::tools::source_path_repair) async fn register(
     session: &Session, turn: &TurnContext, action: &ApplyPatchAction,
-    preparation: Option<Preparation>,
+    preparation: Option<Preparation>, gap: Option<super::CoverageGap>,
 ) -> io::Result<Option<Admission>> {
     if !managed(turn) || action.is_empty() {
         return Ok(None);
@@ -182,7 +179,7 @@ pub(in crate::tools::source_path_repair) async fn register(
     let Preparation(operation) = preparation.ok_or_else(|| {
         io::Error::other("required checkout reconciliation could not be prepared")
     })?;
-    let endpoints = endpoints(&operation.root, action).ok_or_else(|| {
+    let endpoints = endpoints(&operation.root, action, &operation.scope).ok_or_else(|| {
         io::Error::other("mutation endpoints lack bounded, independent reconciliation fingerprints")
     })?;
     let proof_root = operation.root.clone();
@@ -204,7 +201,7 @@ pub(in crate::tools::source_path_repair) async fn register(
         pending.check_probe_compatibility(&operation)?;
     }
     let intent = Intent {
-        revision: patch_revision(action), operation: Some(operation), endpoints, durable_custody: true,
+        revision: patch_revision(action), operation: Some(operation), endpoints, durable_custody: true, gap,
     };
     let id = Uuid::new_v4();
     let custody = recovery::Custody::new(&turn.config.codex_home, session.thread_id.to_string(), id, &intent)?;
@@ -239,6 +236,10 @@ fn identity(value: PatchByteIdentity) -> Option<Option<Hash>> {
 }
 
 impl Admission {
+    pub(in crate::tools::source_path_repair) fn id(&self) -> Uuid {
+        self.id
+    }
+
     fn terminal_record(
         &self, delta: &AppliedPatchDelta, applied: bool, diagnostics: &[String],
     ) -> io::Result<Record> {
@@ -302,7 +303,7 @@ impl Admission {
     pub(crate) async fn checkpoint_native(
         &self, delta: &AppliedPatchDelta, applied: bool, diagnostics: &[String],
     ) -> io::Result<()> {
-        if !applied && delta.is_empty() && delta.is_exact() {
+        if !applied && delta.has_no_effects() {
             return Ok(());
         }
         let record = self.terminal_record(delta, applied, diagnostics)?;
@@ -311,12 +312,15 @@ impl Admission {
 
     pub(in crate::tools) async fn finish(
         self, session: &Session, delta: &AppliedPatchDelta, applied: bool, diagnostics: &[String],
-    ) -> io::Result<Vec<String>> {
+    ) -> io::Result<(Vec<String>, Option<super::CoverageGap>)> {
         let record = self.terminal_record(delta, applied, diagnostics)?;
         // Seal the terminal result in native owner custody first, independently
         // of rollout projection and before any deadline-bounded readback.
         // A Begin without either exact record remains unknown.
         let proved = matches!(&record, Record::Proof { .. });
+        let mut gap = matches!(&record, Record::Unresolved { .. }).then(||
+            super::CoverageGap::new("the native mutation receipt did not prove the prepared endpoints")
+        );
         let mut additions: Vec<_> = match &record {
             Record::Unresolved { diagnostics: unresolved, .. } => unresolved.iter()
                 .filter(|note| !diagnostics.contains(note)).cloned().collect(),
@@ -338,21 +342,26 @@ impl Admission {
             let observation = bounded(move || {
                 let mut issues = Vec::new();
                 verify_endpoints(&operation.root, &endpoints, &mut issues);
-                if issues.is_empty() {
-                    observe(&operation, false, &mut issues);
-                }
+                let gap = if issues.is_empty() {
+                    observe(&operation, false, &mut issues).1
+                } else {
+                    Some(super::CoverageGap::new("the managed patch postimages could not be verified"))
+                };
                 if issues.len() > 24 {
                     let omitted = issues.len() - 23;
                     issues.truncate(23);
                     issues.push(format!("{omitted} more verification issues omitted"));
                 }
-                issues
+                (issues, gap)
             }).await;
-            additions.extend(observation.unwrap_or_else(|| vec![
-                "exact managed-patch postimages or inventory readback did not finish; completion will recheck the native receipt".into(),
-            ]).into_iter().filter(|note| !diagnostics.contains(note)));
+            let (issues, readback_gap) = observation.unwrap_or_else(|| {
+                let reason = "exact managed-patch postimages or inventory readback did not finish; completion will recheck the native receipt";
+                (vec![reason.into()], Some(super::CoverageGap::new(reason)))
+            });
+            gap = readback_gap;
+            additions.extend(issues.into_iter().filter(|note| !diagnostics.contains(note)));
         }
-        Ok(additions)
+        Ok((additions, gap))
     }
 }
 

@@ -1,4 +1,5 @@
 use super::ThreadRequestProcessor;
+use super::history_store::HistoryPageKind;
 use super::history_store::thread_list_history_load_error;
 use super::read::thread_read_view_error;
 use base64::Engine as _;
@@ -22,7 +23,6 @@ use crate::request_processors::ThreadBackgroundTerminalsListResponse;
 use crate::request_processors::ThreadBackgroundTerminalsTerminateParams;
 use crate::request_processors::ThreadBackgroundTerminalsTerminateResponse;
 use crate::request_processors::ThreadId;
-use crate::request_processors::ThreadItem;
 use crate::request_processors::ThreadItemsListParams;
 use crate::request_processors::ThreadShellCommandParams;
 use crate::request_processors::ThreadShellCommandResponse;
@@ -256,7 +256,7 @@ impl ThreadRequestProcessor {
                         )
                     {
                         let projection = self
-                            .history_projection_at_revision(thread_id, "thread/items/list", revision)
+                            .history_projection_at_revision(thread_id, HistoryPageKind::Items, revision)
                             .await?;
                         return Ok(projection
                             .lock()
@@ -273,7 +273,7 @@ impl ThreadRequestProcessor {
                 Err(err) => {
                     return Err(thread_read_view_error(thread_list_history_load_error(
                         thread_id,
-                        "thread/items/list",
+                        HistoryPageKind::Items,
                         err,
                     )));
                 }
@@ -291,13 +291,7 @@ impl ThreadRequestProcessor {
                 })
                 .await?;
             if let Some(item) = page.data.into_iter().find(|item| item.id() == item_id) {
-                return Ok(match item {
-                    ThreadItem::CommandExecution {
-                        output_metadata: Some(metadata),
-                        ..
-                    } => metadata.raw_output_artifact_id,
-                    _ => None,
-                });
+                return Ok(item.command_output_artifact_id().map(str::to_owned));
             }
             let Some(next_cursor) = page.next_cursor else {
                 return Ok(None);

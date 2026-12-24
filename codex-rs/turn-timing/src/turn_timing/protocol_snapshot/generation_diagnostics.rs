@@ -62,7 +62,7 @@ pub(in crate::turn_timing) fn wait_generations_with_same_revision_count(requests
         .unwrap_or(u32::MAX)
 }
 
-/// Coverage is based on physical transport entries, not mere registrations.
+/// Coverage excludes registrations and transport entries proven never sent.
 fn usage_coverage<'a>(
     requests: impl Iterator<Item = &'a ModelRequestTiming>,
 ) -> (u64, u64, Option<codex_protocol::protocol::TokenUsageCoverage>) {
@@ -74,17 +74,17 @@ fn usage_coverage<'a>(
     });
     let mut seen = BTreeSet::new();
     for request in requests {
-        let count = request.physical_attempt_count();
+        let count = request.expected_usage_count();
         expected = expected.saturating_add(count as u64);
         if count == 0 && request.token_usage.is_some() {
             // Retain legacy totals without certifying an unbound receipt.
             expected = expected.saturating_add(1);
             coverage = None;
         }
-        if count != request.dispatched_attempt_ids.len() {
+        if request.physical_attempt_count() != request.dispatched_attempt_ids.len() {
             coverage = None;
         }
-        for id in &request.dispatched_attempt_ids {
+        for id in request.usage_attempt_ids() {
             if id.is_empty() || !seen.insert(id.as_str()) {
                 coverage = None;
                 continue;

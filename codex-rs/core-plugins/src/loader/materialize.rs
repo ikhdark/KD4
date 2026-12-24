@@ -7,7 +7,6 @@ use crate::plugin_source::plugin_source_tempdir;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
 use tempfile::TempDir;
 
 #[derive(Debug)]
@@ -392,10 +391,7 @@ fn run_git_with_timeout(
     cwd: Option<&Path>,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, GitPluginCommandError> {
-    let mut command = Command::new("git");
-    for name in crate::bounded_command::REPOSITORY_LOCAL_GIT_ENVIRONMENT_VARIABLES {
-        command.env_remove(name);
-    }
+    let mut command = crate::bounded_command::git_command("git");
     command.args(args);
     command.env("GIT_TERMINAL_PROMPT", "0");
     if let Some(cwd) = cwd {

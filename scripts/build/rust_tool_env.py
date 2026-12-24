@@ -90,7 +90,6 @@ def installed_kd4_cargo(env: Mapping[str, str]) -> Path | None:
 def local_rust_env(
     env: Mapping[str, str],
     *,
-    repo_root: Path | None = None,
     which: Callable[[str], str | None] = shutil.which,
 ) -> dict[str, str]:
     """Shared, probe-free defaults for Just, lane and direct Cargo entrypoints."""

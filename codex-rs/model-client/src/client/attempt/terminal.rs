@@ -22,11 +22,11 @@ use tracing::warn;
 
 use crate::client::request_measurements::MATCHED_TASK_CACHE_COVERAGE_BASELINE_BPS;
 use crate::client::request_measurements::ModelRequestMeasurements;
-use crate::client::request_measurements::SelectedInputRepresentation;
 use crate::client::request_measurements::SelectedOutputTools;
 use crate::client::request_measurements::cache_coverage_below_matched_task_baseline;
 use crate::client::request_measurements::selected_tool_schema_breakdown;
 use crate::client_common::ResponseAttemptIdentity;
+use crate::client_common::SelectedInputRepresentation;
 use super::{ModelAttemptClock, ModelAttemptOffsets};
 
 pub(in crate::client) struct ModelAttemptGuard {
@@ -647,7 +647,7 @@ impl ModelAttemptState {
 }
 
 pub(in crate::client) fn finish_failed_model_attempt(
-    attempt: &mut Option<ModelAttemptState>,
+    attempt: ModelAttemptState,
     selected_tools: SelectedOutputTools,
 ) {
     finish_with_deferred_diagnostics(
@@ -660,16 +660,14 @@ pub(in crate::client) fn finish_failed_model_attempt(
 }
 
 pub(super) fn finish_with_deferred_diagnostics(
-    attempt: &mut Option<ModelAttemptState>,
+    attempt: ModelAttemptState,
     selected_tools: SelectedOutputTools,
     response_id: Option<String>,
     usage: Option<TokenUsage>,
     outcome: ModelAttemptOutcome,
 ) {
-    if let Some(attempt) = attempt.take() {
-        let diagnostics = attempt.finish(outcome, response_id, usage, selected_tools);
-        tokio::spawn(diagnostics.in_current_span());
-    }
+    let diagnostics = attempt.finish(outcome, response_id, usage, selected_tools);
+    tokio::spawn(diagnostics.in_current_span());
 }
 
 fn attempt_offsets_are_nondecreasing(offsets: &ModelAttemptOffsets, completed_us: u64) -> bool {

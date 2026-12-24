@@ -380,6 +380,14 @@ impl TurnTimingSnapshot {
             &profile.retry_measurements,
         );
         if let Some(evidence) = measurement_evidence.as_mut() {
+            // These counters advance at guard_notice_delivered, not for
+            // every steering message recorded on the wire.
+            use super::ConvergenceGuardNotice;
+            evidence["steeringNotices"]["armedByKind"] = serde_json::json!(BTreeMap::from([
+                (ConvergenceGuardNotice::ProgressAssessment, counters.progress_assessment_count),
+                (ConvergenceGuardNotice::BatchingAdvice, counters.batching_advice_count),
+                (ConvergenceGuardNotice::WaitAdvice, counters.wait_advice_count),
+            ]));
             evidence["operations"] = profile.measurements.operations.snapshot(
                 &profile.tool_calls, &evidence["nestedDependencies"]);
             evidence["structural"] = profile.measurements.structural_snapshot();

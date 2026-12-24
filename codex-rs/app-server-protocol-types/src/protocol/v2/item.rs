@@ -400,6 +400,16 @@ impl ThreadItem {
             ThreadItem::ImageGeneration(item) => &item.id,
         }
     }
+
+    pub fn command_output_artifact_id(&self) -> Option<&str> {
+        match self {
+            Self::CommandExecution {
+                output_metadata: Some(metadata),
+                ..
+            } => metadata.raw_output_artifact_id.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 impl From<codex_protocol::items::HookPromptFragment> for HookPromptFragment {

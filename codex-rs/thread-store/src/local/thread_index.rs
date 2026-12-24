@@ -1,17 +1,89 @@
-//! Project indexed metadata into stored threads and encode permission profiles for updates.
+//! Index coverage, rollout move witnesses, and stored thread projection.
 
+use std::path::Path;
+
+use chrono::Utc;
 use codex_git_utils::GitSha;
+use codex_protocol::ThreadId;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::SessionSource;
 use codex_rollout::StateDbHandle;
 use codex_state::ThreadMetadata;
+use codex_state::thread_metadata_codec;
 
 use super::LocalThreadStore;
 use crate::StoredThread;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
+
+pub(super) enum MoveDirection {
+    Archive,
+    Unarchive,
+}
+
+/// The caller holds the thread writer lease from before begin through settlement.
+/// A failed move or settlement leaves the witness for lease-protected recovery.
+#[must_use]
+pub(super) struct IndexedRolloutMove {
+    index: Option<StateDbHandle>,
+    thread_id: ThreadId,
+    direction: MoveDirection,
+}
+
+impl IndexedRolloutMove {
+    pub(super) async fn begin(
+        index: Option<StateDbHandle>,
+        thread_id: ThreadId,
+        source: &Path,
+        destination_dir: &Path,
+        direction: MoveDirection,
+    ) -> ThreadStoreResult<Self> {
+        if let Some(ctx) = &index {
+            let logical_source = codex_rollout::plain_rollout_path(source);
+            let file_name = logical_source.file_name().ok_or_else(|| ThreadStoreError::Internal {
+                message: "rollout move source has no name".to_string(),
+            })?;
+            ctx.begin_indexed_rollout_move(
+                thread_id,
+                &logical_source,
+                &destination_dir.join(file_name),
+                matches!(direction, MoveDirection::Archive),
+            )
+            .await
+            .map_err(|error| ThreadStoreError::Internal {
+                message: format!("cannot record rollout move in the thread index: {error}"),
+            })?;
+        }
+        Ok(Self {
+            index,
+            thread_id,
+            direction,
+        })
+    }
+
+    pub(super) async fn settle(self, path: &Path) -> ThreadStoreResult<()> {
+        let Some(ctx) = self.index else {
+            return Ok(());
+        };
+        let thread_id = self.thread_id;
+        let settlement = async {
+            match self.direction {
+                MoveDirection::Archive => ctx.mark_archived(thread_id, path, Utc::now()).await?,
+                MoveDirection::Unarchive => ctx.mark_unarchived(thread_id, path).await?,
+            }
+            ctx.finish_indexed_rollout_move(thread_id).await
+        }
+        .await;
+        settlement.map_err(|err| ThreadStoreError::Internal {
+            message: format!(
+                "thread {thread_id} moved on disk, but SQLite index settlement failed; \
+                 reconciliation is required: {err}"
+            ),
+        })
+    }
+}
 
 pub(super) async fn require_thread_index(
     store: &LocalThreadStore,
@@ -47,7 +119,7 @@ pub(super) async fn require_thread_index(
 pub(super) fn stored_thread_from_index(metadata: ThreadMetadata) -> StoredThread {
     let name = distinct_thread_metadata_title(&metadata);
     let rollout_path = codex_rollout::plain_rollout_path(&metadata.rollout_path);
-    let mut source = parse_session_source(&metadata.source);
+    let mut source = metadata.session_source();
     if let Some(current_parent) = metadata.current_parent_thread_id
         && let SessionSource::SubAgent(codex_protocol::protocol::SubAgentSource::ThreadSpawn {
             parent_thread_id,
@@ -94,27 +166,13 @@ pub(super) fn stored_thread_from_index(metadata: ThreadMetadata) -> StoredThread
             metadata.git_branch,
             metadata.git_origin_url,
         ),
-        approval_mode: parse_or_default(&metadata.approval_mode, AskForApproval::OnRequest),
+        approval_mode: thread_metadata_codec::decode(&metadata.approval_mode)
+            .unwrap_or(AskForApproval::OnRequest),
         permission_profile,
         token_usage: None,
         first_user_message: metadata.first_user_message,
         history: None,
     }
-}
-
-fn parse_session_source(source: &str) -> SessionSource {
-    serde_json::from_str(source)
-        .or_else(|_| serde_json::from_value(serde_json::Value::String(source.to_string())))
-        .unwrap_or(SessionSource::Unknown)
-}
-
-fn parse_or_default<T>(value: &str, default: T) -> T
-where
-    T: serde::de::DeserializeOwned,
-{
-    serde_json::from_str(value)
-        .or_else(|_| serde_json::from_value(serde_json::Value::String(value.to_string())))
-        .unwrap_or(default)
 }
 
 pub(super) fn permission_profile_from_metadata_value(value: &str) -> PermissionProfile {

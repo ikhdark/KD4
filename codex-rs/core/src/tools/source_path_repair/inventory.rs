@@ -16,10 +16,8 @@ use analysis::analyze;
 use filesystem::Inventory;
 use filesystem::Reader;
 use filesystem::eligible;
-use filesystem::guarded_metadata;
+pub(super) use filesystem::guarded_metadata;
 use filesystem::inventory;
-use filesystem::open_ordinary_file;
-use filesystem::ordinary_directory;
 use filesystem::pruned;
 use filesystem::read;
 pub(super) use filesystem::reparse;
@@ -35,6 +33,7 @@ use std::path::Path;
 use sha2::Digest;
 use sha2::Sha256;
 
+use super::CoverageGap;
 use super::Edit;
 
 const ENTRY_LIMIT: usize = 24_000;
@@ -67,6 +66,30 @@ pub(super) struct Transition {
     pub default_key: Option<String>,
 }
 
+pub(super) const GENERATED_RESULTS: &str = "KD4binarybench/astra-high/results/kd4";
+
+/// The same operation scope governs projection, guarded readback and
+/// settlement. Legacy records retain their original unpruned census.
+#[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
+pub(super) struct SourceScope {
+    pub(super) prune_results: bool,
+    pub(super) large_js: BTreeSet<String>,
+}
+
+impl SourceScope {
+    pub(super) fn legacy(&self) -> bool {
+        !self.prune_results && self.large_js.is_empty()
+    }
+
+    pub(super) fn image_limit(&self, path: &str) -> usize {
+        if self.large_js.contains(path) && is_js_source(path) {
+            LARGE_JS_IMAGE_LIMIT
+        } else {
+            PER_FILE_LIMIT
+        }
+    }
+}
+
 pub(super) struct Scan {
     pub edits: Vec<Edit>,
     pub diagnostics: Vec<String>,
@@ -75,7 +98,8 @@ pub(super) struct Scan {
     expected: BTreeMap<String, Hash>,
     original: BTreeMap<String, Hash>,
     deleted: BTreeSet<String>,
-    complete: bool,
+    pub(super) gap: Option<CoverageGap>,
+    pub(super) scope: SourceScope,
     // Enumeration can succeed even if content or reference analysis did not.
     membership_complete: bool,
     // None: projected endpoints only. Empty prefix: checkout-wide census.
@@ -109,21 +133,24 @@ impl Scan {
 
     pub(super) fn verify(&self, root: &Path) -> Vec<String> {
         let mut notes = Notes::default();
-        if !self.complete {
+        if self.gap.is_some() {
             notes.add(
                 "pre-patch reference scope was incomplete; readback cannot prove coverage".into(),
             );
         }
         let actual = self.inventory_prefix.as_ref().map(|prefix| {
-            inventory(root, prefix, &CaseKeys::new(root), &mut notes).files
+            inventory(root, prefix, &CaseKeys::new(root), &self.scope, &mut notes).files
         });
-        let enumerated = !notes.incomplete;
-        let paths: Vec<_> = self.expected.keys().map(String::as_str).collect();
-        let mut reader = Reader::new(root, &paths);
+        let enumerated = notes.gap.is_none();
+        let paths: Vec<_> = self.expected.keys().map(|path| {
+            let length = actual.as_ref().and_then(|files| files.get(path)).copied().flatten();
+            (path.as_str(), length)
+        }).collect();
+        let mut reader = Reader::new(root, &paths, &self.scope);
         for (path, expected) in &self.expected {
             // A bounded walk can stop before a guarded endpoint. Verify it
             // directly under the same ordinary-file and byte limits.
-            if enumerated && actual.as_ref().is_some_and(|files| !files.contains(path)) {
+            if enumerated && actual.as_ref().is_some_and(|files| !files.contains_key(path)) {
                 notes.at(path, "expected eligible file missing after patch");
                 continue;
             }
@@ -136,7 +163,7 @@ impl Scan {
                 );
             }
         }
-        for path in actual.into_iter().flatten() {
+        for (path, _) in actual.into_iter().flatten() {
             if self.expected.contains_key(&path) {
                 continue;
             }
@@ -164,7 +191,7 @@ impl Scan {
 struct Notes {
     entries: Vec<String>,
     overflow: usize,
-    incomplete: bool,
+    gap: Option<CoverageGap>,
 }
 
 impl Notes {
@@ -176,8 +203,10 @@ impl Notes {
         false
     }
 
-    fn within_projection_budget(&mut self, path: &str, text: &str, remaining: usize) -> bool {
-        if text.len() <= PER_FILE_LIMIT.min(remaining) {
+    fn within_projection_budget(
+        &mut self, path: &str, text: &str, remaining: usize, scope: &SourceScope,
+    ) -> bool {
+        if text.len() <= scope.image_limit(path).min(remaining) {
             return true;
         }
         self.gap(path, "projected postimage exceeds per-file or remaining byte budget");
@@ -208,7 +237,8 @@ impl Notes {
     }
 
     fn gap(&mut self, path: &str, detail: &str) {
-        self.incomplete = true;
+        // This survives diagnostic sampling and name-only transition filtering.
+        self.gap.get_or_insert_with(|| CoverageGap::new(detail));
         self.at(path, detail);
     }
 
@@ -247,28 +277,19 @@ impl<'a> CaseKeys<'a> {
         if let Some(cached) = self.cache.borrow().get(parent).copied() {
             return cached;
         }
-        let insensitive = ordinary_directory(self.root, parent) && self.ignores_case(parent);
+        let insensitive = (parent.is_empty() || valid_path(parent))
+            && codex_file_system::PinnedDirectory::open(&self.root.join(parent))
+                .and_then(|directory| directory.case_sensitive())
+                .ok().flatten() == Some(false);
         self.cache.borrow_mut().insert(parent.to_owned(), insensitive);
         insensitive
     }
 
-    /// Caches the policy of a directory the caller just proved ordinary.
-    fn observe_ordinary(&self, directory: &str) {
+    fn observe_ordinary(&self, directory: &str, pinned: &codex_file_system::PinnedDirectory) {
         self.cache
             .borrow_mut()
             .entry(directory.to_owned())
-            .or_insert_with(|| self.ignores_case(directory));
-    }
-
-    fn ignores_case(&self, directory: &str) -> bool {
-        #[cfg(windows)]
-        let insensitive = codex_file_system::directory_case_sensitive(&self.root.join(directory))
-            .ok()
-            .flatten()
-            == Some(false);
-        #[cfg(not(windows))]
-        let insensitive = false;
-        insensitive
+            .or_insert_with(|| pinned.case_sensitive().ok().flatten() == Some(false));
     }
 
     pub(super) fn path(&self, path: &str) -> String {
@@ -332,7 +353,7 @@ pub(super) fn diagnostic_read(root: &Path, path: &str, mut limit: usize) -> Opti
     if !valid_path(path) {
         return None;
     }
-    read(root, path, &mut limit, &mut Notes::default())
+    read(root, path, &mut limit, PER_FILE_LIMIT, &mut Notes::default())
 }
 
 pub(super) fn diagnostic_hash(root: &Path, path: &str) -> Option<Hash> {
@@ -358,7 +379,10 @@ pub(super) fn endpoint_hash(root: &Path, path: &str) -> Option<Hash> {
     if !is_js_source(path) {
         return diagnostic_hash(root, path);
     }
-    let (file, before) = open_ordinary_file(root, path, LARGE_JS_IMAGE_LIMIT).ok()?;
+    let (file, before) = codex_file_system::open_guarded_file_no_follow(&root.join(path)).ok()?;
+    if before.len() > LARGE_JS_IMAGE_LIMIT as u64 {
+        return None;
+    }
     let digest = stable_open_file_hash(&file, &before, LARGE_JS_IMAGE_LIMIT as u64)?;
     // An endpoint must still be the same ordinary path, not just a stable handle.
     let current = guarded_metadata(root, path).ok()?;
@@ -378,7 +402,7 @@ pub(super) fn diagnostic_program_hash(path: &Path) -> Option<Hash> {
     stable_open_file_hash(&fs::File::open(path).ok()?, &before, MAX)
 }
 
-// Both callers bound the preimage before opening. Read one byte past the
+// Both callers bound the preimage before hashing. Read one byte past the
 // limit to reject growth, then compare against the opened file as well.
 fn stable_open_file_hash(file: &fs::File, before: &fs::Metadata, limit: u64) -> Option<Hash> {
     let mut reader = file.take(limit + 1);
@@ -475,6 +499,7 @@ pub(super) fn scan(
     transitions: &[Transition],
     projected: &BTreeMap<String, Option<String>>,
     proven_directories: &[Transition],
+    scope: &SourceScope,
 ) -> Scan {
     let mut notes = Notes::default();
     let mut expected = BTreeMap::new();
@@ -483,7 +508,7 @@ pub(super) fn scan(
     let mut edits = Vec::new();
     let case = CaseKeys::new(root);
     if transitions.is_empty() {
-        return projected_only(projected, &case);
+        return projected_only(projected, &case, scope);
     }
     let mut unrelated = Unrelated::new(root);
     let mut relative_targets = RelativeTargets {
@@ -500,9 +525,9 @@ pub(super) fn scan(
     if !prefix.is_empty() {
         notes.at(&prefix, "Rust name search limited to this Cargo owner; other packages not certified");
     }
-    let census = inventory(root, &prefix, &case, &mut notes);
-    let census_complete = !notes.incomplete;
-    let paths = directory_transitions(&census, transitions, projected, !notes.incomplete, &case);
+    let census = inventory(root, &prefix, &case, scope, &mut notes);
+    let census_complete = notes.gap.is_none();
+    let paths = directory_transitions(&census, transitions, projected, census_complete, &case);
     let declared_count = transitions.len();
     let transitions: Vec<_> = transitions
         .iter()
@@ -515,7 +540,7 @@ pub(super) fn scan(
         .chain(paths.proven.iter().chain(proven_directories).cloned())
         .collect();
     let mut files = census.files;
-    let names: BTreeMap<_, _> = files.iter().map(|path| (case.path(path), path.clone())).collect();
+    let names: BTreeMap<_, _> = files.keys().map(|path| (case.path(path), path.clone())).collect();
     let mut overlay = BTreeMap::new();
     let mut projected_names = BTreeSet::new();
     for (path, text) in projected {
@@ -530,7 +555,7 @@ pub(super) fn scan(
                 if !projected_names.insert(case.path(path)) {
                     notes.gap(path, "case-equivalent projected postimages are ambiguous");
                 }
-                files.insert(path.clone());
+                files.insert(path.clone(), None);
             } else {
                 deleted.insert(path.clone());
             }
@@ -580,18 +605,17 @@ pub(super) fn scan(
     let mut edit_bytes = 0;
     let eligible_count = files.len();
     let projected_text = |path: &String| overlay.get(path).and_then(|entry| entry.as_deref());
-    let on_disk: Vec<_> = files
+    let read_paths: Vec<_> = files
         .iter()
         .take(INVENTORY_LIMIT)
-        .filter(|path| projected_text(path).is_none())
-        .map(String::as_str)
+        .map(|(path, length)| (path.as_str(), *length))
         .collect();
-    let mut reader = Reader::new(root, &on_disk);
-    for path in files.iter().take(INVENTORY_LIMIT).cloned() {
+    let mut reader = Reader::new(root, &read_paths, scope);
+    for path in files.keys().take(INVENTORY_LIMIT).cloned() {
         let overlay_text = projected_text(&path);
         let bytes;
         let value = if let Some(text) = overlay_text {
-            if !notes.within_projection_budget(&path, text, reader.remaining) {
+            if !notes.within_projection_budget(&path, text, reader.remaining, scope) {
                 continue;
             }
             reader.remaining -= text.len();
@@ -678,7 +702,7 @@ pub(super) fn scan(
             changes: replacements,
         });
     }
-    let complete = !notes.incomplete;
+    let gap = notes.gap.take();
     let membership_complete = census_complete && expected.len() == eligible_count;
     Scan {
         edits,
@@ -686,7 +710,8 @@ pub(super) fn scan(
         expected,
         original,
         deleted,
-        complete,
+        gap,
+        scope: scope.clone(),
         membership_complete,
         inventory_prefix: Some(prefix),
         unrelated: unrelated.finish(),
@@ -715,7 +740,9 @@ fn detail(path: &str, source: &str, offset: usize, message: &str, notes: &mut No
     notes.at(path, &format!("line {line}: {message}"));
 }
 
-fn projected_only(projected: &BTreeMap<String, Option<String>>, case: &CaseKeys<'_>) -> Scan {
+fn projected_only(
+    projected: &BTreeMap<String, Option<String>>, case: &CaseKeys<'_>, scope: &SourceScope,
+) -> Scan {
     let mut notes = Notes::default();
     let mut expected = BTreeMap::new();
     let mut deleted = BTreeSet::new();
@@ -726,7 +753,7 @@ fn projected_only(projected: &BTreeMap<String, Option<String>>, case: &CaseKeys<
             continue;
         }
         if let Some(text) = text {
-            if !notes.within_projection_budget(path, text, remaining) {
+            if !notes.within_projection_budget(path, text, remaining, scope) {
                 continue;
             }
             if !present.insert(case.path(path)) {
@@ -742,7 +769,8 @@ fn projected_only(projected: &BTreeMap<String, Option<String>>, case: &CaseKeys<
     deleted.retain(|path| !present.contains(&case.path(path)));
     Scan {
         edits: Vec::new(),
-        complete: !notes.incomplete,
+        gap: notes.gap.take(),
+        scope: scope.clone(),
         membership_complete: false,
         diagnostics: notes.finish(),
         expected,

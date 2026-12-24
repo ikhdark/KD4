@@ -126,7 +126,7 @@ pub(super) fn is_spawned_subagent(thread: &Thread) -> bool {
         )
 }
 
-pub(in crate::request_processors) fn apply_live_subagent_model(thread: &mut Thread, config_snapshot: &ThreadConfigSnapshot) {
+pub(crate) fn apply_live_subagent_model(thread: &mut Thread, config_snapshot: &ThreadConfigSnapshot) {
     if is_spawned_subagent(thread) {
         thread.model = Some(config_snapshot.model.clone());
         thread.reasoning_effort = Some(config_snapshot.reasoning_effort.clone());

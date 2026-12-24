@@ -8,11 +8,8 @@ use futures::FutureExt;
 use rmcp::model::CallToolRequestParams;
 use rmcp::model::CallToolResponse;
 use rmcp::model::CallToolResult;
-use rmcp::model::ClientNotification;
 use rmcp::model::ClientRequest;
 use rmcp::model::ConstString;
-use rmcp::model::CustomNotification;
-use rmcp::model::CustomRequest;
 use rmcp::model::DEFAULT_MRTR_MAX_ROUNDS;
 use rmcp::model::Extensions;
 use rmcp::model::ListResourceTemplatesResult;
@@ -209,16 +206,6 @@ impl RmcpClient {
         .await
     }
 
-    pub async fn call_tool(
-        &self,
-        name: String,
-        arguments: Option<serde_json::Value>,
-        meta: Option<serde_json::Value>,
-        timeout: Option<Duration>,
-    ) -> Result<CallToolResult> {
-        self.call_tool_observed(name, arguments, meta, timeout, ToolCallObservation::default()).await
-    }
-
     /// Report conservative dispatch admission and preserve cancellation custody.
     pub async fn call_tool_observed(
         &self,
@@ -335,58 +322,6 @@ impl RmcpClient {
             completion_unknown: false,
         }
         .into()
-    }
-
-    pub async fn send_custom_notification(
-        &self,
-        method: &str,
-        params: Option<serde_json::Value>,
-    ) -> Result<()> {
-        self.run_service_operation(
-            ServiceOperation::CustomNotification,
-            /*timeout*/ None,
-            move |service, _tracker| {
-                let params = params.clone();
-                async move {
-                    service
-                        .send_notification(ClientNotification::CustomNotification(
-                            CustomNotification {
-                                method: method.to_string(),
-                                params,
-                                extensions: Extensions::new(),
-                            },
-                        ))
-                        .await
-                }
-                .boxed()
-            },
-        )
-        .await
-    }
-
-    pub async fn send_custom_request(
-        &self,
-        method: &str,
-        params: Option<serde_json::Value>,
-    ) -> Result<ServerResult> {
-        self.run_service_operation(
-            ServiceOperation::CustomRequest,
-            /*timeout*/ None,
-            move |service, tracker| {
-                let params = params.clone();
-                async move {
-                    send_tracked_request(
-                        service,
-                        tracker,
-                        ClientRequest::CustomRequest(CustomRequest::new(method, params)),
-                        rmcp::service::PeerRequestOptions::no_options(),
-                    )
-                    .await
-                }
-                .boxed()
-            },
-        )
-        .await
     }
 }
 

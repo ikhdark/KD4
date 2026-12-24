@@ -48,6 +48,7 @@ where
         outgoing_tx,
         capabilities.contains_name(CAUSAL_INPUTS_CAPABILITY)?,
         capabilities.contains_name(NESTED_PARENT_JOIN_CAPABILITY)?,
+        capabilities.contains_name(codex_code_mode_protocol::host::NESTED_PARENT_GAP_CAPABILITY)?,
         capabilities.contains_name(OUTPUT_ATTRIBUTION_CAPABILITY)?,
     ));
     let state = Arc::new(HostState::new(Arc::clone(&peer)));

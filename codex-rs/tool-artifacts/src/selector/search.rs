@@ -1,4 +1,5 @@
 //! Search bounded snapshots, account for matches and price hydrated context.
+use codex_protocol::artifact::script_pages::serialized_len;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -22,6 +23,7 @@ use crate::{
     selection_cancelled,
 };
 use crate::canonical::metadata::canonical_line_starts;
+use crate::selector::line_index::SelectorSource;
 use crate::selector::pricing::{SelectorPartCost, SelectorResponseCost};
 use crate::selector::ranges::{invalid_selector_result, selector_range, selector_range_and_children};
 
@@ -79,7 +81,7 @@ impl SearchHydration {
             envelope[if cost.0 { "text" } else { "data_base64" }] = Value::String(String::new());
             Some(cost)
         };
-        let serialized_bytes = envelope.to_string().len().saturating_add(body.map_or(0, |(_, len)| len));
+        let serialized_bytes = serialized_len(&envelope).ok()?.saturating_add(body.map_or(0, |(_, len)| len));
         Some(Self { envelope, range, body, serialized_bytes })
     }
 
@@ -213,6 +215,7 @@ pub(crate) fn search_argument_error(selector: &ToolOutputSelector, retained_byte
 pub(crate) struct CommandSearchSnapshot {
     bytes: Vec<u8>,
     metadata: LogicalArtifactMetadata,
+    checkpoints: OnceLock<Vec<usize>>,
 }
 
 impl CommandSearchSnapshot {
@@ -226,7 +229,7 @@ impl CommandSearchSnapshot {
             json_pointers: CanonicalJsonIndex::default(), sections: Vec::new(),
             line_starts: canonical_line_starts(&bytes).unwrap_or_default(), segments: Vec::new(),
         };
-        Self { bytes, metadata }
+        Self { bytes, metadata, checkpoints: OnceLock::new() }
     }
 
     pub(crate) fn select_cancellable(
@@ -236,7 +239,13 @@ impl CommandSearchSnapshot {
         source_bytes: usize,
         cancellation: Option<&CancellationToken>,
     ) -> ToolOutputSelectorResult {
-        search_logical_artifact((&self.metadata, &self.bytes), selector, SearchBudget::SelectorBytes(wire_bytes), source_bytes, &[], None, cancellation)
+        let source = match SelectorSource::new(
+            &self.metadata, &self.bytes, std::slice::from_ref(&selector), &self.checkpoints, cancellation,
+        ) {
+            Ok(source) => source,
+            Err(error) => return invalid_selector_result(selector, error.for_model()),
+        };
+        search_logical_artifact(&source, selector, SearchBudget::SelectorBytes(wire_bytes), source_bytes, &[], None, cancellation)
     }
 }
 
@@ -383,7 +392,7 @@ impl SearchPage<'_> {
 }
 
 pub(crate) fn search_logical_artifact(
-    (metadata, snapshot): (&LogicalArtifactMetadata, &[u8]),
+    source: &SelectorSource<'_>,
     selector: ToolOutputSelector,
     budget: SearchBudget,
     source_bytes: usize,
@@ -394,9 +403,7 @@ pub(crate) fn search_logical_artifact(
     if selection_cancelled(cancellation) {
         return invalid_selector_result(selector, RECOVERY_SELECTION_CANCELLED);
     }
-    if metadata.line_starts.is_empty() {
-        return super::ranges::missing_line_index(selector, "line/search");
-    }
+    let (metadata, snapshot) = (source.metadata, source.snapshot);
     let (query, regex, start_byte, max_results, context_lines, case_insensitive, enclosing, exact_match_count) =
         match &selector {
             ToolOutputSelector::Search {
@@ -584,10 +591,10 @@ pub(crate) fn search_logical_artifact(
                 && section.value.as_ref().is_some_and(|value| value["parse_complete"] == true)),
     };
     let contexts = indexed_matches.iter().map(|&(match_start, match_end)| {
-        let line = metadata.line_starts.partition_point(|start| *start <= match_start as u64).max(1);
-        let end_line = metadata.line_starts.partition_point(|start| *start <= match_end.saturating_sub(1) as u64).max(line);
+        let line = source.line_at(match_start as u64);
+        let end_line = source.line_at(match_end.saturating_sub(1) as u64).max(line);
         let mut start = line.saturating_sub(context_lines).max(1);
-        let mut end = end_line.saturating_add(context_lines).min(metadata.line_starts.len());
+        let mut end = end_line.saturating_add(context_lines).min(source.line_count());
         let mut enclosing_item = None;
         if enclosing && let Some((section, range)) = metadata.sections.iter()
             .filter(|section| section.id.starts_with("code:") && (code_index.is_none()
@@ -596,8 +603,8 @@ pub(crate) fn search_logical_artifact(
             .filter(|(_, range)| range.start <= match_start as u64 && match_end as u64 <= range.end)
             .min_by_key(|(_, range)| range.len())
         {
-            start = start.min(metadata.line_starts.partition_point(|offset| *offset <= range.start).max(1));
-            end = end.max(metadata.line_starts.partition_point(|offset| *offset < range.end).max(1));
+            start = start.min(source.line_at(range.start));
+            end = end.max(source.line_at(range.end.saturating_sub(1)));
             // New snapshots retain identity on each range rather than
             // serializing the directory for searches. Old snapshots still
             // recover identity from their retained outline.
@@ -646,8 +653,8 @@ pub(crate) fn search_logical_artifact(
         candidate
     };
     let fits = |candidate: &ToolOutputSelectorResult, body_bytes: usize| {
-        let serialized = serde_json::to_vec(candidate)
-            .map_or(usize::MAX, |bytes| bytes.len().saturating_add(body_bytes));
+        let serialized = serialized_len(candidate)
+            .map_or(usize::MAX, |bytes| bytes.saturating_add(body_bytes));
         match budget {
             SearchBudget::ResponseTokens(ceiling) => previous_cost.with_next(
                 SelectorPartCost {
@@ -699,7 +706,7 @@ pub(crate) fn search_logical_artifact(
             if selection_cancelled(cancellation) {
                 return invalid_selector_result(selector, RECOVERY_SELECTION_CANCELLED);
             }
-            let Some(range) = selector_range_and_children(child, metadata).ok().and_then(|entry| entry.0)
+            let Some(range) = selector_range_and_children(child, source).ok().and_then(|entry| entry.0)
             else {
                 missing.push(child.clone());
                 continue;
@@ -733,7 +740,7 @@ pub(crate) fn search_logical_artifact(
         if fallback.is_none() {
             let mut coordinates = build_result(count);
             let missing = coordinates.child_selectors.iter().map(|child| {
-                match selector_range(child, metadata) {
+                match selector_range(child, source) {
                     Ok(Some(range)) => ToolOutputSelector::Bytes { start: range.start, end: range.end },
                     _ => child.clone(),
                 }

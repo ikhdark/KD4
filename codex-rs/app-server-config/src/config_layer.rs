@@ -13,7 +13,6 @@ use codex_config::ConfigLayerSource;
 /// function instead of a `From` implementation.
 fn config_layer_source_to_api(source: ConfigLayerSource) -> ApiConfigLayerSource {
     match source {
-        ConfigLayerSource::Mdm { domain, key } => ApiConfigLayerSource::Mdm { domain, key },
         ConfigLayerSource::System { file } => ApiConfigLayerSource::System { file },
         // Cloud tiers are distinct internally; the public API keeps its existing tag.
         ConfigLayerSource::CloudBaseline { id, name }
@@ -28,9 +27,6 @@ fn config_layer_source_to_api(source: ConfigLayerSource) -> ApiConfigLayerSource
         ConfigLayerSource::SessionFlags => ApiConfigLayerSource::SessionFlags,
         ConfigLayerSource::LegacyManagedConfigTomlFromFile { file } => {
             ApiConfigLayerSource::LegacyManagedConfigTomlFromFile { file }
-        }
-        ConfigLayerSource::LegacyManagedConfigTomlFromMdm => {
-            ApiConfigLayerSource::LegacyManagedConfigTomlFromMdm
         }
     }
 }

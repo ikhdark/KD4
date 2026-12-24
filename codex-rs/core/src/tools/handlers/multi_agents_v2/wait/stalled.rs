@@ -4,7 +4,9 @@ use super::AgentPath;
 use super::AgentStatus;
 use super::InterAgentCommunication;
 use super::communication_from_plaintext_message;
+use crate::agent::control::is_strict_descendant;
 use crate::agent::status::is_final;
+use crate::agent::task_coordinator::TerminalRecovery;
 use crate::agent::task_coordinator::TypedFollowupAttempt;
 use crate::agent_communication::AgentCommunicationContext;
 use crate::agent_communication::AgentCommunicationKind;
@@ -53,7 +55,7 @@ pub(super) async fn nudge_stalled_assignments(
         {
             break;
         }
-        if !is_strict_agent_descendant(&author, &binding.agent_path) {
+        if !is_strict_descendant(&binding.agent_path, author.as_str()) {
             continue;
         }
         let Some(thread_id) = binding
@@ -67,19 +69,24 @@ pub(super) async fn nudge_stalled_assignments(
         if !runtime_status_allows_nonproductive_recovery(&status) {
             // Status watches can see terminal before post-dispatch retains it.
             // The coordinator fences this fallback behind live/durable custody.
-            if let Ok(path) = AgentPath::try_from(binding.agent_path.as_str()) {
-                match coordinator
-                    .seal_missing_receipt_for_attempt(&path, thread_id, &status, binding.attempt_id)
-                    .await
-                {
-                    Ok(Some(receipt)) => coordinator.maybe_emit_terminal_metrics(
-                        receipt.assignment_id, &turn.session_telemetry,
-                    ).await,
-                    Ok(None) => {}
-                    Err(error) => tracing::warn!(target: super::WAIT_TRACE_TARGET, %error, "terminal receipt recovery remains pending"),
+            let Ok(path) = AgentPath::try_from(binding.agent_path.as_str()) else {
+                continue;
+            };
+            match coordinator
+                .seal_missing_receipt_for_attempt(&path, thread_id, &status, binding.attempt_id)
+                .await
+            {
+                Ok(TerminalRecovery::Sealed(assignment_id)) => {
+                    coordinator.maybe_emit_terminal_metrics(assignment_id, &turn.session_telemetry).await;
+                    continue;
+                }
+                Ok(TerminalRecovery::SettledOrPending) => continue,
+                Ok(TerminalRecovery::Unattributed) => {}
+                Err(error) => {
+                    tracing::warn!(target: super::WAIT_TRACE_TARGET, %error, "terminal receipt recovery remains pending");
+                    continue;
                 }
             }
-            continue;
         }
         if session
             .input_queue
@@ -181,7 +188,7 @@ async fn deliver_stalled_nudge(
         return false;
     };
     let Some(receiver_path) = receiver.agent_path.filter(|path| {
-        path.as_str() == binding.agent_path && is_strict_agent_descendant(&author, path.as_str())
+        path.as_str() == binding.agent_path && is_strict_descendant(path.as_str(), author.as_str())
     }) else {
         return false;
     };
@@ -258,10 +265,4 @@ fn stalled_assignment_nudge(author: AgentPath, recipient: AgentPath) -> InterAge
 
 fn runtime_status_allows_nonproductive_recovery(status: &AgentStatus) -> bool {
     matches!(status, AgentStatus::NotFound) || !is_final(status)
-}
-
-fn is_strict_agent_descendant(caller: &AgentPath, candidate: &str) -> bool {
-    let mut prefix = caller.to_string();
-    prefix.push('/');
-    candidate.starts_with(&prefix)
 }

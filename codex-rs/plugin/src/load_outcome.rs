@@ -71,13 +71,13 @@ pub struct PluginLoadOutcome<M> {
     load_warnings: Arc<[String]>,
 }
 
-impl<M: Clone> Default for PluginLoadOutcome<M> {
+impl<M> Default for PluginLoadOutcome<M> {
     fn default() -> Self {
         Self::from_plugins(Vec::new())
     }
 }
 
-impl<M: Clone> PluginLoadOutcome<M> {
+impl<M> PluginLoadOutcome<M> {
     pub fn from_plugins(plugins: Vec<LoadedPlugin<M>>) -> Self {
         let capability_summaries = active_plugins(&plugins)
             .filter_map(plugin_capability_summary_from_active)
@@ -98,19 +98,6 @@ impl<M: Clone> PluginLoadOutcome<M> {
     pub fn load_warnings(&self) -> &[String] {
         &self.load_warnings
     }
-
-    pub fn effective_mcp_servers(&self) -> HashMap<String, M> {
-        let mut mcp_servers = HashMap::new();
-        for plugin in active_plugins(&self.plugins) {
-            for (name, config) in &plugin.mcp_servers {
-                mcp_servers
-                    .entry(name.clone())
-                    .or_insert_with(|| config.clone());
-            }
-        }
-        mcp_servers
-    }
-
 
     pub fn effective_plugin_hook_sources(&self) -> Vec<PluginHookSource> {
         active_plugins(&self.plugins)

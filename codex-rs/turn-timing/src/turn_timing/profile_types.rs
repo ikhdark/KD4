@@ -148,7 +148,8 @@ pub struct TimingMilestones {
 }
 
 /// Kind of cross-continuation convergence notice delivered to the model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConvergenceGuardNotice {
     ProgressAssessment,
     BatchingAdvice,

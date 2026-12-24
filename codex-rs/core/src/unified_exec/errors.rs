@@ -50,6 +50,8 @@ pub(crate) enum UnifiedExecError {
     StdinProcessExited { process_id: u32 },
     #[error("{message}")]
     StdinModeRefused { message: &'static str },
+    #[error("stdin admission deadline expired; no input was queued")]
+    StdinQueueTimeout,
     #[error("stdin chunk contains {actual} bytes; limit is {limit} bytes; input was not accepted")]
     StdinInputTooLarge { actual: usize, limit: usize },
     #[error(

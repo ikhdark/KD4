@@ -150,7 +150,8 @@ impl SamplingRequestSignalCollector {
             return false;
         }
         let is_update = |outcome: &SamplingToolOutcome| {
-            outcome.plan.is_some() && outcome.plan_status_revision.as_deref() == Some(revision)
+            !outcome.review_gap && outcome.plan.is_some()
+                && outcome.plan_status_revision.as_deref() == Some(revision)
         };
         match rest {
             [] => state.code_mode_nested_tool_count == 0
@@ -204,6 +205,30 @@ impl SamplingRequestSignalCollector {
         })
     }
 
+    /// Once sibling calls have drained, the answer must still describe the
+    /// candidate admitted by the specific delivering exec or wait call.
+    pub(crate) async fn settle_delivery_scope(
+        &self,
+        session: &crate::session::Session,
+        turn: &crate::session::TurnContext,
+        tracker: &crate::tools::context::SharedTurnDiffTracker,
+    ) -> Option<crate::session::candidate_review::DeliveryScope> {
+        let scope = {
+            let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let delivery = state.explicit_completion.as_ref()?;
+            if !delivery.delivery_verified || state.conflicting_explicit_completions {
+                return None;
+            }
+            state.call_for_ordinal(delivery.ordinal)
+                .and_then(|call| crate::session::candidate_review::DeliveryScope::take(turn, call))
+        };
+        if let Some(scope) = scope && scope.is_current(session, turn, tracker).await {
+            return Some(scope);
+        }
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).explicit_completion = None;
+        None
+    }
+
     pub(crate) fn explicit_completion(&self) -> Option<AuthoritativeWaitOwnerResult> {
         let state = self
             .state
@@ -231,6 +256,11 @@ impl SamplingRequestSignalCollector {
         if state.conflicting_explicit_completions
             || !state.all_outcomes_recorded()
             || state.outcomes.iter().any(|outcome| {
+                // Only this delivery's own cell rechecked its nested plan results
+                // after settlement. A sibling gap is not cleared by tool success.
+                if *delivery_verified && outcome.review_gap && !admitted_cell(outcome) {
+                    return true;
+                }
                 let successful_terminal = outcome.kind == SamplingToolOutcomeKind::Success
                     && outcome.background_process_id.is_none();
                 let consumed_process = outcome.kind == SamplingToolOutcomeKind::Yielded

@@ -21,6 +21,7 @@ use crate::state::SamplingAdmission;
 use crate::state::TurnTerminalCoordinator;
 use crate::stream_events_utils::InFlightToolCall;
 use crate::stream_events_utils::InFlightToolResult;
+use crate::tools::code_mode::PendingContinuationAcknowledgment;
 use crate::tools::context::RequiredToolTerminal;
 use crate::tools::parallel::ToolCallRuntime;
 use crate::turn_timing::TurnTimingState;
@@ -128,6 +129,15 @@ async fn background_completion_receipts(
         .collect()
 }
 
+enum BackgroundCompletionDestination {
+    ValidationBeforeHistory(Vec<u32>),
+    FinalTool {
+        call_id: String,
+        response_items: Vec<ResponseItem>,
+        pending_continuation_ack: Option<PendingContinuationAcknowledgment>,
+    },
+}
+
 /// A sampling boundary can follow a response with no tool relay, or a
 /// validation can become ready after the relay's final sweep. Commit these
 /// receipts before history capture, without waiting for running commands.
@@ -139,6 +149,22 @@ pub(super) async fn collect_ready_validation_before_history(
     if process_ids.is_empty() {
         return Ok(Vec::new());
     }
+    collect_and_commit_background(
+        sess,
+        turn_context,
+        BackgroundCompletionDestination::ValidationBeforeHistory(process_ids),
+    )
+    .await
+}
+
+/// Acquire commit ownership before polling can acknowledge output. If the turn
+/// worker drops, stop polling but persist the collected prefix and any final
+/// tool response before terminal history is flushed.
+async fn collect_and_commit_background(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    destination: BackgroundCompletionDestination,
+) -> std::io::Result<Vec<BackgroundCommandCompletion>> {
     let stop_collection = CancellationToken::new();
     let _stop_collection_on_drop = stop_collection.clone().drop_guard();
     let commit_owner = sess.retain_tool_dispatch_commit();
@@ -149,6 +175,10 @@ pub(super) async fn collect_ready_validation_before_history(
         .spawn(async move {
             let _commit_owner = commit_owner;
             let mut receipts = Vec::with_capacity(BACKGROUND_COMPLETION_LIMIT);
+            let process_ids = match &destination {
+                BackgroundCompletionDestination::ValidationBeforeHistory(ids) => Some(ids.as_slice()),
+                BackgroundCompletionDestination::FinalTool { .. } => None,
+            };
             tokio::select! {
                 biased;
                 _ = stop_collection.cancelled() => {}
@@ -156,13 +186,31 @@ pub(super) async fn collect_ready_validation_before_history(
                     turn_context.model_info.truncation_policy.into(),
                     BACKGROUND_COMPLETION_OUTPUT_TOKENS,
                     BACKGROUND_COMPLETION_LIMIT,
-                    Some(&process_ids),
+                    process_ids,
                     &mut receipts,
                 ) => {}
             }
-            if !receipts.is_empty() {
-                let items = background_completion_receipts(&sess, &receipts).await;
-                sess.record_conversation_items(&turn_context, &items).await?;
+            let items = background_completion_receipts(&sess, &receipts).await;
+            match destination {
+                BackgroundCompletionDestination::ValidationBeforeHistory(_) => {
+                    if !items.is_empty() {
+                        sess.record_conversation_items(&turn_context, &items).await?;
+                    }
+                }
+                BackgroundCompletionDestination::FinalTool {
+                    call_id,
+                    mut response_items,
+                    pending_continuation_ack,
+                } => {
+                    response_items.extend(items);
+                    sess.record_tool_completion_ordered(
+                        &turn_context,
+                        &call_id,
+                        &response_items,
+                        pending_continuation_ack,
+                    )
+                    .await?;
+                }
             }
             Ok(receipts)
         })
@@ -281,40 +329,16 @@ pub(super) async fn drain_in_flight_with_buffer(
                 return Ok(Vec::new());
             }
 
-            // Hand the final response and its background batch to an ordered
-            // commit owner before any poll can acknowledge output. If the turn
-            // worker is aborted, stop polling but commit the collected prefix
-            // under the same turn and call, before terminal history is flushed.
-            let stop_collection = CancellationToken::new();
-            let _stop_collection_on_drop = stop_collection.clone().drop_guard();
-            let commit_owner = sess.retain_tool_dispatch_commit();
-            let sess = Arc::clone(&sess);
-            let turn_context = Arc::clone(&turn_context);
-            let terminal_tasks = sess.terminal_tasks.clone();
-            terminal_tasks
-                .spawn(async move {
-                    let _commit_owner = commit_owner;
-                    let mut receipts = Vec::with_capacity(BACKGROUND_COMPLETION_LIMIT);
-                    tokio::select! {
-                        biased;
-                        _ = stop_collection.cancelled() => {}
-                        () = sess.services.unified_exec_manager.collect_exited_background_results(
-                            turn_context.model_info.truncation_policy.into(),
-                            BACKGROUND_COMPLETION_OUTPUT_TOKENS,
-                            BACKGROUND_COMPLETION_LIMIT,
-                            None,
-                            &mut receipts,
-                        ) => {}
-                    }
-                    response_items.extend(background_completion_receipts(&sess, &receipts).await);
-                    sess.record_tool_completion_ordered(
-                        &turn_context, &call_id, &response_items, pending_continuation_ack,
-                    )
-                    .await?;
-                    Ok::<_, std::io::Error>(receipts)
-                })
-                .await
-                .map_err(std::io::Error::other)?
+            collect_and_commit_background(
+                &sess,
+                &turn_context,
+                BackgroundCompletionDestination::FinalTool {
+                    call_id,
+                    response_items,
+                    pending_continuation_ack,
+                },
+            )
+            .await
         };
         tokio::pin!(commit);
         let commit_result = loop {

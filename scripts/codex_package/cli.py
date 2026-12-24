@@ -58,6 +58,7 @@ from .version import read_workspace_version
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Build a canonical Codex package directory and optional archive.",
+        allow_abbrev=False,
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
@@ -154,14 +155,6 @@ def parse_args() -> argparse.Namespace:
             "Skip the Codex Cargo build only when source, recipe, and output "
             "fingerprints match; otherwise fail. Ripgrep still builds unless "
             "--rg-bin is provided."
-        ),
-    )
-    parser.add_argument(
-        "--force-source-rebuild",
-        action="store_true",
-        help=(
-            "Compatibility flag: source builds already invoke Cargo by default. "
-            "Incompatible with --skip-build-if-present."
         ),
     )
     parser.add_argument(
@@ -1012,10 +1005,6 @@ def validate_cli_request(
                 "--skip-build-if-present cannot be combined with source binary "
                 f"overrides: {', '.join(ignored_source_flags)}"
             )
-        if getattr(args, "force_source_rebuild", False):
-            raise RuntimeError(
-                "--skip-build-if-present cannot be combined with --force-source-rebuild."
-            )
 
     force = bool(getattr(args, "force", False))
     reuse_package_dir = bool(getattr(args, "reuse_package_dir", False))
@@ -1128,7 +1117,6 @@ def resolve_source_outputs(
             "prebuilt code-mode host executable",
             "--code-mode-host-bin",
         ),
-        force_rebuild=getattr(args, "force_source_rebuild", False),
         release_version=getattr(args, "release_version", None),
     )
 

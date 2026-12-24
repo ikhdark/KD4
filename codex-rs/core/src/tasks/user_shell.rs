@@ -348,12 +348,11 @@ async fn execute_local_user_shell_command(
         network_sandbox_policy: permission_profile.network_sandbox_policy(),
         arg0: None,
     };
-    let stdout_stream = Some(StdoutStream {
+    let stdout_stream = StdoutStream {
         sub_id: turn_context.sub_id.clone(),
         call_id: call_id.to_string(),
         tx_event: session.get_tx_event(),
-        delivery_recovery: None,
-    });
+    };
 
     // Let the executor own cancellation and drain the captured streams before
     // returning. Dropping its future loses both the bytes and process outcome.

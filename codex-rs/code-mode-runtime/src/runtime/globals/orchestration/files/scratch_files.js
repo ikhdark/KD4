@@ -1,4 +1,4 @@
-function installScratchFiles({patchHash}) {
+function installScratchFiles({patchHash}, applyInverse) {
   // Scratch files stay inside the ordinary guarded patch and mutation ledger.
   // Only this cell's confirmed creates may be removed, never a discovered file.
   const scratch = new Map();
@@ -20,25 +20,31 @@ function installScratchFiles({patchHash}) {
     if (hashes.some(hash => !patchHash(hash)) || new Set(add.map(([p]) => p.toLowerCase())).size !== add.length)
       throw new Error("oversized or duplicate scratch file");
     const patch = await apply_patch_plan({add});
-    if (!patch.success || !patch.changes_exact || patch.outcome !== PatchOutcome.Committed ||
-        patch.changes.length !== add.length || patch.changes.some((change,i) =>
-          change.kind !== PatchChangeKind.Add || change.write_receipt?.sha256 !== hashes[i]))
+    if (!exactCommit(patch) || patch.changes?.length !== add.length || patch.changes.some((change,i) =>
+          change.kind !== PatchChangeKind.Add || change.write_receipt?.sha256 !== hashes[i] ||
+          !change.write_receipt.publication))
       throw Object.assign(new Error("scratch creation unverified; reconcile receipt, do not replay"), {evidence:patch});
-    add.forEach(([path],i) => scratch.set(path, hashes[i]));
+    add.forEach(([path],i) => {
+      const [endpoint, object] = patch.changes[i].write_receipt.publication;
+      scratch.set(path, [path, hashes[i], endpoint, object]);
+    });
     return patch;
   };
   const removeScratch = async names => {
     const targets = names === undefined ? [...scratch.keys()] : names.map(scratchPath);
     if (!targets.length) return;
-    const remove = targets.map(path => {
+    const guard = targets.map(path => {
       if (!scratch.has(path)) throw new Error("not a scratch create owned by this cell: " + path);
-      return [path, scratch.get(path)];
+      return scratch.get(path);
     });
-    const patch = await apply_patch_plan({remove});
-    if (!patch.success || !patch.changes_exact || patch.outcome !== PatchOutcome.Committed ||
-        patch.changes.length !== remove.length || patch.changes.some(change => change.kind !== PatchChangeKind.Delete))
-      throw Object.assign(new Error("scratch cleanup unverified; reconcile changed paths"), {evidence:patch});
+    // Consume claims before dispatch. A rewritten or interrupted cleanup
+    // may already have removed the files; the names cannot be replayed.
     targets.forEach(path => scratch.delete(path));
+    const remove = guard.map(([path, hash]) => [path, hash]);
+    const patch = await applyInverse({remove}, new Map(guard.map(([path,,endpoint,object]) => [path, [endpoint, object]])));
+    if (!exactCommit(patch) || patch.changes?.length !== remove.length ||
+        patch.changes.some(change => change.kind !== PatchChangeKind.Delete))
+      throw Object.assign(new Error("scratch cleanup unverified; reconcile changed paths, do not replay"), {evidence:patch});
     return patch;
   };
   Object.defineProperty(globalThis, "write_scratch_files", {value:writeScratch});

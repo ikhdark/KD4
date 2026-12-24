@@ -17,6 +17,7 @@ mod migrations;
 mod model;
 mod runtime;
 mod telemetry;
+pub mod thread_metadata_codec;
 
 pub use model::CreatedProject;
 pub use model::LogEntry;
@@ -32,11 +33,8 @@ pub use runtime::InputReceipt;
 pub use runtime::connect_sqlite_pool_with_retry;
 
 pub use audit::ThreadStateAuditRow;
-pub use audit::read_thread_state_audit_rows;
 pub use extract::RolloutProviderAttribution;
 pub use extract::ThreadMetadataRolloutReducer;
-/// Apply one protocol item in memory. Use [`StateRuntime`] for persistence.
-pub use extract::apply_rollout_item;
 pub use extract::apply_rollout_items;
 pub use extract::latest_rollout_recency_at;
 pub use extract::rollout_item_affects_thread_metadata;
@@ -66,16 +64,13 @@ pub use runtime::ThreadGitCompatibilityPrepare;
 pub use runtime::ThreadGitCompatibilityRecord;
 pub use runtime::ThreadMetadataPatchCommit;
 pub use runtime::ThreadSpawnEdgeWriteError;
-pub use runtime::backup_runtime_db_for_fresh_start;
 pub use runtime::is_sqlite_corruption_error;
-pub use runtime::logs_db_filename;
 pub use runtime::logs_db_path;
 pub use runtime::runtime_db_path_for_corruption_error;
 pub use runtime::runtime_db_paths;
 pub use runtime::sqlite_error_detail_is_corruption;
 pub use runtime::sqlite_error_detail_is_lock;
 pub use runtime::sqlite_integrity_check;
-pub use runtime::state_db_filename;
 pub use runtime::state_db_path;
 pub use telemetry::DbTelemetry;
 pub use telemetry::DbTelemetryHandle;

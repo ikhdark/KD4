@@ -37,8 +37,6 @@ enum ServiceOperation {
     ListPage(&'static str),
     ReadResource,
     CallTool,
-    CustomNotification,
-    CustomRequest,
 }
 
 impl ServiceOperation {
@@ -47,8 +45,6 @@ impl ServiceOperation {
             Self::ListPage(method) => (method, false),
             Self::ReadResource => ("resources/read", false),
             Self::CallTool => ("tools/call", dispatch_started),
-            Self::CustomNotification => ("notifications/custom", false),
-            Self::CustomRequest => ("requests/custom", false),
         };
         ClientOperationError::Timeout {
             label: label.to_string(),

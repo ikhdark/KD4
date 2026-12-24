@@ -2,6 +2,7 @@ use super::*;
 use codex_model_provider::SharedModelProvider;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::config_types::ServiceTier;
+use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::ValidationAttempt;
 
@@ -299,6 +300,41 @@ pub(crate) struct SessionSettingsUpdate {
     pub(crate) app_server_client_version: Option<String>,
 }
 
+impl From<ThreadSettingsOverrides> for SessionSettingsUpdate {
+    fn from(thread_settings: ThreadSettingsOverrides) -> Self {
+        let ThreadSettingsOverrides {
+            open_remote_project: _,
+            cwd,
+            workspace_roots,
+            profile_workspace_roots,
+            approval_policy,
+            permission_profile,
+            active_permission_profile,
+            windows_sandbox_level,
+            model,
+            effort,
+            summary,
+            service_tier,
+            personality,
+        } = thread_settings;
+        Self {
+            cwd,
+            workspace_roots,
+            profile_workspace_roots,
+            approval_policy,
+            permission_profile,
+            active_permission_profile,
+            windows_sandbox_level,
+            model,
+            reasoning_effort: effort,
+            reasoning_summary: summary,
+            service_tier,
+            personality,
+            ..Default::default()
+        }
+    }
+}
+
 impl SessionSettingsUpdate {
     pub(crate) fn is_empty(&self) -> bool {
         self.cwd.is_none()
@@ -338,25 +374,11 @@ pub(super) fn append_startup_config_warnings(
         // config.toml, so advising them to edit that file cannot help.
         let effective_config = config.config_layer_stack.effective_config();
         let feature_config = effective_config.get("features").and_then(TomlValue::as_table);
-        let feature_origins = std::cell::OnceCell::new();
         let user_config_file = config_path.display().to_string();
         if let Some(event) = codex_features::unknown_features_warning_event_with_origins(
             feature_config,
             &user_config_file,
-            |key| {
-                let origins = feature_origins.get_or_init(|| {
-                    config.config_layer_stack.origins_for_effective_config(&effective_config)
-                });
-                let metadata =
-                    origins.get(&codex_config::config_origin_key(&["features", key]))?;
-                if matches!(metadata.name, codex_config::ConfigLayerSource::User { .. }) {
-                    return None;
-                }
-                Some(codex_config::format_config_layer_source(
-                    &metadata.name,
-                    CONFIG_TOML_FILE,
-                ))
-            },
+            |key| config.config_layer_stack.feature_warning_origin(key),
         ) {
             post_session_configured_events.push(event);
         }

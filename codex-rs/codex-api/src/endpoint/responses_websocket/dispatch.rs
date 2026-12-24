@@ -51,28 +51,6 @@ impl Drop for ResponseConnectionLease<'_> {
 }
 
 impl ResponsesWebsocketConnection {
-    /// Override the connection observer for this physical request only.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn stream_request_with_payload_observer(
-        &self,
-        request: &ResponsesWsRequest,
-        connection_reused: bool,
-        turn_state: Option<Arc<OnceLock<String>>>,
-        response_idle_timeout: Option<Duration>,
-        queue_started: impl FnOnce(),
-        capture_digest: bool,
-        dispatch_ready: impl FnOnce(Bytes, Option<String>) + Send + 'static,
-        stream_established: impl FnOnce() + Send + 'static,
-        transport_attempt: Option<Arc<dyn Fn() + Send + Sync>>,
-        request_telemetry: Option<Arc<dyn WebsocketTelemetry>>,
-    ) -> Result<ResponseStream, ApiError> {
-        self.stream_request_with_catalog_observer(
-            request, connection_reused, turn_state, response_idle_timeout, queue_started,
-            capture_digest, dispatch_ready, stream_established, transport_attempt,
-            request_telemetry, |_| {},
-        ).await
-    }
-
     /// Catalog metadata belongs to this physical request, not the socket's next user.
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_request_with_catalog_observer(
@@ -319,7 +297,7 @@ async fn send_websocket_request(
         observer();
     }
     let result = ws_stream
-        .send(Message::Text(request_text), idle_timeout)
+        .send(Message::Text(request_text), idle_timeout, telemetry.cloned())
         .await;
 
     if let Some(t) = telemetry.as_ref() {

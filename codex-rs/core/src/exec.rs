@@ -7,7 +7,6 @@ use std::io;
 
 use std::path::PathBuf;
 use std::process::ExitStatus;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -292,53 +291,11 @@ impl ExecCapturePolicy {
 
 }
 
-mod delivery_recovery;
-pub use delivery_recovery::OutputDeltaRecovery;
-
 #[derive(Clone)]
-pub struct StdoutStream {
+pub(crate) struct StdoutStream {
     pub sub_id: String,
     pub call_id: String,
     pub tx_event: Sender<Event>,
-    pub(crate) delivery_recovery: Option<Arc<OutputDeltaRecovery>>,
-}
-
-impl StdoutStream {
-    pub fn with_delivery_recovery(
-        sub_id: String,
-        call_id: String,
-        tx_event: Sender<Event>,
-        cap: usize,
-    ) -> (Self, Arc<OutputDeltaRecovery>) {
-        let recovery = Arc::new(OutputDeltaRecovery::new(cap));
-        let stream = Self {
-            sub_id,
-            call_id,
-            tx_event,
-            delivery_recovery: Some(Arc::clone(&recovery)),
-        };
-        (stream, recovery)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn process_exec_tool_call(
-    params: ExecParams,
-    permission_profile: &PermissionProfile,
-    sandbox_cwd: &AbsolutePathBuf,
-    windows_sandbox_workspace_roots: &[AbsolutePathBuf],
-    stdout_stream: Option<StdoutStream>,
-) -> Result<ExecToolCallOutput> {
-    let exec_req = build_exec_request_async(
-        params,
-        permission_profile,
-        sandbox_cwd,
-        windows_sandbox_workspace_roots,
-    )
-    .await?;
-
-    // Route through the sandboxing module for a single, unified execution path.
-    crate::sandboxing::execute_env(exec_req, stdout_stream).await
 }
 
 /// Builds a direct execution request for async command consumers.
@@ -400,7 +357,7 @@ pub fn build_exec_request(
 
 pub(crate) async fn execute_exec_request(
     exec_request: ExecRequest,
-    stdout_stream: Option<StdoutStream>,
+    stdout_stream: StdoutStream,
 ) -> Result<ExecToolCallOutput> {
     let ExecRequest {
         command,
@@ -485,11 +442,11 @@ struct RawExecToolCallOutput {
 }
 
 /// This is a general-purpose function for executing a command specified by
-/// [ExecParams]. Events are reported via `stdout_stream`, if specified.
+/// [ExecParams]. Events are reported via `stdout_stream`.
 /// Commands always run with full network access.
 async fn exec(
     params: ExecParams,
-    stdout_stream: Option<StdoutStream>,
+    stdout_stream: StdoutStream,
 ) -> Result<RawExecToolCallOutput> {
     let ExecParams {
         command,

@@ -400,6 +400,34 @@ async fn cli_main(
     reject_root_strict_config_for_subcommand(root_strict_config, &subcommand)?;
     if let Some(subcommand) = subcommand.as_ref() {
         profile_v2_for_subcommand(&root, subcommand)?;
+        if root.cwd.is_some() {
+            match subcommand {
+                Subcommand::Login(_)
+                | Subcommand::Logout(_)
+                | Subcommand::Plugin(_)
+                | Subcommand::Completion(_)
+                | Subcommand::Debug(DebugCommand {
+                    subcommand: DebugSubcommand::Models,
+                })
+                | Subcommand::Execpolicy(_)
+                | Subcommand::StdioToUds(_)
+                | Subcommand::Features(_) => anyhow::bail!(
+                    "root `--cd` is not supported for this command; launch from the intended directory"
+                ),
+                // App server, sandbox, and doctor validate their own modes below.
+                Subcommand::Exec(_)
+                | Subcommand::Mcp(_)
+                | Subcommand::AppServer(_)
+                | Subcommand::App(_)
+                | Subcommand::Doctor(_)
+                | Subcommand::TaskUsageRead { .. }
+                | Subcommand::Sandbox(_)
+                | Subcommand::Debug(DebugCommand {
+                    subcommand: DebugSubcommand::PromptInput(_),
+                })
+                | Subcommand::Apply(_) => {}
+            }
+        }
     }
 
     match subcommand {
@@ -418,7 +446,7 @@ async fn cli_main(
             prepend_config_flags(&mut mcp_cli.config_overrides, root_config_overrides.clone());
             let loader_overrides =
                 loader_overrides_for_profile(root.config_profile_v2.as_ref()).await?;
-            mcp_cli.run(loader_overrides).await?;
+            mcp_cli.run(loader_overrides, root.shared.cwd).await?;
         }
         Some(Subcommand::Plugin(plugin_cli)) => {
             let PluginCli {
@@ -461,7 +489,10 @@ async fn cli_main(
             )
             .await?;
         }
-        Some(Subcommand::App(app_cli)) => {
+        Some(Subcommand::App(mut app_cli)) => {
+            if let Some(cwd) = root.shared.cwd {
+                app_cli.path = cwd.join(app_cli.path);
+            }
             app_cmd::run_app(app_cli).await?;
         }
         Some(Subcommand::Login(mut login_cli)) => {

@@ -5,6 +5,12 @@ use codex_protocol::protocol::ThreadSettingsAppliedEvent;
 use codex_protocol::protocol::ThreadSettingsSnapshot;
 use codex_config::ConfigLayerStackOrdering;
 
+enum RuntimeRefresh<'a> {
+    UserLayer,
+    RebuiltThread,
+    Queued(&'a Arc<McpServerRefreshConfig>),
+}
+
 impl Session {
     pub(crate) async fn thread_settings_applied_event(&self) -> EventMsg {
         let snapshot = {
@@ -233,7 +239,7 @@ impl Session {
         refreshed_features: &[Feature],
     ) {
         let _ = self
-            .refresh_runtime_config_features_inner(next_config, refreshed_features, true)
+            .refresh_runtime_config_features_inner(&next_config, refreshed_features, RuntimeRefresh::UserLayer)
             .await;
     }
 
@@ -242,15 +248,31 @@ impl Session {
         next_config: Config,
         refreshed_features: &[Feature],
     ) -> std::io::Result<()> {
-        self.refresh_runtime_config_features_inner(next_config, refreshed_features, false)
+        self.refresh_runtime_config_features_inner(&next_config, refreshed_features, RuntimeRefresh::RebuiltThread)
             .await
+    }
+
+    /// Only an admitted strict batch may change session authority. Prepare hooks
+    /// without holding the queue lock; recheck request identity at publication.
+    pub(super) async fn adopt_queued_mcp_config(&self) -> std::io::Result<bool> {
+        let mut adopted = false;
+        loop {
+            let request = self.lock_pending_mcp_server_refresh_config().await.clone();
+            let Some(request) = request else { return Ok(adopted) };
+            let McpServerRefreshConfig::Reload { config, .. } = request.as_ref() else {
+                return Ok(adopted);
+            };
+            self.refresh_runtime_config_features_inner(config, &[], RuntimeRefresh::Queued(&request))
+                .await?;
+            adopted = true;
+        }
     }
 
     async fn refresh_runtime_config_features_inner(
         &self,
-        next_config: Config,
+        next_config: &Config,
         refreshed_features: &[Feature],
-        invalidate_discovery: bool,
+        source: RuntimeRefresh<'_>,
     ) -> std::io::Result<()> {
         let refresh_started = std::time::Instant::now();
         // Serialize refreshes with environment/profile updates while preparing
@@ -258,23 +280,47 @@ impl Session {
         let Ok(_refresh_guard) = self.configuration_update_lock.acquire().await else {
             unreachable!("configuration update semaphore is never closed");
         };
-        // Refresh only the user layer from the incoming snapshot. Preserve thread-local
-        // layers such as request/session overrides that were present when this session
-        // was created.
+        if let RuntimeRefresh::Queued(request) = &source
+            && !self.lock_pending_mcp_server_refresh_config().await.as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, request))
+        {
+            return Ok(());
+        }
+        let invalidate_discovery = matches!(source, RuntimeRefresh::UserLayer);
         let notify_config_contributors = !self.services.extensions.config_contributors().is_empty();
-        let config = {
-            let state = self.state.lock().await;
-            let mut config = (*state.session_configuration.original_config_do_not_use).clone();
-            config.config_layer_stack = config
-                .config_layer_stack
-                .with_user_layer_from(&next_config.config_layer_stack)
-                .into();
+        let (config, mcp_changed) = {
+            let previous = self.get_config().await;
+            let mut config = previous.as_ref().clone();
+            // The app server rebuilds from current managed policy and retained
+            // session/lock layers. A plain local reload only supplies user layers.
+            if invalidate_discovery {
+                config.config_layer_stack = config.config_layer_stack
+                    .with_user_layer_from(&next_config.config_layer_stack)
+                    .into();
+            } else {
+                config.config_layer_stack = Arc::clone(&next_config.config_layer_stack);
+                config.mcp_servers = next_config.mcp_servers.clone();
+            }
+            let before = previous.config_layer_stack.effective_config();
+            let effective = config.config_layer_stack.effective_config();
+            if invalidate_discovery && before.get("mcp_servers") != effective.get("mcp_servers") {
+                let servers = effective.get("mcp_servers").cloned()
+                    .map(toml::Value::try_into)
+                    .transpose()
+                    .map_err(std::io::Error::other)?
+                    .unwrap_or_default();
+                config.mcp_servers.set(servers).map_err(std::io::Error::other)?;
+            }
+            let old_policy = previous.config_layer_stack.requirements();
+            let new_policy = config.config_layer_stack.requirements();
+            let mcp_changed = previous.mcp_servers.get() != config.mcp_servers.get()
+                || old_policy.mcp_servers != new_policy.mcp_servers
+                || old_policy.plugins != new_policy.plugins
+                || old_policy.marketplaces != new_policy.marketplaces
+                || ["plugins", "marketplaces"].iter().any(|key| before.get(*key) != effective.get(*key));
             // Validate the effective section after retaining the thread's layers.
             // The resolver treats a malformed section like an absent one.
-            if let Some(value) = config
-                .config_layer_stack
-                .effective_config()
-                .get("tool_suggest")
+            if let Some(value) = effective.get("tool_suggest")
                 && let Err(err) = value
                     .clone()
                     .try_into::<codex_config::types::ToolSuggestConfig>()
@@ -295,7 +341,7 @@ impl Session {
             }
             config.tool_suggest =
                 resolve_tool_suggest_config_from_layer_stack(&config.config_layer_stack);
-            Arc::new(config)
+            (Arc::new(config), mcp_changed)
         };
         if invalidate_discovery {
             self.services.plugins_manager.clear_cache();
@@ -328,18 +374,23 @@ impl Session {
         let (previous_config, new_config, hook_warnings) = {
             // Queue negotiation atomically with publication. A fresh request
             // identity keeps an older in-flight refresh from clearing it.
-            let mut pending = if refreshed_features.contains(&Feature::AuthElicitation) {
-                Some(self.lock_pending_mcp_server_refresh_config().await)
-            } else {
-                None
-            };
-            let mut state = self.state.lock().await;
-            if let Some(request) = pending.as_deref_mut()
-                && state.session_configuration.original_config_do_not_use.features
-                    .enabled(Feature::AuthElicitation) != config.features.enabled(Feature::AuthElicitation)
+            let mut pending = self.lock_pending_mcp_server_refresh_config().await;
+            if let RuntimeRefresh::Queued(request) = &source
+                && !pending.as_ref().is_some_and(|current| Arc::ptr_eq(current, request))
             {
-                *request = Some(Arc::new(self.capability_refresh_config(request.as_deref())
-                    .map_err(std::io::Error::other)?));
+                return Ok(());
+            }
+            let mut state = self.state.lock().await;
+            if mcp_changed || matches!(source, RuntimeRefresh::Queued(_))
+                || (matches!(source, RuntimeRefresh::RebuiltThread)
+                    && matches!(pending.as_deref(), Some(McpServerRefreshConfig::Reload { .. })))
+            {
+                let refresh_id = pending.as_ref().and_then(|request| request.refresh_id());
+                *pending = Some(Arc::new(McpServerRefreshConfig::reproject(&config, refresh_id)));
+            } else if state.session_configuration.original_config_do_not_use.features
+                .enabled(Feature::AuthElicitation) != config.features.enabled(Feature::AuthElicitation)
+            {
+                *pending = Some(Arc::new(self.capability_refresh_config(pending.as_deref())));
             }
             let previous_config = notify_config_contributors
                 .then(|| Self::build_effective_session_config(&state.session_configuration));

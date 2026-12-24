@@ -141,6 +141,17 @@ impl ThreadRequestProcessor {
         app_server_client_version: Option<String>,
         prepared_thread_id: Option<ThreadId>,
     ) -> Result<RunningThreadResumeResult, JSONRPCErrorError> {
+        let verify_path = |id: ThreadId, active: &std::path::Path| {
+            if let Some(requested) = params.path.as_ref()
+                && !self.resume_rollout_paths_match(requested, active)
+            {
+                return Err(invalid_request(format!(
+                    "cannot resume running thread {id} with stale path: requested `{}`, active `{}`",
+                    requested.display(), active.display()
+                )));
+            }
+            Ok(())
+        };
         let running_thread = if params.history.is_some() {
             if let Some(existing_thread_id) = parsed_thread_id.valid()
                 && self
@@ -157,6 +168,10 @@ impl ThreadRequestProcessor {
         } else if let Some(existing_thread_id) = parsed_thread_id.valid()
             && let Ok(existing_thread) = self.thread_manager.get_thread(existing_thread_id).await
         {
+            // A rejected path must not cause a lazy writer to publish a file.
+            if let Some(active) = existing_thread.rollout_path() {
+                verify_path(existing_thread_id, &active)?;
+            }
             let source_thread = self
                 .read_stored_thread_for_resume(
                     parsed_thread_id,
@@ -201,17 +216,10 @@ impl ThreadRequestProcessor {
                 )));
             }
             let existing_thread_rollout_path = existing_thread.rollout_path();
-            let active_path = existing_thread_rollout_path
-                .as_ref()
-                .or(source_thread.rollout_path.as_ref());
-            if let (Some(requested_path), Some(active_path)) = (params.path.as_ref(), active_path)
-                && !self.resume_rollout_paths_match(requested_path, active_path)
+            if (history_path.is_some() || existing_thread_rollout_path.is_none())
+                && let Some(active) = existing_thread_rollout_path.as_ref().or(source_thread.rollout_path.as_ref())
             {
-                return Err(invalid_request(format!(
-                    "cannot resume running thread {existing_thread_id} with stale path: requested `{}`, active `{}`",
-                    requested_path.display(),
-                    active_path.display()
-                )));
+                verify_path(existing_thread_id, active)?;
             }
             let config_snapshot = existing_thread.config_snapshot().await;
             let mismatch_details = collect_resume_override_mismatches(params, &config_snapshot);

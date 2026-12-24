@@ -449,8 +449,8 @@ pub(crate) fn load_validated_logical_snapshot_with_limit(
         limit.check_cancelled()?;
     }
     verify_logical_payload_digest(metadata, &hex::encode(Sha256::digest(&snapshot)))?;
-    // A newline-dense result stores an empty index, and its line and search
-    // selectors fail explicitly. Any stored index must match exactly.
+    // Empty tables are indexed on demand from these authenticated bytes.
+    // Any stored dense index must still match exactly.
     if !metadata.line_starts.is_empty()
         && canonical_line_starts(&snapshot).ok().as_ref() != Some(&metadata.line_starts)
     {

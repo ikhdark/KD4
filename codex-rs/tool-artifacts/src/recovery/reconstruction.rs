@@ -7,7 +7,7 @@ fn final_page(page: &ToolOutputSelectorResult) -> bool {
     page.is_complete() && page.continuation.is_none()
 }
 
-fn byte_fragment(page: &ToolOutputSelectorResult) -> bool {
+pub(super) fn byte_fragment(page: &ToolOutputSelectorResult) -> bool {
     // JSON values and search metadata are not canonical byte fragments.
     final_page(page) && (page.text.is_some() || page.data_base64.is_some())
 }

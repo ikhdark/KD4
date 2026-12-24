@@ -160,6 +160,25 @@ struct SuiteReservation {
     policy: Option<PolicyAttempt>,
     compilation_only: bool,
     success: Option<serde_json::Value>,
+    // Project observations are for this execution alone. Never persist them
+    // in retry checkpoints or consult them to skip a validation launch.
+    project: Option<ProjectObservation>,
+}
+
+#[derive(Debug)]
+struct ProjectObservation {
+    command: Vec<String>,
+    environment: String,
+    before: u64,
+    inputs: BTreeMap<PathBuf, String>,
+}
+
+impl ProjectObservation {
+    fn current(&self, changes: &CompilationChanges) -> bool {
+        changes.paths.get(&self.environment).is_none_or(|edits| {
+            self.inputs.keys().all(|path| edits.get(path).is_none_or(|revision| *revision <= self.before))
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -188,6 +207,20 @@ pub struct FullSuitePermit {
 }
 
 impl FullSuitePermit {
+    pub fn bind_project_receipt(
+        &self, command: &[String], environment: &str, before: u64, inputs: BTreeMap<PathBuf, String>,
+    ) {
+        let mut state = self.budget.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = state.get_mut(&self.owner)
+            && entry.generation.as_ref().is_some_and(|value| Arc::ptr_eq(value, &self.generation))
+            && entry.compilation_only && !entry.started
+        {
+            entry.project = Some(ProjectObservation {
+                command: command.to_vec(), environment: environment.to_owned(), before, inputs,
+            });
+        }
+    }
+
     /// Policy admission only. This is not evidence that a process started.
     pub fn interruption_retry(&self) -> bool {
         self.interruption_retry
@@ -239,6 +272,9 @@ impl FullSuiteBudget {
     pub fn compilation_evidence_inputs(&self, owner: &str) -> Option<Vec<PathBuf>> {
         let state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = state.get(owner).filter(|entry| entry.compilation_only)?;
+        if let Some(binding) = &entry.project {
+            return Some(binding.inputs.keys().cloned().collect());
+        }
         let inputs = entry.policy.as_ref()?.compilation_inputs.as_ref()?;
         (inputs.closed_inputs && inputs.reuse_context.is_some())
             .then(|| inputs.fingerprints.keys().cloned().collect())
@@ -254,6 +290,15 @@ impl FullSuiteBudget {
         let changes = self.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(entry) = state.get_mut(owner).filter(|entry| entry.started && entry.compilation_only) else { return; };
+        if let Some(binding) = &entry.project {
+            if binding.current(&changes) && binding.inputs == current
+                && let Some(receipt) = evidence.as_object_mut()
+            {
+                receipt.insert("argv".into(), serde_json::json!(binding.command));
+                entry.success = Some(evidence);
+            }
+            return;
+        }
         let Some(inputs) = entry.policy.as_ref().and_then(|policy|
             policy.compilation_inputs.as_ref()) else { return; };
         if inputs.closed_inputs && inputs.reuse_context.is_some()
@@ -274,34 +319,12 @@ impl FullSuiteBudget {
         let changes = self.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = state.get(owner)?;
+        if let Some(binding) = &entry.project {
+            return binding.current(&changes).then(|| entry.success.clone()).flatten();
+        }
         let inputs = entry.policy.as_ref()?.compilation_inputs.as_ref()?;
         (changes.latest_reuse_edit(inputs) == Some(inputs.edit_revision))
             .then(|| entry.success.clone()).flatten()
-    }
-
-    /// Return the original command/artifact receipt, not a fresh execution.
-    pub fn reusable_compilation_evidence(&self, revision: &str) -> Option<serde_json::Value> {
-        let current: CompilationInputs = serde_json::from_str(revision).ok()?;
-        if !current.closed_inputs || current.reuse_context.is_none()
-            || current.command.is_empty() || current.fingerprints.is_empty() {
-            return None;
-        }
-        let changes = self.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if changes.latest_reuse_edit(&current) != Some(current.edit_revision) {
-            return None;
-        }
-        let state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.values().find_map(|entry| {
-            if !entry.started || !entry.compilation_only { return None; }
-            let prior = entry.policy.as_ref()?.compilation_inputs.as_ref()?;
-            (prior.closed_inputs && prior.reuse_context == current.reuse_context
-                && prior.command == current.command
-                && prior.compilation_inputs_v1 == current.compilation_inputs_v1
-                && prior.reuse_environment == current.reuse_environment
-                && prior.edit_revision == current.edit_revision
-                && prior.fingerprints == current.fingerprints)
-                .then(|| entry.success.clone()).flatten()
-        })
     }
 
     /// Exact patch effects only; unknown writers and command completion are
@@ -421,7 +444,7 @@ impl FullSuiteBudget {
                 started: false,
                 policy: None,
                 compilation_only: false,
-                success: None,
+                success: None, project: None,
             },
         );
         Ok(Some(FullSuitePermit {
@@ -501,7 +524,7 @@ impl FullSuiteBudget {
                 selection, source_revision: Arc::new(source_revision),
                 compilation_inputs, retry,
             }),
-            compilation_only, success: None,
+            compilation_only, success: None, project: None,
         });
         Ok(FullSuitePermit { budget: Arc::clone(self), owner, generation, interruption_retry })
     }
@@ -616,7 +639,7 @@ impl FullSuiteBudget {
                     compilation_inputs: if compilation_only { inputs } else { None },
                     retry,
                 }),
-                compilation_only, success: None,
+                compilation_only, success: None, project: None,
             });
         }
     }

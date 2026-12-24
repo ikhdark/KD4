@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -147,6 +146,7 @@ impl ModelClient {
         transport_session_id: &str,
         include_attestation: bool,
         connect_budget: Option<Duration>,
+        turn_state: &super::session::TurnRouting,
     ) -> std::result::Result<ApiWebSocketConnection, ApiError> {
         let websocket_telemetry = ModelClientSession::build_websocket_telemetry(session_telemetry);
         // A caller's budget can only shorten the provider's own limit.
@@ -157,7 +157,9 @@ impl ModelClient {
         let deadline = tokio::time::sleep(websocket_connect_timeout).deadline();
         let result = match tokio::time::timeout_at(deadline, async {
             let mut headers = self
-                .build_websocket_headers(responses_metadata, transport_session_id, include_attestation)
+                .build_websocket_headers(
+                    responses_metadata, transport_session_id, include_attestation, turn_state.get(),
+                )
                 .await;
             if let Some(routing_hint) = routing_hint {
                 headers.insert(X_CODEX_ROUTING_HINT_HEADER, routing_hint);
@@ -167,7 +169,7 @@ impl ModelClient {
                     &self.http_client_factory,
                     headers,
                     codex_login::default_client::default_headers(),
-                    /*turn_state*/ None,
+                    Some(Arc::clone(&turn_state.issued)),
                     Some(websocket_telemetry),
                     deadline,
                 )
@@ -210,11 +212,9 @@ impl ModelClient {
         responses_metadata: &CodexResponsesMetadata,
         transport_session_id: &str,
         include_attestation: bool,
+        turn_state: Option<&str>,
     ) -> ApiHeaderMap {
-        let mut headers = build_responses_headers(
-            self.state.beta_features_header.as_deref(),
-            /*turn_state*/ None,
-        );
+        let mut headers = build_responses_headers(self.state.beta_features_header.as_deref(), turn_state);
         add_originator_header(&mut headers, self.state.originator.as_str());
         if let Ok(header_value) = HeaderValue::from_str(&responses_metadata.thread_id) {
             headers.insert("x-client-request-id", header_value);
@@ -258,6 +258,7 @@ impl ModelClientSession {
         params: WebsocketConnectParams<'_>,
     ) -> std::result::Result<&ApiWebSocketConnection, ApiError> {
         let WebsocketConnectParams {
+            model,
             session_telemetry,
             api_provider,
             api_auth,
@@ -271,6 +272,7 @@ impl ModelClientSession {
             progress_deadline,
         } = params;
         let setup_fingerprint = websocket_setup_fingerprint(&api_provider, api_auth.as_ref(), include_attestation);
+        self.turn_state.bind(setup_fingerprint, model);
         self.failed_websocket_setup = None;
         let socket = &self.websocket_session;
         let replacement = match socket.connection.as_ref() {
@@ -326,6 +328,7 @@ impl ModelClientSession {
                 &transport_session_id,
                 include_attestation,
                 connect_budget,
+                &self.turn_state,
             );
             let (result, preconnected_timing) = if preconnect {
                 // Initialize the process clock before the first connector callback,
@@ -411,7 +414,7 @@ impl ModelClientSession {
 /// - `x-codex-turn-state`: sticky routing token captured earlier in the turn.
 fn build_responses_headers(
     beta_features_header: Option<&str>,
-    turn_state: Option<&Arc<OnceLock<String>>>,
+    turn_state: Option<&str>,
 ) -> ApiHeaderMap {
     let mut headers = ApiHeaderMap::new();
     if let Some(value) = beta_features_header
@@ -420,8 +423,7 @@ fn build_responses_headers(
     {
         headers.insert("x-codex-beta-features", header_value);
     }
-    if let Some(turn_state) = turn_state
-        && let Some(state) = turn_state.get()
+    if let Some(state) = turn_state
         && let Ok(header_value) = HeaderValue::from_str(state)
     {
         headers.insert(X_CODEX_TURN_STATE_HEADER, header_value);

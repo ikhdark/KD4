@@ -23,6 +23,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::client_common::Prompt;
+use crate::client_common::SelectedInputRepresentation;
 use crate::responses_metadata::CodexResponsesMetadata;
 use super::{
     CacheComparisonCompletion, CurrentClientSetup, ModelClient, RESPONSES_ENDPOINT,
@@ -335,58 +336,7 @@ impl ModelClient {
         summary: ReasoningSummaryConfig,
         service_tier: Option<String>,
         responses_metadata: &CodexResponsesMetadata,
-    ) -> Result<ResponsesApiRequest> {
-        self.build_responses_request_with_input(
-            setup,
-            prompt,
-            model_info,
-            effort,
-            summary,
-            service_tier,
-            responses_metadata,
-            /* use_stable_context_fallback */ false,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn build_responses_request_with_input(
-        &self,
-        setup: &CurrentClientSetup,
-        prompt: &Prompt,
-        model_info: &ModelInfo,
-        effort: Option<ReasoningEffortConfig>,
-        summary: ReasoningSummaryConfig,
-        service_tier: Option<String>,
-        responses_metadata: &CodexResponsesMetadata,
-        use_stable_context_fallback: bool,
-    ) -> Result<ResponsesApiRequest> {
-        self.build_responses_request_with_fallbacks(
-            setup,
-            prompt,
-            model_info,
-            effort,
-            summary,
-            service_tier,
-            responses_metadata,
-            use_stable_context_fallback,
-            /* use_tool_history_fallback */ false,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn build_responses_request_with_fallbacks(
-        &self,
-        setup: &CurrentClientSetup,
-        prompt: &Prompt,
-        model_info: &ModelInfo,
-        effort: Option<ReasoningEffortConfig>,
-        summary: ReasoningSummaryConfig,
-        service_tier: Option<String>,
-        responses_metadata: &CodexResponsesMetadata,
-        use_stable_context_fallback: bool,
-        use_tool_history_fallback: bool,
+        selection: SelectedInputRepresentation,
     ) -> Result<ResponsesApiRequest> {
         self.state.provider.validate_model_catalog_identity(
             model_info.catalog_identity.as_deref(),
@@ -397,8 +347,7 @@ impl ModelClient {
         model_info.validate_explicit_flex(service_tier.as_deref())
             .map_err(CodexErr::InvalidRequest)?;
         // The sparse wire projection below owns both downsize and Lite stripping.
-        let (source, formatted) =
-            prompt.formatted_request_projection(use_stable_context_fallback, use_tool_history_fallback);
+        let (source, formatted) = prompt.formatted_request_projection(selection);
         // Saved updates remain durable, but must not reach an unsupported model/provider.
         // Continuation compaction requests can reuse the same effort updates
         // as their source turn.

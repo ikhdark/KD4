@@ -4,8 +4,6 @@ use serde_json::Value as JsonValue;
 /// Provenance for one layer in the effective Codex configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigLayerSource {
-    /// Managed preferences delivered by MDM.
-    Mdm { domain: String, key: String },
     /// Host-wide configuration loaded from a file.
     System { file: AbsolutePathBuf },
     /// Configuration from the cloud bundle's baseline tier.
@@ -25,8 +23,6 @@ pub enum ConfigLayerSource {
     SessionFlags,
     /// Legacy managed configuration loaded from a file.
     LegacyManagedConfigTomlFromFile { file: AbsolutePathBuf },
-    /// Legacy managed configuration delivered by MDM.
-    LegacyManagedConfigTomlFromMdm,
 }
 
 impl ConfigLayerSource {
@@ -34,7 +30,6 @@ impl ConfigLayerSource {
     /// from a layer with a lower precedence.
     pub fn precedence(&self) -> i16 {
         match self {
-            ConfigLayerSource::Mdm { .. } => 0,
             ConfigLayerSource::CloudBaseline { .. } => 5,
             ConfigLayerSource::System { .. } => 10,
             ConfigLayerSource::EnterpriseManaged { .. } => 15,
@@ -49,7 +44,6 @@ impl ConfigLayerSource {
             ConfigLayerSource::Project { .. } => 25,
             ConfigLayerSource::SessionFlags => 30,
             ConfigLayerSource::LegacyManagedConfigTomlFromFile { .. } => 40,
-            ConfigLayerSource::LegacyManagedConfigTomlFromMdm => 50,
         }
     }
 }
@@ -66,10 +60,6 @@ impl PartialOrd for ConfigLayerSource {
 
         // Order within a tier only for source comparisons, not for stacking.
         Some(match (self, other) {
-            (
-                Self::Mdm { domain, key },
-                Self::Mdm { domain: rhs_domain, key: rhs_key },
-            ) => (domain, key).cmp(&(rhs_domain, rhs_key)),
             (Self::System { file }, Self::System { file: rhs })
             | (
                 Self::LegacyManagedConfigTomlFromFile { file },
@@ -91,10 +81,7 @@ impl PartialOrd for ConfigLayerSource {
             (Self::Project { dot_codex_folder }, Self::Project { dot_codex_folder: rhs }) => {
                 dot_codex_folder.cmp(rhs)
             }
-            (Self::SessionFlags, Self::SessionFlags)
-            | (Self::LegacyManagedConfigTomlFromMdm, Self::LegacyManagedConfigTomlFromMdm) => {
-                Ordering::Equal
-            }
+            (Self::SessionFlags, Self::SessionFlags) => Ordering::Equal,
             _ => return None,
         })
     }
@@ -118,9 +105,6 @@ pub struct ConfigLayer {
 
 pub fn format_config_layer_source(source: &ConfigLayerSource, config_toml_file: &str) -> String {
     match source {
-        ConfigLayerSource::Mdm { domain, key } => {
-            format!("MDM ({domain}:{key})")
-        }
         ConfigLayerSource::System { file } => {
             format!("system ({})", file.as_path().display())
         }
@@ -145,9 +129,6 @@ pub fn format_config_layer_source(source: &ConfigLayerSource, config_toml_file: 
         ConfigLayerSource::SessionFlags => "session-flags".to_string(),
         ConfigLayerSource::LegacyManagedConfigTomlFromFile { file } => {
             format!("legacy managed_config.toml ({})", file.as_path().display())
-        }
-        ConfigLayerSource::LegacyManagedConfigTomlFromMdm => {
-            "legacy managed_config.toml (MDM)".to_string()
         }
     }
 }

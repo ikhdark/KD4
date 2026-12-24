@@ -20,8 +20,8 @@ use tokio::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::tools::command_output_artifact::RawOutputArtifact;
-use codex_utils_pty::ExecCommandSession;
-use codex_utils_pty::SpawnedPty;
+use codex_utils_pty::ProcessHandle;
+use codex_utils_pty::SpawnedProcess;
 
 use super::PendingSpawnRegistration;
 use super::UnifiedExecError;
@@ -115,7 +115,7 @@ pub(crate) struct UnifiedExecProcess {
     incarnation: std::sync::OnceLock<uuid::Uuid>,
     pub(super) result_scope: std::sync::OnceLock<Arc<crate::tools::context::BoundSearch>>,
     validation: std::sync::OnceLock<crate::validation::CommandValidation>,
-    process_handle: Arc<ExecCommandSession>,
+    process_handle: Arc<ProcessHandle>,
     owner_runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     published_owner: std::sync::OnceLock<shutdown_receipt::PublishedOwner>,
     output_tx: broadcast::Sender<ProcessOutputChunk>,
@@ -129,7 +129,6 @@ pub(crate) struct UnifiedExecProcess {
     output_closed: Arc<AtomicBool>,
     output_closed_notify: Arc<Notify>,
     cancellation_token: CancellationToken,
-    termination_requested: AtomicBool,
     validation_interruption: std::sync::OnceLock<ValidationInterruption>,
     interrupted_check: std::sync::Mutex<Option<(Arc<crate::session::turn_context::TurnContext>, String)>>,
     silent_for_ms: AtomicU64,
@@ -183,7 +182,7 @@ impl UnifiedExecProcess {
     }
 
     fn new(
-        process_handle: Arc<ExecCommandSession>,
+        process_handle: Arc<ProcessHandle>,
         spawn_lifecycle: Option<SpawnLifecycleHandle>,
         raw_output_artifact: Option<RawOutputArtifact>,
     ) -> Self {
@@ -263,7 +262,6 @@ impl UnifiedExecProcess {
             output_closed,
             output_closed_notify,
             cancellation_token,
-            termination_requested: AtomicBool::new(false),
             validation_interruption: std::sync::OnceLock::new(),
             interrupted_check: std::sync::Mutex::new(None),
             silent_for_ms: AtomicU64::new(0),
@@ -448,12 +446,12 @@ impl UnifiedExecProcess {
     }
 
     pub(super) async fn from_spawned(
-        spawned: SpawnedPty,
+        spawned: SpawnedProcess,
         spawn_lifecycle: SpawnLifecycleHandle,
         raw_output_artifact: Option<RawOutputArtifact>,
         pending_spawns: &PendingSpawnRegistration,
     ) -> Result<Arc<Self>, UnifiedExecError> {
-        let SpawnedPty {
+        let SpawnedProcess {
             session: process_handle,
             stdout_rx,
             stderr_rx,
@@ -503,6 +501,9 @@ impl UnifiedExecProcess {
             async move {
                 match exit_rx.await {
                     Ok(exit_code) => {
+                        // EOF can precede exit or win the streaming grace race.
+                        // Transfer tree custody without shortening reader grace.
+                        managed.process_handle.prepare_replay();
                         managed.signal_exit(Some(exit_code));
                         // The waiter independently owns the native console.
                         // Session release closes input and schedules native close
@@ -531,8 +532,10 @@ impl UnifiedExecProcess {
         // This private path is fed only by a closed local exit-status channel.
         // Cleanup must independently confirm termination before enabling retry.
         let _ = self.validation_interruption.set(ValidationInterruption::LocalExitObservationLost);
-        self.state_tx
-            .send_modify(|state| *state = state.failed(message));
+        self.state_tx.send_modify(|state| {
+            *state = state.failed(message);
+            self.process_handle.record_exit_observation_lost();
+        });
         self.cancellation_token.cancel();
     }
 
@@ -542,6 +545,10 @@ impl Drop for UnifiedExecProcess {
     fn drop(&mut self) {
         if !self.has_exited() {
             self.terminate();
+        } else if !self.state_rx.borrow().has_exited && !self.termination_was_requested() {
+            // Runtime teardown can cancel the receiver after native exit
+            // publication. Preserve that same normal-exit disposition.
+            self.process_handle.prepare_replay();
         }
     }
 }

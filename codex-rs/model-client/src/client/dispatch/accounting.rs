@@ -24,10 +24,10 @@ use crate::client::attempt::ModelAttemptGuard;
 use crate::client::attempt::ModelAttemptState;
 use crate::client::request_measurements::ModelRequestMeasurements;
 use crate::client::request_measurements::PostDispatchRequestMeasurements;
-use crate::client::request_measurements::SelectedInputRepresentation;
 use crate::client::request_measurements::measure_responses_request_after_dispatch;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseAttemptIdentity;
+use crate::client_common::SelectedInputRepresentation;
 use crate::responses_metadata::CodexResponsesMetadata;
 
 pub(super) struct AttemptAccounting<'a> {

@@ -121,11 +121,6 @@ where
     pub fn try_lock(&self) -> Option<MutexGuard<'_, LruCache<K, V>>> {
         self.inner.try_lock().ok()
     }
-
-    /// Historical name for [`Self::try_lock`]. Returns `None` on contention.
-    pub fn blocking_lock(&self) -> Option<MutexGuard<'_, LruCache<K, V>>> {
-        self.try_lock()
-    }
 }
 
 /// Computes the SHA-1 digest of `bytes`.

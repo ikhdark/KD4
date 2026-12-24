@@ -1,16 +1,14 @@
 use std::path::Path;
 
-use codex_file_system::acquire_resolved_atomic_write_lock;
-use codex_file_system::write_atomically;
 use toml_edit::DocumentMut;
 use toml_edit::Item as TomlItem;
 use toml_edit::Table as TomlTable;
 use toml_edit::Value as TomlValue;
 use toml_edit::value;
 
-use crate::CONFIG_TOML_FILE;
+use super::ConfigEdit;
+use super::edit_user_config;
 use super::new_implicit_table;
-use super::read_or_create_config_document;
 
 pub struct MarketplaceConfigUpdate<'a> {
     pub last_updated: &'a str,
@@ -33,33 +31,24 @@ pub fn record_user_marketplace(
     marketplace_name: &str,
     update: &MarketplaceConfigUpdate<'_>,
 ) -> std::io::Result<()> {
-    let config_path = codex_home.join(CONFIG_TOML_FILE);
-    let (write_paths, _lock) = acquire_resolved_atomic_write_lock(&config_path)?;
-    let mut doc = read_or_create_config_document(write_paths.read_path.as_deref())?;
-    upsert_marketplace(&mut doc, marketplace_name, update);
-    write_atomically(&write_paths.write_path, &doc.to_string())
-}
-
-pub fn remove_user_marketplace(codex_home: &Path, marketplace_name: &str) -> std::io::Result<bool> {
-    let outcome = remove_user_marketplace_config(codex_home, marketplace_name)?;
-    Ok(outcome == RemoveMarketplaceConfigOutcome::Removed)
+    edit_user_config(codex_home, |doc| {
+        upsert_marketplace(doc, marketplace_name, update);
+        Ok(ConfigEdit::Write(()))
+    })
 }
 
 pub fn remove_user_marketplace_config(
     codex_home: &Path,
     marketplace_name: &str,
 ) -> std::io::Result<RemoveMarketplaceConfigOutcome> {
-    let config_path = codex_home.join(CONFIG_TOML_FILE);
-    let (write_paths, _lock) = acquire_resolved_atomic_write_lock(&config_path)?;
-    let mut doc = read_or_create_config_document(write_paths.read_path.as_deref())?;
-
-    let outcome = remove_marketplace(&mut doc, marketplace_name);
-    if outcome != RemoveMarketplaceConfigOutcome::Removed {
-        return Ok(outcome);
-    }
-
-    write_atomically(&write_paths.write_path, &doc.to_string())?;
-    Ok(RemoveMarketplaceConfigOutcome::Removed)
+    edit_user_config(codex_home, |doc| {
+        let outcome = remove_marketplace(doc, marketplace_name);
+        Ok(match outcome {
+            RemoveMarketplaceConfigOutcome::Removed => ConfigEdit::Write(outcome),
+            RemoveMarketplaceConfigOutcome::NotFound
+            | RemoveMarketplaceConfigOutcome::NameCaseMismatch { .. } => ConfigEdit::Unchanged(outcome),
+        })
+    })
 }
 
 fn upsert_marketplace(

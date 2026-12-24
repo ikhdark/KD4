@@ -62,46 +62,6 @@ fn create_conpty_handles(
     Ok((con, stdin.write, stdout.read))
 }
 
-/// Raw ConPTY handles for callers that manage I/O and shutdown themselves.
-///
-/// On older Windows builds, closing the console can wait for pending output.
-/// The caller must drain output concurrently or close every output reader
-/// before dropping the console. Use the managed PTY launcher when the caller
-/// cannot provide that lifecycle.
-pub struct RawConPty {
-    con: PsuedoCon,
-    input_write: FileDescriptor,
-    output_read: FileDescriptor,
-}
-
-impl RawConPty {
-    pub fn new(cols: i16, rows: i16) -> anyhow::Result<Self> {
-        let (con, input_write, output_read) = create_conpty_handles(PtySize {
-            rows: rows as u16,
-            cols: cols as u16,
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
-        Ok(Self {
-            con,
-            input_write,
-            output_read,
-        })
-    }
-
-    /// Returns the console, input writer, and output reader, in that order.
-    /// Keep draining the reader concurrently through close, or drop it and
-    /// any clones before dropping the console.
-    pub fn into_handles(self) -> (PsuedoCon, FileDescriptor, FileDescriptor) {
-        let Self {
-            con,
-            input_write,
-            output_read,
-        } = self;
-        (con, input_write, output_read)
-    }
-}
-
 impl ConPtySystem {
     pub(crate) fn open_owned(
         &self,

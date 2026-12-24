@@ -39,13 +39,6 @@ pub const MAX_FUNCTION_KEY: u8 = 24;
 #[serde(transparent)]
 pub struct KeybindingSpec(#[schemars(with = "String")] pub String);
 
-impl KeybindingSpec {
-    /// Returns the canonical key-spec string (for example `ctrl-a`).
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-}
-
 impl<'de> Deserialize<'de> for KeybindingSpec {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -107,19 +100,6 @@ impl<'de> Deserialize<'de> for KeybindingsSpec {
         }
 
         deserializer.deserialize_any(BindingsVisitor)
-    }
-}
-
-impl KeybindingsSpec {
-    /// Returns all configured key specs for one action in declaration order.
-    ///
-    /// Callers should preserve this ordering when deriving UI hints so the
-    /// first binding remains the primary affordance shown to users.
-    pub fn specs(&self) -> Vec<&KeybindingSpec> {
-        match self {
-            Self::One(spec) => vec![spec],
-            Self::Many(specs) => specs.iter().collect(),
-        }
     }
 }
 

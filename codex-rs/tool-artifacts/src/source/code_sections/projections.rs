@@ -1,4 +1,5 @@
 //! Bounded item sections and paged outline projections.
+use codex_protocol::artifact::script_pages::serialized_len;
 use std::time::Instant;
 
 use codex_tools::{CanonicalByteRange, ToolProjectionInclusion, ToolProjectionSection};
@@ -120,26 +121,8 @@ pub(in crate::source) fn outline_sections<'a, T: Serialize + 'a>(
 // 16 import summaries in the page budget. At most 20 decimal digits per integer.
 const OUTLINE_ROWS_BYTES: usize = 16 * 1024 - 2560;
 
-fn serialized_size(value: &serde_json::Value) -> Option<usize> {
-    #[derive(Default)]
-    struct CountBytes(usize);
-    impl std::io::Write for CountBytes {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = CountBytes::default();
-    serde_json::to_writer(&mut counter, value).ok()?;
-    Some(counter.0)
-}
-
 fn prepare_outline_row(mut value: serde_json::Value) -> Option<(serde_json::Value, usize)> {
-    let mut bytes = serialized_size(&value)?;
+    let mut bytes = serialized_len(&value).ok()?;
     if bytes > OUTLINE_ROWS_BYTES {
         // Exact IDs still address the full source item. Never abbreviate a
         // link into a path that looks valid but points somewhere else.
@@ -155,7 +138,7 @@ fn prepare_outline_row(mut value: serde_json::Value) -> Option<(serde_json::Valu
                 fields.insert(flag.into(), true.into());
             }
         }
-        bytes = serialized_size(&value)?;
+        bytes = serialized_len(&value).ok()?;
         if bytes > OUTLINE_ROWS_BYTES {
             let fields = value.as_object_mut()?;
             let path = fields.shift_remove("linked_path");
@@ -163,7 +146,7 @@ fn prepare_outline_row(mut value: serde_json::Value) -> Option<(serde_json::Valu
             if path.is_some() || candidates.is_some() {
                 fields.insert("linked_paths_truncated".into(), true.into());
             }
-            bytes = serialized_size(&value)?;
+            bytes = serialized_len(&value).ok()?;
         }
     }
     (bytes <= OUTLINE_ROWS_BYTES).then_some((value, bytes))

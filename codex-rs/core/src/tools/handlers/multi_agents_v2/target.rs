@@ -1,5 +1,6 @@
 use crate::FunctionCallError;
 use crate::agent::control::AgentReferenceError;
+use crate::agent::control::agent_parent;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use codex_protocol::AgentPath;
@@ -36,7 +37,7 @@ fn peer_path(session: &Session, turn: &TurnContext, target: &str) -> Option<Agen
     if is_registered(session, &caller.resolve(target).ok()?) {
         return None;
     }
-    let (parent, _) = caller.rsplit_once('/')?;
+    let parent = agent_parent(caller.as_str())?;
     let peer = AgentPath::try_from(parent).ok()?.resolve(target).ok()?;
     (peer != caller && is_registered(session, &peer)).then_some(peer)
 }

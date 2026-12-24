@@ -1,5 +1,4 @@
 use codex_protocol::models::FunctionCallOutputBody;
-use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
 use codex_utils_output_truncation::approx_token_count;
@@ -168,23 +167,8 @@ pub(in crate::tools::registry) fn history_output_text(response: &ResponseInputIt
     }
 }
 
-fn single_function_text(items: &[FunctionCallOutputContentItem]) -> Option<&str> {
-    let mut texts = items.iter().filter_map(|item| match item {
-        FunctionCallOutputContentItem::InputText { text } => Some(text.as_str()),
-        FunctionCallOutputContentItem::InputImage { .. }
-        | FunctionCallOutputContentItem::EncryptedContent { .. } => None,
-    });
-    let text = texts.next()?;
-    texts.next().is_none().then_some(text)
-}
-
 fn history_output_body_text(body: &FunctionCallOutputBody) -> Option<String> {
-    match body {
-        FunctionCallOutputBody::Text(text) => Some(text.clone()),
-        FunctionCallOutputBody::ContentItems(items) => {
-            single_function_text(items).map(str::to_string)
-        }
-    }
+    body.single_text().map(str::to_owned)
 }
 
 pub(in crate::tools::registry) fn consolidated_history_output_text(response: &ResponseInputItem) -> String {
@@ -201,16 +185,5 @@ pub(in crate::tools::registry) fn consolidated_history_output_text(response: &Re
         }
         _ => return String::new(),
     };
-    match body {
-        FunctionCallOutputBody::Text(text) => text.clone(),
-        FunctionCallOutputBody::ContentItems(items) => items
-            .iter()
-            .filter_map(|item| match item {
-                FunctionCallOutputContentItem::InputText { text } => Some(text.as_str()),
-                FunctionCallOutputContentItem::InputImage { .. }
-                | FunctionCallOutputContentItem::EncryptedContent { .. } => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    }
+    body.joined_text().unwrap_or_default().into_owned()
 }

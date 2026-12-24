@@ -249,15 +249,16 @@ impl Capture {
             }
             row
         };
+        let mut request_owners = self.request_owner_ends.snapshot(std::convert::identity);
+        request_owners["unboundCount"] = json!(self.unbound_request_owners);
+        let mut tool_owners = self.tool_owner_ends.snapshot(std::convert::identity);
+        tool_owners["scope"] = json!("accepted tool dispatch owner exits; not delivery, release or tool success");
         (Some(json!({
             "schemaVersion":1,
             "dependencyNodes":self.dependency_annotations.values().collect::<Vec<_>>(),
             "nestedDependencies":{"complete":self.dropped_causal_records == 0,
                 "rows":self.nested_dependencies.values().map(with_parent).collect::<Vec<_>>()},
-            "nestedParentJoins":{"schemaVersion":1,
-                "complete":self.nested_parent_joins.len() as u64 == self.actual_nested_parent_joins,
-                "actualCount":self.actual_nested_parent_joins,
-                "rows":self.nested_parent_joins.values().map(with_parent).collect::<Vec<_>>()},
+            "nestedParentJoins": self.nested_parent_joins.snapshot(with_parent),
             "steeringNotices":{"byKind":self.steering_notices,
                 "nextToolContinuation":self.steering_outcomes.iter().map(|(kind, [changed, unchanged])| {
                     (*kind, json!({"changed":changed, "unchanged":unchanged}))
@@ -283,15 +284,8 @@ impl Capture {
                 "actualCount":self.actual_nested_results,
                 "rows":self.nested_results.values().collect::<Vec<_>>(),
                 "scope":"settled_native_code_mode_results_before_script_and_outer_display_projection"},
-            "requestOwnerClosures":{"schemaVersion":1,
-                "complete":self.request_owner_ends.len() as u64 == self.request_owner_end_count,
-                "actualCount":self.request_owner_end_count,
-                "rows":self.request_owner_ends.values().collect::<Vec<_>>()},
-            "toolOwnerClosures":{"schemaVersion":1,
-                "complete":self.tool_owner_ends.len() as u64 == self.tool_owner_end_count,
-                "actualCount":self.tool_owner_end_count,
-                "rows":self.tool_owner_ends.values().collect::<Vec<_>>(),
-                "scope":"accepted tool dispatch owner exits; not delivery, release or tool success"},
+            "requestOwnerClosures": request_owners,
+            "toolOwnerClosures": tool_owners,
             "artifactRecoveries":{"complete":self.dropped_artifact_recoveries == 0 && self.actual_artifact_recoveries != u64::MAX,
                 "actualCount":self.actual_artifact_recoveries,
                 "rows":self.artifact_recoveries.values().collect::<Vec<_>>(),

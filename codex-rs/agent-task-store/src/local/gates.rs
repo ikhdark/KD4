@@ -27,6 +27,18 @@ pub(super) async fn has_negative_verdict_tx(
     .await?)
 }
 
+async fn gate_attempt_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment_id: AssignmentId,
+    expected_attempt_id: AttemptId,
+) -> StoreResult<Attempt> {
+    let attempt = load_current_attempt_tx(transaction, assignment_id).await?;
+    if attempt.attempt_id != expected_attempt_id {
+        return Err(StoreError::AttemptNotActive(expected_attempt_id));
+    }
+    Ok(attempt)
+}
+
 impl LocalAgentTaskStore {
     async fn set_agent_gate_impl(
         &self,
@@ -43,37 +55,24 @@ impl LocalAgentTaskStore {
                 gate: kind.to_string(),
             });
         }
-        // A review relation pins evidence for the reviewer, not authority to
-        // decide the target's gates. Only the root can publish a verdict.
         actor.require_root()?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         lock_assignment_tx(&mut transaction, assignment_id).await?;
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
         actor.require_root_for(&assignment.root_session_id)?;
-        let attempt = load_current_attempt_tx(&mut transaction, assignment_id).await?;
-        if attempt.attempt_id != expected_attempt_id {
-            return Err(StoreError::AttemptNotActive(expected_attempt_id));
-        }
-        if let Some(existing_json) = sqlx::query_scalar::<_, String>(
-            "SELECT body_json FROM gates WHERE assignment_id = ? AND kind = ?",
-        )
-        .bind(assignment_id.to_string())
-        .bind(encode(&kind)?)
-        .fetch_optional(&mut *transaction)
-        .await?
+        let attempt = gate_attempt_tx(&mut transaction, assignment_id, expected_attempt_id).await?;
+        if let Some((existing, existing_json)) =
+            load_gate_tx(&mut transaction, assignment_id, kind).await?
+            && existing.status.is_sealed()
         {
-            let existing: AgentGate = decode(&existing_json)?;
-            if existing.status.is_sealed() {
-                let current_verdict = sqlx::query_scalar::<_, String>(
-                    "SELECT body_json FROM gate_verdicts WHERE attempt_id = ? AND kind = ?",
-                ).bind(attempt.attempt_id.to_string()).bind(encode(&kind)?)
-                    .fetch_optional(&mut *transaction).await?;
-                if !GateKind::ATTEMPT_SCOPED.contains(&kind)
-                    || current_verdict.as_deref() == Some(existing_json.as_str()) {
-                    return Err(StoreError::GateAlreadySealed { gate: kind.to_string() });
-                }
-                // An authorized current verdict can replace a historical gate,
-                // but immutable current-attempt history cannot be rewritten.
+            let current_verdict =
+                verdict_body_tx(&mut transaction, attempt.attempt_id, kind).await?;
+            // Only a historical attempt-scoped gate may be replaced. Compare the
+            // stored bodies directly here; a read projection compares decoded gates.
+            if !GateKind::ATTEMPT_SCOPED.contains(&kind)
+                || current_verdict.as_deref() == Some(existing_json.as_str())
+            {
+                return Err(StoreError::GateAlreadySealed { gate: kind.to_string() });
             }
         }
         let now = Utc::now();
@@ -88,18 +87,7 @@ impl LocalAgentTaskStore {
             updated_at: now,
             sealed_at: status.is_sealed().then_some(now),
         };
-        sqlx::query("INSERT INTO gates (assignment_id, kind, status, body_json, updated_at, sealed_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(assignment_id, kind) DO UPDATE SET status = excluded.status, body_json = excluded.body_json, updated_at = excluded.updated_at, sealed_at = excluded.sealed_at")
-            .bind(assignment_id.to_string())
-            .bind(encode(&kind)?)
-            .bind(encode(&status)?)
-            .bind(encode(&gate)?)
-            .bind(encode(&now)?)
-            .bind(gate.sealed_at.map(|value| encode(&value)).transpose()?)
-            .execute(&mut *transaction)
-            .await?;
-        if gate.status.is_sealed() {
-            record_gate_verdict_tx(&mut transaction, attempt.attempt_id, &gate).await?;
-        }
+        upsert_gate_tx(&mut transaction, attempt.attempt_id, &gate).await?;
         if attempt.state == AttemptState::Completed && requires_main(&gate) {
             transition_attempt_to_needs_main_tx(&mut transaction, &attempt).await?;
             append_observation_tx(
@@ -131,6 +119,7 @@ impl LocalAgentTaskStore {
         &self,
         actor: TaskActor,
         assignment_id: AssignmentId,
+        expected_attempt_id: AttemptId,
         kind: GateKind,
         reason: String,
     ) -> StoreResult<AgentGate> {
@@ -145,18 +134,12 @@ impl LocalAgentTaskStore {
         lock_assignment_tx(&mut transaction, assignment_id).await?;
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
         actor.require_root_for(&assignment.root_session_id)?;
-        let attempt = load_current_attempt_tx(&mut transaction, assignment_id).await?;
-        let existing_json = sqlx::query_scalar::<_, String>(
-            "SELECT body_json FROM gates WHERE assignment_id = ? AND kind = ?",
-        )
-        .bind(assignment_id.to_string())
-        .bind(encode(&kind)?)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or_else(|| StoreError::GateNotPending {
-            gate: kind.to_string(),
-        })?;
-        let existing: AgentGate = decode(&existing_json)?;
+        let attempt = gate_attempt_tx(&mut transaction, assignment_id, expected_attempt_id).await?;
+        let (existing, _) = load_gate_tx(&mut transaction, assignment_id, kind)
+            .await?
+            .ok_or_else(|| StoreError::GateNotPending {
+                gate: kind.to_string(),
+            })?;
         if existing.status != GateStatus::Pending {
             return Err(StoreError::GateAlreadySealed {
                 gate: kind.to_string(),
@@ -174,16 +157,7 @@ impl LocalAgentTaskStore {
             updated_at: now,
             sealed_at: Some(now),
         };
-        sqlx::query("INSERT INTO gates (assignment_id, kind, status, body_json, updated_at, sealed_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(assignment_id, kind) DO UPDATE SET status = excluded.status, body_json = excluded.body_json, updated_at = excluded.updated_at, sealed_at = excluded.sealed_at")
-            .bind(assignment_id.to_string())
-            .bind(encode(&kind)?)
-            .bind(encode(&GateStatus::Waived)?)
-            .bind(encode(&gate)?)
-            .bind(encode(&now)?)
-            .bind(encode(&now)?)
-            .execute(&mut *transaction)
-            .await?;
-        record_gate_verdict_tx(&mut transaction, attempt.attempt_id, &gate).await?;
+        upsert_gate_tx(&mut transaction, attempt.attempt_id, &gate).await?;
         finish_successful_task_if_unblocked_tx(&mut transaction, assignment_id).await?;
         append_observation_tx(
             &mut transaction,
@@ -230,12 +204,13 @@ impl LocalAgentTaskStore {
         &self,
         actor: TaskActor,
         assignment_id: AssignmentId,
+        expected_attempt_id: AttemptId,
         kind: GateKind,
         reason: String,
     ) -> TaskStoreFuture<'_, AgentGate> {
         Box::pin(async move {
             let result = self
-                .waive_agent_gate_impl(actor, assignment_id, kind, reason)
+                .waive_agent_gate_impl(actor, assignment_id, expected_attempt_id, kind, reason)
                 .await;
             if result.is_ok() {
                 self.notify_wake_waiters();
@@ -245,24 +220,103 @@ impl LocalAgentTaskStore {
     }
 }
 
-async fn record_gate_verdict_tx(
+async fn load_gate_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment_id: AssignmentId,
+    kind: GateKind,
+) -> StoreResult<Option<(AgentGate, String)>> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT body_json FROM gates WHERE assignment_id = ? AND kind = ?",
+    )
+    .bind(assignment_id.to_string())
+    .bind(encode(&kind)?)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .map(|body| Ok((decode(&body)?, body)))
+    .transpose()
+}
+
+pub(super) async fn load_gates_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment_id: AssignmentId,
+) -> StoreResult<Vec<AgentGate>> {
+    sqlx::query_scalar::<_, String>("SELECT body_json FROM gates WHERE assignment_id = ? ORDER BY kind")
+        .bind(assignment_id.to_string())
+        .fetch_all(&mut **transaction)
+        .await?
+        .into_iter()
+        .map(|body| decode(&body))
+        .collect()
+}
+
+async fn verdict_body_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    attempt_id: AttemptId,
+    kind: GateKind,
+) -> StoreResult<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT body_json FROM gate_verdicts WHERE attempt_id = ? AND kind = ?",
+    )
+    .bind(attempt_id.to_string())
+    .bind(encode(&kind)?)
+    .fetch_optional(&mut **transaction)
+    .await?)
+}
+
+pub(super) async fn matches_verdict_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    attempt_id: AttemptId,
+    gate: &AgentGate,
+) -> StoreResult<bool> {
+    let body = verdict_body_tx(transaction, attempt_id, gate.kind).await?;
+    Ok(body.as_deref().map(decode::<AgentGate>).transpose()?.as_ref() == Some(gate))
+}
+
+/// A pending gate replaces only the current projection. A sealed gate also
+/// appends the exact same body to immutable history in this transaction.
+pub(super) async fn upsert_gate_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     attempt_id: AttemptId,
     gate: &AgentGate,
 ) -> StoreResult<()> {
-    let sealed_at = gate.sealed_at.ok_or_else(|| {
-        StoreError::CorruptData("cannot record an unsealed gate verdict".to_string())
-    })?;
-    sqlx::query("INSERT INTO gate_verdicts (attempt_id, assignment_id, kind, status, body_json, updated_at, sealed_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    let assignment_id = gate.assignment_id.to_string();
+    let kind = encode(&gate.kind)?;
+    let status = encode(&gate.status)?;
+    let body = encode(gate)?;
+    let updated_at = encode(&gate.updated_at)?;
+    let sealed_at = gate.sealed_at.as_ref().map(encode).transpose()?;
+    sqlx::query(
+        "INSERT INTO gates (assignment_id, kind, status, body_json, updated_at, sealed_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(assignment_id, kind) DO UPDATE SET status = excluded.status,
+            body_json = excluded.body_json, updated_at = excluded.updated_at, sealed_at = excluded.sealed_at",
+    )
+    .bind(&assignment_id)
+    .bind(&kind)
+    .bind(&status)
+    .bind(&body)
+    .bind(&updated_at)
+    .bind(sealed_at.as_deref())
+    .execute(&mut **transaction)
+    .await?;
+    if gate.status.is_sealed() {
+        let sealed_at = sealed_at.ok_or_else(|| {
+            StoreError::CorruptData("cannot record an unsealed gate verdict".to_string())
+        })?;
+        sqlx::query(
+            "INSERT INTO gate_verdicts (attempt_id, assignment_id, kind, status, body_json, updated_at, sealed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
         .bind(attempt_id.to_string())
-        .bind(gate.assignment_id.to_string())
-        .bind(encode(&gate.kind)?)
-        .bind(encode(&gate.status)?)
-        .bind(encode(gate)?)
-        .bind(encode(&gate.updated_at)?)
-        .bind(encode(&sealed_at)?)
+        .bind(assignment_id)
+        .bind(kind)
+        .bind(status)
+        .bind(body)
+        .bind(updated_at)
+        .bind(sealed_at)
         .execute(&mut **transaction)
         .await?;
+    }
     Ok(())
 }
 

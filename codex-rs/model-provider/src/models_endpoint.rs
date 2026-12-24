@@ -101,7 +101,7 @@ impl OpenAiModelsEndpoint {
             let client = ModelsClient::new(transport, api_provider, api_auth)
                 .with_telemetry(Some(request_telemetry));
             client
-                .list_models_conditional_until(request_url, headers, Some(deadline))
+                .list_models_conditional_until(request_url, headers, deadline)
                 .await
                 .map_err(map_api_error)
                 .and_then(|result| match result {

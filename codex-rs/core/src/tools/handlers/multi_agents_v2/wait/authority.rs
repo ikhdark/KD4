@@ -3,6 +3,8 @@ use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::time::Duration;
 
+use crate::agent::control::agent_parent;
+use crate::agent::control::is_strict_descendant;
 use crate::session::turn_execution::AuthoritativeWaitDisposition;
 use crate::session::turn_execution::WaitOwnerAdapter;
 use codex_agent_task_store::AgentTask;
@@ -69,7 +71,6 @@ pub(super) async fn hydrate_wait_owner_assignments(
     let (Some(store), Some(root_session_id)) = (store, root_session_id) else {
         return Ok(HydratedAssignments::default());
     };
-    let descendant_prefix = format!("{consuming_agent_path}/");
     let assignment_ids = store
         .list_agent_task_bindings(root_session_id.to_string(), None)
         .await
@@ -80,7 +81,7 @@ pub(super) async fn hydrate_wait_owner_assignments(
             )
         })?
         .into_iter()
-        .filter(|binding| binding.agent_path.starts_with(&descendant_prefix))
+        .filter(|binding| is_strict_descendant(&binding.agent_path, consuming_agent_path))
         .map(|binding| binding.assignment_id)
         .collect::<BTreeSet<_>>();
     hydrate_assignments(coordinator, &assignment_ids).await
@@ -153,11 +154,7 @@ pub(super) async fn is_completion_only(
     if wake_read.lost_to_retention_count != 0 || wake_read.updated_agents.is_empty() {
         return false;
     }
-    let is_child = |agent_path: &str| {
-        agent_path
-            .rsplit_once('/')
-            .is_some_and(|(parent, _)| parent == consuming_agent_path)
-    };
+    let is_child = |path: &str| agent_parent(path) == Some(consuming_agent_path);
     let mut checked = HashSet::new();
     let mut any_in_flight = false;
     for event in &wake_read.updated_agents {

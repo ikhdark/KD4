@@ -81,7 +81,8 @@ fn retain_unknown_tool_outcomes(source: &[ResponseItem], retained: &mut Vec<Resp
         {
             continue;
         }
-        let unknown = pairs[index].is_none() || crate::tool_occurrence::is_missing_result(item);
+        let unknown = pairs[index].is_none()
+            || crate::tool_history::is_unavailable_tool_result(item, source.get(index + 1));
         if !unknown {
             continue;
         }

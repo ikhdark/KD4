@@ -18,9 +18,7 @@ use std::time::Instant;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use tokio::sync::Semaphore;
 
-use http::HeaderValue;
 
-use crate::chatgpt_cloudflare_cookies::ChatGptCookieStore;
 use crate::custom_ca::BuildCustomCaTransportError;
 use thiserror::Error;
 
@@ -123,25 +121,8 @@ impl fmt::Debug for OutboundProxyRoute {
 /// Construct this once from the effective application configuration and carry it with the
 /// session or component that owns outbound requests. Individual request paths should supply only
 /// their destination and route class rather than selecting routing policy.
-#[derive(Clone, Default)]
-pub struct HttpClientFactory {
-    chatgpt_cookie_store: Option<Arc<ChatGptCookieStore>>,
-}
-
-impl PartialEq for HttpClientFactory {
-    fn eq(&self, other: &Self) -> bool {
-        self
-                .chatgpt_cookie_store
-                .as_ref()
-                .map(|store| store.configured_cookies())
-                == other
-                    .chatgpt_cookie_store
-                    .as_ref()
-                    .map(|store| store.configured_cookies())
-    }
-}
-
-impl Eq for HttpClientFactory {}
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct HttpClientFactory {}
 
 impl fmt::Debug for HttpClientFactory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -152,26 +133,7 @@ impl fmt::Debug for HttpClientFactory {
 
 impl HttpClientFactory {
     pub const fn new() -> Self {
-        Self {
-            chatgpt_cookie_store: None,
-        }
-    }
-
-    /// Adds process-scoped cookies to requests made by ChatGPT cookie-store clients.
-    pub fn with_chatgpt_cookies(mut self, cookies: impl IntoIterator<Item = HeaderValue>) -> Self {
-        let cookies = cookies.into_iter().collect::<Vec<_>>();
-        self.chatgpt_cookie_store =
-            (!cookies.is_empty()).then(|| Arc::new(ChatGptCookieStore::new(cookies)));
-        self
-    }
-
-    /// Returns whether ChatGPT cookie-store clients have additional configured cookies.
-    pub fn has_chatgpt_cookies(&self) -> bool {
-        self.chatgpt_cookie_store.is_some()
-    }
-
-    pub(crate) fn chatgpt_cookie_store(&self) -> Option<Arc<ChatGptCookieStore>> {
-        self.chatgpt_cookie_store.clone()
+        Self {}
     }
 
     /// Blocking requests share the resolver, cache, and cancellation budget.

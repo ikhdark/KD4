@@ -1,5 +1,6 @@
 //! Selector wire types, defaults, delivery evidence and response serialization.
 pub(super) mod exact;
+pub(super) mod line_index;
 pub(super) mod pricing;
 pub(super) mod ranges;
 pub(super) mod search;

@@ -38,12 +38,7 @@ pub struct GitDiffToRemote {
 /// Returns the closest git sha to HEAD that is on a remote as well as the diff to that sha.
 /// Configured clean filters and submodule worktree-dirtiness checks are disabled;
 /// Git's built-in normalization and submodule commit differences still apply.
-/// If the complete patch exceeds the capture limit, returns `None` rather than a partial patch.
-pub async fn git_diff_to_remote(cwd: &Path) -> Option<GitDiffToRemote> {
-    git_diff_to_remote_result(cwd).await.ok()
-}
-
-/// Distinguish bounded omission and timeout from an unavailable comparison.
+/// Distinguishes capture limits and timeouts from an unavailable comparison.
 pub async fn git_diff_to_remote_result(cwd: &Path) -> Result<GitDiffToRemote, String> {
     timeout(GIT_REMOTE_WORKFLOW_TIMEOUT, git_diff_to_remote_inner(cwd))
         .await

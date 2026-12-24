@@ -15,8 +15,6 @@ pub struct RolloutConfig {
     pub cwd: PathBuf,
 }
 
-pub type Config = RolloutConfig;
-
 impl RolloutConfig {
     pub fn from_view(view: &impl RolloutConfigView) -> Self {
         Self {

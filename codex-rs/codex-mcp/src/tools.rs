@@ -16,40 +16,13 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 use tracing::warn;
 
-/// Separator shared by model-name budgeting and legacy hook names.
-pub const MCP_TOOL_NAME_DELIMITER: &str = "__";
-/// Historical wire prefix retained for MCP hooks and prefixed model names.
-pub const LEGACY_MCP_TOOL_NAME_PREFIX: &str = "mcp__";
+/// Separator included in the model-visible tool name budget.
+const MCP_TOOL_NAME_DELIMITER: &str = "__";
+const LEGACY_MCP_TOOL_NAME_PREFIX: &str = "mcp__";
 
 const MCP_UI_META_KEY: &str = "ui";
 const MCP_UI_VISIBILITY_META_KEY: &str = "visibility";
 const MCP_UI_MODEL_VISIBILITY: &str = "model";
-
-pub fn qualified_mcp_tool_name_prefix(server_name: &str) -> String {
-    sanitize_responses_api_tool_name(&format!(
-        "{LEGACY_MCP_TOOL_NAME_PREFIX}{server_name}{MCP_TOOL_NAME_DELIMITER}"
-    ))
-}
-
-/// The Responses API requires tool names to match `^[a-zA-Z0-9_-]+$`.
-/// MCP server/tool names are user-controlled, so sanitize the fully-qualified
-/// name we expose to the model by replacing any disallowed character with `_`.
-pub(crate) fn sanitize_responses_api_tool_name(name: &str) -> String {
-    let mut sanitized = String::with_capacity(name.len());
-    for c in name.chars() {
-        if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
-            sanitized.push(c);
-        } else {
-            sanitized.push('_');
-        }
-    }
-
-    if sanitized.is_empty() {
-        "_".to_string()
-    } else {
-        sanitized
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ToolInfo {

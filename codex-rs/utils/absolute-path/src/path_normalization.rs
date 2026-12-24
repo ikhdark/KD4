@@ -98,7 +98,7 @@ pub fn normalize_windows_device_path(path: &str) -> Option<String> {
     Some(normalized)
 }
 
-fn ordinary_windows_component_is_safe(component: &str) -> bool {
+pub fn ordinary_windows_component_is_safe(component: &str) -> bool {
     if component.is_empty()
         || component.encode_utf16().count() > 255
         || component.ends_with(['.', ' '])

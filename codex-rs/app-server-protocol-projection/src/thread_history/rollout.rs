@@ -38,7 +38,7 @@ pub fn build_first_turns_page_from_rollout_items<'a>(
     items_view: TurnItemsView,
     limit: usize,
     descending: bool,
-) -> (Vec<Turn>, bool) {
+) -> std::io::Result<(Vec<Turn>, bool)> {
     let window = |length: usize| {
         if descending {
             length.saturating_sub(limit)..length
@@ -47,20 +47,22 @@ pub fn build_first_turns_page_from_rollout_items<'a>(
         }
     };
     let (mut turns, total) = if items_view == TurnItemsView::Full {
-        build_full_rollout_page(items, window)
+        build_full_rollout_page(items, window)?
     } else {
-        build_rollout_turn_window(items, items_view, |_, _, _| {}, window)
+        let (turns, total, identity) = build_rollout_turn_window(items, items_view, |_, _, _| {}, window);
+        identity?;
+        (turns, total)
     };
     if descending {
         turns.reverse();
     }
-    (turns, total > limit)
+    Ok((turns, total > limit))
 }
 
 fn build_full_rollout_page<'a>(
     items: impl IntoIterator<Item = &'a RolloutItem>,
     window: impl FnOnce(usize) -> std::ops::Range<usize>,
-) -> (Vec<Turn>, usize) {
+) -> std::io::Result<(Vec<Turn>, usize)> {
     // Late events and rollback can revise already-finished turns, so collect
     // event sources by their actual projected owner before choosing the page.
     let mut structure = ThreadHistoryBuilder::new();
@@ -73,10 +75,11 @@ fn build_full_rollout_page<'a>(
         rollout.push(item);
     }
     structure.finish_current_turn();
+    structure.ensure_unambiguous_turn_ids()?;
     let total = structure.turns.len();
     let range = window(total);
     if range.is_empty() {
-        return (Vec::new(), total);
+        return Ok((Vec::new(), total));
     }
     let mut hydrate = vec![false; rollout.len()];
     let Some(sources) = structure.page_sources.take() else {
@@ -98,7 +101,7 @@ fn build_full_rollout_page<'a>(
     }
     let turns = builder.finish();
     debug_assert_eq!(turns.len(), total);
-    (turns.into_iter().skip(range.start).take(range.len()).collect(), total)
+    Ok((turns.into_iter().skip(range.start).take(range.len()).collect(), total))
 }
 
 fn build_rollout_turn_window<'a>(
@@ -106,7 +109,7 @@ fn build_rollout_turn_window<'a>(
     items_view: TurnItemsView,
     mut observe: impl FnMut(&ThreadHistoryBuilder, &'a RolloutItem, bool),
     window: impl FnOnce(usize) -> std::ops::Range<usize>,
-) -> (Vec<Turn>, usize) {
+) -> (Vec<Turn>, usize, std::io::Result<()>) {
     let mut builder = ThreadHistoryBuilder::new();
     builder.omit_tool_payloads = items_view != TurnItemsView::Full;
     builder.capture_summary_sources = items_view == TurnItemsView::Summary;
@@ -126,6 +129,7 @@ fn build_rollout_turn_window<'a>(
             }
         }
     }
+    let identity = builder.ensure_unambiguous_turn_ids();
     let projected = builder.finish();
     let total = projected.len();
     let range = window(total);
@@ -159,5 +163,5 @@ fn build_rollout_turn_window<'a>(
         }
         turn.items_view = items_view;
     }
-    (turns, total)
+    (turns, total, identity)
 }

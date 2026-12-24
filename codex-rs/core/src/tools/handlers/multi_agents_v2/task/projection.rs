@@ -18,7 +18,6 @@ const MAX_PROJECTED_PROSE_BYTES: usize = 512;
 const MAX_PROJECTED_DETAIL_BYTES: usize = 384;
 const MAX_PREDETERMINED_JSON_POINTERS: usize = 64;
 
-const HANDOFF: &str = "/cold_review_context/target_receipt_handoff";
 const AMENDMENT: &str = "/task/current_attempt/amendment";
 const DEPENDENCY_BLOCKERS: &str = "/task/dependency_blockers";
 const CRITERION_ASSESSMENTS: &str = "/task/criterion_assessments";
@@ -101,7 +100,7 @@ fn bounded_receipt_projection_with_proof_limit(
             references.push(json!({"criterion_id": result.criterion_id, (key): reference}));
         }
     }
-    let mut projection = json!({
+    json!({
         "assignment_id": receipt.assignment_id,
         "attempt_id": receipt.attempt_id,
         "status": receipt.status,
@@ -131,11 +130,7 @@ fn bounded_receipt_projection_with_proof_limit(
             "risks": receipt.risks.len(),
             "criterion_evidence": receipt.criterion_results.len(),
         },
-    });
-    if let Some(checkpoint) = &receipt.review_checkpoint {
-        projection["review_checkpoint"] = json!(checkpoint);
-    }
-    projection
+    })
 }
 
 fn retain_exact_string(value: &str, retained: usize, limit: usize) -> bool {
@@ -238,64 +233,7 @@ pub(super) fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
     let omitted_acceptance_criteria = criteria.len().saturating_sub(unresolved_criteria.len());
     let omitted_unresolved_criteria =
         unresolved_criteria_total.saturating_sub(unresolved_criteria.len());
-    let target_scope = result.cold_review_context.as_ref().map(|context| {
-        context.target_receipt_scope.as_ref().map(|scope| {
-            let paths = scope.declared_paths.iter()
-                .filter(|path| path.len() <= MAX_PROJECTED_EXACT_STRING_BYTES)
-                .take(MAX_PROJECTED_CHANGED_PATHS).collect::<Vec<_>>();
-            json!({
-                "assignment_id": scope.assignment_id, "attempt_id": scope.attempt_id,
-                "status": scope.status, "provenance": scope.provenance, "freshness": scope.freshness,
-                "declared_paths": paths, "total_paths": scope.declared_paths.len(),
-                "delivered_paths": paths.len(), "omitted_paths": scope.declared_paths.len() - paths.len(),
-                "recovery_json_pointer": "/cold_review_context/target_receipt_scope",
-            })
-        })
-    });
-    let handoffs = result.receipt_handoffs.iter()
-        .map(|handoff| {
-            let pointer = HANDOFF;
-            json!({
-                "assignment_id": handoff.assignment_id,
-                "attempt_id": handoff.current_attempt.attempt_id,
-                "attempt_state": handoff.current_attempt.state,
-                "admitted_attempt_is_current": handoff.admitted_attempt_is_current,
-                "dependency_blocker_count": handoff.dependency_blockers.len(),
-                "receipt": handoff.receipt.as_ref().map(|receipt| json!({
-                    "status": receipt.status,
-                    "sealed_at": receipt.sealed_at,
-                    "summary": bounded_detail(Some(&receipt.summary)),
-                    "criterion_count": receipt.criterion_results.len(),
-                    "changed_path_count": receipt.declared_changes.len(),
-                    "blocker_count": receipt.blockers.len(),
-                    "risk_count": receipt.risks.len(),
-                })),
-                "captured_evidence_count": handoff.validation_calls.len(),
-                "unavailable_evidence_count": handoff.unavailable_evidence_call_ids.len(),
-                "contract_recovery_json_pointer": format!("{pointer}/effective_contract"),
-                "receipt_recovery_json_pointer": handoff.receipt.as_ref().map(|_| format!("{pointer}/receipt")),
-                "evidence_recovery_json_pointer": format!("{pointer}/validation_calls"),
-                "recovery_json_pointer": pointer,
-            })
-        }).collect::<Vec<_>>();
     json!({
-        "canonical_recovery": result.handoff_recovery,
-        "target_receipt_scope": target_scope,
-        "receipt_handoffs": {
-            "count": result.receipt_handoffs.len(),
-            "policy": "Review target summaries, not verified proof. A null receipt means unavailable. Recover only the contract, receipt fields or captured evidence needed for the decision with read_tool_output JSON pointers. Same-team task reads remain available; workspace freshness is unverified.",
-            "summaries": handoffs,
-            "omitted_summaries": result.receipt_handoffs.len().saturating_sub(handoffs.len()),
-            "context_recovery_json_pointers": result.cold_review_context.as_ref().map(|_| [
-                "/cold_review_context/effective_contract",
-                "/cold_review_context/applicable_instructions",
-                "/cold_review_context/attempt_specific_diff",
-                "/cold_review_context/relevant_contracts",
-                "/cold_review_context/nearest_tests",
-            ]),
-            "recovery_json_pointer": result.cold_review_context.as_ref()
-                .map(|_| HANDOFF),
-        },
         "assignment_id": task.assignment.assignment_id,
         "attempt_id": task.current_attempt.attempt_id,
         "contract_recovery_json_pointers": ["/task/assignment", AMENDMENT],
@@ -476,13 +414,6 @@ pub(super) fn task_projection_json_pointers(
     if !task.criterion_assessments.is_empty() {
         push_predetermined_json_pointer(&mut selectors, "task:criterion-assessments", CRITERION_ASSESSMENTS);
     }
-    if result.cold_review_context.is_some() {
-        push_predetermined_json_pointer(
-            &mut selectors,
-            "task:target-receipt-handoff",
-            HANDOFF,
-        );
-    }
     for index in 0..task.dependency_admissions.len() {
         push_predetermined_json_pointer(
             &mut selectors,
@@ -594,20 +525,6 @@ pub(super) fn task_projection_json_pointers(
                 format!("/task/assignment/{json_field}/{index}"),
             );
         }
-    }
-    if task.assignment.relation.is_some() {
-        push_predetermined_json_pointer(
-            &mut selectors,
-            "task:relationship",
-            "/task/assignment/relation",
-        );
-    }
-    if result.cold_review_context.is_some() {
-        push_predetermined_json_pointer(
-            &mut selectors,
-            "task:cold-review-context",
-            "/cold_review_context",
-        );
     }
     for index in recent_observations(task.observations.len()) {
         push_predetermined_json_pointer(

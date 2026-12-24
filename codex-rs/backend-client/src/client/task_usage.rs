@@ -91,17 +91,6 @@ impl Client {
             .json(&TaskUsageQuery { threads }))
     }
 
-    /// Queries disjoint tasks, including legacy descendants, without selecting a comparison plan.
-    pub async fn get_task_usage(
-        &self,
-        threads: &[TaskUsageThread],
-    ) -> Result<TaskUsageResponse, RequestError> {
-        let url = self.task_usage_url(threads)?;
-        let request = self.task_usage_json_request(url.as_str(), threads)?;
-        let (body, _) = self.exec_request_detailed(request, "POST", url.as_str()).await?;
-        decode_task_usage(threads, &body)
-    }
-
     pub(super) fn task_usage_url(
         &self,
         threads: &[TaskUsageThread],
@@ -166,10 +155,6 @@ pub(super) fn decode_task_usage(
 pub struct TaskCredits(String);
 
 impl TaskCredits {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
     fn parts(&self) -> (i64, &str) {
         let (mantissa, exponent) = self.0.split_once(['e', 'E']).unwrap_or((&self.0, "0"));
         let unsigned = mantissa.trim_start_matches(['-', '+']);

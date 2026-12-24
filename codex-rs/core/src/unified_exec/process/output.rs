@@ -132,7 +132,7 @@ async fn flush_aggregate_output(
 async fn snapshot_retained_output(buffer: &OutputBuffer) -> (Vec<u8>, bool, StreamLayout) {
     let guard = buffer.lock().await;
     let bytes = guard.to_bytes_with_loss_notice(&[]);
-    (bytes, guard.output_is_exact(), guard.stream_layout())
+    (bytes, guard.raw_snapshot_is_exact(), guard.stream_layout())
 }
 
 enum ArtifactMessage {
@@ -408,7 +408,7 @@ impl UnifiedExecProcess {
         let aggregated = self.completion_output_buffer.try_lock().ok()?;
         let stdout = self.stdout_buffer.try_lock().ok()?;
         let stderr = self.stderr_buffer.try_lock().ok()?;
-        let exact = |buffer: &HeadTailBuffer| buffer.output_is_exact();
+        let exact = |buffer: &HeadTailBuffer| buffer.raw_snapshot_is_exact();
         Some((Arc::new(ProcessOutputSnapshot {
             process_duration: state.exit_observed_at.map(|at| at.saturating_duration_since(self.launch_observed_at)),
             aggregated_output: aggregated.to_bytes_with_loss_notice(&[]),

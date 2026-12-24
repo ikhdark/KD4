@@ -18,7 +18,6 @@ use self::callbacks::finish_callbacks;
 use self::callbacks::report_task_result;
 use self::callbacks::spawn_notification;
 use self::callbacks::spawn_tool;
-use self::conversions::cell_tool_kind;
 use self::conversions::output_item;
 use self::conversions::runtime_request;
 use self::lifecycle::CellCommand;
@@ -44,7 +43,6 @@ use crate::session_runtime::CellEvent;
 use crate::session_runtime::CreateCellRequest as CellRequest;
 use crate::session_runtime::ObserveMode;
 use crate::session_runtime::OutputItem;
-use crate::session_runtime::ToolName as CellToolName;
 use crate::session_runtime::materialize_terminal_parts;
 use crate::session_runtime::output_items_resident_bytes;
 use crate::session_runtime::with_terminal_copy_budget;
@@ -66,7 +64,7 @@ impl CellActor {
         host: Arc<H>,
         initial_observe_mode: ObserveMode,
         cell_state: Arc<CellState>,
-        task_failure_handler: Option<TaskFailureHandler>,
+        task_failure_handler: TaskFailureHandler,
     ) -> Result<
         (
             CellHandle,
@@ -148,7 +146,7 @@ async fn run_cell<H: CellHost>(
     mut event_rx: mpsc::UnboundedReceiver<RuntimeEvent>,
     command_rx: mpsc::Receiver<CellCommand>,
     initial_observer: Observer,
-    task_failure_handler: Option<TaskFailureHandler>,
+    task_failure_handler: TaskFailureHandler,
 ) {
     let CellContext {
         runtime_tx,
@@ -186,7 +184,7 @@ async fn run_cell<H: CellHost>(
                 &mut notifications,
                 &mut tools,
                 CallbackCompletion::DrainNotifications,
-                task_failure_handler.as_ref(),
+                &task_failure_handler,
             ).await;
             FinalizationStep::CallbacksDrained(completion)
         })
@@ -198,7 +196,7 @@ async fn run_cell<H: CellHost>(
             notifications,
             tools,
             CallbackCompletion::Cancel,
-            task_failure_handler.as_ref(),
+            &task_failure_handler,
         ).await;
     };
     loop {
@@ -407,9 +405,7 @@ async fn run_cell<H: CellHost>(
                         );
                         break;
                     }
-                    if !runtime_failure_reported
-                        && let Some(task_failure_handler) = &task_failure_handler
-                    {
+                    if !runtime_failure_reported {
                         runtime_failure_reported = true;
                         task_failure_handler(
                             "code-mode V8 runtime thread ended unexpectedly".to_string(),
@@ -488,11 +484,8 @@ async fn run_cell<H: CellHost>(
                             CellToolCall {
                                 id,
                                 causal_predecessors,
-                                name: CellToolName {
-                                    name: name.name,
-                                    namespace: name.namespace,
-                                },
-                                kind: cell_tool_kind(kind),
+                                name,
+                                kind,
                                 input,
                                 timeout: std::time::Duration::from_millis(timeout_ms),
                                 buffered_output_bytes: admitted_output_bytes,
@@ -505,6 +498,9 @@ async fn run_cell<H: CellHost>(
                     }
                     RuntimeEvent::NestedParentJoined { runtime_tool_call_id, suspended_at, resumed_at } => {
                         host.nested_parent_joined(&runtime_tool_call_id, suspended_at, resumed_at);
+                    }
+                    RuntimeEvent::NestedParentUnavailable { runtime_tool_call_id, reason } => {
+                        host.nested_parent_unavailable(&runtime_tool_call_id, reason);
                     }
                     RuntimeEvent::Result { stored_value_writes, error_text, output_loss } => {
                         runtime_closed = true;
@@ -526,14 +522,14 @@ async fn run_cell<H: CellHost>(
                 report_task_result(
                     task_result,
                     "notification",
-                    task_failure_handler.as_ref(),
+                    &task_failure_handler,
                 );
             }
             task_result = tool_tasks.join_next(), if !tool_tasks.is_empty() => {
                 if matches!(observer.as_ref().map(|observer| observer.mode), Some(ObserveMode::Decision)) {
                     reset_decision_timer(&mut yield_timer);
                 }
-                report_task_result(task_result, "tool", task_failure_handler.as_ref());
+                report_task_result(task_result, "tool", &task_failure_handler);
             }
         }
     }

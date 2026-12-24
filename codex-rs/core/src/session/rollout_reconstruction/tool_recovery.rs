@@ -3,17 +3,16 @@ use super::*;
 /// Recovery is derived from the existing durable invocation/result stream, not
 /// handler-return notifications. A crash after effects but before result append
 /// therefore leaves an unresolved invocation visible on resume.
-pub(in crate::session) fn append_unsettled_tool_recovery(
-    history: &mut Vec<ResponseItem>,
+pub(in crate::session) fn unsettled_tool_recovery_notice(
     items: &[RolloutItem],
-) {
+) -> Option<ResponseItem> {
     let page = unsettled_tool_recovery_page(items, 0);
     if page["unresolved_count"] == 0 {
         // A fork can contain only a replacement checkpoint. Absence of its
         // original invocations is not proof that the inherited warning settled.
-        return;
+        return None;
     }
-    let notice = ResponseItem::Message {
+    Some(ResponseItem::Message {
         id: Some(codex_protocol::ResponseItemId::new(
             "msg_sctx_unsettled_tools",
         )),
@@ -25,19 +24,7 @@ pub(in crate::session) fn append_unsettled_tool_recovery(
                 "<unsettled_tool_recovery>\n{page}\nHandler return is not durable result delivery. These retained invocations have no available durable result; they may or may not have executed. Inspect affected targets before retrying. Null environment means the resolved environment was not recorded. Arguments are deliberately redacted. If omitted_count is nonzero, use read_file with the recovery_path and omit environment_id; this reads retained history, never repeats an operation.\n</unsettled_tool_recovery>",
             ),
         }],
-    };
-    // Reopening unchanged durable source must not grow its warning. A fork
-    // may omit invocations represented only by an inherited notice, however,
-    // so a different snapshot cannot silently settle that older uncertainty.
-    if history.iter().any(|item| {
-        crate::stable_context::is_unsettled_tool_recovery_notice(item)
-            && matches!((item, &notice),
-                (ResponseItem::Message { content: old, .. }, ResponseItem::Message { content: new, .. })
-                    if old == new)
-    }) {
-        return;
-    }
-    history.push(notice);
+    })
 }
 
 pub(in crate::session) fn unsettled_tool_recovery_page(
@@ -109,7 +96,7 @@ impl<T: std::borrow::Borrow<ResponseItem>> PendingToolRecovery<T> {
     fn finish_previous_result(&mut self, next: Option<&RolloutItem>) {
         if let Some((source, call_id)) = self.previous_result.take()
             && !matches!(next, Some(RolloutItem::ResponseItem(item))
-                if crate::tools::registry::is_model_delivery_unavailable_receipt(item, &call_id))
+                if crate::tool_history::is_model_delivery_unavailable_receipt(item, &call_id))
         {
             self.pending.remove(&source);
         }
@@ -132,29 +119,29 @@ impl<T: std::borrow::Borrow<ResponseItem>> PendingToolRecovery<T> {
             RolloutItem::ResponseItem(response) => response,
             _ => return,
         };
-        let (kind, call_id, is_call, output) = match response {
+        let (kind, call_id, is_call) = match response {
             ResponseItem::FunctionCall { call_id, .. } => {
-                (RecoveryCallKind::Function, call_id, true, None)
+                (RecoveryCallKind::Function, call_id, true)
             }
             ResponseItem::CustomToolCall { call_id, .. } => {
-                (RecoveryCallKind::Custom, call_id, true, None)
+                (RecoveryCallKind::Custom, call_id, true)
             }
             ResponseItem::ToolSearchCall {
                 call_id: Some(call_id),
                 execution,
                 ..
-            } if execution == codex_protocol::models::CLIENT_TOOL_EXECUTION => (RecoveryCallKind::ClientSearch, call_id, true, None),
+            } if execution == codex_protocol::models::CLIENT_TOOL_EXECUTION => (RecoveryCallKind::ClientSearch, call_id, true),
             ResponseItem::FunctionCallOutput {
-                call_id, output, ..
-            } => (RecoveryCallKind::Function, call_id, false, Some(output)),
+                call_id, ..
+            } => (RecoveryCallKind::Function, call_id, false),
             ResponseItem::CustomToolCallOutput {
-                call_id, output, ..
-            } => (RecoveryCallKind::Custom, call_id, false, Some(output)),
+                call_id, ..
+            } => (RecoveryCallKind::Custom, call_id, false),
             ResponseItem::ToolSearchOutput {
                 call_id: Some(call_id),
                 execution,
                 ..
-            } if execution == codex_protocol::models::CLIENT_TOOL_EXECUTION => (RecoveryCallKind::ClientSearch, call_id, false, None),
+            } if execution == codex_protocol::models::CLIENT_TOOL_EXECUTION => (RecoveryCallKind::ClientSearch, call_id, false),
             _ => return,
         };
         // Match the inventory's bounded display identifier, but reconcile
@@ -172,9 +159,7 @@ impl<T: std::borrow::Borrow<ResponseItem>> PendingToolRecovery<T> {
             // Only a unique unmatched preceding invocation can own a result.
             self.unmatched.entry(key).and_modify(|prior| *prior = None).or_insert(Some(index));
         } else if let Some(Some(source)) = self.unmatched.remove(&key)
-            && !crate::tool_occurrence::is_missing_result(response)
-            && !output.and_then(|output| output.body.to_text()).is_some_and(|text|
-                text == crate::tools::registry::UNAVAILABLE_MODEL_PROJECTION)
+            && !crate::tool_history::is_unavailable_tool_result(response, None)
         {
             // Only the next typed item can be an adjacent host receipt. The
             // active-turn cutoff and EOF finish with no following item.
@@ -275,11 +260,14 @@ impl Session {
                 .map_err(|error| error.to_string())?;
         // Live calls still have an owner, including the recovery call itself.
         let history_end = history_before_active_turn(&items, active_turn).len();
-        items.truncate(history_end);
         tokio::task::spawn_blocking(move || {
+            // Inherited notices attest global source gaps even if the active
+            // turn cutoff would otherwise hide their replacement checkpoint.
+            let complete = parse_errors == 0 && codex_rollout::ensure_rollout_source_integrity(&items).is_ok();
+            items.truncate(history_end);
             let mut page = unsettled_tool_recovery_page(&items, offset);
             page["rollout_parse_errors"] = serde_json::json!(parse_errors);
-            page["history_complete"] = serde_json::json!(parse_errors == 0);
+            page["history_complete"] = serde_json::json!(complete);
             page.to_string()
         })
         .await

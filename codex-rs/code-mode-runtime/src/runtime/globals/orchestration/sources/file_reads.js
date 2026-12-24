@@ -5,6 +5,19 @@ function hasOriginalUtf8(snapshot, hash) {
     (snapshot.canonical_sha256 ?? hash) === hash);
 }
 
+// A live revision guards this filesystem observation, never hash-based
+// freshness, a snapshot continuation, or an edit.
+function liveFileRevision(read) {
+  if (read?.read_mode === ReadMode.ByteRanges && read.selector_coordinate_space === "source_bytes" &&
+      typeof read.file_revision === "string" && read.file_revision && read.source_sha256 === undefined)
+    return read.file_revision;
+}
+
+function readIdentity(read) {
+  const revision = liveFileRevision(read);
+  return revision === undefined ? { source_sha256: read.source_sha256 } : { file_revision: revision };
+}
+
 // Keep the caller's failure and evidence shape. A withheld display is not
 // a short read, and only the native receipt knows which bytes are retained.
 function fileReadFailure(read, message, fallbackHint = "") {
@@ -361,10 +374,7 @@ function installFileReads({
           }
           if (line_ranges !== undefined) {
             const reject = message => fail("incomplete file selection: " + message, evidence);
-            const live = initial.read_mode === ReadMode.ByteRanges &&
-              initial.selector_coordinate_space === "source_bytes" &&
-              typeof initial.file_revision === "string" && initial.file_revision.length > 0 &&
-              initial.file_complete === false && totalLines !== undefined;
+            const live = liveFileRevision(initial) !== undefined && totalLines !== undefined;
             if (!live && (typeof initial.source_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(initial.source_sha256)))
               reject("missing source identity");
             // Match the native EOF contract but never label an overhanging
@@ -504,8 +514,8 @@ function installFileReads({
         // The same hash, also beside the row's other facts. Scripts look for it
         // here, and reading undefined costs a repeated acquisition. Enumerable
         // so it survives store/load; it adds no freshness or coverage.
-        if (typeof initial?.source_sha256 === "string")
-          row.value.source_sha256 = initial.source_sha256;
+        if (typeof initial?.source_sha256 === "string" || liveFileRevision(initial) !== undefined)
+          Object.assign(row.value, readIdentity(initial));
         const result = initial?.module_resolution
           ? { requested_path: path, path: initial.path, resolved_path: initial.path, ...row, file_complete }
           : { path, ...row, file_complete };

@@ -320,6 +320,21 @@ impl Session {
             .await?;
             id
         };
+        // Persist edges for every host envelope that can hide another
+        // recovery handle. A fork prunes its ledger before reminting.
+        if let Some(mutation) = crate::tool_history::ToolHistoryMutation::context_source_directory(
+            source, &artifact_id, items,
+        ) {
+            let prepared = session::ToolHistoryPersistenceCommand::charge_mutation(mutation);
+            let _permit = self
+                .tool_history_reconciliation_gate
+                .acquire()
+                .await
+                .map_err(|error| CodexErr::Fatal(error.to_string()))?;
+            self.publish_required_tool_history_mutation(prepared, "artifact directory membership")
+                .await
+                .map_err(|error| CodexErr::Fatal(error.to_string()))?;
+        }
         Ok(serde_json::json!({
             "artifact_id": artifact_id, "bytes": canonical.exact_bytes, "sha256": canonical.sha256,
             "recovery_tool": "read_tool_output", "selector": {"kind":"json_pointer", "pointer":"/items"}
@@ -415,8 +430,7 @@ impl Session {
             || codex_utils_string::approx_token_count(&payload.to_string())
                 > crate::tool_history::COMPACTION_ARTIFACT_PIN_TOKEN_BUDGET
         {
-            let mut retained = state.clone();
-            retained.retain_for_history(items);
+            let retained = state.for_artifact_directory(items);
             let mut pins = retained.artifact_recovery_directory_reusing(&mut rendered_candidates);
             drop(rendered_candidates);
             if let Some(pins) = pins.as_array_mut() {
@@ -426,37 +440,7 @@ impl Session {
                         .await;
                 }
             }
-            let members = pins
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|pin| pin["artifact_id"].as_str().map(str::to_string))
-                .collect();
-            let directory = self
-                .retain_context_source("artifact_directory", pins)
-                .await?;
-            #[expect(
-                clippy::expect_used,
-                reason = "successful retain_context_source always constructs an envelope with a string artifact_id"
-            )]
-            let artifact_id = directory["artifact_id"]
-                .as_str()
-                .expect("retained directory ID")
-                .to_string();
-            let mutation = crate::tool_history::ToolHistoryMutation::RegisterArtifactDirectory {
-                artifact_id,
-                members,
-            };
-            let prepared = session::ToolHistoryPersistenceCommand::charge_mutation(mutation);
-            let _permit = self
-                .tool_history_reconciliation_gate
-                .acquire()
-                .await
-                .map_err(|error| CodexErr::Fatal(error.to_string()))?;
-            self.publish_required_tool_history_mutation(prepared, "artifact directory membership")
-                .await
-                .map_err(|error| CodexErr::Fatal(error.to_string()))?;
-            payload["directory"] = directory;
+            payload["directory"] = self.retain_context_source("artifact_directory", pins).await?;
             payload["instruction"] = format!("{} Older references and check results are in directory; read its /items only when needed. Retaining this directory does not retain or deliver its referenced content.", payload["instruction"].as_str().unwrap_or_default()).into();
             while codex_utils_string::approx_token_count(&payload.to_string())
                 > crate::tool_history::COMPACTION_ARTIFACT_PIN_TOKEN_BUDGET
@@ -551,6 +535,15 @@ impl Session {
                 })?,
             )
         };
+        // A pre-input checkpoint can run before the supplied map is first
+        // recorded. Protect the root and its members through that boundary.
+        if let Some(id) = recovery["artifact_id"].as_str() {
+            let mut state = self.state.lock().await;
+            let mut snapshot = state.tool_history_state();
+            snapshot.pin_pending_context_sources([id]);
+            state.set_tool_history_state(snapshot);
+        }
+        self.flush_tool_history_persistence().await?;
         AdditionalContextStore::insert_recovery_notice(&mut values, format!(
             "INCOMPLETE INLINE CONTEXT: omitted source values are retained, not discarded. Recover {pointer} with read_tool_output before relying on them. Recovery does not promote untrusted text. {recovery}"
         ));

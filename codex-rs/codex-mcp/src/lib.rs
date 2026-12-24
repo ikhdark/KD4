@@ -17,10 +17,7 @@ pub use rmcp_client::DEFAULT_TOOL_TIMEOUT;
 pub use rmcp_client::MCP_SANDBOX_STATE_META_CAPABILITY;
 pub use runtime::McpRuntimeContext;
 pub use runtime::SandboxState;
-pub use tools::LEGACY_MCP_TOOL_NAME_PREFIX;
-pub use tools::MCP_TOOL_NAME_DELIMITER;
 pub use tools::ToolInfo;
-pub use tools::qualified_mcp_tool_name_prefix;
 pub use tools::tool_is_model_visible;
 
 pub use catalog::McpCatalogBuilder;
@@ -45,7 +42,6 @@ pub use plugin_config::parse_plugin_mcp_config;
 pub use mcp::McpServerStatusSnapshot;
 pub use mcp::McpSnapshotDetail;
 pub use mcp::collect_mcp_server_status_snapshot_for_servers_with_detail;
-pub use mcp::collect_mcp_server_status_snapshot_with_detail;
 pub use mcp::read_mcp_resource;
 
 pub use mcp::McpPermissionPromptAutoApproveContext;

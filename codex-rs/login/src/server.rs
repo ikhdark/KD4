@@ -143,12 +143,6 @@ impl ShutdownHandle {
 }
 
 /// Starts a local callback server and returns the browser auth URL.
-pub fn run_login_server(mut opts: ServerOptions) -> io::Result<LoginServer> {
-    normalize_login_options(&mut opts)?;
-    let (listener, prepared) = prepare_login(&opts)?;
-    start_login_server(opts, listener, prepared)
-}
-
 /// Bind and capture credential-store authority outside the async worker.
 pub async fn run_login_server_async(mut opts: ServerOptions) -> io::Result<LoginServer> {
     normalize_login_options(&mut opts)?;

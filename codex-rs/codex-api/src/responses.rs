@@ -34,8 +34,8 @@ pub enum ResponseEvent {
     SafetyBuffering(SafetyBuffering),
     OutputItemDone(ResponseItem),
     OutputItemAdded(ResponseItem),
-    /// Emitted when the server includes `OpenAI-Model` on the stream response.
-    /// This can differ from the requested model when backend safety routing applies.
+    /// Server-reported model header, or the response envelope's model when
+    /// no header was supplied. A difference alone does not prove rerouting.
     ServerModel(String),
     /// Emitted when the server recommends additional account verification.
     ModelVerifications(Vec<ModelVerification>),
@@ -236,7 +236,6 @@ impl From<&ResponsesApiRequest> for ResponseCreateWsRequest {
             prompt_cache_key: request.prompt_cache_key.clone(),
             prompt_cache_options: request.prompt_cache_options.clone(),
             text: request.text.clone(),
-            generate: None,
             client_metadata: request.client_metadata.clone(),
         }
     }
@@ -263,8 +262,6 @@ pub struct ResponseCreateWsRequest {
     pub prompt_cache_options: Option<PromptCacheOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<TextControls>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub generate: Option<bool>,
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_ordered_client_metadata"

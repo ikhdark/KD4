@@ -155,16 +155,6 @@ fn decode_durable_receipt(bytes: &[u8]) -> Option<serde_json::Value> {
     serde_json::from_slice(bytes).ok()
 }
 
-/// Load a small immutable receipt via the existing thread-confined artifact
-/// owner. Ordinary output snapshots never acquire receipt authority.
-pub async fn load_durable_receipt(
-    codex_home: &Path,
-    thread_id: &str,
-    artifact_id: &str,
-) -> Option<serde_json::Value> {
-    load_durable_receipt_checked(codex_home, thread_id, artifact_id).await.ok()
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DurableReceiptLoadError {
     InvalidId,
@@ -194,6 +184,8 @@ impl DurableReceiptLoadError {
     }
 }
 
+/// Load a small immutable receipt via the existing thread-confined artifact
+/// owner. Ordinary output snapshots never acquire receipt authority.
 pub async fn load_durable_receipt_checked(
     codex_home: &Path,
     thread_id: &str,

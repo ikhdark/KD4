@@ -447,15 +447,6 @@ impl TurnTimingState {
         true
     }
 
-    pub async fn update_tool_dispatch_lifecycle_async(
-        &self,
-        call_id: &str,
-        execution_id: &codex_protocol::protocol::ToolExecutionId,
-        timing: ToolDispatchTimingSnapshot,
-    ) -> bool {
-        self.update_tool_dispatch_lifecycle(call_id, execution_id, timing)
-    }
-
     /// Persists a background process exit into the turn record even when the
     /// outer exec tool already returned a live session to the model.
     pub fn record_background_tool_process_exit(

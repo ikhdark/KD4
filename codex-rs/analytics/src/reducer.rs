@@ -11,9 +11,7 @@ pub(crate) use tool_items::analytics_tool_item;
 pub(crate) use tool_items::tracked_tool_item_id;
 
 use crate::dispatch::DispatchEvents;
-use crate::events::CodexAppMentionedEventRequest;
 use crate::events::CodexAppServerClientMetadata;
-use crate::events::CodexAppUsedEventRequest;
 use crate::events::CodexCompactionEventRequest;
 use crate::events::CodexHookRunEventRequest;
 use crate::events::CodexPluginEventRequest;
@@ -29,7 +27,6 @@ use crate::events::ReviewTrigger;
 use crate::events::ToolItemFailureKind;
 use crate::events::ToolItemTerminalStatus;
 use crate::events::TrackEventRequest;
-use crate::events::codex_app_metadata;
 use crate::events::codex_compaction_event_params;
 use crate::events::codex_hook_run_metadata;
 use crate::events::codex_plugin_install_requested_metadata;
@@ -37,8 +34,6 @@ use crate::events::codex_plugin_metadata;
 use crate::events::codex_plugin_used_metadata;
 use crate::events::plugin_state_event_type;
 use crate::facts::AnalyticsFact;
-use crate::facts::AppMentionedInput;
-use crate::facts::AppUsedInput;
 use crate::facts::CodexCompactionEvent;
 use crate::facts::CustomAnalyticsFact;
 use crate::facts::HookRunInput;
@@ -481,12 +476,6 @@ impl AnalyticsReducer {
                 CustomAnalyticsFact::TurnCodexError(input) => {
                     self.ingest_turn_codex_error(*input, out).await;
                 }
-                CustomAnalyticsFact::AppMentioned(input) => {
-                    self.ingest_app_mentioned(input, out);
-                }
-                CustomAnalyticsFact::AppUsed(input) => {
-                    self.ingest_app_used(input, out);
-                }
                 CustomAnalyticsFact::HookRun(input) => {
                     self.ingest_hook_run(input, out);
                 }
@@ -505,29 +494,6 @@ impl AnalyticsReducer {
             },
         }
         self.retire_closed_metadata();
-    }
-
-    fn ingest_app_mentioned(&mut self, input: AppMentionedInput, out: &mut DispatchEvents) {
-        let AppMentionedInput { tracking, mentions } = input;
-        for mention in mentions {
-            if out.is_full() {
-                out.dropped = true;
-                break;
-            }
-            out.push(TrackEventRequest::AppMentioned(CodexAppMentionedEventRequest {
-                event_type: "codex_app_mentioned",
-                event_params: codex_app_metadata(&tracking, mention),
-            }));
-        }
-    }
-
-    fn ingest_app_used(&mut self, input: AppUsedInput, out: &mut DispatchEvents) {
-        let AppUsedInput { tracking, app } = input;
-        let event_params = codex_app_metadata(&tracking, app);
-        out.push(TrackEventRequest::AppUsed(CodexAppUsedEventRequest {
-            event_type: "codex_app_used",
-            event_params,
-        }));
     }
 
     fn ingest_hook_run(&mut self, input: HookRunInput, out: &mut DispatchEvents) {

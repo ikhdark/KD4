@@ -18,7 +18,6 @@ use crate::permissions::FileSystemPath;
 use crate::permissions::FileSystemSandboxEntry;
 use crate::permissions::FileSystemSandboxKind;
 use crate::permissions::FileSystemSandboxPolicy;
-use crate::permissions::FileSystemSpecialPath;
 use crate::permissions::NetworkSandboxPolicy;
 use crate::protocol::SandboxPolicy;
 
@@ -39,11 +38,6 @@ pub enum SandboxPermissions {
 }
 
 impl SandboxPermissions {
-    /// True if SandboxPermissions requires full unsandboxed execution (i.e. RequireEscalated)
-    pub fn requires_escalated_permissions(self) -> bool {
-        matches!(self, SandboxPermissions::RequireEscalated)
-    }
-
     /// True if SandboxPermissions requests any explicit per-command override
     /// beyond `UseDefault`.
     pub fn requests_sandbox_override(self) -> bool {
@@ -307,16 +301,6 @@ pub enum SandboxEnforcement {
     External,
 }
 
-impl SandboxEnforcement {
-    pub fn from_legacy_sandbox_policy(sandbox_policy: &SandboxPolicy) -> Self {
-        match sandbox_policy {
-            SandboxPolicy::DangerFullAccess => Self::Disabled,
-            SandboxPolicy::ExternalSandbox { .. } => Self::External,
-            SandboxPolicy::ReadOnly { .. } | SandboxPolicy::WorkspaceWrite { .. } => Self::Managed,
-        }
-    }
-}
-
 /// Managed filesystem policy. KD4 does not provide sandbox isolation.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -534,30 +518,11 @@ impl PermissionProfile {
     /// The returned profile contains symbolic `:workspace_roots` entries that
     /// must be resolved against the active permission root before enforcement.
     pub fn workspace_write() -> Self {
-        Self::workspace_write_with(
-            &[],
-            NetworkSandboxPolicy::Restricted,
-            /*exclude_tmpdir_env_var*/ false,
-        )
-    }
-
-    /// Managed workspace-write filesystem access with the legacy
-    /// `sandbox_workspace_write` knobs applied directly to the profile.
-    ///
-    /// The returned profile contains symbolic `:workspace_roots` entries that
-    /// must be resolved against the active permission root before enforcement.
-    pub fn workspace_write_with(
-        writable_roots: &[AbsolutePathBuf],
-        network: NetworkSandboxPolicy,
-        exclude_tmpdir_env_var: bool,
-    ) -> Self {
-        let file_system = FileSystemSandboxPolicy::workspace_write(
-            writable_roots,
-            exclude_tmpdir_env_var,
-        );
+        let file_system =
+            FileSystemSandboxPolicy::workspace_write(&[], /*exclude_tmpdir_env_var*/ false);
         Self::Managed {
             file_system: ManagedFileSystemPermissions::from_sandbox_policy(&file_system),
-            network,
+            network: NetworkSandboxPolicy::Restricted,
         }
     }
 
@@ -617,22 +582,6 @@ impl PermissionProfile {
                 }
             }
         }
-    }
-
-    pub fn from_legacy_sandbox_policy(sandbox_policy: &SandboxPolicy) -> Self {
-        Self::from_runtime_permissions_with_enforcement(
-            SandboxEnforcement::from_legacy_sandbox_policy(sandbox_policy),
-            &FileSystemSandboxPolicy::from(sandbox_policy),
-            NetworkSandboxPolicy::from(sandbox_policy),
-        )
-    }
-
-    pub fn from_legacy_sandbox_policy_for_cwd(sandbox_policy: &SandboxPolicy, cwd: &Path) -> Self {
-        Self::from_runtime_permissions_with_enforcement(
-            SandboxEnforcement::from_legacy_sandbox_policy(sandbox_policy),
-            &FileSystemSandboxPolicy::from_legacy_sandbox_policy_for_cwd(sandbox_policy, cwd),
-            NetworkSandboxPolicy::from(sandbox_policy),
-        )
     }
 
     pub fn enforcement(&self) -> SandboxEnforcement {
@@ -768,41 +717,5 @@ where
             PermissionProfileDe::Tagged(tagged) => tagged.into(),
             PermissionProfileDe::Legacy(legacy) => legacy.into(),
         })
-    }
-}
-
-impl From<NetworkSandboxPolicy> for NetworkPermissions {
-    fn from(value: NetworkSandboxPolicy) -> Self {
-        Self {
-            enabled: Some(value.is_enabled()),
-        }
-    }
-}
-
-impl From<&FileSystemSandboxPolicy> for FileSystemPermissions {
-    fn from(value: &FileSystemSandboxPolicy) -> Self {
-        let entries = match value.kind {
-            FileSystemSandboxKind::Restricted => value.entries.clone(),
-            FileSystemSandboxKind::Unrestricted | FileSystemSandboxKind::ExternalSandbox => {
-                vec![FileSystemSandboxEntry {
-                    path: FileSystemPath::Special {
-                        value: FileSystemSpecialPath::Root,
-                    },
-                    access: FileSystemAccessMode::Write,
-                }]
-            }
-        };
-        Self {
-            entries,
-            glob_scan_max_depth: value.glob_scan_max_depth.and_then(NonZeroUsize::new),
-        }
-    }
-}
-
-impl From<&FileSystemPermissions> for FileSystemSandboxPolicy {
-    fn from(value: &FileSystemPermissions) -> Self {
-        let mut policy = FileSystemSandboxPolicy::restricted(value.entries.clone());
-        policy.glob_scan_max_depth = value.glob_scan_max_depth.map(usize::from);
-        policy
     }
 }

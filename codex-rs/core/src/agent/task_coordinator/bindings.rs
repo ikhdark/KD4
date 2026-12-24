@@ -73,7 +73,7 @@ impl AgentTaskCoordinator {
             .map(|binding| binding.attempt_id);
         let removed = self
             .required_store()?
-            .remove_agent_task_binding_checked(self.root_actor()?, assignment_id, Some(attempt_id))
+            .remove_agent_task_binding_checked(self.root_actor()?, assignment_id, attempt_id)
             .await?;
         // Even an already-absent binding requires this exact attempt to be sealed.
         self.forget_attempt_writes(attempt_id);
@@ -187,15 +187,20 @@ impl AgentTaskCoordinator {
             .collect()
     }
 
-    pub(crate) fn bindings_for_threads(&self, threads: &HashSet<ThreadId>) -> Vec<AgentTaskBinding> {
-        let threads = threads.iter().map(ToString::to_string).collect::<HashSet<_>>();
+    pub(crate) fn bindings_for_threads(
+        &self,
+        threads: &[ThreadId],
+    ) -> Vec<(ThreadId, AgentTaskBinding)> {
+        let threads = threads.iter().map(|&id| (id.to_string(), id)).collect::<HashMap<_, _>>();
         self.bindings
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .by_assignment
             .values()
-            .filter(|binding| binding.thread_id.as_ref().is_some_and(|id| threads.contains(id)))
-            .cloned()
+            .filter_map(|binding| {
+                let id = threads.get(binding.thread_id.as_ref()?)?;
+                Some((*id, binding.clone()))
+            })
             .collect()
     }
 

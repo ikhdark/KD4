@@ -8,8 +8,7 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
 
-use codex_protocol::shell_environment;
-use codex_utils_pty::ExecCommandSession;
+use codex_utils_pty::ProcessHandle;
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::watch;
@@ -44,7 +43,7 @@ const EXITED_PROCESS_RETENTION: Duration = Duration::from_secs(30);
 
 struct RunningProcess {
     start_generation: Arc<ProcessStart>,
-    session: Arc<ExecCommandSession>,
+    session: Arc<ProcessHandle>,
     tty: bool,
     pipe_stdin: bool,
     accepted_stdin_write_ids: Arc<Mutex<AcceptedStdinWriteIds>>,
@@ -60,7 +59,8 @@ struct RunningProcess {
     output_notify: Arc<Notify>,
     open_streams: usize,
     signals_in_flight: usize,
-    closed: bool,
+    // Replay expiry follows either Closed or confirmed cleanup after a lost exit.
+    retirement_started: bool,
     failure: Option<String>,
     sandbox_denied: bool,
 }
@@ -152,6 +152,8 @@ pub(crate) struct LocalProcess {
 
 struct LocalExecProcess {
     identity: ProcessStartIdentity,
+    // The generation's control/proof outlives its bounded replay record.
+    session: Arc<ProcessHandle>,
     process_id: ProcessId,
     backend: LocalProcess,
     wake_tx: watch::Sender<u64>,
@@ -202,7 +204,7 @@ impl LocalProcess {
         params: ExecParams,
         mut reservation: ProcessStartReservation,
         deadline: Option<Instant>,
-    ) -> Result<(ProcessId, watch::Sender<u64>, ExecProcessEventLog), ExecServerError> {
+    ) -> Result<LocalExecProcess, ExecServerError> {
         let start_expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
         let process_id = params.process_id.clone();
         let start = Arc::clone(&reservation.start);
@@ -211,17 +213,13 @@ impl LocalProcess {
                 "process start reservation does not match its owner".into(),
             ));
         }
-        // Sandbox preparation can walk filesystem trees to resolve deny globs.
-        // Reserve the process ID first so termination can cancel queued preparation.
+        // Reserve the process ID before preparing the caller's environment so
+        // termination can cancel queued preparation.
         let preparation_cancelled = start.preparation_cancelled.clone();
         let preparation = tokio::task::spawn_blocking(move || {
-            if preparation_cancelled.is_cancelled() {
-                return Err(crate::error::process_start_cancelled_before_launch(format!(
-                    "process {} start was cancelled", params.process_id,
-                )));
-            }
-            prepare_exec_request_cancellable(&params, child_env(&params), &preparation_cancelled)
-                .map(|prepared| (prepared, params.tty, params.pipe_stdin))
+            let (tty, pipe_stdin) = (params.tty, params.pipe_stdin);
+            prepare_exec_request_cancellable(params, &preparation_cancelled)
+                .map(|prepared| (prepared, tty, pipe_stdin))
         })
         .await
         .map_err(|err| internal_error(format!("process preparation task failed: {err}")))
@@ -256,6 +254,7 @@ impl LocalProcess {
             }
         };
 
+        let session = Arc::new(spawned.session);
         let output_notify = Arc::new(Notify::new());
         let (wake_tx, _wake_rx) = watch::channel(0);
         let events = ExecProcessEventLog::new(
@@ -275,10 +274,11 @@ impl LocalProcess {
                 drop(process_map);
                 reservation.active = false;
                 let cleanup_process_id = process_id.clone();
+                let session = Arc::clone(&session);
                 let cleanup = tokio::task::spawn_blocking(move || {
                     // This exact never-published session owns native custody.
                     // Running cleanup remains owned if the awaiting caller is dropped.
-                    if let Err(error) = spawned.session.terminate() {
+                    if let Err(error) = session.terminate() {
                         tracing::warn!(process_id = %cleanup_process_id, %error,
                             "termination of a cancelled process start could not be confirmed");
                     }
@@ -289,7 +289,7 @@ impl LocalProcess {
                 process_id.clone(),
                 ProcessEntry::Running(Box::new(RunningProcess {
                     start_generation: Arc::clone(&start),
-                    session: Arc::new(spawned.session),
+                    session: Arc::clone(&session),
                     tty,
                     pipe_stdin,
                     accepted_stdin_write_ids: Arc::new(
@@ -307,7 +307,7 @@ impl LocalProcess {
                     output_notify: Arc::clone(&output_notify),
                     open_streams: 2,
                     signals_in_flight: 0,
-                    closed: false,
+                    retirement_started: false,
                     failure: None,
                     sandbox_denied: false,
                 })),
@@ -333,6 +333,7 @@ impl LocalProcess {
             spawned.stdout_rx,
             Arc::clone(&self.inner),
             Arc::clone(&output_notify),
+            Arc::clone(&session),
         ));
         tokio::spawn(stream_output(
             process_id.clone(),
@@ -344,23 +345,25 @@ impl LocalProcess {
             spawned.stderr_rx,
             Arc::clone(&self.inner),
             Arc::clone(&output_notify),
+            Arc::clone(&session),
         ));
         tokio::spawn(watch_exit(
             process_id.clone(),
             spawned.exit_rx,
             Arc::clone(&self.inner),
             output_notify,
+            Arc::clone(&session),
         ));
 
-        Ok((process_id, wake_tx, events))
+        Ok(LocalExecProcess {
+            identity: reservation.identity(),
+            session,
+            process_id,
+            backend: self.clone(),
+            wake_tx,
+            events,
+        })
     }
-}
-
-fn child_env(params: &ExecParams) -> HashMap<String, String> {
-    let mut env = HashMap::new();
-    // Preserve Windows name folding for the caller's complete local environment.
-    shell_environment::apply_env_overlay(&mut env, params.env.clone());
-    env
 }
 
 impl LocalProcess {
@@ -372,8 +375,7 @@ impl LocalProcess {
         let reservation = self
             .reserve_start(&params.process_id)
             .await?;
-        let identity = reservation.identity();
-        let (process_id, wake_tx, events) = self
+        let process = self
             .start_process_reserved(params, reservation, deadline)
             .await
             .map_err(|error| {
@@ -384,13 +386,7 @@ impl LocalProcess {
                 }
             })?;
         Ok(StartedExecProcess {
-            process: Arc::new(LocalExecProcess {
-                identity,
-                process_id,
-                backend: self.clone(),
-                wake_tx,
-                events,
-            }),
+            process: Arc::new(process),
         })
     }
 }
@@ -421,62 +417,44 @@ async fn watch_exit(
     exit_rx: tokio::sync::oneshot::Receiver<i32>,
     inner: Arc<Inner>,
     output_notify: Arc<Notify>,
+    session: Arc<ProcessHandle>,
 ) {
     let exit = exit_rx.await;
     let exit_code = match exit {
         Ok(exit_code) => exit_code,
         Err(_) => {
             let message = "process exit observation lost".to_string();
-            let owner = {
+            {
                 let mut processes = inner.processes.lock().await;
-                if let Some(ProcessEntry::Running(process)) = processes.get_mut(&process_id) {
-                    process.failure = Some(message.clone());
-                    process
-                        .events
-                        .publish(ExecProcessEvent::Failed(message.clone()));
-                    let _ = process.wake_tx.send(process.next_seq);
-                    Some(Arc::clone(&process.session))
-                } else {
-                    None
-                }
-            };
-            output_notify.notify_waiters();
-            if let Some(owner) = owner {
-                let worker_owner = Arc::clone(&owner);
-                // Native control is joined separately from exit observation.
-                // Never synthesize an exit or discard unconfirmed cleanup.
-                let termination = tokio::task::spawn_blocking(move || worker_owner.request_terminate()).await;
-                if !matches!(termination, Ok(Ok(()))) || !owner.termination_is_confirmed() {
-                    tracing::error!(%process_id, ?termination, "native cleanup after lost exit observation is unconfirmed");
+                let Some(ProcessEntry::Running(process)) = processes.get_mut(&process_id) else {
+                    return;
+                };
+                if !Arc::ptr_eq(&session, &process.session) {
                     return;
                 }
-                owner.finish();
-                tokio::time::sleep(EXITED_PROCESS_RETENTION).await;
-                let retired = {
-                    let mut processes = inner.processes.lock().await;
-                    match processes.entry(process_id) {
-                        Entry::Occupied(entry)
-                            if matches!(entry.get(), ProcessEntry::Running(current)
-                                if Arc::ptr_eq(&current.session, &owner)) => Some(entry.remove()),
-                        _ => None,
-                    }
-                };
-                drop(retired);
+                session.record_exit_observation_lost();
+                process.failure = Some(message.clone());
+                process.events.publish(ExecProcessEvent::Failed(message));
+                let _ = process.wake_tx.send(process.next_seq);
+            }
+            output_notify.notify_waiters();
+            // A later explicit retry must also retire this generation once
+            // native cleanup succeeds, without fabricating Exited or Closed.
+            let backend = LocalProcess { inner };
+            if let Err(error) = backend.terminate_session(process_id.clone(), session).await {
+                tracing::error!(%process_id, %error, "native cleanup after lost exit observation is unconfirmed");
             }
             return;
         }
     };
     {
-        let processes = inner.processes.lock().await;
-        if let Some(ProcessEntry::Running(process)) = processes.get(&process_id)
-            && process.tty
-        {
-            process.session.release_pty_after_exit();
-        }
-    }
-    {
         let mut processes = inner.processes.lock().await;
-        if let Some(ProcessEntry::Running(process)) = processes.get_mut(&process_id) {
+        if let Some(ProcessEntry::Running(process)) = processes.get_mut(&process_id)
+            && Arc::ptr_eq(&session, &process.session)
+        {
+            if process.tty {
+                process.session.release_pty_after_exit();
+            }
             let seq = process.next_seq;
             process.next_seq += 1;
             process.exit_code = Some(exit_code);
@@ -491,54 +469,47 @@ async fn watch_exit(
     }
     output_notify.notify_waiters();
 
-    maybe_emit_closed(process_id, Arc::clone(&inner), None).await;
+    maybe_emit_closed(process_id, inner, &session, false).await;
 }
 
 async fn maybe_emit_closed(
     process_id: ProcessId,
     inner: Arc<Inner>,
-    completed_signal: Option<&Arc<ExecCommandSession>>,
+    session: &Arc<ProcessHandle>,
+    completed_signal: bool,
 ) {
     let (output_notify, start_generation) = {
         let mut processes = inner.processes.lock().await;
         let Some(ProcessEntry::Running(process)) = processes.get_mut(&process_id) else {
             return;
         };
-        if let Some(session) = completed_signal {
-            if !Arc::ptr_eq(session, &process.session) {
-                return;
-            }
+        if !Arc::ptr_eq(session, &process.session) {
+            return;
+        }
+        if completed_signal {
             process.signals_in_flight -= 1;
         }
-        if process.closed || process.open_streams != 0 || process.signals_in_flight != 0 {
+        if process.retirement_started || process.open_streams != 0 || process.signals_in_flight != 0 {
             return;
         }
-        // Closed describes root/output settlement, not shutdown proof. The
-        // replay handoff below still refuses active/failed native control.
-        if process.exit_code.is_none() {
+        if process.exit_code.is_some() {
+            // Closed describes root/output settlement, not shutdown proof.
+            // Preserve natural descendants but retain cancellation control.
+            // A control worker rechecks closure after releasing the native gate.
+            if !session.try_finish_for_replay() {
+                return;
+            }
+            let seq = process.next_seq;
+            process.next_seq += 1;
+            let _ = process.wake_tx.send(seq);
+            process.events.publish(ExecProcessEvent::Closed {
+                seq,
+                sandbox_denied: Some(process.sandbox_denied),
+            });
+        } else if !session.exit_observation_lost() || !session.termination_is_confirmed() {
             return;
         }
-        // There is no longer an out-of-lock sandbox assessment. Commit the
-        // close under the same lock that checked termination and stream state.
-        // KD4 launches local processes without a sandbox; keep the wire field.
-        let sandbox_denied = false;
-        // Release empty jobs promptly; retained records must still be able to
-        // cancel descendants after a natural root exit, without cancelling them
-        // merely because output finished or the replay record later expires.
-        // An admitted control operation rechecks closure after it releases the
-        // native gate. Do not commit Closed or arm expiry before handoff.
-        if !process.session.try_finish_for_replay() {
-            return;
-        }
-        process.sandbox_denied = sandbox_denied;
-        process.closed = true;
-        let seq = process.next_seq;
-        process.next_seq += 1;
-        let _ = process.wake_tx.send(seq);
-        process.events.publish(ExecProcessEvent::Closed {
-            seq,
-            sandbox_denied: Some(sandbox_denied),
-        });
+        process.retirement_started = true;
         (
             Arc::clone(&process.output_notify),
             Arc::clone(&process.start_generation),
@@ -553,7 +524,7 @@ async fn maybe_emit_closed(
             match processes.entry(process_id) {
                 Entry::Occupied(entry)
                     if matches!(entry.get(), ProcessEntry::Running(process)
-                        if process.closed && Arc::ptr_eq(&process.start_generation, &start_generation)) =>
+                        if process.retirement_started && Arc::ptr_eq(&process.start_generation, &start_generation)) =>
                 {
                     Some(entry.remove())
                 }

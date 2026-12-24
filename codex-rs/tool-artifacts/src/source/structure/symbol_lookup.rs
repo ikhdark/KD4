@@ -2,11 +2,17 @@
 use std::time::Instant;
 
 use super::{CodeItem, FileSelector, PARSE_LIMIT_MESSAGE, StructureSelector};
-use crate::{ReadToolOutputError, ToolOutputSelector};
+use crate::ToolOutputSelector;
+
+pub(super) enum LookupError {
+    NoEnclosure(usize),
+    AmbiguousEnclosure(usize),
+    InvalidRange(String),
+}
 
 fn enclosing<'a>(
     items: &'a [CodeItem], line: usize, deadline: Instant, ambiguous_count: &mut u64,
-) -> Result<&'a CodeItem, ReadToolOutputError> {
+) -> Result<&'a CodeItem, LookupError> {
     let candidates = || {
         within_deadline(items, deadline)
             .filter(|item| item.kind != "import" && line > 0
@@ -16,14 +22,12 @@ fn enclosing<'a>(
         .min_by_key(|item| item.end - item.start)
         .ok_or_else(|| {
             if Instant::now() >= deadline { lookup_timeout() } else {
-                ReadToolOutputError::InvalidRange(format!("no enclosing code item at line {line}"))
+                LookupError::NoEnclosure(line)
             }
         })?;
     if candidates().any(|other| other.start > item.start || other.end < item.end) {
         *ambiguous_count += 1;
-        return Err(ReadToolOutputError::InvalidRange(format!(
-            "multiple code items share line {line}; use a symbol or a different line"
-        )));
+        return Err(LookupError::AmbiguousEnclosure(line));
     }
     Ok(item)
 }
@@ -294,8 +298,8 @@ fn display_symbol(name: &str) -> String {
     format!("{prefix:?}{omitted}")
 }
 
-fn ambiguous_symbol(name: &str) -> ReadToolOutputError {
-    ReadToolOutputError::InvalidRange(format!(
+fn ambiguous_symbol(name: &str) -> LookupError {
+    LookupError::InvalidRange(format!(
         "symbol {} is ambiguous; use a qualified name such as Type::method or <Type as Trait>::method (Python/JavaScript/TypeScript/TSX/PowerShell: Class.method), or enclosing with a known line",
         display_symbol(name),
     ))
@@ -435,7 +439,7 @@ pub(super) fn resolve_item<'a>(
     request: Option<&SymbolRequest<'_>>,
     deadline: Instant,
     ambiguous_count: &mut u64,
-) -> Result<(ToolOutputSelector, Option<&'a CodeItem>), ReadToolOutputError> {
+) -> Result<(ToolOutputSelector, Option<&'a CodeItem>), LookupError> {
     let item = match selector {
         FileSelector::Exact(selector) => return Ok((selector.clone(), None)),
         FileSelector::Structure(StructureSelector::Enclosing { line }) =>
@@ -462,7 +466,7 @@ pub(super) fn resolve_item<'a>(
                 *ambiguous_count += 1;
                 return Err(ambiguous_symbol(request.name));
             }
-            best.map(|(_, item)| item).ok_or_else(|| ReadToolOutputError::InvalidRange(
+            best.map(|(_, item)| item).ok_or_else(|| LookupError::InvalidRange(
                 format!("symbol {} not found (macros are not expanded)", display_symbol(request.name))))?
         }
     };
@@ -472,6 +476,6 @@ pub(super) fn resolve_item<'a>(
     Ok((ToolOutputSelector::Bytes { start: item.start as u64, end: item.end as u64 }, Some(item)))
 }
 
-fn lookup_timeout() -> ReadToolOutputError {
-    ReadToolOutputError::InvalidRange(PARSE_LIMIT_MESSAGE.into())
+fn lookup_timeout() -> LookupError {
+    LookupError::InvalidRange(PARSE_LIMIT_MESSAGE.into())
 }

@@ -8,27 +8,20 @@ use std::time::Instant;
 use codex_login::AuthManager;
 use codex_model_provider_info::WEBSOCKET_CONNECT_TIMEOUT;
 use codex_otel::SessionTelemetry;
-use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::openai_models::ModelInfo;
-use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
-use codex_turn_timing::TurnLocalPhase;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 use tracing::warn;
 
 use crate::attestation::AttestationContext;
-use crate::client_common::Prompt;
 use crate::responses_metadata::CodexResponsesMetadata;
 use super::auth_recovery::AuthRequestTelemetryContext;
 use super::auth_recovery::recover_connection_error;
-use super::transport::{
-    build_routing_hint_header, websocket_connection_expiring, websocket_setup_fingerprint,
-};
+use super::transport::{build_routing_hint_header, websocket_connection_expiring};
 use super::{
-    ModelClientSession, PreparedStartupWebsocketAttempt, StartupPrewarmClaim,
-    StartupWebsocketPreconnectFailure, WebsocketConnectParams, WebsocketSession,
+    ModelClientSession, StartupWebsocketPreconnectFailure, WebsocketConnectParams, WebsocketSession,
 };
 
 const SPAWNED_AGENT_ATTESTATION_WAIT: Duration = Duration::from_millis(100);
@@ -36,17 +29,10 @@ const SPAWNED_AGENT_ATTESTATION_WAIT: Duration = Duration::from_millis(100);
 /// timeout is what remains (15 s by default), so the turn starts a dial of its own.
 const STARTUP_DIAL_HEDGE: Duration = Duration::from_millis(400);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PreconnectKind {
-    Turn,
-    /// Dispatch adopts a backoff prewarm only if the task is already finished.
-    Backoff,
-}
+// Only a winning dial initiated for this turn may hand off its upgrade token.
+type Preconnected = (WebsocketSession, Option<super::session::TurnRouting>);
 
-pub(super) struct PendingPreconnect {
-    kind: PreconnectKind,
-    task: AbortOnDropHandle<Result<Option<WebsocketSession>>>,
-}
+pub(super) type PendingPreconnect = AbortOnDropHandle<Result<Option<Preconnected>>>;
 
 enum StartupDialOutcome {
     NoStartupDial,
@@ -78,90 +64,6 @@ impl StartupDialOutcome {
 }
 
 impl ModelClientSession {
-    #[allow(clippy::too_many_arguments)]
-    pub async fn claim_startup_prewarm(
-        &mut self,
-        mut prewarmed_session: ModelClientSession,
-        prompt: &Prompt,
-        model_info: &ModelInfo,
-        effort: Option<ReasoningEffortConfig>,
-        summary: ReasoningSummaryConfig,
-        service_tier: Option<String>,
-        responses_metadata: &CodexResponsesMetadata,
-    ) -> Result<StartupPrewarmClaim> {
-        prewarmed_session.revoke_cache_publication();
-        if !Arc::ptr_eq(&self.client.state, &prewarmed_session.client.state)
-        {
-            return Ok(StartupPrewarmClaim::Rejected);
-        }
-
-        let transport_readiness_guard = self
-            .turn_timing
-            .as_ref()
-            .map(|timing| timing.begin_local_phase(TurnLocalPhase::TransportReadiness));
-        let client_setup = self.client.current_client_setup().await?;
-        let request_transformation_guard = self
-            .turn_timing
-            .as_ref()
-            .map(|timing| timing.begin_local_phase(TurnLocalPhase::RequestTransformation));
-        let request = self.client.build_responses_request(
-            &client_setup,
-            prompt,
-            model_info,
-            effort,
-            summary,
-            service_tier,
-            responses_metadata,
-        ).await?;
-        let setup_fingerprint =
-            websocket_setup_fingerprint(
-                &client_setup.api_provider,
-                client_setup.api_auth.as_ref(),
-                client_setup.include_attestation,
-            );
-        let compatible = prewarmed_session
-            .websocket_session
-            .is_compatible_startup_prewarm(
-                setup_fingerprint,
-                &request,
-                prompt.stable_context_manifest.fingerprint(),
-            )
-            .await;
-        let transport_compatible = compatible
-            || prewarmed_session
-                .websocket_session
-                .has_compatible_startup_transport(setup_fingerprint)
-                .await;
-
-        self.prepared_startup_websocket_attempt = Some(PreparedStartupWebsocketAttempt {
-            client_setup,
-            transport_readiness_guard,
-            request_transformation_guard,
-        });
-        if !transport_compatible {
-            return Ok(StartupPrewarmClaim::Rejected);
-        }
-
-        let adopted_session = std::mem::take(&mut prewarmed_session.websocket_session);
-        if let Some(observation) = &adopted_session.startup_observation {
-            observation.claimed();
-        }
-        let adopted_session = if compatible {
-            adopted_session
-        } else {
-            // Request-property or non-empty-prefix incompatibility must discard response IDs and
-            // history, but the already-authenticated socket is still valid for the real request.
-            adopted_session.into_transport_only()
-        };
-        let replaced_session = std::mem::replace(&mut self.websocket_session, adopted_session);
-        drop(replaced_session);
-        Ok(if compatible {
-            StartupPrewarmClaim::ResponseChain
-        } else {
-            StartupPrewarmClaim::TransportOnly
-        })
-    }
-
     /// Starts transport-only setup while the caller prepares the turn. The task belongs to
     /// this session: dropping the turn cancels it, and it cannot publish a cached socket.
     /// Healthy transports (including startup prewarm) remain under their current owner.
@@ -180,37 +82,6 @@ impl ModelClientSession {
             };
             outcome.record(timing);
         }
-        self.start_preconnect(
-            PreconnectKind::Turn, model_info, service_tier, session_telemetry, responses_metadata,
-        ).await;
-    }
-
-    /// Dials the replacement socket while the retry owner waits out the backoff that
-    /// follows a provider close, so the retried request does not pay connection setup
-    /// after the wait. Transport-only: no request is sent and the retry deadline, budget
-    /// are unchanged. Dispatch adopts the socket only if it is already
-    /// connected; a failed or unfinished dial is discarded and dispatch connects exactly
-    /// as it would without this prewarm.
-    pub async fn prewarm_websocket_during_backoff(
-        &mut self,
-        model_info: &ModelInfo,
-        service_tier: Option<String>,
-        session_telemetry: &SessionTelemetry,
-        responses_metadata: &CodexResponsesMetadata,
-    ) {
-        self.start_preconnect(
-            PreconnectKind::Backoff, model_info, service_tier, session_telemetry, responses_metadata,
-        ).await;
-    }
-
-    async fn start_preconnect(
-        &mut self,
-        kind: PreconnectKind,
-        model_info: &ModelInfo,
-        service_tier: Option<String>,
-        session_telemetry: &SessionTelemetry,
-        responses_metadata: &CodexResponsesMetadata,
-    ) {
         if !self.ready_for_websocket_preconnect().await {
             return;
         }
@@ -220,10 +91,8 @@ impl ModelClientSession {
             session_telemetry,
             responses_metadata,
         );
-        self.pending_websocket_preconnect = Some(PendingPreconnect {
-            kind,
-            task: AbortOnDropHandle::new(tokio::spawn(dial.in_current_span())),
-        });
+        self.pending_websocket_preconnect =
+            Some(AbortOnDropHandle::new(tokio::spawn(dial.in_current_span())));
     }
 
     async fn ready_for_websocket_preconnect(&mut self) -> bool {
@@ -247,9 +116,10 @@ impl ModelClientSession {
         service_tier: Option<String>,
         session_telemetry: &SessionTelemetry,
         responses_metadata: &CodexResponsesMetadata,
-    ) -> impl std::future::Future<Output = Result<Option<WebsocketSession>>> + Send + 'static + use<>
+    ) -> impl std::future::Future<Output = Result<Option<Preconnected>>> + Send + 'static + use<>
     {
         let mut session = self.client.new_speculative_session();
+        session.turn_state = self.turn_state.detached();
         session.startup_timing = self.startup_timing.clone();
         // Share only passive telemetry. The speculative task still owns no
         // generation/dispatch, and cancellation/publication ownership is unchanged.
@@ -279,7 +149,8 @@ impl ModelClientSession {
                     session.failed_websocket_setup;
             }
             Ok(result?.then(|| {
-                std::mem::take(&mut session.websocket_session).into_transport_only()
+                let transport = std::mem::take(&mut session.websocket_session).into_transport_only();
+                (transport, Some(std::mem::take(&mut session.turn_state)))
             }))
         }
     }
@@ -398,7 +269,7 @@ impl ModelClientSession {
                             StartupDialOutcome::Adopted { hedged }.record(timing);
                             timing.record_ready_startup_prewarm();
                         }
-                        Ok(Some(adopted.into_transport_only()))
+                        Ok(Some((adopted.into_transport_only(), None)))
                     }
                     Ok(Err(StartupWebsocketPreconnectFailure { error, setup })) => {
                         if let Some(timing) = &turn_timing {
@@ -434,43 +305,27 @@ impl ModelClientSession {
             }
             .in_current_span(),
         ));
-        self.pending_websocket_preconnect = Some(PendingPreconnect {
-            kind: PreconnectKind::Turn,
-            task,
-        });
+        self.pending_websocket_preconnect = Some(task);
     }
 
     pub(super) async fn finish_websocket_preconnect(&mut self) -> Result<()> {
-        let Some(PendingPreconnect { kind, task }) = self.pending_websocket_preconnect.take() else {
+        let Some(task) = self.pending_websocket_preconnect.take() else {
             return Ok(());
         };
-        let opportunistic = kind == PreconnectKind::Backoff;
-        // A startup-prewarm claim may have won while preparation was running. Its socket
-        // already serves this dispatch: never wait for, or fail on, the redundant dial.
+        // A transport already selected for dispatch takes precedence over a speculative dial.
         if self.websocket_session.connection.is_some() {
             drop(task);
             return Ok(());
         }
-        if opportunistic && !task.is_finished() {
-            // A backoff prewarm had the whole wait to connect. Never hold dispatch on a
-            // stalled handshake; connect at dispatch exactly as without the prewarm.
-            drop(task);
-            self.preconnect_failure_setup.take();
-            return Ok(());
-        }
         match task.await {
-            Ok(Ok(Some(transport))) => {
+            Ok(Ok(Some((transport, routing)))) => {
+                if let Some(routing) = routing {
+                    self.turn_state = routing;
+                }
                 // The adopted socket replaces the transport, not the conversation.
                 let history_seed = self.websocket_session.history_seed.take();
                 self.websocket_session = transport;
                 self.websocket_session.history_seed = history_seed;
-            }
-            Ok(Err(error)) if opportunistic && !Self::has_pending_websocket_retry_advice(&error) => {
-                // Ignore ordinary speculative failures of the same transport.
-                // With live provider advice, let dispatch check the failed setup
-                // and hand the rejection to the existing retry owner instead.
-                self.preconnect_failure_setup.take();
-                warn!(target: "codex_core::client", "backoff websocket prewarm failed; connecting at dispatch: {error:#}");
             }
             Ok(Err(error)) => {
                 // Count this connection attempt under the ordinary retry owner.
@@ -559,6 +414,7 @@ impl ModelClientSession {
                 client_setup.transport_session_id(&model_info.slug, responses_metadata);
             match self
                 .websocket_connection(WebsocketConnectParams {
+                    model: &model_info.slug,
                     session_telemetry,
                     api_provider: client_setup.api_provider,
                     api_auth: client_setup.api_auth,

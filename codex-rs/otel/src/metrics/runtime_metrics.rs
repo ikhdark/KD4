@@ -148,28 +148,6 @@ impl RuntimeMetricsSummary {
         }
     }
 
-    pub fn responses_api_summary(&self) -> RuntimeMetricsSummary {
-        Self {
-            responses_api_overhead_ms: self.responses_api_overhead_ms,
-            responses_api_inference_time_ms: self.responses_api_inference_time_ms,
-            responses_api_engine_iapi_ttft_ms: self.responses_api_engine_iapi_ttft_ms,
-            responses_api_engine_service_ttft_ms: self.responses_api_engine_service_ttft_ms,
-            responses_api_engine_iapi_tbt_ms: self.responses_api_engine_iapi_tbt_ms,
-            responses_api_engine_service_tbt_ms: self.responses_api_engine_service_tbt_ms,
-            duration_residual_ns: std::array::from_fn(|index| {
-                if (5..11).contains(&index) {
-                    self.duration_residual_ns[index]
-                } else {
-                    0
-                }
-            }),
-            duration_sample_counts: std::array::from_fn(|index| {
-                if (5..11).contains(&index) { self.duration_sample_counts[index] } else { 0 }
-            }),
-            ..RuntimeMetricsSummary::default()
-        }
-    }
-
     pub(crate) fn from_snapshot(snapshot: &ResourceMetrics) -> Self {
         let mut summary = Self::default();
         // Accumulate fractional milliseconds across all attribute points and scopes

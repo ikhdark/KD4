@@ -198,14 +198,6 @@ fn session_index_lock_path(codex_home: &Path) -> PathBuf {
     codex_home.join(SESSION_INDEX_LOCK_FILE)
 }
 
-/// Remove all recorded names for a thread from the session index.
-pub async fn remove_thread_name_entries(
-    codex_home: &Path,
-    thread_id: ThreadId,
-) -> std::io::Result<()> {
-    remove_threads_name_entries(codex_home, &[thread_id]).await
-}
-
 /// Remove all recorded names for a set of threads in one atomic index rewrite.
 pub async fn remove_threads_name_entries(
     codex_home: &Path,

@@ -12,6 +12,7 @@ use codex_state::ExplicitThreadGitFields;
 use codex_state::ThreadGitCompatibilityRecord;
 use codex_state::ThreadMetadata;
 use codex_state::ThreadMetadataBuilder;
+use codex_state::thread_metadata_codec;
 use tracing::warn;
 
 use super::LocalThreadStore;
@@ -35,13 +36,6 @@ use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::UpdateThreadMetadataParams;
 use crate::local::read_thread;
-
-pub(super) async fn update_thread_metadata_ack(
-    store: &LocalThreadStore,
-    params: UpdateThreadMetadataParams,
-) -> ThreadStoreResult<()> {
-    update_thread_metadata_applied(store, params).await.map(|_| ())
-}
 
 pub(super) async fn update_thread_metadata_applied(
     store: &LocalThreadStore,
@@ -505,7 +499,7 @@ async fn apply_metadata_update_with_compatibility(
                     metadata.recency_at = recency_at;
                 }
                 if let Some(source) = patch.source {
-                    metadata.source = enum_to_string(&source);
+                    metadata.source = thread_metadata_codec::encode(&source);
                 }
                 if let Some(thread_source) = patch.thread_source {
                     metadata.thread_source = thread_source;
@@ -526,7 +520,7 @@ async fn apply_metadata_update_with_compatibility(
                     metadata.cli_version = cli_version;
                 }
                 if let Some(approval_mode) = patch.approval_mode {
-                    metadata.approval_mode = enum_to_string(&approval_mode);
+                    metadata.approval_mode = thread_metadata_codec::encode(&approval_mode);
                 }
                 if let Some(permission_profile) = patch.permission_profile {
                     metadata.sandbox_policy =
@@ -719,14 +713,6 @@ fn needs_rollout_compatibility_update(patch: &ThreadMetadataPatch) -> bool {
 
 fn sqlite_write_error_is_best_effort(err: &ThreadStoreError) -> bool {
     matches!(err, ThreadStoreError::Internal { .. })
-}
-
-fn enum_to_string<T: serde::Serialize>(value: &T) -> String {
-    match serde_json::to_value(value) {
-        Ok(serde_json::Value::String(value)) => value,
-        Ok(other) => other.to_string(),
-        Err(_) => String::new(),
-    }
 }
 
 fn normalize_cwd(cwd: PathBuf) -> PathBuf {

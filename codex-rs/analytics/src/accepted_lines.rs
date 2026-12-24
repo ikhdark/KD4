@@ -73,7 +73,7 @@ fn unified_diff_range_length(range: &str) -> Option<u64> {
     length.parse().ok()
 }
 
-pub fn fingerprint_hash(domain: &str, value: &str) -> String {
+fn fingerprint_hash(domain: &str, value: &str) -> String {
     let mut hasher = sha1::Sha1::new();
     hasher.update(b"file-line-v1\0");
     hasher.update(domain.as_bytes());

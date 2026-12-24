@@ -1,47 +1,5 @@
 use super::*;
 
-impl ThreadManager {
-    /// List `thread_id` plus all known descendants in its spawn subtree.
-    pub async fn list_agent_subtree_thread_ids(
-        &self,
-        thread_id: ThreadId,
-    ) -> CodexResult<Vec<ThreadId>> {
-        // Read-only callers can traverse known edges while global certification
-        // is withdrawn. Destructive callers enforce coverage at removal admission.
-        self.state
-            .reconciled_agent_subtree(thread_id, None)
-            .await
-    }
-
-    /// Select the newest known descendants without collecting or sorting the
-    /// whole subtree. The returned count includes the root and omitted members.
-    pub async fn newest_agent_subtree_thread_ids(
-        &self,
-        root: ThreadId,
-        max_descendants: usize,
-    ) -> CodexResult<(Vec<ThreadId>, usize)> {
-        let children = self
-            .state
-            .agent_subtree_children(root, None, true)
-            .await?;
-        let mut newest = std::collections::BTreeMap::new();
-        let mut count = 1;
-        for id in ThreadManagerState::agent_subtree_levels(root, children)
-            .skip(1)
-            .flatten()
-        {
-            count += 1;
-            // Canonical UUID string order tracks creation time for UUIDv7.
-            newest.insert(id.to_string(), id);
-            if newest.len() > max_descendants {
-                newest.pop_first();
-            }
-        }
-        let selected = std::iter::once(root).chain(newest.into_values()).collect();
-        Ok((selected, count))
-    }
-}
-
 impl ThreadManagerState {
     /// List parent-child edges for currently loaded thread-spawn agents.
     pub(crate) async fn reconciled_agent_subtree(

@@ -218,13 +218,6 @@ impl StableContextManifest {
         )
     }
 
-    pub fn with_base_model(&self, model_slug: &str, base_instructions: &str) -> Self {
-        let mut components = self.components.to_vec();
-        components.push(base_component(model_slug, base_instructions));
-        Self::from_components(components, self.projection_enabled, self.fail_open)
-            .with_filtering_receipts(Arc::clone(&self.filtering_receipts))
-    }
-
     pub fn with_repository_identity(
         &self,
         repository: Option<([u8; 32], bool, bool)>,
@@ -238,52 +231,10 @@ impl StableContextManifest {
             .with_filtering_receipts(Arc::clone(&self.filtering_receipts))
     }
 
-    pub fn add_component_bytes(
-        &self,
-        kind: StableContextKind,
-        semantic_key: &str,
-        bytes: &[u8],
-    ) -> Self {
-        let mut components = self.components.to_vec();
-        components.push(component_from_bytes(
-            kind,
-            semantic_key,
-            bytes,
-            true,
-            StableContextDisposition::Unchanged,
-            None,
-        ));
-        Self::from_components(components, self.projection_enabled, self.fail_open)
-            .with_filtering_receipts(Arc::clone(&self.filtering_receipts))
-    }
-
-    pub fn add_measured_component(
-        &self,
-        kind: StableContextKind,
-        semantic_key: &str,
-        identity_bytes: &[u8],
-        serialized_bytes: u64,
-        approx_tokens: i64,
-    ) -> Self {
-        let mut components = self.components.to_vec();
-        let component = component_from_bytes(
-            kind,
-            semantic_key,
-            identity_bytes,
-            true,
-            StableContextDisposition::Unchanged,
-            Some((serialized_bytes, approx_tokens)),
-        );
-        components.push(component);
-        Self::from_components(components, self.projection_enabled, self.fail_open)
-            .with_filtering_receipts(Arc::clone(&self.filtering_receipts))
-    }
-
     /// Inserts the request-dynamic history measurement without rebuilding the
     /// immutable stable-prefix identity. `DynamicHistory` is deliberately
     /// excluded from [`manifest_fingerprint`], so retaining the already-computed
-    /// fingerprint and canonical component ordering is equivalent to
-    /// `add_measured_component` while avoiding another stable-manifest hash.
+    /// fingerprint preserves the identity while avoiding another stable-manifest hash.
     pub fn add_dynamic_history(
         &self,
         identity_bytes: &[u8],

@@ -19,6 +19,7 @@ use crate::session_startup_prewarm::SessionStartupPrewarmHandle;
 use crate::session_startup_prewarm::SessionStartupTransportHandle;
 use crate::tool_history::ModelGenerationId;
 use crate::tool_history::ToolHistoryState;
+use codex_model_client::client_common::ResponseAttemptIdentity;
 use codex_protocol::protocol::ContextFragmentDigest;
 use codex_protocol::protocol::RateLimitSnapshot;
 use codex_protocol::protocol::TokenCountEvent;
@@ -26,6 +27,7 @@ use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TokenUsageInfo;
 use codex_protocol::protocol::TurnContextItem;
 use codex_protocol::protocol::WorldStateItem;
+use codex_utils_output_truncation::TruncationPolicy;
 
 #[derive(Clone)]
 pub(crate) struct ContextBaselineCandidate {
@@ -33,10 +35,63 @@ pub(crate) struct ContextBaselineCandidate {
     pub(crate) world_state_snapshot: WorldStateSnapshot,
     pub(crate) world_state_item: Option<WorldStateItem>,
     pub(crate) fragment_digests: Vec<ContextFragmentDigest>,
-    pub(crate) bound_sampling_request_id: Option<String>,
-    pub(crate) bound_physical_attempt_id: Option<String>,
+    bound_attempt: Option<ResponseAttemptIdentity>,
 }
-use codex_utils_output_truncation::TruncationPolicy;
+
+impl ContextBaselineCandidate {
+    pub(crate) fn full(
+        turn_context_item: TurnContextItem,
+        world_state_snapshot: WorldStateSnapshot,
+        fragment_digests: Vec<ContextFragmentDigest>,
+    ) -> Self {
+        let world_state_item = Some(WorldStateItem::full(world_state_snapshot.clone().into_value()));
+        Self::unbound(turn_context_item, world_state_snapshot, world_state_item, fragment_digests)
+    }
+
+    pub(crate) fn delta(
+        turn_context_item: TurnContextItem,
+        world_state_snapshot: WorldStateSnapshot,
+        world_state_item: Option<WorldStateItem>,
+        staged_world_state: Option<&WorldStateSnapshot>,
+        fragment_digests: Vec<ContextFragmentDigest>,
+    ) -> Self {
+        // A delta against a staged snapshot cannot be replayed against the last
+        // accepted snapshot. Persist the complete latest receipt on acceptance.
+        if staged_world_state.is_some() {
+            return Self::full(turn_context_item, world_state_snapshot, fragment_digests);
+        }
+        Self::unbound(turn_context_item, world_state_snapshot, world_state_item, fragment_digests)
+    }
+
+    fn unbound(
+        turn_context_item: TurnContextItem,
+        world_state_snapshot: WorldStateSnapshot,
+        world_state_item: Option<WorldStateItem>,
+        fragment_digests: Vec<ContextFragmentDigest>,
+    ) -> Self {
+        Self {
+            turn_context_item,
+            world_state_snapshot,
+            world_state_item,
+            fragment_digests,
+            bound_attempt: None,
+        }
+    }
+
+    pub(crate) fn bind(&mut self, sampling_request_id: &str, physical_attempt_id: &str) {
+        self.bound_attempt = Some(ResponseAttemptIdentity {
+            sampling_request_id: sampling_request_id.to_owned(),
+            physical_attempt_id: physical_attempt_id.to_owned(),
+        });
+    }
+
+    pub(crate) fn is_bound_to(&self, sampling_request_id: &str, physical_attempt_id: &str) -> bool {
+        self.bound_attempt.as_ref().is_some_and(|bound| {
+            bound.sampling_request_id == sampling_request_id
+                && bound.physical_attempt_id == physical_attempt_id
+        })
+    }
+}
 
 /// Ephemeral calibration: resume starts with the local estimator until a fresh
 /// completed request supplies a matching provider measurement. The largest of
@@ -512,18 +567,12 @@ impl SessionState {
             && (snapshot.credits.is_some() || snapshot.plan_type.is_some());
         // Classify the original event before inheriting account-wide fields.
         snapshot.credits = snapshot.credits.or_else(|| self.active_rate_limit_credits().cloned());
-        snapshot.plan_type = snapshot.plan_type.or_else(|| {
-            self.account_only_rate_limits.as_ref().and_then(|prior| prior.plan_type)
-        });
+        snapshot.plan_type = snapshot.plan_type.or_else(|| self.active_rate_limits()?.plan_type);
+        for prior in self.rate_limits.values_mut() {
+            prior.credits = snapshot.credits.clone();
+            prior.plan_type = snapshot.plan_type;
+        }
         if account_only {
-            for prior in self.rate_limits.values_mut() {
-                if let Some(credits) = &snapshot.credits {
-                    prior.credits = Some(credits.clone());
-                }
-                if let Some(plan_type) = snapshot.plan_type {
-                    prior.plan_type = Some(plan_type);
-                }
-            }
             self.account_only_rate_limits = Some(snapshot);
             return;
         }
@@ -531,9 +580,6 @@ impl SessionState {
             .filter(|id| !id.is_empty()).unwrap_or("codex").to_ascii_lowercase().replace('-', "_");
         snapshot.limit_id = Some(limit_id.clone());
         let snapshot = merge_rate_limit_fields(self.rate_limits.get(&limit_id), snapshot);
-        for prior in self.rate_limits.values_mut() {
-            prior.credits = snapshot.credits.clone();
-        }
         self.rate_limits.insert(limit_id.clone(), snapshot);
         self.active_rate_limit_id = Some(limit_id);
     }

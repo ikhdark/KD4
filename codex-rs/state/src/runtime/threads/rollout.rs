@@ -1,11 +1,5 @@
-use super::file_modified_time_utc;
-use super::spawn::thread_spawn_parent_thread_id_from_source_str;
-use crate::ThreadMetadataBuilder;
 use crate::runtime::StateRuntime;
-use chrono::DateTime;
-use chrono::Utc;
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::RolloutItem;
 
 impl StateRuntime {
     /// The source owner supplies a bounded, nonblocking fence. It is taken
@@ -181,65 +175,6 @@ impl StateRuntime {
         self.upsert_thread_on_connection(&mut tx, &merged, false)
             .await?;
         tx.commit().await?;
-        Ok(())
-    }
-
-    /// Apply rollout items incrementally using the underlying database.
-    pub async fn apply_rollout_items(
-        &self,
-        builder: &ThreadMetadataBuilder,
-        items: &[RolloutItem],
-        updated_at_override: Option<DateTime<Utc>>,
-    ) -> anyhow::Result<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        // Resolve filesystem data before taking the SQLite write reservation.
-        let updated_at = match updated_at_override {
-            Some(updated_at) => Some(updated_at),
-            None => file_modified_time_utc(builder.rollout_path.as_path()).await,
-        };
-        // Reserve the writer before reading: a deferred transaction could read a
-        // stale snapshot and then fail to upgrade after another writer commits.
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let existing_metadata =
-            Self::get_thread_on_connection(&mut transaction, builder.id).await?;
-        let mut metadata = existing_metadata
-            .clone()
-            .unwrap_or_else(|| builder.build());
-        metadata.session_id = metadata.session_id.or(builder.session_id);
-        metadata.forked_from_id = metadata.forked_from_id.or(builder.forked_from_id);
-        metadata.rollout_parent_thread_id = metadata.rollout_parent_thread_id.or(builder.parent_thread_id);
-        metadata.rollout_path = builder.rollout_path.clone();
-        crate::extract::apply_rollout_items(&mut metadata, items);
-        if let Some(existing_metadata) = existing_metadata.as_ref() {
-            metadata.prefer_existing_git_info(existing_metadata);
-        }
-        if let Some(updated_at) = updated_at {
-            metadata.updated_at = updated_at;
-        }
-        self.write_thread_on_connection(
-            &mut transaction,
-            &metadata,
-            /*allocate_timestamps*/ true,
-            /*allocate_insert_recency*/ existing_metadata.is_none(),
-            None,
-        )
-        .await?;
-        transaction.commit().await?;
-        let source_parent = thread_spawn_parent_thread_id_from_source_str(&metadata.source);
-        if let Some(parent) = source_parent
-            && self.resolve_inferred_thread_spawn_edge(parent, metadata.id).await?
-        {
-            return Ok(());
-        }
-        // A distinct builder parent can still be usable when the source parent
-        // was explicitly deleted. Do not repeat the same rejected inference.
-        if let Some(parent) = builder.parent_thread_id
-            && Some(parent) != source_parent
-        {
-            self.infer_thread_spawn_edge_if_absent(parent, builder.id).await?;
-        }
         Ok(())
     }
 }

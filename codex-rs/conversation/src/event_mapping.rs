@@ -12,17 +12,10 @@ use codex_protocol::models::is_image_close_tag_text;
 use codex_protocol::models::is_image_open_tag_text;
 use codex_protocol::models::is_local_image_close_tag_text;
 use codex_protocol::models::is_local_image_open_tag_text;
-use codex_protocol::protocol::APPS_INSTRUCTIONS_OPEN_TAG;
-use codex_protocol::protocol::MULTI_AGENT_MODE_OPEN_TAG;
-use codex_protocol::protocol::PLUGINS_INSTRUCTIONS_OPEN_TAG;
 use codex_protocol::user_input::UserInput;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::context::ContextualUserFragment;
-use crate::context::ModelSwitchInstructions;
-use crate::context::PermissionsInstructions;
-use crate::context::PersonalitySpecInstructions;
 pub use codex_context_fragments::is_user_input_item_id;
 use codex_context_fragments::user_context::is_contextual_user_message_content;
 use crate::context::parse_visible_hook_prompt_message;
@@ -39,45 +32,6 @@ pub fn is_contextual_user_message(item: &ResponseItem) -> bool {
             && (id.as_ref().is_some_and(|id|
                     codex_context_fragments::is_code_mode_notification_id(id))
                 || is_contextual_user_message_content(content)))
-}
-
-/// Returns true when a developer message contains any rollback-trimmable contextual fragment.
-///
-/// `build_initial_context` can bundle these fragments together with persistent developer text in a
-/// single developer message, so callers that care about invalidating a stored reference baseline
-/// should pair this with `has_non_contextual_dev_message_content`.
-pub(crate) fn is_contextual_dev_message_content(message: &[ContentItem]) -> bool {
-    message.iter().any(is_contextual_dev_fragment)
-}
-
-/// Returns true when a developer message contains any fragment that is not part of the
-/// rollback-trimmable contextual prefix set.
-pub(crate) fn has_non_contextual_dev_message_content(message: &[ContentItem]) -> bool {
-    message
-        .iter()
-        .any(|content_item| !is_contextual_dev_fragment(content_item))
-}
-
-fn is_contextual_dev_fragment(content_item: &ContentItem) -> bool {
-    let ContentItem::InputText { text } = content_item else {
-        return false;
-    };
-
-    let trimmed = text.trim_start();
-    [
-        PermissionsInstructions::type_markers().0,
-        ModelSwitchInstructions::type_markers().0,
-        APPS_INSTRUCTIONS_OPEN_TAG,
-        MULTI_AGENT_MODE_OPEN_TAG,
-        PLUGINS_INSTRUCTIONS_OPEN_TAG,
-        PersonalitySpecInstructions::type_markers().0,
-    ]
-    .iter()
-    .any(|prefix| {
-        trimmed
-            .get(..prefix.len())
-            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(prefix))
-    })
 }
 
 fn parse_user_message(message: &[ContentItem]) -> Option<UserMessageItem> {

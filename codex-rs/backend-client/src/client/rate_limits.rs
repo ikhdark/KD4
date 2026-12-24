@@ -14,40 +14,12 @@ use codex_protocol::protocol::RateLimitSnapshot;
 use codex_protocol::protocol::RateLimitWindow;
 use codex_protocol::protocol::SpendControlLimitSnapshot;
 use http::Method;
-use http::header::HeaderValue;
 
 pub(super) const USAGE_ROUTE: &str = "usage";
 
 impl Client {
-    pub async fn get_rate_limits(&self) -> Result<RateLimitSnapshot> {
-        let snapshots = self.get_rate_limits_many().await?;
-        let preferred = snapshots
-            .iter()
-            .find(|snapshot| snapshot.limit_id.as_deref() == Some("codex"))
-            .cloned();
-        Ok(preferred.unwrap_or_else(|| snapshots[0].clone()))
-    }
-
-    pub async fn get_rate_limits_many(&self) -> Result<Vec<RateLimitSnapshot>> {
-        Ok(self.get_rate_limits_with_reset_credits().await?.rate_limits)
-    }
-
     pub async fn get_rate_limits_with_reset_credits(&self) -> Result<RateLimitsWithResetCredits> {
-        self.get_rate_limits_for_usage(/*supports_luna_reserve*/ false)
-            .await
-    }
-
-    /// Opt in only for clients that can apply Reserve, not for passive account usage readers.
-    pub async fn get_rate_limits_with_luna_reserve(&self) -> Result<RateLimitsWithResetCredits> {
-        self.get_rate_limits_for_usage(/*supports_luna_reserve*/ true)
-            .await
-    }
-
-    async fn get_rate_limits_for_usage(
-        &self,
-        supports_luna_reserve: bool,
-    ) -> Result<RateLimitsWithResetCredits> {
-        let payload = self.get_rate_limit_status(supports_luna_reserve).await?;
+        let payload = self.get_rate_limit_status().await?;
         let ordinary_usage_allowed = payload
             .rate_limits
             .rate_limit
@@ -83,16 +55,10 @@ impl Client {
         })
     }
 
-    async fn get_rate_limit_status(
-        &self,
-        supports_luna_reserve: bool,
-    ) -> Result<RateLimitStatusWithResetCredits> {
+    async fn get_rate_limit_status(&self) -> Result<RateLimitStatusWithResetCredits> {
         let url = self.route_url(USAGE_ROUTE)?;
         let url = url.as_str();
-        let mut req = self.request(Method::GET, url).headers(self.headers()?);
-        if supports_luna_reserve {
-            req = req.header("x-openai-codex-luna-reserve", HeaderValue::from_static("1"));
-        }
+        let req = self.request(Method::GET, url).headers(self.headers()?);
         let (body, ct) = self.exec_request(req, "GET", url).await?;
         self.decode_json(url, &ct, &body)
     }

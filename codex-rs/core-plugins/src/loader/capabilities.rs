@@ -1,5 +1,3 @@
-use crate::app_mcp_routing::apply_app_mcp_routing_policy;
-use crate::app_mcp_routing::apps_route_available;
 use crate::manifest::PluginManifestHooks;
 use crate::manifest::PluginManifestMcpServers;
 use crate::manifest::PluginManifestPaths;
@@ -16,7 +14,6 @@ use codex_plugin::PluginHookSource;
 use codex_plugin::PluginId;
 use codex_plugin::app_connector_ids_from_declarations;
 use codex_plugin::find_plugin_manifest_path;
-use codex_protocol::auth::AuthMode;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -70,32 +67,6 @@ fn default_config_path(plugin_root: &Path, name: &str) -> std::io::Result<Vec<Ab
             Ok(Vec::new())
         }
         Err(err) => Err(err),
-    }
-}
-
-pub async fn load_plugin_apps(plugin_root: &Path) -> Vec<AppDeclaration> {
-    let root = plugin_root.to_path_buf();
-    let paths = tokio::task::spawn_blocking(move || match load_plugin_manifest(&root) {
-        Some(manifest) => plugin_app_config_paths(&root, &manifest.paths),
-        None => default_config_path(&root, DEFAULT_APP_CONFIG_FILE),
-    })
-    .await;
-    match paths {
-        Ok(Ok(paths)) => load_apps_from_paths(plugin_root, paths).await.apps,
-        Ok(Err(err)) => {
-            warn!(
-                target: "codex_core_plugins::loader",
-                error = %err, "failed to inspect plugin app paths"
-            );
-            Vec::new()
-        }
-        Err(err) => {
-            warn!(
-                target: "codex_core_plugins::loader",
-                error = %err, "failed to inspect plugin app manifest"
-            );
-            Vec::new()
-        }
     }
 }
 
@@ -382,41 +353,6 @@ pub async fn plugin_capability_summary_from_root(
     })
 }
 
-pub async fn load_plugin_mcp_servers(
-    plugin_root: &Path,
-    auth_mode: Option<AuthMode>,
-) -> HashMap<String, McpServerConfig> {
-    let root = plugin_root.to_path_buf();
-    let Some(manifest) = tokio::task::spawn_blocking(move || load_plugin_manifest(&root))
-        .await
-        .unwrap_or_else(|err| {
-            warn!(
-                target: "codex_core_plugins::loader",
-                error = %err, "failed to inspect plugin MCP manifest"
-            );
-            None
-        })
-    else {
-        return HashMap::new();
-    };
-
-    let mut mcp_servers =
-        load_plugin_mcp_servers_from_manifest(plugin_root, &manifest.paths, /*plugin_policy*/ None)
-            .await;
-    if !apps_route_available(auth_mode) || mcp_servers.is_empty() {
-        return mcp_servers;
-    }
-
-    let mut app_declarations = load_plugin_apps_from_manifest(plugin_root, &manifest.paths).await;
-    apply_app_mcp_routing_policy(
-        &mut app_declarations,
-        &mut mcp_servers,
-        auth_mode,
-        /*plugin_active*/ true,
-    );
-    mcp_servers
-}
-
 pub(crate) async fn load_plugin_mcp_servers_from_manifest(
     plugin_root: &Path,
     manifest_paths: &PluginManifestPaths,
@@ -537,9 +473,10 @@ async fn load_mcp_servers_from_file(
     let mut warnings = Vec::new();
     for error in parsed.errors {
         warnings.push(format!(
-            "invalid plugin MCP server {:?} in {}",
+            "invalid plugin MCP server {:?} in {}: {}",
             error.name,
-            mcp_config_path.display()
+            mcp_config_path.display(),
+            error.message
         ));
         warn!(
             target: "codex_core_plugins::loader",
@@ -578,8 +515,8 @@ fn load_mcp_servers_from_manifest_object(
     let mut warnings = Vec::new();
     for error in parsed.errors {
         warnings.push(format!(
-            "invalid plugin manifest MCP server {:?}",
-            error.name
+            "invalid plugin manifest MCP server {:?}: {}",
+            error.name, error.message
         ));
         warn!(
             target: "codex_core_plugins::loader",

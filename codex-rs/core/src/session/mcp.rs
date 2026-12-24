@@ -185,11 +185,23 @@ impl Session {
             {
                 return Ok(expected_runtime);
             }
+            // A rebind may be using a turn snapshot taken before a completed
+            // reload. Retain its cwd/model, but never revive retired MCP inputs.
+            let accepted = self.get_config().await;
+            let mut refreshed;
+            let config = if Arc::ptr_eq(&accepted.config_layer_stack, &binding.config.config_layer_stack) {
+                binding.config
+            } else {
+                refreshed = binding.config.clone();
+                refreshed.config_layer_stack = Arc::clone(&accepted.config_layer_stack);
+                refreshed.mcp_servers = accepted.mcp_servers.clone();
+                &refreshed
+            };
             let mcp_projection = self
                 .services
                 .mcp_manager
                 .runtime_config_for_bound_step(
-                    binding.config,
+                    config,
                     &self.services.mcp_thread_init,
                     &self.services.thread_extension_data,
                     binding.originator,
@@ -246,7 +258,7 @@ impl Session {
                     mcp_projection,
                     expected_runtime,
                     local_context.clone(),
-                    /*refresh_id*/ None,
+                    /*request*/ None,
                 )
                 .await;
             if runtime.runtime_context().selected_scope_matches(&local_context) {
@@ -282,7 +294,7 @@ impl Session {
         mcp_projection: McpRuntimeProjection,
         expected_runtime: Arc<McpRuntimeSnapshot>,
         mcp_runtime_context: McpRuntimeContext,
-        refresh_id: Option<String>,
+        request: Option<(&Arc<McpServerRefreshConfig>, std::time::Instant)>,
     ) -> Arc<McpRuntimeSnapshot> {
         let published_startup_token = self
             .services
@@ -326,7 +338,7 @@ impl Session {
         let refreshed_manager = McpConnectionManager::new(
             &mcp_servers,
             binding.approval_policy,
-            McpStartupOrigin::new(binding.sub_id.to_string(), refresh_id)
+            McpStartupOrigin::new(binding.sub_id.to_string(), request.and_then(|(item, _)| item.refresh_id()))
                 .with_diagnostics(self.mcp_diagnostics()),
             self.get_tx_event(),
             mcp_startup_cancellation_token.clone(),
@@ -349,8 +361,19 @@ impl Session {
         let Ok(projection_guard) = self.services.mcp_projection_lock.acquire().await else {
             unreachable!("MCP projection semaphore is never closed");
         };
+        let mut pending = if request.is_some() {
+            Some(self.lock_pending_mcp_server_refresh_config().await)
+        } else {
+            None
+        };
         let current_runtime = self.services.latest_mcp_runtime();
-        if !Arc::ptr_eq(&current_runtime, &expected_runtime) {
+        if !Arc::ptr_eq(&current_runtime, &expected_runtime)
+            || request.is_some_and(|(requested, _)| {
+                !pending.as_deref().and_then(Option::as_ref)
+                    .is_some_and(|current| Arc::ptr_eq(current, requested))
+            })
+        {
+            drop(pending);
             drop(projection_guard);
             cancellation_forwarding_stop.cancel();
             refreshed_manager.shutdown().await;
@@ -367,6 +390,7 @@ impl Session {
         {
             drop(published_token);
             drop(state_owner);
+            drop(pending);
             drop(projection_guard);
             cancellation_forwarding_stop.cancel();
             refreshed_manager.shutdown().await;
@@ -384,6 +408,16 @@ impl Session {
             refreshed_manager,
         );
         startup_cancellation.mark_published();
+        // No await between publication and acknowledgement. A canceled or
+        // superseded candidate must leave the latest request queued.
+        if let Some(pending) = pending.as_deref_mut() {
+            *pending = None;
+        }
+        if let Some((requested, refresh_started)) = request
+            && plugin_refresh_trace_enabled()
+        {
+            tracing::info!(target: "codex_plugin_refresh", phase = "applied", thread_id = %self.thread_id, pending_id = Arc::as_ptr(requested) as usize as u64, runtime_generation = runtime.generation(), server_count = mcp_servers.len(), elapsed_us = refresh_started.elapsed().as_micros() as u64);
+        }
         runtime
     }
 
@@ -393,25 +427,33 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         refresh_config: &Config,
-        materialized_servers: Option<&HashMap<String, McpServerConfig>>,
+        capability_only: bool,
     ) -> (McpRuntimeProjection, Arc<McpRuntimeSnapshot>) {
+        let roots = self.resolve_selected_capability_roots_for_step(&turn_context.environments);
         loop {
             let expected_runtime = self.services.latest_mcp_runtime();
             let mut mcp_projection = self
                 .services
                 .mcp_manager
-                .runtime_config_for_step(
+                .runtime_config_for_bound_step(
                     refresh_config,
                     &self.services.mcp_thread_init,
                     &self.services.thread_extension_data,
                     &turn_context.originator,
+                    &roots,
                 )
                 .await;
-            if let Some(servers) = materialized_servers {
-                mcp_projection.config.mcp_server_catalog = mcp_projection
-                    .config
-                    .mcp_server_catalog
-                    .with_materialized_servers(servers.clone());
+            // A negotiation-only change can retain the selected catalog, but
+            // must not restore a plugin removed by a newer authority decision.
+            if capability_only
+                && expected_runtime.config().mcp_server_catalog.plugin_attributions_by_server_name().is_empty()
+                && mcp_projection.config.mcp_server_catalog.plugin_attributions_by_server_name().is_empty()
+                && expected_runtime.runtime_context().selected_scope_matches(
+                    &self.local_mcp_context(&turn_context.environments, expected_runtime.runtime_context()),
+                )
+            {
+                mcp_projection.config.mcp_server_catalog = expected_runtime.config().mcp_server_catalog.clone();
+                mcp_projection.plugins_available = expected_runtime.plugins_available();
             }
             let Ok(_guard) = self.services.mcp_projection_lock.acquire().await else {
                 unreachable!("MCP projection semaphore is never closed");
@@ -436,81 +478,47 @@ impl Session {
             tracing::info!(target: "codex_plugin_refresh", phase = "apply_started", thread_id = %self.thread_id, pending_id = Arc::as_ptr(&requested) as usize as u64, runtime_generation = self.services.latest_mcp_runtime().generation());
         }
 
-        let McpServerRefreshConfig {
-            refresh_id,
-            mcp_servers,
-        } = requested.as_ref().clone();
-
-        let mcp_servers =
-            match serde_json::from_value::<HashMap<String, McpServerConfig>>(mcp_servers) {
-                Ok(servers) => servers,
-                Err(err) => {
-                    warn!("failed to parse MCP server refresh config: {err}");
-                    self.acknowledge_mcp_server_refresh(&requested).await;
-                    return;
-                }
-            };
+        let capability_only = match requested.as_ref() {
+            // Arrived after this turn captured the admitted configuration.
+            McpServerRefreshConfig::Reload { .. } => return,
+            McpServerRefreshConfig::Reproject { .. } => false,
+            McpServerRefreshConfig::Capability => true,
+        };
         self.services
             .latest_mcp_runtime()
             .manager()
             .invalidate_caches();
         let refresh_config = self.get_config().await;
 
-        let (mcp_projection, expected_runtime) = self
-            .prepare_mcp_refresh(turn_context, &refresh_config, Some(&mcp_servers))
-            .await;
-        let local_context =
-            self.local_mcp_context(&turn_context.environments, expected_runtime.runtime_context());
-        let capability = mcp_projection.config.client_elicitation_capability.clone();
-        let runtime = self
-            .refresh_mcp_servers_inner(
+        loop {
+            let (mcp_projection, expected_runtime) = self
+                .prepare_mcp_refresh(turn_context, &refresh_config, capability_only)
+                .await;
+            let local_context =
+                self.local_mcp_context(&turn_context.environments, expected_runtime.runtime_context());
+            let runtime = self.refresh_mcp_servers_inner(
                 &McpRequestBinding::from_turn(turn_context),
                 mcp_projection,
-                expected_runtime,
+                Arc::clone(&expected_runtime),
                 local_context,
-                refresh_id,
-            )
-            .await;
-        // A lost compare-and-publish race returns the winning runtime. Only
-        // acknowledge if that authoritative runtime satisfies this request.
-        if runtime.config().client_elicitation_capability == capability
-            && codex_mcp::configured_mcp_servers(runtime.config()) == mcp_servers
-        {
-            if plugin_refresh_trace_enabled() {
-                tracing::info!(target: "codex_plugin_refresh", phase = "applied", thread_id = %self.thread_id, pending_id = Arc::as_ptr(&requested) as usize as u64, runtime_generation = runtime.generation(), server_count = mcp_servers.len(), elapsed_us = refresh_started.elapsed().as_micros() as u64);
+                Some((&requested, refresh_started)),
+            ).await;
+            if Arc::ptr_eq(&runtime, &expected_runtime)
+                || !self.lock_pending_mcp_server_refresh_config().await.as_ref()
+                    .is_some_and(|pending| Arc::ptr_eq(pending, &requested))
+            {
+                return;
             }
-            self.acknowledge_mcp_server_refresh(&requested).await;
-        }
-    }
-
-    async fn acknowledge_mcp_server_refresh(&self, applied: &Arc<McpServerRefreshConfig>) {
-        let mut pending = self.pending_mcp_server_refresh_config.lock().await;
-        // Value equality cannot distinguish a later identical refresh (for
-        // example, a changed elicitation capability using the same server map).
-        if pending
-            .as_ref()
-            .is_some_and(|pending| Arc::ptr_eq(pending, applied))
-        {
-            *pending = None;
+            // A concurrent cwd rebind won publication, not the queued request.
+            tokio::task::yield_now().await;
         }
     }
 
     pub(super) fn capability_refresh_config(
         &self,
         pending: Option<&McpServerRefreshConfig>,
-    ) -> serde_json::Result<McpServerRefreshConfig> {
-        let refresh_config = if let Some(current) = pending {
-            current.clone()
-        } else {
-            // Use the latest published catalog, not the original session config.
-            let runtime = self.services.latest_mcp_runtime();
-            let config = runtime.config();
-            McpServerRefreshConfig {
-                refresh_id: None,
-                mcp_servers: serde_json::to_value(codex_mcp::configured_mcp_servers(config))?,
-            }
-        };
-        Ok(refresh_config)
+    ) -> McpServerRefreshConfig {
+        pending.cloned().unwrap_or(McpServerRefreshConfig::Capability)
     }
 
     pub(crate) async fn set_openai_form_elicitation_support(
@@ -524,7 +532,7 @@ impl Session {
         {
             return Ok(());
         }
-        let refresh_config = self.capability_refresh_config(pending.as_deref())?;
+        let refresh_config = self.capability_refresh_config(pending.as_deref());
         self.services.supports_openai_form_elicitation.store(
             supported, std::sync::atomic::Ordering::Relaxed,
         );
@@ -544,7 +552,7 @@ impl Session {
             .manager()
             .invalidate_caches();
         let (mcp_projection, expected_runtime) = self
-            .prepare_mcp_refresh(turn_context, refresh_config, None)
+            .prepare_mcp_refresh(turn_context, refresh_config, /*capability_only*/ false)
             .await;
         let local_context =
             self.local_mcp_context(&turn_context.environments, expected_runtime.runtime_context());
@@ -553,7 +561,7 @@ impl Session {
             mcp_projection,
             expected_runtime,
             local_context,
-            /*refresh_id*/ None,
+            /*request*/ None,
         )
         .await;
     }

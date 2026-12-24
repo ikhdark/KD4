@@ -166,6 +166,20 @@ impl PlanScopeInputs {
         self.revision = hex::encode(hash.finalize());
     }
 
+    /// After compaction, the unresolved requirement itself must own the
+    /// exact retained source. A reference on a different row cannot lend it
+    /// authority, and native decision answers are not original requests.
+    pub fn authenticates_user_request(
+        &self,
+        source: &PlanInputReference,
+        retained: Option<&PlanInputReference>,
+    ) -> bool {
+        crate::event_mapping::is_user_input_item_id(source.input_id())
+            && !source.input_id().starts_with("msg_user_decision_")
+            && self.references.iter().position(|reference| reference == source)
+                .is_some_and(|index| index < self.history_reference_count || retained == Some(source))
+    }
+
     pub(super) fn permits(&self, reference: &PlanInputReference, reviewed: Option<&str>) -> bool {
         let Some(index) = self.references.iter().position(|candidate| candidate == reference) else {
             return false;

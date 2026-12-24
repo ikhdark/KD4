@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
+use codex_protocol::artifact::FreshnessReason;
+use codex_protocol::artifact::FreshnessStatus;
 use codex_tools::JsonSchema;
 use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiTool;
@@ -44,22 +46,16 @@ struct CheckInput {
 }
 
 #[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum FreshnessStatus {
-    Matches,
-    Changed,
-    Unknown,
+#[serde(untagged)]
+enum Uncertainty {
+    Snapshot(FreshnessReason),
+    Checksum(ChecksumFailureReason),
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Uncertainty {
-    UnsupportedSource,
-    SnapshotUnavailable,
-    RepresentationUnavailable,
-    SourceAttributionUnknown,
-    #[serde(untagged)]
-    Checksum(ChecksumFailureReason),
+impl From<FreshnessReason> for Uncertainty {
+    fn from(reason: FreshnessReason) -> Self {
+        Self::Snapshot(reason)
+    }
 }
 
 impl From<ChecksumFailureReason> for Uncertainty {
@@ -143,7 +139,7 @@ impl ToolExecutor<ToolInvocation> for CheckSnapshotFreshnessHandler {
                 "path":{"type":"string"}, "environment_id":{"type":"string"},
                 "canonical_uri":{"type":"string"},
                 "snapshot_id":{"type":"string"}, "source_sha256":{"type":"string"},
-                "status":{"type":"string","enum":[FreshnessStatus::Matches, FreshnessStatus::Changed, FreshnessStatus::Unknown]},
+                "status":{"type":"string","enum":FreshnessStatus::ALL},
                 "reason":{"type":"string"}, "input_index":{"type":"integer","minimum":0},
                 "checked_sha256":{"type":"string"}, "bytes_hashed":{"type":"integer","minimum":0},
                 "source_identity":{"type":"string"},
@@ -334,7 +330,7 @@ async fn resolve(
     let result = if invocation.cancellation_token.is_cancelled() {
         Err(ChecksumFailureReason::Cancelled.into())
     } else if super::read_file::is_host_locator(&args.path) || args.path.starts_with("git:") {
-        Err(Uncertainty::UnsupportedSource)
+        Err(FreshnessReason::UnsupportedSource.into())
     } else {
         expected_identity(invocation, &args, &mut value, recorded).await
     };
@@ -387,22 +383,22 @@ async fn expected_identity(
             .as_array()
             .filter(|snapshots| snapshots.len() == 1)
             .and_then(|snapshots| snapshots.first())
-            .ok_or(Uncertainty::SnapshotUnavailable)?;
+            .ok_or(FreshnessReason::SnapshotUnavailable)?;
         if snapshot["source_attribution"] != EvidenceAttribution::Recorded.as_str()
             || snapshot["environment_id"] != environment.environment_id
             || snapshot["canonical_uri"] != path.to_string()
         {
-            return Err(Uncertainty::SourceAttributionUnknown);
+            return Err(FreshnessReason::SourceAttributionUnknown.into());
         }
         if html_path(&args.path) {
-            return Err(Uncertainty::RepresentationUnavailable);
+            return Err(FreshnessReason::RepresentationUnavailable.into());
         }
         snapshot["source_sha256"]
             .as_str()
-            .ok_or(Uncertainty::SnapshotUnavailable)?
+            .ok_or(FreshnessReason::SnapshotUnavailable)?
             .to_owned()
     } else {
-        args.source_sha256.clone().ok_or(Uncertainty::SnapshotUnavailable)?
+        args.source_sha256.clone().ok_or(FreshnessReason::SnapshotUnavailable)?
     };
     value["source_sha256"] = json!(expected);
     let key = (environment.environment_id.clone(), path.to_string());
@@ -445,7 +441,7 @@ async fn conclude(
         // identities. A mismatch cannot establish a change in those representations.
         if !matches && args.snapshot_id.is_none() {
             if html_path(&args.path) {
-                return Err(Uncertainty::RepresentationUnavailable);
+                return Err(FreshnessReason::RepresentationUnavailable.into());
             }
             // Taken after every acquisition, so never older than a view
             // taken right after this path's own read.
@@ -465,7 +461,7 @@ async fn conclude(
                         .any(|snapshot| snapshot["source_sha256"] != expected)
                 })
             {
-                return Err(Uncertainty::RepresentationUnavailable);
+                return Err(FreshnessReason::RepresentationUnavailable.into());
             }
         }
         let (status, reason) = if matches {

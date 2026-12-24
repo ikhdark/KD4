@@ -102,14 +102,6 @@ impl ExecutorPluginProvider {
         self.environment_manager.capture_selected_capability_root(selected_root)
     }
 
-    /// Resolves a plugin and retains the exact filesystem used for package access.
-    pub async fn resolve_bound(
-        &self,
-        selected_root: &SelectedCapabilityRoot,
-    ) -> Result<Option<ResolvedExecutorPlugin>, ExecutorPluginProviderError> {
-        self.resolve_captured(&self.capture_binding(selected_root)).await
-    }
-
     /// Resolves metadata through the exact owner captured by the sampling step.
     pub async fn resolve_captured(
         &self,

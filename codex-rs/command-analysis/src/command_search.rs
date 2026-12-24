@@ -1,3 +1,4 @@
+use codex_shell_command::git::GlobalOption;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -79,11 +80,10 @@ pub fn exit_one_candidate(argv: &[String], image: &str) -> Option<ExitOne> {
     }
     if name == "git" {
         // Only skip globals that cannot consume a value or change the exit contract.
-        while let [global, rest @ ..] = args
-            && matches!(global.as_str(), "--no-optional-locks" | "--no-pager" | "-P")
-        {
-            args = rest;
-        }
+        let (index, _) = codex_shell_command::git::subcommand(args, |_, option| {
+            matches!(option, GlobalOption::NoOptionalLocks | GlobalOption::NoPager)
+        })?;
+        args = &args[index..];
     }
     let first = args.first()?.as_str();
     let has = |flag: &str| args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| arg == flag);

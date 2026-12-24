@@ -328,10 +328,6 @@ impl PluginStore {
         Ok(true)
     }
 
-    pub fn is_installed(&self, plugin_id: &PluginId) -> bool {
-        self.active_plugin_version(plugin_id).is_some()
-    }
-
     pub(crate) fn committed_remote_plugin_id(
         &self,
         plugin_id: &PluginId,

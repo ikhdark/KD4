@@ -4,12 +4,9 @@ use super::PluginsConfigInput;
 use super::PluginsManager;
 use crate::LoadedPlugin;
 use crate::PluginLoadOutcome;
-use crate::app_mcp_routing::apply_app_mcp_routing_policy;
-use crate::loader::PluginHookLoadOutcome;
-use crate::loader::load_plugin_hooks_from_layer_stack;
+use crate::app_mcp_routing::apps_route_available;
 use crate::loader::load_plugins_from_layer_stack;
 use crate::loader::plugin_load_warnings;
-use codex_config::ConfigLayerStack;
 use codex_plugin::PluginId;
 use codex_protocol::auth::AuthMode;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -19,8 +16,16 @@ use std::sync::Arc;
 use tracing::instrument;
 use tracing::warn;
 
-fn plugin_publication(plugin: &LoadedPlugin) -> (String, AbsolutePathBuf, Option<String>) {
-    (plugin.config_name.clone(), plugin.root.clone(), plugin.installation_id.clone())
+fn plugin_publication(
+    entry: &LoadedPluginsCacheEntry,
+    plugin: &LoadedPlugin,
+) -> (String, AbsolutePathBuf, Option<String>, Option<String>) {
+    (
+        plugin.config_name.clone(),
+        plugin.root.clone(),
+        plugin.installation_id.clone(),
+        entry.remote_ids.get(&plugin.config_name).cloned(),
+    )
 }
 
 fn retain_first_active_plugin_mcp_server_by_name(plugins: &mut [LoadedPlugin]) -> Vec<String> {
@@ -57,14 +62,10 @@ fn resolve_loaded_plugins_for_auth_mode(
     mut plugins: Vec<LoadedPlugin>,
     auth_mode: Option<AuthMode>,
 ) -> PluginLoadOutcome {
-    for plugin in &mut plugins {
-        let plugin_active = plugin.is_active();
-        apply_app_mcp_routing_policy(
-            &mut plugin.apps,
-            &mut plugin.mcp_servers,
-            auth_mode,
-            plugin_active,
-        );
+    if !apps_route_available(auth_mode) {
+        for plugin in &mut plugins {
+            plugin.apps.clear();
+        }
     }
     let mut warnings = plugin_load_warnings(&plugins);
     warnings.extend(retain_first_active_plugin_mcp_server_by_name(&mut plugins));
@@ -85,6 +86,25 @@ impl PluginsManager {
         fields(otel.name = "plugins_for_config", force_reload)
     )]
     pub(crate) async fn plugins_for_config_with_force_reload(
+        &self,
+        config: &PluginsConfigInput,
+        force_reload: bool,
+    ) -> PluginLoadOutcome {
+        if !self.workspace_plugins_enabled().await {
+            return PluginLoadOutcome::default();
+        }
+        self.load_admitted_plugins(config, force_reload).await
+    }
+
+    /// Selected plugin registrations and discovered plugins share this workspace decision.
+    pub async fn plugins_for_mcp(&self, config: &PluginsConfigInput) -> Option<PluginLoadOutcome> {
+        if !self.workspace_plugins_enabled().await {
+            return None;
+        }
+        Some(self.load_admitted_plugins(config, false).await)
+    }
+
+    async fn load_admitted_plugins(
         &self,
         config: &PluginsConfigInput,
         force_reload: bool,
@@ -126,53 +146,15 @@ impl PluginsManager {
             Ok(loaded) => loaded,
             Err(warning) => return PluginLoadOutcome::default().with_load_warnings(vec![warning]),
         };
-        let plugins = loaded.plugins;
         let resolved_auth_mode = self.auth_mode();
-        let outcome = resolve_loaded_plugins_for_auth_mode(plugins.clone(), resolved_auth_mode);
+        let outcome = resolve_loaded_plugins_for_auth_mode(loaded.plugins.clone(), resolved_auth_mode);
         self.cache_loaded_plugins_if_current(
             cache_generation,
             cache_key,
-            plugins,
+            loaded,
             (resolved_auth_mode, outcome.clone()),
-            loaded.retryable_failure,
         );
         outcome
-    }
-
-    fn resolve_loaded_plugins_for_auth(&self, plugins: Vec<LoadedPlugin>) -> PluginLoadOutcome {
-        resolve_loaded_plugins_for_auth_mode(plugins, self.auth_mode())
-    }
-
-    /// Load plugins for a config layer stack without touching the plugins cache.
-    pub async fn plugins_for_layer_stack(
-        &self,
-        config_layer_stack: &ConfigLayerStack,
-    ) -> PluginLoadOutcome {
-        let plugins = load_plugins_from_layer_stack(
-            config_layer_stack,
-            self.remote_installed_plugin_configs().await,
-            &self.store,
-            self.remote_global_catalog_active(),
-        )
-        .await;
-        match plugins {
-            Ok(loaded) => self.resolve_loaded_plugins_for_auth(loaded.plugins),
-            Err(warning) => PluginLoadOutcome::default().with_load_warnings(vec![warning]),
-        }
-    }
-
-    /// Resolve plugin hooks for a config layer stack without loading other plugin capabilities.
-    pub async fn plugin_hooks_for_layer_stack(
-        &self,
-        config_layer_stack: &ConfigLayerStack,
-    ) -> PluginHookLoadOutcome {
-        load_plugin_hooks_from_layer_stack(
-            config_layer_stack,
-            self.remote_installed_plugin_configs().await,
-            &self.store,
-            self.remote_global_catalog_active(),
-        )
-        .await
     }
 
     async fn invalidate_changed_plugin_roots(
@@ -183,7 +165,7 @@ impl PluginsManager {
             let cache = self.loaded_plugins_cache.read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.entries.iter().filter(|entry| entry.key == *key)
-                .flat_map(|entry| entry.plugins.iter().map(plugin_publication))
+                .flat_map(|entry| entry.plugins.iter().map(move |plugin| plugin_publication(entry, plugin)))
                 .collect::<HashSet<_>>()
         };
         if plugin_roots.is_empty() {
@@ -197,12 +179,15 @@ impl PluginsManager {
             let mut leases = Vec::new();
             let mut stale = HashSet::new();
             for observation in observations {
-                let (name, root, identity) = &observation;
+                let (name, root, identity, remote_id) = &observation;
                 let current = PluginId::parse(name)
                     .ok()
                     .and_then(|id| store.read_plugin(&id).ok().filter(|current|
                         current.root.clone().unwrap_or_else(|| store.plugin_base_root(&id)) == *root
-                            && current.installation_id == *identity));
+                            && current.installation_id == *identity
+                            && remote_id.as_ref().is_none_or(|expected| {
+                                matches!(store.remote_plugin_id(&id), Ok(Some(id)) if id == *expected)
+                            })));
                 if let Some(current) = current {
                     leases.push(current);
                 } else {
@@ -217,9 +202,9 @@ impl PluginsManager {
             // Fence in-flight loads that may have read the retired publication.
             cache.generation = cache.generation.wrapping_add(1);
             cache.entries.retain(|entry| !entry.plugins.iter()
-                .any(|plugin| stale.contains(&plugin_publication(plugin))));
+                .any(|plugin| stale.contains(&plugin_publication(entry, plugin))));
             drop(cache);
-            for (name, root, _) in &stale {
+            for (name, root, _, _) in &stale {
                 self.tool_suggest_metadata_cache.invalidate_local_publication(name, root.as_path());
             }
         }
@@ -278,10 +263,10 @@ impl PluginsManager {
         &self,
         generation: u64,
         key: PluginLoadCacheKey,
-        plugins: Vec<LoadedPlugin>,
+        loaded: crate::loader::LoadedPlugins,
         (resolved_auth_mode, resolved_outcome): (Option<AuthMode>, PluginLoadOutcome),
-        retryable_failure: bool,
     ) {
+        let crate::loader::LoadedPlugins { plugins, remote_ids, retryable_failure } = loaded;
         let mut cache = match self.loaded_plugins_cache.write() {
             Ok(cache) => cache,
             Err(err) => err.into_inner(),
@@ -297,6 +282,7 @@ impl PluginsManager {
             cache.entries.push(LoadedPluginsCacheEntry {
                 key,
                 plugins,
+                remote_ids,
                 resolved_auth_mode,
                 resolved_outcome,
                 retry_after,

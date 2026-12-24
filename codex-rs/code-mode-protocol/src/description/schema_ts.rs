@@ -28,10 +28,6 @@ fn is_shared_fragment_candidate(rendered: &str) -> bool {
         || rendered.starts_with("(number | bigint) /*")
 }
 
-pub fn render_json_schema_to_typescript(schema: &JsonValue) -> String {
-    render_with_budget(schema, &mut RenderBudget::default())
-}
-
 /// Renders the schema and reports the shapes rendered along the way.
 ///
 /// A `$ref` target is re-rendered at every use site, and generated schemas also

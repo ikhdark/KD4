@@ -1,7 +1,6 @@
 // Private to the orchestration factory. Collection can settle exceptional
 // exits, but only a clean exit can certify a successful stream save.
 const { closedCommand, commandNeedsDecision, shutdownConfirmed, expectedNonzeroExit } = commandFacts;
-const CompilationReuse = Object.freeze({Status: "reused", Coverage: "complete"});
 
 function canCheckCommandExit(receipt) {
   return receipt.output_drained === true && receipt.status_only !== true &&
@@ -244,8 +243,8 @@ function installCommandCollection({
         // Reuse is settled evidence, not a process observation. Preserve the
         // native receipt and do not register it as a completed command.
         if (prior.length === 0 && observations.length === 1 &&
-            current.compilation_evidence_reused === true && current.status === CompilationReuse.Status &&
-            current.dependency_coverage === CompilationReuse.Coverage && current.did_run === false &&
+            current.compilation_evidence_reused === true && current.status === ValidationReceiptStatus.Reused &&
+            current.dependency_coverage === DependencyCoverage.Complete && current.did_run === false &&
             current.execution_state === ExecutionState.NotStarted && current.process_exited === false &&
             current.exit_code === null && current.session_id == null &&
             current.tool_failure == null && current.success !== false &&
@@ -281,10 +280,12 @@ function installCommandCollection({
             // An explicit exit contract settles collection, not native success.
             // Keep observation-only, recovered and cancelled outcomes separate.
             const cancelled = shutdownConfirmed(current);
+            // Windows DWORDs surface as signed i32. Convert only the validated
+            // expectation, leaving the native receipt and success untouched.
             const accepted = expected_exit_code === undefined
               ? current.exit_code === 0 || cancelled ||
                 (expectedNonzeroExit(current) && (current.search_no_match === true || current.output_drained === true))
-              : current.exit_code === expected_exit_code && current.completion_recovered !== true &&
+              : current.exit_code === (expected_exit_code | 0) && current.completion_recovered !== true &&
                 canCheckCommandExit(current);
             if (accepted) {
               if (recover_streams && (current.status_only === true ||
@@ -344,8 +345,7 @@ function installCommandCollection({
         // silent stops at the wait budget with that silence named.
         const silent =
           !exited &&
-          current.session_capabilities.observation?.reason ===
-            "no_output_observed";
+          current.session_capabilities.observation?.reason === ExecObservationReason.NoOutputObserved;
         if (observations.length >= max_observations)
           reject("command observation limit reached", evidence);
         try {
@@ -386,8 +386,7 @@ function installCommandCollection({
           // The nested deadline caps observation even when the native interact operation
           // floors the requested yield at five seconds. Reserve both the
           // manager's OUTPUT_FINALIZATION_RESERVE and NESTED_POLL_MARGIN;
-          // otherwise the final 250 ms repeatedly issue zero-duration polls.
-          const returnMarginMs = 250 + 2_000;
+          // otherwise the last part of the window repeatedly issues zero-duration polls.
           // Keep the owner attached; a passive wait or a race could lose it.
           current = await processInteraction()({
             session_id: session,

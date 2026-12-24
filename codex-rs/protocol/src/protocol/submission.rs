@@ -22,7 +22,6 @@ use crate::dynamic_tools::DynamicToolOutcome;
 use crate::mcp::RequestId;
 use crate::models::ActivePermissionProfile;
 use crate::models::AgentMessageInputContent;
-use crate::models::ContentItem;
 use crate::models::InternalChatMessageMetadataPassthrough;
 use crate::models::PermissionProfile;
 use crate::models::ResponseItem;
@@ -56,15 +55,6 @@ pub struct W3cTraceContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub tracestate: Option<String>,
-}
-
-/// Config payload for refreshing MCP servers.
-#[derive(Debug, Clone, PartialEq)]
-pub struct McpServerRefreshConfig {
-    /// Correlation with an explicit app-server refresh, not a startup guarantee.
-    pub refresh_id: Option<String>,
-    /// Complete runtime server map after source and thread-scoped resolution.
-    pub mcp_servers: Value,
 }
 
 /// Persistent thread-settings overrides that can be applied before user input or
@@ -244,15 +234,6 @@ pub enum Op {
         /// Tool output payload.
         response: DynamicToolOutcome,
     },
-
-    /// Request MCP servers to reinitialize and refresh cached tool lists.
-    RefreshMcpServers { config: McpServerRefreshConfig },
-
-    /// Reload user config layer overrides for the active session.
-    ///
-    /// This updates runtime config-derived behavior (for example app
-    /// enable/disable state) without restarting the thread.
-    ReloadUserConfig,
 
     /// Request the agent to summarize the current conversation context.
     /// The agent will use its existing context (either conversation history or previous response id)
@@ -441,16 +422,6 @@ impl InterAgentCommunication {
                 .clone(),
         }
     }
-
-
-    pub fn from_message_content(content: &[ContentItem]) -> Option<Self> {
-        match content {
-            [ContentItem::InputText { text }] | [ContentItem::OutputText { text }] => {
-                serde_json::from_str(text).ok()
-            }
-            _ => None,
-        }
-    }
 }
 
 impl Op {
@@ -467,8 +438,6 @@ impl Op {
             Self::UserInputAnswer { .. } => "user_input_answer",
             Self::RequestPermissionsResponse { .. } => "request_permissions_response",
             Self::DynamicToolResponse { .. } => "dynamic_tool_response",
-            Self::RefreshMcpServers { .. } => "refresh_mcp_servers",
-            Self::ReloadUserConfig => "reload_user_config",
             Self::Compact => "compact",
             Self::ThreadRollback { .. } => "thread_rollback",
             Self::Shutdown => "shutdown",
@@ -539,10 +508,6 @@ impl GranularApprovalConfig {
 
     pub const fn allows_rules_approval(self) -> bool {
         self.rules
-    }
-
-    pub const fn allows_request_permissions(self) -> bool {
-        self.request_permissions
     }
 
     pub const fn allows_mcp_elicitations(self) -> bool {

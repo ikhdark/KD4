@@ -118,6 +118,15 @@ timing_label! {
 }
 
 timing_label! {
+    pub enum NestedParentGap {
+        NoPendingSuspension => "nested_parent_no_pending_suspension",
+        Cancelled => "nested_parent_join_cancelled",
+        TimingUnavailable => "nested_parent_join_timing_unavailable",
+        Ambiguous => "ambiguous_nested_parent_join",
+    }
+}
+
+timing_label! {
     pub(super) enum ParentJoinBasis {
         ResumedByNestedResult => "runtime_resumed_by_nested_result",
         TopLevelPromiseSettled => "runtime_top_level_promise_settled",

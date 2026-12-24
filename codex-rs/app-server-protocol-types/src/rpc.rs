@@ -8,7 +8,6 @@ use serde::Serialize;
 use std::fmt;
 use ts_rs::TS;
 
-pub const JSONRPC_VERSION: &str = "2.0";
 pub const OVERLOADED_ERROR_CODE: i64 = -32001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]

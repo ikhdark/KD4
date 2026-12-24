@@ -61,12 +61,33 @@ impl Capture {
             }
         }
 
+        // Join after collection: direct file deliveries can be settled later
+        // than their recovery. Never infer a resource from a digest alone.
+        let mut origins = BTreeMap::new();
+        for row in self.rows.values() {
+            if let Some(id) = row["snapshotArtifactId"].as_str() {
+                origins.entry(id).and_modify(|entry| *entry = None).or_insert(Some(row));
+            }
+        }
         let mut qualified = true;
         let mut reads_qualified = true;
         let mut commands_qualified = true;
         let mut rows = Vec::with_capacity(self.rows.len());
         for (execution, source) in &self.rows {
             let mut row = source.clone();
+            if let Some(id) = row["recoveredArtifactId"].as_str()
+                && let Some(origin) = origins.get(id).copied().flatten()
+                && origin["callId"] == row["originCallId"]
+                && origin["sourceThreadId"].is_string()
+                && origin["sourceThreadId"] == row["sourceThreadId"]
+                && origin["contentSha256"] == row["contentSha256"]
+                && origin["contentBytes"] == row["contentBytes"]
+            {
+                // Only identity is shared. Each page keeps its own extents;
+                // no hull across a gap and no inference of whole-file credit.
+                row["resourceId"] = origin["resourceId"].clone();
+                record_read_identity(&mut row);
+            }
             let call = calls_by_execution.get(execution.as_str()).copied().flatten();
             row["startMs"] = json!(call.and_then(|call| call.accepted_at_ms));
             row["endMs"] = json!(call.and_then(|call| {
@@ -118,6 +139,11 @@ impl Capture {
             "scope":"native_command_launch_calls_and_immutable_snapshot_read_deliveries; not process child census",
             "unavailableReason":if complete { None } else { Some("exact_command_state_or_complete_immutable_read_extent_not_recorded") }})
     }
+}
+
+fn record_read_identity(row: &mut Value) {
+    let identity = json!([row["resourceId"], row["contentSha256"], row["contentBytes"]]);
+    row["inputStateSha256"] = json!(hex::encode(Sha256::digest(identity.to_string().as_bytes())));
 }
 
 fn operation_qualified(row: &Value, kind: Option<NativeOperationKind>) -> bool {
@@ -180,14 +206,16 @@ impl TurnTimingState {
                 "contentBytes",
                 "ranges",
                 "basis",
+                "selectionComplete",
+                "snapshotArtifactId",
+                "recoveredArtifactId",
+                "originCallId",
             ] {
                 if let Some(value) = receipt.get(key) {
                     row[key] = value.clone();
                 }
             }
-            let identity = json!([row["resourceId"], row["contentSha256"], row["contentBytes"]]);
-            row["inputStateSha256"] =
-                json!(hex::encode(Sha256::digest(identity.to_string().as_bytes())));
+            record_read_identity(&mut row);
             if let Some(ranges) = receipt["ranges"]
                 .as_array()
                 .filter(|ranges| ranges.len() == 1)
@@ -200,6 +228,11 @@ impl TurnTimingState {
         }
         if let Some(history) = history {
             let instance = &history["instance"];
+            if instance["call_id"] == call
+                && (row["snapshotArtifactId"].is_string() || row["recoveredArtifactId"].is_string())
+            {
+                row["sourceThreadId"] = instance["thread_id"].clone();
+            }
             row["effectiveInputKnown"] = instance["effective_input_known"].clone();
             row["observedInputSha256"] = instance["input_revision"].clone();
             row["observedStateSha256"] = instance["observed_state_revision"].clone();

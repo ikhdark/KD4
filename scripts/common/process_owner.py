@@ -157,14 +157,21 @@ class CleanupFailed(RuntimeError):
     pass
 
 
+def _add_note(error, note):
+    if hasattr(error, "add_note"):
+        error.add_note(note)
+    else:  # Python 3.10: retain the detail without replacing the original error.
+        error.__dict__.setdefault("__notes__", []).append(note)
+
+
 def _cleanup_failure(message, primary=None, *, returncode=None):
     failure = CleanupFailed(message)
     failure.primary_error = primary
     failure.returncode = returncode
     if primary is not None:
-        failure.add_note(f"primary failure: {type(primary).__name__}: {primary}")
+        _add_note(failure, f"primary failure: {type(primary).__name__}: {primary}")
     if returncode is not None:
-        failure.add_note(f"primary process exit before cleanup: {returncode}")
+        _add_note(failure, f"primary process exit before cleanup: {returncode}")
     return failure
 
 
@@ -176,7 +183,7 @@ def retain_primary_failure(primary, label):
     except Exception as error:
         if primary is None:
             raise
-        primary.add_note(f"{label} also failed: {type(error).__name__}: {error}")
+        _add_note(primary, f"{label} also failed: {type(error).__name__}: {error}")
 
 
 class WindowsJob:
@@ -373,7 +380,7 @@ def owned_process(args, *, preserve_descendants_on_success=False, on_spawn=None,
         # successful command may leave descendants; exceptions still clean up.
         preserve = preserve_descendants_on_success and process.poll() == 0
     finally:
-        primary = sys.exception()
+        primary = sys.exc_info()[1]
         deadline = time.monotonic() + 15
         child_exit = None
         try:
@@ -395,7 +402,7 @@ def owned_process(args, *, preserve_descendants_on_success=False, on_spawn=None,
             try:
                 if on_job_stopped is not None:
                     try:
-                        with retain_primary_failure(sys.exception() or primary, "terminal Job observation"):
+                        with retain_primary_failure(sys.exc_info()[1] or primary, "terminal Job observation"):
                             on_job_stopped(job)
                     except Exception as error:
                         if child_exit is not None:

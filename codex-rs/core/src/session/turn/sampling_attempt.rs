@@ -48,7 +48,6 @@ use tracing::trace;
 use tracing::trace_span;
 
 use crate::client::ModelClientSession;
-use crate::client::StartupPrewarmClaim;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
 use crate::invariants::error_or_panic;
@@ -249,38 +248,10 @@ pub(super) fn try_run_sampling_request<'a>(
                 )
                 .await;
             drop(startup_wait);
-            use crate::startup_timing::PrewarmStatus;
             let timing_status = match resolution {
                 SessionStartupPrewarmResolution::Cancelled => return Err(CodexErr::TurnAborted),
-                SessionStartupPrewarmResolution::Ready(prewarmed_session) => {
-                    turn_context
-                        .turn_timing_state
-                        .record_ready_startup_prewarm();
-                    let claim = client_session
-                        .claim_startup_prewarm(
-                            *prewarmed_session,
-                            prompt,
-                            &turn_context.model_info,
-                            request_effort.clone(),
-                            turn_context.reasoning_summary,
-                            service_tier.clone(),
-                            responses_metadata,
-                        )
-                        .await?;
-                    match claim {
-                        StartupPrewarmClaim::ResponseChain => PrewarmStatus::PrewarmWinner,
-                        StartupPrewarmClaim::TransportOnly => PrewarmStatus::PrewarmTransportWinner,
-                        StartupPrewarmClaim::Rejected => PrewarmStatus::StaleIncompatible,
-                    }
-                }
-                SessionStartupPrewarmResolution::Unavailable {
-                    status: PrewarmStatus::Disabled, ..
-                } => PrewarmStatus::Disabled,
-                SessionStartupPrewarmResolution::Unavailable { .. } => {
-                    PrewarmStatus::OrdinaryDispatchWinner
-                }
+                SessionStartupPrewarmResolution::Settled { status, .. } => status,
             };
-            sess.startup_timing.record_prewarm_status(timing_status);
             turn_context.session_telemetry.record_startup_phase(
                 "startup_prewarm_claim",
                 claim_started_at.elapsed(),
@@ -343,9 +314,6 @@ pub(super) fn try_run_sampling_request<'a>(
         let attempt_identity = stream
             .as_ref()
             .and_then(|stream| stream.attempt_identity().cloned());
-        let prepared_attempt = stream
-            .as_ref()
-            .and_then(|stream| stream.prepared_attempt_identity().cloned());
         sess.bind_rate_limit_account(&turn_context, client_session.dispatched_account().cloned())
             .await;
         let mut in_flight: FuturesOrdered<BoxFuture<'static, InFlightToolResult>> =
@@ -493,14 +461,13 @@ pub(super) fn try_run_sampling_request<'a>(
             record_turn_ttft_metric(&turn_context, &event);
 
             if !context_baseline_committed && let Some(identity) = attempt_identity.as_ref() {
-                let prepared = prepared_attempt.as_ref().unwrap_or(identity);
                 let context_baseline_was_bound = bound_context_attempts
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .iter()
                     .any(|(sampling_request_id, physical_attempt_id)| {
-                        sampling_request_id == &prepared.sampling_request_id
-                            && physical_attempt_id == &prepared.physical_attempt_id
+                        sampling_request_id == &identity.sampling_request_id
+                            && physical_attempt_id == &identity.physical_attempt_id
                     });
                 if !context_baseline_was_bound {
                     // Unchanged world state does not stage a context candidate. Avoid taking the
@@ -511,7 +478,6 @@ pub(super) fn try_run_sampling_request<'a>(
                         .commit_context_baseline_candidate(
                             &identity.sampling_request_id,
                             &identity.physical_attempt_id,
-                            &prepared.physical_attempt_id,
                         )
                         .await
                     {

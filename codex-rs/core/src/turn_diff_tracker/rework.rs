@@ -1,5 +1,6 @@
 //! Prepared and committed changes have separate lifetimes. Only published edits
 //! advance the audit, authority and validation clocks.
+pub(super) mod history;
 mod preflight;
 
 use std::collections::HashMap;
@@ -129,7 +130,11 @@ impl EditAudit {
         }
         let corrective = edits.last <= self.failure_through;
         if let Some(reason) = edits.record(operation, self.failure_through, spans.into_iter()) {
-            self.pending.push((path.clone(), reason));
+            if let Some((_, prior)) = self.pending.iter_mut().find(|(key, _)| key == path) {
+                *prior = reason;
+            } else {
+                self.pending.push((path.clone(), reason));
+            }
         }
         self.saw_repeat |= edits.advised && !corrective;
         self.saw_other |= !edits.advised || corrective;
@@ -137,6 +142,14 @@ impl EditAudit {
 }
 
 impl TurnDiffTracker {
+    /// A recorded review re-arms an advisory without discarding span evidence,
+    /// advancing the write clock or making a failed command count as progress.
+    pub(crate) fn mark_reviewed(&mut self) {
+        for edits in self.edit_audit.files.values_mut() {
+            edits.advised = false;
+        }
+    }
+
     pub(crate) fn reset_edit_audit(&mut self) {
         self.edit_audit = EditAudit::default();
     }
@@ -167,6 +180,7 @@ impl TurnDiffTracker {
         if pending.is_empty() || !self.valid {
             return None;
         }
+        self.edit_history.warned(&pending);
         let details = pending.iter().take(4).map(|(path, reason)| {
             let name = self.display_path(path);
             let name = name.chars().take(240).collect::<String>();
@@ -177,7 +191,8 @@ impl TurnDiffTracker {
         Some(format!(
             concat!(
                 "Committed edit overlap or repetition: {}{}. No new command failure or instruction ",
-                "change was confirmed between the latest writes.",
+                "change was confirmed between the latest writes. Compare the whole operation with its ",
+                "intent and any new evidence. Fix the cause in one pass, remove your change, or ask the user.",
             ),
             details, tail,
         ))

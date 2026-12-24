@@ -1,4 +1,4 @@
-//! Conversion between filesystem policies and legacy runtime sandbox policies.
+//! Workspace filesystem policies and their output-only legacy sandbox projection.
 
 use std::io;
 use std::path::Path;
@@ -20,85 +20,20 @@ use super::legacy::SandboxPolicy;
 use super::resolve_file_system_special_path;
 
 impl FileSystemSandboxPolicy {
-    pub fn from_legacy_sandbox_policy_preserving_deny_entries(
-        sandbox_policy: &SandboxPolicy,
-        cwd: &Path,
-        existing: &Self,
-    ) -> Self {
-        let mut rebuilt = Self::from_legacy_sandbox_policy_for_cwd(sandbox_policy, cwd);
-        if !matches!(rebuilt.kind, FileSystemSandboxKind::Restricted) {
-            return rebuilt;
-        }
-        rebuilt.glob_scan_max_depth = existing.glob_scan_max_depth;
-
-        for deny_entry in existing
-            .entries
-            .iter()
-            .filter(|entry| entry.access == FileSystemAccessMode::Deny)
-        {
-            if !rebuilt.entries.iter().any(|entry| entry == deny_entry) {
-                rebuilt.entries.push(deny_entry.clone());
-            }
-        }
-
-        rebuilt
-    }
-
     /// Filesystem policy matching `WorkspaceWrite` semantics without requiring
     /// callers to construct a legacy [`SandboxPolicy`] first.
     pub fn workspace_write(
         writable_roots: &[AbsolutePathBuf],
         exclude_tmpdir_env_var: bool,
     ) -> Self {
-        Self::workspace_write_with_gitdirs(
-            writable_roots,
-            exclude_tmpdir_env_var,
-            &mut GitdirCache::default(),
-        )
-    }
-
-    fn workspace_write_with_gitdirs(
-        writable_roots: &[AbsolutePathBuf],
-        exclude_tmpdir_env_var: bool,
-        gitdirs: &mut GitdirCache,
-    ) -> Self {
         let mut entries = workspace_write_entries(writable_roots, exclude_tmpdir_env_var);
 
         append_default_read_only_project_root_subpath_if_no_explicit_rule(&mut entries, ".git");
         append_default_read_only_project_root_subpath_if_no_explicit_rule(&mut entries, ".agents");
         append_default_read_only_project_root_subpath_if_no_explicit_rule(&mut entries, ".codex");
-        append_explicit_root_protections(&mut entries, writable_roots, gitdirs);
+        append_explicit_root_protections(&mut entries, writable_roots, &mut GitdirCache::default());
 
         FileSystemSandboxPolicy::restricted(entries)
-    }
-
-    /// Converts a legacy sandbox policy into an equivalent filesystem policy
-    /// after resolving cwd-sensitive legacy defaults for the provided cwd.
-    ///
-    /// Legacy `WorkspaceWrite` policies may list readable roots that live
-    /// under an already-writable root. Those paths were redundant in the
-    /// legacy model and should not become read-only carveouts when projected
-    /// into split filesystem policy.
-    pub fn from_legacy_sandbox_policy_for_cwd(sandbox_policy: &SandboxPolicy, cwd: &Path) -> Self {
-        let SandboxPolicy::WorkspaceWrite {
-            writable_roots,
-            exclude_tmpdir_env_var,
-            ..
-        } = sandbox_policy
-        else {
-            return Self::from(sandbox_policy);
-        };
-        let mut gitdirs = GitdirCache::default();
-        let mut file_system_policy = Self::workspace_write_with_gitdirs(
-            writable_roots,
-            *exclude_tmpdir_env_var,
-            &mut gitdirs,
-        );
-        // workspace_write already expands the explicit roots. Only the cwd
-        // needs the additional expansion that protects a missing .codex.
-        append_cwd_protections(&mut file_system_policy.entries, cwd, &mut gitdirs);
-
-        file_system_policy
     }
 
     pub fn to_legacy_sandbox_policy(
@@ -184,10 +119,7 @@ impl FileSystemSandboxPolicy {
 
                 if workspace_root_writable {
                     SandboxPolicy::WorkspaceWrite {
-                        writable_roots: dedup_absolute_paths(
-                            writable_roots,
-                            /*normalize_effective_paths*/ false,
-                        ),
+                        writable_roots: dedup_absolute_paths(writable_roots),
                         network_access: network_policy.is_enabled(),
                         exclude_tmpdir_env_var: !tmpdir_writable,
                     }
@@ -207,69 +139,6 @@ impl FileSystemSandboxPolicy {
             }
         })
     }
-}
-
-impl From<&SandboxPolicy> for NetworkSandboxPolicy {
-    fn from(value: &SandboxPolicy) -> Self {
-        if value.has_full_network_access() {
-            NetworkSandboxPolicy::Enabled
-        } else {
-            NetworkSandboxPolicy::Restricted
-        }
-    }
-}
-
-impl From<&SandboxPolicy> for FileSystemSandboxPolicy {
-    fn from(value: &SandboxPolicy) -> Self {
-        match value {
-            SandboxPolicy::DangerFullAccess => FileSystemSandboxPolicy::unrestricted(),
-            SandboxPolicy::ExternalSandbox { .. } => FileSystemSandboxPolicy::external_sandbox(),
-            SandboxPolicy::ReadOnly { .. } => {
-                FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry {
-                    path: FileSystemPath::Special {
-                        value: FileSystemSpecialPath::Root,
-                    },
-                    access: FileSystemAccessMode::Read,
-                }])
-            }
-            SandboxPolicy::WorkspaceWrite {
-                writable_roots,
-                exclude_tmpdir_env_var,
-                ..
-            } => FileSystemSandboxPolicy::workspace_write(
-                writable_roots,
-                *exclude_tmpdir_env_var,
-            ),
-        }
-    }
-}
-
-/// Rebuilds the filesystem policy that legacy sandbox runtimes enforce for a
-/// concrete cwd.
-///
-/// Unlike [`FileSystemSandboxPolicy::from_legacy_sandbox_policy_for_cwd`], this
-/// intentionally does not add symbolic project-root metadata carveouts. Legacy
-/// runtime expansion only protected `.git`/`.agents` when those paths already
-/// existed, so missing-path carveouts still require direct profile enforcement.
-pub(super) fn legacy_runtime_file_system_policy_for_cwd(
-    sandbox_policy: &SandboxPolicy,
-    cwd: &Path,
-    gitdirs: &mut GitdirCache,
-) -> FileSystemSandboxPolicy {
-    let SandboxPolicy::WorkspaceWrite {
-        writable_roots,
-        exclude_tmpdir_env_var,
-        ..
-    } = sandbox_policy
-    else {
-        return FileSystemSandboxPolicy::from(sandbox_policy);
-    };
-
-    let mut entries = workspace_write_entries(writable_roots, *exclude_tmpdir_env_var);
-    append_cwd_protections(&mut entries, cwd, gitdirs);
-    append_explicit_root_protections(&mut entries, writable_roots, gitdirs);
-
-    FileSystemSandboxPolicy::restricted(entries)
 }
 
 fn workspace_write_entries(
@@ -309,20 +178,6 @@ fn workspace_write_entries(
             }),
     );
     entries
-}
-
-fn append_cwd_protections(
-    entries: &mut Vec<FileSystemSandboxEntry>,
-    cwd: &Path,
-    gitdirs: &mut GitdirCache,
-) {
-    if let Ok(cwd_root) = AbsolutePathBuf::from_absolute_path(cwd) {
-        for protected_path in
-            gitdirs.default_read_only_subpaths(&cwd_root, /*protect_missing_dot_codex*/ true)
-        {
-            append_default_read_only_path_if_no_explicit_rule(entries, protected_path);
-        }
-    }
 }
 
 fn append_explicit_root_protections(

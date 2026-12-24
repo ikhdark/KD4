@@ -13,7 +13,12 @@ impl TurnDiffTracker {
         workspace_bridges: &[crate::tools::handlers::workspace::Bridge],
     ) {
         self.retain_owned_operation(environment_id, delta, call_id, agent_id);
-        if !delta.is_empty() {
+        self.record_edit_history(environment_id, delta, call_id);
+        if delta.has_cleanup() {
+            // Residue is outside the target delta, even after exact rollback.
+            self.review.record(None);
+        }
+        if !delta.is_empty() || delta.has_cleanup() {
             self.observed_patch_mutation = true;
             self.record_mutation();
         } else if !delta.is_exact() {
@@ -60,6 +65,11 @@ impl TurnDiffTracker {
             let mut register = |spelling: &Path, path: &Path, native: Option<AbsolutePathBuf>| {
                 let spelling = TrackedPath::new(environment_id, spelling);
                 let endpoint = TrackedPath::new(environment_id, path);
+                self.review.record(if environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID {
+                    native.as_ref()
+                } else {
+                    None
+                });
                 self.native_patch_paths.insert(endpoint.clone(), native);
                 if let Some(previous) = self.endpoint_by_spelling.insert(spelling.clone(), endpoint.clone())
                     && previous != endpoint
@@ -81,22 +91,12 @@ impl TurnDiffTracker {
                 }
                 endpoint
             };
-            let mut paths = vec![register(
-                &original.path,
-                &change.path,
-                change.path_uri().to_abs_path().ok(),
-            )];
-            if let (
-                AppliedPatchFileChange::Update { move_path: Some(spelling), .. },
-                AppliedPatchFileChange::Update { move_path: Some(path), .. },
-            ) = (&original.change, &change.change)
-            {
-                paths.push(register(
-                    spelling,
-                    path,
-                    change.move_path_uri().and_then(|uri| uri.to_abs_path().ok()),
-                ));
-            }
+            let paths = original.endpoints().source_first()
+                .zip(change.endpoints().source_first())
+                .map(|(spelling, endpoint)| {
+                    register(spelling.path, endpoint.path, endpoint.uri.and_then(|uri| uri.to_abs_path().ok()))
+                })
+                .collect::<Vec<_>>();
             let change = &change;
             // An earlier recorded effect that made these paths unavailable left
             // stale expected content and recorded its own attribution (declared
@@ -141,6 +141,9 @@ impl TurnDiffTracker {
                 self.collect_diff_partners(path, &mut changed);
             }
         }
+        if !self.patch_tracking_complete() || (self.observed_patch_mutation && self.native_patch_paths.is_empty()) {
+            self.review.record(None);
+        }
         self.refresh_unified_diff(changed);
         self.patch_modes.clear();
     }
@@ -150,15 +153,8 @@ impl TurnDiffTracker {
     fn record_unavailable_delta_paths(&mut self, environment_id: &str, delta: &AppliedPatchDelta) {
         for original in delta.changes() {
             let change = delta.endpoint_change(original);
-            self.unavailable_paths
-                .insert(TrackedPath::new(environment_id, &change.path));
-            if let AppliedPatchFileChange::Update {
-                move_path: Some(path),
-                ..
-            } = &change.change
-            {
-                self.unavailable_paths
-                    .insert(TrackedPath::new(environment_id, path));
+            for endpoint in change.endpoints().source_first() {
+                self.unavailable_paths.insert(TrackedPath::new(environment_id, endpoint.path));
             }
         }
     }
@@ -200,27 +196,9 @@ impl TurnDiffTracker {
                 "expected_sha256": hash(expected), "observed_sha256": hash(incoming),
             })
         };
-        match &change.change {
-            AppliedPatchFileChange::Add {
-                overwritten_content,
-                ..
-            } => serde_json::json!([describe(&change.path, overwritten_content.as_deref())]),
-            AppliedPatchFileChange::Delete { content } => {
-                serde_json::json!([describe(&change.path, Some(content))])
-            }
-            AppliedPatchFileChange::Update {
-                old_content,
-                move_path,
-                overwritten_move_content,
-                ..
-            } => {
-                let mut paths = vec![describe(&change.path, Some(old_content))];
-                if let Some(destination) = move_path {
-                    paths.push(describe(destination, overwritten_move_content.as_deref()));
-                }
-                serde_json::Value::Array(paths)
-            }
-        }
+        serde_json::Value::Array(change.endpoints().source_first()
+            .map(|endpoint| describe(endpoint.path, endpoint.before))
+            .collect())
     }
 
     fn patch_preimages_match(&self, environment_id: &str, change: &AppliedPatchChange) -> bool {
@@ -237,24 +215,7 @@ impl TurnDiffTracker {
                     .map(|value| value.content.as_str())
                     == incoming
         };
-        match &change.change {
-            AppliedPatchFileChange::Add {
-                overwritten_content,
-                ..
-            } => matches(&change.path, overwritten_content.as_deref()),
-            AppliedPatchFileChange::Delete { content } => matches(&change.path, Some(content)),
-            AppliedPatchFileChange::Update {
-                old_content,
-                move_path,
-                overwritten_move_content,
-                ..
-            } => {
-                matches(&change.path, Some(old_content))
-                    && move_path
-                        .as_ref()
-                        .is_none_or(|path| matches(path, overwritten_move_content.as_deref()))
-            }
-        }
+        change.endpoints().source_first().all(|endpoint| matches(endpoint.path, endpoint.before))
     }
 
     fn apply_change(&mut self, environment_id: &str, change: &AppliedPatchChange) {

@@ -356,27 +356,6 @@ RETURNING sequence
             .transpose()
     }
 
-    /// Page pending `(sequence, thread_id)` pairs by the primary-key sequence
-    /// (exclusive cursor; start at zero). Pages are capped and omit record and
-    /// checkpoint blobs; drainers fetch and recheck each thread's current head.
-    pub async fn list_pending_thread_git_compatibility_intent_ids(
-        &self,
-        after_sequence: i64,
-        limit: usize,
-    ) -> anyhow::Result<Vec<(i64, ThreadId)>> {
-        let rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT sequence, thread_id FROM thread_git_compatibility_outbox \
-             WHERE sequence > ? ORDER BY sequence LIMIT ?",
-        )
-        .bind(after_sequence)
-        .bind(limit.min(128) as i64)
-        .fetch_all(self.pool.as_ref())
-        .await?;
-        rows.into_iter()
-            .map(|(sequence, id)| Ok((sequence, ThreadId::try_from(id)?)))
-            .collect()
-    }
-
     /// Select distinct pending heads before applying the recovery budget.
     /// Keep oldest-head order without fetching record or checkpoint blobs.
     /// The drainer must reread the head under its own writer lease.

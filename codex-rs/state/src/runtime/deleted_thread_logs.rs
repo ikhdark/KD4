@@ -76,7 +76,7 @@ impl StateRuntime {
             return Ok(false);
         }
 
-        let mut logs = self.logs_pool().await?.acquire().await?;
+        let mut logs = self.logs_pool.acquire().await?;
         let mut state = self.pool.acquire().await?;
         let mut tx = sqlx::Connection::begin_with(&mut *logs, "BEGIN IMMEDIATE").await?;
         let candidates: Vec<(String, String, bool)> = sqlx::query_as(

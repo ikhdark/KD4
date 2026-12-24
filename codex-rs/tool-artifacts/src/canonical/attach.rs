@@ -16,14 +16,14 @@ use crate::{
     record_slow_artifact_commit_phase,
 };
 use crate::canonical::{
-    PreparedCanonicalCommit, StagedCanonicalOutput, commit_staged_canonical_output,
+    StageSource, StagedCanonicalOutput, commit_staged_canonical_output,
 };
 use crate::canonical::metadata::{
-    CanonicalMetadataBudget, canonical_storage_snapshot, normalized_unavailable_ranges,
+    CanonicalMetadataBudget, canonical_storage_snapshot,
 };
 use crate::canonical::staging::{
-    ARTIFACT_STAGE_ADMISSION_WAIT, StageOwner, acquire_native_stage_slot_blocking,
-    admit_artifact_stage, install_staged_logical_segments_blocking, stage_logical_segments_blocking,
+    ARTIFACT_STAGE_ADMISSION_WAIT, StageAdmission, admit_artifact_stage,
+    install_staged_logical_segments_blocking,
 };
 use crate::logical_transaction::{
     begin_logical_artifact_transaction, reconcile_logical_artifact_transaction,
@@ -74,24 +74,16 @@ pub async fn attach_canonical_output_artifact(
     // permit or pending-path guard while its filesystem operation is still running.
     tokio::spawn(async move {
         let staged = tokio::task::spawn_blocking(move || {
-            let mut staged = stage_attach_canonical_output_artifact(
-                codex_home,
-                thread_id,
-                artifact_id,
-                canonical,
-                deadline,
-            )?;
-            staged._stage_owner._admission = Some(stage_admission);
-            Ok(staged)
+            stage_attach_canonical_output_artifact(
+                stage_admission, codex_home, thread_id, artifact_id, canonical, deadline,
+            )
         })
         .await?;
         let staged = match staged {
             Ok(staged) => staged,
             Err(result) => return Ok(result),
         };
-        commit_staged_canonical_output(staged, commit_attach_canonical_output_artifact)
-            .await
-            .map(|(artifact, _admission)| artifact)
+        commit_staged_canonical_output(staged, commit_attach_canonical_output_artifact).await
     })
     .await
     .and_then(std::convert::identity)
@@ -107,6 +99,7 @@ pub async fn attach_canonical_output_artifact(
 }
 
 fn stage_attach_canonical_output_artifact(
+    stage_admission: StageAdmission,
     codex_home: PathBuf,
     thread_id: String,
     artifact_id: String,
@@ -237,97 +230,15 @@ fn stage_attach_canonical_output_artifact(
         unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
         error: Some(error),
     })?;
-    let retained_bytes = existing.len() as u64;
-    let existing_bytes = Some(retained_bytes);
-    let staged_end = metadata_budget
-        .staged_end(canonical.bytes.len(), existing_bytes)
-        .map_err(|error| CanonicalOutputArtifact {
-            id: Some(id),
-            retained_bytes: existing.len() as u64,
-            complete: false,
-            unavailable_ranges: normalized_unavailable_ranges(
-                canonical.exact_bytes, &canonical.unavailable_ranges, existing.len() as u64,
-            ),
-            error: Some(error),
-        })?;
-    // An exact reattachment has already returned, so only writes compete with
-    // staging in another process or recover a previous native slot generation.
-    let mut shared_slot =
-        acquire_native_stage_slot_blocking(&codex_home, deadline).map_err(|error| {
-            CanonicalOutputArtifact {
-                id: Some(id),
-                retained_bytes: existing.len() as u64,
-                complete: false,
-                unavailable_ranges: normalized_unavailable_ranges(
-                    canonical.exact_bytes,
-                    &canonical.unavailable_ranges,
-                    existing.len() as u64,
-                ),
-                error: Some(error.to_string()),
-            }
-        })?;
-    let staged_additional = &canonical.bytes[existing.len()..staged_end];
-    let mut stage_owner =
-        StageOwner::acquire(&directory, id, true).map_err(|error| CanonicalOutputArtifact {
-            id: Some(id),
-            retained_bytes: existing.len() as u64,
-            complete: false,
-            unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
-            error: Some(error.to_string()),
-        })?;
-    shared_slot
-        .record(&directory, id, stage_owner.tag)
-        .map_err(|error| CanonicalOutputArtifact {
-            id: Some(id),
-            retained_bytes: existing.len() as u64,
-            complete: false,
-            unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
-            error: Some(error.to_string()),
-        })?;
-    stage_owner._shared_slot = Some(shared_slot);
-    let staged_segments = match stage_logical_segments_blocking(
-        &stage_owner,
-        staged_additional,
-        existing.len() as u64,
-        1,
-    ) {
-        Ok(segments) => segments,
-        Err((start, staged_path, err)) => {
-            return Err(CanonicalOutputArtifact {
-                id: Some(id),
-                retained_bytes: start,
-                complete: false,
-                unavailable_ranges: vec![CanonicalByteRange::new(start, canonical.exact_bytes)],
-                error: Some(format!(
-                    "failed to stage artifact segment `{}`: {err}",
-                    staged_path.display()
-                )),
-            });
-        }
-    };
-    let prepared = PreparedCanonicalCommit::new(
-        &canonical, id, &metadata_budget, existing_bytes, &staged_segments, None,
-    ).map_err(|error| CanonicalOutputArtifact {
-        id: Some(id),
-        retained_bytes,
-        complete: false,
-        unavailable_ranges: normalized_unavailable_ranges(
-            canonical.exact_bytes, &canonical.unavailable_ranges, retained_bytes,
-        ),
-        error: Some(error),
-    })?;
-    Ok(StagedCanonicalOutput {
-        directory,
-        id,
-        canonical,
-        metadata_budget,
-        existing_bytes,
-        prepared,
-        segments: staged_segments,
-        base_lease: Some(base_lease),
-        _residency: residency,
-        _stage_owner: stage_owner,
-    })
+    StagedCanonicalOutput::stage(
+        stage_admission, directory, id, canonical, metadata_budget, residency,
+        StageSource::Attach {
+            home: &codex_home,
+            deadline,
+            existing_bytes: existing.len() as u64,
+            base_lease,
+        },
+    )
 }
 
 fn commit_attach_canonical_output_artifact(
@@ -335,8 +246,8 @@ fn commit_attach_canonical_output_artifact(
     process_permit: OwnedSemaphorePermit,
     deadline: tokio::time::Instant,
 ) -> Result<CanonicalOutputArtifact, Box<StagedCanonicalOutput>> {
-    let directory = &staged.directory;
-    let id = staged.id;
+    let directory = &staged.owner.directory;
+    let id = staged.owner.id;
     let existing_bytes = staged.existing_bytes.unwrap_or_default();
     let metadata_budget = staged.prepared.budget;
     let root = tool_output_root_for_directory(directory);
@@ -414,7 +325,7 @@ fn commit_attach_canonical_output_artifact(
             return Ok(staged.failed_install(start, &staged_path, err));
         }
     }
-    staged._stage_owner.pending_segments_installed = true;
+    staged.owner.pending_segments_installed = true;
     let sidecar = logical_metadata_path(&path);
     #[cfg(windows)]
     let _sidecar_cache_mutation = immutable_snapshot_cache::shared().mutating_if_present(&sidecar);

@@ -42,6 +42,8 @@ pub(crate) struct ThreadMetadataSync {
     // Epoch of the durable witness committed before this owner published rollout
     // bytes that its indexed row does not cover yet. Settled only for that epoch.
     pub(crate) publication: Option<i64>,
+    pub(crate) creation_settings: Option<Box<RolloutItem>>,
+    pub(crate) history_changed_since_open: bool,
     thread_id: ThreadId,
     preview_seen: bool,
     first_user_message_seen: bool,
@@ -106,6 +108,8 @@ impl ThreadMetadataSync {
             history_observation_uncertain: false,
             append_ordering_uncertain: false,
             publication: None,
+            creation_settings: None,
+            history_changed_since_open: false,
             preview_seen: false,
             first_user_message_seen: false,
             title_seen: false,
@@ -127,6 +131,8 @@ impl ThreadMetadataSync {
             history_observation_uncertain: false,
             append_ordering_uncertain: false,
             publication: None,
+            creation_settings: None,
+            history_changed_since_open: false,
             preview_seen: false,
             first_user_message_seen: false,
             title_seen: false,
@@ -140,6 +146,19 @@ impl ThreadMetadataSync {
             defer_create_update_until_history_exists: false,
             defer_resume_update_until_append: false,
         }
+    }
+
+    pub(crate) fn defer_creation_settings(&mut self, event: codex_protocol::protocol::ThreadSettingsAppliedEvent) {
+        // A project-only edit can publish a row before the file exists.
+        let settings = &event.thread_settings;
+        self.merge_pending_update(Some(ThreadMetadataPatch {
+            model: Some(settings.model.clone()),
+            reasoning_effort: settings.reasoning_effort.clone(),
+            approval_mode: Some(settings.approval_policy),
+            permission_profile: Some(settings.permission_profile.clone()),
+            ..Default::default()
+        }));
+        self.creation_settings = Some(Box::new(RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event))));
     }
 
     pub(crate) fn record_resume_history(&mut self, history: &[RolloutItem]) {
@@ -172,7 +191,7 @@ impl ThreadMetadataSync {
     pub(crate) fn take_due_pending_update(&self) -> Option<PendingThreadMetadataPatch> {
         let patch = self.pending_update.as_ref()?;
         if patch.updated_at.is_some()
-            && !update_has_metadata_facts(patch)
+            && !patch.has_metadata_facts()
             && self
                 .last_touch_persisted_at
                 .is_some_and(|last_touch| last_touch.elapsed() < THREAD_UPDATED_AT_TOUCH_INTERVAL)
@@ -209,7 +228,7 @@ impl ThreadMetadataSync {
             && self
                 .pending_update
                 .as_ref()
-                .is_none_or(|update| !update_has_metadata_facts(update))
+                .is_none_or(|update| !update.has_metadata_facts())
     }
 
     /// Whether publishing `items` can run the rollout ahead of the indexed row
@@ -362,6 +381,9 @@ impl ThreadMetadataSync {
                 ))
                 || matches!(item, RolloutItem::SessionMeta(meta_line) if meta_line.meta.id == self.thread_id)
             {
+                if matches!(item, RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(_))) {
+                    self.creation_settings = None;
+                }
                 let mut previous_settings = self.settings_reducer.settings().clone();
                 let explicit = &mut self.explicit_settings;
                 let (model, effort, cwd, policy) = match item {
@@ -623,31 +645,6 @@ fn thread_updated_at_touch() -> ThreadMetadataPatch {
         updated_at: Some(Utc::now()),
         ..Default::default()
     }
-}
-
-fn update_has_metadata_facts(update: &ThreadMetadataPatch) -> bool {
-    update.name.is_some()
-        || update.rollout_path.is_some()
-        || update.preview.is_some()
-        || update.title.is_some()
-        || update.model_provider.is_some()
-        || update.model.is_some()
-        || update.reasoning_effort.is_some()
-        || update.created_at.is_some()
-        || update.advance_recency_at.is_some()
-        || update.source.is_some()
-        || update.thread_source.is_some()
-        || update.agent_nickname.is_some()
-        || update.agent_role.is_some()
-        || update.agent_path.is_some()
-        || update.cwd.is_some()
-        || update.cli_version.is_some()
-        || update.approval_mode.is_some()
-        || update.permission_profile.is_some()
-        || update.token_usage.is_some()
-        || update.first_user_message.is_some()
-        || update.git_info.is_some()
-        || update.project_id.is_some()
 }
 
 fn observe_optional_header<T: Clone>(

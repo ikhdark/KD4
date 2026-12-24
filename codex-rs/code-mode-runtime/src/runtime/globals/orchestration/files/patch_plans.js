@@ -2,8 +2,12 @@ const EndpointState = Object.freeze({Present: "present", Absent: "absent"});
 const patchChangeKinds = Object.freeze(Object.values(PatchChangeKind));
 const EditStatus = Object.freeze({Unchanged: "unchanged", Verified: "verified", Compensated: "compensated"});
 const publishedOutcome = outcome => outcome === PatchOutcome.Committed || outcome === PatchOutcome.Unchanged;
-const exactCommit = patch =>
-  patch.success === true && patch.changes_exact === true && patch.outcome === PatchOutcome.Committed;
+// A matching digest or ordinal alone cannot tie a hook-rewritten patch
+// to the requested file, dependency guards, or cleanup authority.
+const exactPublication = patch =>
+  patch.success === true && patch.changes_exact === true && publishedOutcome(patch.outcome) &&
+  Object.hasOwn(patch, "patch_input_unchanged") && patch.patch_input_unchanged === true;
+const exactCommit = patch => exactPublication(patch) && patch.outcome === PatchOutcome.Committed;
 
 function installPatchPlans({
   patchPath, patchHash, patchLimit, fileOptions, apply, exactTextAdd, checksum, acquirePatchSources,
@@ -40,8 +44,7 @@ function installPatchPlans({
         new Error("patch succeeded but readback was not verified; do not retry"),
         {evidence: {patch, readback}},
       );
-      if (!publishedOutcome(patch.outcome) || patch.changes_exact !== true ||
-          !Array.isArray(patch.manifest) || typeof patch.environment_id !== "string")
+      if (!exactPublication(patch) || !Array.isArray(patch.manifest) || typeof patch.environment_id !== "string")
         throw unverified(null);
 
       // Bind every requested hunk to the native final endpoint receipt. The
@@ -92,12 +95,8 @@ function installPatchPlans({
     for (let i = 0; i < edits.length;) {
       const hash = edits[i][1];
       check(text.isWellFormed() && snapshotBytes(text) === hash, "stale range revision: " + path);
-      const offsets = [0];
-      for (let n = 0; n < text.length; ++n) {
-        if (text[n] === "\n") offsets.push(n + 1);
-        check(offsets.length <= 250001, "range chain line limit: " + path);
-      }
-      if (offsets.at(-1) < text.length) offsets.push(text.length);
+      const offsets = sourceLineOffsets(text, 250000);
+      check(offsets, "range chain line limit: " + path);
       const start = i;
       while (i < edits.length && edits[i][1] === hash) {
         const edit = edits[i++];
@@ -115,7 +114,7 @@ function installPatchPlans({
   // once. Publishing the resulting tuples never refreshes their guards.
   const planBuilder = {
     rangeChain,
-    async prepare(options, preview = false) {
+    async prepare(options, preview = false, claims) {
       const { update = [], replace = [], add = [], remove = [], guard = [] } =
         fileOptions("apply_patch_plan", options, ["update", "replace", "add", "remove", "guard"]);
       if (![update, replace, add, remove, guard].every(Array.isArray))
@@ -149,11 +148,30 @@ function installPatchPlans({
           return "+" + line + "\n";
         }).join("");
       };
+      const guardText = (path, hash, endpoint, object) => {
+        const revision = hash === null ? "absent" : "sha256:" + hash;
+        if (object !== undefined && (!endpoint || typeof object !== "string" ||
+            !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(object)))
+          throw new TypeError("expected a native publication object");
+        if (endpoint !== undefined && (typeof endpoint !== "string" || !endpoint || /[\r\n\0]/.test(endpoint)))
+          throw new TypeError("expected a workspace endpoint URI");
+        return "*** Guard File: " + path + "\n*** Expect: " + revision +
+          (object ? " object:" + object : "") +
+          (endpoint ? " endpoint:" + endpoint : "") + "\n";
+      };
+      const inverseGuard = (path, hash) => {
+        const claim = claims.get(path);
+        if (!claim || !claim[0] || !claim[1]) throw new Error("missing native publication identity");
+        return guardText(path, hash, ...claim);
+      };
       const guards = Array.from(guard, row => {
-        const [path, hash] = tuple(row, 2);
-        if (!patchHash(hash)) throw new TypeError("expected a full dependency source hash");
-        draft?.guard.push([path, hash]);
-        return "*** Guard File: " + path + "\n*** Expect: sha256:" + hash + "\n";
+        const bound = row?.length === 3;
+        const [path, hash, endpoint] = tuple(row, bound ? 3 : 2);
+        if (bound && !endpoint) throw new TypeError("expected a workspace endpoint URI");
+        if (!(bound && hash === null) && !patchHash(hash))
+          throw new TypeError("expected a full dependency source hash");
+        draft.guard.push(bound ? [path, hash, endpoint] : [path, hash]);
+        return guardText(path, hash, endpoint);
       });
       // Keep the caller's file order, but serialize each snapshot at its first
       // appearance. A new guard starts a new boundary even if an older hash
@@ -222,7 +240,8 @@ function installPatchPlans({
         const [path, hash] = tuple(row, 2);
         if (!patchHash(hash)) throw new TypeError("expected a full removal source hash");
         draft?.remove.push([path, hash]);
-        guards.push("*** Guard File: " + path + "\n*** Expect: sha256:" + hash + "\n");
+        if (!draft.guard.some(([target, revision]) => target === path && revision === hash))
+          guards.push(claims ? inverseGuard(path, hash) : guardText(path, hash));
         return "*** Delete File: " + path + "\n";
       });
       // Use the actual group selected by openHunk, including path spelling
@@ -299,6 +318,7 @@ function installPatchPlans({
           path = source.path;
           hash ??= source.sha256;
         }
+        if (claims) guards.push(inverseGuard(path, hash));
         const edit = [path, hash, from, to, count];
         draft.replace.push(edit);
         openHunk(edit).push("@@ codex-replace " + count + " sha256:" + hash +

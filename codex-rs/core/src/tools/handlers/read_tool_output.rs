@@ -20,6 +20,8 @@ use spec::READ_TOOL_OUTPUT_TOOL_NAME;
 use spec::create_read_tool_output_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+use codex_conversation::tool_history::EvidenceAttribution;
+use codex_protocol::artifact::script_pages;
 use codex_tool_artifacts::HistoricalAuthenticity;
 use codex_tool_artifacts::ToolOutputSelectorResult;
 use codex_tool_artifacts::ToolOutputSelectorStatus;
@@ -187,7 +189,7 @@ impl Drop for RecoveryAttemptObservation<'_> {
                 "prior_evidence":self.prior_evidence,
                 "selected_identity":self.selected_identity,
                 "native_response_bytes":self.native_response_bytes,
-                "response_scope":"native selection response, not model-visible tokens",
+                "response_scope":"final native selection JSON including inspection metadata, before model projection; not model-visible tokens",
             }));
         }
         tracing::info!(event.name = "codex.tool_output_recovery.attempt_finished",
@@ -338,7 +340,7 @@ async fn select_and_deliver(
     let mut halved_after_stall = false;
     attempt.phase = RecoveryPhase::CommandSelection;
     loop {
-        let Some(mut output) = crate::tools::command_output_artifact::capture::read_command_log_with_limits(
+        let Some((mut output, origin)) = crate::tools::command_output_artifact::capture::read_command_log_with_origin(
             invocation.step_context.turn.config.codex_home.as_path(),
             &source_thread_id.to_string(), &args.artifact_id,
             &selectors, command_limit, search_wire_limit, Some(&invocation.cancellation_token),
@@ -357,6 +359,26 @@ async fn select_and_deliver(
                 "Command log identity changed while fitting recovery; no mixed page was delivered.".into(),
             ));
         }
+        // A command stream is not a generic tool-history receipt. Only
+        // use the finalized log's producer, and only for same-thread timing.
+        if !foreign_source {
+            let prior = &attempt.prior_evidence;
+            let origin = origin.filter(|call| {
+                if command_identity.is_none() {
+                    prior["reference_status"] == EvidenceAttribution::Unknown.as_str()
+                        && prior["origin_call_id"].is_null()
+                } else {
+                    prior["origin_call_id"].as_str() == Some(call.as_str())
+                }
+            });
+            let status = if origin.is_some() { EvidenceAttribution::Recorded } else { EvidenceAttribution::Unknown };
+            attempt.prior_evidence = serde_json::json!({
+                "artifact_id":args.artifact_id, "reference_status":status.as_str(),
+                "origin_call_id":origin, "canonical_bytes":output["canonical_bytes"],
+                "canonical_sha256":output["canonical_sha256"],
+                "availability_scope":"finalized command capture only; not provider exposure or authentication",
+            });
+        }
         command_identity = Some(identity);
         let model_value = (!code_mode_recovery).then(|| {
             codex_code_mode::model_visible_tool_result(
@@ -364,9 +386,9 @@ async fn select_and_deliver(
             ).unwrap_or_else(|| output.clone())
         });
         let delivered = model_value.as_ref().unwrap_or(&output);
-        let envelope_bytes = serde_json::to_vec(delivered).map_err(|error|
+        let envelope_bytes = script_pages::serialized_len(delivered).map_err(|error|
             FunctionCallError::RespondToModel(format!("failed to serialize command recovery: {error}"))
-        )?.len();
+        )?;
         let success = output["results"].as_array().is_some_and(|results|
             results.iter().all(|row| ToolOutputSelectorResult::row_status(row) == Some(ToolOutputSelectorStatus::Ok)));
         attempt.selection = Some(ObservedSelection {
@@ -409,15 +431,15 @@ async fn select_and_deliver(
             command_limit = smaller;
             continue;
         }
-        // Plain command logs bypass the snapshot path below. Completed native
-        // selections must still discharge this artifact's recovery obligations.
-        // Never treat a partial selection or merely retained bytes as delivery.
-        let complete = success && output["complete"] == true
-            && output["retained_artifact_complete"] == true;
-        let receipt = complete.then(|| super::read_file::native_read_measurement(
-            &output, &serde_json::json!({"artifact":args.artifact_id, "thread":source_thread_id}),
-        )).flatten();
-        let evidence = if let Some(receipt) = &receipt {
+        // A bounded command page can account for literal bytes without
+        // discharging the separate semantic recovery obligation.
+        let retained = output["retained_artifact_complete"] == true;
+        let complete = success && retained && output["complete"] == true;
+        let receipt = retained
+            .then(|| super::read_file::native_read_measurement(
+                &output, &serde_json::json!({"artifact":args.artifact_id, "thread":source_thread_id}),
+            )).flatten();
+        let evidence = if let Some(receipt) = receipt.as_ref().filter(|_| complete) {
             // Search context lives under hydrated_ranges, not the top-level
             // selector. Only measured bodies cover bytes. A search page also
             // supplies a query observation, even when there were no matches.
@@ -458,13 +480,16 @@ async fn select_and_deliver(
                     "identity": {"sha256": output["canonical_sha256"], "ranges": ranges},
                 }))
         };
-        attempt.selected_identity = evidence.as_ref().map(|evidence| evidence["identity"].clone()).unwrap_or_default();
+        attempt.selected_identity = evidence.as_ref().map(|evidence| evidence["identity"].clone())
+            .or_else(|| receipt.as_ref().map(|receipt|
+                serde_json::json!({"sha256":receipt["contentSha256"], "ranges":receipt["ranges"]})))
+            .unwrap_or_default();
         attempt.phase = RecoveryPhase::CommandDelivery;
-        attempt.native_response_bytes = Some(envelope_bytes as u64);
         let mut result = JsonToolOutput::with_success(output, Some(success))
             .with_code_mode_failure_as_data();
-        if let Some(evidence) = evidence {
-            let mut signal = crate::tools::context::semantic_evidence_sampling_signal(evidence);
+        if evidence.is_some() || receipt.is_some() {
+            let mut signal = evidence.map(crate::tools::context::semantic_evidence_sampling_signal)
+                .unwrap_or_else(|| serde_json::json!({}));
             if let Some(receipt) = receipt { signal["native_read"] = receipt; }
             result = result.with_sampling_request_signal(signal);
         }
@@ -472,6 +497,12 @@ async fn select_and_deliver(
             result = result.with_model_value(model_value);
         }
         crate::tools::context::ensure_exact_model_delivery(&result, invocation)?;
+        // Only the script budget was fitted against the native result itself.
+        attempt.native_response_bytes = if code_mode_recovery {
+            Some(envelope_bytes as u64)
+        } else {
+            script_pages::serialized_len(result.value()).ok().map(|bytes| bytes as u64)
+        };
         record_recovery_metrics(invocation);
         allow_cell_recovery(invocation, &args, &result);
         return Ok(boxed_tool_output(result));
@@ -490,7 +521,7 @@ async fn select_and_deliver(
     } else if max_bytes > READ_TOOL_OUTPUT_MAX_BYTES {
         // Approximate token costs use UTF-8 bytes / 4. Leave ample space for
         // escaping, continuation metadata and the retry-avoidance margin.
-        codex_protocol::artifact::script_pages::CONTENT_BYTES / 4
+        script_pages::CONTENT_BYTES / 4
     } else {
         CODE_MODE_RECOVERY_TOKEN_CEILING
     };
@@ -589,8 +620,15 @@ async fn select_and_deliver(
     } else { Vec::new() };
     let acquired_source_bytes = !acquired.is_empty();
     selectors.extend(acquired);
-    let mut inner = recovery_tool_output(output, successful, evidence.clone());
-    attempt.native_response_bytes = Some(inner.value().to_string().len() as u64);
+    let prior = &attempt.prior_evidence;
+    let origin_call_id = prior["origin_call_id"].as_str().filter(|call| {
+        !call.is_empty() && !foreign_source
+            && snapshot.authenticity() == HistoricalAuthenticity::Authenticated
+            && prior["reference_status"] == EvidenceAttribution::Recorded.as_str()
+            && prior["artifact_id"] == args.artifact_id
+            && prior["canonical_bytes"] == source_bytes && prior["canonical_sha256"] == source_sha256
+    });
+    let mut inner = recovery_tool_output(output, successful, evidence.clone(), origin_call_id);
     attempt.phase = RecoveryPhase::Delivery;
     crate::tools::context::ensure_exact_model_delivery(&inner, invocation)?;
     if (evidence.is_some() || !selectors.is_empty()) && !foreign_source {
@@ -608,9 +646,10 @@ async fn select_and_deliver(
                 &ToolName::plain(READ_TOOL_OUTPUT_TOOL_NAME), &output,
             ).unwrap_or_else(|| output.clone());
             super::read_file::attach_source_inspection_evidence(&mut output, &mut projected, proof, invocation);
-            inner = recovery_tool_output(output, successful, evidence).with_model_value(projected);
+            inner = recovery_tool_output(output, successful, evidence, origin_call_id).with_model_value(projected);
         }
     }
+    attempt.native_response_bytes = script_pages::serialized_len(inner.value()).ok().map(|bytes| bytes as u64);
     allow_cell_recovery(invocation, &args, &inner);
     Ok(boxed_tool_output(ReadToolOutputToolOutput {
         inner,

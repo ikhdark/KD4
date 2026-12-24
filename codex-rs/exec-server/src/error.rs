@@ -17,40 +17,6 @@ pub enum ExecServerError {
 
 const PROCESS_START_REFUSED_ERROR_CODE: i64 = -32011;
 
-impl ExecServerError {
-    /// Scope of a proven OS permission refusal before process launch.
-    pub fn process_start_permission_scope(&self) -> Option<&'static str> {
-        let data = self.process_start_refusal_data()?;
-        if data.get("reason")?.as_str()? != "process_start_permission_denied" {
-            return None;
-        }
-        match data.get("scope")?.as_str()? {
-            "process_cwd" => Some("process_cwd"),
-            "process_executable" => Some("process_executable"),
-            "process_launch" => Some("process_launch"),
-            _ => None,
-        }
-    }
-
-    pub fn process_start_was_cancelled_before_launch(&self) -> bool {
-        self.process_start_refusal_data()
-            .and_then(|data| data.get("reason"))
-            .and_then(serde_json::Value::as_str)
-            == Some("process_start_cancelled")
-    }
-
-    fn process_start_refusal_data(&self) -> Option<&serde_json::Value> {
-        match self {
-            Self::Server {
-                code: PROCESS_START_REFUSED_ERROR_CODE,
-                data: Some(data),
-                ..
-            } => Some(data),
-            _ => None,
-        }
-    }
-}
-
 fn rejected(code: i64, message: String, data: Option<serde_json::Value>) -> ExecServerError {
     ExecServerError::Server { code, message, data }
 }

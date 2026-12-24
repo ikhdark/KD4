@@ -3016,7 +3016,6 @@
       "oneOf": [
         {
           "enum": [
-            "review",
             "compact"
           ],
           "type": "string"

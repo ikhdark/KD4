@@ -17,37 +17,11 @@ pub enum FindUpErrorPolicy {
     Ignore,
 }
 
-/// Finds the nearest ancestor containing one of the provided marker names.
-///
-/// Searches ancestors from `start` toward the root and markers in caller-provided order.
-/// Results and propagated errors retain that order, with at most eight metadata probes in flight.
-pub async fn find_nearest_ancestor_with_markers(
-    file_system: &dyn ExecutorFileSystem,
-    start: &PathUri,
-    markers: Vec<String>,
-    error_policy: FindUpErrorPolicy,
-    sandbox: Option<&FileSystemSandboxContext>,
-) -> FileSystemResult<Option<PathUri>> {
-    find_nearest_ancestor(
-        file_system,
-        start.clone(),
-        markers,
-        PathUri::parent,
-        |ancestor, marker| {
-            ancestor
-                .join(marker)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
-        },
-        error_policy,
-        sandbox,
-    )
-    .await
-}
-
 /// Finds the nearest native ancestor containing one of the provided marker names.
 ///
 /// Ancestors and marker paths remain native until each complete probe is converted to a URI. This
 /// preserves paths that require an opaque [`PathUri`] fallback.
+/// Results and errors retain ancestor and marker order with at most eight probes in flight.
 pub async fn find_nearest_native_ancestor_with_markers(
     file_system: &dyn ExecutorFileSystem,
     start: &AbsolutePathBuf,

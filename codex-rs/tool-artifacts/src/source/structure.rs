@@ -1,7 +1,9 @@
 //! Opt-in structural selection over the same parser and bytes as code sections.
+use codex_protocol::artifact::script_pages::serialized_len;
 use std::time::Duration;
 use std::time::Instant;
 
+use codex_protocol::artifact::EnclosureStatus;
 use codex_tools::CanonicalToolResult;
 use serde::Deserialize;
 use serde::Serialize;
@@ -10,14 +12,13 @@ use super::code_sections;
 use super::code_sections::CodeItem;
 use super::{markdown_sections, toml_sections};
 use super::structural_metrics::{self, CacheRejection, Limit, Mode, Observation, Operation};
-use crate::ReadToolOutputError;
 use crate::ToolOutputSelector;
 
 mod symbol_lookup;
 
 pub const INVALID_SELECTOR_STATUS: &str = "invalid_selector";
 
-use symbol_lookup::{SymbolRequest, excerpt, lookup_candidates, resolve_item};
+use symbol_lookup::{LookupError, SymbolRequest, excerpt, lookup_candidates, resolve_item};
 
 // Derived syntax only: this cache never authenticates a filesystem read. The
 // caller has already acquired and hashed its canonical bytes. Path remains in
@@ -319,7 +320,7 @@ pub fn resolve_batch(
                     "TOML table index unavailable; check syntax or use ordinary search or lines.".into(),
                 _ => PARSE_LIMIT_MESSAGE.into(),
             };
-            Err(ReadToolOutputError::InvalidRange(reason))
+            Err(LookupError::InvalidRange(reason))
         };
         match result {
             Ok((resolved_selector, item)) => {
@@ -357,7 +358,17 @@ pub fn resolve_batch(
                     metrics.fallback = Some("text".into());
                     resolved.push(search);
                 }
-                let mut message = error.for_model();
+                let (mut message, enclosure_status) = match error {
+                    LookupError::NoEnclosure(line) => (
+                        format!("no enclosing code item at line {line}"),
+                        EnclosureStatus::NotFound,
+                    ),
+                    LookupError::AmbiguousEnclosure(line) => (
+                        format!("multiple code items share line {line}; use a symbol or a different line"),
+                        EnclosureStatus::Ambiguous,
+                    ),
+                    LookupError::InvalidRange(message) => (message, EnclosureStatus::Incomplete),
+                };
                 let (mut candidates, candidate_count, scanned) = if let Some(items) = items
                     && diagnostic_bytes > 0 && Instant::now() < deadline
                 {
@@ -381,7 +392,7 @@ pub fn resolve_batch(
                             (serde_json::json!({"kind":"search", "query":excerpt(query)}), true),
                     other => (serde_json::json!(other), false),
                 };
-                let echo_bytes = serde_json::to_vec(&echoed).map_or(usize::MAX, |bytes| bytes.len());
+                let echo_bytes = serialized_len(&echoed).unwrap_or(usize::MAX);
                 if let Some(remaining) = diagnostic_bytes.checked_sub(echo_bytes) {
                     diagnostic_bytes = remaining;
                 } else {
@@ -394,11 +405,20 @@ pub fn resolve_batch(
                     "source_sha256":canonical.sha256, "candidates":[],
                     "omitted_candidates":candidate_count,
                     "parse_complete":parse_complete == Some(true)});
+                if let FileSelector::Structure(StructureSelector::Enclosing { line }) = &selector {
+                    // An interrupted scan, recovery or incomplete echo cannot prove absence.
+                    let status = if *line > 0 && parse_complete == Some(true) && scanned && !selector_excerpt {
+                        enclosure_status
+                    } else {
+                        EnclosureStatus::Incomplete
+                    };
+                    failure["enclosure_status"] = serde_json::json!(status);
+                }
                 if selector_excerpt {
                     failure["selector_excerpt"] = true.into();
                 }
                 let charge = |value: &serde_json::Value, budget: &mut usize| {
-                    let size = serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len());
+                    let size = serialized_len(value).unwrap_or(usize::MAX);
                     if let Some(remaining) = budget.checked_sub(size.saturating_add(1)) {
                         *budget = remaining;
                         true

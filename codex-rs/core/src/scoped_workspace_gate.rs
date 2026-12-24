@@ -243,21 +243,9 @@ fn is_single_link_file(_path: &Path, metadata: &std::fs::Metadata) -> bool {
 
 #[cfg(windows)]
 fn is_single_link_file(path: &Path, _metadata: &std::fs::Metadata) -> bool {
-    use std::mem::MaybeUninit;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
-    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
-
-    let Ok(file) = codex_file_system::open_regular_file_no_follow(path) else {
-        return false;
-    };
-    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-    // SAFETY: the file owns this live handle and the output is correctly sized.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-        return false;
-    }
-    // SAFETY: GetFileInformationByHandle filled the buffer on success.
-    unsafe { info.assume_init() }.nNumberOfLinks == 1
+    codex_file_system::open_regular_file_no_follow(path)
+        .and_then(|file| codex_file_system::file_link_count(&file))
+        .is_ok_and(|links| links == 1)
 }
 
 #[cfg(not(any(unix, windows)))]

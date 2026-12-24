@@ -208,7 +208,6 @@ impl ThreadQueueRequestProcessor {
         Ok(ThreadQueueReplaceResponse {
             queued_submission,
             pending_submissions_superseded: Some(u8::from(changed)),
-            obsolete_model_requests_prevented: 0,
         })
     }
 

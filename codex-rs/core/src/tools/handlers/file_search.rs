@@ -233,13 +233,16 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             // Existing pipe owner contains descendants, drains exact split streams,
             // and retains failed cleanup custody on cancellation/drop. No new tasks
             // or locks outlive that owner, and no model-visible process is created.
-            let mut process = codex_utils_pty::spawn_pipe_process_no_stdin(
-                executable,
-                &argv,
-                fixture.map_or(cwd.as_path(), |fixture| fixture.root()),
-                &env,
-                &None,
-            )
+            let mut process = codex_utils_pty::NativeLaunch {
+                program: executable,
+                args: &argv,
+                cwd: fixture.map_or(cwd.as_path(), |fixture| fixture.root()),
+                env: &env,
+                arg0: &None,
+                inherited_fds: &[],
+                terminal: None,
+                pipe_stdin: false,
+            }.spawn()
             .await
             .map_err(|e| {
                 let message = format!("file search launch failed: {e}");

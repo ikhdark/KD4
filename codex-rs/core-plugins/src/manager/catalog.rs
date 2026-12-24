@@ -321,15 +321,6 @@ impl PluginsManager {
         })
     }
 
-    /// Blocking discovery: call on a blocking thread.
-    pub fn discover_marketplaces_for_config(
-        &self,
-        config: &PluginsConfigInput,
-        additional_roots: &[AbsolutePathBuf],
-    ) -> Result<MarketplaceListOutcome, MarketplaceError> {
-        self.discover_marketplaces_for_config_inner(config, additional_roots, None)
-    }
-
     /// Blocking discovery with the configured-root facts used by the CLI to
     /// render diagnostics and source attribution without reading the roots again.
     pub fn discover_marketplaces_for_config_with_observations(
@@ -343,17 +334,6 @@ impl PluginsManager {
         MarketplaceError,
     > {
         let mut observations = HashMap::new();
-        let outcome =
-            self.discover_marketplaces_for_config_inner(config, &[], Some(&mut observations))?;
-        Ok((outcome, observations))
-    }
-
-    fn discover_marketplaces_for_config_inner(
-        &self,
-        config: &PluginsConfigInput,
-        additional_roots: &[AbsolutePathBuf],
-        observations: Option<&mut HashMap<AbsolutePathBuf, ConfiguredMarketplaceRootObservation>>,
-    ) -> Result<MarketplaceListOutcome, MarketplaceError> {
         let catalog = CuratedCatalogListing::acquire(
             self.codex_home.as_path(),
             /*include*/ true,
@@ -361,14 +341,14 @@ impl PluginsManager {
         let mut outcome = Self::list_marketplaces_with_policy(
             self.codex_home.as_path(),
             config,
-            additional_roots,
+            &[],
             catalog.as_ref().and_then(CuratedCatalogListing::available_root),
-            observations,
+            Some(&mut observations),
             MarketplaceListingMode::Full,
             &mut MarketplaceDiscoveryCache::default(),
         );
         outcome.errors.extend(catalog.and_then(CuratedCatalogListing::into_error));
-        Ok(outcome)
+        Ok((outcome, observations))
     }
 
     pub(crate) async fn tool_suggest_metadata_for_marketplace_plugin(
@@ -385,7 +365,7 @@ impl PluginsManager {
                 curated_snapshot,
             )
             .await?;
-        Ok(fragment.project(self.auth_mode()))
+        Ok(fragment.project())
     }
 
     pub(super) fn list_marketplaces_with_policy(

@@ -56,8 +56,8 @@ function installGuardedLine({fail, capability}) {
       const patch = "*** Begin Patch\n*** Update File: " + path + "\n@@ codex-range " + n + ":" + n +
         " sha256:" + hash + "\n+" + after + "\n*** End Patch";
       const p = await capability("apply_patch")(patch);
-      if (p.success !== true || p.outcome !== PatchOutcome.Committed)
-        fail("edit refused; do not retry", p);
+      if (!exactCommit(p))
+        fail("requested edit was not confirmed; inspect the patch receipt, do not retry", p);
       let readback;
       try { readback = await get(); }
       catch (cause) {

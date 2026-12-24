@@ -115,6 +115,23 @@ pub(crate) struct WorkspaceRootCache {
     entries: StdMutex<HashMap<PathBuf, WorkspaceRootCacheEntry>>,
 }
 
+/// Walk the supplied ancestors without resolving links or requiring the base
+/// to exist. Only absence permits advancing to the next parent.
+pub(crate) fn nearest_git_marker(
+    base: &Path,
+    mut missing: impl FnMut(PathBuf),
+) -> std::io::Result<Option<(&Path, PathBuf)>> {
+    for ancestor in base.ancestors() {
+        let path = ancestor.join(".git");
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => return Ok(Some((ancestor, path))),
+            Err(error) if error.kind() == ErrorKind::NotFound => missing(path),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
 impl WorkspaceRootCache {
     pub(crate) fn resolve(&self, cwd: &Path) -> std::io::Result<Option<PathBuf>> {
         // Only an exhaustive, successful ancestor walk proves absence. Missing
@@ -127,28 +144,21 @@ impl WorkspaceRootCache {
                 .ok_or_else(|| std::io::Error::other("cwd has no parent"))?
         };
         let mut dependencies = Vec::new();
-        for ancestor in base.ancestors() {
-            let path = ancestor.join(".git");
-            let exists = match std::fs::symlink_metadata(&path) {
-                Ok(_) => true,
-                Err(error) if error.kind() == ErrorKind::NotFound => false,
-                Err(error) => return Err(error),
-            };
-            let dependency = if exists {
-                dependency_fingerprint(path)
-                    .filter(|dependency| !matches!(dependency.state, DependencyState::Missing))
-                    .ok_or_else(|| std::io::Error::other("cannot inspect repository marker"))?
-            } else {
-                DependencyFingerprint {
-                    path,
-                    state: DependencyState::Missing,
-                }
-            };
+        let marker = nearest_git_marker(base, |path| {
+            dependencies.push(DependencyFingerprint {
+                path,
+                state: DependencyState::Missing,
+            });
+        })?;
+        let root = if let Some((root, path)) = marker {
+            let dependency = dependency_fingerprint(path)
+                .filter(|dependency| !matches!(dependency.state, DependencyState::Missing))
+                .ok_or_else(|| std::io::Error::other("cannot inspect repository marker"))?;
             dependencies.push(dependency);
-            if exists {
-                break;
-            }
-        }
+            Some(root)
+        } else {
+            None
+        };
         let mut entries = self
             .entries
             .lock()
@@ -158,11 +168,7 @@ impl WorkspaceRootCache {
         {
             return Ok(root.clone());
         }
-        let root = dependencies.iter().find_map(|dependency| {
-            (!matches!(dependency.state, DependencyState::Missing))
-                .then(|| dependency.path.parent().map(Path::to_path_buf))
-                .flatten()
-        });
+        let root = root.map(Path::to_path_buf);
         if entries.len() >= RETAINED_REPOSITORY_CAPACITY && !entries.contains_key(base) {
             entries.clear();
         }

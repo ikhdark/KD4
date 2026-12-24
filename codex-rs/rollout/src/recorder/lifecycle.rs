@@ -109,11 +109,11 @@ impl Drop for RolloutMaintenanceGuard {
 
 impl RolloutWriterTask {
     /// Create task observability state before spawning the writer.
-    pub(super) fn new() -> Self {
+    pub(super) fn new(writer_lease: Arc<std::fs::File>) -> Self {
         Self {
             handle: Mutex::new(None),
             terminal_failure: Mutex::new(None),
-            writer_lease: Mutex::new(None),
+            writer_lease: Mutex::new(Some(writer_lease)),
             lease_custody_released: tokio::sync::watch::Sender::new(false),
             lifecycle: AtomicU8::new(WRITER_ACTIVE),
             shutdown_confirmed: std::sync::atomic::AtomicBool::new(false),
@@ -276,12 +276,6 @@ impl RolloutRecorder {
         Arc::ptr_eq(&self.writer_task, &other.writer_task)
     }
 
-    /// Quiesce this recorder before acquiring rollout-move or maintenance locks.
-    /// Bounded admission prevents blocked storage from stranding a delete caller.
-    pub async fn pause_for_maintenance(&self) -> std::io::Result<RolloutMaintenanceGuard> {
-        self.pause_for_maintenance_inner(false, None).await
-    }
-
     /// Quiesce under the caller's per-thread publication order. Keep a share
     /// until the writer completes rollback, including after caller cancellation.
     /// An outstanding intent owns its exact bytes: do not flush or repair them.
@@ -289,15 +283,6 @@ impl RolloutRecorder {
         &self,
         publication_order: Arc<tokio::sync::OwnedMutexGuard<()>>,
         preserve_bytes: bool,
-    ) -> std::io::Result<RolloutMaintenanceGuard> {
-        self.pause_for_maintenance_inner(preserve_bytes, Some(publication_order))
-            .await
-    }
-
-    async fn pause_for_maintenance_inner(
-        &self,
-        preserve_bytes: bool,
-        publication_order: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
     ) -> std::io::Result<RolloutMaintenanceGuard> {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let enqueue_guard = self

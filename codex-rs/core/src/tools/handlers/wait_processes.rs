@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::time::Duration;
 
+use codex_code_mode::command_outcome::{GroupWaitMode as Mode, GroupWaitStatus as WaitStatus};
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::JsonSchema;
@@ -37,41 +38,11 @@ struct ProcessHandle {
     incarnation: uuid::Uuid,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Mode {
-    Any,
-    #[default]
-    All,
-}
-
-impl Mode {
-    const ALL: [Self; 2] = [Self::Any, Self::All];
-}
-
-#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum WaitStatus {
-    Completed,
-    TimedOut,
-    DeadlineExceeded,
-    Cancelled,
-}
-
-impl WaitStatus {
-    const ALL: [Self; 4] = [
-        Self::Completed,
-        Self::TimedOut,
-        Self::DeadlineExceeded,
-        Self::Cancelled,
-    ];
-
-    fn unresolved(self) -> ProcessWaitStatus {
-        match self {
-            Self::Completed => ProcessWaitStatus::Pending,
-            Self::Cancelled => ProcessWaitStatus::Cancelled,
-            Self::TimedOut | Self::DeadlineExceeded => ProcessWaitStatus::TimedOut,
-        }
+fn unresolved(status: WaitStatus) -> ProcessWaitStatus {
+    match status {
+        WaitStatus::Completed => ProcessWaitStatus::Pending,
+        WaitStatus::Cancelled => ProcessWaitStatus::Cancelled,
+        WaitStatus::TimedOut | WaitStatus::DeadlineExceeded => ProcessWaitStatus::TimedOut,
     }
 }
 
@@ -170,7 +141,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                     ..JsonSchema::array(handle, Some("Existing process handles in result order; duplicate session_id values are rejected.".into()))
                 }),
                 ("mode".into(), JsonSchema {
-                    enum_values: Some(Mode::ALL.into_iter().map(|mode| json!(mode)).collect()),
+                    enum_values: Some(Mode::ALL.iter().map(|mode| json!(mode)).collect()),
                     ..JsonSchema::string(Some("Wait for any or all independent outcomes; default all.".into()))
                 }),
                 ("timeout_ms".into(), JsonSchema {
@@ -375,7 +346,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                         json!({
                             "session_id": handle.session_id,
                             "incarnation": handle.incarnation,
-                            "status": status.unresolved(),
+                            "status": unresolved(status),
                         })
                     })
                 })

@@ -10,7 +10,9 @@ use crate::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::router::ToolRouter;
 use codex_exec_server::ResolvedSelectedCapabilityRoot;
+use codex_extension_api::TurnInputEnvironment;
 use codex_mcp::ToolInfo;
+use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use tokio::sync::OnceCell;
@@ -76,7 +78,39 @@ pub(crate) struct StepContext {
     pub(crate) agents_md_freshness: AgentsMdFreshness,
 }
 
+/// Executor facts from this step, shared by world-state and turn-input contributors.
+pub(super) struct ExtensionEnvironment<'a> {
+    pub(super) local: Option<TurnInputEnvironment>,
+    pub(super) ready_roots: Vec<SelectedCapabilityRoot>,
+    pub(super) bound_roots: &'a [ResolvedSelectedCapabilityRoot],
+    pub(super) roots_complete: bool,
+}
+
 impl StepContext {
+    pub(super) fn extension_environment(
+        &self,
+        selected: &[SelectedCapabilityRoot],
+    ) -> ExtensionEnvironment<'_> {
+        let local = self.environments.primary().map(|environment| TurnInputEnvironment {
+            environment_id: environment.environment_id.clone(),
+            cwd: environment.native_cwd().clone(),
+            file_system_sandbox: codex_file_system::FileSystemSandboxContext::default(),
+        });
+        let ready_roots = self
+            .selected_capability_roots
+            .iter()
+            .map(|root| root.selected_root().clone())
+            .collect::<Vec<_>>();
+        // Resolution binds the selection in order, or none without a ready executor.
+        let roots_complete = ready_roots.as_slice() == selected;
+        ExtensionEnvironment {
+            local,
+            ready_roots,
+            bound_roots: &self.selected_capability_roots,
+            roots_complete,
+        }
+    }
+
     /// Keep advertised capabilities while refreshing the attempt's output budget.
     pub(crate) fn for_retry_attempt(&self) -> Self {
         Self {

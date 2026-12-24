@@ -56,8 +56,7 @@ use super::post_unified_exec_tool_use_payload;
 mod diagnostics;
 
 use diagnostics::exec_command_error_output;
-pub(super) use super::search_diagnostics::attach_hidden_rg_directory_advisory;
-pub(super) use super::search_diagnostics::attach_missing_rg_path_advisory;
+use super::search_diagnostics::attach_search_advisories;
 use diagnostics::attach_command_failure_advisory;
 pub(super) use diagnostics::finalize_sandbox_denial_artifact;
 
@@ -281,10 +280,15 @@ impl ExecCommandHandler {
         }
         let args: ExecCommandArgs = parse_arguments_with_base_path(&arguments, &native_cwd)?;
         let command_permissions = crate::tools::sandboxing::command_permission_profile(&turn);
-        if cfg!(windows) {
+        #[cfg(windows)]
+        {
+            use codex_protocol::shell_environment::WindowsEnvironmentKey;
+
             let mut names = std::collections::BTreeSet::new();
-            if args.env.keys().any(|name| !names.insert(name.to_ascii_uppercase())) {
-                return Err(command_argument_refusal("Command environment contains case-insensitive duplicate names.".into()));
+            if args.env.keys().any(|name| !names.insert(WindowsEnvironmentKey::new(name.as_ref()))) {
+                return Err(command_argument_refusal(
+                    "Command environment contains case-insensitive duplicate names.".into(),
+                ));
             }
         }
         context.env_overrides.clone_from(&args.env);
@@ -685,7 +689,7 @@ impl ExecCommandHandler {
                 attach_command_failure_advisory(&mut output, &command_invocation);
                 let _ = super::bounded_failure_read(
                     Some(bound),
-                    attach_missing_rg_path_advisory(&mut output, native_cwd.as_path(), &turn),
+                    attach_search_advisories(&mut output, native_cwd.as_path(), &turn, /*workspace*/ None),
                 )
                 .await;
                 super::retain_nested_failure_output(&mut output, &session, &turn, &call_id, false);
@@ -764,13 +768,11 @@ impl ExecCommandHandler {
                     finish_tracked(exit_code).await;
                 }
                 attach_command_failure_advisory(&mut response, &command_invocation);
-                attach_missing_rg_path_advisory(&mut response, native_cwd.as_path(), &turn)
-                    .await;
-                attach_hidden_rg_directory_advisory(
+                attach_search_advisories(
                     &mut response,
                     native_cwd.as_path(),
                     &turn,
-                    &session.services.git_workspace,
+                    Some(&session.services.git_workspace),
                 )
                 .await;
                 response

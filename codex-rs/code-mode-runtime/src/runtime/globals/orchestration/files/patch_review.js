@@ -187,7 +187,8 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
         if (endpoints.size) throw new Error("unmatched publication endpoints");
         // Keep complete, reusable rows available without echoing entire files.
         const diagnostics = patch.diagnostics?.filter(d =>
-          ["syntax_regression", "javascript_fragment_syntax", "conflict_marker", "syntax_check_skipped"].includes(d.kind));
+          ["syntax_regression", "javascript_fragment_syntax", "conflict_marker", "syntax_check_skipped",
+            "reedit_preflight", "dependency_coverage_incomplete"].includes(d.kind));
         return registerCommandEvidence.reviewView({operation_id, outcome, environment_id:environment,
           ...(diagnostics?.length && {diagnostics}),
           ...(absent.length && {absences:removals.value}),

@@ -165,6 +165,7 @@ impl TurnExecutionControl {
         let mut visible_projection = false;
         let mut covered_source_read = false;
         let wrappers = state.wrapper_ordinals();
+        let nested_views = state.nested_source_views();
         for outcome in &state.outcomes {
 
             if outcome.failure_diagnosis_reused
@@ -184,10 +185,7 @@ impl TurnExecutionControl {
                 && let Some(items) = outcome.source_evidence.as_ref()
                     .and_then(|evidence| evidence["content_items"].as_array())
             {
-                if !items.iter().any(|item| {
-                    item["type"] != "input_text"
-                        || item["text"].as_str().is_some_and(|text| !text.trim().is_empty())
-                }) {
+                if !super::has_visible_projection(items) {
                     continue;
                 }
                 visible_projection = true;
@@ -198,6 +196,19 @@ impl TurnExecutionControl {
                     process_progress = true;
                     self.evidence_fingerprint.take();
                 }
+            }
+            if let Some(view) = nested_views.get(&outcome.ordinal) {
+                // A display proves only the visible observation, not that the
+                // acquired file ranges were delivered through this wrapper.
+                if let Some(view) = view {
+                    if self.budget_progress_evidence.insert(format!("source_view:{view}")) {
+                        progress.push(TurnTimingProgressKind::NewSourceEvidence);
+                        self.evidence_fingerprint.take();
+                    } else {
+                        covered_source_read = true;
+                    }
+                }
+                continue;
             }
             if let Some(delivery) = outcome.source_evidence.as_ref().and_then(|evidence| {
                 self.observe_delivered_coverage(
@@ -336,7 +347,7 @@ impl TurnExecutionControl {
         // not a no-progress attempt while its owner has not advanced. A wait
         // on an owner already terminal (new deliveries are progress above)
         // and a background process launch are known, classified results.
-        let unclassified = unwrapped().any(|outcome| {
+        let unclassified = nested_views.values().any(Option::is_none) || unwrapped().any(|outcome| {
             matches!(
                 outcome.kind,
                 SamplingToolOutcomeKind::Success

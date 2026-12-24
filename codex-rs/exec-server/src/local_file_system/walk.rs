@@ -183,128 +183,48 @@ fn read_pinned_walk_directory(
     include_metadata: bool,
     cancel: &CancellationToken,
 ) -> io::Result<ReadDirectoryOutcome<WalkDirectoryEntry>> {
-    use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-    use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
     use windows_sys::Win32::Storage::FileSystem as win32;
 
     check_file_system_cancelled(cancel)?;
-
-    const NAME_OFFSET: usize = std::mem::offset_of!(win32::FILE_FULL_DIR_INFO, FileName);
-    let invalid_record =
-        || io::Error::new(io::ErrorKind::InvalidData, "invalid directory enumeration record");
-    // FILE_FULL_DIR_INFO records require 8-byte alignment and hold native UTF-16.
-    let mut buffer = [0u64; 2048];
     let mut entries = Vec::new();
-    let mut kind = win32::FileFullDirectoryRestartInfo;
-    loop {
-        check_file_system_cancelled(cancel)?;
-        // SAFETY: the buffer is aligned, initialized and writable for its
-        // entire length; the synchronous call does not retain its pointer.
-        let ok = unsafe {
-            win32::GetFileInformationByHandleEx(
-                directory.as_raw_handle(),
-                kind,
-                buffer.as_mut_ptr().cast(),
-                std::mem::size_of_val(&buffer) as u32,
-            )
-        };
-        if ok == 0 {
-            let error = io::Error::last_os_error();
-            // An empty volume root can report FILE_NOT_FOUND on its first query.
-            if error.raw_os_error().is_some_and(|code| {
-                matches!(code as u32, ERROR_FILE_NOT_FOUND | ERROR_NO_MORE_FILES)
-            }) {
-                return Ok(ReadDirectoryOutcome {
-                    entries_examined: entries.len(),
-                    entries,
-                    limit_reached: false,
-                });
-            }
-            return Err(error);
-        }
-        kind = win32::FileFullDirectoryInfo;
-        // SAFETY: u8 can read the initialized buffer's entire byte representation.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), std::mem::size_of_val(&buffer))
-        };
-        let mut offset = 0;
-        loop {
-            check_file_system_cancelled(cancel)?;
-            let remaining = bytes
-                .get(offset..)
-                .filter(|bytes| bytes.len() >= std::mem::size_of::<win32::FILE_FULL_DIR_INFO>())
-                .ok_or_else(invalid_record)?;
-            // SAFETY: enough initialized bytes are present for the integer-only
-            // structure, including its one-unit trailing member.
-            let info = unsafe {
-                remaining
-                    .as_ptr()
-                    .cast::<win32::FILE_FULL_DIR_INFO>()
-                    .read_unaligned()
+    codex_file_system::visit_directory_entries(
+        directory,
+        || check_file_system_cancelled(cancel),
+        |name, info| {
+            let attributes = info.FileAttributes;
+            let is_directory = attributes & win32::FILE_ATTRIBUTE_DIRECTORY != 0;
+            // MS-FSA FileFullDirectoryInformation returns a reparse tag in
+            // EaSize for reparse records. Match std's name-surrogate test.
+            let is_symlink = attributes & win32::FILE_ATTRIBUTE_REPARSE_POINT != 0
+                && info.EaSize & 0x2000_0000 != 0;
+            let snapshot = WalkEntryMetadata {
+                is_directory,
+                is_file: !is_directory,
+                is_symlink,
+                details: include_metadata.then(|| {
+                    Box::new(codex_file_system::WalkFileMetadata {
+                        size: info.EndOfFile as u64,
+                        created_at_ms: Some(filetime_to_unix_ms(info.CreationTime)),
+                        modified_at_ms: Some(filetime_to_unix_ms(info.LastWriteTime)),
+                        readonly: Some(attributes & win32::FILE_ATTRIBUTE_READONLY != 0),
+                        is_symlink,
+                    })
+                }),
             };
-            let next = info.NextEntryOffset as usize;
-            let end = if next == 0 { remaining.len() } else { next };
-            let name_bytes = info.FileNameLength as usize;
-            if !next.is_multiple_of(8)
-                || end > remaining.len()
-                || name_bytes == 0
-                || !name_bytes.is_multiple_of(2)
-                || name_bytes > end.saturating_sub(NAME_OFFSET)
-            {
-                return Err(invalid_record());
-            }
-            // SAFETY: bounds are checked above, and both the record and the
-            // UTF-16 member offset are aligned for u16.
-            let name = unsafe {
-                std::slice::from_raw_parts(
-                    remaining.as_ptr().add(NAME_OFFSET).cast::<u16>(),
-                    name_bytes / 2,
-                )
-            };
-            // Skip Win32's virtual current and parent entries as std::fs does.
-            if !matches!(name, [46] | [46, 46]) {
-                let attributes = info.FileAttributes;
-                let is_directory = attributes & win32::FILE_ATTRIBUTE_DIRECTORY != 0;
-                // MS-FSA FileFullDirectoryInformation returns a reparse tag in
-                // EaSize for reparse records. Match std's name-surrogate test.
-                let is_symlink = attributes & win32::FILE_ATTRIBUTE_REPARSE_POINT != 0
-                    && info.EaSize & 0x2000_0000 != 0;
-                let snapshot = WalkEntryMetadata {
-                    is_directory,
-                    is_file: !is_directory,
-                    is_symlink,
-                    details: include_metadata.then(|| {
-                        Box::new(codex_file_system::WalkFileMetadata {
-                            size: info.EndOfFile as u64,
-                            created_at_ms: Some(filetime_to_unix_ms(info.CreationTime)),
-                            modified_at_ms: Some(filetime_to_unix_ms(info.LastWriteTime)),
-                            readonly: Some(attributes & win32::FILE_ATTRIBUTE_READONLY != 0),
-                            is_symlink,
-                        })
-                    }),
-                };
-                entries.push(walk_directory_entry(
-                    path,
-                    std::ffi::OsString::from_wide(name),
-                    native_children,
-                    snapshot,
-                )?);
-                if entries.len() == max_entries {
-                    return Ok(ReadDirectoryOutcome {
-                        entries,
-                        entries_examined: max_entries,
-                        limit_reached: true,
-                    });
-                }
-            }
-            if next == 0 {
-                break;
-            }
-            offset += next;
-        }
-    }
+            entries.push(walk_directory_entry(
+                path,
+                name,
+                native_children,
+                snapshot,
+            )?);
+            Ok(entries.len() < max_entries)
+        },
+    )?;
+    Ok(ReadDirectoryOutcome {
+        entries_examined: entries.len(),
+        limit_reached: entries.len() == max_entries,
+        entries,
+    })
 }
 
 fn filetime_to_unix_ms(ticks: i64) -> i64 {

@@ -7,10 +7,7 @@ use codex_code_mode_protocol::CellId;
 use codex_code_mode_protocol::CodeModeNestedToolCall;
 use codex_code_mode_protocol::CodeModeSession;
 use codex_code_mode_protocol::CodeModeSessionDelegate;
-use codex_code_mode_protocol::CodeModeSessionProvider;
-use codex_code_mode_protocol::CodeModeSessionProviderFuture;
 use codex_code_mode_protocol::CodeModeSessionResultFuture;
-use codex_code_mode_protocol::CodeModeToolKind;
 use codex_code_mode_protocol::DEFAULT_EXEC_YIELD_TIME_MS;
 use codex_code_mode_protocol::DEFAULT_TOOL_TIMEOUT_MS;
 use codex_code_mode_protocol::ExecuteRequest;
@@ -18,7 +15,6 @@ use codex_code_mode_protocol::FunctionCallOutputContentItem;
 use codex_code_mode_protocol::ImageDetail;
 use codex_code_mode_protocol::MAX_TOOL_TIMEOUT_MS;
 use codex_code_mode_protocol::NestedCancellation;
-use codex_code_mode_protocol::NoopCodeModeSessionDelegate;
 use codex_code_mode_protocol::RuntimeResponse;
 use codex_code_mode_protocol::StartedCell;
 use codex_code_mode_protocol::WaitOutcome;
@@ -31,45 +27,19 @@ use crate::session_runtime::SessionRuntime;
 
 /// Runs sessions on V8 in this process. The host serves its sessions with it;
 /// Codex reaches it only through the host.
-#[derive(Default)]
-pub struct InProcessCodeModeSessionProvider;
-
-impl CodeModeSessionProvider for InProcessCodeModeSessionProvider {
-    fn create_session<'a>(
-        &'a self,
-        delegate: Arc<dyn CodeModeSessionDelegate>,
-    ) -> CodeModeSessionProviderFuture<'a> {
-        Box::pin(async move {
-            let session: Arc<dyn CodeModeSession> =
-                Arc::new(InProcessCodeModeSession::with_delegate(delegate));
-            Ok(session)
-        })
-    }
-}
-
 pub struct InProcessCodeModeSession {
     runtime: SessionRuntime<ProtocolDelegate>,
 }
 
 impl InProcessCodeModeSession {
-    pub fn new() -> Self {
-        Self::with_delegate(Arc::new(NoopCodeModeSessionDelegate))
-    }
-
-    pub fn with_delegate(delegate: Arc<dyn CodeModeSessionDelegate>) -> Self {
-        Self {
-            runtime: SessionRuntime::new(Arc::new(ProtocolDelegate { delegate })),
-        }
-    }
-
     pub fn with_delegate_and_task_failure_handler(
         delegate: Arc<dyn CodeModeSessionDelegate>,
         task_failure_handler: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Self {
         Self {
-            runtime: SessionRuntime::new_with_task_failure_handler(
+            runtime: SessionRuntime::new(
                 Arc::new(ProtocolDelegate { delegate }),
-                Some(task_failure_handler),
+                task_failure_handler,
             ),
         }
     }
@@ -212,12 +182,6 @@ fn observe_mode_for_yield_time(yield_time_ms: u64) -> runtime::ObserveMode {
     }
 }
 
-impl Default for InProcessCodeModeSession {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl CodeModeSession for InProcessCodeModeSession {
     fn execute<'a>(
         &'a self,
@@ -267,14 +231,8 @@ impl runtime::SessionRuntimeDelegate for ProtocolDelegate {
                     runtime_tool_call_id: invocation.runtime_tool_call_id,
                     causal_predecessors: invocation.causal_predecessors,
                     buffered_output_bytes: invocation.buffered_output_bytes,
-                    tool_name: codex_protocol::ToolName {
-                        name: invocation.tool_name.name,
-                        namespace: invocation.tool_name.namespace,
-                    },
-                    tool_kind: match invocation.tool_kind {
-                        runtime::ToolKind::Function => CodeModeToolKind::Function,
-                        runtime::ToolKind::Freeform => CodeModeToolKind::Freeform,
-                    },
+                    tool_name: invocation.tool_name,
+                    tool_kind: invocation.tool_kind,
                     input: invocation.input,
                     nested_deadline: invocation.nested_deadline,
                 },
@@ -313,6 +271,10 @@ impl runtime::SessionRuntimeDelegate for ProtocolDelegate {
             suspended_at,
             resumed_at,
         );
+    }
+
+    fn nested_parent_unavailable(&self, cell_id: &runtime::CellId, call: &str, reason: codex_code_mode_protocol::host::NestedParentGap) {
+        self.delegate.nested_parent_unavailable(&protocol_cell_id(cell_id), call, reason);
     }
 
     fn cell_closed(&self, cell_id: &runtime::CellId) {

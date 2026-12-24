@@ -32,7 +32,6 @@ use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::path_utils;
 use crate::request_processors::token_usage_replay::TokenUsageReplaySnapshot;
-use crate::request_processors::warn;
 
 pub(super) enum ResumeResponseHistory {
     Resumed(InitialHistory),
@@ -74,12 +73,7 @@ pub(super) fn prepare_resume_response_history(
                 Some(params) => Some(if let Some(turns) = turns.as_deref() {
                     build_thread_resume_initial_turns_page(turns, params)?
                 } else {
-                    build_thread_resume_initial_turns_page_from_history(
-                        &items,
-                        /*live_turn_id*/ None,
-                        /*active_turn*/ None,
-                        params,
-                    )?
+                    build_thread_resume_initial_turns_page_from_history(&items, params)?
                 }),
                 None => None,
             };
@@ -102,12 +96,7 @@ pub(super) fn prepare_resume_response_history(
             let prepared_initial_turns_page = initial_turns_page
                 .filter(|_| !include_turns)
                 .map(|params| {
-                    build_thread_resume_initial_turns_page_from_history(
-                        resumed.get_rollout_items(),
-                        /*live_turn_id*/ None,
-                        /*active_turn*/ None,
-                        params,
-                    )
+                    build_thread_resume_initial_turns_page_from_history(resumed.get_rollout_items(), params)
                 })
                 .transpose()?;
             let response_history = resumed.clone();
@@ -234,14 +223,23 @@ impl ThreadRequestProcessor {
         };
 
         let result = match result {
-            Err(err @ ThreadStoreError::ThreadNotFound { thread_id }) => {
+            Err(err @ (ThreadStoreError::ThreadNotFound { .. }
+                | ThreadStoreError::RolloutNotMaterialized { .. })) => {
+                let thread_id = match &err {
+                    ThreadStoreError::ThreadNotFound { thread_id } => *thread_id,
+                    _ => match path {
+                        Some(path) => self.thread_store.thread_id_at_rollout_path(path.clone())
+                            .await.map_err(thread_store_resume_read_error)?,
+                        None => thread_id.required()?,
+                    },
+                };
                 let Ok(thread) = self.thread_manager.get_thread(thread_id).await else {
                     return Err(thread_store_resume_read_error(err));
                 };
-                if let Some(path) = path
-                    && !thread
-                        .rollout_path()
-                        .is_some_and(|active_path| self.resume_rollout_paths_match(path, &active_path))
+                if !thread.is_running()
+                    || path.is_some_and(|path| !thread.rollout_path().is_some_and(|active_path| {
+                        self.resume_rollout_paths_match(path, &active_path)
+                    }))
                 {
                     return Err(thread_store_resume_read_error(err));
                 }
@@ -250,8 +248,7 @@ impl ThreadRequestProcessor {
                 // before the first turn. Settle the existing writer, never create a
                 // replacement runtime or synthesize empty history on a failed read.
                 // The recorder refuses to recreate a vanished materialized file.
-                self.thread_store
-                    .persist_thread(thread_id)
+                thread.persist_for_reattachment()
                     .await
                     .map_err(thread_store_resume_read_error)?;
                 if let Some(path) = path {
@@ -276,40 +273,6 @@ impl ThreadRequestProcessor {
                             include_history,
                         })
                         .await
-                }
-            }
-            Err(err @ ThreadStoreError::RolloutNotMaterialized { .. }) if !include_history => {
-                // Desktop sends the rollout path returned with the thread metadata.
-                // Before the first turn it can name a deferred live writer, not a
-                // file yet. Only that writer may materialize it; keep validating
-                // the requested path and identity after persistence.
-                if let Some(path) = path
-                    && let Some(id) = thread_id.valid()
-                    && let Ok(thread) = self.thread_manager.get_thread(id).await
-                    && thread.is_running()
-                    && let Some(live_path) = thread.rollout_path()
-                    && self.resume_rollout_paths_match(path, &live_path)
-                {
-                    match self.thread_store.persist_thread(id).await {
-                        Ok(()) => match self
-                            .thread_store
-                            .read_thread_by_rollout_path(
-                                path.clone(),
-                                /*include_archived*/ true,
-                                /*include_history*/ false,
-                            )
-                            .await
-                        {
-                            Ok(thread) if thread.thread_id != id => Err(err),
-                            result => result,
-                        },
-                        Err(error) => {
-                            warn!(target: "codex_app_server_handlers::request_processors::thread_processor", %id, %error, "failed to materialize live thread rollout for resume");
-                            Err(err)
-                        }
-                    }
-                } else {
-                    Err(err)
                 }
             }
             other => other,
@@ -375,7 +338,6 @@ impl ThreadRequestProcessor {
                 crate::request_processors::thread_lifecycle::populate_thread_turns_from_history_with_token_usage(
                     &mut thread,
                     items,
-                    /*active_turn*/ None,
                 )
             })
             .flatten();
@@ -502,7 +464,6 @@ impl ThreadRequestProcessor {
                     let snapshot = crate::request_processors::thread_lifecycle::populate_thread_turns_from_history_with_token_usage(
                         &mut thread,
                         history.get_rollout_items(),
-                        /*active_turn*/ None,
                     );
                     (thread, snapshot)
                 })

@@ -4,9 +4,6 @@ mod projection;
 
 use super::Client;
 use super::RequestError;
-use super::analytics::AnalyticsReport;
-use super::analytics::CREDIT_EVENTS_ROUTE;
-use super::analytics::DAILY_USAGE_ROUTE;
 use super::chatgpt_turn_cost::THREAD_ESTIMATE_ROUTE;
 use super::plan_history::PLAN_LIMIT_HISTORY_ROUTE;
 use super::profile::PROFILE_ROUTE;
@@ -28,6 +25,9 @@ use projection::valid_usage_date;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
+
+const DAILY_USAGE_ROUTE: &str = "usage/daily-token-usage-breakdown";
+const CREDIT_EVENTS_ROUTE: &str = "usage/credit-usage-events";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum UsageCaptureMode {
@@ -249,13 +249,15 @@ impl Client {
                 if !valid_usage_date(start_date) || !valid_usage_date(end_date) || start_date > end_date {
                     return Err(anyhow::anyhow!("Expected ordered UTC dates (YYYY-MM-DD).").into());
                 }
-                (
-                    self.account_analytics_url(AnalyticsReport::Usage, start_date, end_date)?,
-                    ObservationKind::DailyTokenUsageBreakdown,
-                )
+                let mut url = self.route_url(DAILY_USAGE_ROUTE)?;
+                url.query_pairs_mut()
+                    .append_pair("start_date", start_date)
+                    .append_pair("end_date", end_date)
+                    .append_pair("group_by", "day");
+                (url, ObservationKind::DailyTokenUsageBreakdown)
             }
             AccountUsageCapture::CreditEvents => (
-                self.account_analytics_url(AnalyticsReport::Credits, "", "")?,
+                self.route_url(CREDIT_EVENTS_ROUTE)?,
                 ObservationKind::CreditUsageEvents,
             ),
             AccountUsageCapture::Profile => (self.route_url(PROFILE_ROUTE)?, ObservationKind::Profile),

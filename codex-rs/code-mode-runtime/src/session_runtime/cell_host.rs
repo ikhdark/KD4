@@ -133,6 +133,10 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
         );
     }
 
+    fn nested_parent_unavailable(&self, call: &str, reason: codex_code_mode_protocol::host::NestedParentGap) {
+        self.inner.delegate.nested_parent_unavailable(&self.cell_id, call, reason);
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "the values guard is explicitly dropped before staging and publication awaits, then reacquired for atomic value/receipt commit; reassignment confuses lexical await analysis"

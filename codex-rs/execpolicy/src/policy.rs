@@ -143,10 +143,6 @@ impl Policy {
         &self.network_rules
     }
 
-    pub fn host_executables(&self) -> &HashMap<String, Arc<[AbsolutePathBuf]>> {
-        &self.host_executables_by_name
-    }
-
     pub fn get_allowed_prefixes(&self) -> Vec<Vec<String>> {
         let mut prefixes = Vec::new();
 
@@ -208,22 +204,9 @@ impl Policy {
         Ok(())
     }
 
-    pub fn set_host_executable_paths(&mut self, name: String, paths: Vec<AbsolutePathBuf>) {
-        Arc::make_mut(&mut self.host_executables_by_name)
-            .insert(executable_lookup_key(&name), paths.into());
-    }
-
-    pub fn merge_overlay(&self, overlay: &Policy) -> Policy {
-        self.merge(overlay, /*overlay_is_managed*/ false)
-    }
-
     /// Managed forbidden basename rules apply independently of user host mappings.
     /// Prompt rules keep the ordinary host-path gate for resolved executable paths.
-    pub fn merge_requirements(&self, requirements: &Policy) -> Policy {
-        self.merge(requirements, /*overlay_is_managed*/ true)
-    }
-
-    fn merge(&self, overlay: &Policy, overlay_is_managed: bool) -> Policy {
+    pub fn merge_requirements(&self, overlay: &Policy) -> Policy {
         let mut combined_rules = self.rules_by_program.clone();
         for (program, rules) in overlay.rules_by_program.iter_all() {
             for rule in rules {
@@ -246,51 +229,20 @@ impl Policy {
 
         let mut managed = self.managed_basename_rules.clone();
         managed.extend(overlay.managed_basename_rules.iter().copied());
-        if overlay_is_managed {
-            managed.extend(
-                overlay
-                    .basename_rules
-                    .iter_all()
-                    .flat_map(|(_, rules)| rules)
-                    .filter(|rule| rule.decision == Decision::Forbidden)
-                    .map(rule_id),
-            );
-        }
+        managed.extend(
+            overlay
+                .basename_rules
+                .iter_all()
+                .flat_map(|(_, rules)| rules)
+                .filter(|rule| rule.decision == Decision::Forbidden)
+                .map(rule_id),
+        );
         Self::from_parts_with_authority(
             combined_rules,
             combined_network_rules,
             host_executables_by_name,
             &managed,
         )
-    }
-
-    /// Projects rules into the proxy's host-wide permissions. Protocol records the
-    /// originating request; the last non-prompt decision applies to the whole host.
-    pub fn compiled_network_domains(&self) -> (Vec<String>, Vec<String>) {
-        let mut allowed = Vec::new();
-        let mut denied = Vec::new();
-        let mut seen = HashSet::new();
-
-        for rule in self.network_rules.iter().rev() {
-            if rule.decision == Decision::Prompt || !seen.insert(&rule.host) {
-                continue;
-            }
-            match rule.decision {
-                Decision::Allow => allowed.push(rule.host.clone()),
-                Decision::Forbidden => denied.push(rule.host.clone()),
-                Decision::Prompt => {}
-            }
-        }
-        allowed.reverse();
-        denied.reverse();
-        (allowed, denied)
-    }
-
-    pub fn check<F>(&self, cmd: &[String], heuristics_fallback: &F) -> Evaluation
-    where
-        F: Fn(&[String]) -> Decision,
-    {
-        self.check_with_options(cmd, heuristics_fallback, &MatchOptions::default())
     }
 
     pub fn check_with_options<F>(
@@ -305,23 +257,6 @@ impl Policy {
         let matched_rules =
             self.matches_for_command_with_options(cmd, Some(heuristics_fallback), options);
         Evaluation::from_matches(matched_rules)
-    }
-
-    /// Checks multiple commands and aggregates the results.
-    ///
-    /// # Panics
-    /// Panics if `commands` is empty.
-    pub fn check_multiple<Commands, F>(
-        &self,
-        commands: Commands,
-        heuristics_fallback: &F,
-    ) -> Evaluation
-    where
-        Commands: IntoIterator,
-        Commands::Item: AsRef<[String]>,
-        F: Fn(&[String]) -> Decision,
-    {
-        self.check_multiple_with_options(commands, heuristics_fallback, &MatchOptions::default())
     }
 
     /// Checks a nonempty command collection with executable resolution options.
@@ -360,14 +295,6 @@ impl Policy {
     ///
     /// If `heuristics_fallback.is_some()`, then the returned vector is
     /// guaranteed to be non-empty.
-    pub fn matches_for_command(
-        &self,
-        cmd: &[String],
-        heuristics_fallback: HeuristicsFallback<'_>,
-    ) -> Vec<RuleMatch> {
-        self.matches_for_command_with_options(cmd, heuristics_fallback, &MatchOptions::default())
-    }
-
     pub fn matches_for_command_with_options(
         &self,
         cmd: &[String],

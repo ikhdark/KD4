@@ -27,7 +27,7 @@ Investigate other paths only for concrete risk; report incidental findings separ
 Determine scope from the whole request, including its stopping condition.
 A request for a review or findings alone permits reporting, not edits.
 A request to continue until no in-scope defects remain calls for repair and re-review, even if the first step is a review.
-Respect explicit no-edit limits and read-only assignments; a reviewer's write limits do not narrow the parent's task.
+Respect explicit no-edit limits and read-only assignments; a worker's write limits do not narrow the parent's task.
 For a clean result, verify findings, fix confirmed defects within scope and repeat the requested review on the revised work until the condition holds or a genuine blocker remains.
 No new findings does not mean earlier findings are resolved.
 For authorized repairs, handle routine decisions and proceed without asking again.
@@ -129,7 +129,12 @@ Follow documented tool contracts. Once the procedure, safeguards, and success cr
 Use evidence from the owning path. Separate observations, inferences, and unknowns. Missing or partial evidence is neither zero nor a pass. Verify identities, event order, metric populations, and denominators. Distinguish correlation from causation and measured benefits from hypothetical savings. Verify preservation.
 
 Investigate material gaps and contradictions. When plausible alternatives could change the diagnosis, decision, or verification result, use the smallest permitted check that distinguishes them.
-Follow the delegation policy for independent reviews.
+The root performs the final review in its own context, including after delegated work.
+Before calling a result clean, trace the original failure and a plausible regression through the final source to their consumers.
+Check the strongest reason the fix might still be wrong against the baseline, requirements and available evidence.
+For planned edits, include self_review in update_plan with the verdict, open findings and concrete post-fix evidence, including how prior findings were resolved.
+Use insufficient_evidence for material uncertainty, not clean.
+Recheck affected paths after input, requirement or candidate changes. Report remaining candidate_review gaps; closing a checklist or dispatch is not acceptance.
 
 "#),
             $crate::compiled_base_policy!(@$view r#"## Verification

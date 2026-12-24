@@ -77,7 +77,7 @@ static AGGREGATES: BootstrapScript =
 static GRAPH: BootstrapScript = BootstrapScript::new(
     concat!(
         "((classifyCommandExit, statuses) => {\n",
-        "const {BatchStatus, ExecutionState, ExecShutdownStatus, SelectionStatus} = statuses;\n",
+        "const {BatchStatus, ExecutionState, ExecShutdownStatus, GroupWaitMode, SelectionStatus} = statuses;\n",
         include_str!("selection.js"), "\n",
         include_str!("globals/command_facts.js"), "\n",
         include_str!("globals/graph/dependency_graph.js"), "\n",
@@ -93,6 +93,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys, snapshotBytes, resolveNativeTool, commandFacts, statuses) => {\n",
         "const {BatchStatus, ExecutionState, PatchChangeKind, PatchOutcome, RetrievalAvailability, StepStatus, ToolDispatchState, ToolEffectsState, ToolExecutionState, ToolFailureCode} = statuses;\n",
         "const {ContinuationStopReason, FeatureStatus, HistoricalAuthenticity: Authenticity} = statuses;\n",
+        "const {CommandReturnMarginMs: returnMarginMs, DependencyCoverage, ExecObservationReason, ValidationReceiptStatus} = statuses;\n",
         include_str!("selection.js"), "\n",
         include_str!("globals/orchestration/discovery.js"), "\n",
         include_str!("globals/orchestration/search/search_pagination.js"), "\n",
@@ -101,6 +102,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         include_str!("globals/orchestration/output/output_recovery.js"), "\n",
         include_str!("globals/orchestration/sources/source_lines.js"), "\n",
         include_str!("globals/orchestration/output/output_selection.js"), "\n",
+        include_str!("globals/orchestration/output/recovery_directory.js"), "\n",
         include_str!("globals/orchestration/sources/structured_reads.js"), "\n",
         include_str!("globals/orchestration/sources/file_reads.js"), "\n",
         include_str!("globals/orchestration/files/range_order.js"), "\n",

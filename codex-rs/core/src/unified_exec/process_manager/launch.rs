@@ -4,6 +4,7 @@ use codex_protocol::config_types::ShellEnvironmentPolicyInherit;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::SandboxErr;
+use codex_protocol::shell_environment::env_name_eq_ignore_case;
 use codex_sandboxing::SandboxCommand;
 use codex_tools::ToolName;
 use codex_utils_path_uri::PathUri;
@@ -73,7 +74,7 @@ fn apply_unified_exec_env(
     for (key, value) in UNIFIED_EXEC_ENV {
         if env
             .keys()
-            .any(|existing_key| existing_key.eq_ignore_ascii_case(key))
+            .any(|existing_key| env_name_eq_ignore_case(existing_key, key))
             || policy.exclude.iter().any(|pattern| pattern.matches(key))
             || (!policy.include_only.is_empty()
                 && !policy
@@ -95,9 +96,12 @@ fn build_unified_exec_environment(
         &context.turn.config.permissions.shell_environment_policy,
         /*thread_id*/ None,
     );
-    context.apply_env_overrides(&mut env);
+    // create_env has already folded the policy and inherited environment.
+    if !context.env_overrides.is_empty() {
+        context.apply_env_overrides(&mut env);
+    }
     if cfg!(windows) {
-        env.retain(|name, _| !name.eq_ignore_ascii_case(CODEX_THREAD_ID_ENV_VAR));
+        env.retain(|name, _| !env_name_eq_ignore_case(name, CODEX_THREAD_ID_ENV_VAR));
     }
     env.insert(
         CODEX_THREAD_ID_ENV_VAR.to_string(),
@@ -234,38 +238,18 @@ impl UnifiedExecProcessManager {
             .ok_or(UnifiedExecError::MissingCommandLine)?;
         // Only the native spawn below can launch the command.
         pending_spawns.mark_launch_attempted();
-        let spawn_result = if tty {
-            codex_utils_pty::pty::spawn_process_with_inherited_fds(
-                program,
-                args,
-                native_cwd.as_path(),
-                &request.env,
-                &request.arg0,
-                codex_utils_pty::TerminalSize::default(),
-                &inherited_fds,
-            )
-            .await
-        } else if pipe_stdin {
-            codex_utils_pty::pipe::spawn_process_with_inherited_fds(
-                program,
-                args,
-                native_cwd.as_path(),
-                &request.env,
-                &request.arg0,
-                &inherited_fds,
-            )
-            .await
-        } else {
-            codex_utils_pty::pipe::spawn_process_no_stdin_with_inherited_fds(
-                program,
-                args,
-                native_cwd.as_path(),
-                &request.env,
-                &request.arg0,
-                &inherited_fds,
-            )
-            .await
-        };
+        let spawn_result = codex_utils_pty::NativeLaunch {
+            program,
+            args,
+            cwd: native_cwd.as_path(),
+            env: &request.env,
+            arg0: &request.arg0,
+            inherited_fds: &inherited_fds,
+            terminal: tty.then(codex_utils_pty::TerminalSize::default),
+            pipe_stdin,
+        }
+        .spawn()
+        .await;
         let spawned = spawn_result.map_err(|error| {
             #[cfg(windows)]
             if let Some(cause) = error
@@ -284,17 +268,10 @@ impl UnifiedExecProcessManager {
                 };
             }
             #[cfg(windows)]
-            if let Some(refusal) = error.downcast_ref::<codex_utils_pty::pipe::PipeSpawnError>() {
+            if let Some(kind) = codex_utils_pty::creation_error_kind(&error) {
                 return UnifiedExecError::CreateProcess {
                     message: error.to_string(),
-                    refusal: Some(refusal.0.kind()),
-                };
-            }
-            #[cfg(windows)]
-            if let Some(refusal) = error.downcast_ref::<codex_utils_pty::pty::ConPtySpawnError>() {
-                return UnifiedExecError::CreateProcess {
-                    message: error.to_string(),
-                    refusal: Some(refusal.0.kind()),
+                    refusal: Some(kind),
                 };
             }
             UnifiedExecError::create_process(error.to_string())
@@ -445,14 +422,16 @@ impl UnifiedExecProcessManager {
             normalization_cwd: request.normalization_cwd.clone(),
 
             approved_powershell_direct_argv,
-            raw_output_artifact: request.raw_output_artifact.clone(),
+            raw_output_artifact: request.raw_output_artifact.clone().with_command_origin(
+                &context.session.thread_id.to_string(), &context.call_id,
+            ),
             hook_command: request.hook_command.clone(),
             process_id: request.process_id,
             cwd,
             turn_environment: request.turn_environment.clone(),
             env,
             explicit_env_overrides: context.explicit_env_overrides(),
-            has_command_env_overrides: !context.env_overrides.is_empty(),
+            command_env_names: context.env_overrides.keys().cloned().collect(),
             tty: request.tty,
             pipe_stdin: request.pipe_stdin,
             sandbox_permissions: request.sandbox_permissions,

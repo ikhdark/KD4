@@ -341,18 +341,6 @@ impl Config {
             .await
     }
 
-    /// Load a default configuration when user config files are invalid.
-    pub async fn load_default_with_cli_overrides(
-        cli_overrides: Vec<(String, TomlValue)>,
-    ) -> std::io::Result<Self> {
-        let codex_home = find_codex_home_async().await?;
-        Self::load_default_with_cli_overrides_for_codex_home(
-            codex_home.to_path_buf(),
-            cli_overrides,
-        )
-        .await
-    }
-
     /// Load a default configuration for a specific Codex home without reading
     /// user, project, or system config layers.
     pub async fn load_default_with_cli_overrides_for_codex_home(

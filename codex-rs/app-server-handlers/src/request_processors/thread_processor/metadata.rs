@@ -176,26 +176,29 @@ impl ThreadRequestProcessor {
                 async move {
                     let _delivery = delivery;
                     let previous_project_id = if project_update.is_some() {
-                        Some(
-                            processor
-                                .thread_store
-                                .read_thread(StoreReadThreadParams {
-                                    thread_id: thread_uuid,
-                                    include_archived: true,
-                                    include_history: false,
-                                })
-                                .await
-                                .map_err(|err| match err {
-                                    ThreadStoreError::ThreadNotFound { .. } => {
-                                        invalid_request(format!("thread not found: {thread_id}"))
-                                    }
-                                    ThreadStoreError::Unsupported { operation } => {
-                                        unsupported_thread_store_operation(operation)
-                                    }
-                                    err => internal_error(format!("failed to read thread metadata: {err}")),
-                                })?
-                                .project_id,
-                        )
+                        let previous = processor
+                            .thread_store
+                            .read_thread(StoreReadThreadParams {
+                                thread_id: thread_uuid,
+                                include_archived: true,
+                                include_history: false,
+                            })
+                            .await;
+                        Some(match previous {
+                            Ok(thread) => thread.project_id,
+                            // A live deferred writer has no project until its first
+                            // metadata commit. Let the live mutation seed its row.
+                            Err(ThreadStoreError::ThreadNotFound { .. })
+                                if processor.thread_manager.get_thread(thread_uuid).await
+                                    .is_ok_and(|thread| thread.is_running()) => None,
+                            Err(ThreadStoreError::ThreadNotFound { .. }) => {
+                                return Err(invalid_request(format!("thread not found: {thread_id}")));
+                            }
+                            Err(ThreadStoreError::Unsupported { operation }) => {
+                                return Err(unsupported_thread_store_operation(operation));
+                            }
+                            Err(err) => return Err(internal_error(format!("failed to read thread metadata: {err}"))),
+                        })
                     } else {
                         None
                     };
@@ -244,6 +247,7 @@ impl ThreadRequestProcessor {
         );
         if let Ok(loaded_thread) = self.thread_manager.get_thread(thread_uuid).await {
             thread.session_id = loaded_thread.session_configured().session_id.to_string();
+            super::apply_live_subagent_model(&mut thread, &loaded_thread.config_snapshot().await);
         }
         thread.status = resolve_thread_status(
             self.thread_watch_manager

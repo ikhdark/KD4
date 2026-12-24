@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::control::agent_matches_prefix;
 use crate::agent::control::{AgentReportIdentity, AgentReportSnapshot, ListedAgent};
 use codex_tools::builtin_specs::CompletedAgentStatus;
 use codex_tools::builtin_specs::create_list_agents_tool;
@@ -52,13 +53,6 @@ impl Handler {
             .path_prefix
             .map(|prefix| prefix.trim_end_matches('/').to_string());
         target::register_session_root(&session, &turn);
-        let (agents, mut task_snapshots) = session
-            .services
-            .agent_control
-            .list_agents_with_task_snapshots(&turn.session_source, args.path_prefix.as_deref())
-            .await
-            .map_err(collab_spawn_error)?;
-        let coordinator = session.services.agent_control.task_coordinator();
         let resolved_prefix = args
             .path_prefix
             .as_deref()
@@ -70,6 +64,13 @@ impl Handler {
                     .map_err(FunctionCallError::RespondToModel)
             })
             .transpose()?;
+        let (agents, mut task_snapshots) = session
+            .services
+            .agent_control
+            .list_agents_with_task_snapshots(resolved_prefix.as_ref())
+            .await
+            .map_err(collab_spawn_error)?;
+        let coordinator = session.services.agent_control.task_coordinator();
         let mut typed_tasks = Vec::new();
         if let (Some(store), Some(root_session_id)) =
             (coordinator.store(), coordinator.root_session_id())
@@ -87,7 +88,7 @@ impl Handler {
             for binding in bindings {
                 if resolved_prefix
                     .as_ref()
-                    .is_some_and(|prefix| !agent_path_matches_prefix(&binding.agent_path, prefix))
+                    .is_some_and(|prefix| !agent_matches_prefix(Some(&binding.agent_path), prefix))
                 {
                     continue;
                 }
@@ -132,7 +133,7 @@ impl Handler {
 
         let report_retrieval = session.child_report_retrieval().await.into_iter().filter(|report| {
                 resolved_prefix.as_ref().is_none_or(|prefix| {
-                    report["agent_path"].as_str().is_some_and(|path| agent_path_matches_prefix(path, prefix))
+                    report["agent_path"].as_str().is_some_and(|path| agent_matches_prefix(Some(path), prefix))
                 })
             }).collect();
         let mut result = ListAgentsResult {
@@ -235,7 +236,7 @@ impl ListedAgentStatus {
 pub(crate) struct ListAgentsResult {
     agents: Vec<ListedAgentView>,
     typed_tasks: Vec<JsonValue>,
-    unresolved_descendants: Vec<(String, String)>,
+    unresolved_descendants: Vec<(codex_protocol::ThreadId, String)>,
     revision: String,
     unchanged: bool,
     task_text_recovery: Option<String>,
@@ -366,12 +367,6 @@ async fn retain_agent_reports(
             sha256: canonical.sha256.clone(),
         }));
     Ok(ReportSnapshot::Agents.recovery(&artifact_id, canonical.exact_bytes, &canonical.sha256))
-}
-
-fn agent_path_matches_prefix(agent_path: &str, prefix: &AgentPath) -> bool {
-    prefix.is_root()
-        || agent_path == prefix.as_str()
-        || agent_path.starts_with(&format!("{}/", prefix.as_str()))
 }
 
 impl ToolOutput for ListAgentsResult {

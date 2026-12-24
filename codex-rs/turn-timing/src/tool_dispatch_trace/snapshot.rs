@@ -196,7 +196,7 @@ impl ToolDispatchTiming {
                 post_handler: post_handler.and_then(duration_ns),
                 total_duration: total_duration.and_then(duration_ns),
             },
-            retry_count: self.retry_count.load(Ordering::Acquire),
+            retry_count: Self::RETRY_COUNT,
             reentry_count: self.reentry_count.load(Ordering::Acquire),
             outcome,
             first_poll_at_ms: self.first_poll_at_ms.get().copied(),

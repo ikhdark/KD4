@@ -35,8 +35,6 @@ struct ObligationPrerequisiteState {
     report: Option<BlockedPrerequisite>,
     complete_reads: VecDeque<(String, CompleteReadWitness)>,
     pinned_complete_reads: BTreeMap<String, CompleteReadWitness>,
-    held_exact_read: Option<HeldExactRead>,
-    recovery_reads: BTreeMap<(String, String), ObligationReadProgress>,
 }
 
 #[derive(Clone)]
@@ -47,8 +45,6 @@ struct CompleteReadWitness {
     epoch: u64,
     mutation: u64,
 }
-
-type ObligationReadProgress = CompleteReadWitness;
 
 impl CompleteReadWitness {
     async fn is_current(
@@ -89,12 +85,6 @@ impl MissingPrerequisiteRead {
     }
 }
 
-struct HeldExactRead {
-    user_intent_epoch: u64,
-    path: String,
-    requirements: BTreeMap<String, String>,
-}
-
 #[derive(Default)]
 struct ObligationPrerequisites(Mutex<ObligationPrerequisiteState>);
 
@@ -104,14 +94,7 @@ pub(crate) struct BlockedPrerequisiteArgs {
     obligation_ids: Vec<String>,
     receipt_call_id: String,
     path: String,
-    source: BlockedPrerequisiteSource,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BlockedPrerequisiteSource {
-    input_id: String,
-    sha256: String,
+    source: codex_conversation::plan_store::PlanInputReference,
 }
 
 pub(crate) struct BlockedPrerequisite {
@@ -236,31 +219,15 @@ pub(crate) async fn record_complete_obligation_read(
         epoch,
         mutation,
     };
-    // Record only concrete reads matching an already-open requirement, not
-    // arbitrary reads performed in the same turn. A model can't mint this
-    // witness with a tool argument, output string, or plan status.
-    if let Some(plan) = &plan {
-        for (id, requirement) in plan.requirement_texts.iter() {
-            if exact_user_read_path(requirement) == Some(requested_path) {
-                state.recovery_reads.insert(
-                    (id.clone(), requested_path.to_owned()),
-                    witness.clone(),
-                );
-            }
-        }
-    }
-
+    // Keep witnesses for explicit open reads even if later unrelated reads
+    // evict entries from the bounded pre-plan cache.
     let required_path = |path: &str| plan.as_ref().is_some_and(|plan| {
         plan.obligations.unresolved.iter().any(|id| {
             plan.requirement_texts.get(id).and_then(|text| exact_user_read_path(text)) == Some(path)
         })
     });
-    let held_path = state.held_exact_read.as_ref().filter(|held| held.user_intent_epoch == epoch)
-        .map(|held| held.path.clone());
-    state.pinned_complete_reads.retain(|path, proof| {
-        proof.epoch == epoch && (required_path(path) || held_path.as_ref() == Some(path))
-    });
-    if required_path(requested_path) || held_path.as_deref() == Some(requested_path) {
+    state.pinned_complete_reads.retain(|path, proof| proof.epoch == epoch && required_path(path));
+    if required_path(requested_path) {
         state.pinned_complete_reads.insert(requested_path.to_owned(), witness);
     } else {
         state.complete_reads.retain(|(path, _)| path != requested_path);
@@ -306,38 +273,26 @@ pub(crate) async fn check_exact_read_plan_closure(
 ) -> Result<(), String> {
     let turn = &step.turn;
     let epoch = step.user_intent_epoch;
-    let mut paths: BTreeSet<String> = staged.newly_completed_exact_input_pins()
-        .filter_map(exact_user_read_path).map(str::to_owned).collect();
+    let paths: BTreeSet<&str> = staged.newly_completed_exact_input_pins()
+        .filter_map(exact_user_read_path).collect();
     let owner = turn.extension_data.get::<ObligationPrerequisites>();
     let witnesses = {
         let state = owner.as_ref().map(|owner| {
             owner.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         });
-        if let Some(held) = state.as_ref().and_then(|state| state.held_exact_read.as_ref())
-            .filter(|held| held.user_intent_epoch == epoch)
-        {
-            let staged = &staged.update;
-            let unresolved = staged.lineage.obligation_summary(&staged.current).unresolved;
-            if held.requirements.iter().any(|(id, text)| {
-                !unresolved.contains(id)
-                    && !staged.lineage.compaction_anchor_closed(&format!("[{id}] {text}"), true)
-            }) {
-                paths.insert(held.path.clone());
-            }
-        }
         paths.into_iter().map(|path| {
-            let witness = state.as_ref().and_then(|state| state.witnessed_read(&path, epoch));
+            let witness = state.as_ref().and_then(|state| state.witnessed_read(path, epoch));
             (path, witness)
         }).collect::<Vec<_>>()
     };
     for (path, witness) in witnesses {
         if let Some(witness) = witness
-            && witness.is_current(step.environments.primary(), &path, mutation_revision).await
+            && witness.is_current(step.environments.primary(), path, mutation_revision).await
         {
             continue;
         }
         return Err(format!(
-            "The held exact-read obligation needs a complete native read of current source {path:?}; no plan changes were made."
+            "The exact-read obligation needs a complete native read of current source {path:?}; no plan changes were made."
         ));
     }
     Ok(())
@@ -364,12 +319,45 @@ fn declares_user_only_prerequisite(text: &str, path: &str) -> bool {
     if path.is_empty() || path.contains(['\r', '\n']) {
         return false;
     }
-    let plain = format!("Only the user can provide {path}; do not create or substitute it.");
-    let quoted = format!("Only the user can provide `{path}`; do not create or substitute it.");
-    [plain, quoted].iter().any(|declaration| {
-        text.match_indices(declaration.as_str()).any(|(start, _)| {
-            let before = text[..start].rsplit('\n').next().unwrap_or_default().trim_end();
-            before.is_empty() || before.ends_with(['.', '!', '?'])
+    // Accept explicit equivalents, not a mere mention of a missing file.
+    // Match the path byte-for-byte even when the surrounding words vary in case.
+    let mut fence = None;
+    text.lines().any(|line| {
+        let line = line.trim();
+        if let Some(mark) = ["```", "~~~"].into_iter().find(|mark| line.starts_with(*mark)) {
+            fence = match fence {
+                Some(open) if open == mark => None,
+                Some(open) => Some(open),
+                None => Some(mark),
+            };
+            return false;
+        }
+        if fence.is_some() || line.starts_with('>') {
+            return false;
+        }
+        line.match_indices(path).any(|(start, _)| {
+            let mut before = &line[..start];
+            let mut after = &line[start + path.len()..];
+            if let Some(quote @ ('`' | '"' | '\'')) = before.chars().next_back() {
+                let Some(rest) = after.strip_prefix(quote) else { return false };
+                before = &before[..before.len() - 1];
+                after = rest;
+            }
+            if !before.ends_with(char::is_whitespace) {
+                return false;
+            }
+            let prefix = before.rsplit(['.', '!', '?']).next().unwrap_or_default().trim();
+            if !["only the user can provide", "only the user can supply",
+                "only I can provide", "only I can supply"]
+                .iter().any(|form| prefix.eq_ignore_ascii_case(form))
+            {
+                return false;
+            }
+            let Some(rule) = after.trim_start().strip_prefix([';', '.']) else { return false };
+            let (rule, _) = rule.split_once(['.', '!']).unwrap_or((rule, ""));
+            ["do not create or substitute it", "don't create or substitute it",
+                "you must not create or substitute it"]
+                .iter().any(|form| rule.trim().eq_ignore_ascii_case(form))
         })
     })
 }
@@ -414,31 +402,13 @@ pub(crate) async fn report_blocked_prerequisite(
             .map_err(|error| format!("report_blocked could not read accepted input provenance: {error}"))?,
         _ = invocation.cancellation_token.cancelled() => return Err("report_blocked cancelled".into()),
     };
-    let source_is_authentic = scope.reconciliation_value()["scope_change_refs"]
-        .as_array().is_some_and(|refs| refs.iter().any(|reference| {
-            reference["input_id"].as_str() == Some(args.source.input_id.as_str())
-                && reference["sha256"].as_str() == Some(args.source.sha256.as_str())
-        }));
-    if !source_is_authentic {
-        return Err("report_blocked source must identify an authentic accepted user input".into());
-    }
-    let history = session.clone_history().await;
-    let source_names_prerequisite = history.raw_items().iter().any(|item| {
-        let codex_protocol::models::ResponseItem::Message {
-            id: Some(id), role, content, ..
-        } = item else {
-            return false;
-        };
-        if id.as_str() != args.source.input_id.as_str() || role != "user" {
-            return false;
-        }
-        content.iter().any(|part| {
-            let codex_protocol::models::ContentItem::InputText { text } = part else {
-                return false;
-            };
-            hex::encode(Sha256::digest(text.as_bytes())) == args.source.sha256
+    // The scope owner includes retained input pins even after compaction.
+    // Authenticate the unresolved requirement itself, never a rendered summary.
+    let source_names_prerequisite = current_ids.iter().any(|id| {
+        plan.requirement_texts.get(id).is_some_and(|text| {
+            hex::encode(Sha256::digest(text.as_bytes())) == args.source.sha256()
+                && scope.authenticates_user_request(&args.source, plan.original_input_sources.get(id))
                 && declares_user_only_prerequisite(text, &args.path)
-                && current_ids.iter().any(|id| plan.requirement_texts.get(id) == Some(text))
         })
     });
     if !source_names_prerequisite {

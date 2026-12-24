@@ -116,6 +116,7 @@ pub(crate) trait CellHost: Send + Sync + 'static {
         suspended_at: Instant,
         resumed_at: Instant,
     );
+    fn nested_parent_unavailable(&self, call: &str, reason: codex_code_mode_protocol::host::NestedParentGap);
 
     fn commit_completion(
         &self,

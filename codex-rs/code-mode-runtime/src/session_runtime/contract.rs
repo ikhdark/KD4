@@ -6,8 +6,10 @@ use std::future::Future;
 use std::time::Duration;
 use std::time::Instant;
 
+pub(crate) use codex_code_mode_protocol::CodeModeToolKind as ToolKind;
 use codex_code_mode_protocol::NestedCancellation;
 use codex_code_mode_protocol::OutputAttribution;
+pub(crate) use codex_protocol::ToolName;
 use serde_json::Value as JsonValue;
 use tokio_util::sync::CancellationToken;
 
@@ -128,20 +130,6 @@ pub(crate) struct CreateCellRequest {
     pub(crate) default_tool_timeout_ms: u64,
 }
 
-/// A tool name with an optional namespace.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ToolName {
-    pub(crate) name: String,
-    pub(crate) namespace: Option<String>,
-}
-
-/// The JavaScript calling convention for a tool.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ToolKind {
-    Function,
-    Freeform,
-}
-
 /// A nested tool request emitted by a running cell.
 pub(crate) struct NestedToolCall {
     pub(crate) cell_id: CellId,
@@ -182,6 +170,7 @@ pub(crate) trait SessionRuntimeDelegate: Send + Sync + 'static {
         suspended_at: Instant,
         resumed_at: Instant,
     );
+    fn nested_parent_unavailable(&self, cell_id: &CellId, call: &str, reason: codex_code_mode_protocol::host::NestedParentGap);
 
     fn cell_closed(&self, cell_id: &CellId);
 }

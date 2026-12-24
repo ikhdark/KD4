@@ -16,7 +16,7 @@ use crate::FunctionCallError;
 use crate::agent::task_capabilities::TypedToolClass;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
-use crate::tools::handlers::parse_arguments;
+use crate::tools::handlers::ParsedFunctionArguments;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::NativeOperationRoute;
 use crate::tools::registry::RegisteredTool;
@@ -448,12 +448,16 @@ impl CoreToolRuntime for NativeToolGroup {
         &self,
         payload: &ToolPayload,
     ) -> Result<Option<NativeOperationRoute>, FunctionCallError> {
-        let ToolPayload::Function { arguments } = payload else {
+        let parsed = ParsedFunctionArguments::from_payload(payload).ok_or_else(|| {
+            super::argument_refusal("native tool groups require JSON function arguments".into(), "group_arguments")
+        })?;
+        let input = parsed.checked_value().map_err(|failure| FunctionCallError::structured(failure.clone()))?;
+        if !input.is_object() {
             return Err(super::argument_refusal(
-                "native tool groups require JSON function arguments".into(), "group_arguments",
+                "native tool groups require an object with operation and arguments".into(), "group_arguments",
             ));
-        };
-        let args: Arguments = parse_arguments(arguments)
+        }
+        let args: Arguments = super::deserialize_argument_value(input)
             .map_err(super::before_launch(|message| super::argument_refusal(message, "group_arguments")))?;
         let (name, runtime) = self.operations.get(&args.operation).ok_or_else(|| {
             super::argument_refusal(format!(

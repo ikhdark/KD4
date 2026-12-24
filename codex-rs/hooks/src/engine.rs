@@ -15,6 +15,7 @@ pub use scoped_runs::observe_command_effects;
 
 use crate::events::common::ContextInjectingHookOutcome;
 use crate::events::common::StatelessHookOutcome;
+use crate::events::compact::CompactRequest;
 use crate::events::compact::PostCompactRequest;
 use crate::events::compact::PreCompactRequest;
 use crate::events::interrupt::InterruptOutcome;
@@ -345,17 +346,17 @@ impl ClaudeHooksEngine {
 
     pub(crate) fn preview_pre_compact(&self, request: &PreCompactRequest) -> Vec<HookRunSummary> {
         let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        crate::events::compact::preview_pre(&self.handlers, request, &gate)
+        CompactRequest::Pre(request).preview(&self.handlers, &gate)
     }
 
     pub(crate) async fn run_pre_compact(&self, request: PreCompactRequest) -> StatelessHookOutcome {
         let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        crate::events::compact::run_pre(&self.handlers, &self.shell, request, &gate).await
+        CompactRequest::Pre(&request).run(&self.handlers, &self.shell, &gate).await
     }
 
     pub(crate) fn preview_post_compact(&self, request: &PostCompactRequest) -> Vec<HookRunSummary> {
         let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        crate::events::compact::preview_post(&self.handlers, request, &gate)
+        CompactRequest::Post(request).preview(&self.handlers, &gate)
     }
 
     pub(crate) async fn run_post_compact(
@@ -363,7 +364,7 @@ impl ClaudeHooksEngine {
         request: PostCompactRequest,
     ) -> StatelessHookOutcome {
         let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        crate::events::compact::run_post(&self.handlers, &self.shell, request, &gate).await
+        CompactRequest::Post(&request).run(&self.handlers, &self.shell, &gate).await
     }
 
     pub(crate) fn preview_user_prompt_submit(

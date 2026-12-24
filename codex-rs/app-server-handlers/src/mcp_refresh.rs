@@ -1,7 +1,7 @@
 use crate::config_manager::ConfigManager;
 use codex_core::CodexThread;
 use codex_core::ThreadManager;
-use codex_protocol::protocol::McpServerRefreshConfig;
+use codex_core::config::Config;
 use futures::StreamExt;
 use std::io;
 use std::sync::Arc;
@@ -46,6 +46,11 @@ pub(crate) async fn queue_strict_refresh(
     let started = std::time::Instant::now();
     if refresh_trace_enabled() { tracing::info!(target: "codex_plugin_refresh", phase = "requested", refresh_id, config_generation = config_manager.policy_generation(), kind = "strict"); }
     let _refresh_guard = config_manager.lock_runtime_refresh().await;
+    // Explicit reload admits external edits. Fence both ready entries and reads
+    // that started before the request, unlike a plugin-only cache discard.
+    config_manager.invalidate_load_cache();
+    thread_manager.plugins_manager().clear_cache();
+    let generation = config_manager.policy_generation();
     if refresh_trace_enabled() { tracing::info!(target: "codex_plugin_refresh", phase = "planning", refresh_id, config_generation = config_manager.policy_generation(), wait_us = started.elapsed().as_micros() as u64); }
     config_manager
         .load_latest_config(/*fallback_cwd*/ None)
@@ -103,9 +108,10 @@ pub(crate) async fn queue_strict_refresh(
             next_index += 1;
         }
     }
+    config_manager.validate_policy_generation(generation)?;
     let request_id = uuid::Uuid::new_v4().to_string();
     for (_, _, config) in &mut refreshes {
-        config.refresh_id = Some(request_id.clone());
+        config.0 = Some(request_id.clone());
     }
     thread_manager
         .queue_mcp_server_refreshes_atomically(refreshes)
@@ -184,7 +190,7 @@ async fn build_refresh_config(
     thread: &CodexThread,
     config_manager: &ConfigManager,
     refresh_runtime_config: bool,
-) -> io::Result<McpServerRefreshConfig> {
+) -> io::Result<(Option<String>, Config)> {
     let thread_config = thread.config_for_project_discovery().await;
     let config = config_manager
         .load_latest_config_for_thread(thread_config.as_ref())
@@ -197,15 +203,10 @@ async fn build_refresh_config(
         // set or compiled hooks. Reuse the accepted user-layer/hooks owner,
         // preserving thread overrides and scoped hook run history.
         thread
-            .refresh_runtime_config_features_after_discovery_invalidation(config.clone(), &[])
-            .await;
+            .try_refresh_runtime_config_features_after_discovery_invalidation(config.clone(), &[])
+            .await?;
     }
-    let mcp_config = thread.runtime_mcp_config(&config).await;
-    let mcp_servers = codex_mcp::configured_mcp_servers(&mcp_config);
-    if refresh_trace_enabled() { tracing::info!(target: "codex_plugin_refresh", phase = "materialized", config_generation = captured_generation, current_generation = config_manager.policy_generation(), server_count = mcp_servers.len(), elapsed_us = started.elapsed().as_micros() as u64); }
-    Ok(McpServerRefreshConfig {
-        refresh_id: None,
-        mcp_servers: serde_json::to_value(mcp_servers).map_err(io::Error::other)?,
-    })
+    if refresh_trace_enabled() { tracing::info!(target: "codex_plugin_refresh", phase = "materialized", config_generation = captured_generation, current_generation = config_manager.policy_generation(), configured_server_count = config.mcp_servers.get().len(), elapsed_us = started.elapsed().as_micros() as u64); }
+    Ok((None, config))
 }
 

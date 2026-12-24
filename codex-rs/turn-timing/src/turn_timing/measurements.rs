@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 mod annotations;
 mod budgets;
+mod closures;
 pub use budgets::BudgetDecision;
 mod runtime;
 mod snapshot;
@@ -103,8 +104,7 @@ pub(super) struct Capture {
     dependency_annotations: BTreeMap<String, Value>,
     nested_dependencies: BTreeMap<String, Value>,
     nested_cell_parents: BTreeMap<String, ToolExecutionId>,
-    nested_parent_joins: BTreeMap<String, Value>,
-    actual_nested_parent_joins: u64,
+    nested_parent_joins: closures::Closures,
     steering_notices: BTreeMap<&'static str, u32>,
     /// Per advice kind: next tool continuations that did, and did not, change
     /// in the way the notice asked for.
@@ -133,10 +133,9 @@ pub(super) struct Capture {
     output_exposure_edges: usize,
     dropped_output_exposures: u64,
     final_candidates: BTreeMap<String, Value>,
-    pub(super) request_owner_ends: BTreeMap<String, Value>,
-    pub(super) request_owner_end_count: u64,
-    tool_owner_ends: BTreeMap<String, Value>,
-    tool_owner_end_count: u64,
+    request_owner_ends: closures::Closures,
+    unbound_request_owners: u64,
+    tool_owner_ends: closures::Closures,
 }
 
 fn text(value: Option<&Value>) -> bool {
@@ -365,10 +364,7 @@ impl Capture {
     pub(super) fn tool_owner_end(&mut self, execution: &str, accepted_ms: Option<u64>,
                                  owner_end_ms: Option<u64>, outcome: Option<&str>, delivered: bool) {
         self.enabled = true;
-        self.tool_owner_end_count = self.tool_owner_end_count.saturating_add(1);
-        // A repeated identity stays ambiguous: the count no longer matches the rows.
-        if self.tool_owner_ends.len() >= LIMIT || self.tool_owner_ends.contains_key(execution) { return; }
-        self.tool_owner_ends.insert(execution.to_owned(), json!({
+        self.tool_owner_ends.record(execution.to_owned(), json!({
             "executionId":execution, "acceptedMs":accepted_ms, "ownerEndMs":owner_end_ms,
             "outcome":outcome, "deliveredAtOwnerExit":delivered,
             "basis":"tool_dispatch_owner_exit"}));
@@ -405,10 +401,15 @@ impl TurnTimingState {
         let end_ms = state
             .event_offset_ns(sample.time.monotonic_ns)
             .map(u128_to_u64_ms);
-        state.measurements.request_owner_end_count = state.measurements.request_owner_end_count.saturating_add(1);
+        // A scope can return before transport dispatch. Neither that exit
+        // nor a scope spanning multiple requests identifies a local endpoint.
+        state.measurements.enabled = true;
         let closure = state.model_requests.last()
             .filter(|request| Some(request.generation_index) == generation
-                && request.logical_request_sequence.checked_sub(1) == Some(prior_request_sequence))
+                && request.logical_request_sequence.checked_sub(1) == Some(prior_request_sequence)
+                && request.logical_request_sequence == state.measurements.actual_logical_requests
+                && request.dispatch_ns.is_some() && request.dispatched_attempt_count != 0
+                && request.sampling_request_id.as_deref().is_some_and(|id| !id.is_empty()))
             .and_then(|request| Some((request.sampling_request_id.clone()?, json!({
                 "samplingRequestId":request.sampling_request_id,
                 "physicalAttemptIds":request.physical_attempt_ids,
@@ -416,12 +417,12 @@ impl TurnTimingState {
                 "providerCompleted":request.completed_ns.is_some(),
                 "basis":"sampling_future_scope_exit"}))));
         if let Some((id, closure)) = closure {
-            if state.measurements.request_owner_ends.len() < LIMIT {
-                state.measurements.request_owner_ends.insert(id.clone(), closure.clone());
-            }
+            state.measurements.request_owner_ends.record(id.clone(), closure.clone());
             drop(state);
             self.observe_runtime("model_owner_finished", &id, closure);
         } else {
+            let unbound = &mut state.measurements.unbound_request_owners;
+            *unbound = unbound.saturating_add(1);
             drop(state);
             self.observe_runtime("model_owner_unidentified", "", json!({"generation":generation}));
         }
@@ -473,9 +474,7 @@ impl TurnTimingState {
             .and_then(|at| at.checked_sub(state.started_sample?.time.monotonic_ns));
         let end_ms = state.started_sample.and_then(|start| self.clock.sample().time.monotonic_ns
             .checked_sub(start.time.monotonic_ns)).map(u128_to_u64_ms);
-        let preceding = start_ns.and_then(|at| state.model_requests.iter().rev()
-            .find(|request| request.dispatch_ns.is_some_and(|dispatch| dispatch <= at)))
-            .and_then(|request| request.sampling_request_id.clone());
+        let preceding = start_ns.and_then(|at| state.preceding_request_id(at)).map(str::to_owned);
         let capture = &mut state.measurements;
         capture.enabled = true;
         capture.actual_context_retirements = capture.actual_context_retirements.saturating_add(1);
@@ -519,22 +518,6 @@ impl TurnTimingState {
                     "basis": LOGICAL_CONTEXT_BASIS
                 }),
             );
-        }
-    }
-
-    pub fn record_model_context_sha256(&self, hash: String) {
-        let mut state = self.state();
-        let generation = state.current_generation_index;
-        let request = state.model_requests.last_mut()
-            .filter(|request| Some(request.generation_index) == generation);
-        let identity = if let Some(request) = request {
-            request.logical_context_sha256 = Some(hash.clone());
-            request.sampling_request_id.clone()
-        } else { None };
-        drop(state);
-        if self.runtime_async_observations_enabled() {
-            self.observe_runtime_queued("model_logical_identity", identity.as_deref().unwrap_or_default(),
-                json!({"sampling_request_id":identity, "logical_context_sha256":hash, "basis":LOGICAL_CONTEXT_BASIS}));
         }
     }
 

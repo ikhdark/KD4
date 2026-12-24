@@ -1,25 +1,9 @@
 use crate::AppInfo;
 
-pub fn connector_display_label(connector: &AppInfo) -> String {
-    connector.name.clone()
-}
-
-pub fn connector_mention_slug(connector: &AppInfo) -> String {
-    connector_mention_slug_from_name(&connector_display_label(connector))
-}
-
-pub fn connector_mention_slug_from_name(name: &str) -> String {
-    connector_name_slug(name)
-}
-
-pub fn connector_install_url(name: &str, connector_id: &str) -> String {
+pub(crate) fn connector_install_url(name: &str, connector_id: &str) -> String {
     let slug = connector_name_slug(name);
     let connector_id = urlencoding::encode(connector_id);
     format!("https://chatgpt.com/apps/{slug}/{connector_id}")
-}
-
-pub fn sanitize_name(name: &str) -> String {
-    connector_name_slug(name).replace("-", "_")
 }
 
 fn connector_name_slug(name: &str) -> String {

@@ -13,8 +13,13 @@ export const repositoryStatusPrompt = [
 export function codexPathOverride(): string | undefined {
   const override = process.env.CODEX_EXECUTABLE;
   if (override !== undefined) return override || undefined;
-  const local = fileURLToPath(new URL("../../../codex-rs/target/debug/codex.exe", import.meta.url));
-  return statSync(local, { throwIfNoEntry: false })?.isFile() ? local : undefined;
+  const debug = new URL("../../../codex-rs/target/debug/", import.meta.url);
+  const local = fileURLToPath(new URL("codex.exe", debug));
+  if (!statSync(local, { throwIfNoEntry: false })?.isFile()) return undefined;
+  const host = new URL("codex-code-mode-host.exe", debug);
+  return process.env.CODEX_CODE_MODE_HOST_PATH || statSync(host, { throwIfNoEntry: false })?.isFile()
+    ? local
+    : undefined;
 }
 
 export function structuredResult(turn: RunResult): unknown {

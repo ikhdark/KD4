@@ -125,6 +125,10 @@ pub(crate) struct PatchManifest {
 }
 
 impl PatchManifest {
+    pub(crate) fn cleanup(&self) -> impl Iterator<Item = &PatchCleanupRequired> {
+        self.entries.iter().flat_map(|entry| &entry.receipt.cleanup_required)
+    }
+
     pub fn new(hunks: &[Hunk], cwd: &PathUri) -> Self {
         let mut entries = Vec::new();
         let mut hunk_offsets = vec![0];
@@ -505,6 +509,7 @@ impl PatchManifest {
         }
         match outcome {
             FileMutationOutcome::Committed
+            | FileMutationOutcome::CommittedObject { .. }
             | FileMutationOutcome::CommittedCleanupRequired { .. }
             | FileMutationOutcome::CommittedRetained { .. }
             | FileMutationOutcome::Unchanged => {

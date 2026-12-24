@@ -1,4 +1,5 @@
 //! Decode text without confusing the file identity with the selector snapshot.
+use codex_file_system::TextEncoding;
 use codex_tools::FunctionCallError;
 use sha2::Digest;
 
@@ -30,8 +31,8 @@ pub async fn decode_for_selection(
     bytes: Vec<u8>,
     max_bytes: usize,
 ) -> Result<DecodedFile, FunctionCallError> {
-    let source_encoding = bom_encoding(&bytes);
-    if !matches!(source_encoding, Some("utf-16le" | "utf-16be")) {
+    let (source_encoding, _) = TextEncoding::detect_bom(&bytes);
+    if !matches!(source_encoding, TextEncoding::Utf16Le | TextEncoding::Utf16Be) {
         return Ok(decode_source(bytes, source_encoding, max_bytes));
     }
     // Decode, hash and classify UTF-16 on its existing blocking worker.
@@ -45,21 +46,21 @@ pub async fn decode_for_selection(
 
 fn decode_source(
     bytes: Vec<u8>,
-    source_encoding: Option<&'static str>,
+    source_encoding: TextEncoding,
     max_bytes: usize,
 ) -> DecodedFile {
     // Recognized encodings precede byte heuristics: UTF-16 zero bytes are
     // code units, not binary evidence.
-    if matches!(source_encoding, Some("utf-32le" | "utf-32be")) {
-        return DecodedFile::Unsupported(Classification::unsupported(
-            decoding_error("read_file does not decode UTF-32", &bytes).to_string(),
-            source_encoding,
-        ), None);
-    }
-    let little_endian = match source_encoding {
-        Some("utf-16le") => true,
-        Some("utf-16be") => false,
-        _ => {
+    match source_encoding {
+        TextEncoding::Utf32Le | TextEncoding::Utf32Be => {
+            return DecodedFile::Unsupported(Classification::unsupported(
+                decoding_error("read_file does not decode UTF-32", &bytes).to_string(),
+                Some(source_encoding.name()),
+            ), None);
+        }
+        TextEncoding::Utf16Le | TextEncoding::Utf16Be => {}
+        TextEncoding::Utf8 => {
+            // Keep any UTF-8 BOM in the original byte coordinate space.
             return match String::from_utf8(bytes) {
                 Ok(text) => decoded_text(text, None, None),
                 Err(error) => {
@@ -81,17 +82,17 @@ fn decode_source(
             };
         }
     };
-    match decode_utf16(&bytes, little_endian, max_bytes) {
+    match decode_utf16(&bytes, source_encoding, max_bytes) {
         Ok((text, source)) => decoded_text(text, Some(source), Some(bytes)),
         Err(error) => DecodedFile::Unsupported(Classification::unsupported(
             error.to_string(),
-            source_encoding,
+            Some(source_encoding.name()),
         ), None),
     }
 }
 fn decode_utf16(
     bytes: &[u8],
-    little_endian: bool,
+    encoding: TextEncoding,
     max_bytes: usize,
 ) -> Result<(String, DecodedSource), FunctionCallError> {
     let error = |message: &str| FunctionCallError::RespondToModel(message.into());
@@ -104,7 +105,7 @@ fn decode_utf16(
         ));
     }
     let units = units.iter().map(|&pair| {
-        if little_endian {
+        if matches!(encoding, TextEncoding::Utf16Le) {
             u16::from_le_bytes(pair)
         } else {
             u16::from_be_bytes(pair)
@@ -124,11 +125,7 @@ fn decode_utf16(
     Ok((
         text,
         DecodedSource {
-            encoding: if little_endian {
-                "utf-16le"
-            } else {
-                "utf-16be"
-            },
+            encoding: encoding.name(),
             sha256: hex::encode(sha2::Sha256::digest(bytes)),
             bytes: bytes.len(),
         },
@@ -168,7 +165,7 @@ pub struct Classification {
 
 impl Classification {
     pub fn is_likely_binary_utf8(&self) -> bool {
-        self.kind == ClassificationKind::LikelyBinary && self.encoding == Some("utf-8")
+        self.kind == ClassificationKind::LikelyBinary && self.encoding == Some(TextEncoding::Utf8.name())
     }
 
     pub fn unsupported(reason: String, encoding: Option<&'static str>) -> Self {
@@ -190,24 +187,13 @@ pub enum DecodedFile {
     Unsupported(Classification, Option<Vec<u8>>),
 }
 
-fn bom_encoding(bytes: &[u8]) -> Option<&'static str> {
-    [
-        (&[0xff, 0xfe, 0x00, 0x00][..], "utf-32le"),
-        (&[0x00, 0x00, 0xfe, 0xff][..], "utf-32be"),
-        (&[0xff, 0xfe][..], "utf-16le"),
-        (&[0xfe, 0xff][..], "utf-16be"),
-    ]
-    .into_iter()
-    .find_map(|(bom, encoding)| bytes.starts_with(bom).then_some(encoding))
-}
-
 fn decoded_text(
     text: String,
     source: Option<DecodedSource>,
     original_bytes: Option<Vec<u8>>,
 ) -> DecodedFile {
     if let Some(mut classification) = text_classification(&text) {
-        classification.encoding = Some(source.as_ref().map_or("utf-8", |source| source.encoding));
+        classification.encoding = Some(source.as_ref().map_or(TextEncoding::Utf8.name(), |source| source.encoding));
         let original_bytes = original_bytes.unwrap_or_else(|| text.into_bytes());
         let snapshot = (source.is_none() || original_bytes.len() <= SMALL_BINARY_SNAPSHOT_BYTES)
             .then_some(original_bytes);
@@ -262,11 +248,14 @@ pub enum DisplayPage<'a> {
 /// ranges never decode recognized encodings. A budget-generated cutoff may
 /// leave a split character to the next page rather than encoding the prefix.
 pub fn display_page(bytes: &[u8], at_file_start: bool, budget_cutoff: bool) -> DisplayPage<'_> {
-    if at_file_start && let Some(encoding) = bom_encoding(bytes) {
-        return DisplayPage::Unsupported(Classification::unsupported(
-            "recognized encoded text in an original-byte range; no implicit decoding".into(),
-            Some(encoding),
-        ));
+    if at_file_start {
+        let (encoding, _) = TextEncoding::detect_bom(bytes);
+        if !matches!(encoding, TextEncoding::Utf8) {
+            return DisplayPage::Unsupported(Classification::unsupported(
+                "recognized encoded text in an original-byte range; no implicit decoding".into(),
+                Some(encoding.name()),
+            ));
+        }
     }
 
     let text = match std::str::from_utf8(bytes) {
@@ -299,7 +288,7 @@ pub fn annotate(output: &mut serde_json::Value, source: Option<&DecodedSource>) 
         return;
     };
     output["source_encoding"] = serde_json::json!(source.encoding);
-    output["selector_encoding"] = serde_json::json!("utf-8");
+    output["selector_encoding"] = serde_json::json!(TextEncoding::Utf8.name());
     output["selector_coordinate_space"] = serde_json::json!(SelectorCoordinateSpace::DecodedUtf8);
     output["source_sha256"] = serde_json::json!(source.sha256);
     output["source_bytes"] = serde_json::json!(source.bytes);

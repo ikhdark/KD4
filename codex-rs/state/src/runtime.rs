@@ -51,7 +51,6 @@ pub use input_receipts::InputReceipt;
 mod threads;
 
 pub use recovery::RuntimeDbBackup;
-pub use recovery::backup_runtime_db_for_fresh_start;
 pub use recovery::is_sqlite_corruption_error;
 pub use recovery::runtime_db_path_for_corruption_error;
 pub use recovery::sqlite_error_detail_is_corruption;
@@ -110,8 +109,7 @@ pub struct StateRuntime {
     codex_home: PathBuf,
     pool: Arc<sqlx::SqlitePool>,
     input_receipts_pool: Arc<tokio::sync::OnceCell<Option<sqlx::SqlitePool>>>,
-    logs_pool: Arc<std::sync::OnceLock<SqlitePool>>,
-    logs_initialization: Arc<tokio::sync::Mutex<()>>,
+    logs_pool: SqlitePool,
     deleted_thread_log_cleanup: Arc<deleted_thread_logs::DeletedThreadLogCleanup>,
     closing: Arc<AtomicBool>,
     db_telemetry: Option<DbTelemetryHandle>,
@@ -127,41 +125,10 @@ impl StateRuntime {
     /// keeping logs in a dedicated file to reduce lock contention with the
     /// rest of the state store.
     pub async fn init(codex_home: PathBuf) -> anyhow::Result<Arc<Self>> {
-        Self::init_serialized(
-            codex_home,
-            /*telemetry_override*/ None,
-            /*owning*/ true,
-        )
-        .await
-    }
-
-    /// Open state for non-owning access without starting background log cleanup.
-    /// State migrations remain enabled; this is not a SQLite read-only pool.
-    /// The log database is opened and migrated only on the first log operation.
-    pub async fn init_for_read(codex_home: PathBuf) -> anyhow::Result<Arc<Self>> {
-        Self::init_serialized(codex_home, None, false).await
-    }
-
-    async fn init_serialized(
-        codex_home: PathBuf,
-        telemetry_override: Option<DbTelemetryHandle>,
-        owning: bool,
-    ) -> anyhow::Result<Arc<Self>> {
-        let operation = if owning {
-            "init"
-        } else {
-            "init_for_read"
-        };
-        let telemetry = telemetry_override.clone();
-        let total = RuntimeInitTimer::total(telemetry.as_deref(), operation);
-        let state_only_path = (!owning).then(|| STATE_DB.path(&codex_home));
-        let result = run_owned_initialization(
-            codex_home,
-            state_only_path.as_deref(),
-            telemetry.as_deref(),
-            operation,
-            move |home| Self::init_inner(home, telemetry_override, owning),
-        )
+        let total = RuntimeInitTimer::total(None, "init");
+        let result = run_owned_initialization(codex_home, None, None, "init", |home| {
+            Self::init_inner(home, None)
+        })
         .await;
         total.finish(&result);
         result
@@ -228,41 +195,32 @@ impl StateRuntime {
     async fn init_inner(
         codex_home: PathBuf,
         telemetry_override: Option<DbTelemetryHandle>,
-        owning: bool,
     ) -> anyhow::Result<Arc<Self>> {
         tokio::fs::create_dir_all(&codex_home).await?;
 
         let state_migrator = runtime_state_migrator();
         let state_path = STATE_DB.path(codex_home.as_path());
         let telemetry = telemetry_override.as_deref();
-        let (pool, logs_pool) = if owning {
-            let logs_migrator = runtime_logs_migrator();
-            let logs_path = LOGS_DB.path(codex_home.as_path());
-            // Await both independent openers so failure cleanup can close
-            // the pool that succeeded concurrently.
-            let (state, logs) = tokio::join!(
-                open_state_sqlite(&state_path, &state_migrator, telemetry),
-                open_logs_sqlite(&logs_path, &logs_migrator, telemetry),
-            );
-            if state.is_err() || logs.is_err() {
-                for pool in [state.as_ref().ok(), logs.as_ref().ok()].into_iter().flatten() {
-                    pool.close().await;
-                }
+        let logs_migrator = runtime_logs_migrator();
+        let logs_path = LOGS_DB.path(codex_home.as_path());
+        // Await both independent openers so failure cleanup can close
+        // the pool that succeeded concurrently.
+        let (state, logs) = tokio::join!(
+            open_state_sqlite(&state_path, &state_migrator, telemetry),
+            open_logs_sqlite(&logs_path, &logs_migrator, telemetry),
+        );
+        if state.is_err() || logs.is_err() {
+            for pool in [state.as_ref().ok(), logs.as_ref().ok()].into_iter().flatten() {
+                pool.close().await;
             }
-            (state?, Some(logs?))
-        } else {
-            (open_state_sqlite(&state_path, &state_migrator, telemetry).await?, None)
-        };
-        let pool = Arc::new(pool);
+        }
+        let pool = Arc::new(state?);
+        let logs_pool = logs?;
         let (thread_updated_at_millis, thread_recency_at_millis) =
             match read_initialized_state(pool.as_ref(), &state_path, telemetry).await {
                 Ok(value) => value,
                 Err(err) => {
-                    if let Some(logs_pool) = &logs_pool {
-                        close_sqlite_pools(&[pool.as_ref(), logs_pool]).await;
-                    } else {
-                        pool.close().await;
-                    }
+                    close_sqlite_pools(&[pool.as_ref(), &logs_pool]).await;
                     return Err(err);
                 }
             };
@@ -271,11 +229,7 @@ impl StateRuntime {
         let runtime = Arc::new(Self {
             pool,
             input_receipts_pool: Default::default(),
-            logs_pool: Arc::new(logs_pool.map_or_else(
-                std::sync::OnceLock::new,
-                std::sync::OnceLock::from,
-            )),
-            logs_initialization: Default::default(),
+            logs_pool,
             deleted_thread_log_cleanup: Default::default(),
             closing: Default::default(),
             db_telemetry: telemetry_override,
@@ -284,51 +238,8 @@ impl StateRuntime {
             thread_recency_at_millis: Arc::new(AtomicI64::new(thread_recency_at_millis)),
             backfill_worker: Default::default(),
         });
-        if owning {
-            runtime.schedule_deleted_thread_log_cleanup();
-        }
+        runtime.schedule_deleted_thread_log_cleanup();
         Ok(runtime)
-    }
-
-    async fn logs_pool(&self) -> anyhow::Result<&SqlitePool> {
-        if let Some(pool) = self.logs_pool.get() {
-            return Ok(pool);
-        }
-        let owner = Arc::clone(&self.logs_initialization).lock_owned().await;
-        if let Some(pool) = self.logs_pool.get() {
-            return Ok(pool);
-        }
-        if self.is_closing() || self.is_closed() {
-            return Err(sqlx::Error::PoolClosed.into());
-        }
-
-        let logs = Arc::clone(&self.logs_pool);
-        let telemetry = self.db_telemetry.clone();
-        let logs_path = LOGS_DB.path(&self.codex_home);
-        let operation = "open_deferred_logs";
-        let total = RuntimeInitTimer::total(self.db_telemetry.as_deref(), operation);
-        let result = run_owned_initialization(
-            self.codex_home.clone(),
-            Some(&logs_path),
-            self.db_telemetry.as_deref(),
-            operation,
-            move |home| async move {
-                // Transfer publication custody once admitted. A cancelled log
-                // caller cannot race close or force a second migration.
-                let _owner = owner;
-                let migrator = runtime_logs_migrator();
-                let pool =
-                    open_logs_sqlite(&LOGS_DB.path(&home), &migrator, telemetry.as_deref()).await?;
-                logs.get_or_init(|| pool);
-                Ok(())
-            },
-        )
-        .await;
-        total.finish(&result);
-        result?;
-        self.logs_pool.get().ok_or_else(|| {
-            anyhow::anyhow!("log database initialization did not publish a pool")
-        })
     }
 
     /// Return the configured Codex home directory for this runtime.
@@ -345,22 +256,14 @@ impl StateRuntime {
     }
 
     /// Close all SQLite pools and wait for outstanding pool workers to exit.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Keep lazy-pool initialization excluded until the primary pool closes"
-    )]
     pub async fn close(&self) {
         self.closing.store(true, Ordering::Release);
         // Wait for an admitted writer or seal the empty cell before shutdown.
         if let Some(pool) = self.input_receipts_pool.get_or_init(|| async { None }).await {
             pool.close().await;
         }
-        let logs_initialization = self.logs_initialization.lock().await;
-        if let Some(pool) = self.logs_pool.get() {
-            pool.close().await;
-        }
+        self.logs_pool.close().await;
         self.pool.close().await;
-        drop(logs_initialization);
     }
 }
 
@@ -657,16 +560,8 @@ ON CONFLICT(id) DO NOTHING
     Ok(())
 }
 
-pub fn state_db_filename() -> String {
-    STATE_DB.filename.to_string()
-}
-
 pub fn state_db_path(codex_home: &Path) -> PathBuf {
     STATE_DB.path(codex_home)
-}
-
-pub fn logs_db_filename() -> String {
-    LOGS_DB.filename.to_string()
 }
 
 pub fn logs_db_path(codex_home: &Path) -> PathBuf {

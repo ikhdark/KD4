@@ -62,32 +62,6 @@ pub(crate) enum CloudConfigTier {
     SystemOverlay,
 }
 
-pub fn cloud_config_layers_from_fragments(
-    fragments: impl IntoIterator<Item = CloudConfigFragment>,
-    base_dir: &AbsolutePathBuf,
-) -> Result<Vec<ConfigLayerEntry>, CloudConfigLayerError> {
-    cloud_config_layers_from_fragments_for_tier(
-        fragments,
-        base_dir,
-        CloudConfigTier::EnterpriseManaged,
-        /*strict_config*/ false,
-    )
-}
-
-pub(crate) fn cloud_config_layers_from_fragments_for_tier(
-    fragments: impl IntoIterator<Item = CloudConfigFragment>,
-    base_dir: &AbsolutePathBuf,
-    tier: CloudConfigTier,
-    strict_config: bool,
-) -> Result<Vec<ConfigLayerEntry>, CloudConfigLayerError> {
-    cloud_config_layers_from_inputs_for_tier(
-        fragments.into_iter().map(|fragment| (fragment.id, fragment.name, fragment.contents)),
-        base_dir,
-        tier,
-        strict_config,
-    )
-}
-
 pub(crate) fn cloud_config_layers_from_shared_fragments_for_tier(
     fragments: &[CloudConfigFragment],
     base_dir: &AbsolutePathBuf,

@@ -377,14 +377,6 @@ async fn dispatch_submission(
                 dynamic_tool_response(&sess, turn_id, id, response).await;
                 false
             }
-            Op::RefreshMcpServers { config } => {
-                refresh_mcp_servers(&sess, config).await;
-                false
-            }
-            Op::ReloadUserConfig => {
-                reload_user_config(&sess).await;
-                false
-            }
             Op::Compact => {
                 let Some(admission) = manual_compact else {
                     unreachable!("compact submissions carry an admission");

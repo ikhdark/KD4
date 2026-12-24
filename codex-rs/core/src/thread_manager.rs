@@ -42,7 +42,6 @@ use codex_protocol::persisted_thread_settings::PersistedThreadSettingsOverrideMa
 use codex_protocol::protocol::DiagnosticOrigins;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InitialHistory;
-use codex_protocol::protocol::McpServerRefreshConfig;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ResumedHistory;
 use codex_protocol::protocol::RolloutItem;
@@ -176,16 +175,6 @@ pub struct StartThreadOptions {
     pub parent_trace: Option<W3cTraceContext>,
     pub thread_extension_init: ExtensionDataInit,
     pub supports_openai_form_elicitation: bool,
-}
-
-impl StartThreadOptions {
-    pub fn with_dynamic_tools(
-        mut self,
-        dynamic_tools: Vec<codex_protocol::dynamic_tools::DynamicToolSpec>,
-    ) -> Self {
-        self.dynamic_tools = dynamic_tools;
-        self
-    }
 }
 
 struct ResumedRuntimeSetup {
@@ -405,7 +394,7 @@ impl ThreadManager {
     #[doc(hidden)]
     pub async fn queue_mcp_server_refreshes_atomically(
         &self,
-        refreshes: Vec<(ThreadId, Arc<CodexThread>, McpServerRefreshConfig)>,
+        refreshes: Vec<(ThreadId, Arc<CodexThread>, (Option<String>, Config))>,
     ) -> CodexResult<()> {
         let mut seen = HashSet::with_capacity(refreshes.len());
         let mut validated = Vec::with_capacity(refreshes.len());
@@ -440,9 +429,9 @@ impl ThreadManager {
             );
         }
         for ((pending_config, config), thread) in pending_configs.iter_mut().zip(configs).zip(&threads) {
-            let pending = Arc::new(config);
+            let pending = Arc::new(crate::mcp::PendingMcpRefresh::from(config));
             if crate::session::plugin_refresh_trace_enabled() {
-                tracing::info!(target: "codex_plugin_refresh", phase = "pending", thread_id = %thread.session_configured().thread_id, pending_id = Arc::as_ptr(&pending) as usize as u64, server_count = pending.mcp_servers.as_object().map_or(0, serde_json::Map::len));
+                tracing::info!(target: "codex_plugin_refresh", phase = "pending", thread_id = %thread.session_configured().thread_id, pending_id = Arc::as_ptr(&pending) as usize as u64, configured_server_count = pending.configured_server_count());
             }
             **pending_config = Some(pending);
         }

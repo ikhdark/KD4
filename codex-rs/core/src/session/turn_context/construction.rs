@@ -231,9 +231,14 @@ impl Session {
     pub(crate) async fn new_turn_from_configuration(
         &self,
         sub_id: String,
-        session_configuration: SessionConfiguration,
+        mut session_configuration: SessionConfiguration,
         final_output_json_schema: Option<Option<Arc<PreparedOutputSchema>>>,
     ) -> CodexResult<Arc<TurnContext>> {
+        // Admit a queued layer change before the turn cache, plugin suggestions
+        // and MCP runtime take their snapshots. Preserve this turn's own settings.
+        if self.adopt_queued_mcp_config().await? {
+            session_configuration.original_config_do_not_use = self.get_config().await;
+        }
         self.new_turn_context_from_configuration(
             sub_id,
             session_configuration,
@@ -493,12 +498,14 @@ impl Session {
         sub_id: String,
     ) -> CodexResult<Arc<TurnContext>> {
         let session_configuration = self.default_turn_configuration().await;
-        self.new_turn_from_configuration(
+        let context = self.new_turn_from_configuration(
             sub_id,
             session_configuration,
             /*final_output_json_schema*/ None,
-        )
-        .await
+        ).await?;
+        // Mailbox and idle-work turns do not pass through the submission dispatcher.
+        self.refresh_mcp_servers_if_requested(&context).await;
+        Ok(context)
     }
 
     pub(crate) async fn new_startup_prewarm_turn_with_sub_id(

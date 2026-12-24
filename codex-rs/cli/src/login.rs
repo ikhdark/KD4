@@ -32,21 +32,10 @@ const LOGIN_SUCCESS_MESSAGE: &str = "Successfully logged in";
 
 /// Installs a small file-backed tracing layer for direct `codex login` flows.
 ///
-/// This deliberately duplicates a narrow slice of the TUI logging setup instead of reusing it
-/// wholesale. The TUI stack includes session-oriented layers that are valuable for interactive
-/// runs but unnecessary for a one-shot login command. Keeping the direct CLI path local lets this
-/// command produce a durable `codex-login.log` artifact without coupling it to the TUI's broader
-/// telemetry initialization.
+/// Login diagnostics are independent of session telemetry.
 fn init_login_file_logging(config: &Config) -> Option<WorkerGuard> {
-    let log_dir = match codex_core::config::log_dir(config) {
-        Ok(log_dir) => log_dir,
-        Err(err) => {
-            eprintln!("Warning: failed to resolve login log directory: {err}");
-            return None;
-        }
-    };
-
-    if let Err(err) = std::fs::create_dir_all(&log_dir) {
+    let log_dir = &config.log_dir;
+    if let Err(err) = std::fs::create_dir_all(log_dir) {
         eprintln!(
             "Warning: failed to create login log directory {}: {err}",
             log_dir.display()

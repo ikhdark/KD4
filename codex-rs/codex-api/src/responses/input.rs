@@ -3,11 +3,9 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Request input can prepend the Responses Lite envelope without copying its
-/// shared history. Contiguous access remains available for legacy consumers,
-/// but serialization and ordinary iteration never materialize that copy.
+/// Request input prepends the Responses Lite envelope without copying shared history.
 ///
-/// Iteration, indexing, serialization and contiguous access use the sent
+/// Iteration, indexed inspection and serialization use the sent
 /// order. A builder can send selected history items inside the envelope
 /// (`with_hoisted_history`); `history()` and its indices are unchanged.
 #[derive(Debug, Clone, Default)]
@@ -19,27 +17,9 @@ pub struct ResponsesInput {
     /// Ascending history indices sent at `hoist_at` within the envelope.
     hoisted: Arc<[usize]>,
     hoist_at: usize,
-    contiguous: Arc<std::sync::OnceLock<Arc<[ResponseItem]>>>,
 }
 
 impl ResponsesInput {
-    pub fn with_prefix(prefix: Vec<ResponseItem>, shared: Arc<[ResponseItem]>) -> Self {
-        Self::with_shared_prefix(prefix.into(), shared)
-    }
-
-    /// Bind an immutable request envelope to the history for this dispatch.
-    pub fn with_shared_prefix(prefix: Arc<[ResponseItem]>, shared: Arc<[ResponseItem]>) -> Self {
-        Self {
-            prefix,
-            shared,
-            history_overrides: Arc::default(),
-            materialized_history: Arc::default(),
-            hoisted: Arc::from([]),
-            hoist_at: 0,
-            contiguous: Arc::default(),
-        }
-    }
-
     /// Attach sparse wire-only history replacements without copying the history.
     /// They retain source indices and cannot add or remove items.
     pub fn with_history_overrides(
@@ -48,7 +28,6 @@ impl ResponsesInput {
     ) -> Self {
         self.history_overrides = overrides;
         self.materialized_history = Arc::default();
-        self.contiguous = Arc::default();
         self
     }
 
@@ -56,7 +35,6 @@ impl ResponsesInput {
     pub fn with_shared_envelope(mut self, prefix: Arc<[ResponseItem]>) -> Self {
         self.prefix = prefix;
         self.clear_hoist();
-        self.contiguous = Arc::default();
         self
     }
 
@@ -106,7 +84,6 @@ impl ResponsesInput {
         if valid {
             self.hoisted = indices.into();
             self.hoist_at = at;
-            self.contiguous = Arc::default();
         }
         self
     }
@@ -168,13 +145,6 @@ impl ResponsesInput {
     pub fn len(&self) -> usize {
         self.prefix.len() + self.shared.len()
     }
-    pub fn is_empty(&self) -> bool {
-        self.prefix.is_empty() && self.shared.is_empty()
-    }
-    pub fn first(&self) -> Option<&ResponseItem> {
-        self.iter().next()
-    }
-
     /// Only the request-builder envelope; never includes conversation history.
     pub fn prepended_items(&self) -> &[ResponseItem] {
         &self.prefix
@@ -191,11 +161,9 @@ impl ResponsesInput {
 
     /// Apply a one-to-one wire normalization without materializing history.
     pub fn rewrite_items(&mut self, mut rewrite: impl FnMut(&ResponseItem) -> Option<ResponseItem>) {
-        let mut changed = false;
         for index in 0..self.prefix.len() {
             if let Some(replacement) = rewrite(&self.prefix[index]) {
                 Arc::make_mut(&mut self.prefix)[index] = replacement;
-                changed = true;
             }
         }
         let mut history_changed = false;
@@ -208,13 +176,9 @@ impl ResponsesInput {
         if history_changed {
             self.materialized_history = Arc::default();
         }
-        if changed || history_changed {
-            self.contiguous = Arc::default();
-        }
     }
 
-    /// Indexed inspection (sent order) must not materialize the contiguous
-    /// compatibility copy.
+    /// Inspect an item in sent order without materializing the envelope and history.
     pub fn get_item(&self, index: usize) -> Option<&ResponseItem> {
         let hoisted = self.hoisted.len();
         if index < self.hoist_at {
@@ -236,22 +200,6 @@ impl ResponsesInput {
         }
     }
 
-    pub fn update_segments(&mut self, mut update: impl FnMut(&mut Arc<[ResponseItem]>)) {
-        if !self.history_overrides.is_empty() {
-            self.shared = Arc::clone(self.history());
-            self.history_overrides = Arc::default();
-            self.materialized_history = Arc::default();
-        }
-        let lengths = (self.prefix.len(), self.shared.len());
-        update(&mut self.prefix);
-        update(&mut self.shared);
-        if (self.prefix.len(), self.shared.len()) != lengths {
-            self.clear_hoist();
-        }
-        // Other immutable request clones can retain their shared materialization.
-        self.contiguous = Arc::default();
-    }
-
     fn clear_hoist(&mut self) {
         self.hoisted = Arc::from([]);
         self.hoist_at = 0;
@@ -260,40 +208,13 @@ impl ResponsesInput {
 
 impl From<Arc<[ResponseItem]>> for ResponsesInput {
     fn from(shared: Arc<[ResponseItem]>) -> Self {
-        Self::with_prefix(Vec::new(), shared)
+        Self { shared, ..Self::default() }
     }
 }
 
 impl From<Vec<ResponseItem>> for ResponsesInput {
     fn from(items: Vec<ResponseItem>) -> Self {
         Self::from(Arc::<[ResponseItem]>::from(items))
-    }
-}
-
-impl std::ops::Deref for ResponsesInput {
-    type Target = Arc<[ResponseItem]>;
-    fn deref(&self) -> &Self::Target {
-        if self.prefix.is_empty() && self.hoisted.is_empty() {
-            return self.history();
-        }
-        self.contiguous
-            .get_or_init(|| self.iter().cloned().collect::<Vec<_>>().into())
-    }
-}
-
-impl std::ops::DerefMut for ResponsesInput {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        if !self.prefix.is_empty() || !self.hoisted.is_empty() {
-            self.shared = Arc::clone(std::ops::Deref::deref(self));
-            self.prefix = Arc::from([]);
-            self.clear_hoist();
-        } else if !self.history_overrides.is_empty() {
-            self.shared = Arc::clone(self.history());
-        }
-        self.history_overrides = Arc::default();
-        self.materialized_history = Arc::default();
-        self.contiguous = Arc::default();
-        &mut self.shared
     }
 }
 

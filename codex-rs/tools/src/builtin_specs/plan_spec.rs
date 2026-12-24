@@ -132,7 +132,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
     ]), Some(vec!["samplingRequestId".into()]), Some(false.into()));
     let validation_argv = JsonSchema {
         min_items: Some(1),
-        ..JsonSchema::array(JsonSchema::string(None), Some("Exact argv required by the criterion; the first entry must be a nonblank executable. Use an absolute source path for a different working directory. Only verified with a matching native input-bound receipt closes this criterion; blocked and unverified leave it open.".into()))
+        ..JsonSchema::array(JsonSchema::string(None), Some(format!("Exact argv; only verified with a matching native input-bound receipt closes this criterion. {} Use absolute source paths for other working directories.", codex_protocol::validation::NATIVE_VALIDATION_HELP)))
     };
     let inventory_id = || JsonSchema {
         min_length: Some(1),
@@ -169,7 +169,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
                     ("requirement".into(), bounded_text("Required outcome for this ID (nonblank, up to 2048 bytes).", 2048)),
                     ("validation_argv".into(), validation_argv.allow_null()),
                     ("worker_evidence".into(), JsonSchema {
-                        description: Some("Root only: opt in to exact sealed proof for this assignment and criterion. Cannot be combined with validation_argv.".into()),
+                        description: Some("Root only: predeclare a scoped_write assignment in this root and checkout. Its current source_inspection criterion must require this exact inspect:path with current freshness. Cannot be combined with validation_argv.".into()),
                         ..worker_evidence
                     }.allow_null()),
                 ]), Some(vec!["id".into(), "requirement".into()]), Some(false.into()))
@@ -197,14 +197,25 @@ pub fn create_update_plan_tool() -> ToolSpec {
                     ("evidence".into(), bounded_text("Evidence reference or concrete rationale (nonblank, up to 2048 bytes).", 2048)),
                     ("validation_receipt_id".into(), JsonSchema::string(Some("For a verified validation_argv criterion, cite this thread's validation_receipt_id from an eligible successful exec, returned with exact drained output at launch or on ordinary final collection of the original handle. Live, status-only, event-filter, control and reuse results do not prove completion. Cite at most eight receipts per inventory update. The harness rechecks the source, binary and workload; copied text cannot substitute.".into())).allow_null()),
                     ("worker_proof".into(), JsonSchema {
-                        description: Some("For a predeclared worker_evidence row marked verified, identify the current completed attempt and criterion. Requires the exact current expected_revision. Cite at most eight worker proofs per inventory update; all must validate before publication. Prose cannot substitute.".into()),
+                        description: Some("For a predeclared worker_evidence row marked verified, identify the current completed attempt and criterion. Requires a successful sealed receipt citing that inspection, current dependencies, no negative verdict, and the exact current expected_revision. Cite at most eight worker proofs per inventory update. The harness rechecks the attempt, receipt and source at settlement.".into()),
                         ..worker_proof
                     }.allow_null()),
                 ]), Some(vec!["id".into(), "status".into(), "evidence".into()]), Some(false.into()))
             }, Some("Record at most one disposition per registered ID. Use at least one required entry or disposition per call. The native owner settles typed follow-up coverage; a queue acknowledgment or another attempt's receipt cannot close it.".into()))),
         ]), None, Some(false.into()))
     };
+    let finding = JsonSchema::object(BTreeMap::from([
+        ("path".into(), bounded_text("Affected source path.", 1024)),
+        ("origin".into(), JsonSchema::string_enum(codex_protocol::plan_tool::FindingOrigin::ALL.iter().map(|v| json!(v)).collect(), None)),
+        ("finding".into(), bounded_text("Open defect and evidence, or unresolved coverage.", 1024)),
+    ]), Some(vec!["path".into(), "origin".into(), "finding".into()]), Some(false.into()));
     let properties = BTreeMap::from([
+        ("self_review".into(), JsonSchema::object(BTreeMap::from([
+            ("verdict".into(), JsonSchema::string_enum(codex_protocol::plan_tool::ReviewVerdict::ALL.iter().map(|v| json!(v)).collect(),
+                Some("Root only. Record the integrated candidate assessment with a plan update. Not independent acceptance. Clean requires no open findings.".into()))),
+            ("findings".into(), bounded_array(finding, Some("Current open findings; changes_needed requires at least one.".into()), 64)),
+            ("evidence".into(), bounded_text("Identify the affected consumer, original failure, regression risk checked, outcome and disposition of prior findings. Use insufficient_evidence for material gaps.", 2048)),
+        ]), Some(vec!["verdict".into(), "evidence".into()]), Some(false.into()))),
         ("receipt".into(), JsonSchema::string_enum(vec![json!("status_v1"), json!("full_v1"), json!("checked_status_v1")], Some("checked_status_v1 is a final checked delivery attestation from set_plan_status; it requests reconciliation of a sole exact current-input anchor when closing a simple checklist. Otherwise equivalent to status_v1. For routine status updates where only changed statuses and unresolved IDs are needed, request status_v1. Effects other than status-only, no-op, and already-satisfied return the standard view. Use full_v1 for tagged full display state, including per-step CAS revisions. Omission preserves the standard Code Mode view; omitted receipt on direct set and inventory calls may omit unrelated inventory rows.".into()))),
         ("measurements".into(), JsonSchema::object(BTreeMap::from([
             ("requests".into(), bounded_array(annotations, Some(
@@ -268,7 +279,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
                 ("receipt_call_id".into(), JsonSchema::string(Some(
                     "The receipt_call_id from a current native read_file NotFound in the primary environment.".into()))),
                 ("path".into(), JsonSchema::string(Some(
-                    "Exact path supplied to that read and reserved to the user in the cited input: `Only the user can provide PATH; do not create or substitute it.`".into()))),
+                    "Exact path supplied to that read. Cite the original user request explicitly reserving supply to the user and forbidding both creation and substitution, e.g. Only the user can provide `PATH`; do not create or substitute it.".into()))),
                 ("source".into(), reference),
             ]), Some(vec!["obligation_ids".into(), "receipt_call_id".into(), "path".into(), "source".into()]), Some(false.into()))),
             ("expected_revision".into(), JsonSchema::string(Some("Current exact plan revision.".into()))),

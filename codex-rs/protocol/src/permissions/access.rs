@@ -14,8 +14,6 @@ use globset::GlobBuilder;
 use globset::GlobMatcher;
 
 use super::FileSystemAccessMode;
-use super::FileSystemPath;
-use super::FileSystemSandboxEntry;
 use super::FileSystemSandboxKind;
 use super::FileSystemSandboxPolicy;
 use super::PROTECTED_METADATA_PATH_NAMES;
@@ -49,7 +47,7 @@ fn restriction_path_components(path: &Path) -> Vec<RestrictionComponent> {
         .collect()
 }
 
-pub(crate) fn path_component_matches(left: &OsStr, right: &OsStr) -> bool {
+fn path_component_matches(left: &OsStr, right: &OsStr) -> bool {
     #[cfg(windows)]
     {
         left == right || RestrictionComponent::new(left) == RestrictionComponent::new(right)
@@ -129,7 +127,7 @@ mod windows_path_restriction {
 
 /// Denial checks must also cover Windows case aliases of not-yet-created paths.
 /// Compare complete components, not string prefixes; do not broaden write grants.
-pub(crate) fn path_is_within_denied_root(path: &Path, root: &Path) -> bool {
+fn path_is_within_denied_root(path: &Path, root: &Path) -> bool {
     strip_denied_root_prefix(path, root).is_some()
 }
 
@@ -347,39 +345,8 @@ impl ReadDenyMatcher {
     /// can skip read-deny checks without allocating matcher state. The `cwd`
     /// resolves cwd-relative policy paths and special paths before matching.
     pub fn new(file_system_sandbox_policy: &FileSystemSandboxPolicy, cwd: &Path) -> Option<Self> {
-        match Self::build(
-            file_system_sandbox_policy,
-            cwd,
-            InvalidDenyReadGlobBehavior::FailClosed,
-        ) {
-            Ok(matcher) => matcher,
-            Err(_) => unreachable!("fail-closed glob handling does not return errors"),
-        }
-    }
-
-    /// Builds a matcher for callers that must reject malformed glob patterns.
-    ///
-    /// Runtime read checks intentionally fail closed on malformed deny patterns.
-    /// Host-side expansion work should use this constructor instead so a typo
-    /// cannot broaden the set of paths it mutates before execution starts.
-    pub fn try_new(
-        file_system_sandbox_policy: &FileSystemSandboxPolicy,
-        cwd: &Path,
-    ) -> Result<Option<Self>, String> {
-        Self::build(
-            file_system_sandbox_policy,
-            cwd,
-            InvalidDenyReadGlobBehavior::ReturnError,
-        )
-    }
-
-    fn build(
-        file_system_sandbox_policy: &FileSystemSandboxPolicy,
-        cwd: &Path,
-        invalid_glob_behavior: InvalidDenyReadGlobBehavior,
-    ) -> Result<Option<Self>, String> {
         if !file_system_sandbox_policy.has_denied_read_restrictions() {
-            return Ok(None);
+            return None;
         }
 
         let mut denied_roots = Vec::new();
@@ -402,16 +369,15 @@ impl ReadDenyMatcher {
                 });
             }
         }
-        let deny_globs = ReadDenyGlobs::build(
+        let deny_globs = ReadDenyGlobs::fail_closed(
             file_system_sandbox_policy.get_unreadable_globs_with_cwd(cwd),
-            invalid_glob_behavior,
-        )?;
+        );
         if denied_roots.is_empty() && deny_globs.matchers.is_empty() && !deny_globs.invalid_pattern
         {
-            return Ok(None);
+            return None;
         }
 
-        Ok(Some(Self {
+        Some(Self {
             readable_entries: if denied_roots.is_empty() {
                 Vec::new()
             } else {
@@ -419,7 +385,7 @@ impl ReadDenyMatcher {
             },
             denied_roots,
             deny_globs,
-        }))
+        })
     }
 
     /// Returns whether `path` is denied by the policy used to build this matcher.
@@ -493,29 +459,14 @@ struct ReadDenyGlobs {
 
 impl ReadDenyGlobs {
     fn fail_closed(patterns: Vec<String>) -> Self {
-        match Self::build(patterns, InvalidDenyReadGlobBehavior::FailClosed) {
-            Ok(globs) => globs,
-            Err(_) => unreachable!("fail-closed glob handling does not return errors"),
-        }
-    }
-
-    fn build(
-        patterns: Vec<String>,
-        invalid_glob_behavior: InvalidDenyReadGlobBehavior,
-    ) -> Result<Self, String> {
         let mut globs = Self::default();
         for pattern in patterns {
             match build_glob_matcher(&pattern) {
-                Ok(matcher) => globs.matchers.push(matcher),
-                Err(err) => match invalid_glob_behavior {
-                    InvalidDenyReadGlobBehavior::FailClosed => globs.invalid_pattern = true,
-                    InvalidDenyReadGlobBehavior::ReturnError => {
-                        return Err(format!("invalid deny-read glob pattern `{pattern}`: {err}"));
-                    }
-                },
+                Some(matcher) => globs.matchers.push(matcher),
+                None => globs.invalid_pattern = true,
             }
         }
-        Ok(globs)
+        globs
     }
 
     fn matches_candidates(&self, paths: &[PathBuf]) -> bool {
@@ -523,12 +474,6 @@ impl ReadDenyGlobs {
             .iter()
             .any(|matcher| paths.iter().any(|path| matcher.is_match(path)))
     }
-}
-
-#[derive(Clone, Copy)]
-enum InvalidDenyReadGlobBehavior {
-    FailClosed,
-    ReturnError,
 }
 
 impl FileSystemSandboxPolicy {
@@ -547,42 +492,12 @@ impl FileSystemSandboxPolicy {
         }
     }
 
-    pub fn resolve_access_with_cwd(&self, path: &Path, cwd: &Path) -> FileSystemAccessMode {
-        self.prepare_access_with_cwd(cwd).resolve_access(path)
-    }
-
     pub fn can_read_path_with_cwd(&self, path: &Path, cwd: &Path) -> bool {
         self.prepare_access_with_cwd(cwd).can_read_path(path)
     }
 
     pub fn can_write_path_with_cwd(&self, path: &Path, cwd: &Path) -> bool {
         self.prepare_access_with_cwd(cwd).can_write_path(path)
-    }
-
-    pub fn with_additional_readable_roots(
-        mut self,
-        cwd: &Path,
-        additional_readable_roots: &[AbsolutePathBuf],
-    ) -> Self {
-        if self.has_full_disk_read_access() {
-            return self;
-        }
-
-        let mut index = PathAccessIndex::new(&self.resolved_entries_with_cwd(cwd));
-        for path in additional_readable_roots {
-            // Globs are permanent constraints; adding a path grant cannot
-            // override them. Determine whether a concrete grant is missing.
-            if index.resolve(path.as_path()).can_read() {
-                continue;
-            }
-            index.insert(path.as_path(), FileSystemAccessMode::Read);
-            self.entries.push(FileSystemSandboxEntry {
-                path: FileSystemPath::Path { path: path.clone() },
-                access: FileSystemAccessMode::Read,
-            });
-        }
-
-        self
     }
 }
 
@@ -659,7 +574,7 @@ fn push_unique(candidates: &mut Vec<PathBuf>, candidate: PathBuf) {
     }
 }
 
-fn build_glob_matcher(pattern: &str) -> Result<GlobMatcher, String> {
+fn build_glob_matcher(pattern: &str) -> Option<GlobMatcher> {
     // Keep `*` and `?` within a single path component and preserve an unclosed
     // `[` as a literal so matcher behavior stays aligned with config parsing.
     GlobBuilder::new(pattern)
@@ -667,7 +582,7 @@ fn build_glob_matcher(pattern: &str) -> Result<GlobMatcher, String> {
         .allow_unclosed_class(true)
         .build()
         .and_then(|glob| glob.try_compile_matcher())
-        .map_err(|err| err.to_string())
+        .ok()
 }
 
 fn metadata_path_name(name: &OsStr) -> Option<&'static str> {

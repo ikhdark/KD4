@@ -107,14 +107,8 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
         );
         // Register reconciliation evidence before native mutation, including
         // additions-only. A patch whose evidence cannot be registered is applied
-        // untracked; tracking never decides whether a patch may run.
-        let admission = match reconciliation.register(&req.action, &tool_ctx).await {
-            Ok(admission) => admission,
-            Err(error) => {
-                tracing::debug!(target: super::APPLY_PATCH_TRACE_TARGET, %error, "managed-patch evidence not registered; applying untracked");
-                None
-            }
-        };
+        // under the same permissions; tracking never decides whether a patch may run.
+        let admission = reconciliation.register(&req.action, &tool_ctx).await;
         if let Err(error) = emitter.begin(event_ctx).await {
             if let Some(admission) = admission
                 && let Err(evidence_error) = admission.finish(
@@ -176,8 +170,7 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
             Ok(output) => (Ok(output.exec_output), Some(output.delta)),
             Err(_)
                 if req.cancellation_token.is_cancelled()
-                    && (!runtime.committed_delta().is_empty()
-                        || !runtime.committed_delta().is_exact()) =>
+                    && !runtime.committed_delta().has_no_effects() =>
             {
                 // Declined means no mutation to the event consumer. A cancelled
                 // retry can follow real writes, so publish a failed output and
@@ -274,7 +267,7 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                 .unwrap_or_default();
             &unattempted
         } else { runtime.committed_delta() };
-        match result {
+        let mut output = match result {
             Ok(text) => {
                 let mut output = ApplyPatchToolOutput::from_delta(
                     text,
@@ -341,7 +334,11 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                 .with_failure(failure))
             }
             Err(error) => Err(error),
+        }?;
+        if let Some(notice) = reconciliation.coverage_notice() {
+            output.diagnostics.insert(0, notice);
         }
+        Ok(output)
     };
     terminal_tasks
         .spawn(async move {

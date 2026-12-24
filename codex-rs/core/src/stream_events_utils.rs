@@ -27,7 +27,6 @@ use codex_command_analysis::command_mutation::CommandWorkspaceAccess;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::models::MessagePhase;
-use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ToolExecutionId;
 use codex_protocol::protocol::TurnTimingToolCallSource;
@@ -116,14 +115,22 @@ pub(crate) fn deferred_final_output(
 pub(crate) async fn publish_deferred_final_output(
     sess: &Session,
     turn: &TurnContext,
-    accepted_item_id: &str,
+    accepted: &codex_protocol::protocol::AcceptedFinalMessage,
 ) {
     let Some(buffer) = turn.extension_data.remove::<DeferredFinalOutput>() else {
         return;
     };
     // Never hold the buffer lock while acquiring session/event locks.
     let items = std::mem::take(&mut *buffer.items.lock().await);
-    for item in items.into_iter().filter(|item| item.id() == accepted_item_id) {
+    // A repair may reuse the rejected candidate's provider ID. Only the
+    // accepted text and phase may reach the UI, and only once.
+    if let Some(item) = items.into_iter().rev().find(|item| {
+        let TurnItem::AgentMessage(message) = item else { return false };
+        message.id == accepted.item_id
+            && (message.phase == Some(MessagePhase::FinalAnswer))
+                == (accepted.origin == codex_protocol::protocol::AcceptedFinalMessageOrigin::AssistantFinal)
+            && assistant_message_text(message) == accepted.text
+    }) {
         emit_synthetic_item_start(sess, turn, &item).await;
         sess.emit_turn_item_completed(turn, item).await;
     }
@@ -488,17 +495,13 @@ pub(crate) async fn handle_output_item_done(
             // A malformed tool item is deferred and closes the eager prefix for
             // every later call in this model response.
             *earlier_tool_calls_eligible = false;
-            let following_items = response_input_to_response_item(&response)
-                .into_iter()
-                .chain(std::iter::once(failure_detail))
-                .collect();
             drop(
                 ctx.response_item_recorder
                     .enqueue(
                         Arc::clone(&ctx.sess),
                         Arc::clone(&ctx.turn_context),
                         item,
-                        following_items,
+                        vec![response.into(), failure_detail],
                         None,
                     )
                     .await,
@@ -640,54 +643,5 @@ fn completed_item_defers_mailbox_delivery_to_next_turn(item: &ResponseItem) -> b
             defers_mailbox_delivery(phase.as_ref(), || last_assistant_message_from_item(item).is_some())
         }
         _ => false,
-    }
-}
-
-pub(crate) fn response_input_to_response_item(input: &ResponseInputItem) -> Option<ResponseItem> {
-    match input {
-        ResponseInputItem::FunctionCallOutput { call_id, output } => {
-            Some(ResponseItem::FunctionCallOutput {
-                id: None,
-                call_id: call_id.clone(),
-                output: output.clone(),
-                internal_chat_message_metadata_passthrough: None,
-            })
-        }
-        ResponseInputItem::CustomToolCallOutput {
-            call_id,
-            name,
-            output,
-        } => Some(ResponseItem::CustomToolCallOutput {
-            id: None,
-            call_id: call_id.clone(),
-            name: name.clone(),
-            output: output.clone(),
-            internal_chat_message_metadata_passthrough: None,
-        }),
-        ResponseInputItem::McpToolCallOutput { call_id, output } => {
-            let output = output.as_function_call_output_payload();
-            Some(ResponseItem::FunctionCallOutput {
-                id: None,
-                call_id: call_id.clone(),
-                output,
-                internal_chat_message_metadata_passthrough: None,
-            })
-        }
-        ResponseInputItem::ToolSearchOutput {
-            call_id,
-            status,
-            execution,
-            tools,
-            omitted_result_count,
-        } => Some(ResponseItem::ToolSearchOutput {
-            id: None,
-            call_id: Some(call_id.clone()),
-            status: status.clone(),
-            execution: execution.clone(),
-            tools: tools.clone(),
-            omitted_result_count: *omitted_result_count,
-            internal_chat_message_metadata_passthrough: None,
-        }),
-        _ => None,
     }
 }

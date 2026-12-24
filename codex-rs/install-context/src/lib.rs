@@ -67,11 +67,6 @@ pub enum InstallMethod {
     Other,
 }
 
-enum PackageDirectory {
-    Resources,
-    Path,
-}
-
 impl InstallContext {
     pub fn from_exe(current_exe: Option<&Path>, method_override: Option<InstallMethod>) -> Self {
         let codex_home = codex_utils_home_dir::find_codex_home().ok();
@@ -114,32 +109,13 @@ impl InstallContext {
         })
     }
 
-    pub fn bundled_resource(&self, file_name: impl AsRef<Path>) -> Option<AbsolutePathBuf> {
-        self.bundled_file(PackageDirectory::Resources, file_name)
-    }
-
-    fn bundled_file(
-        &self,
-        package_dir: PackageDirectory,
-        file_name: impl AsRef<Path>,
-    ) -> Option<AbsolutePathBuf> {
-        self.bundled_directories(package_dir)
-            .map(|(_, dir)| dir.join(file_name.as_ref()))
-            .find(|path| path.is_file())
-    }
-
     // Share package-before-legacy precedence, not the caller's trust checks.
     // Each directory travels with the installation root that owns it.
     fn bundled_directories(
         &self,
-        package_dir: PackageDirectory,
     ) -> impl Iterator<Item = (&AbsolutePathBuf, &AbsolutePathBuf)> {
         let package = self.package_layout.as_ref().and_then(|layout| {
-            let dir = match package_dir {
-                PackageDirectory::Resources => layout.resources_dir.as_ref(),
-                PackageDirectory::Path => layout.path_dir.as_ref(),
-            }?;
-            Some((&layout.package_dir, dir))
+            Some((&layout.package_dir, layout.path_dir.as_ref()?))
         });
         let legacy = match &self.method {
             InstallMethod::Standalone {

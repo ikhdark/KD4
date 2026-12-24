@@ -11,20 +11,13 @@ use anyhow::anyhow;
 use portable_pty::MasterPty;
 use portable_pty::PtySize;
 use portable_pty::SlavePty;
-use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 use tokio::task::JoinHandle;
 
-mod driver;
 mod reconciliation;
 
-pub use driver::MAX_PROCESS_DRIVER_FRAME_BYTES;
-pub use driver::ProcessDriver;
-pub use driver::ProcessOutputReceiver;
-pub use driver::spawn_from_driver;
-pub use driver::spawn_from_driver_with_eof;
 pub(crate) use reconciliation::retain_blocking_process_reconciliation;
 pub(crate) use reconciliation::retain_process_reconciliation;
 
@@ -178,18 +171,13 @@ fn drain_released_pipe_readers(reader: JoinHandle<()>, streams: Vec<AbortHandle>
         if tokio::time::timeout_at(deadline, reader).await.is_err() {
             abort.abort();
         }
-        // A driver-backed reader may be only the stdout forwarder. Its
-        // completion does not close stderr or end the sibling drain budget.
+        // Keep the same drain deadline for any unfinished sibling stream.
         if streams.iter().any(|stream| !stream.is_finished()) {
             tokio::time::sleep_until(deadline).await;
             streams.iter().for_each(AbortHandle::abort);
         }
     });
 }
-
-/// Callback used by driver-backed sessions to resize a PTY-like backend when
-/// there is no local `PtyHandles` instance to resize directly.
-type ResizeFn = Box<dyn FnMut(TerminalSize) -> anyhow::Result<()> + Send>;
 
 pub type StdinCloseResult = Result<(), (io::ErrorKind, String)>;
 pub type StdinCloseReceipt = tokio::sync::watch::Receiver<Option<StdinCloseResult>>;
@@ -220,6 +208,8 @@ pub struct ProcessHandle {
     // 2: tree confirmed, 3: failed/uncertain with control to retain.
     // The killer mutex serializes in-flight control; root exit is independent.
     termination: std::sync::atomic::AtomicU8,
+    // Synchronous admission barrier, independent of native shutdown proof.
+    termination_requested: AtomicBool,
     cleanup_scheduled: AtomicBool,
     finished_for_replay: AtomicBool,
     runtime: tokio::runtime::Handle,
@@ -234,16 +224,13 @@ pub struct ProcessHandle {
     wait_handle: StdMutex<Option<JoinHandle<()>>>,
     exit_status: Arc<AtomicBool>,
     exit_code: Arc<StdMutex<Option<i32>>>,
-    exit_observation_lost: Option<Arc<AtomicBool>>,
+    exit_observation_lost: AtomicBool,
     // Keep the terminal while the root uses it. The Windows waiter may retain
     // independent console custody for attached descendants after root exit.
     pty_handles: SharedPtyHandles,
     // Whether this session was created with local PTY handles, which remain
     // meaningful for resize and reader draining after the handles are released.
     has_pty: bool,
-    // Optional resize hook for driver-backed sessions that proxy PTY control to
-    // another backend instead of owning local PTY handles.
-    resizer: StdMutex<Option<ResizeFn>>,
 }
 
 impl fmt::Debug for ProcessHandle {
@@ -264,13 +251,13 @@ impl ProcessHandle {
         exit_status: Arc<AtomicBool>,
         exit_code: Arc<StdMutex<Option<i32>>>,
         pty_handles: Option<SharedPtyHandles>,
-        resizer: Option<ResizeFn>,
     ) -> Self {
         // The waiter can release the terminal before this handle is constructed. Backend
         // identity must survive that release so finish still drains the final ConPTY frame.
         let has_pty = pty_handles.is_some();
         Self {
             termination: std::sync::atomic::AtomicU8::new(0),
+            termination_requested: AtomicBool::new(false),
             cleanup_scheduled: AtomicBool::new(false),
             finished_for_replay: AtomicBool::new(false),
             runtime: tokio::runtime::Handle::current(),
@@ -285,10 +272,9 @@ impl ProcessHandle {
             wait_handle: StdMutex::new(Some(wait_handle)),
             exit_status,
             exit_code,
-            exit_observation_lost: None,
+            exit_observation_lost: AtomicBool::new(false),
             pty_handles: pty_handles.unwrap_or_default(),
             has_pty,
-            resizer: StdMutex::new(resizer),
         }
     }
 
@@ -333,10 +319,14 @@ impl ProcessHandle {
         self.exit_status.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// The native wait owner lost the status permanently. A missing sender
-    /// alone is not sufficient: the child might still need cleanup.
+    /// Only the owner of the closed exit receiver can report this. Neither
+    /// a missing code nor loss of the waiter alone proves process exit.
+    pub fn record_exit_observation_lost(&self) {
+        self.exit_observation_lost.store(true, Ordering::Release);
+    }
+
     pub fn exit_observation_lost(&self) -> bool {
-        self.exit_observation_lost.as_ref().is_some_and(|lost| lost.load(Ordering::Acquire))
+        self.exit_observation_lost.load(Ordering::Acquire)
     }
 
     /// Returns the exit code if known.
@@ -393,31 +383,24 @@ impl ProcessHandle {
             // The terminal was released after exit or termination; nothing is left to resize.
             return Ok(());
         }
-
-        let mut resizer = self
-            .resizer
-            .lock()
-            .map_err(|_| anyhow!("failed to lock PTY resizer"))?;
-        if let Some(resizer) = resizer.as_mut() {
-            resizer(size)
-        } else {
-            Err(anyhow!("process is not attached to a PTY"))
-        }
+        Err(anyhow!("process is not attached to a PTY"))
     }
 
     /// For native pipes, close admission for all sender clones synchronously.
     /// Already admitted permits may still commit. The native writer drains
     /// accepted input separately; use `close_stdin_ordered` for its receipt.
-    /// Other backends only release this handle's sender.
+    /// Other backends release this handle's sender during ordinary operation.
     pub fn close_stdin(&self) {
         let mut writer_tx = self
             .writer_tx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if (self.stdin_close_request.is_some() || self.has_exited())
+            && let Some(writer) = writer_tx.as_ref()
+        {
+            writer.close_admission();
+        }
         if let Some(request) = &self.stdin_close_request {
-            if let Some(writer) = writer_tx.as_ref() {
-                writer.close_admission();
-            }
             request.send_replace(true);
         }
         writer_tx.take();
@@ -425,11 +408,9 @@ impl ProcessHandle {
 
     /// Close pipe input after queued bytes and any outstanding permits.
     /// PTYs return Unsupported without closing or synthesizing terminal-control
-    /// bytes. Driver-backed callers must release their sender clones before
-    /// awaiting this receipt. Without a backend receipt this requests close
-    /// but returns Unsupported.
+    /// bytes. Without a backend receipt this requests close but returns Unsupported.
     pub async fn close_stdin_ordered(&self) -> io::Result<()> {
-        if self.has_pty || self.resizer.lock().map_or(true, |resizer| resizer.is_some()) {
+        if self.has_pty {
             return Err(io::Error::new(io::ErrorKind::Unsupported,
                 "terminal input cannot be half-closed; pipe EOF is not Ctrl-D"));
         }
@@ -466,9 +447,28 @@ impl ProcessHandle {
         release_pty_handles(&self.pty_handles);
     }
 
+    /// Fence input before handing cleanup to a worker. This wakes blocked
+    /// reservations on every sender clone, without sending EOF or revoking
+    /// already admitted writes. It is not a native termination receipt.
+    pub fn begin_termination(&self) {
+        if self.termination_was_requested() {
+            return;
+        }
+        let writer = self.writer_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(writer) = writer.as_ref() {
+            writer.close_admission();
+        }
+        self.termination_requested.store(true, Ordering::Release);
+    }
+
+    pub fn termination_was_requested(&self) -> bool {
+        self.termination_requested.load(Ordering::Acquire)
+    }
+
     /// Attempts to kill the child while leaving the reader/writer tasks alive
     /// so callers can still drain output until EOF.
     pub fn request_terminate(&self) -> io::Result<()> {
+        self.begin_termination();
         let mut killer_opt = self
             .killer
             .lock()
@@ -536,6 +536,9 @@ impl ProcessHandle {
         let Ok(mut killer_opt) = self.killer.lock() else {
             return Ok(());
         };
+        if self.termination_was_requested() {
+            return Err(io::Error::other("process shutdown requested; interrupt not sent"));
+        }
         let Some(killer) = killer_opt.as_mut() else {
             return Ok(());
         };
@@ -555,7 +558,11 @@ impl ProcessHandle {
     /// A finished root's output readers drain to EOF with a bounded cutoff
     /// independently of whether this backend can account for descendants.
     pub fn finish(&self) {
-        self.finish_inner(false);
+        // A late signal or duplicate cleanup may briefly hold the control
+        // gate. Once the native tree is empty it cannot prevent final drain.
+        if self.release_control(false) || self.termination_is_confirmed() {
+            self.release_io();
+        }
     }
 
     /// Release drained I/O, but retain cancellation custody while a completed
@@ -568,10 +575,24 @@ impl ProcessHandle {
     /// Returns whether replay handoff completed. A caller that commits replay
     /// lifecycle state must retry after any in-flight control operation settles.
     pub fn try_finish_for_replay(&self) -> bool {
-        self.has_exited() && self.finish_inner(true)
+        if !self.prepare_replay() {
+            return false;
+        }
+        self.release_io();
+        true
     }
 
-    fn finish_inner(&self, for_replay: bool) -> bool {
+    /// Record normal retirement even if a signal temporarily owns control.
+    /// Output grace and the bounded native reader drain are separate decisions.
+    pub fn prepare_replay(&self) -> bool {
+        if !self.has_exited() {
+            return false;
+        }
+        self.finished_for_replay.store(true, Ordering::Release);
+        self.release_control(true)
+    }
+
+    fn release_control(&self, for_replay: bool) -> bool {
         // Never wait on an in-flight native termination from an async reader.
         // Checking under this gate also closes the check/drop race with kill.
         let Ok(mut killer_opt) = self.killer.try_lock() else {
@@ -582,7 +603,6 @@ impl ProcessHandle {
             return false;
         }
         if for_replay && !self.termination_is_confirmed() {
-            self.finished_for_replay.store(true, Ordering::Release);
             if killer_opt.as_ref().is_some_and(|killer| killer.tree_is_empty().unwrap_or(false)) {
                 self.termination.store(2, Ordering::Release);
                 killer_opt.take();
@@ -593,8 +613,6 @@ impl ProcessHandle {
         } else {
             killer_opt.take();
         }
-        drop(killer_opt);
-        self.release_io();
         true
     }
 
@@ -609,7 +627,9 @@ impl ProcessHandle {
         {
             if self.has_pty {
                 drain_released_pty_reader(handle);
-            } else if self.has_exited() {
+            } else if self.has_exited()
+                || (self.exit_observation_lost() && self.termination_is_confirmed())
+            {
                 let streams = self
                     .reader_abort_handles
                     .lock()
@@ -636,14 +656,12 @@ impl ProcessHandle {
             h.take();
         }
         release_pty_handles(&self.pty_handles);
-        if let Ok(mut resizer) = self.resizer.lock() {
-            resizer.take();
-        }
     }
 
     /// Request asynchronous best-effort teardown without a foreground native
     /// wait. Explicit callers that need a disposition use request_terminate.
     pub fn schedule_termination(self: &Arc<Self>) {
+        self.begin_termination();
         if self.cleanup_scheduled.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -690,6 +708,7 @@ impl ProcessHandle {
 impl Drop for ProcessHandle {
     fn drop(&mut self) {
         if self.finished_for_replay.load(Ordering::Acquire)
+            && !self.termination_was_requested()
             && self.termination.load(Ordering::Acquire) == 0
         {
             // Replay expiry is not an explicit cancellation. Preserve legitimate
@@ -752,42 +771,6 @@ pub(crate) fn retain_terminator(killer: Box<dyn ChildTerminator>) {
             "could not start tree cleanup reconciliation; shutdown uncertain, terminator retained: {error}"
         ),
     );
-}
-
-/// Combine split stdout/stderr receivers into a lossy broadcast convenience receiver.
-/// Slow consumers may lag and lose chunks; retain split receivers for exact byte delivery.
-pub fn combine_output_receivers(
-    mut stdout_rx: mpsc::Receiver<Vec<u8>>,
-    mut stderr_rx: mpsc::Receiver<Vec<u8>>,
-) -> broadcast::Receiver<Vec<u8>> {
-    let (combined_tx, combined_rx) = broadcast::channel(256);
-    tokio::spawn(async move {
-        let mut stdout_open = true;
-        let mut stderr_open = true;
-
-        loop {
-            tokio::select! {
-                stdout = stdout_rx.recv(), if stdout_open => match stdout {
-                    Some(chunk) => {
-                        let _ = combined_tx.send(chunk);
-                    }
-                    None => {
-                        stdout_open = false;
-                    }
-                },
-                stderr = stderr_rx.recv(), if stderr_open => match stderr {
-                    Some(chunk) => {
-                        let _ = combined_tx.send(chunk);
-                    }
-                    None => {
-                        stderr_open = false;
-                    }
-                },
-                else => break,
-            }
-        }
-    });
-    combined_rx
 }
 
 /// Return value from PTY or pipe spawn helpers.

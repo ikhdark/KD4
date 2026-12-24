@@ -373,20 +373,6 @@ pub(crate) fn reject_stale_delta(token: &RetentionIndexToken) {
     transition_current_root_to_dirty(&mut registry, &token.root);
 }
 
-pub(crate) fn note_completed_protection_reconciliation(root: &Path, installed_mode: RetentionModeKind) {
-    let mut registry = lock_retention_registry();
-    let Some(state) = registry.roots.get_mut(root) else {
-        return;
-    };
-    if installed_mode != RetentionModeKind::Indexed
-        && let RetentionRootMode::ScanOnly {
-            operations_since_probe,
-        } = &mut state.mode
-    {
-        *operations_since_probe = operations_since_probe.saturating_add(1);
-    }
-}
-
 pub(super) fn publish_observed_record(token: &RetentionIndexToken, record: ArtifactRetentionRecord) {
     // A read repairs the index but does not advance mutation or rescan counters.
     publish_index_delta(token, |index| index.insert(record));

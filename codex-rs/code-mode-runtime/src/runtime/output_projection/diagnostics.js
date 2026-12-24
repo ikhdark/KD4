@@ -259,7 +259,8 @@
         const stream = name && display[name];
         if (typeof stream === 'string' && stream.length >= 64) {
           if (stream === terminalOutput.value) display[name] = {same_as: 'terminal.output'};
-          else if (stringReplaceAll(stream, '\r\n', '\n') === terminalOutput.value)
+          else if (stringReplaceAll(stream, '\r\n', '\n') === terminalOutput.value &&
+              stringReplaceAll(terminalOutput.value, '\n', '\r\n') === stream)
             display[name] = {same_as: 'terminal.output', line_endings: 'crlf'};
         }
       }

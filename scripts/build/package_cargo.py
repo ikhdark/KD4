@@ -130,8 +130,6 @@ def build_source_binaries(
     profile: str,
     entrypoint_bin: Path | None,
     code_mode_host_bin: Path | None,
-    reuse_existing: bool = False,
-    force_rebuild: bool = False,
     release_version: str | None = None,
 ) -> SourceBuildOutputs:
     validate_prebuilt_executable_targets(
@@ -144,14 +142,14 @@ def build_source_binaries(
         code_mode_host_bin=code_mode_host_bin,
     )
 
-    requested_binaries = source_binaries_for_target(
+    binaries = source_binaries_for_target(
         variant,
         build_entrypoint=entrypoint_bin is None,
         build_code_mode_host=code_mode_host_bin is None,
     )
     target_dir = (
         cargo_package_target_dir(spec, profile)
-        if requested_binaries
+        if binaries
         else package_target_base(spec, profile)
     )
     output_dir = cargo_profile_output_dir(spec, profile, target_dir=target_dir)
@@ -171,49 +169,22 @@ def build_source_binaries(
         cargo_build_env(
             spec, profile, target_dir=target_dir, release_version=release_version
         )
-        if requested_binaries
+        if binaries
         else None
     )
     if build_env is not None:
         reject_rustflags_overrides(build_env)
-    # Evidence belongs to this invocation only. Reuse discovers it lazily;
-    # a build fills any missing observations before invoking Cargo.
-    observation: dict[str, dict] = {}
-    reused_outputs: dict[str, dict] = {}
-    binaries = binaries_missing_for_reuse(
-        requested_binaries,
-        build_env=build_env,
-        outputs=outputs,
-        variant=variant,
-        target_dir=target_dir,
-        spec=spec,
-        profile=profile,
-        reuse_existing=reuse_existing,
-        force_rebuild=force_rebuild,
-        cargo=cargo,
-        release_version=release_version,
-        observation=observation,
-        reused_outputs=reused_outputs,
-    )
-    if requested_binaries and not binaries:
-        print(
-            "package cargo reuse: "
-            f"bins={','.join(requested_binaries)} target_dir={target_dir}"
-        )
 
     if binaries:
-        previous_stamp = observation.get("stamp") or read_source_build_stamp(target_dir)
-        if "source" not in observation:
-            observation["source"] = source_tree_fingerprint()
-        if "recipe" not in observation:
-            observation["recipe"] = build_recipe_fingerprint(
-                spec=spec,
-                profile=profile,
-                cargo=cargo,
-                release_version=release_version,
-                build_env=build_env,
-            )
-        recipe = observation["recipe"]
+        previous_stamp = read_source_build_stamp(target_dir)
+        source = source_tree_fingerprint()
+        recipe = build_recipe_fingerprint(
+            spec=spec,
+            profile=profile,
+            cargo=cargo,
+            release_version=release_version,
+            build_env=build_env,
+        )
         base = package_target_base(spec, profile)
         expected_target = _target_for_tools(
             base, recipe["tools"], recipe["external_inputs"], spec=spec, profile=profile
@@ -239,24 +210,17 @@ def build_source_binaries(
                 previous_stamp,
                 spec=spec,
                 profile=profile,
-                variant=variant,
-                recipe=observation["recipe"],
+                recipe=recipe,
             )
-            and source_build_stamp_source_matches(
-                previous_stamp, source=observation["source"]
-            )
+            and source_build_stamp_source_matches(previous_stamp, source=source)
         )
+        # A Cargo success does not repair timestamp freshness when content
+        # changed, the old receipt was lost, or a proven output changed.
         native_target_proven = (
             inputs_match
             and previous_stamp.get("native_target_proven") is True
-            and native_outputs_match(previous_stamp, requested_binaries, outputs, variant)
+            and native_outputs_match(previous_stamp, binaries, outputs, variant)
         )
-        if not native_target_proven:
-            # A Cargo success does not repair timestamp freshness when content
-            # changed, the old receipt was lost, or a proven output changed.
-            # Do not carry an output selected for reuse across invalidation.
-            binaries = requested_binaries
-            reused_outputs.clear()
         explicit_in_target = any(
             path is not None and path.resolve().is_relative_to(target_dir)
             for path in (entrypoint_bin, code_mode_host_bin)
@@ -268,7 +232,7 @@ def build_source_binaries(
             reason = "no previous stamp"
         else:
             changes = package_source_changes(
-                previous_stamp.get("source"), observation["source"]
+                previous_stamp.get("source"), source
             )
             changes += package_recipe_changes(previous_stamp.get("build_recipe"), recipe)
             reason = (
@@ -351,10 +315,9 @@ def build_source_binaries(
             profile=profile,
             variant=variant,
             outputs=outputs,
-            proven_binaries=requested_binaries,
-            source_before=observation["source"],
-            recipe_before=observation["recipe"],
-            reused_outputs=reused_outputs,
+            proven_binaries=binaries,
+            source_before=source,
+            recipe_before=recipe,
             previous_stamp=previous_stamp,
             native_target_proven=native_target_proven,
             build_env=build_env,
@@ -996,76 +959,6 @@ def cargo_profile_dirname(profile: str) -> str:
     return profile
 
 
-def binaries_missing_for_reuse(
-    binaries: list[str],
-    *,
-    outputs: SourceBuildOutputs,
-    variant: PackageVariant,
-    target_dir: Path,
-    spec: TargetSpec,
-    profile: str,
-    reuse_existing: bool,
-    force_rebuild: bool,
-    cargo: str = "cargo",
-    release_version: str | None = None,
-    build_env: dict[str, str] | None = None,
-    observation: dict[str, dict] | None = None,
-    reused_outputs: dict[str, dict] | None = None,
-) -> list[str]:
-    if force_rebuild or not reuse_existing:
-        return binaries
-
-    stamp = read_source_build_stamp(target_dir, variant=variant)
-    if stamp is None:
-        return binaries
-    if observation is not None:
-        observation["stamp"] = stamp
-
-    stamp_outputs = stamp.get("outputs")
-    if not isinstance(stamp_outputs, dict):
-        return binaries
-
-    missing = []
-    for binary in binaries:
-        output_key = source_output_key_for_binary(binary, variant=variant)
-        output = expected_output_for_binary(
-            binary,
-            outputs=outputs,
-            variant=variant,
-        )
-        if not source_output_matches_fingerprint(output, stamp_outputs.get(output_key)):
-            missing.append(binary)
-
-    if missing == binaries:
-        return binaries
-    if observation is None:
-        observation = {}
-    observation["recipe"] = build_recipe_fingerprint(
-        spec=spec,
-        profile=profile,
-        cargo=cargo,
-        release_version=release_version,
-        build_env=build_env,
-    )
-    if not source_build_stamp_metadata_matches(
-        stamp,
-        spec=spec,
-        profile=profile,
-        variant=variant,
-        recipe=observation["recipe"],
-    ):
-        return binaries
-    observation["source"] = source_tree_fingerprint()
-    if not source_build_stamp_source_matches(stamp, source=observation["source"]):
-        return binaries
-    if reused_outputs is not None:
-        for binary in binaries:
-            if binary not in missing:
-                key = source_output_key_for_binary(binary, variant=variant)
-                reused_outputs[key] = stamp_outputs[key]
-    return missing
-
-
 def expected_output_for_binary(
     binary: str,
     *,
@@ -1138,10 +1031,9 @@ def write_source_build_stamp(
     cargo: str = "cargo",
     release_version: str | None = None,
     build_env: dict[str, str] | None = None,
-    proven_binaries: list[str] | None = None,
-    source_before: dict | None = None,
-    recipe_before: dict | None = None,
-    reused_outputs: dict[str, dict] | None = None,
+    proven_binaries: list[str],
+    source_before: dict,
+    recipe_before: dict,
     previous_stamp: dict | None = None,
     native_target_proven: bool = False,
 ) -> None:
@@ -1158,25 +1050,17 @@ def write_source_build_stamp(
             build_env=build_env,
         ),
         "source": source_tree_fingerprint(),
-        "outputs": (
-            source_output_fingerprints(outputs)
-            if proven_binaries is None
-            else {
-                source_output_key_for_binary(
-                    binary, variant=variant
-                ): source_output_fingerprint(
-                    expected_output_for_binary(binary, outputs=outputs, variant=variant)
-                )
-                for binary in proven_binaries
-            }
-        ),
+        "outputs": {
+            source_output_key_for_binary(
+                binary, variant=variant
+            ): source_output_fingerprint(
+                expected_output_for_binary(binary, outputs=outputs, variant=variant)
+            )
+            for binary in proven_binaries
+        },
     }
     path = source_build_stamp_path(target_dir)
-    for key, fingerprint in (reused_outputs or {}).items():
-        if stamp["outputs"].get(key) != fingerprint:
-            path.unlink(missing_ok=True)
-            raise RuntimeError(f"package reused output changed during build: {key}")
-    if source_before is not None and (
+    if (
         (source_before.get("status") == "ok" and stamp["source"] != source_before)
         or stamp["build_recipe"] != recipe_before
     ):
@@ -1191,7 +1075,7 @@ def write_source_build_stamp(
             "package build inputs changed during build; "
             f"retry packaging: {', '.join(changes)}"
         )
-    if source_before is not None and (
+    if (
         source_before.get("status") != "ok"
         or not recipe_inputs_qualified(stamp["build_recipe"])
     ):
@@ -1209,7 +1093,6 @@ def write_source_build_stamp(
             previous_stamp,
             spec=spec,
             profile=profile,
-            variant=variant,
             recipe=stamp["build_recipe"],
         )
         and source_build_stamp_source_matches(previous_stamp, source=stamp["source"])
@@ -1266,7 +1149,6 @@ def source_build_stamp_matches(
         stamp,
         spec=spec,
         profile=profile,
-        variant=variant,
         recipe=recipe,
     ):
         detail = package_input_diagnostic({"status": "ok"}, recipe)
@@ -1298,25 +1180,10 @@ def source_build_stamp_metadata_matches(
     *,
     spec: TargetSpec,
     profile: str,
-    variant: PackageVariant,
-    cargo: str = "cargo",
-    release_version: str | None = None,
-    build_env: dict[str, str] | None = None,
-    recipe: dict | None = None,
+    recipe: dict,
 ) -> bool:
     if stamp.get("target") != spec.target or stamp.get("profile") != profile:
         return False
-    recipe = (
-        recipe
-        if recipe is not None
-        else build_recipe_fingerprint(
-            spec=spec,
-            profile=profile,
-            cargo=cargo,
-            release_version=release_version,
-            build_env=build_env,
-        )
-    )
     return recipe_inputs_qualified(recipe) and stamp.get("build_recipe") == recipe
 
 
@@ -1654,9 +1521,7 @@ def external_input_fingerprint(
                 relative = entry.relative_to(path)
                 if name == ".git":
                     continue
-                if entry.is_symlink() or (
-                    hasattr(entry, "is_junction") and entry.is_junction()
-                ):
+                if entry.is_symlink() or entry.is_junction():
                     raise ValueError(f"opaque local link: {entry}")
                 if entry.is_file():
                     fingerprint = source_output_fingerprint(entry)
@@ -2093,10 +1958,7 @@ def files_fingerprint(paths: tuple[Path, ...]) -> dict[str, object]:
     }
 
 
-def source_build_stamp_source_matches(
-    stamp: dict, *, source: dict | None = None
-) -> bool:
-    source = source if source is not None else source_tree_fingerprint()
+def source_build_stamp_source_matches(stamp: dict, *, source: dict) -> bool:
     return source.get("status") == "ok" and stamp.get("source") == source
 
 
@@ -2210,13 +2072,6 @@ def run_git_bytes(git: str, phase: str, *args: str) -> bytes:
                 cause += f": {prefix}{tail}"
             raise SourceGitError(f"Git {phase}: {cause}") from error
         return completed.stdout
-
-
-def source_output_fingerprints(outputs: SourceBuildOutputs) -> dict[str, dict | None]:
-    return {
-        "entrypoint_bin": source_output_fingerprint(outputs.entrypoint_bin),
-        "code_mode_host_bin": source_output_fingerprint(outputs.code_mode_host_bin),
-    }
 
 
 def source_output_fingerprint(path: Path | None) -> dict | None:

@@ -76,6 +76,13 @@ fn path_json(path: &std::path::Path) -> serde_json::Value {
     }
 }
 
+pub(super) fn process_handle(args: &serde_json::Value) -> Option<(u32, uuid::Uuid)> {
+    Some((
+        u32::try_from(args["session_id"].as_u64()?).ok()?,
+        uuid::Uuid::parse_str(args["incarnation"].as_str()?).ok()?,
+    ))
+}
+
 /// The native process collector validates the incarnation before returning
 /// a terminal receipt. A waiter subscription, live poll, stdin write, or
 /// retired handle on its own is not that proof.
@@ -86,17 +93,13 @@ pub(crate) fn record_process_collection(attempt: &mut OperationAttempt, output: 
     let Ok(arguments) = serde_json::from_str::<serde_json::Value>(arguments) else {
         return;
     };
-    if !arguments["chars"].as_str().unwrap_or_default().is_empty()
-        || ["terminate", "close_stdin", "status_only", "__codex_record_build_wait_timeout"]
-            .iter().any(|key| arguments[*key].as_bool() == Some(true))
-        || !arguments["event_filter"].is_null()
+    if arguments["__codex_record_build_wait_timeout"] == true
+        || !codex_code_mode::interaction::ordinary_interaction(&arguments)
+            .is_some_and(|intent| intent.passive)
     {
         return;
     }
-    let (Some(session_id), Some(incarnation)) = (
-        arguments["session_id"].as_u64().and_then(|id| u32::try_from(id).ok()),
-        arguments["incarnation"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()),
-    ) else {
+    let Some((session_id, incarnation)) = process_handle(&arguments) else {
         return;
     };
     if !matches!(output.outcome_for_logging(),

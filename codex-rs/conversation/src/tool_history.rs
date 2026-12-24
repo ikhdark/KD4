@@ -299,6 +299,11 @@ pub struct WorkspaceEvidenceObservation {
 }
 
 impl ToolHistoryState {
+    pub fn pending_operation_calls(&self) -> std::collections::BTreeSet<(String, String)> {
+        self.operation_attempts.iter().flat_map(|(operation, attempts)| attempts.pending(operation))
+            .map(|attempt| (attempt.turn_id.clone(), attempt.model_call_id().to_owned())).collect()
+    }
+
     pub fn operation_attempt_advisory(
         &self,
         attempt: &crate::operation_history::OperationAttempt,
@@ -525,34 +530,8 @@ fn has_non_text_output(item: &ResponseItem) -> bool {
     items.iter().any(|item| !matches!(item, FunctionCallOutputContentItem::InputText { .. }))
 }
 
-fn output_text_parts(items: &[FunctionCallOutputContentItem]) -> impl Iterator<Item = &str> {
-    items.iter().filter_map(|item| match item {
-        FunctionCallOutputContentItem::InputText { text } => Some(text.as_str()),
-        FunctionCallOutputContentItem::InputImage { .. }
-        | FunctionCallOutputContentItem::EncryptedContent { .. } => None,
-    })
-}
-
 fn canonical_model_visible_output_text(body: &FunctionCallOutputBody) -> Option<Cow<'_, str>> {
-    match body {
-        FunctionCallOutputBody::Text(text) => Some(Cow::Borrowed(text)),
-        FunctionCallOutputBody::ContentItems(items) => {
-            let mut text_items = output_text_parts(items);
-            let first = text_items.next()?;
-            let Some(second) = text_items.next() else {
-                return Some(Cow::Borrowed(first));
-            };
-            let mut joined = String::with_capacity(first.len() + second.len() + 1);
-            joined.push_str(first);
-            joined.push('\n');
-            joined.push_str(second);
-            for text in text_items {
-                joined.push('\n');
-                joined.push_str(text);
-            }
-            Some(Cow::Owned(joined))
-        }
-    }
+    body.joined_text()
 }
 
 /// Replace only text, preserving images and opaque parts in their original order.
@@ -582,16 +561,8 @@ fn textual_output_identity(item: &ResponseItem) -> Option<(&str, &str)> {
 }
 
 fn model_visible_output_text(body: &FunctionCallOutputBody) -> Option<&str> {
-    match body {
-        FunctionCallOutputBody::Text(text) => Some(text),
-        FunctionCallOutputBody::ContentItems(items) => {
-            let mut text_items = output_text_parts(items);
-            let text = text_items.next()?;
-            text_items.next().is_none().then_some(text)
-        }
-    }
+    body.single_text()
 }
-
 pub(crate) fn item_call_id(item: &ResponseItem) -> Option<&str> {
     crate::tool_occurrence::history_identity(item).map(|(_, _, id)| id)
 }

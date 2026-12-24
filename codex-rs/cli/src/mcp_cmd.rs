@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -86,13 +87,13 @@ pub struct RemoveArgs {
 }
 
 impl McpCli {
-    pub async fn run(self, loader_overrides: LoaderOverrides) -> Result<()> {
+    pub async fn run(self, loader_overrides: LoaderOverrides, cwd: Option<PathBuf>) -> Result<()> {
         let McpCli {
             config_overrides,
             subcommand,
         } = self;
 
-        let config = load_command_config(&config_overrides, loader_overrides).await?;
+        let config = load_command_config(&config_overrides, loader_overrides, cwd).await?;
 
         match subcommand {
             McpSubcommand::List(args) => {
@@ -116,6 +117,7 @@ impl McpCli {
 async fn load_command_config(
     config_overrides: &CliConfigOverrides,
     loader_overrides: LoaderOverrides,
+    cwd: Option<PathBuf>,
 ) -> Result<Config> {
     let overrides = config_overrides
         .parse_overrides()
@@ -123,6 +125,7 @@ async fn load_command_config(
     ConfigBuilder::default()
         .cli_overrides(overrides)
         .loader_overrides(loader_overrides)
+        .fallback_cwd(cwd)
         .build()
         .await
         .context("failed to load configuration")
@@ -210,6 +213,46 @@ async fn load_configured_servers(config: &Config) -> HashMap<String, McpServerCo
     configured_mcp_servers(&config.to_mcp_config(&plugins_manager).await)
 }
 
+fn inspection_json(name: &str, server: &McpServerConfig, show_secrets: bool) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "enabled": server.enabled,
+        "required": server.required,
+        "supports_parallel_tool_calls": server.supports_parallel_tool_calls,
+        "default_tools_approval_mode": server.default_tools_approval_mode,
+        "tools": server.tools,
+        "disabled_reason": server.disabled_reason.as_ref().map(ToString::to_string),
+        "command": server.command,
+        "args": server.args,
+        "env": inspection_values(server.env.as_ref(), show_secrets),
+        "env_vars": server.env_vars,
+        "cwd": server.cwd,
+        "enabled_tools": server.enabled_tools,
+        "disabled_tools": server.disabled_tools,
+        "startup_timeout_sec": server
+            .startup_timeout_sec
+            .map(|timeout| timeout.as_secs_f64()),
+        "tool_timeout_sec": server
+            .tool_timeout_sec
+            .map(|timeout| timeout.as_secs_f64()),
+    })
+}
+
+fn print_approval_modes(server: &McpServerConfig) -> Result<()> {
+    if let Some(approval_mode) = server.default_tools_approval_mode {
+        let approval_mode = approval_mode.as_str();
+        out_println!("  default_tools_approval_mode: {approval_mode}")?;
+    }
+    let mut tools = server.tools.iter().collect::<Vec<_>>();
+    tools.sort_by_key(|(name, _)| *name);
+    for (name, tool) in tools {
+        if let Some(mode) = tool.approval_mode {
+            out_println!("  tools.{name:?}.approval_mode: {}", mode.as_str())?;
+        }
+    }
+    Ok(())
+}
+
 async fn run_list(config: &Config, list_args: ListArgs) -> Result<()> {
     let mcp_servers = load_configured_servers(config).await;
     let mut entries: Vec<_> = mcp_servers.iter().collect();
@@ -218,23 +261,7 @@ async fn run_list(config: &Config, list_args: ListArgs) -> Result<()> {
     if list_args.json {
         let json_entries: Vec<_> = entries
             .into_iter()
-            .map(|(name, cfg)| {
-                serde_json::json!({
-                    "name": name,
-                    "enabled": cfg.enabled,
-                    "required": cfg.required,
-                    "supports_parallel_tool_calls": cfg.supports_parallel_tool_calls,
-                    "default_tools_approval_mode": cfg.default_tools_approval_mode,
-                    "disabled_reason": cfg.disabled_reason.as_ref().map(ToString::to_string),
-                    "command": cfg.command,
-                    "args": cfg.args,
-                    "env": inspection_values(cfg.env.as_ref(), list_args.show_secrets),
-                    "env_vars": cfg.env_vars,
-                    "cwd": cfg.cwd,
-                    "startup_timeout_sec": cfg.startup_timeout_sec.map(|timeout| timeout.as_secs_f64()),
-                    "tool_timeout_sec": cfg.tool_timeout_sec.map(|timeout| timeout.as_secs_f64()),
-                })
-            })
+            .map(|(name, cfg)| inspection_json(name, cfg, list_args.show_secrets))
             .collect();
         let output = serde_json::to_string_pretty(&json_entries)?;
         out_println!("{output}")?;
@@ -331,27 +358,11 @@ async fn run_get(config: &Config, get_args: GetArgs) -> Result<()> {
     };
 
     if get_args.json {
-        let output = serde_json::to_string_pretty(&serde_json::json!({
-            "name": get_args.name,
-            "enabled": server.enabled,
-            "required": server.required,
-            "supports_parallel_tool_calls": server.supports_parallel_tool_calls,
-            "default_tools_approval_mode": server.default_tools_approval_mode,
-            "disabled_reason": server.disabled_reason.as_ref().map(ToString::to_string),
-            "command": server.command,
-            "args": server.args,
-            "env": inspection_values(server.env.as_ref(), get_args.show_secrets),
-            "env_vars": server.env_vars,
-            "cwd": server.cwd,
-            "enabled_tools": server.enabled_tools.clone(),
-            "disabled_tools": server.disabled_tools.clone(),
-            "startup_timeout_sec": server
-                .startup_timeout_sec
-                .map(|timeout| timeout.as_secs_f64()),
-            "tool_timeout_sec": server
-                .tool_timeout_sec
-                .map(|timeout| timeout.as_secs_f64()),
-        }))?;
+        let output = serde_json::to_string_pretty(&inspection_json(
+            &get_args.name,
+            server,
+            get_args.show_secrets,
+        ))?;
         out_println!("{output}")?;
         return Ok(());
     }
@@ -362,7 +373,7 @@ async fn run_get(config: &Config, get_args: GetArgs) -> Result<()> {
         } else {
             out_println!("{name} (disabled)", name = get_args.name)?;
         }
-        return Ok(());
+        return print_approval_modes(server);
     }
 
     out_println!("{}", get_args.name)?;
@@ -404,10 +415,7 @@ async fn run_get(config: &Config, get_args: GetArgs) -> Result<()> {
     if let Some(timeout) = server.tool_timeout_sec {
         out_println!("  tool_timeout_sec: {}", timeout.as_secs_f64())?;
     }
-    if let Some(approval_mode) = server.default_tools_approval_mode {
-        let approval_mode = approval_mode.as_str();
-        out_println!("  default_tools_approval_mode: {approval_mode}")?;
-    }
+    print_approval_modes(server)?;
     // The remove command can edit only the global config. An entry there
     // may be an overlay, so removing it need not remove the effective server.
     match load_global_mcp_server_names(&config.codex_home).await {

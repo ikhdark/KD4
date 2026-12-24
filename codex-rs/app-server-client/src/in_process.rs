@@ -152,7 +152,7 @@ type InProcessCommand = ClientCommand<InProcessRequest, IoResult<()>>;
 /// Async facade over the in-process app-server runtime.
 ///
 /// This type owns a worker task that bridges between:
-/// - caller-facing async `mpsc` channels used by TUI/exec
+/// - caller-facing async `mpsc` channels used by exec
 /// - [`codex_app_server::in_process::InProcessClientHandle`], which speaks to
 ///   the embedded `MessageProcessor`
 ///

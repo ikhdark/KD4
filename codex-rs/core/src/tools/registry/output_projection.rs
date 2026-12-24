@@ -489,13 +489,16 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             } else {
                 ProjectionRecoveryScope::PrefixDiscovery
             };
-            let compact = serde_json::json!({
+            let mut compact = serde_json::json!({
                 "output_truncated": true,
                 "artifact_id": artifact_id,
                 "recovery_tool": "read_tool_output",
                 "recovery_scope": scope,
                 "recovery": cell_recovery(&artifact_id),
             });
+            if let Some(directory) = essential_inline.get("nested_result_directory") {
+                compact["nested_result_directory"] = directory.clone();
+            }
             let fits = fits_cell_packet;
             let mut compact_text = || {
                 let full = format!("{qualified}\n{compact}");

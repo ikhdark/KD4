@@ -31,6 +31,8 @@ use crate::unified_exec::cold_start_yield_allowance;
 use crate::unified_exec::generate_chunk_id;
 use crate::unified_exec::process::OutputHandles;
 use crate::unified_exec::process::UnifiedExecProcess;
+pub(crate) use codex_code_mode::command_outcome::NESTED_POLL_MARGIN;
+use codex_code_mode::command_outcome::OUTPUT_FINALIZATION_RESERVE;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandSource;
 use codex_protocol::protocol::ToolLifecycleWakeReason;
@@ -55,18 +57,9 @@ use cleanup::run_pending_process_cleanup;
 use completion::finish_exited_process_result;
 
 const INITIAL_OUTPUT_QUIET_PERIOD: Duration = Duration::from_millis(250);
-// Keep snapshot, terminal bookkeeping and acknowledgement inside the manager's
-// budget, separate from both the observation window and transport headroom.
-const OUTPUT_FINALIZATION_RESERVE: Duration = Duration::from_millis(250);
 // Failure confirmation can take longer than a foreground tool can wait. The
 // session terminal tracker keeps that work owned after a structured handback.
 const FAILURE_HANDBACK_GRACE: Duration = Duration::from_secs(2);
-/// Headroom reserved inside a nested call's budget for returning the result
-/// through dispatch and transport to the runtime wrapper.
-///
-/// Observation stops this early so the wrapper receives a yielded process
-/// handle instead of dropping the call at its own hard deadline.
-pub(crate) const NESTED_POLL_MARGIN: Duration = Duration::from_millis(2_000);
 
 /// Latest instant this call may still be observing output, given the runtime
 /// wrapper's hard deadline. `None` when no wrapper bounds the call.

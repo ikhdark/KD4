@@ -77,17 +77,6 @@ impl PrefixPattern {
                 .zip(args)
                 .all(|(pattern, arg)| pattern.matches(arg))
     }
-
-    fn matches_exact(&self, cmd: &[String]) -> bool {
-        cmd.split_first().is_some_and(|(program, args)| {
-            program == self.first.as_ref() && self.matches_args(args)
-        })
-    }
-
-    pub fn matches_prefix(&self, cmd: &[String]) -> Option<Vec<String>> {
-        self.matches_exact(cmd)
-            .then(|| cmd[..=self.rest.len()].to_vec())
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -123,23 +112,6 @@ impl RuleMatch {
     pub(crate) fn most_restrictive_decision(matches: &[Self]) -> Option<Decision> {
         matches.iter().map(Self::decision).max()
     }
-
-    pub fn with_resolved_program(self, resolved_program: &AbsolutePathBuf) -> Self {
-        match self {
-            Self::PrefixRuleMatch {
-                matched_prefix,
-                decision,
-                justification,
-                ..
-            } => Self::PrefixRuleMatch {
-                matched_prefix,
-                decision,
-                resolved_program: Some(resolved_program.clone()),
-                justification,
-            },
-            other => other,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -168,12 +140,6 @@ impl PrefixRule {
             resolved_program: resolved.cloned(),
             justification: self.justification.as_deref().map(str::to_owned),
         }
-    }
-
-    pub fn matches(&self, cmd: &[String]) -> Option<RuleMatch> {
-        self.pattern
-            .matches_exact(cmd)
-            .then(|| self.materialize_match(cmd, None))
     }
 }
 

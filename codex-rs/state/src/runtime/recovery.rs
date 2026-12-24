@@ -206,33 +206,11 @@ impl std::error::Error for RuntimeDbInitError {
     }
 }
 
-/// Move one Codex runtime SQLite database out of the way so that database can
-/// be recreated without discarding unrelated runtime databases.
-pub async fn backup_runtime_db_for_fresh_start(
-    db_path: &Path,
-) -> std::io::Result<Vec<RuntimeDbBackup>> {
-    let path = db_path.to_path_buf();
-    let home = path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("database has no parent"))?;
-    if let Some(backups) = repair_obstructed_sqlite_home(home).await? {
-        return Ok(backups);
-    }
-    let owners = lock_runtime_initialization(home, Some(&path)).await?;
-    tokio::spawn(async move {
-        // Once backup starts, keep ownership through the last filesystem move.
-        let _owners = owners;
-        backup_runtime_db_files(&path).await
-    })
-    .await
-    .map_err(std::io::Error::other)?
-}
-
 /// An obstructing file can't contain the normal lock directory. Use a lock in
 /// its backup directory (which recovery already needs to create) and recheck
 /// the obstruction under that lock. No database can be open at the file.
 /// `Some` means this path observed an obstruction, even if another owner
-/// moved it first. A force-backup caller must not then move the fresh database.
+/// moved it first. Recovery must recheck the database under the new lock.
 pub(super) async fn repair_obstructed_sqlite_home(
     home: &Path,
 ) -> std::io::Result<Option<Vec<RuntimeDbBackup>>> {

@@ -445,7 +445,7 @@ impl ThreadState {
         items: &[RolloutItem],
     ) -> std::io::Result<PreparedTurnIndex> {
         codex_rollout::ensure_rollout_source_integrity(items)?;
-        let (index, _) = Self::project_turn_index(items);
+        let (index, _) = Self::project_turn_index(items)?;
         Ok(PreparedTurnIndex(index))
     }
 
@@ -472,7 +472,7 @@ impl ThreadState {
         Ok(())
     }
 
-    fn project_turn_index(items: &[RolloutItem]) -> (ThreadTurnIndex, ThreadHistoryBuilder) {
+    fn project_turn_index(items: &[RolloutItem]) -> std::io::Result<(ThreadTurnIndex, ThreadHistoryBuilder)> {
         let mut index = ThreadTurnIndex::default();
         let mut builder = ThreadHistoryBuilder::new();
         for item in items {
@@ -483,6 +483,7 @@ impl ThreadState {
                 index.usage.insert(id.to_owned(), info.clone());
             }
             let changes = builder.handle_rollout_item_with_changes(item);
+            builder.ensure_unambiguous_turn_ids()?;
             for turn_id in changes
                 .changed_turns
                 .iter()
@@ -496,7 +497,7 @@ impl ThreadState {
             index.apply_changes(changes);
         }
         index.implicit_boundaries = builder.take_implicit_rollback_boundaries();
-        (index, builder)
+        Ok((index, builder))
     }
 
     fn install_turn_index(&mut self, mut index: ThreadTurnIndex, source_partial: bool) {
@@ -756,7 +757,7 @@ impl ThreadState {
         let (turn_index, current_turn_history) = if needs_index {
             // The index collects change sets from the same builder that
             // tracks the listener's active turn. Reuse that replay.
-            let (index, history) = Self::project_turn_index(items);
+            let (index, history) = Self::project_turn_index(items)?;
             // Installing the index can retire the live implicit turn. Keep
             // the projected fallback until the listener chooses its history.
             (Some(index), Some(history))
@@ -766,8 +767,9 @@ impl ThreadState {
                 for item in items {
                     history.handle_rollout_item(item);
                 }
-                history
-            });
+                history.ensure_unambiguous_turn_ids()?;
+                Ok::<_, std::io::Error>(history)
+            }).transpose()?;
             (None, history)
         };
         Ok(PreparedResumeHistory { turn_index, current_turn_history })

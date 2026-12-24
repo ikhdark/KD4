@@ -282,9 +282,10 @@ pub(super) async fn assess_completion_state(
     tracker: &SharedTurnDiffTracker,
     mutation_revision: u64,
     hook_may_have_changed_state: bool,
+    delivery: Option<&crate::session::candidate_review::DeliveryScope>,
     native_delivery_environment: Option<&crate::session::turn_context::TurnEnvironment>,
     cancellation: &CancellationToken,
-) -> codex_protocol::protocol::TurnCompletionAssessment {
+) -> (codex_protocol::protocol::TurnCompletionAssessment, bool) {
     let (changed_existing, uncertain_contents) = {
         let tracker = tracker.lock().await;
         (
@@ -314,6 +315,31 @@ pub(super) async fn assess_completion_state(
         "A Stop/SubagentStop hook may have changed workspace state. Earlier validation does not cover effects outside the re-observed inputs. The hook was not replayed to verify its effects.".to_string()
     });
     let mut assessment = execution.completion_assessment(mutation_revision, hook_gap);
+    let mut stale_delivery = false;
+    if !turn_context.session_source.is_non_root_agent()
+        && (execution.plan_snapshot().is_some() || delivery.is_some())
+    {
+        let (current, coverage) = crate::session::candidate_review::current(sess, turn_context, tracker).await;
+        if let Some(scope) = delivery {
+            stale_delivery = if hook_may_have_changed_state {
+                !scope.unchanged_after_hook(sess, turn_context).await
+            } else {
+                !current.is_ok_and(|now| scope.matches(&now))
+            };
+        }
+        if let Some(coverage) = coverage {
+            if let Some(gap) = coverage.gap {
+                crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
+                    &mut assessment.task_disposition, "candidate review coverage",
+                );
+                assessment.verification_gaps.push(gap);
+            }
+            assessment.advisories.extend(coverage.notices);
+            if let Some(disposition) = assessment.task_disposition.as_mut() {
+                disposition.evidence_refs.extend(coverage.references);
+            }
+        }
+    }
     // A native final can bypass the next sampling pass and its input notice.
     if let Some(environment) = native_delivery_environment {
         let drift = crate::tools::handlers::workspace::compilation::reconcile(
@@ -361,7 +387,7 @@ pub(super) async fn assess_completion_state(
         .await;
         sess.note_steering(turn_context, "warning", "completion_advisory").await;
     }
-    assessment
+    (assessment, stale_delivery)
 }
 
 pub(super) async fn run_completion_stop_hook(
@@ -378,8 +404,13 @@ pub(super) async fn run_completion_stop_hook(
     }
     // Use the same hook registry and dispatch evidence for the workspace lease
     // decision, the preview and execution.
-    let hooks = sess.hooks();
-    let dispatched_mcp_servers = turn_context.dispatched_mcp_servers();
+    let parent = crate::hook_runtime::lifecycle_owner(turn_context);
+    let (owner, owner_turn, owner_tracker, owner_cancel) = match &parent {
+        Some(p) => (&p.session, &p.turn, &p.tracker, &p.cancel),
+        None => (sess, turn_context, tracker, cancellation),
+    };
+    let hooks = owner.hooks();
+    let dispatched_mcp_servers = owner_turn.dispatched_mcp_servers();
     let event = completion_stop_hook_event(&turn_context.session_source);
     let (stop, mutation_receipt, failure) = if event.is_some_and(|event| {
         hooks.has_terminal_handler_for(event, &dispatched_mcp_servers)
@@ -395,15 +426,17 @@ pub(super) async fn run_completion_stop_hook(
         }
         let hook_session = Arc::clone(sess);
         let hook_turn = Arc::clone(turn_context);
+        let hook_owner = Arc::clone(owner_turn);
         let result = crate::tools::parallel::run_workspace_hook_with_receipt(
-            Arc::clone(sess),
-            Arc::clone(turn_context),
-            Arc::clone(tracker),
-            cancellation.clone(),
+            Arc::clone(owner),
+            Arc::clone(owner_turn),
+            Arc::clone(owner_tracker),
+            owner_cancel.clone(),
             async move {
                 run_turn_stop_hooks(
                     &hook_session,
                     &hook_turn,
+                    &hook_owner,
                     &hooks,
                     &dispatched_mcp_servers,
                     stop_hook_active,
@@ -422,6 +455,10 @@ pub(super) async fn run_completion_stop_hook(
                         "Completion hook failed. See the hook result for details."
                     }.to_string()
                 });
+                let receipt = if parent.is_some() && receipt.is_some() {
+                    // Parent and worker trackers have independent revision spaces.
+                    Some(crate::tools::parallel::WorkspaceHookMutationReceipt::record(sess, tracker).await)
+                } else { receipt };
                 (observed.stop, receipt, failure)
             }
             Err(error) => (

@@ -160,8 +160,8 @@ impl ModelStreamDelivery {
 }
 
 pub(in crate::client) struct ModelStreamDeliveryObserver {
-    identity: Option<ResponseAttemptIdentity>,
-    clock: Option<ModelAttemptClock>,
+    identity: ResponseAttemptIdentity,
+    clock: ModelAttemptClock,
     turn_timing: Option<Arc<TurnTimingState>>,
     pub(super) summary: ModelStreamDelivery,
     pub(in crate::client) awaiting_stream: bool,
@@ -170,8 +170,8 @@ pub(in crate::client) struct ModelStreamDeliveryObserver {
 
 impl ModelStreamDeliveryObserver {
     pub(in crate::client) fn new(
-        identity: Option<ResponseAttemptIdentity>,
-        clock: Option<ModelAttemptClock>,
+        identity: ResponseAttemptIdentity,
+        clock: ModelAttemptClock,
         turn_timing: Option<Arc<TurnTimingState>>,
     ) -> Self {
         Self {
@@ -202,10 +202,10 @@ impl ModelStreamDeliveryObserver {
             // them as another generated chunk or invent a token count.
             _ => return,
         };
-        let Some(clock) = self.clock.as_ref().filter(|_| !delta.is_empty()) else {
+        if delta.is_empty() {
             return;
-        };
-        let now_us = clock.elapsed_us();
+        }
+        let now_us = self.clock.elapsed_us();
         let payload_bytes = u64::try_from(delta.len()).unwrap_or(u64::MAX);
         let summary = &mut self.summary;
         if matches!(event, ResponseEvent::OutputTextDelta(_)) {
@@ -251,9 +251,7 @@ impl ModelStreamDeliveryObserver {
         if self.published {
             return;
         }
-        let (Some(identity), Some(clock)) = (&self.identity, &self.clock) else {
-            return;
-        };
+        let (identity, clock) = (&self.identity, &self.clock);
         let offsets = clock
             .offsets
             .lock()

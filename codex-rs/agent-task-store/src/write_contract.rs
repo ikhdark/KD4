@@ -52,9 +52,7 @@ pub fn require_write_contract(assignment: &Assignment, amendment: Option<&Attemp
         return Err(invalid("writable assignments require a non-empty write_scope; omit writes for read-only work"));
     }
     let criteria = assignment.effective_criteria(amendment);
-    for criterion in criteria.iter() {
-        criterion.validate_evidence_binding(&assignment.required_evidence)?;
-    }
+    assignment.require_evidence_bindings(&criteria)?;
     use crate::CriterionEvidenceRequirement as Kind;
     // Current native syntax proof complements owned source acquisition; it
     // cannot authorize a write on its own. Other runs remain report-only.
@@ -66,11 +64,6 @@ pub fn require_write_contract(assignment: &Assignment, amendment: Option<&Attemp
             let policy = &criterion.evidence_policy;
             !(source_policy(policy) || syntax_policy(policy) || policy.kind == Kind::ReportOnly)
         })
-        || assignment.required_evidence.iter().any(|required| !criteria.iter().any(|criterion| {
-            let policy = &criterion.evidence_policy;
-            (source_policy(policy) || syntax_policy(policy))
-                && policy.required_evidence.as_ref() == Some(required)
-        }))
     {
         return Err(invalid("writable assignments require owned source inspection; bind each required_evidence entry to source_inspection or additional current native syntax evidence. Other worker verification uses report_only"));
     }
@@ -96,7 +89,12 @@ pub fn authorize_source_write(root: &Path, assignment: &Assignment, amendment: O
         return Err(outside_write_authority(path));
     }
     let canonical = crate::scope::normalize_endpoint_path(root, path)?;
-    authorizer.authorize(&canonical, operation)
+    // A newly resolved alias is not the endpoint supplied by the verified
+    // patch. Never transfer authority to the new path and then write the old one.
+    if canonical != path {
+        return Err(StoreError::InvalidScope(format!("source endpoint changed: {path}")));
+    }
+    authorizer.authorize(path, operation)
 }
 
 /// A validated contract can authorize multiple manifest operations without

@@ -43,6 +43,7 @@ pub(crate) async fn preflight_hunks_interruptible(
     is_cancelled: &(dyn Fn() -> bool + Sync),
     verified: Option<&[Option<AppliedPatch>]>,
     mut failures: PreflightConflicts,
+    bound: &std::collections::HashMap<PathUri, PathUri>,
 ) -> Result<Vec<Option<AppliedPatch>>, ApplyPatchError> {
     let mut prepared = Vec::with_capacity(hunks.len());
     let final_updates = final_update_roots(hunks, previous_updates);
@@ -53,6 +54,7 @@ pub(crate) async fn preflight_hunks_interruptible(
             continue;
         }
         let path = hunk.resolve_path(cwd)?;
+        let endpoint = bound.get(&path);
         match hunk {
             Hunk::UpdateFile { chunks, .. } => {
                 let hunk_ordinal = Some(ordinal + 1);
@@ -71,7 +73,7 @@ pub(crate) async fn preflight_hunks_interruptible(
                         }
                     },
                     // A read failure applies to every chunk alike; report it once.
-                    None => match read_update_source(&path, fs, sandbox).await {
+                    None => match super::endpoints::read_text(fs, &path, endpoint, sandbox).await {
                         Ok(contents) => Arc::from(contents),
                         Err(error) => {
                             failures.rejected.push(rejected_read(ordinal, &error));
@@ -206,22 +208,14 @@ pub(crate) async fn preflight_hunks_interruptible(
                 .await?;
                 failures.rejected.extend(rejected_source);
             }
-            Hunk::DeleteFile { .. } => match fs.read_file_text(&path, sandbox).await {
+            Hunk::DeleteFile { .. } => match super::endpoints::read_text(fs, &path, endpoint, sandbox).await {
                 Ok(contents) => prepared.push(Some(AppliedPatch {
                     original_contents: Arc::from(contents),
                     new_contents: Arc::from(""),
                 })),
-                Err(source) => {
-                    let observed = (source.kind() == io::ErrorKind::NotFound)
-                        .then_some(PatchByteIdentity::Absent);
-                    failures.rejected.push(PreflightEndpointFailure { hunk_index: ordinal, destination: false, observed });
-                    failures.push(ApplyPatchError::IoError(IoError {
-                        context: format!(
-                            "Failed to delete file {}",
-                            path.inferred_native_path_string()
-                        ),
-                        source,
-                    }), false);
+                Err(error) => {
+                    failures.rejected.push(rejected_read(ordinal, &error));
+                    failures.push(error, false);
                     prepared.push(None);
                 }
             },
@@ -245,17 +239,28 @@ pub(crate) async fn preflight_hunks_interruptible(
                     }
                     Ok(_) => {
                         failures.rejected.push(PreflightEndpointFailure { hunk_index: ordinal, destination: false, observed: None });
-                        failures.push(ApplyPatchError::ComputeReplacements(format!(
+                        let message = format!(
                             "Add File is create-only; {} already exists. Use Update File with a current codex-range source hash. No files were changed.",
                             path.inferred_native_path_string(),
-                        )), false);
+                        );
+                        let error = if endpoint.is_some() {
+                            ApplyPatchError::RevisionGuardMismatch(message)
+                        } else {
+                            ApplyPatchError::ComputeReplacements(message)
+                        };
+                        failures.push(error, false);
                     }
                     Err(source) => {
                         failures.rejected.push(PreflightEndpointFailure { hunk_index: ordinal, destination: false, observed: None });
-                        failures.push(ApplyPatchError::IoError(IoError {
-                            context: format!("Failed to inspect addition {}", path.inferred_native_path_string()),
-                            source,
-                        }), false);
+                        let error = if endpoint.is_some() && super::endpoints::is_path_conflict(&source) {
+                            super::endpoints::stale_endpoint(&path)
+                        } else {
+                            ApplyPatchError::IoError(IoError {
+                                context: format!("Failed to inspect addition {}", path.inferred_native_path_string()),
+                                source,
+                            })
+                        };
+                        failures.push(error, false);
                     }
                 }
                 prepared.push(None);
@@ -285,13 +290,16 @@ fn observed_preimage(hunk_index: usize, previous: Option<usize>, contents: &str)
     PreflightEndpointFailure { hunk_index, destination: false, observed }
 }
 
+fn checks_regressions(path: &std::path::Path) -> bool {
+    rust_format::rust_path(path)
+        || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
 fn final_update_roots(hunks: &[Hunk], previous_updates: &[Option<usize>]) -> Vec<Option<usize>> {
     let roots = update_roots(previous_updates);
     let mut final_updates = vec![None; hunks.len()];
     for (index, hunk) in hunks.iter().enumerate() {
-        if rust_format::rust_path(hunk.path())
-            || hunk.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-        {
+        if checks_regressions(hunk.path()) {
             final_updates[index] = Some(roots[index]);
         }
     }
@@ -338,10 +346,56 @@ fn update_regression(
     } else {
         prior_source(first, index, prepared)?
     };
-    if rust_format::rust_path(path) {
-        return rust_format::regression(path, source, &update.new_contents, cancelled);
+    candidate_regression(path, source, &update.new_contents, cancelled)
+}
+
+/// A move can replace a valid destination even if the source was malformed.
+/// Use the same checks and cancellable worker as for the source, moving the
+/// destination string through the job rather than copying a second snapshot.
+pub(super) async fn validate_move_destination(
+    hunk: &Hunk,
+    index: usize,
+    path: &PathUri,
+    before: String,
+    update: &AppliedPatch,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    failures: &mut PreflightConflicts,
+) -> Result<String, ApplyPatchError> {
+    if !checks_regressions(hunk.path()) {
+        return Ok(before);
     }
-    invalid_json_candidate(path, source, &update.new_contents).map(|error| {
+    let target = hunk.path().to_path_buf();
+    let (before, rejection) = run_patch_text_work(
+        path, Arc::clone(&update.new_contents), &[], before.len(), cancelled,
+        move |_, after, _, cancel| {
+            let rejection = candidate_regression(&target, &before, &after, cancel).map(|error| {
+                let mut endpoint = observed_preimage(index, None, &before);
+                endpoint.destination = true;
+                (error, endpoint)
+            });
+            Ok((before, rejection))
+        },
+    ).await?;
+    if let Some((error, endpoint)) = rejection {
+        failures.rejected.push(endpoint);
+        failures.push(error, false);
+    }
+    Ok(before)
+}
+
+fn candidate_regression(
+    path: &std::path::Path,
+    source: &str,
+    candidate: &str,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<ApplyPatchError> {
+    if source == candidate {
+        return None;
+    }
+    if rust_format::rust_path(path) {
+        return rust_format::regression(path, source, candidate, cancelled);
+    }
+    invalid_json_candidate(path, source, candidate).map(|error| {
         ApplyPatchError::ComputeReplacements(format!(
             "{} was valid JSON before this patch; candidate is invalid: {}. No files were changed.",
             path.display(), json_edit::bounded_json_error(&error)
@@ -363,21 +417,4 @@ fn invalid_json_candidate(
     } else {
         None
     }
-}
-
-/// Read the file at `path` and derive its contents after applying the chunks.
-async fn read_update_source(
-    path: &PathUri,
-    fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
-) -> std::result::Result<String, ApplyPatchError> {
-    fs.read_file_text(path, sandbox).await.map_err(|err| {
-        ApplyPatchError::IoError(IoError {
-            context: format!(
-                "Failed to read file to update {}",
-                path.inferred_native_path_string()
-            ),
-            source: err,
-        })
-    })
 }

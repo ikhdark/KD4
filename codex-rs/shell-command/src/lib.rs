@@ -5,6 +5,7 @@ pub mod shell_detect;
 pub mod bash;
 pub mod cmd_lexer;
 pub(crate) mod command_safety;
+pub mod git;
 pub mod parse_command;
 pub mod powershell;
 pub mod validation;
@@ -12,7 +13,6 @@ pub mod validation;
 pub use command_safety::is_dangerous_command;
 pub use command_safety::is_safe_command;
 pub use command_safety::PowershellAnalysisScope;
-pub use command_safety::powershell_command_has_syntax_error;
 pub use command_safety::powershell_command_syntax_error;
 pub use command_safety::prewarm_powershell_parser;
 

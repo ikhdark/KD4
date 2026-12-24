@@ -7,8 +7,6 @@ use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::Weak;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 
 use codex_utils_string::sha1_hex;
 use indexmap::IndexMap;
@@ -85,7 +83,6 @@ static DIRECTORY_DISK_LOOKUPS: LazyLock<Mutex<DiskLoads>> =
 
 #[derive(Default)]
 struct DirectoryDiskLookup {
-    started: AtomicBool,
     result: OnceLock<Option<SharedConnectorDirectory>>,
     ready: Notify,
 }
@@ -106,10 +103,6 @@ impl DirectoryDiskLookup {
         (lookup, true)
     }
 
-    fn claim(&self) -> bool {
-        !self.started.swap(true, Ordering::Relaxed)
-    }
-
     fn finish(&self, result: Option<SharedConnectorDirectory>) {
         let _ = self.result.set(result);
         self.ready.notify_waiters();
@@ -128,25 +121,16 @@ impl DirectoryDiskLookup {
 
 struct DiskLookupTask {
     lookup: Arc<DirectoryDiskLookup>,
-    claimed: bool,
 }
 
 impl DiskLookupTask {
     fn new(lookup: &Arc<DirectoryDiskLookup>) -> Self {
         Self {
             lookup: Arc::clone(lookup),
-            claimed: false,
         }
     }
 
-    fn run(mut self, cache_context: &ConnectorDirectoryCacheContext) {
-        // A synchronous caller can claim a load that is queued but not yet
-        // running on the blocking pool, rather than blocking a pool thread.
-        self.claimed = self.lookup.claim();
-        if !self.claimed {
-            return;
-        }
-
+    fn run(self, cache_context: &ConnectorDirectoryCacheContext) {
         let connectors = cached_directory_connectors_in_memory(&cache_context.cache_key)
             .or_else(|| match load_cached_directory_connectors_from_disk(cache_context) {
                 CachedConnectorDirectoryDiskLoad::Hit { connectors } => Some(
@@ -161,28 +145,12 @@ impl DiskLookupTask {
 
 impl Drop for DiskLookupTask {
     fn drop(&mut self) {
-        if (self.claimed || self.lookup.claim()) && self.lookup.result.get().is_none() {
-            // Release synchronous and asynchronous waiters even if the blocking
-            // task unwinds or its runtime cancels it before starting.
+        if self.lookup.result.get().is_none() {
+            // Release waiters even if the blocking task unwinds or is cancelled before starting.
             self.lookup.finish(None);
             warn!(target: "codex_connectors::directory_cache", "connector directory cache lookup task did not complete");
         }
     }
-}
-
-pub fn cached_directory_connectors(
-    cache_context: &ConnectorDirectoryCacheContext,
-) -> Option<Vec<AppInfo>> {
-    if let Some(cached_connectors) = cached_directory_connectors_in_memory(&cache_context.cache_key)
-    {
-        return Some(cached_connectors.as_ref().clone());
-    }
-    let (lookup, _) = DirectoryDiskLookup::for_context(cache_context);
-    DiskLookupTask::new(&lookup).run(cache_context);
-    let result = lookup.result.wait();
-    cached_directory_connectors_in_memory(&cache_context.cache_key)
-        .or_else(|| result.clone())
-        .map(|connectors| connectors.as_ref().clone())
 }
 
 /// Looks up the directory without doing cold cache I/O on an async worker.

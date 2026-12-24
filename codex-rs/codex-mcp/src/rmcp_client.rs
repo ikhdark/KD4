@@ -581,12 +581,15 @@ impl From<anyhow::Error> for StartupOutcomeError {
     }
 }
 
-fn validate_mcp_server_name(server_name: &str) -> Result<()> {
-    if server_name.is_empty()
-        || !server_name
+pub(crate) fn is_valid_mcp_server_name(server_name: &str) -> bool {
+    !server_name.is_empty()
+        && server_name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    {
+}
+
+fn validate_mcp_server_name(server_name: &str) -> Result<()> {
+    if !is_valid_mcp_server_name(server_name) {
         return Err(anyhow!(
             "Invalid MCP server name '{server_name}': must match pattern {MCP_SERVER_NAME_PATTERN}"
         ));
@@ -820,14 +823,8 @@ async fn make_rmcp_client(
     runtime_context: McpRuntimeContext,
     startup_deadline: TokioInstant,
 ) -> Result<RmcpClient, StartupOutcomeError> {
-    let environment = runtime_context.local_stdio_environment().ok_or_else(|| {
-        StartupOutcomeError::from(anyhow!(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("stdio MCP server `{server_name}` requires the local runtime"),
-        )))
-    })?;
     RmcpClient::new_stdio_client(
-        environment,
+        runtime_context.local_stdio_environment(),
         runtime_context.local_fallback_cwd(),
         config.command,
         config.args,

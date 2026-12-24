@@ -13,7 +13,6 @@ use codex_config::types::McpServerEnvVar;
 use codex_exec_server::Environment;
 use codex_exec_server::ExecServerError;
 use codex_utils_path_uri::LegacyAppPathString;
-use futures::FutureExt;
 use futures::future::BoxFuture;
 use rmcp::model::ElicitRequestParams;
 use rmcp::model::ElicitResult;
@@ -22,7 +21,6 @@ use rmcp::model::InitializeRequestParams;
 use rmcp::model::InitializeResult;
 use rmcp::model::ProgressNotificationParam;
 use rmcp::model::RequestId;
-use rmcp::model::RequestParamsMeta;
 use rmcp::service::ClientCacheConfig;
 use rmcp::service::RoleClient;
 use rmcp::service::RunningService;
@@ -121,13 +119,6 @@ struct InitializeBudget {
 }
 
 impl InitializeBudget {
-    fn from_timeout(timeout: Duration) -> Result<Self> {
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or_else(|| anyhow!("MCP initialize timeout is out of range: {timeout:?}"))?;
-        Ok(Self { deadline, timeout })
-    }
-
     fn timeout_error(self) -> anyhow::Error {
         InitializeTimeoutError {
             duration: self.timeout,
@@ -142,10 +133,7 @@ impl InitializeBudget {
         Ok(())
     }
 
-    async fn observe<T>(budget: Option<Self>, operation: impl Future<Output = T>) -> Result<T> {
-        let Some(budget) = budget else {
-            return Ok(operation.await);
-        };
+    async fn observe<T>(budget: Self, operation: impl Future<Output = T>) -> Result<T> {
         budget.ensure_open()?;
         let result = time::timeout_at(budget.deadline, operation)
             .await
@@ -208,15 +196,6 @@ pub enum Elicitation {
         message: String,
         requested_schema: serde_json::Value,
     },
-}
-
-impl Elicitation {
-    pub fn meta(&self) -> Option<&serde_json::Map<String, serde_json::Value>> {
-        match self {
-            Self::Mcp(request) => request.meta().map(|meta| &meta.0.0),
-            Self::OpenAiForm { meta, .. } => meta.as_ref().and_then(serde_json::Value::as_object),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -299,66 +278,6 @@ impl RmcpClient {
         })
     }
 
-    /// Perform the initialization handshake with the MCP server.
-    /// https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle#initialization
-    #[instrument(level = "trace", skip_all)]
-    pub async fn initialize(
-        &self,
-        params: InitializeRequestParams,
-        timeout: Option<Duration>,
-        send_elicitation: SendElicitation,
-        send_progress: SendProgress,
-    ) -> Result<InitializeResult> {
-        self.initialize_with_tool_list_changed(
-            params,
-            timeout,
-            send_elicitation,
-            send_progress,
-            Box::new(|| async {}.boxed()),
-        )
-        .await
-    }
-
-    /// Performs initialization and forwards tool-catalog change notifications.
-    #[instrument(level = "trace", skip_all)]
-    pub async fn initialize_with_tool_list_changed(
-        &self,
-        params: InitializeRequestParams,
-        timeout: Option<Duration>,
-        send_elicitation: SendElicitation,
-        send_progress: SendProgress,
-        send_tool_list_changed: SendToolListChanged,
-    ) -> Result<InitializeResult> {
-        self.initialize_with_notifications_with_budget(
-            params,
-            timeout.map(InitializeBudget::from_timeout).transpose()?,
-            send_elicitation,
-            send_progress,
-            send_tool_list_changed,
-        )
-        .await
-    }
-
-    /// Performs initialization and forwards tool and resource change notifications.
-    #[instrument(level = "trace", skip_all)]
-    pub async fn initialize_with_notifications(
-        &self,
-        params: InitializeRequestParams,
-        timeout: Option<Duration>,
-        send_elicitation: SendElicitation,
-        send_progress: SendProgress,
-        send_tool_list_changed: SendToolListChanged,
-    ) -> Result<InitializeResult> {
-        self.initialize_with_notifications_with_budget(
-            params,
-            timeout.map(InitializeBudget::from_timeout).transpose()?,
-            send_elicitation,
-            send_progress,
-            send_tool_list_changed,
-        )
-        .await
-    }
-
     /// Initialize within the caller's existing startup deadline, without
     /// restarting the clock after transport construction.
     #[allow(clippy::too_many_arguments)]
@@ -372,24 +291,7 @@ impl RmcpClient {
         send_progress: SendProgress,
         send_tool_list_changed: SendToolListChanged,
     ) -> Result<InitializeResult> {
-        self.initialize_with_notifications_with_budget(
-            params,
-            Some(InitializeBudget { deadline, timeout }),
-            send_elicitation,
-            send_progress,
-            send_tool_list_changed,
-        )
-        .await
-    }
-
-    async fn initialize_with_notifications_with_budget(
-        &self,
-        params: InitializeRequestParams,
-        budget: Option<InitializeBudget>,
-        send_elicitation: SendElicitation,
-        send_progress: SendProgress,
-        send_tool_list_changed: SendToolListChanged,
-    ) -> Result<InitializeResult> {
+        let budget = InitializeBudget { deadline, timeout };
         let client_service = ElicitationClientService::new(
             params,
             send_elicitation,
@@ -505,11 +407,9 @@ impl RmcpClient {
     async fn connect_pending_transport(
         transport: ExecutorProcessTransport,
         client_service: ElicitationClientService,
-        budget: Option<InitializeBudget>,
+        budget: InitializeBudget,
     ) -> Result<Arc<RunningClientService>> {
-        if let Some(budget) = budget {
-            budget.ensure_open()?;
-        }
+        budget.ensure_open()?;
         let service = InitializeBudget::observe(
             budget,
             service::serve_client(client_service, transport),

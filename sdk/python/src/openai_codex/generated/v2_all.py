@@ -3874,7 +3874,6 @@ class SubAgentActivityKind(Enum):
 
 
 class SubAgentSourceValue(Enum):
-    review = "review"
     compact = "compact"
 
 
@@ -4905,8 +4904,8 @@ class ThreadSourceKind(Enum):
     vscode = "vscode"
     exec = "exec"
     app_server = "appServer"
+    custom = "custom"
     sub_agent = "subAgent"
-    sub_agent_review = "subAgentReview"
     sub_agent_compact = "subAgentCompact"
     sub_agent_thread_spawn = "subAgentThreadSpawn"
     sub_agent_other = "subAgentOther"

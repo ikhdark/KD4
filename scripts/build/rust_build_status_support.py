@@ -161,8 +161,7 @@ def directory_size_bytes(
 
 
 def _is_reparse_point(entry: os.DirEntry[str]) -> bool:
-    junction_probe = getattr(entry, "is_junction", None)
-    if callable(junction_probe) and junction_probe():
+    if entry.is_junction():
         return True
     attributes = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
     return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))

@@ -13,6 +13,8 @@ use super::CONTEXT_PRESSURE_KEPT_GENERATIONS;
 use super::ProjectedPromptPressure;
 use super::RetirementAttemptObservation;
 use super::RetirementOutcome;
+use super::RetirementRewriteCost;
+use super::project_retirement_checkpoint;
 
 /// Routine soft-limit retirement must reclaim at least this share of the band
 /// between the automatic-compaction limit and its two-thirds target (a
@@ -124,11 +126,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         )
     };
     let prepare = |checkpoint: &ResponseItem| {
-        let mut rewritten = candidate.clone();
-        rewritten.record_items(
-            std::iter::once(checkpoint),
-            turn_context.model_info.truncation_policy.into(),
-        );
+        let rewritten = project_retirement_checkpoint(&candidate, turn_context, checkpoint);
         let tokens = rewritten.estimate_token_count(modalities, instructions)?;
         Some((rewritten, tokens))
     };
@@ -195,7 +193,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         && scope_has_baseline
         && !cancellation_token.is_cancelled()
     {
-        let mut best_cost = candidate.retirement_sampling_rewrite(&baseline_rewrite, modalities);
+        let mut best_cost = RetirementRewriteCost::measure(&candidate, &baseline_rewrite, turn_context);
         let first_call = call_ids[0].clone();
         let max_calls = call_ids.len();
         for latest_suffix in [false, true] {
@@ -228,15 +226,13 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
                 // the remaining suffix. Keep the target headroom (or the
                 // baseline's reclaim if already below target) as well.
                 if fits(trial_saved, after_trial) && trial_saved >= required_saving {
-                    let (baseline_prefix, _, baseline_suffix) = best_cost;
-                    let (trial_prefix, _, trial_suffix) =
-                        candidate.retirement_sampling_rewrite(&rewritten, modalities);
-                    if trial_prefix > baseline_prefix && trial_suffix < baseline_suffix {
+                    let trial_cost = RetirementRewriteCost::measure(&candidate, &rewritten, turn_context);
+                    if trial_cost.improves_prefix_and_suffix(&best_cost) {
                         observation.supporting_state["later_cut"] = serde_json::json!({
-                            "baseline_shared_prefix_items": baseline_prefix,
-                            "shared_prefix_items": trial_prefix,
-                            "baseline_rewritten_tokens_estimate": baseline_suffix,
-                            "rewritten_tokens_estimate": trial_suffix,
+                            "baseline_shared_prefix_items": best_cost.shared_prefix_items,
+                            "shared_prefix_items": trial_cost.shared_prefix_items,
+                            "baseline_rewritten_tokens_estimate": best_cost.suffix_tokens,
+                            "rewritten_tokens_estimate": trial_cost.suffix_tokens,
                         });
                         // The persisted evidence adds to the prompt too. Qualify
                         // the exact checkpoint or leave the already-fitting baseline.
@@ -245,10 +241,10 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
                             let final_saved = calibrated_before.saturating_sub(
                                 sess.calibrated_prompt_tokens(turn_context, final_after).await,
                             );
-                            let final_cost = candidate.retirement_sampling_rewrite(&final_rewrite, modalities);
+                            let final_cost = RetirementRewriteCost::measure(&candidate, &final_rewrite, turn_context);
                             if fits(final_saved, final_after) && final_saved >= required_saving
                                 && (!hard_limit || final_saved >= saved)
-                                && final_cost.0 > baseline_prefix && final_cost.2 < baseline_suffix
+                                && final_cost.improves_prefix_and_suffix(&best_cost)
                             {
                                 best_cost = final_cost;
                                 if hard_limit {

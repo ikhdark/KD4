@@ -20,11 +20,19 @@ pub(crate) async fn spawn_native(
     terminal: Option<TerminalSize>,
     stream_stdin: bool,
 ) -> Result<codex_utils_pty::SpawnedProcess, String> {
-    match terminal {
-        Some(size) => codex_utils_pty::spawn_pty_process(program, args, cwd, env, arg0, size).await,
-        None if stream_stdin => codex_utils_pty::spawn_pipe_process(program, args, cwd, env, arg0).await,
-        None => codex_utils_pty::spawn_pipe_process_no_stdin(program, args, cwd, env, arg0).await,
-    }.map_err(|error| error.to_string())
+    codex_utils_pty::NativeLaunch {
+        program,
+        args,
+        cwd,
+        env,
+        arg0,
+        inherited_fds: &[],
+        terminal,
+        pipe_stdin: stream_stdin,
+    }
+    .spawn()
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// The endpoint selects publication and cancellation events in its own order.

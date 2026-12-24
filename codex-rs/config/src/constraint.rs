@@ -112,29 +112,6 @@ impl<T: Send + Sync> Constrained<T> {
         }
     }
 
-    pub fn allow_only(only_value: T) -> Self
-    where
-        T: Clone + fmt::Debug + PartialEq + 'static,
-    {
-        let allowed_value = only_value.clone();
-        Self {
-            value: only_value,
-            validator: Arc::new(move |candidate| {
-                if candidate == &allowed_value {
-                    Ok(())
-                } else {
-                    Err(ConstraintError::InvalidValue {
-                        field_name: "<unknown>",
-                        candidate: format!("{candidate:?}"),
-                        allowed: format!("[{allowed_value:?}]"),
-                        requirement_source: RequirementSource::Unknown,
-                    })
-                }
-            }),
-            normalizer: None,
-        }
-    }
-
     /// Allow any value of T, using T's Default as the initial value.
     pub fn allow_any_from_default() -> Self
     where
@@ -162,27 +139,6 @@ impl<T: Send + Sync> Constrained<T> {
             Some(normalizer) => (self.validator)(&normalizer(candidate.clone())),
             None => (self.validator)(candidate),
         }
-    }
-
-    /// Composes an additional validator onto the current constraint.
-    ///
-    /// The existing value must satisfy the combined validator before it is installed.
-    pub fn add_validator(
-        &mut self,
-        validator: impl Fn(&T) -> ConstraintResult<()> + Send + Sync + 'static,
-    ) -> ConstraintResult<()>
-    where
-        T: 'static,
-    {
-        let existing_validator = self.validator.clone();
-        let combined_validator: Arc<ConstraintValidator<T>> = Arc::new(move |candidate| {
-            existing_validator(candidate)?;
-            validator(candidate)
-        });
-
-        combined_validator(&self.value)?;
-        self.validator = combined_validator;
-        Ok(())
     }
 
     fn normalize(&self, value: T) -> T {

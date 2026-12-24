@@ -6,77 +6,28 @@ use codex_file_system::AtomicWriteLock;
 use codex_file_system::acquire_resolved_atomic_write_lock;
 use codex_file_system::atomic_write_error_was_published;
 use codex_file_system::write_atomically;
-use tokio::task;
 use toml_edit::DocumentMut;
 use toml_edit::Item as TomlItem;
 use toml_edit::value;
 
 use crate::CONFIG_TOML_FILE;
+use super::ConfigEdit;
+use super::edit_user_config;
 use super::new_implicit_table;
 use super::read_or_create_config_document;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PluginConfigEdit {
-    SetEnabled { plugin_key: String, enabled: bool },
-    Clear { plugin_key: String },
-}
-
-pub async fn set_user_plugin_enabled(
+/// Clear one plugin while the caller owns the uninstall transaction.
+pub fn clear_user_plugin_config_blocking(
     codex_home: &Path,
-    plugin_key: String,
-    enabled: bool,
+    plugin_key: &str,
 ) -> std::io::Result<()> {
-    apply_user_plugin_config_edits(
-        codex_home,
-        vec![PluginConfigEdit::SetEnabled {
-            plugin_key,
-            enabled,
-        }],
-    )
-    .await
-}
-
-pub async fn clear_user_plugin(codex_home: &Path, plugin_key: String) -> std::io::Result<()> {
-    apply_user_plugin_config_edits(codex_home, vec![PluginConfigEdit::Clear { plugin_key }]).await
-}
-
-pub async fn apply_user_plugin_config_edits(
-    codex_home: &Path,
-    edits: Vec<PluginConfigEdit>,
-) -> std::io::Result<()> {
-    let codex_home = codex_home.to_path_buf();
-    task::spawn_blocking(move || apply_user_plugin_config_edits_blocking(&codex_home, edits))
-        .await
-        .map_err(|err| std::io::Error::other(format!("config persistence task panicked: {err}")))?
-}
-
-/// Persist plugin edits from a blocking context, including callers that own a
-/// larger filesystem transaction that must remain intact until this write ends.
-pub fn apply_user_plugin_config_edits_blocking(
-    codex_home: &Path,
-    edits: Vec<PluginConfigEdit>,
-) -> std::io::Result<()> {
-    if edits.is_empty() {
-        return Ok(());
-    }
-
-    let config_path = codex_home.join(CONFIG_TOML_FILE);
-    let (write_paths, _lock) = acquire_resolved_atomic_write_lock(&config_path)?;
-    let mut doc = read_or_create_config_document(write_paths.read_path.as_deref())?;
-    let mut mutated = false;
-    for edit in edits {
-        mutated |= match edit {
-            PluginConfigEdit::SetEnabled {
-                plugin_key,
-                enabled,
-            } => set_plugin_enabled(&mut doc, &plugin_key, enabled)?,
-            PluginConfigEdit::Clear { plugin_key } => clear_plugin(&mut doc, &plugin_key)?,
-        };
-    }
-    if !mutated {
-        return Ok(());
-    }
-    write_atomically(&write_paths.write_path, &doc.to_string())
+    edit_user_config(codex_home, |doc| {
+        Ok(if clear_plugin(doc, plugin_key)? {
+            ConfigEdit::Write(())
+        } else {
+            ConfigEdit::Unchanged(())
+        })
+    })
 }
 
 /// The prior user config state and resolved config lock for one plugin write.

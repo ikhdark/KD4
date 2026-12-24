@@ -109,12 +109,15 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
       const sources = new Map();
       for (const kind of ["guard","remove","replace","update"])
         for (const [path, hash] of draft[kind])
-          if (!sources.has(path)) sources.set(path, hash);
+          if (hash !== null && !sources.has(path)) sources.set(path, hash);
       const pathKey = path => publishedPathKey(path) ?? path.replaceAll("\\", "/");
       const cached = before === undefined;
       const aliases = new Map(Array.from(sources, ([path, hash]) => [pathKey(path), hash]));
       const creates = new Set(draft.add.map(([path]) => pathKey(path)));
-      const rows = new Map(), endpoints = new Set(), kinds = new Map();
+      const rows = new Map(), endpoints = new Map(), kinds = new Map();
+      const bindings = new Map(draft.guard.filter(row => row.length === 3).map(
+        ([path,,endpoint]) => [path, endpoint]));
+      const claimed = new Set();
       const originalsByPath = new Map();
       for (const row of cached ? Array.from(originals.values(), v => v.row) : before) {
         const initial = row.value?.initial;
@@ -153,8 +156,17 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
         }
         if (!kinds.has(path)) {
           const key = (initial?.path ?? path).replaceAll("\\", "/").toLowerCase();
-          if (endpoints.has(key)) throw new Error("aliased endpoint: " + path);
-          endpoints.add(key);
+          const endpoint = bindings.get(path);
+          // Native admission revalidates the exact ledger URIs. Without both
+          // bindings, keep rejecting case aliases conservatively.
+          if ((endpoints.has(key) && (!endpoint || !endpoints.get(key))) ||
+              (endpoint && claimed.has(endpoint)))
+            throw new Error("aliased endpoint: " + path);
+          endpoints.set(key, endpoint);
+          if (endpoint) claimed.add(endpoint);
+          kinds.set(path, kind);
+        } else if (kinds.get(path) === "guard" && kind !== "add") {
+          // A validated source guard is a precondition, not a second mutation.
           kinds.set(path, kind);
         } else if (kinds.get(path) !== kind || !["replace","update"].includes(kind))
           throw new Error("conflicting plan rows: " + path);
@@ -167,8 +179,15 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
         chains.set(edit[0], edits);
       }
       for (const kind of ["guard","remove","replace","update","add"])
-        for (const [path, hash] of draft[kind])
+        for (const [path, hash] of draft[kind]) {
+          if (kind === "guard" && hash === null) {
+            // The matching create checks known originals; native admission proves absence.
+            if (!draft.add.some(([target]) => target === path))
+              throw new Error("absent workspace guard requires a create: " + path);
+            continue;
+          }
           claim(kind, path, kind === "update" ? chains.get(path)[0][1] : hash);
+        }
       const selected = kind => Array.from(kinds).filter(([,k]) => k === kind).map(([p]) => rows.get(p));
       const expected = [];
       const ordinary = [];

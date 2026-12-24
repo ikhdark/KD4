@@ -3,9 +3,10 @@ use codex_tools::CanonicalByteRange;
 use serde_json::Value;
 
 use crate::{
-    LogicalArtifactMetadata, ToolOutputSelector, ToolOutputSelectorResult, ToolOutputSelectorStatus,
+    ToolOutputSelector, ToolOutputSelectorResult, ToolOutputSelectorStatus,
     source,
 };
+use crate::selector::line_index::SelectorSource;
 
 type SelectorRangeAndChildren = (
     Option<CanonicalByteRange>,
@@ -15,8 +16,9 @@ type SelectorRangeAndChildren = (
 
 pub(crate) fn selector_range(
     selector: &ToolOutputSelector,
-    metadata: &LogicalArtifactMetadata,
+    source: &SelectorSource<'_>,
 ) -> Result<Option<CanonicalByteRange>, ToolOutputSelectorStatus> {
+    let metadata = source.metadata;
     match selector {
         ToolOutputSelector::Bytes { start, end } => {
             // Like a lines end past EOF, a bytes end past the retained output clamps.
@@ -27,12 +29,13 @@ pub(crate) fn selector_range(
             }
         }
         ToolOutputSelector::Lines { start, end } => {
-            if *start == 0 || end < start || *start > metadata.line_starts.len() {
+            if *start == 0 || end < start {
                 return Err(ToolOutputSelectorStatus::Invalid);
             }
+            let first = source.line_start(*start - 1).ok_or(ToolOutputSelectorStatus::Invalid)?;
             Ok(Some(CanonicalByteRange::new(
-                metadata.line_starts[*start - 1],
-                metadata.line_starts.get(*end).copied().unwrap_or(metadata.retained_bytes),
+                first,
+                source.line_start(*end).unwrap_or(metadata.retained_bytes),
             )))
         }
         ToolOutputSelector::JsonPointer { pointer } => {
@@ -55,14 +58,14 @@ pub(crate) fn selector_range(
 
 pub(crate) fn selector_range_and_children(
     selector: &ToolOutputSelector,
-    metadata: &LogicalArtifactMetadata,
+    source: &SelectorSource<'_>,
 ) -> Result<SelectorRangeAndChildren, ToolOutputSelectorStatus> {
-    let range = selector_range(selector, metadata)?;
+    let range = selector_range(selector, source)?;
     let (children, value) = match selector {
         // Complete JSON values already contain their children. Overflow can
         // enumerate a bounded optional directory lazily.
         ToolOutputSelector::Section { id } => {
-            let section = metadata.sections.iter().find(|section| section.id == *id)
+            let section = source.metadata.sections.iter().find(|section| section.id == *id)
                 .ok_or(ToolOutputSelectorStatus::NotFound)?;
             let children = section.children.iter().map(|id|
                 ToolOutputSelector::Section { id: id.clone() }).collect::<Vec<_>>();
@@ -86,13 +89,13 @@ pub(crate) fn selector_range_and_children(
 
 fn normalized_selector_order_key(
     selector: &ToolOutputSelector,
-    metadata: &LogicalArtifactMetadata,
+    source: &SelectorSource<'_>,
 ) -> (u64, u64, u8, String) {
     let serialized = serde_json::to_string(selector).unwrap_or_default();
     if let ToolOutputSelector::Search { start_byte, .. } = selector {
         return (*start_byte, *start_byte, 4, serialized);
     }
-    match selector_range(selector, metadata) {
+    match selector_range(selector, source) {
         Ok(Some(range)) => {
             let kind = match selector {
                 ToolOutputSelector::Bytes { .. } => 0,
@@ -110,7 +113,7 @@ fn normalized_selector_order_key(
 
 pub(crate) fn normalize_tool_output_selectors_with_fit(
     selectors: Vec<ToolOutputSelector>,
-    metadata: &LogicalArtifactMetadata,
+    source: &SelectorSource<'_>,
     fits: impl Fn(&ToolOutputSelector) -> bool,
 ) -> Vec<ToolOutputSelector> {
     let mut byte_ranges = Vec::<(u64, u64)>::new();
@@ -119,14 +122,14 @@ pub(crate) fn normalize_tool_output_selectors_with_fit(
     for selector in selectors {
         match selector {
             ToolOutputSelector::Bytes { start, end }
-                if start <= end && end <= metadata.retained_bytes =>
+                if start <= end && end <= source.metadata.retained_bytes =>
             {
                 byte_ranges.push((start, end));
             }
             ToolOutputSelector::Lines { start, end }
                 if selector_range_and_children(
                     &ToolOutputSelector::Lines { start, end },
-                    metadata,
+                    source,
                 )
                 .is_ok() =>
             {
@@ -158,7 +161,7 @@ pub(crate) fn normalize_tool_output_selectors_with_fit(
         )
         .chain(others)
         .collect::<Vec<_>>();
-    normalized.sort_by_cached_key(|selector| normalized_selector_order_key(selector, metadata));
+    normalized.sort_by_cached_key(|selector| normalized_selector_order_key(selector, source));
     normalized
 }
 
@@ -235,12 +238,6 @@ fn normalize_line_ranges_within_ceiling(
         }
     }
     normalized
-}
-
-pub(super) fn missing_line_index(selector: ToolOutputSelector, kind: &str) -> ToolOutputSelectorResult {
-    invalid_selector_result(selector, format!(
-        "{kind} indexing exceeds its bounded representation; exact byte selectors remain available"
-    ))
 }
 
 pub(crate) fn invalid_selector_result(

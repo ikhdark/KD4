@@ -91,6 +91,21 @@ pub(crate) struct GenerationRequestDisposition {
 }
 
 impl GenerationRequestDisposition {
+    pub(super) fn repair(
+        execution: &TurnExecutionControl,
+        mutation_revision: u64,
+        tool_exposure_revision: u64,
+    ) -> Self {
+        Self {
+            purpose: Some(TurnTimingGenerationPurpose::Repair),
+            relevant_state_fingerprint: execution
+                .baselines_with_tool_exposure_revision(mutation_revision, tool_exposure_revision)
+                .relevant_state_fingerprint(),
+            failure_fingerprint: None,
+            terminal_completion_only: false,
+        }
+    }
+
     pub(crate) fn require_terminal_completion(mut self) -> Self {
         self.purpose = Some(TurnTimingGenerationPurpose::TerminalCompletionReasoning);
         self.terminal_completion_only = true;
@@ -224,6 +239,7 @@ struct SamplingToolOutcome {
     compilation_evidence_reused: bool,
     plan: Option<UpdatePlanArgs>,
     plan_status_revision: Option<String>,
+    review_gap: bool,
     quiet_code_mode_result: bool,
     source_evidence: Option<Value>,
     source_artifact_id: Option<String>,
@@ -616,6 +632,52 @@ impl SamplingRequestSignalState {
             .collect()
     }
 
+    /// Nested readers acquire bytes for the script, not the model. Bind each
+    /// acquisition to its cell's post-fit display, excluding the volatile status
+    /// (cell ID and timing). Missing display proof is not an empty observation.
+    fn nested_source_views(&self) -> BTreeMap<u64, Option<String>> {
+        let mut views = BTreeMap::new();
+        if self.code_mode_nested_tool_count == 0 {
+            return views;
+        }
+        let wrappers = self.outcomes.iter()
+            .filter(|outcome| !outcome.nested_in_code_mode)
+            .map(|outcome| (outcome.ordinal, outcome))
+            .collect::<BTreeMap<_, _>>();
+        let mut projections = BTreeMap::new();
+        for outcome in &self.outcomes {
+            if !outcome.nested_in_code_mode
+                || outcome.kind != SamplingToolOutcomeKind::Success
+                || self.validation_ordinals.contains(&outcome.ordinal)
+                || !self.structured_actions.get(&outcome.ordinal).is_some_and(|action| {
+                    matches!(action.class, StructuredActionClass::BroadSource | StructuredActionClass::PreciseSource)
+                })
+            {
+                continue;
+            }
+            let observation = outcome.code_mode_cell_id.as_ref()
+                .and_then(|cell| self.code_mode_cell_owners.get(cell))
+                .and_then(|owner| {
+                    let projection = projections.entry(*owner).or_insert_with(|| {
+                        let wrapper = wrappers.get(owner)?;
+                        if self.cell_output_starved || wrapper.kind != SamplingToolOutcomeKind::Success {
+                            return None;
+                        }
+                        let evidence = wrapper.source_evidence.as_ref()?;
+                        let items = evidence["content_items"].as_array()?;
+                        if !evidence.get("output_loss")?.is_null() || !has_visible_projection(items) {
+                            return None;
+                        }
+                        serialized_evidence_identity(items)
+                    });
+                    let acquired = self.evidence_items.get(&outcome.ordinal)?;
+                    Some(format!("{acquired}:{}", projection.as_ref()?))
+                });
+            views.insert(outcome.ordinal, observation);
+        }
+        views
+    }
+
     fn accumulate_code_mode_source_dependencies(
         &mut self,
         cell_id: &str,
@@ -643,6 +705,13 @@ impl SamplingRequestSignalState {
             }
         }
     }
+}
+
+fn has_visible_projection(items: &[Value]) -> bool {
+    items.iter().any(|item| {
+        item["type"] != "input_text"
+            || item["text"].as_str().is_some_and(|text| !text.trim().is_empty())
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -699,7 +768,31 @@ pub(crate) struct SamplingRequestAnalysis<'a> {
 impl SamplingRequestAnalysis<'_> {
     fn deterministic_cycle(&self) -> Option<&DeterministicCycle> {
         self.cycle
-            .get_or_init(|| self.collector.deterministic_cycle())
+            .get_or_init(|| {
+                let mut cycle = self.collector.deterministic_cycle()?;
+                // A failure is evidence about its action, independent of what
+                // else the enclosing script printed. Never hide such a repeat.
+                match cycle.kind {
+                    DeterministicCycleKind::ToolFailure
+                    | DeterministicCycleKind::NestedToolFailure
+                    | DeterministicCycleKind::Empty => return Some(cycle),
+                    DeterministicCycleKind::BroadSourcePass
+                    | DeterministicCycleKind::StructuredToolPass
+                    | DeterministicCycleKind::ResidualToolContinuation => {}
+                }
+                let mut views = self.collector.state.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .nested_source_views()
+                    .into_values()
+                    .collect::<Option<Vec<_>>>()?;
+                if !views.is_empty() {
+                    // Keep source/view bindings and multiplicity across reordering.
+                    views.sort_unstable();
+                    cycle.key.push_str(":views:");
+                    cycle.key.push_str(&serialized_evidence_identity(&views)?);
+                }
+                Some(cycle)
+            })
             .as_ref()
     }
 }

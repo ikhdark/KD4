@@ -10,10 +10,8 @@ use std::time::Instant;
 
 use codex_config::ConfigLayerStack;
 use codex_plugin::validate_plugin_segment;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use tracing::warn;
 
-use crate::marketplace::find_marketplace_manifest_path;
 use crate::marketplace_policy::project_effective_user_config;
 
 pub const INSTALLED_MARKETPLACES_DIR: &str = ".tmp/marketplaces";
@@ -153,38 +151,6 @@ pub(crate) fn with_marketplace_publication_read<T>(
         return Ok(read());
     }
     Ok(result)
-}
-
-pub fn installed_marketplace_roots_from_layer_stack(
-    config_layer_stack: &ConfigLayerStack,
-    codex_home: &Path,
-) -> Vec<AbsolutePathBuf> {
-    let default_install_root = marketplace_install_root(codex_home);
-    let mut budget = MarketplacePublicationReadBudget::default();
-    let mut roots = configured_marketplace_entries(config_layer_stack, codex_home)
-        .into_iter()
-        .filter_map(|(marketplace_name, marketplace)| {
-            let read_root = || {
-                let path = resolve_configured_marketplace_root(
-                    &marketplace_name, &marketplace, &default_install_root,
-                )?;
-                find_marketplace_manifest_path(&path).map(|_| path)
-            };
-            if marketplace.get("source_type").and_then(toml::Value::as_str) != Some("git") {
-                return read_root();
-            }
-            match with_marketplace_publication_read(&default_install_root, &marketplace_name, &mut budget, read_root) {
-                Ok(root) => root,
-                Err(error) => {
-                    warn!(marketplace_name, %error, "could not read installed marketplace during publication");
-                    None
-                }
-            }
-        })
-        .filter_map(|path| AbsolutePathBuf::try_from(path).ok())
-        .collect::<Vec<_>>();
-    roots.sort_unstable_by(|left, right| left.as_path().cmp(right.as_path()));
-    roots
 }
 
 pub(crate) fn configured_marketplace_entries(

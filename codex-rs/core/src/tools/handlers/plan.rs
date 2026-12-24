@@ -69,6 +69,7 @@ pub struct PlanToolOutput {
     revision: String,
     lineage: Arc<crate::plan_store::PlanLineage>,
     followups: Option<std::collections::BTreeMap<String, codex_agent_task_store::FollowupStatus>>,
+    candidate_review: Option<JsonValue>,
 }
 
 const PLAN_UPDATED_MESSAGE: &str = "Plan updated";
@@ -101,6 +102,9 @@ impl PlanToolOutput {
         };
         response["changed"] = serde_json::json!(self.changed);
         response["unresolved"] = serde_json::json!(obligations.unresolved);
+        if let Some(review) = &self.candidate_review {
+            response["candidate_review"] = review.clone();
+        }
         if status_v1 {
             response["obligations"] = serde_json::json!(obligations);
         }
@@ -208,6 +212,7 @@ impl ToolOutput for PlanToolOutput {
             "effect": self.effect.as_str(),
             "revision": self.revision,
             "no_progress": self.effect.is_no_progress(),
+            "review_gap": self.candidate_review.as_ref().is_some_and(|r| !r["gap"].is_null()),
         }))
     }
 
@@ -319,6 +324,12 @@ impl PlanHandler {
         } else {
             None
         };
+        let mut self_review = arguments.as_object_mut().and_then(|args| args.remove("self_review"))
+            .map(serde_json::from_value::<crate::session::candidate_review::SelfReview>)
+            .transpose().map_err(invalid_arguments)?;
+        if let Some(review) = &self_review {
+            review.validate(&turn).map_err(no_effects)?;
+        }
         let measurements = arguments.as_object_mut().and_then(|arguments| arguments.remove("measurements"))
             .map(|packet| turn.turn_timing_state.validate_measurement_annotations(&packet))
             .transpose().map_err(no_effects)?;
@@ -328,6 +339,7 @@ impl PlanHandler {
         requested_args.anchor_work_input = true;
         requested_args.checked_delivery = matches!(receipt, PlanReceipt::Status { checked: true })
             && measurements.is_none()
+            && self_review.as_ref().is_none_or(|review| review.is_clean())
             && !turn.session_source.is_non_root_agent()
             && matches!(&source, ToolCallSource::CodeMode { cell_id, .. }
                 if session.services.code_mode_service.checked_plan_delivery(cell_id, &turn));
@@ -415,11 +427,11 @@ impl PlanHandler {
                 // the task store but no native marker in the sender plan.
                 // Resolve the actual inventory key before taking that fence.
                 let coordinator = session.services.agent_control.task_coordinator();
+                let sender = session.thread_id.to_string();
+                let ids = cancellation_token.run_until_cancelled(
+                    session.services.plan_store.closing_delegation_ids(inventory)
+                ).await.ok_or_else(cancelled)?;
                 if let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) {
-                    let sender = session.thread_id.to_string();
-                    let ids = cancellation_token.run_until_cancelled(
-                        session.services.plan_store.closing_delegation_ids(inventory)
-                    ).await.ok_or_else(cancelled)?;
                     for id in ids {
                         let owned = cancellation_token.run_until_cancelled(
                             store.owns_followup_coverage(&root, &sender, &id)
@@ -463,21 +475,20 @@ impl PlanHandler {
             }
             // Keep a guarded task-store observation current through durable
             // plan publication. This locks no task-store state on other paths.
-            let worker_proof_guard = if let Some(inventory) = &requested_args.inventory {
+            let worker_proof_guard = if let Some(inventory) = requested_args.inventory.as_ref()
+                .filter(|inventory| inventory.has_worker_evidence())
+            {
+                let (store, root, repository) = session.plan_worker_owner(&turn)
+                    .map_err(|reason| no_effects(reason.into()))?;
+                let requirements = inventory.worker_requirements().collect::<Vec<_>>();
+                if !requirements.is_empty() {
+                    cancellation_token.run_until_cancelled(
+                        store.validate_plan_worker_requirements(&root, &repository, &requirements),
+                    ).await.ok_or_else(cancelled)?
+                        .map_err(|error| no_effects(format!("cannot register worker evidence: {error}")))?;
+                }
                 let targets = inventory.worker_proofs().cloned().collect::<Vec<_>>();
                 if !targets.is_empty() {
-                    let control = &session.services.agent_control;
-                    let coordinator = control.task_coordinator();
-                    let root = control.session_id().to_string();
-                    if coordinator.root_session_id().as_deref() != Some(root.as_str()) {
-                        return Err(no_effects("worker proof requires this root's durable task store".into()));
-                    }
-                    let store = coordinator.store()
-                        .ok_or_else(|| no_effects("worker proof requires initialized durable coordination".into()))?;
-                    let cwd = turn.environments.primary().map(crate::session::turn_context::TurnEnvironment::native_cwd)
-                        .ok_or_else(|| no_effects("worker proof requires a local root workspace".into()))?;
-                    let cwd = cwd.to_path_buf();
-                    let repository = codex_git_utils::get_git_repo_root(&cwd).unwrap_or(cwd);
                     let (verified, guard) = cancellation_token.run_until_cancelled(
                         store.guard_plan_worker_proofs(&root, &repository, &targets),
                     ).await.ok_or_else(cancelled)?
@@ -491,12 +502,27 @@ impl PlanHandler {
                 .await
                 .ok_or_else(cancelled)?
                 .current_mutation_revision();
-            if measurements.is_none() {
+            if measurements.is_none() && self_review.is_none() {
                 requested_args.bind_closure_scope(
                     &turn.sub_id, step_context.user_intent_epoch, mutation_revision,
                 );
             }
-            let cites_native_validation = !requested_args.validated_receipts.is_empty();
+            let cites_native_validation = !requested_args.validated_receipts.is_empty()
+                || !requested_args.verified_worker_proofs.is_empty();
+            // Automatic input resolution is decided during staging. Inspect the candidate
+            // first and reuse this observation for the receipt, including a failed check.
+            let checked_review = if requested_args.checked_delivery {
+                let lineage = session.services.plan_store.review_lineage().await;
+                let review = cancellation_token.run_until_cancelled(
+                    crate::session::candidate_review::observe(
+                        &session, &turn, &tracker, step_context.user_intent_epoch, self_review.take(), &lineage,
+                    ),
+                ).await.ok_or_else(cancelled)?;
+                requested_args.checked_delivery = review.permits_checked_delivery();
+                Some(review)
+            } else {
+                None
+            };
             let staged = cancellation_token.run_until_cancelled(
                 session.services.plan_store.stage_tool(requested_args),
             ).await.ok_or_else(cancelled)?.map_err(no_effects)?;
@@ -515,7 +541,12 @@ impl PlanHandler {
                     &step_context, &staged, mutation_revision,
                 ),
             ).await.ok_or_else(cancelled)?.map_err(no_effects)?;
-            let output = PlanToolOutput {
+            // Observe the proposed closures without registering anything until
+            // this exact stage commits. The stage already holds the plan lock.
+            let closing = staged.newly_completed_spawns(&session.thread_id.to_string())
+                .map(|binding| crate::session::candidate_review::Delivery::Spawn(binding.assignment_id))
+                .collect::<Vec<_>>();
+            let mut output = PlanToolOutput {
                 receipt,
                 changed: staged.changed_step_states(),
                 direct_inventory_summary,
@@ -524,8 +555,25 @@ impl PlanHandler {
                 revision: staged.revision().to_owned(),
                 lineage: staged.update.lineage.clone(),
                 followups: None,
+                candidate_review: None,
+            };
+            let review = if checked_review.is_some() {
+                checked_review
+            } else if !turn.session_source.is_non_root_agent()
+                && (self_review.is_some() || output.all_steps_completed())
+            {
+                Some(cancellation_token.run_until_cancelled(
+                    crate::session::candidate_review::observe_update(
+                        &session, &turn, &tracker, step_context.user_intent_epoch, self_review, &output.lineage, &closing,
+                    ),
+                ).await.ok_or_else(cancelled)?)
+            } else {
+                None
             };
             if !staged.needs_publication() {
+                if let Some(review) = review {
+                    output.candidate_review = review.publish(&turn, &tracker, &output.lineage).await;
+                }
                 if let Some(measurements) = measurements {
                     turn.turn_timing_state.record_measurement_annotations(measurements);
                 }
@@ -542,12 +590,15 @@ impl PlanHandler {
                 .map_err(|error| FunctionCallError::RespondToModel(format!(
                     "durable plan publication failed: {error}; the previous plan and revision are unchanged"
                 )))?;
-            let update = staged.commit_published();
+            let update = crate::session::candidate_review::commit_published(staged, &turn, &closing);
             drop(worker_proof_guard);
             if let Some(measurements) = measurements {
                 turn.turn_timing_state.record_measurement_annotations(measurements);
             }
             drop(scope_guard);
+            if let Some(review) = review {
+                output.candidate_review = review.publish(&turn, &tracker, &output.lineage).await;
+            }
             if cites_native_validation
                 || !update.lineage.obligation_summary(&update.current).unresolved.is_empty()
             {

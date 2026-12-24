@@ -68,9 +68,8 @@ impl EventProcessorWithJsonOutput {
                 CodexStatus::Running
             }
             ServerNotification::Warning(notification) => {
-                let warning = self.collect_warning(notification.message);
-                events.extend(warning.events);
-                warning.status
+                events.push(self.warning_event(notification.message));
+                CodexStatus::Running
             }
             ServerNotification::Error(notification) => {
                 let error = Self::map_turn_error(notification.error);

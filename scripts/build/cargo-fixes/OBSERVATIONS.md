@@ -35,6 +35,9 @@ This is a diagnostic channel, never a validation or trust channel.
   detail must not be interpreted as successful zero work. Crashing the host
   before this handoff can lose the in-memory trace. Coverage starts at observed
   admission/creation, not an inferred total of all intentions.
+* `trace.channel_status` distinguishes an unavailable mapping (`unavailable`),
+  an observed mapping without a writer (`unclaimed`), and a writer claim
+  (`claimed`). Older traces lack this field. A claim alone does not prove coverage.
 * SessionDiagnostics schema 1 observations use kind `cargo_execution`, data
   containing `trace`, process status, host duration when known, and command
   correlation. Ordinary recorder encoding uses the native inline cutoff,

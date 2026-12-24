@@ -24,13 +24,24 @@ enum TextGap {
     TraceByteLimit,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct TextDelivery {
-    started: bool,
-    active_streams: usize,
-    stop_reason: Option<TextGap>,
+// Observed nonempty text at the two queue boundaries, independent of
+// sampled identities and digests. Matching totals do not certify delivery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+struct TextSummary {
+    streams_started: u64,
+    streams_closed: u64,
+    last_stream_closed_at_ns: Option<u64>,
+    produced_chunks: u64,
+    received_chunks: u64,
+    untagged_receipts: u64,
     produced_bytes: usize,
     received_bytes: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TextDelivery {
+    summary: TextSummary,
+    stop_reason: Option<TextGap>,
     events: Vec<TextChunk>,
 }
 
@@ -145,23 +156,28 @@ impl Capture {
         len: usize,
         at_ns: u128,
     ) -> Option<(NonZeroU64, Arc<OnceLock<String>>)> {
-        if self.closed.is_some() || self.text_delivery.stop_reason.is_some() {
+        if self.closed.is_some() {
             return None;
         }
         let received = received_tag.is_some();
-        let bytes = if received {
-            &mut self.text_delivery.received_bytes
+        let totals = &mut self.text_delivery.summary;
+        let (chunks, bytes) = if received {
+            (&mut totals.received_chunks, &mut totals.received_bytes)
         } else {
-            &mut self.text_delivery.produced_bytes
+            (&mut totals.produced_chunks, &mut totals.produced_bytes)
         };
+        *chunks = chunks.saturating_add(1);
+        *bytes = bytes.saturating_add(len);
+        if self.text_delivery.stop_reason.is_some() {
+            return None;
+        }
         if self.text_delivery.events.len() >= MAX_TEXT_EVENTS
-            || bytes.saturating_add(len) > MAX_TEXT_BYTES_PER_BOUNDARY
+            || *bytes > MAX_TEXT_BYTES_PER_BOUNDARY
             || self.sequence >= u64::MAX - 2
         {
             self.text_delivery.stop_reason = Some(TextGap::ChunkCaptureLimit);
             return None;
         }
-        *bytes += len;
         self.sequence += 1;
         let tag = received_tag.or_else(|| NonZeroU64::new(self.sequence))?;
         let kind = if received { TraceEvent::ChunkReceived } else { TraceEvent::ChunkProduced };
@@ -208,7 +224,8 @@ impl Capture {
         // Retain observed endpoints even when the inventory is incomplete.
         // A cancelled/unclosed reader or capture limit cannot prove loss.
         let mut text_gaps = Vec::new();
-        if self.text_delivery.active_streams != 0 {
+        let text_summary = self.text_delivery.summary;
+        if text_summary.streams_started != text_summary.streams_closed {
             text_gaps.push(TextGap::StreamClosureUnobserved);
         }
         text_gaps.extend(self.text_delivery.stop_reason);
@@ -224,7 +241,7 @@ impl Capture {
         if !export_text && !delivery_events.is_empty() {
             text_gaps.push(TextGap::TraceEventLimit);
         }
-        if self.text_delivery.started && delivery_events.is_empty() && text_gaps.is_empty() {
+        if text_summary.streams_started != 0 && delivery_events.is_empty() && text_gaps.is_empty() {
             text_gaps.push(TextGap::NoNonemptyTextObserved);
         }
         let complete_text = export_text && text_gaps.is_empty();
@@ -258,6 +275,7 @@ impl Capture {
                 delivery_events,
                 export_text,
                 complete_text,
+                text_summary,
                 text_gaps,
             })),
             packet: OnceLock::new(),
@@ -315,6 +333,7 @@ struct FrozenTrace {
     delivery_events: Vec<TextChunk>,
     export_text: bool,
     complete_text: bool,
+    text_summary: TextSummary,
     text_gaps: Vec<TextGap>,
 }
 
@@ -386,13 +405,24 @@ impl FrozenTrace {
                 self.text_gaps.push(TextGap::TraceByteLimit);
             }
         }
+        // Preserve the accepted-tool packet and any complete delivery
+        // contract. A terminal freeze is not a stream-closure receipt.
+        let mut fields = serde_json::Map::new();
         if !self.text_gaps.is_empty() {
-            let mut gap_fields = serde_json::Map::new();
-            gap_fields.insert("text_delivery_gaps".into(), json!(self.text_gaps));
-            if added_field_bytes(&gap_fields, remaining).is_some() {
-                packet.as_object_mut()?.append(&mut gap_fields);
+            fields.insert("text_delivery_gaps".into(), json!(self.text_gaps));
+        }
+        let mut summary = json!(self.text_summary);
+        summary["turn_terminal"] = json!({
+            "at_ns": u64::try_from(self.terminal_at_ns).ok(), "outcome": self.outcome,
+        });
+        fields.insert("text_delivery_summary".into(), summary);
+        if added_field_bytes(&fields, remaining).is_none() {
+            fields.remove("text_delivery_summary");
+            if fields.is_empty() || added_field_bytes(&fields, remaining).is_none() {
+                return Some(packet);
             }
         }
+        packet.as_object_mut()?.append(&mut fields);
         Some(packet)
     }
 }
@@ -430,8 +460,8 @@ impl TurnTimingState {
         if !capture.started || capture.closed.is_some() || capture.clock.is_none() {
             return false;
         }
-        capture.text_delivery.started = true;
-        capture.text_delivery.active_streams += 1;
+        let started = &mut capture.text_delivery.summary.streams_started;
+        *started = started.saturating_add(1);
         true
     }
 
@@ -447,6 +477,10 @@ impl TurnTimingState {
             let mut state = self.state();
             let capture = &mut state.measurements.app_server;
             if capture.closed.is_none() {
+                let totals = &mut capture.text_delivery.summary;
+                totals.received_chunks = totals.received_chunks.saturating_add(1);
+                totals.received_bytes = totals.received_bytes.saturating_add(text.len());
+                totals.untagged_receipts = totals.untagged_receipts.saturating_add(1);
                 capture.text_delivery.stop_reason.get_or_insert(TextGap::UnboundChunkReceipt);
             }
         }
@@ -466,8 +500,12 @@ impl TurnTimingState {
 
     pub fn finish_text_delivery_stream(&self) {
         let mut state = self.state();
-        let active = &mut state.measurements.app_server.text_delivery.active_streams;
-        *active = active.saturating_sub(1);
+        let capture = &mut state.measurements.app_server;
+        let totals = &mut capture.text_delivery.summary;
+        if capture.closed.is_none() && totals.streams_closed < totals.streams_started {
+            totals.streams_closed += 1;
+            totals.last_stream_closed_at_ns = u64::try_from(self.clock.sample().time.monotonic_ns).ok();
+        }
     }
 
     /// Close only the native accepted-tool observation window. This is NOT a

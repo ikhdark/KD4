@@ -1,7 +1,7 @@
 //! Project only permitted usage fields, retaining missing values and wire precision.
 
 use super::FailureStage;
-use crate::analytics_models;
+use codex_backend_openapi_models::models::analytics as analytics_models;
 use crate::client::chatgpt_turn_cost::decode_thread_estimate;
 use crate::client::plan_history;
 use crate::client::profile;

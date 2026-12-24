@@ -12,74 +12,6 @@ use std::sync::atomic::AtomicI64;
 use std::sync::atomic::Ordering;
 
 impl StateRuntime {
-    pub async fn set_thread_preview_if_empty(
-        &self,
-        thread_id: ThreadId,
-        preview: &str,
-    ) -> anyhow::Result<bool> {
-        let preview = preview.trim();
-        if preview.is_empty() {
-            return Ok(false);
-        }
-        let result = sqlx::query(
-            r#"
-UPDATE threads
-SET preview = ?
-WHERE id = ? AND preview = ''
-            "#,
-        )
-        .bind(preview)
-        .bind(thread_id.to_string())
-        .execute(self.pool.as_ref())
-        .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Insert or replace thread metadata directly.
-    pub async fn upsert_thread(&self, metadata: &crate::ThreadMetadata) -> anyhow::Result<()> {
-        self.upsert_thread_with_timestamps(metadata, /*allocate_timestamps*/ true)
-            .await
-    }
-
-    pub async fn update_thread_title(
-        &self,
-        thread_id: ThreadId,
-        title: &str,
-    ) -> anyhow::Result<bool> {
-        let result = sqlx::query("UPDATE threads SET title = ?, title_is_explicit = 1 WHERE id = ?")
-            .bind(title)
-            .bind(thread_id.to_string())
-            .execute(self.pool.as_ref())
-            .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    pub async fn touch_thread_updated_at(
-        &self,
-        thread_id: ThreadId,
-        updated_at: DateTime<Utc>,
-    ) -> anyhow::Result<bool> {
-        let updated_at = self.allocate_thread_updated_at(updated_at)?;
-        let result =
-            sqlx::query("UPDATE threads SET updated_at = (MAX(?1, updated_at_ms + 1) / 1000 - (MAX(?1, updated_at_ms + 1) % 1000 < 0)), updated_at_ms = MAX(?, updated_at_ms + 1) WHERE id = ?")
-                .bind(datetime_to_epoch_millis(updated_at))
-                .bind(datetime_to_epoch_millis(updated_at))
-                .bind(thread_id.to_string())
-                .execute(self.pool.as_ref())
-                .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    pub async fn touch_thread_recency_at(
-        &self,
-        thread_id: ThreadId,
-        recency_at: DateTime<Utc>,
-    ) -> anyhow::Result<bool> {
-        let recency_at = self.allocate_thread_recency_at(recency_at)?;
-        let mut connection = self.pool.acquire().await?;
-        Self::touch_thread_recency_at_on_connection(&mut connection, thread_id, recency_at).await
-    }
-
     pub(super) async fn touch_thread_recency_at_on_connection(
         connection: &mut sqlx::SqliteConnection,
         thread_id: ThreadId,
@@ -152,28 +84,6 @@ fn allocate_thread_timestamp(
 }
 
 impl StateRuntime {
-    async fn upsert_thread_with_timestamps(
-        &self,
-        metadata: &crate::ThreadMetadata,
-        allocate_timestamps: bool,
-    ) -> anyhow::Result<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let insert = allocate_timestamps
-            && !Self::thread_exists_on_writer(&mut tx, metadata.id).await?;
-        self.write_thread_on_connection(
-            &mut tx,
-            metadata,
-            allocate_timestamps,
-            /*allocate_insert_recency*/ insert,
-            None,
-        )
-        .await?;
-        tx.commit().await?;
-        self.insert_thread_spawn_edge_from_source_if_absent(metadata.id, metadata.source.as_str())
-            .await?;
-        Ok(())
-    }
-
     pub(super) async fn thread_exists_on_writer(
         connection: &mut SqliteConnection,
         id: ThreadId,
@@ -338,7 +248,7 @@ ON CONFLICT(id) DO UPDATE SET
             metadata
                 .reasoning_effort
                 .as_ref()
-                .map(crate::extract::enum_to_string),
+                .map(crate::thread_metadata_codec::encode),
         )
         .bind(metadata.cwd.display().to_string())
         .bind(metadata.cli_version.as_str())

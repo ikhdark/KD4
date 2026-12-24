@@ -309,8 +309,7 @@ impl McpConnectionManager {
                     &runtime_context,
                     &client_elicitation_capability,
                     supports_openai_form_elicitation,
-                ))
-                .flatten();
+                ));
             let deferred_catalog = deferred_key
                 .as_ref()
                 .filter(|_| runtime_context.defers_optional_stdio_startup())
@@ -532,38 +531,6 @@ impl McpConnectionManager {
         Err(anyhow!(
             "required MCP servers failed to initialize: {details}"
         ))
-    }
-
-    pub fn new_uninitialized_with_permission_profile(
-        approval_policy: &Constrained<AskForApproval>,
-        permission_profile: &PermissionProfile,
-        prefix_mcp_tool_names: bool,
-    ) -> Self {
-        Self {
-            clients: HashMap::new(),
-            server_definitions: HashMap::new(),
-            server_metadata: HashMap::new(),
-            required_servers: Vec::new(),
-            tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
-            tool_catalog_revision: Arc::new(AtomicU64::new(0)),
-            tool_catalog_cache: StdMutex::new(None),
-            prefix_mcp_tool_names,
-            elicitation_requests: ElicitationRequestManager::new(
-                approval_policy.value(),
-                permission_profile.clone(),
-                /*lifecycle*/ None,
-                ElicitationRequestRouter::default(),
-            ),
-            client_reuse_context: ClientReuseContext {
-                runtime_context: McpRuntimeContext::uninitialized(),
-                client_elicitation_capability: ElicitationCapability::default(),
-                supports_openai_form_elicitation: false,
-                discover_tools: true,
-            },
-            shutdown_started: AtomicBool::new(false),
-            shutdown_complete: tokio::sync::watch::channel(false).0,
-            startup_diagnostics_complete: tokio::sync::watch::channel(true).0,
-        }
     }
 }
 

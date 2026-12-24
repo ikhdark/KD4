@@ -4,7 +4,9 @@ use super::{parse_arguments, wait_for_tool_environment};
 use crate::FunctionCallError;
 use crate::tools::context::{ToolInvocation, ToolPayload, boxed_tool_output};
 use crate::tools::registry::{CoreToolRuntime, ToolExecutor};
-use codex_apply_patch::{AppliedPatchDelta, AppliedPatchFileChange};
+use codex_apply_patch::{AppliedPatchDelta, mutation_continuity_identity};
+use codex_exec_server::ExecutorFileSystem;
+use codex_utils_path_uri::PathUri;
 use codex_tools::{JsonSchema, JsonToolOutput, ResponsesApiTool, ToolName, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,6 +22,8 @@ pub(crate) mod compilation;
 fn hash(text: &str) -> String {
     hex::encode(Sha256::digest(text))
 }
+// A conservative locator for contention, legacy rows and compilation rechecks.
+// It can alias distinct Windows paths. Never use it as a replay path or proof.
 fn key(path: &Path) -> String {
     let canonical = std::fs::canonicalize(path)
         .ok()
@@ -49,11 +53,26 @@ async fn open(home: &Path) -> sqlx::Result<SqlitePool> {
         .max_connections(1)
         .connect_with(opts)
         .await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS mutations(seq INTEGER PRIMARY KEY,path TEXT NOT NULL,owner TEXT NOT NULL,parent TEXT,turn TEXT NOT NULL,pre TEXT,post TEXT,before_text TEXT,after_text TEXT,stamp INTEGER DEFAULT(unixepoch()))").execute(&db).await?;
+    // Serialize first open across sessions. Never backfill a legacy locator:
+    // neither a current lookup nor matching bytes prove the original spelling.
+    let mut schema = db.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS mutations(seq INTEGER PRIMARY KEY,path TEXT NOT NULL,owner TEXT NOT NULL,parent TEXT,turn TEXT NOT NULL,pre TEXT,post TEXT,before_text TEXT,after_text TEXT,stamp INTEGER DEFAULT(unixepoch()),endpoint TEXT)").execute(&mut *schema).await?;
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('mutations') WHERE name='endpoint')",
+    )
+    .fetch_one(&mut *schema)
+    .await?
+    {
+        sqlx::query("ALTER TABLE mutations ADD COLUMN endpoint TEXT").execute(&mut *schema).await?;
+    }
     sqlx::query("CREATE INDEX IF NOT EXISTS history ON mutations(path,seq)")
-        .execute(&db)
+        .execute(&mut *schema)
         .await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS claims(path TEXT,owner TEXT,stage TEXT,stamp INTEGER,PRIMARY KEY(path,owner))").execute(&db).await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS endpoint_history ON mutations(endpoint,seq)")
+        .execute(&mut *schema)
+        .await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS claims(path TEXT,owner TEXT,stage TEXT,stamp INTEGER,PRIMARY KEY(path,owner))").execute(&mut *schema).await?;
+    schema.commit().await?;
     Ok(db)
 }
 async fn activity(db: &SqlitePool, path: &str, owner: &str) -> sqlx::Result<Vec<Value>> {
@@ -102,57 +121,39 @@ pub(super) async fn record(
     let db = open(home).await?;
     let mut tx = db.begin().await?;
     let mut bridges = Vec::new();
-    for original in delta.changes() {
-        let change = delta.endpoint_change(original);
-        let mut endpoints = Vec::new();
-        match &change.change {
-            AppliedPatchFileChange::Add {
-                content,
-                overwritten_content,
-            } => endpoints.push((&change.path, overwritten_content.as_ref(), Some(content))),
-            AppliedPatchFileChange::Delete { content } => {
-                endpoints.push((&change.path, Some(content), None))
-            }
-            AppliedPatchFileChange::Update {
-                move_path,
-                old_content,
-                new_content,
-                overwritten_move_content,
-            } => {
-                if let Some(to) = move_path {
-                    endpoints.push((&change.path, Some(old_content), None));
-                    endpoints.push((to, overwritten_move_content.as_ref(), Some(new_content)));
-                } else {
-                    endpoints.push((&change.path, Some(old_content), Some(new_content)))
-                }
-            }
-        }
-        for (path, before, after) in endpoints {
-            let p = key(path);
-            let pre = before.map(|v| hash(v));
-            let post = after.map(|v| hash(v));
+    for change in delta.changes() {
+        for effect in change.endpoints().source_first() {
+            let endpoint = delta.endpoint_uri(effect.path);
+            let native = endpoint.as_ref().and_then(|uri| uri.to_abs_path().ok());
+            let p = key(native.as_ref().map_or(effect.path, |path| path.as_path()));
+            let identity = endpoint.as_ref().map(PathUri::as_str);
+            let pre = effect.before.map(hash);
+            let post = effect.after.map(hash);
             sqlx::query("DELETE FROM claims WHERE path=? AND owner=?")
                 .bind(&p)
                 .bind(owner)
                 .execute(&mut *tx)
                 .await?;
-            if let Some(end) = &pre {
+            if let (Some(end), Some(uri)) = (&pre, &endpoint) {
                 let mut cursor = end.clone();
                 let mut writers = Vec::new();
                 for r in sqlx::query(
-                    "SELECT owner,pre,post FROM mutations WHERE path=? ORDER BY seq DESC LIMIT 64",
+                    "SELECT owner,pre,post,endpoint FROM mutations WHERE endpoint=? OR (endpoint IS NULL AND path=?) ORDER BY seq DESC LIMIT 64",
                 )
+                .bind(uri.as_str())
                 .bind(&p)
                 .fetch_all(&mut *tx)
                 .await?
                 {
                     let who: String = r.get(0);
-                    if r.get::<Option<String>, _>(2).as_ref() != Some(&cursor) {
+                    if r.get::<Option<&str>, _>(3).is_none()
+                        || r.get::<Option<String>, _>(2).as_ref() != Some(&cursor)
+                    {
                         break;
                     }
                     if who == owner {
                         if !writers.is_empty() {
-                            bridges.push((path.clone(), cursor, end.clone(), writers))
+                            bridges.push((uri.to_path_buf(), cursor, end.clone(), writers))
                         }
                         break;
                     }
@@ -163,8 +164,9 @@ pub(super) async fn record(
                     writers.push(who);
                 }
             }
-            sqlx::query("INSERT INTO mutations(path,owner,parent,turn,pre,post,before_text,after_text) VALUES(?,?,?,?,?,?,?,?)")
-                .bind(&p).bind(owner).bind(&parent).bind(turn).bind(pre).bind(post).bind(before).bind(after).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO mutations(path,owner,parent,turn,pre,post,before_text,after_text,endpoint) VALUES(?,?,?,?,?,?,?,?,?)")
+                .bind(&p).bind(owner).bind(&parent).bind(turn).bind(pre).bind(post)
+                .bind(effect.before).bind(effect.after).bind(identity).execute(&mut *tx).await?;
         }
     }
     tx.commit().await?;
@@ -226,37 +228,65 @@ struct Request {
 async fn plan(
     db: &SqlitePool,
     owner: &str,
+    fs: &dyn ExecutorFileSystem,
+    requested: &PathUri,
+    endpoint: &PathUri,
     path: &Path,
     turns: Option<&[String]>,
 ) -> Result<Value, Value> {
-    let rows = sqlx::query("SELECT seq,turn,pre,post FROM mutations WHERE owner=? AND path=? ORDER BY seq DESC LIMIT 257")
-        .bind(owner).bind(key(path)).fetch_all(db).await.map_err(|e|json!(e.to_string()))?;
+    // A previously owned spelling may now point to a different owned file.
+    // Include its own history to detect retargeting, not as another input.
+    let mut rows = sqlx::query(
+        "SELECT seq,turn,pre,post,endpoint FROM mutations WHERE owner=? AND
+         (endpoint IN (?,?) OR (endpoint IS NULL AND path=?)) ORDER BY seq DESC LIMIT 257",
+    )
+    .bind(owner)
+    .bind(endpoint.as_str())
+    .bind(requested.as_str())
+    .bind(key(path))
+    .fetch_all(db)
+    .await
+    .map_err(|e| json!(e.to_string()))?;
     if rows.len() > 256 {
         return Err(json!("too many changes"));
     }
-    let original = match tokio::fs::metadata(path).await {
-        Ok(m) if m.len() <= 8 << 20 => Some(
-            tokio::fs::read_to_string(path)
-                .await
-                .map_err(|e| json!(e.to_string()))?,
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        _ => return Err(json!("unavailable or oversized source")),
-    };
-    let mut current = original.clone();
-    let mut found = false;
-    for row in rows {
-        if turns.is_some_and(|ts| !ts.contains(&row.get(1))) {
-            continue;
+    if let Some(turns) = turns {
+        rows.retain(|row| turns.contains(&row.get(1)));
+    }
+    if rows.is_empty() {
+        return Err(json!("no matching owned history"));
+    }
+    if rows.iter().any(|row| row.get::<Option<&str>, _>(4) != Some(endpoint.as_str())) {
+        return Err(json!("workspace endpoint changed or legacy identity unavailable"));
+    }
+    // Read through the user's spelling, not a symlink or junction target
+    // discovered by canonicalization. Bind the bytes to the opened object.
+    let original = match fs.read_file_bounded_no_follow(requested, 8 << 20, None).await {
+        Ok(Some((bytes, Some(opened)))) => {
+            let opened = PathUri::from_host_native_path(&opened)
+                .map_err(|e| json!(e.to_string()))?;
+            if opened != *endpoint {
+                return Err(json!("opened workspace endpoint differs from recorded identity"));
+            }
+            Some(String::from_utf8(bytes).map_err(|e| json!(e.to_string()))?)
         }
-        found = true;
+        Ok(Some((_, None))) => return Err(json!("missing opened workspace identity")),
+        Ok(None) => return Err(json!("workspace file is unstable or exceeds the ledger limit")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(json!(error.to_string())),
+    };
+    if mutation_continuity_identity(fs, requested, None).await.as_deref().ok() != Some(endpoint.as_str()) {
+        return Err(json!("workspace endpoint changed or unavailable"));
+    }
+    let mut current = original.clone();
+    for row in rows {
         // Fetch one reversible event at a time and verify its immutable endpoints.
         let event = sqlx::query(
-            "SELECT before_text,after_text FROM mutations WHERE seq=? AND owner=? AND path=?",
+            "SELECT before_text,after_text FROM mutations WHERE seq=? AND owner=? AND endpoint=?",
         )
         .bind(row.get::<i64, _>(0))
         .bind(owner)
-        .bind(key(path))
+        .bind(endpoint.as_str())
         .fetch_one(db)
         .await
         .map_err(|e| json!(e.to_string()))?;
@@ -275,9 +305,6 @@ async fn plan(
             return Err(json!("create/delete endpoint changed"));
         };
     }
-    if !found {
-        return Err(json!("no matching owned history"));
-    }
     if current == original {
         return Ok(Value::Null);
     }
@@ -285,7 +312,12 @@ async fn plan(
         (Some(old), Some(new)) if !old.is_empty() => {
             json!(["replace", [path, hash(&old), old, new, 1]])
         }
-        (Some(old), None) => json!(["remove", [path, hash(&old)]]),
+        (Some(old), None) => {
+            // A rollback of a deletion has no live leaf to recover the original case from.
+            let opened = endpoint.to_abs_path().map_err(|e| json!(e.to_string()))?;
+            let leaf = opened.as_path().file_name().ok_or_else(|| json!("missing workspace leaf"))?;
+            json!(["remove", [path.with_file_name(leaf), hash(&old)]])
+        }
         (None, Some(new)) => json!(["add", [path, new]]),
         _ => {
             return Err(json!(
@@ -376,33 +408,46 @@ impl ToolExecutor<ToolInvocation> for WorkspaceHandler {
                         .map_err(sql)?;
                 }
             } else {
+                let fs = env.environment.get_filesystem();
+                if !fs.uses_host_native_paths() {
+                    return Err(fail("workspace plans require native filesystem paths".into()));
+                }
                 let paths = match args.paths {
-                    Some(paths) => paths,
+                    Some(paths) => paths.into_iter().map(|path| (path, None)).collect::<Vec<_>>(),
                     None => {
                         let cwd = resolve(".")?;
                         let root = codex_git_utils::get_git_repo_root(&cwd).unwrap_or(cwd);
-                        let root = PathBuf::from(key(&root));
-                        sqlx::query_as::<_, (String, String)>(
-                            "SELECT DISTINCT path,turn FROM mutations WHERE owner=?",
+                        let locator = PathBuf::from(key(&root));
+                        let uri = PathUri::from_host_native_path(&root).map_err(|e| fail(e.to_string()))?;
+                        let root = fs.canonicalize(&uri, None).await.map_err(|e| fail(e.to_string()))?
+                            .to_abs_path().map_err(|e| fail(e.to_string()))?;
+                        let rows = sqlx::query_as::<_, (String, String, Option<String>)>(
+                            "SELECT DISTINCT path,turn,endpoint FROM mutations WHERE owner=?",
                         )
                         .bind(&owner)
                         .fetch_all(&db)
                         .await
-                        .map_err(sql)?
-                        .into_iter()
-                        .filter(|(p, t)| {
-                            Path::new(p).starts_with(&root)
-                                && args.turns.as_ref().is_none_or(|turns| turns.contains(t))
-                        })
-                        .map(|(p, _)| {
-                            p.strip_prefix(r"\\?\")
-                                .filter(|s| s.as_bytes().get(1) == Some(&b':'))
-                                .unwrap_or(&p)
-                                .to_owned()
-                        })
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .into_iter()
-                        .collect()
+                        .map_err(sql)?;
+                        let mut selected = std::collections::BTreeSet::new();
+                        for (key, turn, identity) in rows {
+                            if args.turns.as_ref().is_some_and(|turns| !turns.contains(&turn)) {
+                                continue;
+                            }
+                            let Some(identity) = identity else {
+                                if Path::new(&key).starts_with(&locator) {
+                                    return Err(fail("legacy history lacks a proven workspace endpoint; narrow paths or turns".into()));
+                                }
+                                continue;
+                            };
+                            let uri = PathUri::parse(&identity).map_err(|e| fail(e.to_string()))?;
+                            let path = uri.to_abs_path().map_err(|e| fail(e.to_string()))?;
+                            if path.as_path().starts_with(root.as_path()) {
+                                let name = path.as_path().to_str()
+                                    .ok_or_else(|| fail("workspace endpoint is not UTF-8".into()))?;
+                                selected.insert((name.to_owned(), Some(identity)));
+                            }
+                        }
+                        selected.into_iter().collect()
                     }
                 };
                 if paths.len() > 64 || paths.is_empty() {
@@ -411,34 +456,67 @@ impl ToolExecutor<ToolInvocation> for WorkspaceHandler {
                 let mut edits = BTreeMap::<String, Vec<Value>>::new();
                 let mut conflicts = Vec::new();
                 let mut visited = std::collections::BTreeSet::new();
-                let mut budget = 0;
-                for path in paths {
-                    let absolute = resolve(&path)?;
-                    if !visited.insert(key(&absolute)) {
+                const MAX_INVERSE_BYTES: usize = 4 << 20;
+                let too_large = || fail("inverse plan over 4 MiB; narrow paths or turns".into());
+                let mut budget = 0usize;
+                let mut charge = |entry: &Value| {
+                    budget = budget.saturating_add(
+                        codex_protocol::artifact::script_pages::serialized_len(entry)
+                            .map_err(|e| fail(e.to_string()))?,
+                    );
+                    if budget > MAX_INVERSE_BYTES { Err(too_large()) } else { Ok(()) }
+                };
+                for (path, recorded) in paths {
+                    let requested = env.cwd().join(&path).map_err(|e| fail(e.to_string()))?;
+                    let identity = mutation_continuity_identity(fs.as_ref(), &requested, None)
+                        .await.map_err(|e| fail(e.to_string()))?;
+                    if recorded.as_ref().is_some_and(|expected| expected != &identity) {
+                        let conflict = json!({"path":path,"reason":"workspace endpoint changed"});
+                        charge(&conflict)?;
+                        conflicts.push(conflict);
+                        continue;
+                    }
+                    let endpoint = PathUri::parse(&identity).map_err(|e| fail(e.to_string()))?;
+                    if !visited.insert(identity) {
                         return Err(fail("duplicate workspace endpoint".into()));
                     }
-                    let inverse = plan(&db, &owner, &absolute, args.turns.as_deref()).await;
-                    budget += match &inverse {
-                        Ok(v) | Err(v) => v.to_string().len(),
-                    };
-                    if budget > 4 << 20 {
-                        return Err(fail(
-                            "inverse plan over 4 MiB; narrow paths or turns".into(),
-                        ));
+                    let absolute = requested.to_abs_path().map_err(|e| fail(e.to_string()))?;
+                    if absolute.as_path().to_str().and_then(|name| env.cwd().join(name).ok()).as_ref() != Some(&requested) {
+                        return Err(fail("workspace endpoint cannot be represented exactly".into()));
                     }
+                    let inverse = plan(
+                        &db, &owner, fs.as_ref(), &requested, &endpoint, absolute.as_path(), args.turns.as_deref(),
+                    ).await;
                     match inverse {
-                        Ok(row) if !row.is_null() => edits
-                            .entry(row[0].as_str().unwrap().to_owned())
-                            .or_default()
-                            .push(row[1].clone()),
+                        Ok(row) if !row.is_null() => {
+                            let edit = &row[1];
+                            // Carry the exact endpoint through dry runs, drafts and publication.
+                            let expected = if row[0] == "add" { Value::Null } else { edit[1].clone() };
+                            let guard = json!([edit[0], expected, endpoint.as_str()]);
+                            charge(edit)?;
+                            charge(&guard)?;
+                            edits.entry("guard".into()).or_default().push(guard);
+                            edits.entry(row[0].as_str().unwrap().to_owned())
+                                .or_default().push(edit.clone());
+                        }
                         Ok(_) => {}
-                        Err(reason) => conflicts.push(json!({"path":path,"reason":reason})),
+                        Err(reason) => {
+                            let conflict = json!({"path":path,"reason":reason});
+                            charge(&conflict)?;
+                            conflicts.push(conflict);
+                        }
                     }
                 }
                 if !conflicts.is_empty() {
                     edits.clear()
                 }
                 value = json!({"conflicts":conflicts,"plan":edits});
+                // Include grouping, separators and the envelope in the wire limit.
+                if codex_protocol::artifact::script_pages::serialized_len(&value)
+                    .map_err(|e| fail(e.to_string()))? > MAX_INVERSE_BYTES
+                {
+                    return Err(too_large());
+                }
             }
             let result = JsonToolOutput::new(value);
             crate::tools::context::ensure_exact_model_delivery(&result, &invocation)?;

@@ -1,7 +1,7 @@
 //! Completion obligations for exact native patch mutations.
 //!
-//! Tracked patches journal admission before mutation. Registration failure
-//! leaves the patch untracked. An exact empty native delta is no effect; a successful command,
+//! Tracked patches journal admission before mutation. A coverage-only
+//! record does not prove mutation. An exact empty native delta is no effect; a successful command,
 //! model-facing note, or incomplete delta is not reconciliation proof. A
 //! settled proof covers only recorded endpoint bytes and the operation-local
 //! static scope recognized by the inventory, never external/dynamic consumers.
@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::CoverageGap;
 use super::inventory;
 use super::inventory::Kind;
 use super::inventory::Transition;
@@ -168,6 +169,8 @@ struct Operation {
     /// checkout root and keep their original encoding and interpretation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     rust_consumer_workspaces: BTreeMap<PathBuf, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "inventory::SourceScope::legacy")]
+    scope: inventory::SourceScope,
 }
 
 impl Operation {
@@ -193,6 +196,8 @@ struct Intent {
     endpoints: BTreeMap<String, Endpoint>,
     #[serde(default)]
     durable_custody: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gap: Option<CoverageGap>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -216,6 +221,8 @@ enum Record {
     NoEffect { id: Uuid, revision: Hash },
     Proof { id: Uuid, proof: Proof },
     Unresolved { id: Uuid, revision: Hash, mutation_revision: Hash, diagnostics: Vec<String> },
+    CoverageGap { id: Option<Uuid>, operation_id: String, gap: CoverageGap },
+    SettledWithGaps { proofs: BTreeMap<Uuid, Hash>, current_revision: Hash, incomplete: BTreeSet<Uuid> },
     Closed { proofs: BTreeMap<Uuid, Hash>, current_revision: Hash },
 }
 
@@ -224,6 +231,7 @@ struct Entry {
     id: Uuid,
     intent: Intent,
     proof: Option<Proof>,
+    gap: Option<CoverageGap>,
     diagnostics: Vec<String>,
 }
 
@@ -322,7 +330,7 @@ impl Pending {
             Record::Begin { id, intent } => {
                 if !self.entries.iter().any(|entry| entry.id == id) {
                     self.entries.push(Entry {
-                        id, intent: *intent, proof: None, diagnostics: Vec::new(),
+                        id, gap: intent.gap.clone(), intent: *intent, proof: None, diagnostics: Vec::new(),
                     });
                 }
             }
@@ -346,7 +354,12 @@ impl Pending {
                     entry.diagnostics = diagnostics;
                 }
             }
-            Record::Closed { proofs, current_revision: _ } => {
+            Record::CoverageGap { id, gap, .. } => {
+                if let Some(entry) = self.entries.iter_mut().find(|entry| Some(entry.id) == id) {
+                    entry.gap.get_or_insert(gap);
+                }
+            }
+            Record::Closed { proofs, .. } | Record::SettledWithGaps { proofs, .. } => {
                 self.entries.retain(|entry| {
                     !entry.proof.as_ref().is_some_and(|proof| {
                         proof_identity(proof).is_some_and(|digest| proofs.get(&entry.id) == Some(&digest))
@@ -437,6 +450,19 @@ async fn persist(session: &Session, record: &Record) -> io::Result<()> {
             runtime_journal: None,
         },
     )]).await
+}
+
+/// An independent bounded record for failed admission or a gap found
+/// after native custody was sealed. Never mutate the sealed intent.
+pub(super) async fn record_gap(
+    ctx: &super::ToolCtx, id: Option<Uuid>, gap: CoverageGap,
+) -> io::Result<()> {
+    let state = ctx.session.session_extension_data().get_or_init(State::default);
+    let mut journal = state.publication().await;
+    let operation_id = ctx.call_id[..ctx.call_id.floor_char_boundary(512)].to_owned();
+    let record = Record::CoverageGap { id, operation_id, gap };
+    journal.queued.push(QueuedReceipt { record, custody: None, custody_synced: true });
+    flush_receipts(ctx.session.as_ref(), &state, &mut journal.queued).await
 }
 
 struct QueuedReceipt {
@@ -568,6 +594,10 @@ async fn check_completion(session: &Session, turn: &TurnContext, close: bool) ->
         }
         (pending.version, pending.entries.clone(), pending.observed.clone(), pending.cargo.clone())
     };
+    // Successful native settlement cannot reconstruct an incomplete
+    // pre-write census: observe() intentionally drops name-only transitions.
+    let incomplete: BTreeSet<_> = entries.iter()
+        .filter_map(|entry| entry.gap.as_ref().map(|_| entry.id)).collect();
     let (entries, plans) = match bounded(move || {
         let plans = rust_restoration::plans(&entries);
         (entries, plans)
@@ -583,7 +613,11 @@ async fn check_completion(session: &Session, turn: &TurnContext, close: bool) ->
     }
     match result {
         Some(Ok((proofs, current_revision))) if close => {
-            let record = Record::Closed { proofs, current_revision };
+            let record = if incomplete.is_empty() {
+                Record::Closed { proofs, current_revision }
+            } else {
+                Record::SettledWithGaps { proofs, current_revision, incomplete }
+            };
             if let Err(error) = persist(session, &record).await {
                 tracing::warn!(target: "codex_core::tools::handlers::source_path_repair::completion", %error, "managed-patch closure could not be persisted");
                 return Some("managed-patch closure could not be persisted".into());

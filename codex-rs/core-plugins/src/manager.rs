@@ -13,7 +13,6 @@ use crate::remote::RemotePluginServiceConfig;
 use crate::store::PluginStore;
 use crate::tool_suggest_metadata::ToolSuggestMetadataCache;
 use codex_analytics::AnalyticsEventsClient;
-use codex_analytics::PluginInstallSource;
 use codex_config::ConfigLayerStack;
 use codex_config::types::ToolSuggestDisabledTool;
 use codex_http_client::HttpClientFactory;
@@ -218,7 +217,12 @@ impl From<PluginDetail> for PluginCapabilitySummary {
     }
 }
 
+type WorkspacePolicy = Box<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
+
 pub struct PluginsManager {
+    workspace_policy: std::sync::OnceLock<WorkspacePolicy>,
+    workspace_allowed: std::sync::atomic::AtomicBool,
+    workspace_changed: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     codex_home: PathBuf,
     store: PluginStore,
     featured_plugin_ids_cache: RwLock<Option<CachedFeaturedPluginIds>>,
@@ -250,12 +254,12 @@ pub struct PluginsManager {
     auth_mode: RwLock<Option<AuthMode>>,
     analytics_events_client: RwLock<Option<AnalyticsEventsClient>>,
     plugin_telemetry_tail: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-    plugin_install_source: PluginInstallSource,
 }
 
 struct LoadedPluginsCacheEntry {
     key: PluginLoadCacheKey,
     plugins: Vec<LoadedPlugin>,
+    remote_ids: HashMap<String, String>,
     resolved_auth_mode: Option<AuthMode>,
     resolved_outcome: PluginLoadOutcome,
     retry_after: Option<std::time::Instant>,
@@ -314,6 +318,9 @@ impl PluginsManager {
         // This assumes a single CODEX_HOME is only used by one product.
         Self {
             codex_home: codex_home.clone(),
+            workspace_policy: std::sync::OnceLock::new(),
+            workspace_allowed: std::sync::atomic::AtomicBool::new(true),
+            workspace_changed: std::sync::OnceLock::new(),
             store: PluginStore::new(codex_home),
             featured_plugin_ids_cache: RwLock::new(None),
             featured_plugin_ids_refreshes: std::sync::Mutex::new(HashMap::new()),
@@ -345,13 +352,39 @@ impl PluginsManager {
             auth_mode: RwLock::new(auth_mode),
             analytics_events_client: RwLock::new(None),
             plugin_telemetry_tail: std::sync::Mutex::new(None),
-            plugin_install_source: PluginInstallSource::Manual,
         }
     }
 
-    pub fn with_plugin_install_source(mut self, source: PluginInstallSource) -> Self {
-        self.plugin_install_source = source;
-        self
+    /// Bind the host's account-aware settings reader before loading plugins. The host
+    /// owns the settings cache and the distinction between denial and a failed read.
+    pub fn set_workspace_policy<F, Fut>(&self, policy: F)
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = bool> + Send + 'static,
+    {
+        self.workspace_policy.get_or_init(|| Box::new(move || Box::pin(policy())));
+    }
+
+    pub async fn workspace_plugins_enabled(&self) -> bool {
+        let Some(policy) = self.workspace_policy.get() else {
+            return true;
+        };
+        loop {
+            use std::sync::atomic::Ordering;
+            let generation = self.remote_installed_plugins_cache_generation.load(Ordering::Acquire);
+            let allowed = policy().await;
+            if self.remote_installed_plugins_cache_generation.load(Ordering::Acquire) != generation {
+                continue;
+            }
+            if self.workspace_allowed.swap(allowed, Ordering::AcqRel) != allowed
+                && let Some(changed) = self.workspace_changed.get()
+            {
+                // The shared settings cache may observe a change after startup.
+                // Reconcile previously published hooks and managers as for a plugin toggle.
+                changed();
+            }
+            return allowed;
+        }
     }
 
     pub fn set_auth_mode(&self, auth_mode: Option<AuthMode>) -> bool {
@@ -397,7 +430,7 @@ impl PluginsManager {
     pub fn invalidate_account_scoped_remote_plugin_caches(&self) -> bool {
         self.clear_featured_plugin_ids_cache();
         self.clear_recommended_plugins_cache();
-        self.clear_remote_installed_plugins_cache()
+        self.clear_remote_installed_plugins_cache() || self.workspace_policy.get().is_some()
     }
 
     fn clear_loaded_plugins_cache(&self) {

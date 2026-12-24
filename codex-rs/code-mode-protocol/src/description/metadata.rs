@@ -124,20 +124,6 @@ pub struct EnabledToolMetadata {
     pub kind: CodeModeToolKind,
 }
 
-pub fn render_code_mode_sample(
-    description: &str,
-    tool_name: &str,
-    input_name: &str,
-    input_type: String,
-    output_type: String,
-) -> String {
-    let declaration =
-        render_code_mode_tool_declaration(tool_name, input_name, &input_type, &output_type, false);
-    let mut sample = format!("{description}{DECLARATION_HEADER}");
-    append_single_declaration(&mut sample, &declaration);
-    sample
-}
-
 pub(super) fn append_single_declaration(target: &mut String, declaration: &str) {
     let _ = write!(target, "declare const tools: {{ {declaration} }};\n```");
 }

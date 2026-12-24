@@ -600,15 +600,7 @@ fn cursor_for_metadata(
     metadata: &ThreadMetadata,
     sort_key: ThreadSortKey,
 ) -> ThreadStoreResult<Cursor> {
-    let ts = match sort_key {
-        ThreadSortKey::CreatedAt => metadata.created_at,
-        ThreadSortKey::UpdatedAt => metadata.updated_at,
-        ThreadSortKey::RecencyAt => metadata.recency_at,
-    };
-    rollout_cursor(codex_state::Anchor {
-        ts,
-        id: Some(metadata.id),
-    })
+    rollout_cursor(metadata.sort_anchor(sort_key))
 }
 
 fn rollout_cursor(anchor: codex_state::Anchor) -> ThreadStoreResult<Cursor> {

@@ -273,24 +273,6 @@ pub fn run(
     })
 }
 
-
-/// Returns a comparator closure suitable for `slice.sort_by(...)` that orders
-/// items by descending score and then ascending path using the provided accessors.
-pub fn cmp_by_score_desc_then_path_asc<T, FScore, FPath>(
-    score_of: FScore,
-    path_of: FPath,
-) -> impl FnMut(&T, &T) -> std::cmp::Ordering
-where
-    FScore: Fn(&T) -> u32,
-    FPath: Fn(&T) -> &str,
-{
-    use std::cmp::Ordering;
-    move |a, b| match score_of(b).cmp(&score_of(a)) {
-        Ordering::Equal => path_of(a).cmp(path_of(b)),
-        other => other,
-    }
-}
-
 /// Dropping a session stops its workers without changing the caller's cancellation flag.
 struct SearchStop {
     cancelled: Arc<AtomicBool>,

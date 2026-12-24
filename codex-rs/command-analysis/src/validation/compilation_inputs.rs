@@ -69,7 +69,12 @@ pub(crate) fn is_typescript_launch(command: &[String]) -> bool {
     }
 }
 
-pub fn explicit_compilation_inputs(selection: &str, launch_command: &[String]) -> Option<Vec<std::path::PathBuf>> {
+pub struct CompilationInputSpec {
+    pub paths: Vec<std::path::PathBuf>,
+    pub typescript: Option<super::TypeScriptOptions>,
+}
+
+pub fn compilation_input_spec(selection: &str, launch_command: &[String]) -> Option<CompilationInputSpec> {
     let commands = serde_json::from_str::<Vec<Vec<String>>>(selection).ok()?;
     let [command] = commands.as_slice() else { return None; };
     let (program, args) = command.split_first()?;
@@ -97,26 +102,7 @@ pub fn explicit_compilation_inputs(selection: &str, launch_command: &[String]) -
         if module != "py_compile" { return None; }
         tail
     } else if matches!(binary, "tsc" | "vue-tsc") {
-        use codex_shell_command::validation::TypeScriptArgument;
-        let mut files = Vec::new();
-        for arg in codex_shell_command::validation::typescript_arguments(args) {
-            match arg {
-                TypeScriptArgument::Source(file) => {
-                    let (_, extension) = file.rsplit_once('.')?;
-                    if file.contains("://") || file.contains(['*', '?', '[', ']', '$', '`'])
-                        || !matches!(extension.to_ascii_lowercase().as_str(),
-                            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "vue")
-                    {
-                        return None;
-                    }
-                    files.push(std::path::PathBuf::from(file));
-                }
-                TypeScriptArgument::NoEmit(_) | TypeScriptArgument::CompilerOption => {}
-                TypeScriptArgument::Project | TypeScriptArgument::NonCheck
-                | TypeScriptArgument::Unknown => return None,
-            }
-        }
-        return (!files.is_empty()).then_some(files);
+        return super::TypeScriptOptions::parse(args, binary == "vue-tsc");
     } else if matches!(binary, "javac" | "deno") {
         let args = if binary == "deno" {
             if args.first().is_none_or(|arg| arg != "check") { return None; }
@@ -138,13 +124,17 @@ pub fn explicit_compilation_inputs(selection: &str, launch_command: &[String]) -
             index += 1;
         }
         return (!files.is_empty() && files.iter().all(|path|
-            !path.to_string_lossy().contains(['*', '?', '[', ']', '$', '`']))).then_some(files);
+            !path.to_string_lossy().contains(['*', '?', '[', ']', '$', '`'])))
+            .then_some(CompilationInputSpec { paths: files, typescript: None });
     } else { return None; };
     if paths.is_empty() || paths.len() > 256 || paths.iter().any(|path|
         path.is_empty() || path.starts_with('-') || path.contains(['*', '?', '[', ']', '$', '`'])) {
         return None;
     }
-    Some(paths.iter().map(std::path::PathBuf::from).collect())
+    Some(CompilationInputSpec {
+        paths: paths.iter().map(std::path::PathBuf::from).collect(),
+        typescript: None,
+    })
 }
 
 pub fn compilation_cargo_cwd(command: &[String], cwd: &std::path::Path) -> Option<std::path::PathBuf> {

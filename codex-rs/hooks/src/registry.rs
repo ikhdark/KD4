@@ -143,10 +143,6 @@ impl Hooks {
         self.engine.run_session_start(request, turn_id).await
     }
 
-    pub async fn run_pre_tool_use(&self, request: PreToolUseRequest) -> PreToolUseOutcome {
-        self.engine.run_pre_tool_use(request, Vec::new).await
-    }
-
     /// Snapshots tool history only after an admitted handler needs it. A
     /// nonempty history already supplied in the request takes precedence.
     pub async fn run_pre_tool_use_with_tool_history(
@@ -267,11 +263,6 @@ impl Hooks {
             .run_interrupt(request, dispatched_mcp_servers)
             .await
     }
-}
-
-/// Lists configured hook handlers and discovery warnings.
-pub fn list_hooks(config: HooksConfig) -> HookListOutcome {
-    discover_hook_listing(config, &|| false)
 }
 
 /// Runs blocking discovery with caller-owned cancellation. A cancelled list

@@ -216,6 +216,7 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
                 .map_err(save_error)?
             {
                 codex_exec_server::FileMutationOutcome::Committed
+                | codex_exec_server::FileMutationOutcome::CommittedObject { .. }
                 | codex_exec_server::FileMutationOutcome::CommittedRetained { .. }
                 | codex_exec_server::FileMutationOutcome::Unchanged => {}
                 codex_exec_server::FileMutationOutcome::CommittedCleanupRequired { retained_path, message } => {

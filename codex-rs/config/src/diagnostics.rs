@@ -128,32 +128,6 @@ pub(crate) fn config_error_from_toml_for_source(
     ConfigError::new(source.to_path_buf(), range, err.message()).with_source(contents)
 }
 
-pub fn config_error_from_typed_toml<T: DeserializeOwned>(
-    path: impl AsRef<Path>,
-    contents: &str,
-) -> Option<ConfigError> {
-    config_error_from_typed_toml_for_source::<T>(
-        ConfigDiagnosticSource::Path(path.as_ref()),
-        contents,
-    )
-}
-
-fn config_error_from_typed_toml_for_source<T: DeserializeOwned>(
-    source: ConfigDiagnosticSource<'_>,
-    contents: &str,
-) -> Option<ConfigError> {
-    let deserializer = match toml::de::Deserializer::parse(contents) {
-        Ok(deserializer) => deserializer,
-        Err(err) => return Some(config_error_from_toml_for_source(source, contents, err)),
-    };
-
-    let result: Result<T, _> = serde_path_to_error::deserialize(deserializer);
-    match result {
-        Ok(_) => None,
-        Err(err) => Some(config_error_from_typed_toml_path(source, contents, err)),
-    }
-}
-
 pub(crate) fn config_error_from_typed_toml_path(
     source: ConfigDiagnosticSource<'_>,
     contents: &str,
@@ -177,41 +151,6 @@ impl ConfigLayerStack {
             None,
         )
     }
-}
-
-pub async fn first_layer_config_error<T: DeserializeOwned>(
-    layers: &ConfigLayerStack,
-    config_toml_file: &str,
-) -> Option<ConfigError> {
-    let err = serde_path_to_error::deserialize::<_, T>(layers.effective_config()).err()?;
-    let path = config_error_path(err.path(), err.inner().message(), None)?;
-    config_error_for_layered_path(
-        layers.layers_high_to_low(),
-        None,
-        &path,
-        err.inner().message(),
-        config_toml_file,
-    )
-}
-
-pub async fn first_layer_config_error_from_entries<T: DeserializeOwned>(
-    layers: &[ConfigLayerEntry],
-    config_toml_file: &str,
-) -> Option<ConfigError> {
-    let enabled_layers = layers.iter().filter(|layer| !layer.is_disabled());
-    let mut merged = TomlValue::Table(toml::map::Map::new());
-    for layer in enabled_layers.clone() {
-        crate::merge_toml_values(&mut merged, &layer.config);
-    }
-    let err = serde_path_to_error::deserialize::<_, T>(merged).err()?;
-    let path = config_error_path(err.path(), err.inner().message(), None)?;
-    config_error_for_layered_path(
-        enabled_layers.rev(),
-        None,
-        &path,
-        err.inner().message(),
-        config_toml_file,
-    )
 }
 
 /// `layers` must be in highest-precedence-first order. An additional synthetic
@@ -395,12 +334,10 @@ fn config_path_for_layer(layer: &ConfigLayerEntry, config_toml_file: &str) -> Op
             Some(dot_codex_folder.as_path().join(config_toml_file))
         }
         ConfigLayerSource::LegacyManagedConfigTomlFromFile { file } => Some(file.to_path_buf()),
-        ConfigLayerSource::Mdm { .. }
-        | ConfigLayerSource::CloudBaseline { .. }
+        ConfigLayerSource::CloudBaseline { .. }
         | ConfigLayerSource::EnterpriseManaged { .. }
         | ConfigLayerSource::CloudSystemOverlay { .. }
-        | ConfigLayerSource::SessionFlags
-        | ConfigLayerSource::LegacyManagedConfigTomlFromMdm => None,
+        | ConfigLayerSource::SessionFlags => None,
     }
 }
 

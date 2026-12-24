@@ -106,6 +106,9 @@ impl PluginsManager {
         reload_config: ConfigLayerReload,
         on_effective_plugins_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
     ) {
+        if let Some(changed) = &on_effective_plugins_changed {
+            self.workspace_changed.get_or_init(|| Arc::clone(changed));
+        }
         // Before any turn loads plugins and before the startup fetch below.
         self.arm_remote_installed_plugins_seed(config, auth_manager.auth_cached().as_ref());
         let local_cache_refresh_notifier =
@@ -290,29 +293,7 @@ impl PluginsManager {
         Ok(outcome)
     }
 
-    pub fn maybe_start_non_curated_plugin_cache_refresh(
-        self: &Arc<Self>,
-        config: &PluginsConfigInput,
-        roots: &[AbsolutePathBuf],
-        on_effective_plugins_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
-    ) {
-        self.schedule_non_curated_plugin_cache_refresh(
-            &[PluginMarketplaceScope { config: config.clone(), roots: roots.to_vec() }],
-            on_effective_plugins_changed,
-        );
-    }
-
     pub fn maybe_start_non_curated_plugin_cache_refresh_for_scopes(
-        self: &Arc<Self>,
-        scopes: &[PluginMarketplaceScope],
-        on_effective_plugins_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
-    ) {
-        self.schedule_non_curated_plugin_cache_refresh(
-            scopes, on_effective_plugins_changed,
-        );
-    }
-
-    fn schedule_non_curated_plugin_cache_refresh(
         self: &Arc<Self>,
         scopes: &[PluginMarketplaceScope],
         on_effective_plugins_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,

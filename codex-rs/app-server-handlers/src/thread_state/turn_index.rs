@@ -5,10 +5,11 @@ use super::ThreadState;
 use codex_app_server_protocol_projection::ThreadHistoryChangeSet;
 use codex_app_server_protocol_projection::ThreadHistoryTurnChange;
 use codex_app_server_protocol_types::SortDirection;
-use codex_app_server_protocol_types::ThreadItem;
 use codex_app_server_protocol_types::Turn;
 use codex_app_server_protocol_types::TurnItemsView;
 use codex_app_server_protocol_types::TurnStatus;
+use codex_thread_store::HistoryItemCursor;
+use codex_thread_store::HistoryTurnCursor;
 use codex_thread_store::history_page_indexes;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -231,7 +232,7 @@ impl ThreadTurnIndex {
 
     pub(super) fn page(
         &self,
-        anchor: Option<(&str, bool)>,
+        anchor: Option<&HistoryTurnCursor>,
         page_size: usize,
         sort_direction: SortDirection,
         items_view: TurnItemsView,
@@ -240,11 +241,11 @@ impl ThreadTurnIndex {
             return Ok(None);
         }
         let anchor_index =
-            anchor.and_then(|(turn_id, _)| self.turn_positions.get(turn_id).copied());
+            anchor.and_then(|anchor| self.turn_positions.get(&anchor.turn_id).copied());
         let indexes = history_page_indexes(
             self.order.len(),
             anchor_index,
-            anchor.map(|(_, include)| include),
+            anchor.map(|anchor| anchor.include_anchor),
             sort_direction == SortDirection::Desc,
         )
         .ok_or(())?;
@@ -264,7 +265,7 @@ impl ThreadTurnIndex {
     fn items_page(
         &self,
         turn_id_filter: Option<&str>,
-        anchor: Option<(&str, &str, bool)>,
+        anchor: Option<&HistoryItemCursor>,
         page_size: usize,
         sort_direction: SortDirection,
     ) -> Result<Option<IndexedItemPage>, ()> {
@@ -273,13 +274,13 @@ impl ThreadTurnIndex {
         }
         if let Some(turn_id) = turn_id_filter {
             let turn = self.turns.get(turn_id);
-            let anchor_index = anchor.and_then(|(anchor_turn_id, item_id, _)| {
-                (anchor_turn_id == turn_id)
+            let anchor_index = anchor.and_then(|anchor| {
+                (anchor.turn_id == turn_id)
                     .then(|| {
                         self.item_locations
                             .get(&IndexedItemKey {
                                 turn_id: turn_id.to_string(),
-                                item_id: item_id.to_string(),
+                                item_id: anchor.item_id.clone(),
                             })
                             .map(|location| location.offset)
                     })
@@ -288,7 +289,7 @@ impl ThreadTurnIndex {
             let indexes = history_page_indexes(
                 turn.map_or(0, |turn| turn.items.len()),
                 anchor_index,
-                anchor.map(|(_, _, include)| include),
+                anchor.map(|anchor| anchor.include_anchor),
                 sort_direction == SortDirection::Desc,
             )
             .ok_or(())?;
@@ -308,10 +309,10 @@ impl ThreadTurnIndex {
             }));
         }
 
-        let anchor_index = anchor.and_then(|(turn_id, item_id, _)| {
+        let anchor_index = anchor.and_then(|anchor| {
             let key = IndexedItemKey {
-                turn_id: turn_id.to_string(),
-                item_id: item_id.to_string(),
+                turn_id: anchor.turn_id.clone(),
+                item_id: anchor.item_id.clone(),
             };
             self.item_locations
                 .get(&key)
@@ -320,7 +321,7 @@ impl ThreadTurnIndex {
         let indexes = history_page_indexes(
             self.item_order.len(),
             anchor_index,
-            anchor.map(|(_, _, include)| include),
+            anchor.map(|anchor| anchor.include_anchor),
             sort_direction == SortDirection::Desc,
         )
         .ok_or(())?;
@@ -416,7 +417,7 @@ pub(crate) fn clone_turn_with_items_view(turn: &Turn, items_view: TurnItemsView)
 impl ThreadState {
     pub(crate) fn indexed_turns_page(
         &self,
-        anchor: Option<(&str, bool)>,
+        anchor: Option<&HistoryTurnCursor>,
         page_size: usize,
         sort_direction: SortDirection,
         items_view: TurnItemsView,
@@ -431,7 +432,7 @@ impl ThreadState {
     pub(crate) fn indexed_items_page(
         &self,
         turn_id_filter: Option<&str>,
-        anchor: Option<(&str, &str, bool)>,
+        anchor: Option<&HistoryItemCursor>,
         page_size: usize,
         sort_direction: SortDirection,
     ) -> Result<Option<IndexedItemPage>, ()> {
@@ -451,13 +452,6 @@ impl ThreadState {
             item_id: item_id.to_owned(),
         })?;
         let item = self.turn_index.turns.get(turn_id)?.items.get(location.offset)?;
-        let ThreadItem::CommandExecution {
-            output_metadata: Some(metadata),
-            ..
-        } = item
-        else {
-            return None;
-        };
-        metadata.raw_output_artifact_id.as_deref()
+        item.command_output_artifact_id()
     }
 }

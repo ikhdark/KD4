@@ -53,25 +53,37 @@ pub async fn verify_apply_patch_args(
         revision_guards,
         ..
     } = args;
-    let MutationEndpoints { previous_updates, mut conflicts, .. } =
-        resolve_mutation_endpoints(&hunks, cwd, fs, sandbox, &|| false).await?;
-    conflicts.record_guards(validate_revision_guards(&revision_guards, cwd, fs, sandbox).await)?;
+    let (endpoints, mut conflicts) =
+        resolve_mutation_endpoints(&hunks, &revision_guards, cwd, fs, sandbox, &|| false).await?;
+    let MutationEndpoints { previous_updates, bound, .. } = &endpoints;
+    let validation = validate_revision_guards_interruptible(
+        &revision_guards, bound, cwd, fs, sandbox, &|| false,
+    ).await;
+    if bound.is_empty() {
+        conflicts.record_guards(validation)?;
+    } else {
+        validation?;
+    }
     // Preflight checks independent sources even if another endpoint collided.
     // A rejected plan can never yield a prepared action.
     let prepared = preflight_hunks_interruptible(
-        &hunks, &previous_updates, cwd, fs, sandbox, &|| false, None, conflicts,
+        &hunks, previous_updates, cwd, fs, sandbox, &|| false, None, conflicts,
+        bound,
     ).await?;
     let destination_preimages =
-        capture_destination_preimages(&hunks, cwd, fs, sandbox).await?;
-    validate_revision_guards(&revision_guards, cwd, fs, sandbox).await?;
+        capture_destination_preimages_interruptible(&hunks, bound, cwd, fs, sandbox, &|| false, Some(&prepared)).await?;
+    validate_prepared_guards(
+        &revision_guards, &endpoints, cwd, &hunks, &prepared, &destination_preimages, &|| false,
+    )?;
+    validate_revision_guards_interruptible(&revision_guards, bound, cwd, fs, sandbox, &|| false).await?;
 
     let mut changes = HashMap::new();
     let mut updates = HashMap::new();
     // Repeated updates of one file propose one change under the first hunk's
     // path, from the source it read to the last hunk's result.
-    let roots = update_roots(&previous_updates);
+    let roots = update_roots(previous_updates);
     let mut has_successor = vec![false; previous_updates.len()];
-    for previous in previous_updates.into_iter().flatten() {
+    for &previous in previous_updates.iter().flatten() {
         has_successor[previous] = true;
     }
     for (index, (hunk, candidate)) in hunks.iter().zip(&prepared).enumerate() {
@@ -130,8 +142,10 @@ pub async fn verify_apply_patch_args(
             },
         );
     }
+    endpoints.revalidate(fs, sandbox, &|| false).await?;
     Ok(ApplyPatchAction {
         changes,
+        endpoints,
         destination_preimages,
         prepared,
         prepared_hunks: hunks,
@@ -222,19 +236,64 @@ impl PreflightConflicts {
     }
 }
 
-/// Check exact raw-byte revisions, including files that the patch only reads.
-/// A mismatch always precedes publication; this is not CAS against external writers.
-pub(crate) async fn validate_revision_guards(
-    guards: &[FileRevisionGuard],
-    cwd: &PathUri,
-    fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
-) -> Result<(), ApplyPatchError> {
-    validate_revision_guards_interruptible(guards, cwd, fs, sandbox, &|| false).await
+fn revision_matches(guard: &FileRevisionGuard, current: Option<&str>) -> bool {
+    match (&guard.expected_sha256, current) {
+        (Some(expected), Some(hash)) => expected.matches(hash),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
+/// Live checks before and after preparation can both see A while the actual
+/// preimage is B. Bind guards to that snapshot too, including aliased spellings.
+/// Only the root of an update chain observes the physical file.
+pub(super) fn validate_prepared_guards(
+    guards: &[FileRevisionGuard],
+    endpoints: &MutationEndpoints,
+    cwd: &PathUri,
+    hunks: &[Hunk],
+    prepared: &[Option<AppliedPatch>],
+    destinations: &HashMap<PathUri, Option<String>>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(), ApplyPatchError> {
+    if guards.is_empty() {
+        return Ok(());
+    }
+    let mut preimages = HashMap::new();
+    for (index, (hunk, candidate)) in hunks.iter().zip(prepared).enumerate() {
+        check_patch_cancelled(is_cancelled)?;
+        if endpoints.previous_updates[index].is_none() && let Some(candidate) = candidate {
+            let path = hunk.resolve_path(cwd)?;
+            preimages.insert(&endpoints.resolved[&path].lease, Some(candidate.original_contents.as_ref()));
+        }
+    }
+    for (path, before) in destinations {
+        preimages.insert(&endpoints.resolved[path].lease, before.as_deref());
+    }
+    for guard in guards {
+        check_patch_cancelled(is_cancelled)?;
+        let path = cwd.join(&guard.path.to_string_lossy())?;
+        let Some(before) = preimages.get(&endpoints.resolved[&path].lease) else {
+            continue; // Read-only dependency, checked separately against the filesystem.
+        };
+        let hash = before.map(|text| hex::encode(Sha256::digest(text.as_bytes())));
+        if !revision_matches(guard, hash.as_deref()) {
+            return Err(ApplyPatchError::RevisionGuardMismatch(format!(
+                "Revision guard failed for {}: expected {}, prepared preimage {}. No files were changed.",
+                path.inferred_native_path_string(),
+                guard.expected_sha256.as_ref().map_or("absent", SourceHashRef::as_str),
+                hash.as_deref().unwrap_or("absent"),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Check exact raw-byte revisions, including files that the patch only reads.
+/// A mismatch always precedes publication; this is not CAS against external writers.
 pub(super) async fn validate_revision_guards_interruptible(
     guards: &[FileRevisionGuard],
+    bound: &HashMap<PathUri, PathUri>,
     cwd: &PathUri,
     fs: &dyn ExecutorFileSystem,
     sandbox: Option<&FileSystemSandboxContext>,
@@ -244,9 +303,17 @@ pub(super) async fn validate_revision_guards_interruptible(
     for guard in guards {
         check_patch_cancelled(is_cancelled)?;
         let path = cwd.join(&guard.path.to_string_lossy())?;
+        let endpoint = bound.get(&path);
+        if endpoint.is_some() {
+            endpoints::checked_continuity_identity(fs, &path, sandbox, endpoint).await?;
+        }
         let mut current_excerpt = String::new();
         let current = if guard.expected_sha256.is_some() {
-            match fs.read_file(&path, sandbox).await {
+            let read = match endpoint {
+                Some(endpoint) => Ok(endpoints::bound_bytes(fs, &path, endpoint, sandbox).await?),
+                None => fs.read_file(&path, sandbox).await,
+            };
+            match read {
                 Ok(bytes) => {
                     let hash = hex::encode(Sha256::digest(&bytes));
                     if guard.expected_sha256.as_ref().is_some_and(|expected| !expected.matches(&hash))
@@ -268,6 +335,9 @@ pub(super) async fn validate_revision_guards_interruptible(
             match fs.get_metadata(&path, sandbox).await {
                 Ok(_) => Some("present".to_string()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) if endpoint.is_some() && endpoints::is_path_conflict(&error) => {
+                    return Err(endpoints::stale_endpoint(&path));
+                }
                 Err(source) => return Err(ApplyPatchError::IoError(IoError {
                     context: format!(
                         "Failed to inspect revision guard {}",
@@ -279,12 +349,7 @@ pub(super) async fn validate_revision_guards_interruptible(
         };
         // `current` is the full hash (or "present"); a supplied prefix is only
         // resolved against it here, never treated as the revision identity.
-        let satisfied = match (&guard.expected_sha256, &current) {
-            (Some(expected), Some(hash)) => expected.matches(hash),
-            (None, None) => true,
-            _ => false,
-        };
-        if !satisfied {
+        if !revision_matches(guard, current.as_deref()) {
             failures.push(&format!(
                 "Revision guard failed for {}: expected {}, current {}{}",
                 path.inferred_native_path_string(),
@@ -294,6 +359,8 @@ pub(super) async fn validate_revision_guards_interruptible(
                     format!("\nCurrent excerpt (bounded, from line 1; expected guard supplies a hash only):\n{current_excerpt}")
                 },
             ));
+            // A later access error must not turn a proven stale binding into a retry.
+            if endpoint.is_some() { break; }
         }
     }
     if !failures.text.is_empty() {
@@ -361,28 +428,39 @@ pub(super) fn finish_preflight(mut failures: PreflightConflicts) -> Result<(), A
 }
 
 /// Capture every publication endpoint before any write, including absence.
-pub(crate) async fn capture_destination_preimages(
-    hunks: &[Hunk],
-    cwd: &PathUri,
-    fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
-) -> Result<HashMap<PathUri, Option<String>>, ApplyPatchError> {
-    capture_destination_preimages_interruptible(hunks, cwd, fs, sandbox, &|| false).await
-}
-
 pub(super) async fn capture_destination_preimages_interruptible(
     hunks: &[Hunk],
+    bound: &HashMap<PathUri, PathUri>,
     cwd: &PathUri,
     fs: &dyn ExecutorFileSystem,
     sandbox: Option<&FileSystemSandboxContext>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
+    prepared: Option<&[Option<AppliedPatch>]>,
 ) -> Result<HashMap<PathUri, Option<String>>, ApplyPatchError> {
     let mut destinations = HashMap::new();
-    for hunk in hunks {
+    let mut failures = PreflightConflicts::default();
+    for (index, hunk) in hunks.iter().enumerate() {
         check_patch_cancelled(is_cancelled)?;
         let Some(path) = hunk.resolve_destination(cwd)? else {
             continue;
         };
+        // Bound plans only have create destinations. Presence itself is a
+        // conflict; reading the bytes could follow a newly installed link.
+        if bound.contains_key(&path) {
+            match fs.get_metadata(&path, sandbox).await {
+                Ok(_) => return Err(endpoints::stale_endpoint(&path)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    destinations.insert(path, None);
+                    continue;
+                }
+                Err(error) if endpoints::is_path_conflict(&error) => {
+                    return Err(endpoints::stale_endpoint(&path));
+                }
+                Err(source) => return Err(ApplyPatchError::IoError(IoError {
+                    context: format!("Failed to inspect patch destination {path}"), source,
+                })),
+            }
+        }
         let content = match fs.read_file_text(&path, sandbox).await {
             Ok(content) => Some(content),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -390,8 +468,17 @@ pub(super) async fn capture_destination_preimages_interruptible(
                 context: format!("Failed to read patch destination {path}"), source,
             })),
         };
+        // Validate both the original proposal and a candidate rebuilt
+        // under the transaction, using the exact destination snapshot.
+        let content = match (content, prepared.and_then(|items| items.get(index))) {
+            (Some(before), Some(Some(update))) => Some(hunks::validate_move_destination(
+                hunk, index, &path, before, update, is_cancelled, &mut failures,
+            ).await?),
+            (content, _) => content,
+        };
         destinations.insert(path, content);
     }
+    finish_preflight(failures)?;
     Ok(destinations)
 }
 

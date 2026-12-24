@@ -105,11 +105,16 @@
   const hunks = createHunkViews();
   installDiffHistory(common, hunks);
   const reviewSections = installPatchHunks(hunks);
-  installScratchFiles(common);
+  // Inverses consume a private publication claim, never a replayable draft.
+  const applyInverse = async (options, claims) => {
+    const {body} = await planBuilder.prepare(options, false, claims);
+    return apply(body);
+  };
+  installScratchFiles(common, applyInverse);
   installPatchReview(common, hunks.reviewBudget, reviewSections);
   installReviewPagination(hunks.reviewBudget);
   installVerifiedFiles(common, raw);
-  installCompensatedReplace(common, raw);
+  installCompensatedReplace(common, raw, applyInverse);
   installStreamSave(raw);
   installJsonFiles(common);
 })();

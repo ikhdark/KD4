@@ -10,7 +10,6 @@ use std::path::Path;
 
 use super::Attempt;
 use super::DependencyAdmission;
-use super::evidence::NativeCommandResult;
 use super::evidence::is_inspection_requirement;
 use super::evidence::required_command_argv;
 use crate::AssignmentId;
@@ -26,7 +25,6 @@ task_wire_enum! {
     pub enum AssignmentKind {
         ReadOnly => "read_only",
         ScopedWrite => "scoped_write",
-        Review => "review",
     }
 }
 
@@ -34,7 +32,6 @@ task_wire_enum! {
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityProfile {
     ReadSearch,
-    ReadSearchDiff,
     ScopedSourceWrite,
 }
 
@@ -43,7 +40,6 @@ impl AssignmentKind {
         match self {
             Self::ReadOnly => CapabilityProfile::ReadSearch,
             Self::ScopedWrite => CapabilityProfile::ScopedSourceWrite,
-            Self::Review => CapabilityProfile::ReadSearchDiff,
         }
     }
 }
@@ -115,11 +111,12 @@ impl AcceptanceCriterion {
                     .ok_or_else(|| StoreError::InvalidAssignment(
                         "validation_execution requires exact command argv".into(),
                     ))?;
-                if policy.freshness == EvidenceFreshness::Current
-                    && NativeCommandResult::closed_syntax_operands(&argv).is_none()
+                if policy.freshness != EvidenceFreshness::Current
+                    || !requirement.starts_with('[')
+                    || codex_protocol::validation::NativeValidation::parse(&argv).is_none()
                 {
                     return Err(StoreError::InvalidAssignment(
-                        "current validation_execution requires an absolute node.exe, --check (or -c), and one literal .cjs source operand".into(),
+                        codex_protocol::validation::NATIVE_VALIDATION_HELP.into(),
                     ));
                 }
             }
@@ -141,26 +138,10 @@ impl AcceptanceCriterion {
     }
 }
 
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RelationKind {
-    Review,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct AssignmentRelation {
-    pub kind: RelationKind,
-    pub target_assignment_ids: Vec<AssignmentId>,
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssignmentDraft {
     pub root_session_id: String,
-    /// Advisory task intent; does not grant permissions or imply acceptance.
-    #[serde(default)]
-    pub independent_review: bool,
     pub assignment_kind: AssignmentKind,
     pub capability_profile: CapabilityProfile,
     pub objective: String,
@@ -180,7 +161,6 @@ pub struct AssignmentDraft {
     pub prohibited_changes: Vec<crate::WriteProhibition>,
     #[serde(default)]
     pub contract_claims: Vec<String>,
-    pub relation: Option<AssignmentRelation>,
 }
 
 #[doc(hidden)]
@@ -217,7 +197,6 @@ pub struct TaskOverlapWarning {
 #[serde(rename_all = "snake_case")]
 pub enum TaskOverlapKind {
     PotentialDuplicate,
-    IndependentVerification,
     RelatedWork,
     WriteScopeConflict,
     ReadWriteDependency,
@@ -249,6 +228,35 @@ pub struct AdmittedAssignment {
     pub integration_plan: IntegrationPlan,
 }
 
+// Admission counts acquisitions, not criterion IDs or argv spellings.
+#[derive(Eq, Hash, PartialEq)]
+enum EvidenceTarget<'a> {
+    Inspection(&'a str),
+    Execution(Vec<String>),
+}
+
+impl<'a> EvidenceTarget<'a> {
+    fn parse(required: &'a str) -> Option<Self> {
+        if required.starts_with("inspect:") {
+            Some(Self::Inspection(required))
+        } else {
+            required_command_argv(required).map(Self::Execution)
+        }
+    }
+}
+
+impl CriterionEvidencePolicy {
+    /// Match recorded observations, never relax the exact contract binding.
+    pub fn matches_summary(&self, summary: &str) -> bool {
+        self.required_evidence.as_deref().is_some_and(|required| {
+            required == summary || (self.kind == CriterionEvidenceRequirement::ValidationExecution
+                && EvidenceTarget::parse(required).is_some_and(|target| {
+                    EvidenceTarget::parse(summary).as_ref() == Some(&target)
+                }))
+        })
+    }
+}
+
 impl AssignmentDraft {
     pub fn normalize(self, repo_root: &Path) -> StoreResult<Assignment> {
         validate_nonempty("root_session_id", &self.root_session_id)?;
@@ -270,7 +278,6 @@ impl AssignmentDraft {
         for criterion in &self.acceptance_criteria {
             validate_nonempty("criterion id", &criterion.id)?;
             validate_nonempty("criterion text", &criterion.text)?;
-            criterion.validate_evidence_binding(&self.required_evidence)?;
             if !criterion_ids.insert(criterion.id.as_str()) {
                 return Err(StoreError::InvalidAssignment(format!(
                     "duplicate acceptance criterion id {}",
@@ -298,23 +305,9 @@ impl AssignmentDraft {
 
         let read_scope = normalize_repo_scopes(repo_root, &self.read_scope)?;
         let write_scope = normalize_repo_scopes(repo_root, &self.write_scope)?;
-        validate_kind_relation(
-            self.assignment_kind,
-            &write_scope,
-            self.relation.as_ref(),
-            &dependency_ids,
-        )?;
-
-        let independent_review = self.independent_review || self.assignment_kind == AssignmentKind::Review;
-        if independent_review && !write_scope.is_empty() {
-            return Err(StoreError::InvalidAssignment(
-                "independent review requires an empty write scope".into(),
-            ));
-        }
         let assignment = Assignment {
             assignment_id: AssignmentId::new(),
             root_session_id: self.root_session_id,
-            independent_review,
             repository_id: repository_identity(repo_root)?.id,
             assignment_kind: self.assignment_kind,
             capability_profile: self.capability_profile,
@@ -330,7 +323,6 @@ impl AssignmentDraft {
             contract_claims: self.contract_claims,
             workspace_id: String::new(),
             start_epoch: 0,
-            relation: self.relation,
             integration_plan: IntegrationPlan::SingleWriter,
             // Set by selective admission, which is the only place overlap is computed.
             benign_read_overlap_count: 0,
@@ -338,7 +330,7 @@ impl AssignmentDraft {
             created_at: Utc::now(),
         };
         assignment.validate_kind_contract()?;
-        crate::require_write_contract(&assignment, None)?;
+        assignment.require_admissible_contract(None)?;
         Ok(assignment)
     }
 }
@@ -348,8 +340,6 @@ impl AssignmentDraft {
 pub struct Assignment {
     pub assignment_id: AssignmentId,
     pub root_session_id: String,
-    #[serde(default, alias = "independent_verification")]
-    pub independent_review: bool,
     /// Stable hash of the Git repository lineage (or canonical root outside Git). The private
     /// absolute worktree root is stored separately and never included in task-facing JSON.
     #[serde(default)]
@@ -372,7 +362,6 @@ pub struct Assignment {
     pub contract_claims: Vec<String>,
     #[serde(default)]
     pub start_epoch: u64,
-    pub relation: Option<AssignmentRelation>,
     /// Durable integration ownership selected by admission and enforced by the spawn bootstrap.
     #[serde(default)]
     pub integration_plan: IntegrationPlan,
@@ -388,6 +377,41 @@ pub struct Assignment {
 }
 
 impl Assignment {
+    pub(crate) fn require_evidence_bindings(&self, criteria: &[AcceptanceCriterion]) -> StoreResult<()> {
+        let mut bound = HashSet::new();
+        for criterion in criteria {
+            criterion.validate_evidence_binding(&self.required_evidence)?;
+            if let Some(required) = criterion.evidence_policy.required_evidence.as_deref() {
+                bound.insert(required);
+            }
+        }
+        if let Some(missing) = self.required_evidence.iter().find(|item| !bound.contains(item.as_str())) {
+            return Err(StoreError::InvalidAssignment(format!(
+                "required_evidence entry {missing:?} must bind an exact native criterion"
+            )));
+        }
+        Ok(())
+    }
+
+    // Only new drafts and corrections are admitted here. Do not reinterpret
+    // stored read-only contracts or prevent a historical attempt from sealing.
+    fn require_admissible_contract(&self, amendment: Option<&AttemptAmendment>) -> StoreResult<()> {
+        crate::require_write_contract(self, amendment)?;
+        if self.capability_profile != CapabilityProfile::ScopedSourceWrite {
+            self.require_evidence_bindings(&self.effective_criteria(amendment))?;
+        }
+        // Every effective criterion is bound to the immutable requirements.
+        let targets = self.required_evidence.iter()
+            .filter_map(|item| EvidenceTarget::parse(item)).collect::<HashSet<_>>();
+        if targets.len() > crate::MAX_VALIDATION_CALLS_PER_TASK {
+            return Err(StoreError::InvalidAssignment(format!(
+                "contract needs {} distinct native acquisitions; at most {} calls fit in an attempt",
+                targets.len(), crate::MAX_VALIDATION_CALLS_PER_TASK,
+            )));
+        }
+        Ok(())
+    }
+
     fn validate_kind_contract(&self) -> StoreResult<()> {
         let invalid = |detail: &str| Err(StoreError::InvalidAssignment(detail.to_string()));
         match self.assignment_kind {
@@ -401,7 +425,6 @@ impl Assignment {
                     return invalid("scoped writes require a non-empty write_scope");
                 }
             }
-            AssignmentKind::Review => {}
         }
         Ok(())
     }
@@ -459,8 +482,6 @@ pub struct TaskCapsuleV1 {
     pub risk_hints: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contract_claims: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relation: Option<AssignmentRelation>,
     #[serde(default)]
     pub integration_plan: IntegrationPlan,
     pub relevant_handles: Vec<TaskCapsuleHandle>,
@@ -591,11 +612,7 @@ impl AttemptAmendment {
             }
             self.acceptance_criteria = Some(assignment.effective_criteria(Some(self)).into_owned());
         }
-        crate::require_write_contract(assignment, Some(self))?;
-        for criterion in assignment.effective_criteria(Some(self)).iter() {
-            criterion.validate_evidence_binding(&assignment.required_evidence)?;
-        }
-        Ok(())
+        assignment.require_admissible_contract(Some(self))
     }
 
 }
@@ -605,40 +622,6 @@ pub(crate) fn validate_nonempty(field: &str, value: &str) -> StoreResult<()> {
         return Err(StoreError::InvalidAssignment(format!(
             "{field} cannot be empty"
         )));
-    }
-    Ok(())
-}
-
-fn validate_kind_relation(
-    assignment_kind: AssignmentKind,
-    write_scope: &[RepoScope],
-    relation: Option<&AssignmentRelation>,
-    dependencies: &HashSet<AssignmentId>,
-) -> StoreResult<()> {
-    match assignment_kind {
-        AssignmentKind::ReadOnly | AssignmentKind::ScopedWrite => {
-            if relation.is_some() {
-                return Err(StoreError::InvalidAssignment(
-                    "only review assignments may declare a relation".to_string(),
-                ));
-            }
-        }
-        AssignmentKind::Review => {
-            if !write_scope.is_empty() {
-                return Err(StoreError::InvalidAssignment(
-                    "review assignments require an empty write scope".to_string(),
-                ));
-            }
-            if !relation.is_some_and(|relation| {
-                relation.kind == RelationKind::Review
-                    && relation.target_assignment_ids.len() == 1
-                    && dependencies.contains(&relation.target_assignment_ids[0])
-            }) {
-                return Err(StoreError::InvalidAssignment(
-                    "review requires exactly one review target that is also a dependency".to_string(),
-                ));
-            }
-        }
     }
     Ok(())
 }

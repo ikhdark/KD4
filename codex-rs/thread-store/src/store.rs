@@ -12,7 +12,6 @@ use std::pin::Pin;
 
 use codex_rollout::DiagnosticOriginSource;
 
-use crate::AppendThreadItemsParams;
 use crate::ArchiveThreadParams;
 use crate::CreateThreadParams;
 use crate::DeleteThreadParams;
@@ -21,9 +20,7 @@ use crate::ListItemsParams;
 use crate::ListThreadsParams;
 use crate::ListTurnsParams;
 use crate::LoadThreadHistoryParams;
-use crate::ReadThreadByRolloutPathParams;
 use crate::ReadThreadParams;
-use crate::ResumeThreadParams;
 use crate::SearchThreadsParams;
 use crate::StoredProject;
 use crate::StoredProjectsPage;
@@ -48,72 +45,20 @@ pub type ThreadStoreFuture<'a, T> = Pin<Box<dyn Future<Output = ThreadStoreResul
 /// cancellation. An error or cancelled future does not prove that no items were accepted;
 /// callers must not blindly replay an append batch.
 pub trait ThreadStore: Send + Sync {
-    /// Creates a new live thread.
-    fn create_thread(&self, params: CreateThreadParams) -> ThreadStoreFuture<'_, ()>;
-
     /// Creates a thread while reusing Git metadata already observed by the caller.
-    ///
-    /// The default preserves standalone store behavior. Implementations that persist the same
-    /// metadata can override this to avoid rediscovery.
     fn create_thread_with_repository_context(
         &self,
         params: CreateThreadParams,
-        _repository_context: Option<RepositoryContext>,
-    ) -> ThreadStoreFuture<'_, ()> {
-        self.create_thread(params)
-    }
-
-    /// Reopens an existing thread for live appends.
-    fn resume_thread(&self, params: ResumeThreadParams) -> ThreadStoreFuture<'_, ()>;
-
-    /// Appends raw rollout items to a live thread.
-    ///
-    /// Implementations should apply the shared rollout persistence policy before writing durable
-    /// replay history and before updating any implementation-owned projections.
-    fn append_items(&self, params: AppendThreadItemsParams) -> ThreadStoreFuture<'_, ()>;
-
-    /// Appends raw rollout items in stream order without requiring an immediate durability
-    /// barrier. Stores that do not buffer writes may use the ordinary append contract.
-    fn append_items_ordered(&self, params: AppendThreadItemsParams) -> ThreadStoreFuture<'_, ()> {
-        self.append_items(params)
-    }
-
-    /// Appends items that the caller has already reduced to the shared persistence policy.
-    ///
-    /// The default preserves compatibility with stores that only implement the raw-item API.
-    fn append_persisted_items<'a>(
-        &'a self,
-        thread_id: ThreadId,
-        items: &'a [RolloutItem],
-    ) -> ThreadStoreFuture<'a, ()> {
-        self.append_items(AppendThreadItemsParams {
-            thread_id,
-            items: items.to_vec(),
-        })
-    }
-
-    /// Ordered counterpart to [`ThreadStore::append_persisted_items`].
-    fn append_persisted_items_ordered<'a>(
-        &'a self,
-        thread_id: ThreadId,
-        items: &'a [RolloutItem],
-    ) -> ThreadStoreFuture<'a, ()> {
-        self.append_items_ordered(AppendThreadItemsParams {
-            thread_id,
-            items: items.to_vec(),
-        })
-    }
+        repository_context: Option<RepositoryContext>,
+    ) -> ThreadStoreFuture<'_, ()>;
 
     /// Ordered canonical append with explicit diagnostic provenance custody.
-    /// Compatibility stores without provenance retain their existing append behavior.
     fn append_persisted_items_ordered_with_origins<'a>(
         &'a self,
         thread_id: ThreadId,
         items: &'a [RolloutItem],
-        _origins: DiagnosticOriginSource,
-    ) -> ThreadStoreFuture<'a, ()> {
-        self.append_persisted_items_ordered(thread_id, items)
-    }
+        origins: DiagnosticOriginSource,
+    ) -> ThreadStoreFuture<'a, ()>;
 
     /// Materializes the thread if persistence is lazy, then persists all queued items.
     fn persist_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()>;
@@ -149,30 +94,12 @@ pub trait ThreadStore: Send + Sync {
     /// Reads a thread summary and optionally its persisted history.
     fn read_thread(&self, params: ReadThreadParams) -> ThreadStoreFuture<'_, StoredThread>;
 
-    /// Reads a rollout-backed thread by path when the store supports path-addressed lookups.
-    ///
-    /// Deprecated: new callers should use [`ThreadStore::read_thread`] instead.
-    fn read_thread_by_rollout_path(
-        &self,
-        params: ReadThreadByRolloutPathParams,
-    ) -> ThreadStoreFuture<'_, StoredThread>;
-
     /// Resolve a path-addressed request to the same identity used by a full read.
     /// This is an admission hint; callers must still revalidate before acting.
     fn thread_id_at_rollout_path(
         &self,
         rollout_path: std::path::PathBuf,
-    ) -> ThreadStoreFuture<'_, ThreadId> {
-        Box::pin(async move {
-            self.read_thread_by_rollout_path(ReadThreadByRolloutPathParams {
-                rollout_path,
-                include_archived: true,
-                include_history: false,
-            })
-            .await
-            .map(|thread| thread.thread_id)
-        })
-    }
+    ) -> ThreadStoreFuture<'_, ThreadId>;
 
     /// Whether this store supports durable host-owned projects.
     fn supports_projects(&self) -> bool {
@@ -309,34 +236,18 @@ pub trait ThreadStore: Send + Sync {
         params: UpdateThreadMetadataParams,
     ) -> ThreadStoreFuture<'_, StoredThread>;
 
-    /// Applies a metadata patch when the caller only needs acknowledgement, not a thread summary.
-    ///
-    /// The default preserves existing stores' update and error semantics. Overrides may omit
-    /// constructing the unused summary, but must retain commit, compatibility and fallback work.
-    fn update_thread_metadata_ack(
-        &self,
-        params: UpdateThreadMetadataParams,
-    ) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(async move { self.update_thread_metadata(params).await.map(|_| ()) })
-    }
-
     /// True means committed; false means durable history remains usable but the
     /// caller must retain its coalesced metadata patch for a later barrier.
     fn update_thread_metadata_applied(
         &self,
         params: UpdateThreadMetadataParams,
-    ) -> ThreadStoreFuture<'_, bool> {
-        Box::pin(async move { self.update_thread_metadata_ack(params).await.map(|()| true) })
-    }
+    ) -> ThreadStoreFuture<'_, bool>;
 
     /// Archives a thread.
     fn archive_thread(&self, params: ArchiveThreadParams) -> ThreadStoreFuture<'_, ()>;
 
     /// Unarchives a thread and returns its updated metadata.
     fn unarchive_thread(&self, params: ArchiveThreadParams) -> ThreadStoreFuture<'_, StoredThread>;
-
-    /// Deletes a thread's persisted rollout data and associated metadata.
-    fn delete_thread(&self, params: DeleteThreadParams) -> ThreadStoreFuture<'_, ()>;
 
     /// Checks whether deleting a thread can begin without mutating persisted state.
     ///

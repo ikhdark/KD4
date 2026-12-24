@@ -112,6 +112,10 @@ pub(crate) enum RuntimeEvent {
         suspended_at: Instant,
         resumed_at: Instant,
     },
+    NestedParentUnavailable {
+        runtime_tool_call_id: String,
+        reason: codex_code_mode_protocol::host::NestedParentGap,
+    },
     Result {
         stored_value_writes: HashMap<String, StoredValue>,
         error_text: Option<String>,
@@ -127,7 +131,7 @@ struct RuntimeStart {
     isolate_handle_tx: tokio::sync::oneshot::Sender<Result<StartupIsolateHandle, String>>,
     runtime_command_tx: std_mpsc::Sender<RuntimeCommand>,
     admission_rx: tokio::sync::oneshot::Receiver<()>,
-    task_failure_handler: Option<TaskFailureHandler>,
+    task_failure_handler: TaskFailureHandler,
 }
 
 /// Dropping this gate before release abandons startup without evaluating user code.
@@ -431,28 +435,35 @@ fn run_runtime<'s>(
             }
         };
 
+        // Commit a measured wake at successful settlement. The resumed JS
+        // may itself request exit or terminate at the microtask checkpoint;
+        // that does not undo the command receipt that resumed it.
+        if let Some((runtime_tool_call_id, outcome)) = settled_tool_call {
+            let unavailable = if module_loader::exit_requested(scope) || scope.is_execution_terminating() {
+                Some(codex_code_mode_protocol::host::NestedParentGap::Cancelled)
+            } else if let Some((suspended_at, resumed_at)) = wait {
+                tracing::debug!(
+                    event.name = "codex.code_mode_nested_tool.runtime_parent_join",
+                    runtime_tool_call_id = %runtime_tool_call_id,
+                    outcome = ?outcome,
+                    "nested tool settlement woke the pending module"
+                );
+                let _ = event_tx.send(RuntimeEvent::NestedParentJoined {
+                    runtime_tool_call_id: runtime_tool_call_id.clone(),
+                    suspended_at,
+                    resumed_at,
+                });
+                None
+            } else {
+                Some(codex_code_mode_protocol::host::NestedParentGap::NoPendingSuspension)
+            };
+            if let Some(reason) = unavailable {
+                let _ = event_tx.send(RuntimeEvent::NestedParentUnavailable { runtime_tool_call_id, reason });
+            }
+        }
         scope.perform_microtask_checkpoint();
         if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
             state.causal.waking(None);
-        }
-        // Every result delivered while the module promise was pending woke
-        // the suspended module, whether or not it also settled that promise.
-        if let (Some((runtime_tool_call_id, outcome)), Some((suspended_at, resumed_at))) =
-            (settled_tool_call, wait)
-            && !module_loader::exit_requested(scope)
-            && !scope.is_execution_terminating()
-        {
-            tracing::debug!(
-                event.name = "codex.code_mode_nested_tool.runtime_parent_join",
-                runtime_tool_call_id = %runtime_tool_call_id,
-                outcome = ?outcome,
-                "nested tool settlement woke the pending module"
-            );
-            let _ = event_tx.send(RuntimeEvent::NestedParentJoined {
-                runtime_tool_call_id,
-                suspended_at,
-                resumed_at,
-            });
         }
         if finish_if_settled(scope, &event_tx, pending_promise.as_ref()) {
             return;

@@ -299,6 +299,10 @@ impl UnifiedExecProcessManager {
             command_execution_id,
             parent_tool_execution_id: parent_tool_execution_id.clone(),
             call_id: context.call_id.clone(),
+            parent_call_id: match &context.source {
+                crate::tools::context::ToolCallSource::Direct => None,
+                crate::tools::context::ToolCallSource::CodeMode { parent_call_id, .. } => parent_call_id.clone(),
+            },
             launch_turn_id: context.turn.sub_id.clone(),
             process_id,
             cwd: cwd.clone(),

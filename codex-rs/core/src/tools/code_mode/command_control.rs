@@ -168,13 +168,25 @@ pub(super) fn command_control_receipts(
                 "nested_command_display_reduced": true,
                 "call_id": state["call_id"],
                 "cumulative_streams_complete": state["streams_complete"],
+                "exit_code": state["exit_code"],
             });
+            if state["streams_complete"] == true {
+                receipt["separate_streams"] = serde_json::json!(["stdout", "stderr"]);
+            }
             if let Some(artifact_id) = state["raw_output_artifact_id"].as_str() {
                 // A shown route does not show that its log stopped at the ceiling.
                 if visible.shows_command_recovery(state)
                     && state["raw_output_artifact_retention_limit_reason"] != RetentionLimitReason::PerCommandLogCeiling.as_str()
                 {
                     continue;
+                }
+                if let Some(reference) = state.get("output_reference") {
+                    receipt["output_reference"] = reference.clone();
+                } else if let Some(bytes) = state["raw_output_artifact_bytes"].as_u64() {
+                    receipt["raw_output_artifact_bytes"] = bytes.into();
+                }
+                if let Some(complete) = state.get("retained_artifact_complete") {
+                    receipt["retained_artifact_complete"] = complete.clone();
                 }
                 // The exact callable recipe already names both the owner and
                 // its artifact. Keep the standalone locator for fallback-only
@@ -285,7 +297,16 @@ impl<'a> VisibleCommandControls<'a> {
 
     fn shows_command_recovery(&self, state: &JsonValue) -> bool {
         let scope_matches = |value: &JsonValue| {
-            state.get("recovery_scope").is_none_or(|scope| value.get("recovery_scope") == Some(scope))
+            ["recovery_scope", "retained_artifact_complete", "exit_code"].iter()
+                .all(|key| state.get(*key).is_none_or(|v| value.get(*key) == Some(v)))
+                && state.get("streams_complete").is_none_or(|v| {
+                    value.get("cumulative_streams_complete").or_else(|| value.get("streams_complete")) == Some(v)
+                })
+                && match state["output_reference"].as_object() {
+                    Some(fields) => fields.iter().all(|(key, v)| value["output_reference"].get(key) == Some(v)),
+                    None => state.get("raw_output_artifact_bytes")
+                        .is_none_or(|v| value.get("raw_output_artifact_bytes") == Some(v)),
+                }
         };
         let candidates = state["raw_output_artifact_id"].as_str()
             .and_then(|id| self.artifacts.get(id));

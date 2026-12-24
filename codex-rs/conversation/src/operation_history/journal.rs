@@ -108,6 +108,11 @@ impl OperationAttempts {
         self.0.attempts.iter()
     }
 
+    pub(crate) fn pending(&self, operation: &str) -> impl Iterator<Item = &OperationAttempt> {
+        self.0.index(operation).pending_positions().into_iter()
+            .map(|position| self.0.attempts.get(position).as_ref())
+    }
+
     pub(crate) fn needs_migration(&self, operation: &str) -> bool {
         if self.iter().any(|attempt| attempt.needs_archive()) {
             return true;

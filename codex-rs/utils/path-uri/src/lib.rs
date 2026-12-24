@@ -379,11 +379,6 @@ impl PathUri {
             uri
         })
     }
-
-    /// Returns a clone of the canonical URL.
-    pub fn to_url(&self) -> Url {
-        self.0.clone()
-    }
 }
 
 impl TryFrom<Url> for PathUri {

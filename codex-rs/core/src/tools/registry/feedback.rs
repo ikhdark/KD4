@@ -210,7 +210,7 @@ pub(super) struct UnavailableModelProjectionOutput {
     pub(super) model_visible: FunctionToolOutput,
 }
 
-const MODEL_DELIVERY_UNAVAILABLE_PREFIX: &str = "<tool_result_delivery_unavailable>";
+use crate::tool_history::MODEL_DELIVERY_UNAVAILABLE_PREFIX;
 
 /// A host control, not cell output. Only emitted for a durable, complete
 /// artifact whose exact recovery instructions could not fit inline.
@@ -242,20 +242,6 @@ pub(crate) fn model_delivery_unavailable_receipt(call_id: &str) -> ResponseItem 
             ),
         }],
     }
-}
-
-pub(crate) fn is_model_delivery_unavailable_receipt(item: &ResponseItem, call_id: &str) -> bool {
-    let ResponseItem::Message { role, content, .. } = item else {
-        return false;
-    };
-    let [codex_protocol::models::ContentItem::InputText { text }] = content.as_slice() else {
-        return false;
-    };
-    role == "developer"
-        && text
-            .strip_prefix(MODEL_DELIVERY_UNAVAILABLE_PREFIX)
-            .and_then(|json| serde_json::from_str::<Value>(json).ok())
-            .is_some_and(|value| value["version"] == 1 && value["call_id"] == call_id)
 }
 
 impl ToolOutput for UnavailableModelProjectionOutput {

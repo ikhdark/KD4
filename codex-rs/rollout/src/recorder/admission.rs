@@ -126,59 +126,13 @@ impl RolloutRecorder {
         })
     }
 
-    /// Submit one owned batch without splitting or spilling it. A batch
-    /// over the byte limit is rejected before any record is admitted.
-    pub async fn record_canonical_items(&self, items: Vec<RolloutItem>) -> std::io::Result<()> {
-        // Keep reservation order across sizing: a later submission may not
-        // pass this one just because its batch is cheaper to serialize.
-        let enqueue_guard = self
-            .writer_task
-            .acquire_owned_active_gate("record rollout items")
-            .await?;
-        if items.is_empty() {
-            return Ok(());
-        }
-        let (items, admission_bytes, enqueue_guard) = tokio::task::spawn_blocking(move || {
-            let admission_bytes = rollout_admission_bytes(&items)?;
-            Ok::<_, IoError>((items, admission_bytes, enqueue_guard))
-        })
-        .await
-        .map_err(IoError::other)??;
-        self.enqueue_sized_items(
-            items.into_iter(),
-            admission_bytes,
-            &DiagnosticOriginSource::Unknown,
-            0,
-            enqueue_guard,
-        )
-        .await
-    }
-
     /// Queue canonical items in writer order and return once the bounded queue owns them.
     /// A materialized rollout is appended to promptly afterwards, off the caller's path, so a
     /// turn that never reaches its terminal barrier still leaves its items on disk. A later
     /// persist/flush/shutdown command remains the write-completion barrier for the queued
     /// prefix; an unmaterialized rollout keeps waiting for that barrier.
-    pub async fn record_canonical_items_ordered(
-        &self,
-        items: Vec<RolloutItem>,
-    ) -> std::io::Result<()> {
-        self.record_canonical_items_ordered_with_origins(items, &DiagnosticOriginSource::Unknown)
-            .await
-    }
-
     /// A bulk failure can carry a `RolloutBatchAdmissionError` as the inner
     /// I/O error. Do not resubmit records already handed to the writer.
-    pub async fn record_canonical_items_ordered_with_origins(
-        &self,
-        items: Vec<RolloutItem>,
-        origins: &DiagnosticOriginSource,
-    ) -> std::io::Result<()> {
-        self.record_owned_canonical_items_ordered(items, origins)
-            .await
-            .map(drop)
-    }
-
     /// Admit a batch whose producer already owns the items. Return that same
     /// allocation for the caller's ordered projection after successful handoff.
     pub async fn record_owned_canonical_items_ordered(

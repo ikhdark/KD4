@@ -102,7 +102,9 @@ impl ExecCommandToolOutput {
 
     pub(super) fn recovery_scope(&self, selectors: &[JsonValue]) -> Option<RecoveryScope> {
         let artifact = self.raw_output_artifact.as_ref()?;
-        let [selector] = selectors else { return None; };
+        let [selector] = selectors else {
+            return (!selectors.is_empty()).then_some(RecoveryScope::DisplayGaps);
+        };
         if selector["kind"] == "bytes"
             && selector["start"].as_u64() == Some(0)
             && selector["end"].as_u64() == Self::live_log_bound(artifact).or(artifact.retained_bytes())
@@ -118,7 +120,7 @@ impl ExecCommandToolOutput {
         {
             return Some(RecoveryScope::CollectorScopeMayOverlapDisplay);
         }
-        None
+        Some(RecoveryScope::DisplayGaps)
     }
 
     pub(super) fn missing_output_selector(
@@ -287,11 +289,10 @@ impl ExecCommandToolOutput {
                 );
             }
         }
+        // A missing producer map can indicate decoded interleaving or harness
+        // notices. Neither is a trustworthy byte source for a recovery log.
         if self.raw_output.is_empty()
-            || self
-                .output_ranges
-                .as_ref()
-                .is_some_and(|ranges| ranges.gap.is_some())
+            || self.output_ranges.as_ref().is_none_or(|ranges| ranges.gap.is_some())
             || self
                 .raw_output_artifact
                 .as_ref()

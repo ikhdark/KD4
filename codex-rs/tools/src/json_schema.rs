@@ -11,7 +11,6 @@ mod references;
 
 pub(crate) use input::parse_owned_tool_input_schema;
 pub use input::parse_tool_input_schema;
-pub use input::parse_tool_input_schema_without_compaction;
 pub(crate) use mcp_projection::parse_mcp_input_schema;
 pub(crate) use references::local_schema_pointer;
 

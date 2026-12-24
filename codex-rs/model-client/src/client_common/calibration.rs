@@ -15,12 +15,6 @@ use super::Prompt;
 use crate::client::websocket_history_items_match;
 
 impl Prompt {
-    pub fn set_output_schema(&mut self, schema: Option<Value>) {
-        self.output_schema = schema.map(|schema| {
-            Arc::new(RequestOutputSchema::new(schema, self.output_schema_strict))
-        });
-    }
-
     fn output_schema_representation(&self) -> Option<&OutputSchemaRepresentation> {
         self.output_schema
             .as_deref()
@@ -39,16 +33,6 @@ impl Prompt {
             .output_schema_representation()
             .and_then(|schema| schema.text.format.clone());
         (verbosity.is_some() || format.is_some()).then_some(TextControls { verbosity, format })
-    }
-
-    /// One content-based recipe for admission and calibration. Images use the
-    /// shared modality estimator, never the size of their wire base64 strings.
-    pub fn budget_tokens_for_input(&self, input: &[ResponseItem]) -> i64 {
-        let schema_tokens = self
-            .output_schema_representation()
-            .map_or(0, OutputSchemaRepresentation::tokens);
-        self.budget_tokens_without_output_schema(input.iter())
-            .saturating_add(schema_tokens)
     }
 
     pub fn estimate_history_item_tokens(&self, item: &ResponseItem) -> i64 {
@@ -74,10 +58,6 @@ impl Prompt {
             )
     }
 
-    pub fn calibration_basis(&self, input: Arc<[ResponseItem]>) -> PromptCalibrationBasis {
-        self.calibration_basis_with_prefix(input, 0)
-    }
-
     /// Match request preparation's item-identity policy without changing content.
     pub fn calibration_basis_for_provider(
         &self,
@@ -101,14 +81,6 @@ impl Prompt {
             Some(replacement)
         });
         self.calibration_basis_for_view(input, input_start)
-    }
-
-    pub fn calibration_basis_with_prefix(
-        &self,
-        input: Arc<[ResponseItem]>,
-        input_start: usize,
-    ) -> PromptCalibrationBasis {
-        self.calibration_basis_for_view(input.into(), input_start)
     }
 
     fn calibration_basis_for_view(
@@ -218,11 +190,6 @@ impl OutputSchemaRepresentation {
             None => serde_json::to_vec(&self.text).map(|bytes| Sha256::digest(bytes).into()),
         }
     }
-}
-
-/// Final response format is prompt input, unlike internal tool output metadata.
-pub fn output_schema_tokens(schema: Option<&Value>, strict: bool) -> i64 {
-    schema.map_or(0, |schema| RequestOutputSchema::new(schema.clone(), strict).tokens())
 }
 
 #[derive(Clone, Debug)]

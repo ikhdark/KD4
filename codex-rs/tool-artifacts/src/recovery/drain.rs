@@ -1,4 +1,5 @@
 //! Drive recovery pages under the caller's source, envelope and cancellation limits.
+use codex_protocol::artifact::script_pages::serialized_len;
 use tokio_util::sync::CancellationToken;
 
 use super::reconstruction::missing_search_context;
@@ -156,8 +157,7 @@ fn envelope_bytes(
     stop: Option<&super::RecoveryContinuationStopV1>,
 ) -> Result<usize, ReadToolOutputError> {
     recovery_envelope(output, stop)
-        .and_then(|value| serde_json::to_vec(&value))
-        .map(|bytes| bytes.len())
+        .and_then(|value| serialized_len(&value))
         .map_err(|error| ReadToolOutputError::Io(error.to_string()))
 }
 

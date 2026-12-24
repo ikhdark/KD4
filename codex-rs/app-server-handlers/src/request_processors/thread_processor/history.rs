@@ -1,10 +1,10 @@
 use super::ThreadRequestProcessor;
+use super::history_store::HistoryPageKind;
 use super::history_store::HistoryProjection;
 use super::history_store::thread_list_history_load_error;
 use super::pages::apply_thread_turns_items_view;
 use super::pages::normalize_thread_turns_status;
-use super::pages::parse_thread_turns_cursor;
-use super::pages::serialize_thread_turns_cursor;
+use super::pages::finish_indexed_turns_page;
 use super::read::thread_read_view_error;
 use super::thread_page_size;
 use crate::request_processors::AgentStatus;
@@ -19,8 +19,6 @@ use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadItem;
 use crate::request_processors::ThreadItemsListParams;
 use crate::request_processors::ThreadItemsListResponse;
-use crate::request_processors::ThreadResumeInitialTurnsPageParams;
-use crate::request_processors::ThreadState;
 use crate::request_processors::ThreadStore;
 use crate::request_processors::ThreadStoreError;
 use crate::request_processors::ThreadTurnsListParams;
@@ -33,6 +31,8 @@ use crate::request_processors::build_legacy_api_turns_from_rollout_items;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::thread_access::parse_thread_id_for_request;
+use codex_thread_store::HistoryPageCursors;
+use codex_thread_store::parse_history_cursor;
 
 impl ThreadRequestProcessor {
     async fn live_history_state(&self, thread_id: ThreadId) -> Option<(HistoryProjection, u64)> {
@@ -48,13 +48,13 @@ impl ThreadRequestProcessor {
         Some((state, generation))
     }
 
-    fn check_page_listener(state: &ThreadState, generation: Option<u64>) -> Result<(), JSONRPCErrorError> {
-        if let Some(generation) = generation
-            && (state.listener_generation != generation || !state.listener_active() || state.has_pending_rollback())
-        {
-            return Err(invalid_request("thread history changed during pagination; retry the request"));
+    async fn core_live_turn_id(&self, thread_id: ThreadId) -> Option<String> {
+        let thread = self.thread_manager.get_thread(thread_id).await.ok()?;
+        if matches!(thread.agent_status().await, AgentStatus::Running) {
+            thread.active_turn_id().await
+        } else {
+            None
         }
-        Ok(())
     }
 
     pub(crate) async fn thread_turns_list(
@@ -72,10 +72,6 @@ impl ThreadRequestProcessor {
         let page_size = thread_page_size(limit);
         let sort_direction = sort_direction.unwrap_or(SortDirection::Desc);
         let items_view = items_view.unwrap_or(TurnItemsView::Summary);
-        let anchor = cursor
-            .as_deref()
-            .map(parse_thread_turns_cursor)
-            .transpose()?;
         let thread_state = self.live_history_state(thread_uuid).await;
         if thread_state.is_none() {
             match self
@@ -148,15 +144,8 @@ impl ThreadRequestProcessor {
                             })
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    let loaded_thread = self.thread_manager.get_thread(thread_uuid).await.ok();
-                    let live_turn_id = match loaded_thread.as_ref() {
-                        Some(thread) if matches!(thread.agent_status().await, AgentStatus::Running) => thread.active_turn_id().await,
-                        _ => None,
-                    };
-                    normalize_thread_turns_status(
-                        &mut turns,
-                        live_turn_id.as_deref(),
-                    );
+                    let live_turn_id = self.core_live_turn_id(thread_uuid).await;
+                    normalize_thread_turns_status(&mut turns, live_turn_id.as_deref());
                     apply_thread_turns_items_view(&mut turns, items_view);
                     return Ok(ThreadTurnsListResponse {
                         data: turns,
@@ -175,115 +164,36 @@ impl ThreadRequestProcessor {
                 Err(err) => {
                     return Err(thread_read_view_error(thread_list_history_load_error(
                         thread_uuid,
-                        "thread/turns/list",
+                        HistoryPageKind::Turns,
                         err,
                     )));
                 }
             }
         }
-        let (thread_state, listener_generation) = self
-            .fallback_history_state(thread_uuid, "thread/turns/list", thread_state)
-            .await?;
-        let (indexed_page, indexed_live_in_progress, history_generation) = {
-            let state = thread_state.lock().await;
-            Self::check_page_listener(&state, listener_generation)?;
-            (
-                state.indexed_turns_page(
-                    anchor
-                        .as_ref()
-                        .map(|anchor| (anchor.turn_id.as_str(), anchor.include_anchor)),
+        // A native store owns its cursor format. Only decode a reconstructed
+        // anchor when the listener or a fallback projection owns the page.
+        let anchor = parse_history_cursor(cursor.as_deref()).map_err(invalid_request)?;
+        let (page, indexed_live_turn_id) = self
+            .indexed_history_page(thread_uuid, HistoryPageKind::Turns, thread_state, |state| {
+                let page = state.indexed_turns_page(
+                    anchor.as_ref(),
                     page_size,
                     sort_direction,
                     items_view,
-                ),
-                state.has_live_in_progress_turn().then(|| state.in_progress_turn_id().map(str::to_owned)).flatten(),
-                state.turn_index_history_generation(),
-            )
-        };
-        let (mut page, indexed_live_in_progress) = match indexed_page {
-            Ok(Some(page)) => (page, indexed_live_in_progress),
-            Ok(None) => {
-                let items = self
-                    .load_thread_list_history(thread_uuid, "thread/turns/list")
-                    .await
-                    .map_err(thread_read_view_error)?;
-                let prepared = tokio::task::spawn_blocking(move || {
-                    crate::thread_state::ThreadState::prepare_turn_index(&items)
-                })
-                .await
-                .map_err(|error| internal_error(format!("thread history projection failed: {error}")))?;
-                let mut state = thread_state.lock().await;
-                Self::check_page_listener(&state, listener_generation)?;
-                state
-                    .try_seed_prepared_turn_index(prepared, history_generation)
-                    .map_err(|()| {
-                        invalid_request(
-                            "thread history changed during pagination; retry the request",
-                        )
-                    })?;
-                let page = state
-                    .indexed_turns_page(
-                        anchor
-                            .as_ref()
-                            .map(|anchor| (anchor.turn_id.as_str(), anchor.include_anchor)),
-                        page_size,
-                        sort_direction,
-                        items_view,
-                    )
-                    .map_err(|()| {
-                        invalid_request("invalid cursor: anchor turn is no longer present")
-                    })?
-                    .ok_or_else(|| internal_error("seeded turn index was not initialized"))?;
-                (page, state.has_live_in_progress_turn().then(|| state.in_progress_turn_id().map(str::to_owned)).flatten())
-            }
-            Err(()) => {
-                return Err(invalid_request(
-                    "invalid cursor: anchor turn is no longer present",
-                ));
-            }
-        };
-
-        let loaded_thread = self.thread_manager.get_thread(thread_uuid).await.ok();
-        let core_live_turn_id = match loaded_thread.as_ref() {
-            Some(thread) if matches!(thread.agent_status().await, AgentStatus::Running) => thread.active_turn_id().await,
-            _ => None,
-        };
-        let live_turn_id = indexed_live_in_progress.as_deref().or(core_live_turn_id.as_deref());
-        normalize_thread_turns_status(&mut page.turns, live_turn_id);
-        let backwards_cursor = page
-            .turns
-            .first()
-            .map(|turn| serialize_thread_turns_cursor(&turn.id, /*include_anchor*/ true))
-            .transpose()?;
-        let next_cursor = if page.more_turns_available {
-            page.turns
-                .last()
-                .map(|turn| serialize_thread_turns_cursor(&turn.id, /*include_anchor*/ false))
-                .transpose()?
-        } else {
-            None
-        };
-        Ok(ThreadTurnsListResponse {
-            data: page.turns,
-            next_cursor,
-            backwards_cursor,
-        })
-    }
-
-    pub(super) async fn initial_turns_page_for_thread(
-        &self,
-        thread_id: ThreadId,
-        params: &ThreadResumeInitialTurnsPageParams,
-    ) -> Result<codex_app_server_protocol_types::TurnsPage, JSONRPCErrorError> {
-        self.thread_turns_list(ThreadTurnsListParams {
-            thread_id: thread_id.to_string(),
-            cursor: None,
-            limit: params.limit,
-            sort_direction: params.sort_direction,
-            items_view: params.items_view,
-        })
-        .await
-        .map(Into::into)
+                )?;
+                Ok(page.map(|page| {
+                    let live_turn_id = if state.has_live_in_progress_turn() {
+                        state.in_progress_turn_id().map(str::to_owned)
+                    } else {
+                        None
+                    };
+                    (page, live_turn_id)
+                }))
+            })
+            .await?;
+        let core_live_turn_id = self.core_live_turn_id(thread_uuid).await;
+        let live_turn_id = indexed_live_turn_id.as_deref().or(core_live_turn_id.as_deref());
+        finish_indexed_turns_page(page, live_turn_id)
     }
 
     pub(crate) async fn thread_items_list(
@@ -302,9 +212,7 @@ impl ThreadRequestProcessor {
         let sort_direction = sort_direction.unwrap_or(SortDirection::Asc);
         let thread_state = self.live_history_state(thread_id).await;
         let stored_page = if thread_state.is_some() {
-            Err(ThreadStoreError::Unsupported {
-                operation: "list_items_with_live_history",
-            })
+            Ok(None)
         } else {
             self.thread_store
                 .list_items(StoreListItemsParams {
@@ -316,123 +224,15 @@ impl ThreadRequestProcessor {
                     sort_direction: sort_direction.into(),
                 })
                 .await
-        };
-        let stored_page = match stored_page {
-            Err(ThreadStoreError::ThreadNotFound { thread_id: missing })
-                if missing == thread_id && self.thread_manager.get_thread(thread_id).await.is_ok() =>
-            {
-                Err(ThreadStoreError::Unsupported { operation: "list_items_unmaterialized" })
-            }
-            other => other,
+                .map(Some)
         };
         let page = match stored_page {
             Ok(page) => page,
-            Err(ThreadStoreError::Unsupported { .. }) => {
-                // The listener can be ahead of the store even after a turn
-                // ends. Use its rollback-aware index or seed it once.
-                let anchor = cursor
-                    .as_deref()
-                    .map(parse_reconstructed_thread_items_cursor)
-                    .transpose()?;
-                let (thread_state, listener_generation) = self
-                    .fallback_history_state(thread_id, "thread/items/list", thread_state)
-                    .await?;
-                let (indexed_page, history_generation) = {
-                    let state = thread_state.lock().await;
-                    Self::check_page_listener(&state, listener_generation)?;
-                    (
-                        state.indexed_items_page(
-                            turn_id.as_deref(),
-                            anchor.as_ref().map(|anchor| {
-                                (
-                                    anchor.turn_id.as_str(),
-                                    anchor.item_id.as_str(),
-                                    anchor.include_anchor,
-                                )
-                            }),
-                            page_size,
-                            sort_direction,
-                        ),
-                        state.turn_index_history_generation(),
-                    )
-                };
-                let page = match indexed_page {
-                    Ok(Some(page)) => page,
-                    Ok(None) => {
-                        let history = self
-                            .load_thread_list_history(thread_id, "thread/items/list")
-                            .await
-                            .map_err(thread_read_view_error)?;
-                        let prepared = tokio::task::spawn_blocking(move || {
-                            crate::thread_state::ThreadState::prepare_turn_index(&history)
-                        })
-                        .await
-                        .map_err(|error| internal_error(format!("thread history projection failed: {error}")))?;
-                        let mut state = thread_state.lock().await;
-                        Self::check_page_listener(&state, listener_generation)?;
-                        state
-                            .try_seed_prepared_turn_index(prepared, history_generation)
-                            .map_err(|()| {
-                                invalid_request(
-                                    "thread history changed during pagination; retry the request",
-                                )
-                            })?;
-                        state
-                            .indexed_items_page(
-                                turn_id.as_deref(),
-                                anchor.as_ref().map(|anchor| {
-                                    (
-                                        anchor.turn_id.as_str(),
-                                        anchor.item_id.as_str(),
-                                        anchor.include_anchor,
-                                    )
-                                }),
-                                page_size,
-                                sort_direction,
-                            )
-                            .map_err(|()| {
-                                invalid_request("invalid cursor: anchor item is no longer present")
-                            })?
-                            .ok_or_else(|| {
-                                internal_error("seeded item index was not initialized")
-                            })?
-                    }
-                    Err(()) => {
-                        return Err(invalid_request(
-                            "invalid cursor: anchor item is no longer present",
-                        ));
-                    }
-                };
-                let backwards_cursor = page
-                    .items
-                    .first()
-                    .map(|entry| {
-                        serialize_reconstructed_thread_items_cursor(
-                            &entry.turn_id,
-                            entry.item.id(),
-                            /*include_anchor*/ true,
-                        )
-                    })
-                    .transpose()?;
-                let next_cursor = if page.more_items_available {
-                    page.items
-                        .last()
-                        .map(|entry| {
-                            serialize_reconstructed_thread_items_cursor(
-                                &entry.turn_id,
-                                entry.item.id(),
-                                /*include_anchor*/ false,
-                            )
-                        })
-                        .transpose()?
-                } else {
-                    None
-                };
-                return Ok(ThreadItemsListResponse {
-                    data: page.items.into_iter().map(|entry| entry.item).collect(),
-                    next_cursor,
-                    backwards_cursor,
-                });
+            Err(ThreadStoreError::Unsupported { .. }) => None,
+            Err(ThreadStoreError::ThreadNotFound { thread_id: missing })
+                if missing == thread_id && self.thread_manager.get_thread(thread_id).await.is_ok() =>
+            {
+                None
             }
             Err(ThreadStoreError::InvalidRequest { message }) => {
                 return Err(invalid_request(message));
@@ -441,7 +241,7 @@ impl ThreadRequestProcessor {
             | Err(err @ ThreadStoreError::RolloutNotMaterialized { .. }) => {
                 return Err(thread_read_view_error(thread_list_history_load_error(
                     thread_id,
-                    "thread/items/list",
+                    HistoryPageKind::Items,
                     err,
                 )));
             }
@@ -450,6 +250,30 @@ impl ThreadRequestProcessor {
                     "failed to list thread items: {err}"
                 )));
             }
+        };
+        let Some(page) = page else {
+            // The listener can be ahead of the store even after a turn ends.
+            // Use its rollback-aware index or seed it once.
+            let anchor = parse_history_cursor(cursor.as_deref()).map_err(invalid_request)?;
+            let page = self
+                .indexed_history_page(thread_id, HistoryPageKind::Items, thread_state, |state| {
+                    state.indexed_items_page(
+                        turn_id.as_deref(),
+                        anchor.as_ref(),
+                        page_size,
+                        sort_direction,
+                    )
+                })
+                .await?;
+            let cursors = HistoryPageCursors::items(&page.items, page.more_items_available, |entry| {
+                (&entry.turn_id, entry.item.id())
+            })
+            .map_err(|err| internal_error(format!("failed to serialize cursor: {err}")))?;
+            return Ok(ThreadItemsListResponse {
+                data: page.items.into_iter().map(|entry| entry.item).collect(),
+                next_cursor: cursors.next_cursor,
+                backwards_cursor: cursors.backwards_cursor,
+            });
         };
         let data =
             page.items
@@ -474,31 +298,4 @@ impl ThreadRequestProcessor {
             backwards_cursor: page.backwards_cursor,
         })
     }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReconstructedThreadItemsCursor {
-    turn_id: String,
-    item_id: String,
-    include_anchor: bool,
-}
-
-fn serialize_reconstructed_thread_items_cursor(
-    turn_id: &str,
-    item_id: &str,
-    include_anchor: bool,
-) -> Result<String, JSONRPCErrorError> {
-    serde_json::to_string(&ReconstructedThreadItemsCursor {
-        turn_id: turn_id.to_string(),
-        item_id: item_id.to_string(),
-        include_anchor,
-    })
-    .map_err(|err| internal_error(format!("failed to serialize cursor: {err}")))
-}
-
-fn parse_reconstructed_thread_items_cursor(
-    cursor: &str,
-) -> Result<ReconstructedThreadItemsCursor, JSONRPCErrorError> {
-    serde_json::from_str(cursor).map_err(|_| invalid_request(format!("invalid cursor: {cursor}")))
 }

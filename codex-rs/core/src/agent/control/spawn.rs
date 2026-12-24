@@ -1,6 +1,7 @@
 mod cold_load;
 
 use super::*;
+use crate::session::PendingDelegation;
 use crate::context::ContextualUserFragment;
 use crate::context::TaskCapsuleFragment;
 use codex_agent_task_store::AgentTaskBindingDraft;
@@ -165,6 +166,7 @@ struct PendingSpawnCleanup {
     child_thread_id: ThreadId,
     admission: Option<PendingSpawnCleanupAdmission>,
     capacity: PendingSpawnCapacity,
+    pre_submission: Option<PendingDelegation>,
 }
 
 struct PendingSpawnCleanupJob {
@@ -174,6 +176,7 @@ struct PendingSpawnCleanupJob {
     runtime: tokio::runtime::Handle,
     rollback_pending: bool,
     release_logical_identity: bool,
+    pre_submission: Option<PendingDelegation>,
     _capacity: PendingSpawnCapacity,
     _permit: tokio::sync::SemaphorePermit<'static>,
 }
@@ -193,10 +196,6 @@ impl From<CodexErr> for TypedSpawnFailure {
 }
 
 impl TypedSpawnFailure {
-    pub(crate) fn may_have_started(&self) -> bool {
-        matches!(self, Self::Unconfirmed(_))
-    }
-
     pub(crate) fn into_error(self) -> CodexErr {
         match self {
             Self::NotSubmitted(error) | Self::Unconfirmed(error) => error,
@@ -247,13 +246,23 @@ impl PendingSpawnCleanupCustody {
             };
             job.rollback_pending = false;
             drop(rollback);
+            // The caller may have been cancelled after binding. A successful
+            // rollback proves refusal only while the job owns pre-enqueue custody.
             let failure = match cleanup {
-                Ok(()) => TypedSpawnFailure::NotSubmitted(*error),
+                Ok(()) => {
+                    if let Some(coverage) = job.pre_submission.take()
+                        && let Err(error) = coverage.refused().await
+                    {
+                        warn!(%error, "could not settle rolled-back spawn coverage");
+                    }
+                    TypedSpawnFailure::NotSubmitted(*error)
+                }
                 Err(cleanup) => TypedSpawnFailure::Unconfirmed(CodexErr::Fatal(format!(
                     "initial submission to spawned agent {} failed ({error}); cleanup was incomplete: {cleanup}",
                     job.child_thread_id,
                 ))),
             };
+            drop(job.pre_submission.take());
             if let Some(result) = result {
                 let _ = result.send(failure);
             } else if let TypedSpawnFailure::Unconfirmed(error) = failure {
@@ -299,6 +308,7 @@ impl PendingSpawnCleanup {
         admission: PendingSpawnCleanupAdmission,
     ) -> Self {
         Self {
+            pre_submission: None,
             control,
             child_thread,
             child_thread_id,
@@ -336,6 +346,7 @@ impl PendingSpawnCleanup {
             runtime: runtime.clone(),
             rollback_pending,
             release_logical_identity: rollback_pending,
+            pre_submission: self.pre_submission.take(),
             _capacity: PendingSpawnCapacity {
                 reservation: self.capacity.reservation.take(),
                 residency_slot: self.capacity.residency_slot.take(),
@@ -460,8 +471,9 @@ impl AgentControl {
         binding: AgentTaskBindingDraft,
         options: SpawnAgentOptions,
         prepared: ConsumedTypedSpawn,
+        coverage: PendingDelegation,
     ) -> Result<LiveAgent, TypedSpawnFailure> {
-        Box::pin(self.launch_typed_spawn(config, payload, binding, options, prepared)).await
+        Box::pin(self.launch_typed_spawn(config, payload, binding, options, prepared, coverage)).await
     }
 
     async fn launch_typed_spawn(
@@ -471,6 +483,7 @@ impl AgentControl {
         mut binding: AgentTaskBindingDraft,
         mut options: SpawnAgentOptions,
         ConsumedTypedSpawn(consumed): ConsumedTypedSpawn,
+        mut coverage: PendingDelegation,
     ) -> Result<LiveAgent, TypedSpawnFailure> {
         let state = self.upgrade()?;
         let parent = consumed.session_source.parent_thread_id().ok_or_else(|| {
@@ -551,6 +564,10 @@ impl AgentControl {
             residency_slot,
             cleanup_admission,
         );
+        // Cold reattachment has no new dispatch. Only a fresh child transfers
+        // pre-submission coverage to the rollback owner before binding.
+        coverage.transfer_to_launch();
+        pending_cleanup.pre_submission = Some(coverage);
         agent_metadata.agent_id = Some(new_thread.thread_id);
 
         if let Err(error) = graph
@@ -640,7 +657,11 @@ impl AgentControl {
             None => {
                 // The old generation may have been replaced under the same
                 // ID. Do not run ID-keyed rollback against the replacement.
+                let refused = pending_cleanup.pre_submission.take();
                 pending_cleanup.dispatch(PendingSpawnCleanupAction::ConfirmDetach);
+                if let Some(coverage) = refused && let Err(error) = coverage.refused().await {
+                    warn!(%error, "could not settle detached spawn coverage");
+                }
                 return Err(TypedSpawnFailure::NotSubmitted(CodexErr::InvalidRequest(format!(
                     "agent {} stopped before spawn publication",
                     new_thread.thread_id
@@ -652,13 +673,14 @@ impl AgentControl {
             text: TaskCapsuleFragment::new(payload).render(),
             text_elements: Vec::new(),
         }];
-        // Initial UserInput has no mailbox ACK. An error here precedes
-        // handoff, so only a confirmed rollback can report NotSubmitted.
-        let initial_submission_result = new_thread.thread
-            .submit_with_preacquired_execution_guard(input.into(), execution_guard).await;
-        if let Err(error) = initial_submission_result {
+        // Initial UserInput has no mailbox ACK: successful enqueue and return
+        // share a poll. Keep refusal custody across every pre-enqueue await.
+        if let Err(error) = new_thread.thread
+            .submit_with_preacquired_execution_guard(input.into(), execution_guard).await
+        {
             return Err(pending_cleanup.rollback(error).await);
         }
+        drop(pending_cleanup.pre_submission.take());
         if let Some((turn, execution, at)) = &causal_spawn {
             turn.record_causal_agent(
                 CausalAgentKind::Spawn.as_str(),

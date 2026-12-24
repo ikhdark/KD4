@@ -4,7 +4,7 @@
 const observeGraph = globalThis.__codex_graph_observation;
 const monotonicNow = globalThis.__codex_monotonic_now;
 const originalResolveTool = globalThis.resolve_tool;
-const groupedWaitStatuses = Object.freeze(["completed", "timed_out", "deadline_exceeded", "cancelled"]);
+const groupedWaitStatuses = Object.freeze(statuses.GroupWaitStatuses);
 const GraphOutcome = Object.freeze({Success: "success", Failed: "failed", Interrupted: "interrupted"});
 delete globalThis.__codex_graph_observation;
 async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerObservation) {
@@ -31,7 +31,7 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
       typeof value.incarnation === "string" && typeof value.exit_status === "string";
     // A grouped wait owns observations, not command output or completion.
     const isGroupedProcessObservation = (value) =>
-      (value?.mode === "all" || value?.mode === "any") &&
+      (value?.mode === GroupWaitMode.All || value?.mode === GroupWaitMode.Any) &&
       groupedWaitStatuses.includes(value.status) &&
       Number.isSafeInteger(value.elapsed_ms) && value.elapsed_ms >= 0 &&
       Array.isArray(value.outcomes) && value.outcomes.length > 0 &&
@@ -59,8 +59,18 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
     // Display helpers return the original owner receipt when they cannot
     // project it faithfully. Classify that receipt, not the display shell.
     const resultReceipt = (result) => {
-      if (result?.kind === "unprojected" && Object.hasOwn(result, "receipt") &&
-          Object.keys(result).length === 2) return result.receipt;
+      if (result?.success === false || result?.tool_failure != null) return result;
+      // Only unwrap the failed single-request context forms. A successful
+      // full read can have an incomplete initial page; refreshes acquire no bytes.
+      if (result?.selection_complete === false && result.unchanged !== true &&
+          (result.query?.detail === "preview" || result.query?.detail === "ranges") &&
+          typeof result.query.path === "string" && Array.isArray(result.pages) &&
+          result.pages.length === 0 && Object.hasOwn(result, "initial"))
+        return result.initial;
+      const display = result?.base === null && Object.hasOwn(result, "observation") &&
+        Object.keys(result).length === 2 ? result.observation : result;
+      if (display?.kind === "unprojected" && Object.hasOwn(display, "receipt") &&
+          Object.keys(display).length === 2) return display.receipt;
       // A fulfilled collect_commands or run_recipe row reports settlement,
       // including expected nonzero exits, cancellation and compilation reuse.
       if (result?.status === BatchStatus.Fulfilled && Number.isSafeInteger(result.input_index) &&
@@ -102,6 +112,12 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
         const item = resultReceipt(result);
         if (isReadSourceAbsent(item)) {
           reason = "required source absent (default postcondition)";
+          return false;
+        }
+        if (item !== result && typeof item?.path === "string" &&
+            typeof item.environment_id === "string" && item.complete === false &&
+            item.unchanged !== true && item.delivered_selection_complete === false) {
+          reason = "incomplete source selection (default postcondition)";
           return false;
         }
         if (item?.tool_failure != null) {

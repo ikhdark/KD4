@@ -19,9 +19,6 @@ use crate::context::ContextualUserFragment;
 use crate::context::PromptProvenanceSidecar;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::WorldStateSnapshot;
-use crate::event_mapping::has_non_contextual_dev_message_content;
-use crate::event_mapping::is_contextual_dev_message_content;
-use crate::event_mapping::is_contextual_user_message;
 use crate::stable_context::StableContextManifest;
 use crate::stable_context::StableContextTarget;
 use crate::tool_history::ModelGenerationId;
@@ -492,95 +489,6 @@ impl ContextManager {
         self.realized_context_baseline = RealizedContextBaseline::Unknown;
     }
 
-    /// Drop the last `num_turns` instruction turns from this history.
-    ///
-    /// Instruction turns are history messages that should behave like a new prompt boundary:
-    /// ordinary user messages and structured assistant inter-agent instructions.
-    ///
-    /// This mirrors thread-rollback semantics:
-    /// - `num_turns == 0` is a no-op
-    /// - if there are no user turns, this is a no-op
-    /// - if `num_turns` exceeds the number of user turns, all user turns are dropped while
-    ///   preserving any items that occurred before the first user message.
-    ///
-    /// If rollback trims a pre-turn developer message that mixes contextual fragments with
-    /// persistent developer text from `build_initial_context`, this also clears
-    /// `reference_context_item`. The surviving history no longer contains the full bundle that
-    /// established the prior baseline, so future turns must fall back to full reinjection instead
-    /// of diffing against stale state.
-    pub fn drop_last_n_user_turns(&mut self, num_turns: u32) {
-        if num_turns == 0 {
-            return;
-        }
-
-        let snapshot = self.items.clone();
-        let user_positions = user_message_positions(&snapshot);
-        let Some(&first_instruction_turn_idx) = user_positions.first() else {
-            return;
-        };
-
-        let n_from_end = usize::try_from(num_turns).unwrap_or(usize::MAX);
-        let mut cut_idx = if n_from_end >= user_positions.len() {
-            first_instruction_turn_idx
-        } else {
-            user_positions[user_positions.len() - n_from_end]
-        };
-
-        cut_idx =
-            self.trim_pre_turn_context_updates(&snapshot, first_instruction_turn_idx, cut_idx);
-
-        let surviving_generations = self.reasoning_generations();
-        self.replace(snapshot[..cut_idx].to_vec());
-        for generation in surviving_generations {
-            self.note_reasoning_generation(generation);
-        }
-    }
-
-    /// Walk backward from a rollback cut and trim contiguous pre-turn context-update items.
-    ///
-    /// Returns the adjusted cut index after removing contextual developer/user items immediately
-    /// above the rolled-back turn boundary.
-    ///
-    /// `first_instruction_turn_idx` is the earliest rollback-eligible instruction-turn boundary
-    /// in `snapshot`; the trim walk never crosses it so any session-prefix items that predate the
-    /// first real turn survive rollback.
-    ///
-    /// `cut_idx` is the tentative slice boundary after dropping the requested number of
-    /// instruction turns, before stripping contextual pre-turn items that sit immediately above
-    /// that boundary.
-    ///
-    /// If any trimmed developer message was a mixed `build_initial_context` bundle containing both
-    /// rollback-trimmable contextual fragments and persistent developer text, this also clears the
-    /// stored `reference_context_item` baseline so the next real turn falls back to full
-    /// reinjection.
-    fn trim_pre_turn_context_updates(
-        &mut self,
-        snapshot: &[ResponseItem],
-        first_instruction_turn_idx: usize,
-        mut cut_idx: usize,
-    ) -> usize {
-        while cut_idx > first_instruction_turn_idx {
-            match &snapshot[cut_idx - 1] {
-                ResponseItem::Message { role, content, .. }
-                    if role == "developer" && is_contextual_dev_message_content(content) =>
-                {
-                    if has_non_contextual_dev_message_content(content) {
-                        // Mixed `build_initial_context` bundles are not reconstructible from
-                        // steady-state diffs once trimmed, so the next real turn must fully
-                        // reinject context instead of diffing against a stale baseline.
-                        self.realized_context_baseline = RealizedContextBaseline::Unknown;
-                    }
-                    cut_idx -= 1;
-                }
-                item if is_contextual_user_message(item) => {
-                    cut_idx -= 1;
-                }
-                _ => break,
-            }
-        }
-        cut_idx
-    }
-
     fn invalidate_prepared_history(&mut self) {
         self.projection_revision = self.projection_revision.saturating_add(1);
         // Prompt preparation may still be using a cloned history snapshot. Detach
@@ -636,14 +544,3 @@ pub fn completed_turn_boundary(_items: &[ResponseItem]) -> Option<usize> {
 pub fn is_user_turn_boundary(item: &ResponseItem) -> bool {
     codex_context_fragments::is_user_turn_boundary(item)
 }
-
-fn user_message_positions(items: &[ResponseItem]) -> Vec<usize> {
-    let mut positions = Vec::new();
-    for (idx, item) in items.iter().enumerate() {
-        if is_user_turn_boundary(item) {
-            positions.push(idx);
-        }
-    }
-    positions
-}
-

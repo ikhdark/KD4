@@ -148,12 +148,23 @@ impl WorkflowCheckpoint {
         })
     }
 
+    pub fn is_owner_instruction(author: &str, recipient: &str) -> bool {
+        recipient.strip_prefix(author).is_some_and(|tail| tail.starts_with('/'))
+    }
+
+    pub fn is_instruction_boundary(item: &ResponseItem) -> bool {
+        match item {
+            ResponseItem::AgentMessage { author, recipient, .. } => Self::is_owner_instruction(author, recipient),
+            _ => codex_context_fragments::is_user_turn_boundary(item),
+        }
+    }
+
     /// Keep the first reminder per user turn and after a changed checkpoint.
     /// Inspect retained history so compaction or rollback can re-arm delivery.
     pub fn is_repeated_reminder(&self, items: &[ResponseItem]) -> bool {
         self.text == RETAINED_REMINDER
             && items.iter().rev()
-                .take_while(|item| !codex_context_fragments::is_user_turn_boundary(item))
+                .take_while(|item| !Self::is_instruction_boundary(item))
                 .find_map(Self::checkpoint_text)
                 .is_some_and(|text| text == self.render())
     }

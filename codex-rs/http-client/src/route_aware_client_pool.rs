@@ -403,33 +403,6 @@ impl RouteAwareClientPool {
         Self::with_builder(http_client_factory, route_class, HttpClientBuilder::new())
     }
 
-    /// Creates a pool that returns redirect responses without following them.
-    ///
-    pub fn new_without_redirects(
-        http_client_factory: HttpClientFactory,
-        route_class: ClientRouteClass,
-    ) -> Self {
-        Self::with_builder(
-            http_client_factory,
-            route_class,
-            HttpClientBuilder::new().without_redirects(),
-        )
-    }
-
-    /// Creates a no-redirect pool without request URL or response-header diagnostics.
-    pub fn new_without_redirects_or_request_logging(
-        http_client_factory: HttpClientFactory,
-        route_class: ClientRouteClass,
-    ) -> Self {
-        Self::with_builder(
-            http_client_factory,
-            route_class,
-            HttpClientBuilder::new()
-                .without_redirects()
-                .without_request_logging(),
-        )
-    }
-
     /// Creates a pool whose clients limit only connection establishment.
     ///
     /// The timeout applies to every client built for a resolved route, including redirect hops.
@@ -455,7 +428,6 @@ impl RouteAwareClientPool {
         client_builder: HttpClientBuilder,
     ) -> Self {
         let clients = RouteClientCache::new(
-            http_client_factory.clone(),
             route_class,
             client_builder.clone().without_redirects(),
         );
@@ -465,60 +437,6 @@ impl RouteAwareClientPool {
             client_builder,
             clients,
         }
-    }
-
-    /// Creates a pool with the shared defaults but without URL or response-header diagnostics.
-    pub fn new_without_request_logging(
-        http_client_factory: HttpClientFactory,
-        route_class: ClientRouteClass,
-    ) -> Self {
-        Self::with_builder(
-            http_client_factory,
-            route_class,
-            HttpClientBuilder::new().without_request_logging(),
-        )
-    }
-
-    /// Creates a pool that retains the Cloudflare cookies required by ChatGPT endpoints.
-    pub fn with_chatgpt_cloudflare_cookies(
-        http_client_factory: HttpClientFactory,
-        route_class: ClientRouteClass,
-    ) -> Self {
-        Self::with_builder(
-            http_client_factory,
-            route_class,
-            HttpClientBuilder::new().with_chatgpt_cloudflare_cookie_store(),
-        )
-    }
-
-    /// Creates a no-redirect pool that retains the Cloudflare cookies required by ChatGPT
-    /// endpoints.
-    pub fn with_chatgpt_cloudflare_cookies_without_redirects(
-        http_client_factory: HttpClientFactory,
-        route_class: ClientRouteClass,
-    ) -> Self {
-        Self::with_builder(
-            http_client_factory,
-            route_class,
-            HttpClientBuilder::new()
-                .with_chatgpt_cloudflare_cookie_store()
-                .without_redirects(),
-        )
-    }
-
-    /// Creates a no-redirect ChatGPT Cloudflare-cookie pool without request diagnostics.
-    pub fn with_chatgpt_cloudflare_cookies_without_redirects_or_request_logging(
-        http_client_factory: HttpClientFactory,
-        route_class: ClientRouteClass,
-    ) -> Self {
-        Self::with_builder(
-            http_client_factory,
-            route_class,
-            HttpClientBuilder::new()
-                .with_chatgpt_cloudflare_cookie_store()
-                .without_redirects()
-                .without_request_logging(),
-        )
     }
 
     /// Creates a ChatGPT Cloudflare-cookie pool without URL or response-header diagnostics.

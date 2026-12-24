@@ -73,6 +73,9 @@ impl PluginsManager {
         input: &ToolSuggestPluginDiscoveryInput,
         auth: Option<&CodexAuth>,
     ) -> anyhow::Result<Vec<ToolSuggestDiscoverablePlugin>> {
+        if !self.workspace_plugins_enabled().await {
+            return Ok(Vec::new());
+        }
         let use_remote_global_catalog = auth.is_some();
         let (outcome, curated_snapshot) = self
             .list_tool_suggest_marketplaces(

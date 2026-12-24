@@ -36,17 +36,14 @@ function cargoSourceItems(row, requested, output) {
   const seen = new Set();
   for (const [index, {line}] of requested.entries()) {
     const binding = source?.selector_bindings?.find(b => b.selector_index === index);
-    const span = binding?.resolved_selectors?.[0];
-    const item = span?.kind === "bytes" && source.results?.find(part =>
-      selectorComplete(part) && part.canonical_range?.start <= span.start &&
-      part.canonical_range.end >= span.end);
-    if (!binding?.parse_complete || binding.syntax_error || !item?.text ||
-        line < binding.start_line || line > binding.end_line) {
+    const delivered = deliveredEnclosure(source, binding, line);
+    if (!delivered?.item.text) {
       const failure = source?.selector_errors?.find(e => e.selector_index === index);
       const reason = failure?.message ?? (source?.selector_errors?.length ? null : row.reason?.message);
       output.push("unresolved line " + line + (reason ? ": " + reason : ""));
       continue;
     }
+    const {span, item} = delivered;
     const key = span.start + ":" + span.end;
     if (seen.has(key)) continue;
     seen.add(key);

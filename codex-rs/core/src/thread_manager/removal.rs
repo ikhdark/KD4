@@ -19,10 +19,6 @@ impl ThreadRemovalGuard {
         removing.extend(deleted_ids.iter().map(|id| (*id, ThreadRemovalPhase::Committed)));
     }
 
-    pub fn commit_thread(&mut self, id: ThreadId) {
-        self.commit(&[id]);
-    }
-
     async fn mark(&mut self, ids: &[ThreadId]) -> CodexResult<()> {
         // Publication uses the same lock order: thread map, then removal set.
         // Neither lock spans persistence or runtime shutdown.
@@ -101,16 +97,6 @@ impl ThreadManager {
             return Err(incomplete_edge_coverage());
         }
         Ok(())
-    }
-
-    /// Fence the actual session registries before selecting the final mixed subtree.
-    /// A late publication is either discovered before its parent is fenced, or rejected.
-    pub async fn begin_agent_subtree_removal(
-        &self,
-        root: ThreadId,
-    ) -> CodexResult<(ThreadRemovalGuard, Vec<ThreadId>)> {
-        self.await_agent_subtree_removal_coverage().await?;
-        self.begin_agent_subtree_removal_if_covered(root).await
     }
 
     /// Recheck the coverage proof under admission without waiting for backfill.

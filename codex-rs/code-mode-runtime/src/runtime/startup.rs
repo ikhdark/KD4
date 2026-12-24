@@ -212,7 +212,7 @@ pub(crate) async fn spawn_runtime_with_catalog(
     default_tool_timeout_ms: u64,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
     output_admission: Arc<OutputAdmission>,
-    task_failure_handler: Option<TaskFailureHandler>,
+    task_failure_handler: TaskFailureHandler,
 ) -> Result<
     (
         std_mpsc::Sender<RuntimeCommand>,
@@ -292,15 +292,13 @@ async fn receive_runtime_startup<T>(
 fn report_runtime_panic(
     payload: Box<dyn std::any::Any + Send>,
     event_tx: mpsc::UnboundedSender<RuntimeEvent>,
-    task_failure_handler: Option<TaskFailureHandler>,
+    task_failure_handler: TaskFailureHandler,
 ) {
     let message = payload
         .downcast_ref::<String>()
         .map(String::as_str)
         .or_else(|| payload.downcast_ref::<&str>().copied())
         .unwrap_or("non-string panic payload");
-    if let Some(task_failure_handler) = task_failure_handler {
-        task_failure_handler(format!("code-mode V8 runtime thread panicked: {message}"));
-    }
+    task_failure_handler(format!("code-mode V8 runtime thread panicked: {message}"));
     let _ = event_tx.send(RuntimeEvent::ThreadPanicked);
 }

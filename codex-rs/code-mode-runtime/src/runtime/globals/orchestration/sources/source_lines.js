@@ -1,5 +1,19 @@
+const nextLf = Function.prototype.call.bind(String.prototype.indexOf);
+const pushLineOffset = Function.prototype.call.bind(Array.prototype.push);
+
+// Keep LF boundaries in UTF-16 slice units. A final unterminated line adds
+// an endpoint but does not count against the caller's LF limit.
+function sourceLineOffsets(text, maxLf = Infinity) {
+  const offsets = [0];
+  for (let lf = nextLf(text, "\n", 0); lf !== -1; lf = nextLf(text, "\n", lf + 1)) {
+    if (offsets.length > maxLf) return null;
+    pushLineOffset(offsets, lf + 1);
+  }
+  if (offsets[offsets.length - 1] !== text.length) pushLineOffset(offsets, text.length);
+  return offsets;
+}
+
 function installSourceLines({fail, capability, isLineWindow, arrayPush, arrayMap}) {
-  const nextLf = Function.prototype.call.bind(String.prototype.indexOf);
   const sliceText = Function.prototype.call.bind(String.prototype.slice);
   // Index the exact delivered text without normalizing CRLF, Unicode, empty
   // lines or a final line without LF. A clipped or missing line is not a span.
@@ -9,25 +23,24 @@ function installSourceLines({fail, capability, isLineWindow, arrayPush, arrayMap
     const end = totalLines === undefined ? requestedEnd : Math.min(requestedEnd, totalLines);
     const text = row?.text;
     if (!isLineWindow(kind, start, end) || typeof text !== "string") return null;
-    const offsets = [0];
-    for (let lf = nextLf(text, "\n", 0); lf !== -1; lf = nextLf(text, "\n", lf + 1))
-      arrayPush(offsets, lf + 1);
-    if (offsets[offsets.length - 1] !== text.length) arrayPush(offsets, text.length);
+    const offsets = sourceLineOffsets(text);
     return offsets.length - 1 === end - start + 1 ? { start, end, text, offsets } : null;
   }
 
   Object.defineProperty(globalThis, "bindSourceLines", {
     value: function bindSourceLines(read, index = 0) {
       const row = read?.results?.[index];
+      const revision = liveFileRevision(read);
       if (read?.complete !== true || row?.complete !== true || row.status !== SelectorStatus.Ok ||
           typeof read.path !== "string" || !read.path ||
           typeof read.environment_id !== "string" || !read.environment_id ||
-          typeof read.source_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(read.source_sha256))
+          (!revision && (typeof read.source_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(read.source_sha256))))
         return null;
       const span = exactLineSpan(row);
       if (!span) return null;
       const { start, end, text, offsets } = span;
-      const source = { path: read.path, environment_id: read.environment_id, sha256: read.source_sha256 };
+      const source = { path: read.path, environment_id: read.environment_id,
+        ...(revision ? { file_revision: revision } : { sha256: read.source_sha256 }) };
       if (read.retained_artifact_complete === true && typeof read.artifact_id === "string" &&
           read.artifact_id && typeof read.canonical_sha256 === "string" &&
           /^[a-f0-9]{64}$/.test(read.canonical_sha256) &&

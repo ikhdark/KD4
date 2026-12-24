@@ -37,7 +37,7 @@ use crate::WalkOptions;
 use crate::WalkOutcome;
 use crate::regular_file;
 
-const MAX_READ_FILE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_READ_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 fn file_too_large_error(max_bytes: u64) -> io::Error {
     io::Error::new(

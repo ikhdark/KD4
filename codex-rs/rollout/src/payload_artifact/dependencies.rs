@@ -137,7 +137,6 @@ const DEPENDENCY_LINE_LOOKAHEAD: usize = INLINE_BYTES + 1;
 fn read_dependency_line<'a>(
     reader: &mut impl BufRead,
     line: &'a mut Vec<u8>,
-    strict_utf8: bool,
 ) -> io::Result<DependencyLine<'a>> {
     line.clear();
     if reader
@@ -149,11 +148,7 @@ fn read_dependency_line<'a>(
         return Ok(DependencyLine::End);
     }
     if line.len() == DEPENDENCY_LINE_LOOKAHEAD && line.last() != Some(&b'\n') {
-        if strict_utf8 {
-            validate_oversized_dependency_line(reader, line)?;
-        } else {
-            reader.skip_until(b'\n')?;
-        }
+        reader.skip_until(b'\n')?;
         return Ok(DependencyLine::Ignored);
     }
     let content = match line.strip_suffix(b"\n") {
@@ -162,77 +157,8 @@ fn read_dependency_line<'a>(
     };
     match std::str::from_utf8(content) {
         Ok(text) if may_be_reference(text) => Ok(DependencyLine::Candidate(text)),
-        Err(_) if strict_utf8 => Err(invalid_dependency_utf8()),
         _ => Ok(DependencyLine::Ignored),
     }
-}
-
-fn invalid_dependency_utf8() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")
-}
-
-fn validate_oversized_dependency_line(
-    reader: &mut impl BufRead,
-    chunk: &mut Vec<u8>,
-) -> io::Result<()> {
-    loop {
-        let terminated = chunk.last() == Some(&b'\n');
-        let complete = terminated || chunk.len() < DEPENDENCY_LINE_LOOKAHEAD;
-        let carry = match std::str::from_utf8(chunk) {
-            Ok(_) if complete => return Ok(()),
-            Ok(_) => 0,
-            Err(error) if !complete && error.error_len().is_none() => {
-                // Keep only a split UTF-8 code point across bounded reads.
-                let start = error.valid_up_to();
-                chunk.copy_within(start.., 0);
-                chunk.len() - start
-            }
-            Err(_) => {
-                // As with read_line, an I/O error later in this same line
-                // takes precedence over invalid UTF-8.
-                if !complete {
-                    reader.skip_until(b'\n')?;
-                }
-                return Err(invalid_dependency_utf8());
-            }
-        };
-        chunk.truncate(carry);
-        reader
-            .by_ref()
-            .take((DEPENDENCY_LINE_LOOKAHEAD - carry) as u64)
-            .read_until(b'\n', chunk)?;
-    }
-}
-
-/// Cold-cache reference discovery only; verification remains in the canonical
-/// hydrator. Warm pages stat these dependencies without replaying history.
-pub async fn payload_dependency_versions(path: &Path) -> io::Result<Vec<PayloadDependencyVersion>> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let (physical, file) = crate::compression::open_rollout_file_with_retry(&path)?;
-        let input = crate::compression::scan_input(&physical, file)?;
-        let mut reader = std::io::BufReader::new(input);
-        let mut paths = BTreeMap::new();
-        let mut line = Vec::new();
-        loop {
-            let text = match read_dependency_line(&mut reader, &mut line, true)? {
-                DependencyLine::End => break,
-                DependencyLine::Ignored => continue,
-                DependencyLine::Candidate(text) => text,
-            };
-            let record: serde_json::Value =
-                serde_json::from_str(text).map_err(io::Error::other)?;
-            if record["type"] != KIND {
-                continue;
-            }
-            for version in versions(&root(&path), &record["payload"])? {
-                version.record(&mut paths);
-            }
-        }
-        Ok(paths.into_values().collect())
-    })
-    .await
-    .map_err(io::Error::other)?
 }
 
 pub async fn payload_dependencies_unchanged(versions: &[PayloadDependencyVersion]) -> bool {
@@ -248,41 +174,24 @@ pub async fn payload_dependencies_unchanged(versions: &[PayloadDependencyVersion
 }
 
 /// Stamps every payload a rollout names, so a known payload gap can be reused.
-/// Unlike [`payload_dependency_versions`], records that cannot name a payload
-/// are skipped instead of failing the scan: no artifact change repairs them.
-pub async fn named_payload_versions(path: &Path) -> io::Result<Vec<PayloadDependencyVersion>> {
-    scan_named_payload_versions(path, None).await
-}
-
+/// Skip records that cannot name a payload: no artifact change repairs them.
 pub(crate) async fn named_payload_versions_for_backfill(
     path: &Path,
     stop: crate::metadata::BackfillReadStop,
 ) -> io::Result<Vec<PayloadDependencyVersion>> {
-    scan_named_payload_versions(path, Some(stop)).await
-}
-
-async fn scan_named_payload_versions(
-    path: &Path,
-    stop: Option<crate::metadata::BackfillReadStop>,
-) -> io::Result<Vec<PayloadDependencyVersion>> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         use crate::metadata::BackfillReader;
-        let stop = stop.as_ref();
-        if let Some(stop) = stop {
-            stop.check()?;
-        }
+        stop.check()?;
         let (physical, file) = crate::compression::open_rollout_file_with_retry(&path)?;
-        let file = BackfillReader(file, stop);
+        let file = BackfillReader(file, Some(&stop));
         let input = crate::compression::scan_input(&physical, file)?;
-        let mut reader = std::io::BufReader::new(BackfillReader(input, stop));
+        let mut reader = std::io::BufReader::new(BackfillReader(input, Some(&stop)));
         let mut paths = BTreeMap::new();
         let mut line = Vec::new();
         loop {
-            if let Some(stop) = stop {
-                stop.check()?;
-            }
-            let text = match read_dependency_line(&mut reader, &mut line, false)? {
+            stop.check()?;
+            let text = match read_dependency_line(&mut reader, &mut line)? {
                 DependencyLine::End => break,
                 DependencyLine::Ignored => continue,
                 DependencyLine::Candidate(text) => text,

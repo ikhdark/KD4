@@ -1,6 +1,47 @@
 //! Lossless display index for failed batches of retained native reads.
 //! The canonical directory and per-call authority never change.
+use codex_protocol::models::FunctionCallOutputContentItem;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const DIRECTORY_VERSION: u8 = 1;
+
+/// Resolve the host directory after status, diagnostic and helper insertion.
+/// Neither the compact display nor a script-emitted lookalike owns its offsets.
+pub(super) struct DirectoryIdentity {
+    bytes: usize,
+    digest: [u8; 32],
+}
+
+impl DirectoryIdentity {
+    pub(super) fn new(text: &str) -> Self {
+        Self { bytes: text.len(), digest: Sha256::digest(text).into() }
+    }
+
+    pub(super) fn locator(&self, items: &[FunctionCallOutputContentItem]) -> Option<Value> {
+        use FunctionCallOutputContentItem::InputText;
+        let index = items.iter().rposition(|item| matches!(item,
+            InputText { text } if text.len() == self.bytes
+                && <[u8; 32]>::from(Sha256::digest(text)) == self.digest
+        ))?;
+        // FunctionToolOutput::canonical_result joins all-text items with LF;
+        // mixed output is an indexed JSON array instead.
+        let selector = if items.iter().all(|item| matches!(item, InputText { .. })) {
+            let start = items[..index].iter().try_fold(0usize, |offset, item| {
+                let InputText { text } = item else { return None };
+                offset.checked_add(text.len())?.checked_add(1)
+            })?;
+            json!({"kind":"bytes", "start":start, "end":start.checked_add(self.bytes)?})
+        } else {
+            json!({"kind":"json_pointer", "pointer":format!("/{index}/text")})
+        };
+        Some(json!({
+            "version": DIRECTORY_VERSION,
+            "selector": selector,
+            "decoder": "await recovery_directory(notice) returns historical rows, not fresh execution",
+        }))
+    }
+}
 
 /// Only abbreviate the exact whole-packet recipe. In particular, an original
 /// file selector, a cross-thread locator or a partial page must stay verbatim.
@@ -46,6 +87,8 @@ pub(super) fn compact(directory: &mut Value) -> bool {
         return false;
     }
     let header = json!({
+        "version": DIRECTORY_VERSION,
+        "decoder": "await recovery_directory(directory)",
         "call_id_prefix":prefix,
         "columns":["call_id_suffix","tool_name","artifact_id","canonical_bytes","canonical_sha256","summary_or_null"],
         "failed":false,

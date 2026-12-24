@@ -477,7 +477,7 @@ async fn collect_compaction_output(
                     }
                 }
             }
-            ResponseEvent::ServerModel(model) if model != requested_model => {
+            ResponseEvent::ServerModel(model) if !model.eq_ignore_ascii_case(requested_model) => {
                 model_mismatch = Some(model);
             }
             ResponseEvent::Completed { response_id, token_usage, .. } => {

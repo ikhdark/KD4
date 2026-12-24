@@ -47,6 +47,7 @@ pub use parser::UpdateLineKind;
 pub use parser::parse_patch;
 use preflight::MAX_CONFLICT_BYTES;
 use preflight::PreflightConflicts;
+pub use preflight::endpoints::mutation_continuity_identity;
 pub use preflight::verify_apply_patch_args;
 use serde::Serialize;
 pub use source_hash::SourceHashRef;
@@ -55,10 +56,8 @@ use sha2::Sha256;
 use similar::TextDiff;
 use std::sync::Arc;
 
-pub use provenance::change_ownership_hints;
 pub use provenance::compact_change_ownership_hints;
 pub use provenance::invalidate_change_ownership_hints;
-pub use provenance::record_change_provenance;
 pub use manifest::PatchByteIdentity;
 pub use manifest::PatchFileOutcome;
 pub use manifest::PatchManifestEntry;
@@ -96,6 +95,7 @@ pub enum ApplyPatchFileChange {
 #[derive(Debug, PartialEq)]
 pub struct ApplyPatchAction {
     changes: HashMap<PathUri, ApplyPatchFileChange>,
+    endpoints: preflight::endpoints::MutationEndpoints,
     destination_preimages: HashMap<PathUri, Option<String>>,
     prepared: Vec<Option<AppliedPatch>>,
     prepared_hunks: Vec<Hunk>,
@@ -117,7 +117,50 @@ fn prepared_request_sha256(patch: &str, cwd: &PathUri) -> [u8; 32] {
     hash.finalize().into()
 }
 
+/// A policy can veto any concrete publication, including a rebased update.
+pub type PublicationPolicy = fn(&PathUri, Option<&str>, &PathUri, &str) -> Option<&'static str>;
+
 impl ApplyPatchAction {
+    /// All mutation spellings, including aliases collapsed in the presentation diff.
+    pub fn mutation_endpoints(&self) -> impl Iterator<Item = (&PathUri, &PathUri)> {
+        self.endpoints.resolved.iter().filter(|(_, target)| target.mutated)
+            .map(|(path, target)| (path, &target.continuity))
+    }
+
+    pub fn check_publications(&self, policy: PublicationPolicy) -> Result<(), &'static str> {
+        self.check_candidates(&self.prepared, policy, false)
+    }
+
+    fn check_candidates(
+        &self, prepared: &[Option<AppliedPatch>], policy: PublicationPolicy, rebased_only: bool,
+    ) -> Result<(), &'static str> {
+        for (index, hunk) in self.prepared_hunks.iter().enumerate() {
+            if rebased_only && self.prepared[index] == prepared[index] { continue; }
+            let (before, after) = match hunk {
+                Hunk::DeleteFile { .. } => continue,
+                Hunk::AddFile { contents, .. } => (None, contents.as_str()),
+                Hunk::UpdateFile { .. } => {
+                    let edit = prepared[index].as_ref().ok_or("missing prepared publication")?;
+                    (Some(edit.original_contents.as_ref()), edit.new_contents.as_ref())
+                }
+            };
+            let source = hunk.resolve_path(&self.cwd).map_err(|_| "invalid publication source")?;
+            let destination = hunk.resolve_move_path(&self.cwd).map_err(|_| "invalid publication destination")?;
+            let destination = destination.as_ref().unwrap_or(&source);
+            let actual_source = &self.endpoints.resolved[&source].continuity;
+            let actual_destination = &self.endpoints.resolved[destination].continuity;
+            if let Some(reason) = policy(&source, before, destination, after) {
+                return Err(reason);
+            }
+            if (&source != actual_source || destination != actual_destination)
+                && let Some(reason) = policy(actual_source, before, actual_destination, after)
+            {
+                return Err(reason);
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.changes.is_empty()
     }
@@ -125,6 +168,10 @@ impl ApplyPatchAction {
     /// Returns the changes that would be made by applying the patch.
     pub fn changes(&self) -> &HashMap<PathUri, ApplyPatchFileChange> {
         &self.changes
+    }
+
+    pub fn revision_guards(&self) -> &[FileRevisionGuard] {
+        &self.prepared_guards
     }
 
     /// Whether this action is one verified, create-only write of these bytes.
@@ -217,24 +264,27 @@ impl AppliedPatchDelta {
 
     pub fn manifest(&self) -> Vec<PatchManifestEntry> { self.manifest.snapshot() }
 
+    /// The captured continuity URI, never a guessed spelling or a fresh lookup.
+    pub fn endpoint_uri(&self, path: &std::path::Path) -> Option<PathUri> {
+        self.endpoint_identities.get(path).and_then(|identity| PathUri::parse(identity).ok())
+    }
+
     fn endpoint_path(&self, path: &std::path::Path) -> PathBuf {
-        self.endpoint_identities.get(path)
-            .and_then(|identity| PathUri::parse(identity).ok())
-            .map_or_else(|| path.to_path_buf(), |uri| uri.to_path_buf())
+        self.endpoint_uri(path).map_or_else(|| path.to_path_buf(), |uri| uri.to_path_buf())
     }
 
     /// Continuity paths only. Original spellings and executor URIs remain in
     /// `changes()` for display, recovery and mutation authority.
     pub fn endpoint_change(&self, change: &AppliedPatchChange) -> AppliedPatchChange {
         let mut result = change.clone();
-        result.path_uri = self.endpoint_identities.get(&change.path)
-            .and_then(|identity| PathUri::parse(identity).ok()).unwrap_or_else(|| change.path_uri.clone());
-        result.path = self.endpoint_path(&change.path);
+        if let Some(uri) = self.endpoint_uri(&change.path) {
+            result.path = uri.to_path_buf();
+            result.path_uri = uri;
+        }
         if let AppliedPatchFileChange::Update { move_path: Some(path), .. } = &mut result.change {
             *path = self.endpoint_path(path);
             result.move_path_uri = change.move_path_uri.as_ref().map(|uri| {
-                self.endpoint_identities.get(&uri.to_path_buf()).and_then(|identity| PathUri::parse(identity).ok())
-                    .unwrap_or_else(|| uri.clone())
+                self.endpoint_uri(&uri.to_path_buf()).unwrap_or_else(|| uri.clone())
             });
         }
         result
@@ -256,13 +306,29 @@ impl AppliedPatchDelta {
         self.exact
     }
 
+    /// Restoration can leave a displaced file even when every requested path
+    /// returned to its preimage. Such a receipt is not safe to replay.
+    pub fn has_cleanup(&self) -> bool {
+        self.manifest.cleanup().next().is_some()
+    }
+
+    pub fn has_no_effects(&self) -> bool {
+        self.is_empty() && self.is_exact() && !self.has_cleanup()
+    }
+
     /// Recovery guidance for a failed or cancelled operation, including any
     /// earlier attempts whose changes have been appended to this delta.
     pub fn failure_summary(&self) -> String {
-        if self.is_empty() && self.is_exact() {
+        if self.has_no_effects() {
             return String::new();
         }
-        let mut summary = String::from("Patch failed after applying these changes:\n");
+        let mut summary = String::new();
+        if !self.is_empty() {
+            summary.push_str("Patch failed after applying these changes:\n");
+        }
+        for cleanup in self.manifest.cleanup() {
+            let _ = writeln!(summary, "Cleanup required at {}: {}", cleanup.retained_path, cleanup.message);
+        }
         for applied in self.changes() {
             let path = applied.path.display();
             match &applied.change {
@@ -284,9 +350,11 @@ impl AppliedPatchDelta {
         if !self.is_exact() {
             summary.push_str("Additional filesystem changes may not be listed.\n");
         }
-        summary.push_str(
-            "Inspect the current files before retrying the remaining changes; do not retry the whole patch.\n",
-        );
+        if self.has_cleanup() {
+            summary.push_str("Resolve the retained cleanup before any further writes; do not replay the patch.\n");
+        } else {
+            summary.push_str("Inspect the current files before retrying the remaining changes; do not retry the whole patch.\n");
+        }
         summary
     }
 
@@ -330,11 +398,66 @@ pub struct AppliedPatchChange {
 pub struct AppliedPatchWriteReceipt {
     pub sha256: String,
     pub bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication: Option<(String, String)>,
+}
+
+/// Per-location effects, not a replacement for the operation (e.g. a rename).
+/// Absent text means no file. Delta exactness still governs unknown effects.
+#[derive(Clone, Copy)]
+pub struct AppliedPatchEndpoint<'a> {
+    pub path: &'a std::path::Path,
+    /// Do not infer an executor URI from a display path on an inexact move.
+    pub uri: Option<&'a PathUri>,
+    pub before: Option<&'a str>,
+    pub after: Option<&'a str>,
+}
+
+pub struct AppliedPatchEndpoints<'a> {
+    pub source: AppliedPatchEndpoint<'a>,
+    pub destination: Option<AppliedPatchEndpoint<'a>>,
+}
+
+impl<'a> AppliedPatchEndpoints<'a> {
+    /// Source first for lineage. Reverse within a move for publication order.
+    pub fn source_first(self) -> impl DoubleEndedIterator<Item = AppliedPatchEndpoint<'a>> {
+        std::iter::once(self.source).chain(self.destination)
+    }
 }
 
 impl AppliedPatchChange {
     pub fn path_uri(&self) -> &PathUri { &self.path_uri }
     pub fn move_path_uri(&self) -> Option<&PathUri> { self.move_path_uri.as_ref() }
+
+    pub fn endpoints(&self) -> AppliedPatchEndpoints<'_> {
+        let (before, after, destination) = match &self.change {
+            AppliedPatchFileChange::Add { content, overwritten_content } => {
+                (overwritten_content.as_deref(), Some(content.as_str()), None)
+            }
+            AppliedPatchFileChange::Delete { content } => (Some(content.as_str()), None, None),
+            AppliedPatchFileChange::Update {
+                move_path, old_content, new_content, overwritten_move_content,
+            } => {
+                let destination = move_path.as_deref().map(|path| AppliedPatchEndpoint {
+                    path,
+                    uri: self.move_path_uri(),
+                    before: overwritten_move_content.as_deref(),
+                    after: Some(new_content),
+                });
+                let after = destination.is_none().then_some(new_content.as_str());
+                (Some(old_content.as_str()), after, destination)
+            }
+        };
+        AppliedPatchEndpoints {
+            source: AppliedPatchEndpoint {
+                path: &self.path,
+                uri: Some(self.path_uri()),
+                before,
+                after,
+            },
+            destination,
+        }
+    }
 
     /// Bind retry exclusion to operation semantics and bytes, not path alone.
     pub fn matches_hunk(&self, hunk: &Hunk, cwd: &PathUri) -> bool {
@@ -378,6 +501,18 @@ pub async fn apply_verified_patch_with_cancellation(
     sandbox: Option<&FileSystemSandboxContext>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<AppliedPatchDelta, ApplyPatchFailure> {
+    apply_checked_patch_with_cancellation(action, stdout, stderr, fs, sandbox, is_cancelled, None).await
+}
+
+pub async fn apply_checked_patch_with_cancellation(
+    action: &ApplyPatchAction,
+    stdout: &mut impl std::io::Write,
+    stderr: &mut impl std::io::Write,
+    fs: &dyn ExecutorFileSystem,
+    sandbox: Option<&FileSystemSandboxContext>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    policy: Option<PublicationPolicy>,
+) -> Result<AppliedPatchDelta, ApplyPatchFailure> {
     check_patch_cancelled(is_cancelled).map_err(ApplyPatchFailure::without_delta)?;
     if action.prepared_request_sha256 != prepared_request_sha256(&action.patch, &action.cwd) {
         return Err(ApplyPatchFailure::without_delta(ApplyPatchError::ComputeReplacements(
@@ -386,7 +521,7 @@ pub async fn apply_verified_patch_with_cancellation(
     }
     apply_hunks_with_verified_action(
         &action.prepared_hunks, &action.prepared_guards, &action.cwd,
-        stdout, stderr, fs, sandbox, is_cancelled, action,
+        stdout, stderr, fs, sandbox, is_cancelled, action, policy,
     ).await
 }
 
@@ -472,19 +607,4 @@ fn print_update(
         Some(dest) => writeln!(out, "M {} -> {}", path.display(), dest.display()),
         None => writeln!(out, "M {}", path.display()),
     }
-}
-
-/// Print the requested changes in git-style format.
-pub fn print_summary(hunks: &[Hunk], out: &mut impl std::io::Write) -> std::io::Result<()> {
-    print_summary_header(out)?;
-    for hunk in hunks {
-        match hunk {
-            Hunk::AddFile { path, .. } => writeln!(out, "A {}", path.display())?,
-            Hunk::DeleteFile { path } => writeln!(out, "D {}", path.display())?,
-            Hunk::UpdateFile { path, move_path, .. } => {
-                print_update(out, path, move_path.as_deref())?;
-            }
-        }
-    }
-    Ok(())
 }

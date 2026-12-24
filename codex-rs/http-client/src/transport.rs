@@ -21,10 +21,8 @@ const TRACE_TARGET: &str = module_path!();
 use timing::record_response_header_time;
 pub use timing::{
     TransportIntervalObservation, TransportIntervalObserver, TransportIntervalOutcome, TransportObserverHealth,
-    TransportTiming, TransportTimingHandoff, capture_transport_timing,
-    capture_transport_timing_observed, capture_transport_timing_with_health,
-    current_transport_interval_observer, current_transport_timing, observe_transport_interval,
-    record_first_response_body_byte, transport_observer_health_diagnostics, with_transport_timing,
+    TransportTiming, capture_transport_timing_with_health, current_transport_interval_observer,
+    transport_observer_health_diagnostics,
 };
 pub(crate) use timing::{
     TransportPreparationPhase, record_headers_received, record_send_started, record_timing,

@@ -25,16 +25,6 @@ use ts_rs::TS;
 #[ts(tag = "type")]
 #[ts(export_to = "v2/")]
 pub enum ConfigLayerSource {
-    // Keep this historical doc string stable because it is emitted into the
-    // versioned schema for the compatibility-only variant.
-    /// Managed preferences layer delivered by MDM (macOS only).
-    #[serde(rename_all = "camelCase")]
-    #[ts(rename_all = "camelCase")]
-    Mdm {
-        domain: String,
-        key: String,
-    },
-
     /// Managed config layer from a file (usually `managed_config.toml`).
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
@@ -92,8 +82,6 @@ pub enum ConfigLayerSource {
     LegacyManagedConfigTomlFromFile {
         file: AbsolutePathBuf,
     },
-
-    LegacyManagedConfigTomlFromMdm,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -563,7 +551,7 @@ pub enum ResidencyRequirement {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ConfigRequirementsReadResponse {
-    /// Null if no requirements are configured (e.g. no requirements.toml/MDM entries).
+    /// Null if no requirements are configured (e.g. no requirements.toml entries).
     #[experimental(nested)]
     pub requirements: Option<ConfigRequirements>,
 }

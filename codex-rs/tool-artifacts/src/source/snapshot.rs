@@ -1,4 +1,5 @@
 //! Canonical source snapshot assembly and recovery recipes.
+use codex_protocol::artifact::script_pages::serialized_len;
 use crate::exact_reuse::ExactResultCache;
 use crate::{
     ReadToolOutputResult, ReadToolOutputError, ToolOutputSelector, ToolOutputSelectorResult,
@@ -87,7 +88,7 @@ pub fn file_recovery_recipe(
         },
     });
 
-    let mut bytes = recipe.to_string().len();
+    let mut bytes = serialized_len(&recipe).ok()?;
     let mut seen = HashSet::new();
     let mut selectors = Vec::new();
     let mut omitted = 0;
@@ -215,10 +216,14 @@ fn visit_recovery_selectors(output: &Value, mut visit: impl FnMut(&Value)) {
 /// Shared search references need not be counted: their original text is already
 /// present in an earlier result of this same response.
 pub fn file_selection_complete(result: &ReadToolOutputResult) -> bool {
-    let ranges = result.delivered_ranges();
+    covers_file(result.delivered_ranges(), result.canonical_bytes)
+}
+
+/// Input is ordered by start; overlaps, gaps and empty selections are significant.
+pub(super) fn covers_file(ranges: Vec<(u64, u64)>, size: u64) -> bool {
     // An explicit empty byte selection can cover an empty file; no matches or
     // an invalid selector cannot claim coverage merely because its size is zero.
-    if ranges.is_empty() {
+    if !ranges.first().is_some_and(|&(start, _)| start == 0) {
         return false;
     }
     let mut covered = 0;
@@ -228,5 +233,5 @@ pub fn file_selection_complete(result: &ReadToolOutputResult) -> bool {
         }
         covered = covered.max(end);
     }
-    covered == result.canonical_bytes
+    covered == size
 }

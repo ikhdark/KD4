@@ -38,7 +38,7 @@ const FIRST_TURN_ROUTER_WAIT: Duration = Duration::from_secs(3);
 const STARTUP_ROUTER_MCP_GRACE: Duration = Duration::from_millis(50);
 
 pub(crate) struct SessionStartupPrewarmHandle {
-    task: AbortOnDropHandle<CodexResult<Option<ModelClientSession>>>,
+    task: AbortOnDropHandle<CodexResult<PrewarmStatus>>,
     started_at: Instant,
 }
 
@@ -119,8 +119,7 @@ impl StartupPreparedRouterCache {
 
 pub(crate) enum SessionStartupPrewarmResolution {
     Cancelled,
-    Ready(Box<ModelClientSession>),
-    Unavailable {
+    Settled {
         status: PrewarmStatus,
         prewarm_duration: Option<Duration>,
     },
@@ -133,7 +132,7 @@ async fn abort_and_drain_startup<T>(task: AbortOnDropHandle<T>) {
 
 impl SessionStartupPrewarmHandle {
     pub(crate) fn new(
-        task: JoinHandle<CodexResult<Option<ModelClientSession>>>,
+        task: JoinHandle<CodexResult<PrewarmStatus>>,
         started_at: Instant,
     ) -> Self {
         Self {
@@ -170,8 +169,8 @@ impl SessionStartupPrewarmHandle {
             startup_timing.cutoff_router_prewarm(PrewarmStatus::NotReady);
             task.abort();
             drop(task);
-            info!("startup websocket prewarm was not ready at first-turn handoff");
-            SessionStartupPrewarmResolution::Unavailable {
+            info!("startup router prewarm was not ready at first-turn handoff");
+            SessionStartupPrewarmResolution::Settled {
                 status: PrewarmStatus::NotReady,
                 prewarm_duration: Some(started_at.elapsed()),
             }
@@ -180,8 +179,7 @@ impl SessionStartupPrewarmHandle {
             SessionStartupPrewarmResolution::Cancelled => {
                 (PrewarmStatus::Cancelled, Some(started_at.elapsed()))
             }
-            SessionStartupPrewarmResolution::Ready(_) => (PrewarmStatus::Ready, None),
-            SessionStartupPrewarmResolution::Unavailable { status, prewarm_duration } => {
+            SessionStartupPrewarmResolution::Settled { status, prewarm_duration } => {
                 (*status, *prewarm_duration)
             }
         };
@@ -191,14 +189,10 @@ impl SessionStartupPrewarmHandle {
             resolve_started_at.elapsed(),
             Some(status.as_str()),
         );
-        let age_status = match status {
-            PrewarmStatus::Ready => "consumed",
-            other => other.as_str(),
-        };
         session_telemetry.record_duration(
             STARTUP_PREWARM_AGE_AT_FIRST_TURN_METRIC,
             age_at_first_turn,
-            &[("status", age_status)],
+            &[("status", status.as_str())],
         );
         if let Some(duration) = duration_metric {
             session_telemetry.record_duration(
@@ -212,29 +206,26 @@ impl SessionStartupPrewarmHandle {
 
     fn resolution_from_join_result(
         result: std::result::Result<
-            CodexResult<Option<ModelClientSession>>,
+            CodexResult<PrewarmStatus>,
             tokio::task::JoinError,
         >,
         started_at: Instant,
     ) -> SessionStartupPrewarmResolution {
         match result {
-            Ok(Ok(Some(prewarmed_session))) => {
-                SessionStartupPrewarmResolution::Ready(Box::new(prewarmed_session))
-            }
-            Ok(Ok(None)) => SessionStartupPrewarmResolution::Unavailable {
-                status: PrewarmStatus::TransportNotPrepared,
+            Ok(Ok(status)) => SessionStartupPrewarmResolution::Settled {
+                status,
                 prewarm_duration: None,
             },
             Ok(Err(err)) => {
-                warn!("startup websocket prewarm setup failed: {err:#}");
-                SessionStartupPrewarmResolution::Unavailable {
+                warn!("startup router prewarm setup failed: {err:#}");
+                SessionStartupPrewarmResolution::Settled {
                     status: PrewarmStatus::Failed,
                     prewarm_duration: None,
                 }
             }
             Err(err) => {
-                warn!("startup websocket prewarm setup join failed: {err}");
-                SessionStartupPrewarmResolution::Unavailable {
+                warn!("startup router prewarm setup join failed: {err:#}");
+                SessionStartupPrewarmResolution::Settled {
                     status: PrewarmStatus::JoinFailed,
                     prewarm_duration: Some(started_at.elapsed()),
                 }
@@ -378,7 +369,7 @@ impl Session {
             );
             // The speculative router and the optional model transport have
             // independent owners. Do not claim a prewarmed model session here.
-            result.map(|_| None)
+            result
         });
         self.set_session_startup_prewarm(SessionStartupPrewarmHandle::new(
             startup_prewarm,

@@ -2,7 +2,6 @@ use crate::request_processors::outcome::{PhaseOutcome, finish_phase};
 use super::ParsedThreadId;
 use super::ThreadRequestProcessor;
 use super::pages::build_thread_resume_initial_turns_page;
-use super::pages::build_thread_resume_initial_turns_page_from_history;
 use super::pages::normalize_thread_turns_status;
 use super::pages::omit_initial_turn_timing;
 use super::persisted_settings::persisted_permission_profile_for_config;
@@ -11,7 +10,6 @@ use super::persisted_settings::persisted_settings_override_mask;
 use super::persisted_settings::seed_persisted_approval_policy;
 use super::request_phase_observation;
 use super::resume_live::RunningThreadResumeResult;
-use super::resume_source::ResumeResponseHistory;
 use super::resume_source::prepare_resume_response_history;
 use super::resume_source::resume_parent_dependency;
 use super::should_finalize_failed_thread_setup;
@@ -299,14 +297,7 @@ impl ThreadRequestProcessor {
         let config = config?;
 
         let response_history_build = request_phase_observation(diagnostic_operation, "thread_resume_history_projection");
-        let resumed_thread_id = match &thread_history {
-            InitialHistory::Resumed(resumed) => Some(resumed.conversation_id),
-            _ => None,
-        };
-        let prepared = if include_turns
-            || initial_turns_page.is_some()
-            || matches!(&thread_history, InitialHistory::Forked(_))
-        {
+        let project_history = |thread_history| {
             let page = initial_turns_page.clone();
             tokio::task::spawn_blocking(move || {
                 let prepared = prepare_resume_response_history(thread_history, include_turns, page.as_ref())?;
@@ -317,8 +308,14 @@ impl ThreadRequestProcessor {
                 } else {
                     None
                 };
-                Ok((prepared, paged_usage))
+                Ok::<_, JSONRPCErrorError>((prepared, paged_usage))
             })
+        };
+        let prepared = if include_turns
+            || initial_turns_page.is_some()
+            || matches!(&thread_history, InitialHistory::Forked(_))
+        {
+            project_history(thread_history)
             .await
             .map_err(|error| internal_error(format!("thread resume history projection failed: {error}")))
             .and_then(std::convert::identity)
@@ -326,7 +323,7 @@ impl ThreadRequestProcessor {
             prepare_resume_response_history(thread_history, include_turns, None)
                 .map(|prepared| (prepared, None))
         };
-        let ((thread_history, mut response_history, mut prepared_initial_turns_page), paged_usage) =
+        let ((thread_history, mut response_history, mut prepared_initial_turns_page), mut paged_usage) =
             match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -334,21 +331,6 @@ impl ThreadRequestProcessor {
                     return Ok(());
                 }
             };
-        if prepared_initial_turns_page.is_none()
-            && !include_turns
-            && let (Some(thread_id), Some(params)) =
-                (resumed_thread_id, initial_turns_page.as_ref())
-        {
-            prepared_initial_turns_page =
-                match self.initial_turns_page_for_thread(thread_id, params).await {
-                    Ok(page) => Some(page),
-                    Err(error) => {
-                        self.outgoing.send_error(request_id, error).await;
-                        return Ok(());
-                    }
-                };
-        }
-
         finish_phase(response_history_build, PhaseOutcome::Prepared);
         let advisory_fence = request_phase_observation(diagnostic_operation, "thread_resume_state_reacquire");
         _thread_list_state_permit.reacquire_state().await;
@@ -502,16 +484,38 @@ impl ThreadRequestProcessor {
                 }
 
                 let response_projection = request_phase_observation(diagnostic_operation, "thread_resume_response_projection");
-                let response_thread = self
-                    .load_thread_from_resume_source_or_send_internal(
+                let response_thread = async {
+                    // The writer validated the prepared prefix before activation.
+                    // Recovery may then have appended turns, items or terminal
+                    // events. Refresh the page, its cursor and usage together.
+                    if resume_source_thread.is_some()
+                        && (include_turns || initial_turns_page.is_some())
+                        && let Some(history) = codex_thread.history_after_startup_recovery()
+                            .await.map_err(|error| format!("could not read recovered history: {error}"))?
+                    {
+                        let recovered = InitialHistory::Resumed(crate::request_processors::ResumedHistory {
+                            conversation_id: thread_id,
+                            history: Arc::new(history.items),
+                            rollout_path: rollout_path.clone(),
+                            diagnostic_origins: history.diagnostic_origins,
+                        });
+                        let ((_, response, page), usage) = project_history(recovered)
+                            .await
+                            .map_err(|error| format!("recovered history projection failed: {error}"))?
+                            .map_err(|error| error.message)?;
+                        response_history = response;
+                        prepared_initial_turns_page = page;
+                        paged_usage = usage;
+                    }
+                    self.load_thread_from_resume_source_or_send_internal(
                         thread_id,
                         codex_thread.as_ref(),
                         &mut response_history,
                         rollout_path.as_deref(),
                         resume_source_thread,
                         include_turns,
-                    )
-                    .await;
+                    ).await
+                }.await;
                 finish_phase(response_projection, PhaseOutcome::Loaded.for_result(&response_thread));
                 let (mut thread, token_usage_snapshot) = match response_thread {
                     Ok(thread) => thread,
@@ -545,24 +549,9 @@ impl ThreadRequestProcessor {
                     normalize_thread_turns_status(&mut page.data, None);
                     Some(page)
                 } else if let Some(params) = initial_turns_page.as_ref() {
-                    let page = if include_turns {
-                        build_thread_resume_initial_turns_page(&thread.turns, params)
-                    } else {
-                        match &response_history {
-                            ResumeResponseHistory::Resumed(history) => {
-                                build_thread_resume_initial_turns_page_from_history(
-                                    history.get_rollout_items(),
-                                    /*live_turn_id*/ None,
-                                    /*active_turn*/ None,
-                                    params,
-                                )
-                            }
-                            ResumeResponseHistory::Forked { .. } => unreachable!(
-                                "forked resume page is prepared before history is moved to core"
-                            ),
-                        }
-                    };
-                    match page {
+                    // Page-only resumes are prepared with the integrity-checked
+                    // snapshot. Full resumes can page their normalized turns.
+                    match build_thread_resume_initial_turns_page(&thread.turns, params) {
                         Ok(page) => Some(page),
                         Err(error) => {
                             self.rollback_failed_resumed_thread(

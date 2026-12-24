@@ -29,8 +29,6 @@ pub use metadata::augment_tool_definition;
 pub use metadata::canonical_code_mode_identifier;
 pub use metadata::is_code_mode_nested_tool;
 pub use metadata::normalize_code_mode_identifier;
-pub use metadata::render_code_mode_sample;
 pub use metadata::render_code_mode_tool_bundle;
 pub use pragma::CODE_MODE_PRAGMA_PREFIX;
 pub use pragma::parse_exec_source;
-pub use schema_ts::render_json_schema_to_typescript;

@@ -320,7 +320,6 @@ impl ReplacementDisposition {
         ThreadQueueReplaceReceipt {
             queued_submission_id: self.queued_submission_id.clone(),
             pending_submissions_superseded: Some(self.pending_submissions_superseded),
-            obsolete_model_requests_prevented: 0,
         }
     }
 }

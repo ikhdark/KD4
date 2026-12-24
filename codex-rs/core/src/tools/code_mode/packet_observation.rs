@@ -324,6 +324,8 @@ impl CodeModeService {
                         .collect();
                 }
                 if retain_terminal {
+                    // The eventual failure may be observed by a later wait.
+                    metrics.process_handles.clone_from(&packet.process_handles);
                     metrics.first_required_terminal = packet.first_required_terminal.clone();
                 }
                 packet
@@ -346,6 +348,7 @@ impl CodeModeService {
             owner_observed,
             edit_draft: metrics.edit_draft,
             command_states: metrics.command_states,
+            process_handles: metrics.process_handles,
             post_tool_use_feedback: metrics.post_tool_use_feedback,
             nested_results: metrics.nested_results,
             nested_recovery: metrics.nested_recovery,

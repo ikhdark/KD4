@@ -32,13 +32,14 @@ const ARTIFACT_STAGE_BYTE_CAPACITY: u32 = 1024 * 1024 * 1024;
 // Well inside the default nested tool timeout; staging itself is short.
 pub(crate) const ARTIFACT_STAGE_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+pub(super) type StageAdmission = (OwnedSemaphorePermit, OwnedSemaphorePermit);
 
 // Separate from retention admission: slow staging does not hold the global
 // retention lock. Reserve both worker count and body/metadata workspace before cloning.
 pub(crate) async fn admit_artifact_stage(
     canonical: &CanonicalToolResult,
     deadline: tokio::time::Instant,
-) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), String> {
+) -> Result<StageAdmission, String> {
     static COUNT: OnceLock<Arc<Semaphore>> = OnceLock::new();
     static BYTES: OnceLock<Arc<Semaphore>> = OnceLock::new();
     admit_artifact_stage_from(
@@ -64,7 +65,7 @@ async fn admit_artifact_stage_from(
     byte_capacity: u32,
     canonical: &CanonicalToolResult,
     deadline: tokio::time::Instant,
-) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), String> {
+) -> Result<StageAdmission, String> {
     let staged_len = canonical_staged_len(canonical) as u64;
     let simple_metadata = canonical.json_pointers.is_empty()
         && canonical.sections.is_empty() && canonical.unavailable_ranges.is_empty();
@@ -234,7 +235,7 @@ impl NativeStageSlot {
         self.clear()
     }
 
-    pub(crate) fn record(
+    fn record(
         &mut self,
         directory: &Path,
         id: ToolOutputArtifactId,
@@ -290,15 +291,9 @@ impl NativeStageSlot {
 
 pub(crate) async fn reserve_native_stage_slot(
     home: PathBuf,
-    admission: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+    admission: StageAdmission,
     deadline: tokio::time::Instant,
-) -> Result<
-    (
-        (OwnedSemaphorePermit, OwnedSemaphorePermit),
-        NativeStageSlot,
-    ),
-    String,
-> {
+) -> Result<(StageAdmission, NativeStageSlot), String> {
     // The worker, not its cancellable observer, owns admission while storage is blocked.
     tokio::task::spawn_blocking(move || {
         acquire_native_stage_slot_blocking(&home, deadline).map(|slot| (admission, slot))
@@ -365,23 +360,28 @@ fn remove_stage_owner_marker(
 pub(crate) struct StageOwner {
     pub(crate) directory: PathBuf,
     pub(crate) id: ToolOutputArtifactId,
-    pub(crate) tag: uuid::Uuid,
+    tag: uuid::Uuid,
     _file: Option<File>,
-    // Drop releases admission only after pending-file cleanup, even when a
-    // stalled filesystem holds the commit worker inside this destructor.
-    pub(crate) _admission: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
-    pub(crate) _shared_slot: Option<NativeStageSlot>,
+    shared_slot: Option<NativeStageSlot>,
     pub(crate) pending_segments_installed: bool,
 }
 
 impl StageOwner {
-    pub(crate) fn acquire(directory: &Path, id: ToolOutputArtifactId, create: bool) -> std::io::Result<Self> {
-        let tag = uuid::Uuid::new_v4();
-        Self::open(directory, id, tag, create)
+    pub(super) fn acquire(
+        directory: PathBuf,
+        id: ToolOutputArtifactId,
+        mut slot: NativeStageSlot,
+    ) -> std::io::Result<Self> {
+        let mut owner = Self::open(directory, id, uuid::Uuid::new_v4(), true)?;
+        // A write may start only once this generation is recoverable under
+        // the native slot lock. Recovery opens old markers without a new slot.
+        slot.record(&owner.directory, owner.id, owner.tag)?;
+        owner.shared_slot = Some(slot);
+        Ok(owner)
     }
 
     fn open(
-        directory: &Path,
+        directory: PathBuf,
         id: ToolOutputArtifactId,
         tag: uuid::Uuid,
         create: bool,
@@ -396,12 +396,11 @@ impl StageOwner {
         }
         file.try_lock().map_err(std::io::Error::from)?;
         Ok(Self {
-            directory: directory.to_owned(),
+            directory,
             id,
             tag,
             _file: Some(file),
-            _admission: None,
-            _shared_slot: None,
+            shared_slot: None,
             pending_segments_installed: false,
         })
     }
@@ -419,7 +418,7 @@ impl Drop for StageOwner {
         if cleanup.is_err() {
             return;
         }
-        if let Some(slot) = self._shared_slot.as_mut()
+        if let Some(slot) = self.shared_slot.as_mut()
             && let Err(error) = slot.clear()
         {
             tracing::warn!(target: "codex_core::tools::command_output_artifact", %error, "artifact staging slot remains retryable");
@@ -446,7 +445,7 @@ pub(crate) fn recover_abandoned_stages(directory: &Path) {
             })
         {
             // A live stage keeps this exclusive lock through commit/rollback.
-            if let Ok(owner) = StageOwner::open(directory, id, tag, false) {
+            if let Ok(owner) = StageOwner::open(directory.to_owned(), id, tag, false) {
                 drop(owner);
             }
         }

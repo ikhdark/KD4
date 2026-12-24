@@ -29,7 +29,7 @@ pub struct CliConfigOverrides {
     ///
     /// Examples:
     ///   - `-c model="o3"`
-    ///   - `-c 'sandbox_permissions=["disk-full-read-access"]'`
+    ///   - `-c 'shell_environment_policy.exclude=["MY_SECRET_*"]'`
     ///   - `-c shell_environment_policy.inherit=all`
     #[arg(
         short = 'c',

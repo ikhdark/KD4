@@ -182,12 +182,6 @@ impl AuthManager {
             })
     }
 
-    pub fn set_forced_chatgpt_workspace_id(&self, workspace_id: Option<Vec<String>>) {
-        if let Err(error) = self.update_login_restrictions(workspace_id, /*managed*/ None) {
-            tracing::error!(target: "codex_login::auth::manager", %error, "failed to update forced login workspace");
-        }
-    }
-
     /// Credential-store ownership is process-scoped; do not report a successful
     /// write to a new `CODEX_HOME` while this manager still reads and retires the old one.
     pub fn check_credential_store_config(
@@ -210,27 +204,15 @@ impl AuthManager {
         workspaces: Option<Vec<String>>,
         managed: ManagedAuthPolicy,
     ) -> std::io::Result<bool> {
-        self.update_login_restrictions(workspaces, Some(managed))
-    }
-
-    fn update_login_restrictions(
-        &self,
-        workspaces: Option<Vec<String>>,
-        managed: Option<ManagedAuthPolicy>,
-    ) -> std::io::Result<bool> {
         let mut restrictions = self.state.login_restrictions.write()
             .map_err(|_| std::io::Error::other("login restrictions lock is poisoned"))?;
-        if restrictions.workspaces == workspaces
-            && managed.as_ref().is_none_or(|managed| managed == &restrictions.managed)
-        {
+        if restrictions.workspaces == workspaces && restrictions.managed == managed {
             return Ok(false);
         }
         let mut cached = self.state.inner.write()
             .map_err(|_| std::io::Error::other("auth lock is poisoned"))?;
         restrictions.workspaces = workspaces;
-        if let Some(managed) = managed {
-            restrictions.managed = managed;
-        }
+        restrictions.managed = managed;
         Self::advance_load_retirement(&mut cached);
         cached.load_error = None;
         cached.auth = None;

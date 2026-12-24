@@ -41,6 +41,7 @@ pub(crate) use catalog::fetch_remote_installed_plugins_partial;
 pub use catalog::fetch_remote_marketplaces_with_global_cache_observation;
 pub use catalog::group_remote_installed_plugins_by_marketplaces;
 pub use catalog::observe_cached_global_remote_plugin_catalog;
+pub(crate) use catalog::is_remote_marketplace;
 pub(crate) use catalog::refresh_global_remote_plugin_catalog;
 use catalog::sort_remote_installed_plugins_by_marketplace;
 pub use plugin::fetch_remote_plugin_detail;

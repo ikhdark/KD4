@@ -18,7 +18,6 @@ use tokio_util::sync::CancellationToken;
 use crate::hook_runtime::emit_hook_stop_reason;
 use crate::hook_runtime::inspect_pending_input;
 use crate::hook_runtime::prepare_additional_context_items;
-use crate::hook_runtime::record_pending_input;
 use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
@@ -164,7 +163,7 @@ async fn inspect_and_record_owned_input(
     cancellation: &CancellationToken,
     state: Option<Arc<tokio::sync::Mutex<crate::state::TurnState>>>,
 ) -> CodexResult<RecordedInputOutcome> {
-    let inspected = inspect_inputs(owner, turn, &input)
+    let inspected = inspect_inputs(owner, turn, &input, state.as_deref())
         .or_cancel(cancellation)
         .await
         .map_err(|_| CodexErr::TurnAborted)??;
@@ -172,28 +171,10 @@ async fn inspect_and_record_owned_input(
         return Err(CodexErr::TurnAborted);
     }
     if let Some(state) = &state {
-        let replay = super::super::InFlightTurnInput::inspected(&inspected.items);
+        let replay = super::super::InFlightTurnInput::inspected(&inspected.items, &inspected.prompt_context);
         state.lock().await.input_in_flight = replay;
     }
-    for (index, item) in inspected.items.iter().enumerate() {
-        if cancellation.is_cancelled() {
-            return Err(CodexErr::TurnAborted);
-        }
-        // Accepted appends keep their existing ordered commit owner. Never
-        // restore a committed prefix when only its sampling waiter is dropped.
-        if let Err(error) = record_pending_input(owner, turn, item.clone(), Vec::new(), true).await {
-            if state.is_none() {
-                owner
-                    .input_queue
-                    .restore_transferred_startup_input(inspected.items[index..].to_vec())
-                    .await;
-            }
-            return Err(CodexErr::from(error));
-        }
-        if let Some(state) = &state {
-            state.lock().await.input_in_flight.acknowledge_front();
-        }
-    }
+    record_inspected_batch(owner, turn, &inspected.items, state.as_deref(), Some(cancellation)).await?;
     Ok(inspected.outcome)
 }
 
@@ -214,17 +195,16 @@ fn resets_turn_execution(input: &TurnInput) -> bool {
 /// results would never reach the forced synthesis.
 fn renews_generation_budget(input: &TurnInput) -> bool {
     match input {
-        TurnInput::InterAgentCommunication(mail) => mail
-            .recipient
-            .as_str()
-            .strip_prefix(mail.author.as_str())
-            .is_some_and(|descendant| descendant.starts_with('/')),
+        TurnInput::InterAgentCommunication(mail) => crate::context::WorkflowCheckpoint::is_owner_instruction(
+            mail.author.as_str(), mail.recipient.as_str(),
+        ),
         input => resets_turn_execution(input),
     }
 }
 
 pub(super) struct InspectedInputs {
     pub(super) items: Vec<TurnInput>,
+    pub(super) prompt_context: std::collections::HashSet<usize>,
     pub(super) outcome: RecordedInputOutcome,
 }
 
@@ -233,18 +213,76 @@ pub(super) async fn record_inspected_inputs(
     turn_context: &Arc<TurnContext>,
     input: &[TurnInput],
 ) -> CodexResult<()> {
-    for item in input {
-        record_pending_input(sess, turn_context, item.clone(), Vec::new(), false).await?;
-        if let Some(state) = sess
-            .input_queue
-            .turn_state_for_sub_id(&sess.active_turn, &turn_context.sub_id)
-            .await
-        {
+    let state = sess.input_queue.turn_state_for_sub_id(&sess.active_turn, &turn_context.sub_id).await;
+    record_inspected_batch(sess, turn_context, input, state.as_deref(), None).await
+}
+
+type InputState = tokio::sync::Mutex<crate::state::TurnState>;
+
+/// Both startup and steering must prepare a required image before recording
+/// its paired context. Only an invalid source rejects the admission; storage
+/// and transient preparation failures retain the uncommitted suffix.
+async fn record_inspected_batch(
+    sess: &Arc<Session>,
+    turn: &Arc<TurnContext>,
+    mut input: &[TurnInput],
+    state: Option<&InputState>,
+    steering: Option<&CancellationToken>,
+) -> CodexResult<()> {
+    while let Some(first) = input.first() {
+        if steering.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CodexErr::TurnAborted);
+        }
+        let (item, context, count) = match input {
+            [TurnInput::AdditionalContext { values, .. }, user @ TurnInput::UserInput { .. }, ..] =>
+                (user, Some(values), 2),
+            _ => (first, None, 1),
+        };
+        let result = match item {
+            TurnInput::UserInput { content, identity, .. } => {
+                let projected = sess.preserve_input_attachments(content.clone()).await?;
+                let response = match sess.response_item_from_user_input(projected.clone()).await {
+                    Ok(response) => response,
+                    Err(error) if matches!(error.kind(),
+                        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData | std::io::ErrorKind::NotFound) =>
+                    {
+                        if let Some(state) = state {
+                            state.lock().await.input_in_flight.reject_prompt(input, count - 1);
+                        }
+                        sess.reject_input(identity).await?;
+                        return Err(CodexErr::InvalidRequest(error.to_string()));
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                if let Some(values) = context {
+                    sess.record_additional_context_snapshot(turn, values.clone()).await?;
+                }
+                sess.record_user_prompt_and_emit_turn_item(
+                    turn, &projected, response, identity.clone(), steering.is_some(),
+                ).await
+            }
+            TurnInput::AdditionalContext { values, .. } =>
+                sess.record_additional_context_snapshot(turn, values.clone()).await,
+            TurnInput::ResponseItem(item) | TurnInput::InternalResponseItem(item) =>
+                sess.record_conversation_items_ordered(turn, std::slice::from_ref(item)).await,
+            TurnInput::InterAgentCommunication(mail) =>
+                sess.record_inter_agent_communication(turn, mail.clone()).await,
+        };
+        if let Err(error) = result {
+            if state.is_none() && steering.is_some() {
+                sess.input_queue.restore_transferred_startup_input(input.to_vec()).await;
+            }
+            return Err(error.into());
+        }
+        if let Some(state) = state {
             let mut state = state.lock().await;
-            if state.input_in_flight.front() == Some(item) {
-                state.input_in_flight.acknowledge_front();
+            for item in &input[..count] {
+                if state.input_in_flight.front() == Some(item) {
+                    state.input_in_flight.acknowledge_front();
+                }
             }
         }
+        input = &input[count..];
     }
     Ok(())
 }
@@ -253,8 +291,10 @@ pub(super) async fn inspect_inputs(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     input: &[TurnInput],
+    state: Option<&InputState>,
 ) -> CodexResult<InspectedInputs> {
     let mut items = Vec::new();
+    let mut prompt_context = std::collections::HashSet::new();
     let mut blocked_input = false;
     let mut accepted_context_input = false;
     let mut renews_budget = false;
@@ -274,11 +314,12 @@ pub(super) async fn inspect_inputs(
         }
         let hook_outcome = inspect_pending_input(sess, turn_context, input_item).await;
         if hook_outcome.should_stop {
-            if let TurnInput::UserInput { identity, .. } = input_item
-                && let Some(receipt) = identity.accepted_receipt()
-            {
-                // Rejection is a durable disposition, not runnable recovery.
-                sess.complete_accepted_input_receipt(receipt).await?;
+            if let TurnInput::UserInput { identity, .. } = input_item {
+                // Remove the exact occurrence before any later await can fail.
+                if let Some(state) = state {
+                    state.lock().await.input_in_flight.reject_prompt(input, index);
+                }
+                sess.reject_input(identity).await?;
             }
             blocked_input = true;
             emit_hook_stop_reason(
@@ -308,16 +349,19 @@ pub(super) async fn inspect_inputs(
                 turn_context.session_telemetry.user_prompt(content);
             }
             items.push(input_item.clone());
+            let start = items.len();
+            items.extend(
+                prepare_additional_context_items(sess, turn_context, hook_outcome.additional_contexts)
+                    .await
+                    .into_iter()
+                    .map(TurnInput::InternalResponseItem),
+            );
+            prompt_context.extend(start..items.len());
         }
-        items.extend(
-            prepare_additional_context_items(sess, turn_context, hook_outcome.additional_contexts)
-                .await
-                .into_iter()
-                .map(TurnInput::InternalResponseItem),
-        );
     }
     Ok(InspectedInputs {
         items,
+        prompt_context,
         outcome: RecordedInputOutcome {
             should_stop: blocked_input && !accepted_context_input,
             accepted_context_input,

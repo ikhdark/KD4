@@ -16,11 +16,6 @@ pub struct ThreadStateAuditRow {
     pub model_provider: String,
 }
 
-/// Read persisted thread rows from a state DB without creating, migrating, or repairing it.
-pub async fn read_thread_state_audit_rows(path: &Path) -> Result<Vec<ThreadStateAuditRow>> {
-    decode_thread_state_audit_rows(query_thread_state_audit_rows(path, /*limit*/ -1).await?)
-}
-
 impl ThreadStateAuditRow {
     /// Read the complete inventory up to `max_rows`, or return `None` if it exceeds that bound.
     pub async fn read_bounded(path: &Path, max_rows: u32) -> Result<Option<Vec<Self>>> {

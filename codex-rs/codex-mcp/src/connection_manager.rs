@@ -426,11 +426,6 @@ impl McpConnectionManager {
             .map(|cached| Arc::clone(&cached.tools))
     }
 
-    /// Returns all tools with model-visible names normalized.
-    pub async fn list_all_tools(&self) -> Vec<ToolInfo> {
-        self.list_all_tools_snapshot().await.as_ref().clone()
-    }
-
     async fn build_tool_catalog(&self) -> Vec<ToolInfo> {
         let mut tools = Vec::new();
         let mut available_server_count = 0;

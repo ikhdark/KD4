@@ -1,12 +1,15 @@
 """Version discovery for Codex packages."""
 
+import re
 from functools import cache
 from pathlib import Path
-import re
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 checkout SDK
+    import tomli as tomllib
 
 from .targets import REPO_ROOT
-
 
 SEMANTIC_VERSION = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"

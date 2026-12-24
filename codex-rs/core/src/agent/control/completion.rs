@@ -8,9 +8,13 @@ use super::AgentControl;
 use crate::agent::status::append_receipt_list;
 use crate::agent::status::append_receipt_next_action;
 use crate::session::turn_execution::WaitOwnerAdapter;
+use crate::tools::context::encoded_size_at_most;
 use codex_agent_task_store::AgentReceipt;
+use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::AgentTaskBinding;
+use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::Attempt;
+use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::AttemptState;
 use codex_agent_task_store::CriterionStatus;
 use codex_agent_task_store::StoreError;
@@ -64,7 +68,7 @@ pub(crate) fn receipt_handoff(receipt: &AgentReceipt) -> String {
 
 /// The same exact-attempt snapshot for agent_task/get and automatic handoff.
 /// Neither path asserts current gate state or workspace freshness.
-#[derive(Debug, Serialize)]
+#[derive(Debug, serde::Deserialize, Serialize)]
 pub(crate) struct AgentAttemptResult {
     attempt: Attempt,
     receipt: Option<AgentReceipt>,
@@ -97,13 +101,16 @@ impl AgentAttemptResult {
         self.receipt.as_ref().is_some_and(|receipt| receipt_handoff(receipt) == *message)
     }
 
-    pub(crate) fn inline(&self, binding: &AgentTaskBinding) -> Option<String> {
+    fn sealed_receipt(&self) -> Option<&AgentReceipt> {
         let receipt = self.receipt.as_ref()?;
-        if self.attempt.assignment_id != binding.assignment_id
-            || self.attempt.attempt_id != binding.attempt_id
-            || !receipt_matches_binding(receipt, binding)
-            || self.attempt.sealed_at != Some(receipt.sealed_at)
-        {
+        (self.attempt.assignment_id == receipt.assignment_id
+            && self.attempt.attempt_id == receipt.attempt_id
+            && self.attempt.sealed_at == Some(receipt.sealed_at))
+            .then_some(receipt)
+    }
+
+    pub(crate) fn inline(&self, binding: &AgentTaskBinding) -> Option<String> {
+        if !receipt_matches_binding(self.sealed_receipt()?, binding) {
             return None;
         }
         let mut bytes = vec![0; INLINE_RECEIPT_BYTES];
@@ -113,16 +120,116 @@ impl AgentAttemptResult {
         bytes.truncate(used);
         String::from_utf8(bytes).ok()
     }
+
+    pub(crate) fn bound_verdict(&self, binding: &AgentTaskBinding) -> Option<Value> {
+        if !receipt_matches_binding(self.sealed_receipt()?, binding) {
+            return None;
+        }
+        self.verdict()
+    }
+
+    /// A projection is never a receipt. Keep the verdict separate from the
+    /// exact agent_task/get shape, including when the attempt was amended.
+    pub(crate) fn verdict(&self) -> Option<Value> {
+        let receipt = self.sealed_receipt()?;
+        let criteria = receipt.criterion_results.iter().map(|row| json!({
+            "criterion_id": row.criterion_id,
+            "status": row.status,
+            "evidence_kind": row.evidence_ref.as_ref().map(|citation| citation.kind),
+            "has_narrative": row.evidence.is_some(),
+        })).collect::<Vec<_>>();
+        Some(json!({
+            "state": self.attempt.state,
+            "status": receipt.status,
+            "sealed_at": receipt.sealed_at,
+            "summary": receipt.summary,
+            "criterion_results": criteria,
+            "blockers": receipt.blockers,
+            "risks": receipt.risks,
+            "next_action": receipt.next_action,
+        }))
+    }
 }
 
-#[derive(Debug, Serialize)]
+pub(crate) const COMPLETE_ATTEMPT: &str =
+    "Complete sealed attempt (agent_task/get snapshot; not acceptance). Reuse without refetching:";
+pub(crate) const PARTIAL_ATTEMPT: &str =
+    "Partial attempt; not acceptance. Use the pinned agent_task/get for the complete seal.";
+
+// Keep the validated thread identity alongside the original durable binding.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+struct SelectedChild {
+    #[serde(skip)]
+    thread_id: ThreadId,
+    binding: AgentTaskBinding,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct ChildOutcome {
+    task_name: String,
+    thread_id: ThreadId,
+    assignment_id: AssignmentId,
+    attempt_id: AttemptId,
+    state: AttemptState,
+    receipt_status: Option<AgentStatusClaim>,
+    receipt_available: bool,
+    result_recovery: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt: Option<Box<AgentReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_batch_recovery: Option<Value>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Obligations {
+    Pending(Vec<SelectedChild>),
+    UnresolvedTargets(Vec<String>),
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
 pub(crate) struct ChildCompletionWait {
     pub(crate) reason: CompletionReason,
     mode: CompletionMode,
-    outcomes: Vec<Value>,
-    pending: Vec<AgentTaskBinding>,
+    outcomes: Vec<ChildOutcome>,
+    #[serde(flatten)]
+    obligations: Obligations,
     // A sealed producer receipt is not an integration/review verdict.
     acceptance: Acceptance,
+}
+
+impl ChildCompletionWait {
+    pub(crate) fn unopened(reason: CompletionReason, mode: CompletionMode, targets: &[String]) -> Self {
+        Self {
+            reason,
+            mode,
+            outcomes: Vec::new(),
+            obligations: Obligations::UnresolvedTargets(targets.to_vec()),
+            acceptance: Acceptance::NotEvaluated,
+        }
+    }
+
+    pub(crate) fn terminal_attempts(&self) -> HashMap<AssignmentId, AttemptId> {
+        self.outcomes.iter().map(|row| (row.assignment_id, row.attempt_id)).collect()
+    }
+
+    pub(crate) fn receiver_threads(&self) -> impl Iterator<Item = ThreadId> + '_ {
+        let pending = match &self.obligations {
+            Obligations::Pending(children) => children.as_slice(),
+            Obligations::UnresolvedTargets(_) => &[],
+        };
+        self.outcomes.iter().map(|row| row.thread_id)
+            .chain(pending.iter().map(|child| child.thread_id))
+    }
+
+    pub(crate) fn attach_batch_recovery(&mut self, recovery: Value) -> bool {
+        let Some(first) = self.outcomes.iter_mut().find(|row| row.receipt_available && row.receipt.is_none()) else {
+            return false;
+        };
+        first.receipt_batch_recovery = Some(recovery);
+        true
+    }
 }
 
 impl AgentControl {
@@ -144,18 +251,16 @@ impl AgentControl {
         let store = coordinator.store().ok_or_else(|| {
             StoreError::InvalidAssignment("completion wait task store is unavailable".into())
         })?;
-        let selected = children.iter().copied().collect::<HashSet<_>>();
-        let mut bindings = HashMap::with_capacity(selected.len());
-        for binding in coordinator.bindings_for_threads(&selected) {
+        let mut bindings = HashMap::with_capacity(children.len());
+        for (thread_id, binding) in coordinator.bindings_for_threads(children) {
             if binding.root_session_id == root
                 && super::is_strict_descendant(&binding.agent_path, caller.as_str())
-                && let Some(id) = binding.thread_id.as_deref().and_then(|id| ThreadId::try_from(id).ok())
             {
-                bindings.entry(id).or_insert(binding);
+                bindings.entry(thread_id).or_insert(SelectedChild { thread_id, binding });
             }
         }
-        let mut seen = HashSet::with_capacity(selected.len());
-        let pending = children
+        let mut seen = HashSet::with_capacity(bindings.len());
+        let mut pending = children
             .iter()
             .filter(|child| seen.insert(**child))
             .map(|child| {
@@ -172,33 +277,23 @@ impl AgentControl {
                 "completion targets cannot be empty".into(),
             ));
         }
-        let mut result = ChildCompletionWait {
-            reason: CompletionReason::Completed,
-            mode,
-            outcomes: Vec::new(),
-            pending,
-            acceptance: Acceptance::NotEvaluated,
-        };
-        // The exact-attempt read already supplies the sealed receipt. Bound
-        // serialization before allocating a JSON value for a large handoff.
-        let mut receipt_bytes = vec![0_u8; INLINE_RECEIPT_BYTES];
+        let mut outcomes = Vec::new();
         let mut receipt_budget = INLINE_RECEIPT_BYTES;
-        let mut completed = vec![false; result.pending.len()];
+        let mut completed = vec![false; pending.len()];
         let mut remaining = completed.len();
         let work = async {
             // Snapshot before state inspection: events committed during inspection
             // are replayed by wait_for_wake_events, including before registration.
             let mut cursor = store.current_wake_cursor(&root).await?;
-            let mut changed = result
-                .pending
+            let mut changed = pending
                 .iter()
-                .map(|binding| binding.assignment_id)
+                .map(|child| child.binding.assignment_id)
                 .collect::<HashSet<_>>();
             loop {
                 // Read independent exact attempts concurrently, but consume
                 // them in target order. Dropping the stream cancels only these
                 // read futures and preserves every outcome already published.
-                let mut reads = result.pending.iter().enumerate();
+                let mut reads = pending.iter().enumerate().map(|(i, child)| (i, &child.binding));
                 // A finished read behind a slower earlier target is parked in
                 // `arrived` instead of holding one of the read slots, so later
                 // reads keep starting. Parked plus running reads stay bounded,
@@ -239,7 +334,8 @@ impl AgentControl {
                     };
                     next += 1;
                     let (index, attempt, receipt) = read?;
-                    let binding = &result.pending[index];
+                    let SelectedChild { thread_id, binding } = &pending[index];
+                    let receipt = receipt.filter(|receipt| receipt_matches_binding(receipt, binding));
                     let join_state = match attempt.state {
                         AttemptState::Active => continue,
                         AttemptState::Completed => observations::AgentJoinState::Completed,
@@ -258,13 +354,11 @@ impl AgentControl {
                             execution,
                             turn.monotonic_offset_ms(),
                         );
-                        if observations::terminal_enabled()
-                            && let Ok(child_thread_id) = ThreadId::try_from(child)
-                        {
+                        if observations::terminal_enabled() {
                             turn.observe_agent_joined(
                                 execution,
                                 observations::AgentJoinObservation {
-                                    child_thread_id,
+                                    child_thread_id: *thread_id,
                                     assignment_id: binding.assignment_id.as_uuid(),
                                     attempt_id: binding.attempt_id.as_uuid(),
                                     state: join_state,
@@ -273,45 +367,37 @@ impl AgentControl {
                             );
                         }
                     }
-                    let mut outcome = json!({
-                        "task_name": binding.agent_path, "thread_id": binding.thread_id,
-                        "assignment_id": binding.assignment_id, "attempt_id": binding.attempt_id,
-                        "state": attempt.state, "receipt_status": receipt.as_ref().map(|receipt| receipt.status),
-                        "receipt_available": receipt.is_some(),
-                        "result_recovery": {"tool": "agent_task", "arguments": {
+                    let receipt_status = receipt.as_ref().map(|receipt| receipt.status);
+                    // Charge only whole escaped receipts. An oversized receipt
+                    // leaves space for later targets and keeps exact recovery.
+                    let inline = receipt.and_then(|receipt| {
+                        if let Some(bytes) = encoded_size_at_most(&receipt, receipt_budget) {
+                            receipt_budget -= bytes;
+                            Some(Box::new(receipt))
+                        } else {
+                            if !matches!(mode, CompletionMode::Any) && pending.len() > 1 {
+                                on_omitted_receipt(receipt);
+                            }
+                            None
+                        }
+                    });
+                    outcomes.push(ChildOutcome {
+                        task_name: binding.agent_path.clone(),
+                        thread_id: *thread_id,
+                        assignment_id: binding.assignment_id,
+                        attempt_id: binding.attempt_id,
+                        state: attempt.state,
+                        receipt_status,
+                        receipt_available: receipt_status.is_some(),
+                        result_recovery: json!({"tool": "agent_task", "arguments": {
                             "operation": "get",
                             "arguments": {
                                 "assignment_id": binding.assignment_id, "attempt_id": binding.attempt_id
                             }
-                        }}
+                        }}),
+                        receipt: inline,
+                        receipt_batch_recovery: None,
                     });
-                    // Keep exact recovery even when all evidence fits. The
-                    // producer's claims are not current acceptance or proof.
-                    let receipt = receipt.filter(|receipt| receipt_matches_binding(receipt, binding));
-                    if let Some(receipt) = receipt.as_ref()
-                        && receipt_budget > 0
-                    {
-                        let mut space = &mut receipt_bytes[..receipt_budget];
-                        if serde_json::to_writer(&mut space, receipt).is_ok() {
-                            let remaining = space.len();
-                            if let Ok(value) = serde_json::from_slice::<Value>(
-                                &receipt_bytes[..receipt_budget - remaining],
-                            ) {
-                                outcome["receipt"] = value;
-                                receipt_budget = remaining;
-                            }
-                        }
-                    }
-                    // Keep the same inline budget and exact per-attempt fallback. Allow
-                    // the waiting handler to retain overflow from this read as a batch.
-                    if !matches!(mode, CompletionMode::Any)
-                        && result.pending.len() > 1
-                        && outcome.get("receipt").is_none()
-                        && let Some(receipt) = receipt
-                    {
-                        on_omitted_receipt(receipt);
-                    }
-                    result.outcomes.push(outcome);
                     // No await separates publication from resolving this
                     // pending obligation. Partition once when the wait ends.
                     completed[index] = true;
@@ -323,18 +409,17 @@ impl AgentControl {
                 // Ready drains this scan without waiting for a second wake.
                 // Any already returned at the first terminal attempt.
                 if remaining == 0
-                    || matches!(mode, CompletionMode::Ready) && !result.outcomes.is_empty()
+                    || matches!(mode, CompletionMode::Ready) && !outcomes.is_empty()
                 {
                     return Ok::<(), StoreError>(());
                 }
                 let wake = store.wait_for_wake_events(root.clone(), cursor).await?;
                 cursor = wake.latest_event_id;
                 changed = if wake.lost_to_retention_count > 0 {
-                    result
-                        .pending
+                    pending
                         .iter()
                         .zip(&completed)
-                        .filter_map(|(binding, done)| (!*done).then_some(binding.assignment_id))
+                        .filter_map(|(child, done)| (!*done).then_some(child.binding.assignment_id))
                         .collect()
                 } else {
                     wake.updated_agents
@@ -350,16 +435,23 @@ impl AgentControl {
                 None => std::future::pending().await,
             }
         };
-        tokio::select! {
+        let reason = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => result.reason = CompletionReason::Cancelled,
-            _ = timeout => result.reason = CompletionReason::TimedOut,
-            outcome = work => outcome?,
-        }
+            _ = cancellation.cancelled() => CompletionReason::Cancelled,
+            _ = timeout => CompletionReason::TimedOut,
+            outcome = work => {
+                outcome?;
+                CompletionReason::Completed
+            }
+        };
         let mut completed = completed.into_iter();
-        result
-            .pending
-            .retain(|_| !completed.next().unwrap_or_else(|| unreachable!("one state per selected binding")));
-        Ok(result)
+        pending.retain(|_| !completed.next().unwrap_or_else(|| unreachable!("one state per selected binding")));
+        Ok(ChildCompletionWait {
+            reason,
+            mode,
+            outcomes,
+            obligations: Obligations::Pending(pending),
+            acceptance: Acceptance::NotEvaluated,
+        })
     }
 }

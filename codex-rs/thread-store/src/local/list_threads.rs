@@ -11,7 +11,6 @@ use super::thread_index::stored_thread_from_index;
 use crate::ListThreadsParams;
 use crate::SortDirection;
 use crate::ThreadPage;
-use crate::ThreadSortKey;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
@@ -59,11 +58,7 @@ pub(super) async fn list_threads(
         .items
         .iter()
         .filter_map(|row| {
-            let timestamp = match params.sort_key {
-                ThreadSortKey::CreatedAt => row.created_at,
-                ThreadSortKey::UpdatedAt => row.updated_at,
-                ThreadSortKey::RecencyAt => row.recency_at,
-            };
+            let timestamp = row.sort_anchor(params.sort_key).ts;
             let position = backwards_cursor_position(timestamp, params.sort_direction)?;
             Some((row.id, bind_cursor(&position)))
         })
@@ -120,9 +115,12 @@ pub(super) fn backwards_cursor_position(
     timestamp: chrono::DateTime<chrono::Utc>,
     sort_direction: SortDirection,
 ) -> Option<String> {
+    // Reverse seeks use a strict timestamp comparison without an ID. Include
+    // the entire second visible to the client, not just the anchor millisecond.
+    let second = chrono::DateTime::from_timestamp(timestamp.timestamp(), 0)?;
     let timestamp = match sort_direction {
-        SortDirection::Asc => timestamp.checked_add_signed(ChronoDuration::milliseconds(1))?,
-        SortDirection::Desc => timestamp.checked_sub_signed(ChronoDuration::milliseconds(1))?,
+        SortDirection::Asc => second.checked_add_signed(ChronoDuration::seconds(1))?,
+        SortDirection::Desc => second.checked_sub_signed(ChronoDuration::milliseconds(1))?,
     };
     Some(timestamp.to_rfc3339_opts(SecondsFormat::Millis, true))
 }

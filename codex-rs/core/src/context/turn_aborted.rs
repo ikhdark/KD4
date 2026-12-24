@@ -3,7 +3,6 @@ use std::collections::HashSet;
 use std::hash::Hash;
 
 pub(crate) use codex_conversation::context::TurnAborted;
-use codex_conversation::context::append_retained_work;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
@@ -165,22 +164,7 @@ pub(crate) fn append_replayed_work(
     let Some(ContentItem::InputText { text: notice }) = content.last_mut() else {
         return;
     };
-    let checkpoint = history.iter().rev().find_map(|item| match item {
-        ResponseItem::Message { role, content, .. } if role == "developer" => {
-            content.iter().rev().find_map(|part| match part {
-                ContentItem::InputText { text }
-                    if text.starts_with("<completed_phase_checkpoint>")
-                        && !crate::tool_history::is_pressure_retirement_checkpoint_text(text) =>
-                {
-                    Some(text.as_str())
-                }
-                _ => None,
-            })
-        }
-        _ => None,
-    });
-    let plan = plan.and_then(|value| serde_json::to_string(value).ok());
-    append_retained_work(notice, checkpoint, plan.as_deref());
+    TurnAborted::append_retained_history(notice, history, plan);
 }
 
 fn append_in_flight_calls(notice: &mut String, calls: &[TurnTimingToolCall]) {

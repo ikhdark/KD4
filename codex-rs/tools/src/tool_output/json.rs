@@ -9,9 +9,7 @@ use super::CanonicalToolResult;
 use super::ToolOutput;
 use super::ToolOutputDiagnosticClass;
 use super::ToolOutputOutcome;
-use super::ToolOutputOutcomeContext;
 use super::ToolOutputProjectionMetadata;
-use super::ToolOutputSkipDisposition;
 use super::control_projection::essential_projection_fields;
 use super::control_projection::merge_projection_values;
 use super::telemetry_preview;
@@ -26,7 +24,6 @@ pub struct JsonToolOutput {
     sampling_signal: Option<JsonValue>,
     success: Option<bool>,
     outcome: Option<ToolOutputOutcome>,
-    skip_disposition: Option<ToolOutputSkipDisposition>,
     serialized: Arc<OnceLock<Arc<str>>>,
     code_mode_failure_as_data: bool,
 }
@@ -44,7 +41,6 @@ impl std::fmt::Debug for JsonToolOutput {
             .field("sampling_signal", &self.sampling_signal)
             .field("success", &self.success)
             .field("outcome", &self.outcome)
-            .field("skip_disposition", &self.skip_disposition)
             .field("code_mode_failure_as_data", &self.code_mode_failure_as_data)
             .finish()
     }
@@ -58,7 +54,6 @@ impl PartialEq for JsonToolOutput {
             && self.sampling_signal == other.sampling_signal
             && self.success == other.success
             && self.outcome == other.outcome
-            && self.skip_disposition == other.skip_disposition
             && self.code_mode_failure_as_data == other.code_mode_failure_as_data
     }
 }
@@ -81,7 +76,6 @@ impl JsonToolOutput {
             sampling_signal: None,
             success,
             outcome: None,
-            skip_disposition: None,
             serialized: Arc::new(OnceLock::new()),
             code_mode_failure_as_data: false,
         }
@@ -91,16 +85,6 @@ impl JsonToolOutput {
         Self {
             outcome: Some(ToolOutputOutcome::Skipped),
             ..Self::with_success(value, Some(false))
-        }
-    }
-
-    pub fn skipped_with_disposition(
-        value: JsonValue,
-        disposition: ToolOutputSkipDisposition,
-    ) -> Self {
-        Self {
-            skip_disposition: Some(disposition),
-            ..Self::skipped(value)
         }
     }
 
@@ -209,25 +193,13 @@ impl ToolOutput for JsonToolOutput {
             .unwrap_or_else(|| ToolOutputOutcome::from_success(self.success_for_logging()))
     }
 
-    fn outcome_context(&self) -> ToolOutputOutcomeContext {
-        match self.outcome_for_logging() {
-            ToolOutputOutcome::Skipped => ToolOutputOutcomeContext::skipped(self.skip_disposition),
-            outcome => ToolOutputOutcomeContext::new(outcome),
-        }
-    }
-
     fn sampling_request_signal(&self) -> Option<JsonValue> {
         if let Some(signal) = &self.sampling_signal {
             return Some(signal.clone());
         }
-        let context = self.outcome_context();
-        let failure_evidence = match context.outcome {
+        let failure_evidence = match self.outcome_for_logging() {
             ToolOutputOutcome::Failure | ToolOutputOutcome::TimedOut => true,
-            ToolOutputOutcome::Skipped => {
-                context.skip_disposition
-                    == Some(ToolOutputSkipDisposition::BlockingRequiredOperation)
-            }
-            ToolOutputOutcome::Success | ToolOutputOutcome::Yielded => false,
+            ToolOutputOutcome::Success | ToolOutputOutcome::Yielded | ToolOutputOutcome::Skipped => false,
         };
         if !failure_evidence {
             return None;

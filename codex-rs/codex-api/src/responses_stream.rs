@@ -20,6 +20,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use tokio::time::Instant;
 
 pub(crate) const X_REASONING_INCLUDED_HEADER: &str = "x-reasoning-included";
@@ -27,6 +28,7 @@ pub(crate) const X_MODELS_ETAG_HEADER: &str = "x-models-etag";
 const X_MODEL_ETAG_HEADER: &str = "x-model-etag";
 pub const X_CODEX_TURN_STATE_HEADER: &str = "x-codex-turn-state";
 pub(crate) const OPENAI_MODEL_HEADER: &str = "openai-model";
+const MODEL_HEADERS: [&str; 2] = [OPENAI_MODEL_HEADER, "x-openai-model"];
 pub(crate) const REQUEST_ID_HEADER: &str = "x-request-id";
 const TRUSTED_ACCESS_FOR_CYBER_VERIFICATION: &str = "trusted_access_for_cyber";
 
@@ -76,29 +78,41 @@ pub(crate) struct ResponsesStreamMetadata {
     reasoning_included: bool,
     upstream_request_id: Option<String>,
     safety_buffering_treatment: SafetyBufferingTreatment,
-    turn_state: Option<String>,
+    upgrade_owner: Weak<OnceLock<String>>,
 }
 
 impl Default for ResponsesStreamMetadata {
     fn default() -> Self {
-        Self::from_headers(&HeaderMap::new())
+        Self::from_headers(&HeaderMap::new(), None)
     }
 }
 
 impl ResponsesStreamMetadata {
-    pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
+    pub(crate) fn from_headers(
+        headers: &HeaderMap,
+        turn_state: Option<&Arc<OnceLock<String>>>,
+    ) -> Self {
+        // Never retain a turn's upgrade token in reusable connection metadata.
+        if let Some(state) = turn_state
+            && let Some(value) = header_string(headers, X_CODEX_TURN_STATE_HEADER)
+            && !value.trim().is_empty()
+        {
+            let _ = state.set(value);
+        }
         Self {
             scoped_receipt_limit: ScopedTokenReceiptLimit::default(),
             rate_limit_snapshots: parse_all_rate_limits(headers),
             catalog_hint: catalog_hint(|name| headers.get(name)?.to_str().ok()),
-            server_model: header_string(headers, OPENAI_MODEL_HEADER),
+            server_model: MODEL_HEADERS.into_iter().find_map(|name| {
+                model_name(headers.get(name)?.to_str().ok()?).map(str::to_owned)
+            }),
             reasoning_included: headers
                 .get(X_REASONING_INCLUDED_HEADER)
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("true")),
             upstream_request_id: header_string(headers, REQUEST_ID_HEADER),
             safety_buffering_treatment: treatment_from_headers(headers).unwrap_or_default(),
-            turn_state: header_string(headers, X_CODEX_TURN_STATE_HEADER),
+            upgrade_owner: turn_state.map(Arc::downgrade).unwrap_or_default(),
         }
     }
 
@@ -132,12 +146,8 @@ impl ResponsesStreamMetadata {
         events
     }
 
-    pub(crate) fn apply_turn_state(&self, turn_state: Option<&OnceLock<String>>) {
-        if let Some(turn_state) = turn_state
-            && let Some(response_turn_state) = self.turn_state.clone()
-        {
-            let _ = turn_state.set(response_turn_state);
-        }
+    pub(crate) fn owns_upgrade(&self, state: &Arc<OnceLock<String>>) -> bool {
+        self.upgrade_owner.ptr_eq(&Arc::downgrade(state))
     }
 
     pub(crate) fn upstream_request_id(&self) -> Option<&str> {
@@ -181,8 +191,8 @@ fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
 /// Stateful interpreter for Responses event payloads.
 pub(crate) struct ResponsesEventInterpreter {
     last_server_model: Option<String>,
+    pending_body_model: Option<String>,
     safety_buffering_treatment: SafetyBufferingTreatment,
-    turn_state: Option<Arc<OnceLock<String>>>,
     events: Vec<ResponseEvent>,
     lifecycle: response_lifecycle::ResponseLifecycle,
     model_progress: bool,
@@ -224,13 +234,12 @@ impl ResponsesEventInterpreter {
 
     pub(crate) fn new(
         metadata: &ResponsesStreamMetadata,
-        turn_state: Option<Arc<OnceLock<String>>>,
         history: ConnectionResponseHistory,
     ) -> Self {
         Self {
             last_server_model: metadata.server_model.clone(),
+            pending_body_model: None,
             safety_buffering_treatment: metadata.safety_buffering_treatment.clone(),
-            turn_state,
             events: Vec::new(),
             lifecycle: response_lifecycle::ResponseLifecycle::with_connection_history(history),
             model_progress: false,
@@ -255,10 +264,12 @@ impl ResponsesEventInterpreter {
 
     /// Interpret a transport error envelope before default classification. Detect
     /// error frames even if their fields differ from the ordinary Responses schema.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn process_payload(
         &mut self,
         payload: &str,
         received_at: Instant,
+        turn_state: Option<&OnceLock<String>>,
         map_error: impl FnOnce(&Value, &Self) -> Option<ApiError>,
         observe: Option<impl FnOnce(crate::telemetry::ProviderObservation, bool)>,
         observe_catalog: impl FnOnce(ModelCatalogHint),
@@ -323,10 +334,31 @@ impl ResponsesEventInterpreter {
                     || name.eq_ignore_ascii_case(X_CODEX_SAFETY_BUFFERING_FASTER_MODEL_HEADER)
             })))
         });
-        let updated_model = event
-            .response_model()
-            .filter(|model| self.last_server_model.as_deref() != Some(*model))
-            .map(str::to_owned);
+        // A provider header can name the requested alias while the body
+        // contains its canonical deployment name. Use the body as a fallback.
+        let header_model = event.response_model();
+        let header_seen = self.last_server_model.is_some() || header_model.is_some();
+        let reported_model = event.response.as_ref()
+            .and_then(|response| response.model.as_ref())
+            .and_then(Value::as_str)
+            .and_then(model_name);
+        // A later frame of this response may supply the authoritative alias.
+        // Keep the first body observation private until a successful terminal.
+        let pending_body_model = (!header_seen && matches!(
+            event.kind,
+            FrameKind::Created | FrameKind::Queued | FrameKind::InProgress
+                | FrameKind::Completed | FrameKind::Metadata | FrameKind::CodexMetadata
+        )).then_some(reported_model).flatten();
+        let updated_model = header_model.or_else(|| {
+            if !header_seen && matches!(event.kind, FrameKind::Completed) {
+                self.pending_body_model.as_deref().or(pending_body_model)
+            } else {
+                None
+            }
+        })
+        .filter(|model| self.last_server_model.as_deref() != Some(*model))
+        .map(str::to_owned);
+        let pending_body_model = pending_body_model.filter(|_| self.pending_body_model.is_none()).map(str::to_owned);
         // Failed/incomplete envelopes are admissible observations even though
         // conversion returns an error. Foreign terminal frames are not.
         let terminal_failure =
@@ -334,10 +366,8 @@ impl ResponsesEventInterpreter {
         let mut ownership_admitted = false;
 
         if let Some(response) = event.response.as_ref()
-            && let Some(reported_model) = response.model.as_ref().and_then(Value::as_str)
+            && let Some(reported_model) = reported_model
         {
-            let header_model = response.headers.as_ref().and_then(header_openai_model_value_from_json)
-                .or_else(|| event.headers.as_ref().and_then(header_openai_model_value_from_json));
             tracing::info!(event.name = "codex.provider_reported_model",
                 response_id = response.id.as_ref().and_then(|value| value.as_str()).unwrap_or_default(),
                 reported_model, provenance = "response.model", header_model,
@@ -479,12 +509,15 @@ impl ResponsesEventInterpreter {
         }
         if admitted {
             if let Some(response_turn_state) = response_turn_state
-                && let Some(turn_state) = self.turn_state.as_deref()
+                && let Some(turn_state) = turn_state
             {
                 let _ = turn_state.set(response_turn_state);
             }
             if let Some(treatment) = updated_treatment {
                 self.safety_buffering_treatment = treatment;
+            }
+            if !header_seen && self.pending_body_model.is_none() {
+                self.pending_body_model = pending_body_model;
             }
             if let Some(model) = updated_model {
                 self.last_server_model = Some(model);
@@ -607,7 +640,7 @@ impl ResponsesStreamEvent<'_> {
     }
 
     fn turn_state(&self) -> Option<String> {
-        (self.kind == FrameKind::Metadata)
+        matches!(self.kind, FrameKind::Metadata | FrameKind::CodexMetadata)
             .then(|| {
                 self.headers
                     .as_ref()
@@ -654,19 +687,30 @@ impl ResponsesStreamEvent<'_> {
     }
 }
 
+fn model_name(value: &str) -> Option<&str> {
+    let name = value.trim();
+    (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name)
+}
+
 fn header_openai_model_value_from_json(value: &Value) -> Option<&str> {
-    value.as_object()?.iter().find_map(|(name, value)| {
-        (name.eq_ignore_ascii_case(OPENAI_MODEL_HEADER)
-            || name.eq_ignore_ascii_case("x-openai-model"))
-        .then(|| json_value_as_string(value))
-        .flatten()
+    let headers = value.as_object()?;
+    MODEL_HEADERS.into_iter().find_map(|header| {
+        headers.iter().find_map(|(name, value)| {
+            name.eq_ignore_ascii_case(header)
+                .then(|| json_value_as_string(value).and_then(model_name))
+                .flatten()
+        })
     })
 }
 
 fn header_turn_state_value_from_json(value: &Value) -> Option<String> {
     value.as_object()?.iter().find_map(|(name, value)| {
         name.eq_ignore_ascii_case(X_CODEX_TURN_STATE_HEADER)
-            .then(|| json_value_as_string(value).map(str::to_owned))
+            .then(|| {
+                json_value_as_string(value)
+                    .filter(|state| !state.trim().is_empty() && HeaderValue::from_str(state).is_ok())
+                    .map(str::to_owned)
+            })
             .flatten()
     })
 }

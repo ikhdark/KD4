@@ -63,7 +63,16 @@ pub fn parse_rate_limit_for_limit(
     headers: &HeaderMap,
     limit_id: Option<&str>,
 ) -> Option<RateLimitSnapshot> {
-    Some(parse_limit_headers(headers, limit_id, parse_credits_snapshot(headers)))
+    let mut snapshot = parse_limit_headers(headers, limit_id, parse_credits_snapshot(headers));
+    if limit_id.is_none_or(|id| id.trim().is_empty())
+        && snapshot.limit_name.is_none()
+        && snapshot.primary.is_none()
+        && snapshot.secondary.is_none()
+    {
+        snapshot.credits.as_ref()?;
+        snapshot.limit_id = None;
+    }
+    Some(snapshot)
 }
 
 fn parse_limit_headers(
@@ -147,17 +156,16 @@ pub(crate) struct RateLimitEventBody {
 pub(crate) fn rate_limit_snapshot_from_event(
     event: RateLimitEventBody,
 ) -> Option<RateLimitSnapshot> {
-    let mut malformed = false;
-    let plan_type: Option<PlanType> = parse_event_field(event.plan_type, &mut malformed);
-    let details: Option<RateLimitEventDetails> = parse_event_field(event.rate_limits, &mut malformed);
-    let credits: Option<RateLimitEventCredits> = parse_event_field(event.credits, &mut malformed);
+    let plan_type: Option<PlanType> = parse_event_field(event.plan_type);
+    let details: Option<RateLimitEventDetails> = parse_event_field(event.rate_limits);
+    let credits: Option<RateLimitEventCredits> = parse_event_field(event.credits);
     let explicit_identity = event.metered_limit_name.is_some() || event.limit_name.is_some();
-    let metered_limit_name: Option<String> = parse_event_field(event.metered_limit_name, &mut malformed);
-    let limit_name: Option<String> = parse_event_field(event.limit_name, &mut malformed);
+    let metered_limit_name: Option<String> = parse_event_field(event.metered_limit_name);
+    let limit_name: Option<String> = parse_event_field(event.limit_name);
     let (mut primary, mut secondary) = if let Some(details) = details {
         (
-            map_event_window(parse_event_field(details.primary, &mut malformed)),
-            map_event_window(parse_event_field(details.secondary, &mut malformed)),
+            map_event_window(parse_event_field(details.primary)),
+            map_event_window(parse_event_field(details.secondary)),
         )
     } else {
         (None, None)
@@ -176,14 +184,12 @@ pub(crate) fn rate_limit_snapshot_from_event(
         secondary = None;
     }
 
-    // Do not let a wholly unusable update select an unrelated default bucket.
-    if (malformed || unusable_identity)
-        && primary.is_none()
-        && secondary.is_none()
-        && credits.is_none()
-        && plan_type.is_none()
-        && limit_id.is_none()
-    {
+    // Only an actual unnamed window identifies the legacy bucket. Account
+    // observations do not select a bucket, and empty frames are not updates.
+    let limit_id = limit_id.or_else(|| {
+        (primary.is_some() || secondary.is_some()).then(|| "codex".to_string())
+    });
+    if limit_id.is_none() && credits.is_none() && plan_type.is_none() {
         return None;
     }
 
@@ -193,7 +199,7 @@ pub(crate) fn rate_limit_snapshot_from_event(
         balance: credits.balance,
     });
     Some(RateLimitSnapshot {
-        limit_id: limit_id.or_else(|| (!explicit_identity).then(|| "codex".to_string())),
+        limit_id,
         limit_name: None,
         primary,
         secondary,
@@ -211,14 +217,8 @@ fn deserialize_present_value<'de, D: serde::Deserializer<'de>>(
     Value::deserialize(deserializer).map(Some)
 }
 
-fn parse_event_field<T: DeserializeOwned>(value: Option<Value>, malformed: &mut bool) -> Option<T> {
-    match serde_json::from_value(value?) {
-        Ok(parsed) => Some(parsed),
-        Err(_) => {
-            *malformed = true;
-            None
-        }
-    }
+fn parse_event_field<T: DeserializeOwned>(value: Option<Value>) -> Option<T> {
+    serde_json::from_value(value?).ok()
 }
 
 fn deserialize_used_percent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {

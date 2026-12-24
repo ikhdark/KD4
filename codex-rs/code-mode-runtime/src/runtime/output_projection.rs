@@ -88,14 +88,6 @@ pub(super) fn extract_result_callback(
     }
 }
 
-fn is_proxy_callback(
-    _scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments,
-    mut retval: v8::ReturnValue,
-) {
-    retval.set_bool(args.get(0).is_proxy());
-}
-
 fn is_native_error_callback(
     _scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
@@ -136,7 +128,7 @@ pub(super) fn prepare(
         .run(scope)
         .and_then(|value| v8::Local::<v8::Function>::try_from(value).ok())
         .ok_or_else(|| "failed to install output projector".to_string())?;
-    let is_proxy = v8::Function::new(scope, is_proxy_callback)
+    let is_proxy = v8::Function::new(scope, super::callbacks::is_proxy_callback)
         .ok_or_else(|| "failed to install proxy guard".to_string())?;
     let boxed_kind = v8::Function::new(scope, boxed_value_kind_callback)
         .ok_or_else(|| "failed to install JSON wrapper brand checks".to_string())?;

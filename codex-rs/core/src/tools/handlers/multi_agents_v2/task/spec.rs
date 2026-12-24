@@ -21,9 +21,8 @@ pub(super) fn get_agent_task_spec() -> ToolSpec {
         GET_AGENT_TASK_TOOL,
         "Read a durable task. In the full result, use result.task.current_attempt.state, result.task.receipt, and result.task for gates, evidence and recent observations. \
          With attempt_id, recover that exact result.attempt and its sealed result.receipt at the top level, even after a follow-up; this historical result is not acceptance or current gate state. \
-         Workers with a review relation use their OWN assignment_id for the compact \
-         target handoff. Recover only needed contract, receipt or evidence fields \
-         with read_tool_output using canonical_recovery.artifact_id and the supplied JSON pointers. \
+         For compact results, recover only needed contract, receipt or evidence fields with read_tool_output. \
+         Use the top-level artifact_id (also in recovery.arguments.artifact_id when supplied) and the supplied JSON pointers. \
          A typed worker reading its own task may get the original launch capsule separately: use \
          read_tool_output with bootstrap_recovery.artifact_id and its json_pointer to read it exactly. \
          The assignment and current attempt remain the effective contract inputs. \
@@ -35,7 +34,7 @@ pub(super) fn get_agent_task_spec() -> ToolSpec {
                 (
                     "assignment_id",
                     JsonSchema::string(Some(
-                        "UUIDv7 assignment identifier from agent_control/spawn; use your own ID for evaluation handoffs.".to_string(),
+                        "UUIDv7 assignment identifier from agent_control/spawn.".to_string(),
                     )),
                 ),
                 (
@@ -169,6 +168,10 @@ pub(super) fn submit_agent_receipt_spec() -> ToolSpec {
     )
 }
 
+fn gate_attempt_schema() -> JsonSchema {
+    JsonSchema::string(Some("Exact target attempt_id from the task you evaluated. Stale verdicts are rejected; recover and evaluate the current attempt before retrying.".to_string()))
+}
+
 pub(super) fn set_agent_gate_spec() -> ToolSpec {
     function_spec(
         SET_AGENT_GATE_TOOL,
@@ -176,7 +179,7 @@ pub(super) fn set_agent_gate_spec() -> ToolSpec {
         object_schema(
             [
                 ("assignment_id", assignment_id_schema()),
-                ("expected_attempt_id", JsonSchema::string(Some("Exact target attempt_id from the task or cold review context you evaluated. Stale verdicts are rejected; recover and evaluate the current attempt before retrying.".to_string()))),
+                ("expected_attempt_id", gate_attempt_schema()),
                 (
                     "gate",
                     enum_schema(
@@ -273,6 +276,7 @@ pub(super) fn waive_agent_gate_spec() -> ToolSpec {
         object_schema(
             [
                 ("assignment_id", assignment_id_schema()),
+                ("expected_attempt_id", gate_attempt_schema()),
                 (
                     "gate",
                     enum_schema(
@@ -285,7 +289,7 @@ pub(super) fn waive_agent_gate_spec() -> ToolSpec {
                     JsonSchema::string(Some("Why the gate is safe to waive.".to_string())),
                 ),
             ],
-            &["assignment_id", "gate", "reason"],
+            &["assignment_id", "expected_attempt_id", "gate", "reason"],
         ),
     )
 }

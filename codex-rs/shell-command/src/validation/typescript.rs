@@ -5,7 +5,11 @@ pub enum TypeScriptArgument<'a> {
     Source(&'a str),
     NoEmit(bool),
     CompilerOption,
-    Project,
+    Project(&'a str),
+    AllowJs(bool),
+    CheckJs(bool),
+    NoResolve(bool),
+    IgnoreConfig(bool),
     NonCheck,
     Unknown,
 }
@@ -33,28 +37,38 @@ pub fn typescript_arguments(args: &[String]) -> impl Iterator<Item = TypeScriptA
                 Some(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric()) => CompilerOption,
                 _ => Unknown,
             },
-            "project" | "p" => {
-                args.next();
-                Project
-            }
+            "project" | "p" => match args.next() {
+                Some(path) if !path.is_empty() && !path.starts_with('-') => Project(path),
+                _ => Unknown,
+            },
             // String, number and enum options consume even a dash-prefixed value.
-            // Knowing their arity does not establish named source inputs.
+            // Never interpret that value as another switch or a source operand.
             "outdir" | "outfile" | "out" | "rootdir" | "tsbuildinfofile" | "declarationdir"
             | "baseurl" | "sourceroot" | "maproot" | "generatetrace" | "generatecpuprofile"
             | "jsx" | "jsxfactory" | "jsxfragmentfactory" | "jsximportsource" | "reactnamespace"
             | "moduleresolution" | "moduledetection" | "importsnotusedasvalues" | "newline"
             | "maxnodemodulejsdepth" | "charset" | "locale" | "ignoredeprecations"
-            | "watchfile" | "watchdirectory" | "fallbackpolling" => {
-                args.next();
-                Unknown
+            | "watchfile" | "watchdirectory" | "fallbackpolling" | "lib" | "types" | "typeroots" => {
+                match args.next() {
+                    Some(value) if !value.is_empty() && !value.starts_with('-') => CompilerOption,
+                    _ => Unknown,
+                }
             }
-            "noemit" | "strict" | "skiplibcheck" | "allowjs" | "checkjs" | "ignoreconfig"
+            "noresolve" | "esmoduleinterop" | "allowimportingtsextensions" | "resolvejsonmodule"
+            | "isolatedmodules" | "verbatimmodulesyntax" | "strictnullchecks" | "noimplicitany"
+            | "incremental" | "declaration" | "allowsyntheticdefaultimports" | "skipdefaultlibcheck"
+            | "noerrortruncation" | "noemitonerror" | "forceconsistentcasinginfilenames"
+            | "noemit" | "strict" | "skiplibcheck" | "allowjs" | "checkjs" | "ignoreconfig"
             | "pretty" | "watch" | "w" | "all" | "clean" | "dry" | "d"
             | "help" | "h" | "?" | "version" | "v" | "init" | "showconfig" | "listfilesonly" => {
                 let value = args.next_if(|v| matches!(*v, "true" | "false" | "null"));
                 let enabled = value.is_none_or(|v| v == "true");
                 match name.as_str() {
                     "noemit" => NoEmit(enabled),
+                    "allowjs" => AllowJs(enabled),
+                    "checkjs" => CheckJs(enabled),
+                    "noresolve" => NoResolve(enabled),
+                    "ignoreconfig" => IgnoreConfig(enabled),
                     "watch" | "w" | "all" | "help" | "h" | "?" | "version" | "v"
                     | "init" | "showconfig" | "listfilesonly" if enabled => NonCheck,
                     "clean" | "dry" | "d" if build && enabled => NonCheck,
@@ -86,9 +100,74 @@ pub(super) fn is_check(args: &[String]) -> bool {
             TypeScriptArgument::NoEmit(false) | TypeScriptArgument::NonCheck => return false,
             TypeScriptArgument::Source(_)
             | TypeScriptArgument::CompilerOption
-            | TypeScriptArgument::Project
+            | TypeScriptArgument::Project(_)
+            | TypeScriptArgument::AllowJs(_)
+            | TypeScriptArgument::CheckJs(_)
+            | TypeScriptArgument::IgnoreConfig(_)
+            | TypeScriptArgument::NoResolve(_)
             | TypeScriptArgument::Unknown => {}
         }
     }
     check
+}
+
+/// Only leading comment trivia can contain TypeScript path directives.
+/// Unlike module specifiers these paths need no "./" prefix.
+pub fn typescript_references(mut source: &str) -> Vec<&str> {
+    use std::sync::LazyLock;
+    static DIRECTIVE: LazyLock<Result<regex::Regex, regex::Error>> = LazyLock::new(||
+        regex::Regex::new(r#"^///\s*<reference\s+path\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*?/>"#));
+    let Ok(pattern) = &*DIRECTIVE else { return Vec::new(); };
+    let mut paths = Vec::new();
+    source = source.trim_start_matches('\u{feff}');
+    loop {
+        source = source.trim_start();
+        if source.starts_with("//") || source.starts_with("#!") {
+            let (line, rest) = source.split_once(['\n', '\r']).unwrap_or((source, ""));
+            if let Some(captures) = pattern.captures(line)
+                && let Some(path) = captures.get(1).or_else(|| captures.get(2))
+            {
+                paths.push(path.as_str());
+            }
+            source = rest;
+        } else if let Some(comment) = source.strip_prefix("/*")
+            && let Some((_, rest)) = comment.split_once("*/")
+        {
+            source = rest;
+        } else {
+            return paths;
+        }
+    }
+}
+
+/// Static imports, export-from, side-effect imports, import() and require().
+/// Recover literal spelling from the source, not the masked code or a comment.
+pub fn typescript_imports(source: &str) -> Vec<&str> {
+    use super::source::{Syntax, mask};
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    static IMPORT: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(||
+        Regex::new(r#"\b(?:from|import|(?:import|require)\s*\()\s*["']\s*["']"#));
+    let Ok(pattern) = &*IMPORT else { return Vec::new(); };
+    let code = mask(source, Syntax::JavaScript);
+    pattern.find_iter(&code).filter_map(|item| {
+        let quote = item.start() + item.as_str().find(['"', '\''])?;
+        let path = &source[quote + 1..item.end() - 1];
+        (!path.is_empty() && !path.contains(['\\', '\n', '\r'])).then_some(path)
+    }).collect()
+}
+
+/// tsconfig accepts a BOM, comments and trailing commas. Preserve strings.
+pub fn typescript_config(text: &str) -> Option<serde_json::Value> {
+    use super::source::{Syntax, mask};
+
+    let text = text.trim_start_matches('\u{feff}');
+    if let Ok(value) = serde_json::from_str(text) { return Some(value); }
+    let mut json = mask(text, Syntax::Json).into_bytes();
+    let code = mask(text, Syntax::JavaScript);
+    for (index, _) in code.match_indices(',') {
+        if code[index + 1..].trim_start().starts_with(['}', ']']) { json[index] = b' '; }
+    }
+    serde_json::from_slice(&json).ok()
 }

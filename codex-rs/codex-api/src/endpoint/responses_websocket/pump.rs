@@ -195,6 +195,7 @@ struct PendingProbePing {
 /// never sent. After the handoff, its outcome can be unknown even if the pump exits.
 struct WsSendReceipt {
     tx_result: Option<oneshot::Sender<Result<(), WsSendError>>>,
+    telemetry: Option<Arc<dyn crate::telemetry::WebsocketTelemetry>>,
     dispatch_started: bool,
 }
 
@@ -204,21 +205,32 @@ impl WsSendReceipt {
     }
 
     fn finish(mut self, result: Result<(), WsSendError>) {
-        if let Some(tx_result) = self.tx_result.take() {
-            let _ = tx_result.send(result);
+        self.resolve(result);
+    }
+
+    fn resolve(&mut self, result: Result<(), WsSendError>) {
+        let Some(tx_result) = self.tx_result.take() else { return };
+        // Notify before releasing the caller to retry. Even a dropped receiver
+        // cannot turn a command discarded before handoff into a provider call.
+        if matches!(&result, Err(WsSendError::NotSent | WsSendError::Admission(_)))
+            && let Some(observer) = &self.telemetry
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                observer.on_ws_request_not_sent();
+            })).is_err()
+        {
+            tracing::warn!("websocket non-send observer failed");
         }
+        let _ = tx_result.send(result);
     }
 }
 
 impl Drop for WsSendReceipt {
     fn drop(&mut self) {
-        if let Some(tx_result) = self.tx_result.take() {
-            let _ = tx_result.send(Err(if self.dispatch_started {
-                WsSendError::OutcomeUnknown
-            } else {
-                WsSendError::NotSent
-            }));
-        }
+        self.resolve(Err(if self.dispatch_started {
+            WsSendError::OutcomeUnknown
+        } else {
+            WsSendError::NotSent
+        }));
     }
 }
 
@@ -653,7 +665,11 @@ impl WsStream {
         &mut self,
         message: Message,
         idle_timeout: Duration,
+        telemetry: Option<Arc<dyn crate::telemetry::WebsocketTelemetry>>,
     ) -> Result<(), ApiError> {
+        // Own non-send evidence through reservation, cancellation and pump handoff.
+        let (tx_result, rx_result) = oneshot::channel();
+        let receipt = WsSendReceipt { tx_result: Some(tx_result), telemetry, dispatch_started: false };
         let dispatch_guard = codex_http_client::bind_dispatch_guard(None);
         let admission_timeout = idle_timeout.min(WEBSOCKET_DISPATCH_ADMISSION_TIMEOUT);
         let write_timeout = idle_timeout.min(WEBSOCKET_REQUEST_WRITE_TIMEOUT);
@@ -668,12 +684,7 @@ impl WsStream {
             .map_err(|_| websocket_closed_before_dispatch())?;
         let prior_write_id = self.last_write_id();
         let write_deadline = Instant::now() + write_timeout;
-        let (tx_result, rx_result) = oneshot::channel();
-        permit.send(WsCommand::Send {
-            message,
-            dispatch_guard,
-            receipt: WsSendReceipt { tx_result: Some(tx_result), dispatch_started: false },
-        });
+        permit.send(WsCommand::Send { message, dispatch_guard, receipt });
         let reason = match tokio::time::timeout_at(write_deadline, rx_result).await {
             Ok(Ok(Ok(()))) => return Ok(()),
             Ok(Ok(Err(WsSendError::NotSent))) => {

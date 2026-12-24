@@ -156,7 +156,6 @@ use crate::config::PermissionProfileState;
 use crate::context_manager::ContextManager;
 use codex_config::CONFIG_TOML_FILE;
 use codex_config::ConfigLayerSource;
-use codex_config::types::McpServerConfig;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_model_provider_info::OPENAI_PROVIDER_NAME;
 use codex_protocol::error::CodexErr;
@@ -164,11 +163,13 @@ use codex_protocol::error::Result as CodexResult;
 
 mod agent_delivery;
 mod approvals;
+pub(crate) mod candidate_review;
 mod context_contributors;
 mod context_projection;
 mod context_update;
 mod conversation_history;
 mod delegation_coverage;
+pub(crate) use delegation_coverage::PendingDelegation;
 mod event_delivery;
 mod history_replacement;
 mod item_events;
@@ -309,7 +310,7 @@ use codex_protocol::protocol::DiagnosticOrigin;
 use codex_protocol::protocol::DiagnosticOrigins;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InitialHistory;
-use codex_protocol::protocol::McpServerRefreshConfig;
+use crate::mcp::PendingMcpRefresh as McpServerRefreshConfig;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::SessionConfiguredEvent;
@@ -598,7 +599,7 @@ pub(crate) fn session_loop_termination_from_handle(
 }
 
 /// Coverage rows this session opened for a known assignment and has not closed.
-/// In-memory only: after a restart the rows stay open for the parent as before.
+/// Cache of durable sender-bound spawn rows; legacy unbound rows remain parent-owned.
 #[derive(Default)]
 pub(crate) struct DelegationDispatches(std::sync::Mutex<Vec<DelegationDispatch>>);
 

@@ -240,18 +240,6 @@ where
     })
 }
 
-/// Spawn a process attached to a PTY, returning handles for stdin, split output, and exit.
-pub async fn spawn_process(
-    program: &str,
-    args: &[String],
-    cwd: &Path,
-    env: &HashMap<String, String>,
-    arg0: &Option<String>,
-    size: TerminalSize,
-) -> Result<SpawnedProcess> {
-    spawn_process_with_inherited_fds(program, args, cwd, env, arg0, size, &[]).await
-}
-
 /// Spawn a process attached to a Windows pseudoconsole.
 pub async fn spawn_process_with_inherited_fds(
     program: &str,
@@ -459,7 +447,6 @@ fn finish_portable_pty_setup(
         exit_status,
         exit_code,
         Some(pty_handles),
-        /*resizer*/ None,
     )
     .with_output_capture(capture);
 

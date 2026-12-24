@@ -159,7 +159,47 @@ pub(super) fn spawn_agent_output_schema_v2(hide_agent_metadata: bool) -> Value {
         spawned["properties"]["nickname"] = json!({"type": ["string", "null"]});
         spawned["required"] = json!(["task_name", "nickname", "assignment_id", "attempt_id", "integration_plan", "overlap_warnings"]);
     }
-    spawned
+    json!({
+        "type": "object",
+        "oneOf": [
+            spawned,
+            {
+                "type": "object",
+                "properties": {
+                    "results": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "One launch outcome per requested assignment, in input order.",
+                        "items": {
+                            "oneOf": [
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {"const": "spawned"},
+                                        "result": {"$ref": "#/oneOf/0"}
+                                    },
+                                    "required": ["status", "result"],
+                                    "additionalProperties": false
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {"const": "failed"},
+                                        "tool_failure": {"type": "object"}
+                                    },
+                                    "required": ["status", "tool_failure"],
+                                    "additionalProperties": false
+                                }
+                            ]
+                        }
+                    },
+                    "tool_failure": {"type": "object"}
+                },
+                "required": ["results"],
+                "additionalProperties": false
+            }
+        ]
+    })
 }
 
 

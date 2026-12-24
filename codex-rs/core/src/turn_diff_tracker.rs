@@ -4,6 +4,7 @@ mod patch;
 mod rework;
 
 use export::OwnedPatchOperation;
+pub(crate) use rework::history::SessionEditHistory;
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -74,6 +75,27 @@ impl Ord for TrackedPath {
     }
 }
 
+/// Only native endpoint custody crosses an unfinished plan's turn boundary.
+/// Neither file bodies nor a clean assessment are retained.
+#[derive(Clone, Default)]
+pub(crate) struct ReviewEndpoints(std::sync::Arc<std::sync::Mutex<EndpointSet>>);
+
+#[derive(Default)]
+struct EndpointSet {
+    paths: BTreeSet<PathBuf>,
+    incomplete: bool,
+}
+
+impl ReviewEndpoints {
+    fn record(&self, path: Option<&AbsolutePathBuf>) {
+        let mut endpoints = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match path {
+            Some(path) => { endpoints.paths.insert(path.to_path_buf()); }
+            None => endpoints.incomplete = true,
+        }
+    }
+}
+
 /// Tracks the net text diff for the current turn from committed apply_patch
 /// mutations. Unattributed changes recheck only these tracked paths.
 pub struct TurnDiffTracker {
@@ -83,6 +105,7 @@ pub struct TurnDiffTracker {
     /// the warning addresses the model, not only the UI event stream.
     pending_model_warning: Option<String>,
     edit_audit: rework::EditAudit,
+    edit_history: rework::history::EditHistory,
     first_invalidation_cause: Option<serde_json::Value>,
     invalidation_causes: Vec<serde_json::Value>,
     owned_operations: VecDeque<OwnedPatchOperation>,
@@ -96,6 +119,7 @@ pub struct TurnDiffTracker {
     mutation_revision: u64,
     attributed_mutation_revision: u64,
     observed_patch_mutation: bool,
+    review: ReviewEndpoints,
     /// Command executions without admission proof that they were read-only.
     unproven_command_revision: u64,
     /// Commands classified as mutating from argv, for reporting only.
@@ -125,6 +149,7 @@ impl Default for TurnDiffTracker {
             invalidation_reported: false,
             pending_model_warning: None,
             edit_audit: rework::EditAudit::default(),
+            edit_history: rework::history::EditHistory::default(),
             first_invalidation_cause: None,
             invalidation_causes: Vec::new(),
             owned_operations: VecDeque::new(),
@@ -138,6 +163,7 @@ impl Default for TurnDiffTracker {
             mutation_revision: 0,
             attributed_mutation_revision: 0,
             observed_patch_mutation: false,
+            review: ReviewEndpoints::default(),
             unproven_command_revision: 0,
             command_mutation_intent_revision: 0,
             read_only_command_calls: HashSet::new(),
@@ -237,6 +263,7 @@ impl TurnDiffTracker {
             self.invalidation_reported = false;
         }
         self.valid = false;
+        self.review.record(None);
         self.rendered_diffs.clear();
         self.aggregate_dirty = true;
     }
@@ -248,6 +275,7 @@ impl TurnDiffTracker {
             codex_apply_patch::invalidate_change_ownership_hints();
             self.unproven_command_revision = self.unproven_command_revision.saturating_add(1);
             if classified_mutation {
+                self.review.record(None);
                 self.command_mutation_intent_revision =
                     self.command_mutation_intent_revision.saturating_add(1);
             }
@@ -338,6 +366,33 @@ impl TurnDiffTracker {
             .collect()
     }
 
+    // A valid tracker can still render a partial diff. Unavailable paths
+    // include unattributed endpoints and their affected move partners.
+    fn patch_tracking_complete(&self) -> bool {
+        self.valid && self.unavailable_paths.is_empty()
+    }
+
+    pub(crate) fn inherit_review_endpoints(&mut self, previous: &ReviewEndpoints) {
+        if std::sync::Arc::ptr_eq(&self.review.0, &previous.0) {
+            return;
+        }
+        // Hooks may already have run before plan restoration.
+        {
+            let early = self.review.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut retained = previous.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            retained.paths.extend(early.paths.iter().cloned());
+            retained.incomplete |= early.incomplete;
+        }
+        self.review = previous.clone();
+    }
+
+    pub(crate) fn review_endpoints(&self) -> Option<Vec<PathBuf>> {
+        let endpoints = self.review.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (self.patch_tracking_complete() && !endpoints.incomplete
+            && (!self.observed_patch_mutation || !self.native_patch_paths.is_empty()))
+            .then(|| endpoints.paths.iter().cloned().collect())
+    }
+
     pub(crate) fn current_mutation_revision(&self) -> u64 {
         self.mutation_revision
     }
@@ -374,7 +429,7 @@ impl TurnDiffTracker {
     }
 
     pub(crate) fn take_invalidation_warning(&mut self) -> Option<String> {
-        if (self.valid && self.unavailable_paths.is_empty()) || self.invalidation_reported {
+        if self.patch_tracking_complete() || self.invalidation_reported {
             return None;
         }
         self.invalidation_reported = true;
@@ -413,9 +468,7 @@ impl TurnDiffTracker {
                                 .any(|candidate| extension.eq_ignore_ascii_case(candidate))
                         })
                 }),
-            effects_unverified: !self.valid
-                || self.unproven_command_revision != 0
-                || !self.unavailable_paths.is_empty(),
+            effects_unverified: !self.patch_tracking_complete() || self.unproven_command_revision != 0,
         }
     }
 

@@ -32,7 +32,6 @@ use tokio::sync::Mutex;
 use codex_rollout::DiagnosticOriginSource;
 
 use crate::LoadThreadHistoryParams;
-use crate::ReadThreadByRolloutPathParams;
 use crate::ReadThreadParams;
 use crate::ResumeThreadParams;
 use crate::StoredThread;
@@ -400,19 +399,6 @@ impl LocalThreadStore {
         .ok_or_else(|| ThreadStoreError::Internal {
             message: format!("failed to load history for thread {}", params.thread_id),
         })
-    }
-
-    async fn read_thread_by_rollout_path_params(
-        &self,
-        params: ReadThreadByRolloutPathParams,
-    ) -> ThreadStoreResult<StoredThread> {
-        read_thread::read_thread_by_rollout_path(
-            self,
-            params.rollout_path,
-            params.include_archived,
-            params.include_history,
-        )
-        .await
     }
 
     /// Compaction cannot treat a projection or SQLite failure after sync as

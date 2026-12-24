@@ -6,7 +6,7 @@ use codex_protocol::models::ResponseItem;
 use super::session::Session;
 use super::turn_context::TurnContext;
 use crate::context::ContextualUserFragment;
-use crate::context_manager::is_user_turn_boundary;
+use crate::context::WorkflowCheckpoint;
 
 #[derive(Default)]
 pub(crate) struct WorkflowCheckpointState {
@@ -17,7 +17,7 @@ pub(crate) struct WorkflowCheckpointState {
 impl WorkflowCheckpointState {
     pub(super) fn note_recorded_items(&mut self, items: &[ResponseItem]) {
         for item in items {
-            let user_boundary = is_user_turn_boundary(item);
+            let user_boundary = WorkflowCheckpoint::is_instruction_boundary(item);
             let tool_output = matches!(
                 item,
                 ResponseItem::FunctionCallOutput { .. }
@@ -59,7 +59,7 @@ pub(super) async fn maybe_record_workflow_checkpoint(
     // the same snapshot owner that provides the stripped request text.
     if !base_policy.contains("<!-- policy:")
         || (!uses_embedded_policy
-            && !crate::context::WorkflowCheckpoint::has_authored_references(base_policy))
+            && !WorkflowCheckpoint::has_authored_references(base_policy))
     {
         return Ok(None);
     }
@@ -69,7 +69,7 @@ pub(super) async fn maybe_record_workflow_checkpoint(
             .workflow_checkpoint
             .take_workflow_checkpoint_due()
             .then(|| {
-                crate::context::WorkflowCheckpoint::for_history(
+                WorkflowCheckpoint::for_history(
                     state.history.raw_items(),
                     base_policy,
                     activity,
@@ -101,5 +101,5 @@ pub(super) async fn rearm_lost_workflow_checkpoint(sess: &Session, unsampled_id:
 /// Diagnose duplicate machine-readable definitions before the first sampling
 /// request. Never interpret prose or change the effective base instructions.
 pub(super) fn audit_effective_policy_preflight(text: &str) {
-    crate::context::WorkflowCheckpoint::audit_effective_policy(text);
+    WorkflowCheckpoint::audit_effective_policy(text);
 }

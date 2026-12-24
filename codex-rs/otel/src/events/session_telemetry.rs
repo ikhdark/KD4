@@ -6,7 +6,6 @@ use crate::events::emission::log_event;
 use crate::events::emission::trace_event;
 use crate::metrics::MetricTags;
 use crate::metrics::MetricsClient;
-use crate::metrics::MetricsConfig;
 use crate::metrics::MetricsError;
 use crate::metrics::PLUGIN_INSTALL_ELICITATION_SENT_METRIC;
 use crate::metrics::PLUGIN_INSTALL_SUGGESTION_METRIC;
@@ -16,7 +15,6 @@ use crate::metrics::SessionMetricTagValues;
 use crate::metrics::TURN_TTFT_DURATION_METRIC;
 use crate::metrics::runtime_metrics::RuntimeMetricsSummary;
 use crate::metrics::timer::Timer;
-use crate::provider::OtelProvider;
 use crate::sanitize_metric_tag_value;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::ThreadId;
@@ -153,7 +151,6 @@ pub struct SessionTelemetryMetadata {
 pub struct SessionTelemetry {
     pub(crate) metadata: SessionTelemetryMetadata,
     pub(crate) metrics: Option<MetricsClient>,
-    metrics_use_metadata_tags: bool,
     metrics_base: OnceLock<Arc<[KeyValue]>>,
 }
 
@@ -199,30 +196,6 @@ impl SessionTelemetry {
         self.metadata.service_name = Some(sanitize_metric_tag_value(service_name));
         self.metrics_base.take();
         self
-    }
-
-    fn replace_metrics(mut self, metrics: Option<MetricsClient>, use_metadata_tags: bool) -> Self {
-        self.metrics = metrics;
-        self.metrics_use_metadata_tags = use_metadata_tags;
-        self.metrics_base.take();
-        self
-    }
-
-    pub fn with_metrics(self, metrics: MetricsClient) -> Self {
-        self.replace_metrics(Some(metrics), true)
-    }
-
-    pub fn with_metrics_without_metadata_tags(self, metrics: MetricsClient) -> Self {
-        self.replace_metrics(Some(metrics), false)
-    }
-
-    pub fn with_metrics_config(self, config: MetricsConfig) -> MetricsResult<Self> {
-        let metrics = MetricsClient::new(config)?;
-        Ok(self.with_metrics(metrics))
-    }
-
-    pub fn with_provider_metrics(self, provider: &OtelProvider) -> Self {
-        self.replace_metrics(provider.metrics().cloned(), true)
     }
 
     fn record_metric(
@@ -402,30 +375,6 @@ impl SessionTelemetry {
         metrics.snapshot()
     }
 
-    /// Collect and discard the shared interval. Calling this on a global client
-    /// also discards observations recorded by other sessions during that interval.
-    pub fn reset_runtime_metrics(&self) {
-        if self.metrics.is_none() {
-            return;
-        }
-        if let Err(err) = self.snapshot_metrics() {
-            tracing::debug!("runtime metrics reset skipped: {err}");
-        }
-    }
-
-    /// Collect unlabeled observation sums, not wall time. `Some(empty)` is a
-    /// successfully collected zero-activity interval; `None` is unavailable.
-    /// Use `snapshot_metrics` for dimensions, lifecycle phases and turn e2e.
-    pub fn runtime_metrics_summary(&self) -> Option<RuntimeMetricsSummary> {
-        let snapshot = match self.snapshot_metrics() {
-            Ok(snapshot) => snapshot,
-            Err(_) => {
-                return None;
-            }
-        };
-        Some(RuntimeMetricsSummary::from_snapshot(&snapshot))
-    }
-
     /// One collection interval in two views. The snapshot preserves metric
     /// names, scopes and attribute points (including lifecycle and e2e), while
     /// the compact observation sums intentionally discard those dimensions.
@@ -441,9 +390,6 @@ impl SessionTelemetry {
         metrics: &MetricsClient,
         overrides: &'a [(&'a str, &'a str)],
     ) -> MetricsResult<MetricTags<'a>> {
-        if !self.metrics_use_metadata_tags {
-            return Ok(overrides.into());
-        }
         let base = if let Some(base) = self.metrics_base.get() {
             base
         } else {
@@ -466,9 +412,6 @@ impl SessionTelemetry {
     }
 
     fn metadata_tag_refs(&self) -> MetricsResult<Vec<(&str, &str)>> {
-        if !self.metrics_use_metadata_tags {
-            return Ok(Vec::new());
-        }
         SessionMetricTagValues {
             auth_mode: self.metadata.auth_mode.as_deref(),
             session_source: self.metadata.session_source.as_str(),
@@ -512,7 +455,6 @@ impl SessionTelemetry {
                 terminal_type,
             },
             metrics: crate::metrics::global(),
-            metrics_use_metadata_tags: true,
             metrics_base: OnceLock::new(),
         }
     }

@@ -47,17 +47,26 @@ impl DirectFileSystem {
         path: &'a PathUri,
         max_bytes: usize,
         open: fn(&std::path::Path) -> io::Result<(std::fs::File, std::fs::Metadata)>,
+        policy: super::snapshot::ReopenPolicy,
     ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<PathBuf>)>> {
         Box::pin(async move {
             let path = path.to_abs_path()?;
             run_cancellable_file_system_task(move |cancel| {
                 let mut source = None;
-                let bytes = read_bounded_file_sync(
+                let mut changed_name = false;
+                let bytes = super::snapshot::read_bounded_source_sync(
                     || {
                         let (file, metadata) = open(path.as_path())?;
-                        let opened = codex_file_system::resolved_file_path(&file)?;
+                        let opened = codex_file_system::resolved_file_path(&file)
+                            .map_err(|error| policy.handle_error(error))?;
                         if source.as_ref().is_some_and(|first| first != &opened) {
-                            return Err(io::Error::other(
+                            // Ordinary inspection must not fall back to an unbound range read.
+                            if matches!(policy, super::snapshot::ReopenPolicy::Snapshot) {
+                                return Err(io::Error::other("opened source changed during acquisition"));
+                            }
+                            changed_name = true;
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
                                 "opened source changed during acquisition",
                             ));
                         }
@@ -66,7 +75,10 @@ impl DirectFileSystem {
                     },
                     max_bytes,
                     &cancel,
-                )?;
+                    policy,
+                );
+                if changed_name { return Ok(None); }
+                let bytes = bytes?;
                 Ok(bytes.map(|bytes| (bytes, source)))
             })
             .await
@@ -387,12 +399,16 @@ impl ExecutorFileSystem for DirectFileSystem {
             // Like ordinary writes, this owned worker must finish after caller
             // cancellation so publication/recovery can be reconciled truthfully.
             tokio::task::spawn_blocking(move || {
-                // Preserve existing final-file-symlink write semantics. The
-                // patch delta remains inexact for that nonordinary endpoint.
-                let target = if replacement.is_some() && matches!(&retention,
-                    codex_file_system::FileMutationRetention::None
-                    | codex_file_system::FileMutationRetention::RetainReplaced
-                    | codex_file_system::FileMutationRetention::RestoreDeleted(_)) {
+                // Only ordinary writes follow final links. A patch must
+                // already expect an existing file and bind its opened target;
+                // creates, ledger writes and rollback never follow a new link.
+                use codex_file_system::FileMutationRetention;
+                let follow = match &retention {
+                    FileMutationRetention::None | FileMutationRetention::RetainReplaced => true,
+                    FileMutationRetention::PatchPublish { .. } => expected.is_some(),
+                    _ => false,
+                };
+                let target = if replacement.is_some() && follow {
                     codex_file_system::resolve_symlink_write_paths(path.as_path())?.write_path
                 } else {
                     path.as_path().to_path_buf()
@@ -477,7 +493,7 @@ impl ExecutorFileSystem for DirectFileSystem {
         max_bytes: usize,
         _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<PathBuf>)>> {
-        Self::bounded_source(path, max_bytes, regular_file::open_sync)
+        Self::bounded_source(path, max_bytes, regular_file::open_sync, super::snapshot::ReopenPolicy::Snapshot)
     }
 
     fn read_file_bounded_no_follow<'a>(
@@ -486,7 +502,7 @@ impl ExecutorFileSystem for DirectFileSystem {
         max_bytes: usize,
         _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<PathBuf>)>> {
-        Self::bounded_source(path, max_bytes, codex_file_system::open_guarded_file_no_follow)
+        Self::bounded_source(path, max_bytes, codex_file_system::open_guarded_file_no_follow, super::snapshot::ReopenPolicy::Guarded)
     }
 
     fn read_file_bounded_confined<'a>(

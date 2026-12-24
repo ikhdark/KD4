@@ -1,7 +1,7 @@
 use crate::runtime::StateRuntime;
+use crate::thread_metadata_codec;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionSource;
-use serde_json::Value;
 use sqlx::QueryBuilder;
 use sqlx::Row;
 use sqlx::Sqlite;
@@ -511,18 +511,6 @@ ON CONFLICT(child_thread_id) DO NOTHING
         Ok(true)
     }
 
-    pub(super) async fn insert_thread_spawn_edge_from_source_if_absent(
-        &self,
-        child_thread_id: ThreadId,
-        source: &str,
-    ) -> anyhow::Result<()> {
-        let Some(parent_thread_id) = thread_spawn_parent_thread_id_from_source_str(source) else {
-            return Ok(());
-        };
-        self.infer_thread_spawn_edge_if_absent(parent_thread_id, child_thread_id)
-            .await
-    }
-
     /// Persist lineage inferred from history, typically after a metadata write.
     ///
     /// An explicitly deleted endpoint means the edge is intentionally absent: the
@@ -634,7 +622,7 @@ END
 }
 
 pub(super) fn thread_spawn_parent_thread_id_from_source_str(source: &str) -> Option<ThreadId> {
-    let parsed_source = serde_json::from_str(source)
-        .or_else(|_| serde_json::from_value::<SessionSource>(Value::String(source.to_string())));
-    parsed_source.ok()?.parent_thread_id()
+    thread_metadata_codec::decode::<SessionSource>(source)
+        .ok()?
+        .parent_thread_id()
 }

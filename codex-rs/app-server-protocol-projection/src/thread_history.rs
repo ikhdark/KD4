@@ -73,10 +73,26 @@ pub fn turn_abort_status(reason: &TurnAbortReason) -> TurnStatus {
     }
 }
 
-fn turn_error(payload: &ErrorEvent) -> TurnError {
+/// Acknowledges an accepted start without claiming observed timestamps or loaded items.
+pub fn turn_start_acknowledgment(turn_id: String) -> Turn {
+    Turn {
+        id: turn_id,
+        items: Vec::new(),
+        items_view: TurnItemsView::NotLoaded,
+        error: None,
+        status: TurnStatus::InProgress,
+        started_at: None,
+        completed_at: None,
+        duration_ms: None,
+        timing: None,
+        surfaced_result: None,
+    }
+}
+
+pub fn turn_error_from_event(payload: ErrorEvent) -> TurnError {
     TurnError {
-        message: payload.message.clone(),
-        codex_error_info: payload.codex_error_info.clone().map(Into::into),
+        message: payload.message,
+        codex_error_info: payload.codex_error_info.map(Into::into),
         additional_details: None,
     }
 }
@@ -334,6 +350,7 @@ pub struct ThreadHistoryBuilder {
     shutdown: shutdown::CommandShutdowns,
     // Keep the earliest retained owner when a rollout reuses a turn ID.
     finished_turn_indexes: HashMap<String, Vec<usize>>,
+    ambiguous_turn_ids: bool,
     finished_item_indexes: Vec<HashMap<String, usize>>,
     current_turn: Option<PendingTurn>,
     rollback_eligible_turn_ids: std::collections::HashSet<String>,
@@ -342,6 +359,13 @@ pub struct ThreadHistoryBuilder {
     current_rollout_index: usize,
     next_rollout_index: usize,
     active_change_set: Option<ThreadHistoryChangeAccumulator>,
+}
+
+pub fn ambiguous_turn_id_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "rollout contains repeated turn IDs; history cannot be indexed unambiguously",
+    )
 }
 
 impl Default for ThreadHistoryBuilder {
@@ -361,6 +385,7 @@ impl ThreadHistoryBuilder {
             turns: Vec::new(),
             shutdown: shutdown::CommandShutdowns::default(),
             finished_turn_indexes: HashMap::new(),
+            ambiguous_turn_ids: false,
             finished_item_indexes: Vec::new(),
             current_turn: None,
             rollback_eligible_turn_ids: std::collections::HashSet::new(),
@@ -770,7 +795,7 @@ impl ThreadHistoryBuilder {
             }
             pending.turn.status = TurnStatus::Failed;
             if !self.omit_page_payloads {
-                pending.turn.error = Some(turn_error(payload));
+                pending.turn.error = Some(turn_error_from_event(payload.clone()));
             }
             self.record_changed_turn(self.turns.len());
         }
@@ -823,9 +848,19 @@ impl ThreadHistoryBuilder {
         }
     }
 
+    /// ID-keyed indexes cannot distinguish two simultaneously retained turns.
+    /// A later rollback cannot repair an already merged incremental index.
+    pub fn ensure_unambiguous_turn_ids(&self) -> std::io::Result<()> {
+        if self.ambiguous_turn_ids {
+            return Err(ambiguous_turn_id_error());
+        }
+        Ok(())
+    }
+
     fn handle_turn_started(&mut self, payload: &TurnStartedEvent) {
         self.implicit_raw_boundaries.inputs.clear();
         self.finish_current_turn();
+        self.ambiguous_turn_ids |= self.finished_turn_indexes.contains_key(&payload.turn_id);
         let turn = self.new_turn(
             payload.turn_id.clone(),
             TurnStatus::InProgress,
@@ -851,7 +886,7 @@ impl ThreadHistoryBuilder {
         let turn = &mut self.turns[index];
         if let Some(error) = &payload.error {
             turn.status = TurnStatus::Failed;
-            turn.error = (!self.omit_page_payloads).then(|| turn_error(error));
+            turn.error = (!self.omit_page_payloads).then(|| turn_error_from_event(error.clone()));
         } else {
             match turn.status {
                 TurnStatus::InProgress | TurnStatus::Completed => turn.status = TurnStatus::Completed,

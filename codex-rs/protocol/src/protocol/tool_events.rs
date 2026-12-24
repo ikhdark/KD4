@@ -86,13 +86,11 @@ pub enum HookSource {
     System,
     User,
     Project,
-    Mdm,
     SessionFlags,
     Plugin,
     CloudRequirements,
     CloudManagedConfig,
     LegacyManagedConfigFile,
-    LegacyManagedConfigMdm,
     #[default]
     Unknown,
 }
@@ -104,13 +102,11 @@ impl HookSource {
             Self::System => "system",
             Self::User => "user",
             Self::Project => "project",
-            Self::Mdm => "mdm",
             Self::SessionFlags => "session_flags",
             Self::Plugin => "plugin",
             Self::CloudRequirements => "cloud_requirements",
             Self::CloudManagedConfig => "cloud_managed_config",
             Self::LegacyManagedConfigFile => "legacy_managed_config_file",
-            Self::LegacyManagedConfigMdm => "legacy_managed_config_mdm",
             Self::Unknown => "unknown",
         }
     }

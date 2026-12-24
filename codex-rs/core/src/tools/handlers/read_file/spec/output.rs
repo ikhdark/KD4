@@ -1,3 +1,4 @@
+use codex_protocol::artifact::EnclosureStatus;
 use codex_tool_artifacts::ToolOutputSelectorStatus;
 use codex_tool_artifacts::source::ReadMode;
 use codex_tool_artifacts::source::UNCHANGED_SELECTION_STATUS;
@@ -166,6 +167,7 @@ pub(super) fn read_file_output_schema(selector: &JsonSchema) -> serde_json::Valu
             "selector_index":{"type":"integer","minimum":0}, "selector":{"type":"object","description":"Original selector when it fits; an excerpt otherwise. Use selector_index to retry the original."},
             "selector_excerpt":{"const":true},
             "parse_complete":{"type":"boolean","description":"Whether the parser completed without syntax recovery."},
+            "enclosure_status":{"type":"string","enum":EnclosureStatus::ALL,"description":"Failed enclosing lookup only. not_found requires a complete index and lookup; it does not establish line delivery."},
             "status":{"const":INVALID_SELECTOR_STATUS}, "complete":{"const":false}, "message":{"type":"string"},
             "source_sha256":{"type":"string", "description":"Compatibility field for this diagnostic's canonical snapshot hash, not the original UTF-16 byte hash."}, "omitted_candidates":{"type":["integer","null"],"minimum":0,"description":"Undelivered candidates, or null if the scan was incomplete."},
             "candidates":{"type":"array","maxItems":8,"items":{"type":"object","properties":{

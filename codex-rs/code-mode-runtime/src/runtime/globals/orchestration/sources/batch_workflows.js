@@ -302,7 +302,7 @@ function installBatchWorkflows(walkStructured) {
       check(page.delivered_selection_complete === true,
         fileReadFailure(page, "incomplete retained search page"), pages);
     }
-    return { path, source_sha256: first.source_sha256, pages, matches, hydrated_ranges,
+    return { path, ...readIdentity(first), pages, matches, hydrated_ranges,
       match_count: matches.length, start_byte: requested.start_byte ?? 0, search_exhausted: true };
   });
 
@@ -332,7 +332,7 @@ function installBatchWorkflows(walkStructured) {
       if (row.status === BatchStatus.Rejected) return { path, status: row.status, reason: row.reason };
       const window = row.value.line_windows[i];
       return { path, status: window.requested_end === undefined ? WindowStatus.Complete : WindowStatus.Clipped,
-        source_sha256: row.value.initial.source_sha256, ...window };
+        ...readIdentity(row.value.initial), ...window };
     });
     return { rows, windows, complete: windows.every(w => w.status === WindowStatus.Complete) };
   });

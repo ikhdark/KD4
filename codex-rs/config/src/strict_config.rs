@@ -1,11 +1,9 @@
 //! Strict config validation built on top of serde's ignored-field tracking.
 
-use crate::config_toml::AgentsToml;
 use crate::config_toml::ConfigToml;
 use crate::config_toml::LegacyAgentRoleToml;
 use crate::diagnostics::ConfigDiagnosticSource;
 use crate::diagnostics::ConfigError;
-use crate::diagnostics::config_error_from_toml_for_source;
 use crate::diagnostics::config_error_from_typed_toml_path;
 use crate::diagnostics::default_range;
 use crate::diagnostics::span_for_toml_key_path;
@@ -17,19 +15,6 @@ use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 use std::path::Path;
 use toml::Value as TomlValue;
-
-pub fn config_error_from_ignored_toml_fields<T: DeserializeOwned>(
-    path: impl AsRef<Path>,
-    contents: &str,
-) -> Option<ConfigError> {
-    let source = ConfigDiagnosticSource::Path(path.as_ref());
-    match toml::from_str::<TomlValue>(contents) {
-        Ok(value) => {
-            config_error_from_ignored_toml_value_fields_for_source::<T>(source, contents, value)
-        }
-        Err(err) => Some(config_error_from_toml_for_source(source, contents, err)),
-    }
-}
 
 pub(crate) fn config_error_from_ignored_config_layer_toml_value_fields_for_source_name(
     source_name: &str,
@@ -131,7 +116,7 @@ fn config_error_from_ignored_toml_value_fields_for_source<T: DeserializeOwned>(
     value: TomlValue,
 ) -> Option<ConfigError> {
     let unknown_feature_path = unknown_feature_toml_value_path(&value);
-    let unknown_flattened_path = unknown_flattened_toml_value_path::<T>(&value);
+    let unknown_flattened_path = unknown_flattened_config_path(&value, &|_| true);
     let mut first_ignored_path = None;
     let mut ignored_callback = |ignored_path: serde_ignored::Path<'_>| {
         record_first_ignored_path(&mut first_ignored_path, &ignored_path, &|_| true);
@@ -176,29 +161,6 @@ fn first_ignored_toml_value_path<T: DeserializeOwned>(
 // Serde replays flattened fields outside serde_ignored's wrapper. Validate
 // those boundaries separately, using the owning types rather than duplicating
 // their fixed field lists. Ordinary config deserialization remains permissive.
-fn unknown_flattened_toml_value_path<T>(value: &TomlValue) -> Option<Vec<String>> {
-    // The public helper is also used directly with these flattened owner types.
-    // Route those through the same validator without adding a Serialize/Schema
-    // bound to the existing generic deserialization API.
-    let owner = std::any::type_name::<T>();
-    if owner == std::any::type_name::<AgentsToml>() {
-        return value
-            .as_table()
-            .and_then(|agents| unknown_legacy_agent_role_field(agents, &[], &|_| true));
-    }
-    let prefix: &[&str] = if owner == std::any::type_name::<crate::types::AppsConfigToml>() { &["apps"] }
-        else if owner == std::any::type_name::<crate::types::AppConfig>() { &["apps", "_strict"] }
-        else if owner == std::any::type_name::<crate::types::AppToolsConfig>() { &["apps", "_strict", "tools"] }
-        else if owner == std::any::type_name::<crate::types::Tui>() { &["tui"] }
-        else { return unknown_flattened_config_path(value, &|_| true); };
-    let mut wrapped = value.clone();
-    for component in prefix.iter().rev() {
-        wrapped = TomlValue::Table(toml::map::Map::from_iter([(component.to_string(), wrapped)]));
-    }
-    unknown_flattened_config_path(&wrapped, &|_| true)
-        .map(|path| path.into_iter().skip(prefix.len()).collect())
-}
-
 fn unknown_flattened_config_path(
     value: &TomlValue,
     matches: &impl Fn(&[String]) -> bool,

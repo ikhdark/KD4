@@ -4,9 +4,6 @@ use super::for_each_schema_child;
 use super::for_each_schema_child_mut;
 use super::local_definition_name;
 use super::string_literal;
-use crate::export::EXPERIMENTAL_LOGIN_ACCOUNT_TAGS;
-use crate::export::LOGIN_ACCOUNT_PARAMS;
-use crate::export::LOGIN_ACCOUNT_TAG;
 use codex_app_server_protocol_types as types;
 use serde_json::Map;
 use serde_json::Value;
@@ -48,7 +45,6 @@ fn filter_experimental_fields_in_root(
         remove_property_from_schema(schema, field.field_name);
     }
     constrain_stable_request(&title, schema);
-    filter_experimental_login_variants(&title, schema);
     describe_stable_sandbox(&title, schema);
 }
 
@@ -74,22 +70,6 @@ fn constrain_stable_request(name: &str, schema: &mut Value) {
             properties.insert("dynamicToolExecutor".into(), json!({"const": false}));
         }
         _ => {}
-    }
-}
-
-fn filter_experimental_login_variants(name: &str, schema: &mut Value) {
-    if !definition_matches_type(name, LOGIN_ACCOUNT_PARAMS) {
-        return;
-    }
-    for keyword in ["oneOf", "anyOf"] {
-        if let Some(arms) = schema.get_mut(keyword).and_then(Value::as_array_mut) {
-            retain_method_union_arms(arms, |arm| {
-                arm.get("properties")
-                    .and_then(|properties| properties.get(LOGIN_ACCOUNT_TAG))
-                    .and_then(string_literal)
-                    .is_none_or(|tag| !EXPERIMENTAL_LOGIN_ACCOUNT_TAGS.contains(&tag))
-            });
-        }
     }
 }
 
@@ -133,7 +113,6 @@ fn filter_experimental_fields_in_definitions_map(
             remove_property_from_schema(def_schema, field.field_name);
         }
         constrain_stable_request(def_name, def_schema);
-        filter_experimental_login_variants(def_name, def_schema);
         describe_stable_sandbox(def_name, def_schema);
     }
 }

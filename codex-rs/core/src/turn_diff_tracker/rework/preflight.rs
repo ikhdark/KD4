@@ -12,6 +12,7 @@ use super::TurnDiffTracker;
 #[serde(rename_all = "snake_case")]
 enum ProposedEndpoint {
     PreimageChanged,
+    PriorTurnEdit,
     PriorNetZero,
     RestoresBaseline,
     ReversesLastWrite,
@@ -25,7 +26,12 @@ impl TurnDiffTracker {
     /// incomplete. The committed audit alone attributes actual overlap: a
     /// prepared change can still be cancelled, rebased or partially published.
     pub(crate) fn review_reedit(&self, environment: &str, action: &ApplyPatchAction) -> Option<Value> {
-        if !self.valid || self.native_patch_paths.is_empty() {
+        if !self.valid {
+            return None;
+        }
+        let history = self.edit_history.files();
+        let cold_turn = self.native_patch_paths.is_empty();
+        if cold_turn && history.is_empty() {
             return None;
         }
         let mut results = Vec::new();
@@ -33,7 +39,9 @@ impl TurnDiffTracker {
         let mut review = |spelling: std::path::PathBuf, source: Option<&str>, proposed: Option<&str>| {
             let spelling = TrackedPath::new(environment, &spelling);
             let path = self.endpoint_by_spelling.get(&spelling).unwrap_or(&spelling);
-            if !self.native_patch_paths.contains_key(path) {
+            let prior = history.get(path);
+            let this_turn = self.native_patch_paths.contains_key(path);
+            if !this_turn && prior.is_none() {
                 return;
             }
             let edits = self.edit_audit.files.get(path);
@@ -41,7 +49,9 @@ impl TurnDiffTracker {
             let baseline = self.baseline_by_path.get(path).map(|item| item.content.as_str());
             // A delete, move or revised instruction can end the overlap streak
             // without erasing a known endpoint (including known absence).
-            let state = if self.unavailable_paths.contains(path) {
+            let state = if !this_turn {
+                ProposedEndpoint::PriorTurnEdit
+            } else if self.unavailable_paths.contains(path) {
                 ProposedEndpoint::Unavailable
             } else if source != tracked {
                 ProposedEndpoint::PreimageChanged
@@ -62,6 +72,7 @@ impl TurnDiffTracker {
                 self.display_path(path),
                 edits.map(|prior| (prior.first, prior.last, prior.writes)),
                 state,
+                prior,
             ));
         };
         for (uri, change) in action.changes() {
@@ -72,7 +83,12 @@ impl TurnDiffTracker {
                 }
                 ApplyPatchFileChange::Delete { content } => review(path, Some(content), None),
                 ApplyPatchFileChange::Update { new_content, move_path, .. } => {
-                    let source = sources.get_or_insert_with(|| action.preview_preimages()).get(uri).copied();
+                    // Session totals alone never justify rebuilding preimages.
+                    let source = if cold_turn {
+                        None
+                    } else {
+                        sources.get_or_insert_with(|| action.preview_preimages()).get(uri).copied()
+                    };
                     if let Some(dest) = move_path {
                         review(path, source, None);
                         review(dest.to_path_buf(), action.destination_preimage(dest), Some(new_content));
@@ -85,11 +101,11 @@ impl TurnDiffTracker {
         if results.is_empty() {
             return None;
         }
-        results.sort_unstable();
+        results.sort_unstable_by(|a, b| (&a.0, a.1, &a.2).cmp(&(&b.0, b.1, &b.2)));
         let total = results.len();
-        let files = results.into_iter().take(8).map(|(path, streak, state)| {
+        let files = results.into_iter().take(8).map(|(path, streak, state, prior)| {
             json!({
-                "path": path, "proposed_endpoint": state,
+                "path": path, "proposed_endpoint": state, "prior_publication": prior,
                 "continuous_edits": streak.map(|(first, last, writes)| json!({
                     "first_operation": first, "last_operation": last, "prior_writes": writes,
                 })),

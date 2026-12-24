@@ -5,7 +5,6 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::handlers::apply_granted_turn_permissions;
 use codex_apply_patch::ApplyPatchAction;
-use codex_apply_patch::ApplyPatchFileChange;
 use codex_exec_server::ExecutorFileSystem;
 use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::models::FileSystemPermissions;
@@ -16,83 +15,138 @@ use codex_sandboxing::policy_transforms::normalize_additional_permissions;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 
-// A vendor directory, a caller's provenance claim, or a digest supplied in
-// the patch is not evidence. Match the final bytes to a regular member of an
-// independently pinned archive, and only for one create-only write. Updates,
-// moves, test launches, and all other permissions retain their normal rules.
-async fn preserves_pinned_upstream(
-    action: &ApplyPatchAction,
-    fs: &dyn ExecutorFileSystem,
-    sandbox: &codex_file_system::FileSystemSandboxContext,
-) -> bool {
-    const COMMIT: &str = "3acc79c0c841844675bc53a605922dbfc441e750";
-    const ARCHIVE_SHA256: &str = "f2893d0562f9445fb2510f84ead290919f80b978e38432d91615b70f5033bf41";
+mod upstream {
+    //! Only immutable build inputs supply pins. Never trust a caller's digest,
+    //! the patch, or a lockfile from the mutable target checkout.
+    use codex_apply_patch::{ApplyPatchAction, ApplyPatchFileChange};
+    use codex_exec_server::ExecutorFileSystem;
+    use codex_utils_path_uri::PathUri;
+    use serde::Deserialize;
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::sync::LazyLock;
+
     const MAX_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
 
-    let Some((path, ApplyPatchFileChange::Add { content })) = action.changes().iter().next()
-    else {
-        return false;
-    };
-    if !action.is_single_creation(path, content) || content.len() > MAX_ARCHIVE_BYTES {
-        return false;
+    struct Pin {
+        destination: String,
+        member_root: String,
+        archive: String,
+        sha256: String,
     }
-    let Some((archive, member)) = action.cwd.ancestors().find_map(|root| {
-        let upstream = root.join("third_party/cargo").ok()?;
-        if !path.starts_with(&upstream) {
-            return None;
+
+    fn bootstrap_pin() -> Option<Pin> {
+        // Use the same immutable upstream identity as the shipped build owner.
+        let script = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/build/build-vendored-cargo.ps1"));
+        let value = |prefix: &str| script.lines().find_map(|line| line.strip_prefix(prefix))?.strip_suffix('\'');
+        let commit = value("$commit = '")?;
+        let digest = value("$archiveDigest = '")?;
+        let project = script.lines().find_map(|line| line.strip_prefix("$archiveName = \""))?
+            .strip_suffix("-$commit.tar.gz\"")?;
+        if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        Some(Pin {
+            destination: project.into(),
+            member_root: format!("{project}-{commit}"),
+            archive: format!("{project}-{commit}.tar.gz"),
+            sha256: digest.into(),
+        })
+    }
+
+    static PINS: LazyLock<Vec<Pin>> = LazyLock::new(|| {
+        #[derive(Deserialize)]
+        struct Lock { package: Vec<Package> }
+        #[derive(Deserialize)]
+        struct Package {
+            name: String,
+            version: String,
+            source: Option<String>,
+            checksum: Option<String>,
         }
-        let mut components = Vec::new();
-        for part in path.ancestors().take_while(|part| part != &upstream) {
-            let name = part.basename()?;
-            if name.is_empty() || matches!(name.as_str(), "." | "..")
-                || name.contains(['/', '\\', ':'])
-            {
-                return None;
+
+        let mut pins: Vec<_> = bootstrap_pin().into_iter().collect();
+        // Official registry packages have an independently pinned archive hash
+        // and a versioned member prefix. Git/path dependencies do not.
+        if let Ok(lock) = toml::from_str::<Lock>(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.lock"))) {
+            for package in lock.package {
+                if package.source.as_deref() != Some("registry+https://github.com/rust-lang/crates.io-index") { continue; }
+                let Some(sha256) = package.checksum else { continue; };
+                let stem = format!("{}-{}", package.name, package.version);
+                pins.push(Pin {
+                    destination: stem.clone(),
+                    archive: format!("{stem}.crate"),
+                    member_root: stem,
+                    sha256,
+                });
             }
+        }
+        pins
+    });
+
+    fn resolve(root: &PathUri, path: &PathUri) -> Option<(PathUri, String, &'static Pin)> {
+        let vendor = root.join("third_party").ok()?;
+        if !path.starts_with(&vendor) { return None; }
+        let mut components = Vec::new();
+        for part in path.ancestors().take_while(|part| part != &vendor) {
+            let name = part.basename()?;
+            if name.is_empty() || name.ends_with(['.', ' ']) || name.contains(['/', '\\', ':']) { return None; }
             components.push(name);
         }
+        let destination = components.pop()?;
+        if components.is_empty() { return None; }
+        let pin = PINS.iter().find(|pin| pin.destination == destination)?;
         components.reverse();
-        let member = format!("cargo-{COMMIT}/{}", components.join("/"));
-        let archive = root.join(&format!(".scratch/cargo-{COMMIT}.tar.gz")).ok()?;
-        Some((archive, member))
-    }) else {
-        return false;
-    };
-    let Ok(Some(bytes)) = fs.read_file_bounded(&archive, MAX_ARCHIVE_BYTES, Some(sandbox)).await
-    else {
-        return false;
-    };
-    let expected = content.as_bytes().to_vec();
-    tokio::task::spawn_blocking(move || {
-        use sha2::{Digest, Sha256};
-        use std::io::Read;
+        let member = format!("{}/{}", pin.member_root, components.join("/"));
+        let archive = root.join(&format!(".scratch/{}", pin.archive)).ok()?;
+        Some((archive, member, pin))
+    }
 
-        if hex::encode(Sha256::digest(&bytes)) != ARCHIVE_SHA256 {
-            return false;
-        }
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
-        let Ok(entries) = archive.entries() else {
+    pub(super) async fn preserves_pinned_upstream(
+        action: &ApplyPatchAction,
+        fs: &dyn ExecutorFileSystem,
+        sandbox: &codex_file_system::FileSystemSandboxContext,
+    ) -> bool {
+        let Some((path, ApplyPatchFileChange::Add { content })) = action.changes().iter().next() else {
             return false;
         };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                return false;
-            };
-            if entry.path_bytes().as_ref() != member.as_bytes() {
-                continue;
+        if !action.is_single_creation(path, content) || content.len() > MAX_ARCHIVE_BYTES { return false; }
+        if !action.mutation_endpoints().all(|(requested, actual)| requested == actual) { return false; }
+        let Some((archive, member, pin)) = action.cwd.ancestors().find_map(|root| resolve(&root, path))
+            else { return false; };
+        let Ok(Some(bytes)) = fs.read_file_bounded(&archive, MAX_ARCHIVE_BYTES, Some(sandbox)).await
+            else { return false; };
+        let expected = content.as_bytes().to_vec();
+        tokio::task::spawn_blocking(move || {
+            if hex::encode(Sha256::digest(&bytes)) != pin.sha256 { return false; }
+            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+            let Ok(entries) = archive.entries() else { return false; };
+            let mut found = false;
+            for entry in entries {
+                let Ok(entry) = entry else { return false; };
+                if entry.path_bytes().as_ref() != member.as_bytes() { continue; }
+                if found || !entry.header().entry_type().is_file() || entry.size() != expected.len() as u64 {
+                    return false;
+                }
+                let mut source = Vec::new();
+                if entry.take(expected.len() as u64).read_to_end(&mut source).is_err() || source != expected {
+                    return false;
+                }
+                found = true;
             }
-            if !entry.header().entry_type().is_file() || entry.size() != expected.len() as u64 {
-                return false;
-            }
-            let mut source = Vec::new();
-            return entry
-                .take(expected.len() as u64)
-                .read_to_end(&mut source)
-                .is_ok()
-                && source == expected;
-        }
-        false
-    }).await.unwrap_or(false)
+            found
+        }).await.unwrap_or(false)
+    }
+}
+use upstream::preserves_pinned_upstream;
+
+pub(crate) fn publication_refusal(
+    source: &PathUri, before: Option<&str>, destination: &PathUri, after: &str,
+) -> Option<&'static str> {
+    use codex_shell_command::validation::{source_authors_test, source_declares_test, ValidationPolicyClassification};
+    let authored = match before {
+        None => source_declares_test(destination.as_str(), after),
+        Some(before) => source_authors_test(source.as_str(), before, destination.as_str(), after),
+    };
+    authored.then_some(ValidationPolicyClassification::TEST_CREATION_REFUSAL)
 }
 
 pub(in crate::tools::handlers) async fn refuse_test_creation(
@@ -100,67 +154,18 @@ pub(in crate::tools::handlers) async fn refuse_test_creation(
     fs: &dyn ExecutorFileSystem,
     sandbox: &codex_file_system::FileSystemSandboxContext,
 ) -> Result<(), FunctionCallError> {
-    use codex_shell_command::validation::ValidationPolicyClassification;
-    use codex_shell_command::validation::source_declares_test;
-
-    let creates_test = action.changes().iter().any(|(path, change)| match change {
-        ApplyPatchFileChange::Add { content } => source_declares_test(&path.to_string(), content),
-        ApplyPatchFileChange::Update { unified_diff, move_path, new_content } => {
-            let name = move_path.as_ref().unwrap_or(path).to_string();
-            if move_path.is_some()
-                && !source_declares_test(&path.to_string(), new_content)
-                && source_declares_test(&name, new_content)
-            {
-                return true;
-            }
-            let mut removed = Vec::new();
-            let mut added = Vec::new();
-            for line in unified_diff.lines() {
-                if line.starts_with("+++") || line.starts_with("---") {
-                    continue;
-                }
-                if let Some(line) = line.strip_prefix('-')
-                    && source_declares_test(&name, line)
-                {
-                    removed.push(line.trim());
-                } else if let Some(line) = line.strip_prefix('+')
-                    && source_declares_test(&name, line)
-                {
-                    added.push(line.trim());
-                }
-            }
-            added.into_iter().any(|line| {
-                if let Some(index) = removed.iter().position(|prior| *prior == line) {
-                    removed.swap_remove(index);
-                    false
-                } else {
-                    true
-                }
-            })
-        }
-        ApplyPatchFileChange::Delete { .. } => false,
-    });
-    if creates_test && !preserves_pinned_upstream(action, fs, sandbox).await {
-        return Err(FunctionCallError::RespondToModel(
-            ValidationPolicyClassification::TEST_CREATION_REFUSAL.into(),
-        ));
+    if let Err(reason) = action.check_publications(publication_refusal)
+        && !preserves_pinned_upstream(action, fs, sandbox).await
+    {
+        return Err(FunctionCallError::RespondToModel(reason.into()));
     }
     Ok(())
 }
 
 pub(in crate::tools::handlers) fn file_paths_for_action(action: &ApplyPatchAction) -> Vec<PathUri> {
-    let mut keys = Vec::new();
-    for (path, change) in action.changes() {
-        keys.push(path.clone());
-
-        if let ApplyPatchFileChange::Update { move_path, .. } = change
-            && let Some(dest) = move_path
-        {
-            keys.push(dest.clone());
-        }
-    }
-
-    keys
+    action.mutation_endpoints().flat_map(|(path, endpoint)| {
+        std::iter::once(path.clone()).chain((path != endpoint).then(|| endpoint.clone()))
+    }).collect()
 }
 
 fn write_permissions_for_paths(

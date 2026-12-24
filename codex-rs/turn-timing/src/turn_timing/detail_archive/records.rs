@@ -90,6 +90,7 @@ pub(in crate::turn_timing) struct ArchivedPhysicalAttempt {
     pub sampling_request_id: String,
     pub physical_attempt_id: String,
     pub was_dispatched: bool,
+    pub proven_unsent: bool,
     pub response_created: bool,
     pub request_sha256: Option<String>,
     pub section_sha256: Option<BTreeMap<String, String>>,
@@ -131,6 +132,7 @@ impl ArchivedRequest {
             vector_with_heap_bytes(&request.physical_attempt_ids, String::capacity),
             vector_bytes(&request.progress_kinds),
             set_string_bytes(&request.dispatched_attempt_ids),
+            set_string_bytes(&request.proven_unsent_attempt_ids),
             set_string_bytes(&request.retry_source_response_created_ids),
             string_map_bytes(&request.stream_delivery_by_attempt),
             string_map_bytes(&request.request_sha256_by_attempt),
@@ -159,6 +161,7 @@ impl Serialize for ArchivedRequest {
             failure_fingerprint: Option<&'a str>,
             structured_action_fingerprint: Option<&'a str>,
             dispatched_attempt_ids: &'a BTreeSet<String>,
+            proven_unsent_attempt_ids: &'a BTreeSet<String>,
         }
         Record {
             timing: row,
@@ -169,6 +172,7 @@ impl Serialize for ArchivedRequest {
             failure_fingerprint: self.request.failure_fingerprint.as_deref(),
             structured_action_fingerprint: self.request.structured_action_fingerprint.as_deref(),
             dispatched_attempt_ids: &self.request.dispatched_attempt_ids,
+            proven_unsent_attempt_ids: &self.request.proven_unsent_attempt_ids,
         }.serialize(serializer)
     }
 }

@@ -149,7 +149,6 @@ pub struct ToolDispatchTiming {
     sampling_generation_id: SamplingGenerationId,
     lifecycle: StdMutex<ToolLifecycleTrace>,
     timer_waits: StdMutex<TimerWaitHistory>,
-    retry_count: AtomicU32,
     reentry_count: AtomicU32,
     item_accepted_at: Instant,
     first_poll_at: OnceLock<Instant>,
@@ -165,6 +164,9 @@ pub struct ToolDispatchTiming {
 }
 
 impl ToolDispatchTiming {
+    // Re-entering an output wait is not a new execution attempt. Preserve the
+    // protocol's retry count separately from the observed reentry count.
+    const RETRY_COUNT: u32 = 0;
 
     pub fn new_with_turn_clock(
         turn_timing: Arc<TurnTimingState>,
@@ -185,7 +187,6 @@ impl ToolDispatchTiming {
             sampling_generation_id,
             lifecycle: StdMutex::default(),
             timer_waits: StdMutex::default(),
-            retry_count: AtomicU32::new(0),
             reentry_count: AtomicU32::new(0),
             item_accepted_at,
             first_poll_at: OnceLock::new(),
@@ -256,7 +257,7 @@ impl ToolDispatchTiming {
             boundary,
             at_ms,
             context: self.turn_timing.lifecycle_context(),
-            retry_count: self.retry_count.load(Ordering::Acquire),
+            retry_count: Self::RETRY_COUNT,
             reentry_count: self.reentry_count.load(Ordering::Acquire),
         }
     }
@@ -283,10 +284,6 @@ impl ToolDispatchTiming {
             }
         }
         true
-    }
-
-    pub fn increment_retry_count(&self) -> u32 {
-        self.retry_count.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub fn increment_reentry_count(&self) -> u32 {

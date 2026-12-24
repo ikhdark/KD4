@@ -137,18 +137,6 @@ fn safe_git_path(raw_path: &[u8]) -> Option<OsString> {
         .then_some(path)
 }
 
-/// Collect every path referenced by the diff headers inside `diff --git` sections.
-pub fn extract_paths_from_patch(diff_text: &str) -> Vec<String> {
-    extract_paths_from_patch_os(diff_text)
-        .into_iter()
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect()
-}
-
-fn extract_paths_from_patch_os(diff_text: &str) -> BTreeSet<OsString> {
-    paths_from_sections(patch_git_sections(diff_text))
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TransferKind {
     Rename,

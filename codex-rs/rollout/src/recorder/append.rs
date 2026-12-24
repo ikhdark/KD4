@@ -14,14 +14,11 @@ use std::time::Instant;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::RolloutItem;
-use time::OffsetDateTime;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncSeekExt;
 use tokio::io::AsyncWriteExt;
 
 use crate::compression;
-#[cfg(windows)]
-use super::direct_append;
 
 use super::AppendWriterTiming;
 use super::CapturedRolloutItem;
@@ -88,45 +85,6 @@ pub(super) fn open_log_file_with_options(
         payload_retention,
     };
     Ok((path, locked_file))
-}
-
-/// Append one already-filtered rollout item to an existing rollout JSONL file.
-///
-/// This is for metadata updates to unloaded threads. Live sessions should use
-/// `RolloutRecorder::record_canonical_items` so rollout writes remain ordered
-/// with the rest of the session stream.
-pub async fn append_rollout_item_to_path(
-    rollout_path: &Path,
-    item: &RolloutItem,
-) -> std::io::Result<()> {
-    let rollout_path = rollout_path.to_path_buf();
-    let item = item.clone();
-    // The task, not the cancellable caller, owns the append locks and any
-    // partial-write reconciliation until all filesystem work has settled.
-    tokio::spawn(async move {
-        #[cfg(windows)]
-        let item = if direct_append::may_attempt(&rollout_path, &item) {
-            let result = tokio::task::spawn_blocking({
-                let rollout_path = rollout_path.clone();
-                move || {
-                    let result = direct_append::try_append(&rollout_path, &item);
-                    (result, item)
-                }
-            })
-            .await
-            .map_err(IoError::other)?;
-            if result.0? == direct_append::AppendDisposition::Appended {
-                return Ok(());
-            }
-            result.1
-        } else {
-            item
-        };
-        let (_rollout_path, mut writer) = open_rollout_for_append(&rollout_path).await?;
-        writer.write_rollout_item(&item).await
-    })
-    .await
-    .map_err(IoError::other)?
 }
 
 pub(super) async fn open_rollout_for_append(path: &Path) -> std::io::Result<(PathBuf, JsonlWriter)> {
@@ -376,30 +334,12 @@ enum FailedAppendRecovery {
 }
 
 impl JsonlWriter {
-    async fn write_rollout_item(&mut self, rollout_item: &RolloutItem) -> std::io::Result<()> {
-        // A direct append has no queue between capture and write.
-        let captured = CapturedRolloutItem::new(rollout_item.clone(), OffsetDateTime::now_utc());
-        let path = self.path.clone();
-        let write_lock = tokio::task::spawn_blocking(move || {
-            compression::lock_rollout_for_write_blocking(&path)
-        })
-        .await
-        .map_err(IoError::other)??;
-        self.write_rollout_items_locked(&[&captured], &write_lock, None)
-            .await
-            .map(|_| ())
-    }
-
     pub(super) async fn write_rollout_items_locked(
         &mut self,
         rollout_items: &[&CapturedRolloutItem],
         _write_lock: &compression::RolloutWriteLock,
-        append_start: Option<u64>,
+        append_start: u64,
     ) -> std::io::Result<u64> {
-        let append_start = match append_start {
-            Some(start) => start,
-            None => self.file.metadata().await?.len(),
-        };
         if rollout_items.is_empty() {
             return Ok(append_start);
         }

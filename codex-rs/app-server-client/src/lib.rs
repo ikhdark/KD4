@@ -1,7 +1,7 @@
 //! Shared app-server client facade for CLI surfaces.
 //!
 //! This crate presents in-process and remote app-server transports behind a
-//! single async API used by surfaces like TUI and exec. It centralizes:
+//! single async API. It centralizes:
 //!
 //! - Runtime startup and initialize-capabilities handshake.
 //! - Typed caller-provided startup identity (`SessionSource` + client name).
@@ -43,7 +43,6 @@ use codex_app_server_protocol_types::RequestId;
 use codex_app_server_protocol_types::Result as JsonRpcResult;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
-pub use codex_core::otel_init::build_provider as build_otel_provider;
 pub use codex_exec_server::EnvironmentManager;
 pub use codex_exec_server::ExecServerRuntimePaths;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -60,8 +59,6 @@ pub use crate::remote::RemoteAppServerClient;
 pub use crate::remote::RemoteAppServerConnectArgs;
 pub use crate::remote::RemoteAppServerEndpoint;
 pub use crate::thread_lifecycle::ThreadLifecycleOverrides;
-pub use crate::thread_lifecycle::thread_config_overrides_from_config;
-pub use crate::thread_lifecycle::thread_fork_params_from_config;
 pub use crate::thread_lifecycle::thread_resume_params_from_config;
 pub use crate::thread_lifecycle::thread_start_params_from_config;
 

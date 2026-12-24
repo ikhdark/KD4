@@ -28,6 +28,7 @@ impl Session {
                 std::io::Error::other(format!("failed to load thread history for rollback replay: {err}"))
             })?
             .items;
+        codex_rollout::ensure_rollout_source_integrity(&replay_items)?;
         if let Some(expected) = expected_turn_id
             && (expected.is_empty()
                 || rollback_target_turn_id(&replay_items, rollback.num_turns) != Some(expected))
@@ -238,14 +239,11 @@ impl Session {
                 if let (Some(turn_context_item), Some(snapshot)) =
                     (reference_context_item, world_state_baseline)
                 {
-                    state.stage_context_baseline(ContextBaselineCandidate {
+                    state.stage_context_baseline(ContextBaselineCandidate::full(
                         turn_context_item,
-                        world_state_snapshot: snapshot.clone(),
-                        world_state_item: Some(WorldStateItem::full(snapshot.into_value())),
+                        snapshot,
                         fragment_digests,
-                        bound_sampling_request_id: None,
-                        bound_physical_attempt_id: None,
-                    });
+                    ));
                 }
                 session.services.advance_planning_generation(&mut state);
                 state.queue_pending_session_start_source(codex_hooks::SessionStartSource::Compact);

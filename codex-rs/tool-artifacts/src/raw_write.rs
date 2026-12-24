@@ -412,6 +412,7 @@ pub async fn replace_raw_output_artifact(
     if let RawOutputArtifact::Pending {
         codex_home,
         thread_id,
+        ..
     } = artifact
     {
         return if output.len() > LAZY_RAW_OUTPUT_ARTIFACT_THRESHOLD_BYTES {

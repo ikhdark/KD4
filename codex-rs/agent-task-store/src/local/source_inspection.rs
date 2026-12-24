@@ -71,6 +71,14 @@ pub(super) async fn assess_tx(
         .await.map(|(assessments, _)| assessments)
 }
 
+// A successful live check must still wake on change. Conversely, a missing
+// citation in a sealed receipt cannot be restored by changing the filesystem.
+#[derive(Default)]
+pub(super) struct EvidenceObservation {
+    pub(super) live: bool,
+    pub(super) fixed_gap: bool,
+}
+
 pub(super) async fn assess_tx_with_freshness(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment: &Assignment,
@@ -78,9 +86,9 @@ pub(super) async fn assess_tx_with_freshness(
     results: &[CriterionResult],
     cited_call_ids: &[String],
     allow_uncited: bool,
-) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
-    assess_selected_tx(
-        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, None,
+) -> StoreResult<(Vec<CriterionAssessment>, EvidenceObservation)> {
+    assess_selected_observed_tx(
+        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, None, None,
     ).await
 }
 
@@ -95,7 +103,7 @@ pub(super) async fn assess_selected_tx(
 ) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
     assess_selected_observed_tx(
         transaction, assignment, attempt, results, cited_call_ids, allow_uncited, selected, None,
-    ).await
+    ).await.map(|(assessed, observation)| (assessed, observation.live))
 }
 
 /// `assess_tx_with_freshness` for one assessment of a larger operation.
@@ -107,7 +115,7 @@ pub(super) async fn assess_observed_tx(
     cited_call_ids: &[String],
     allow_uncited: bool,
     observation: &mut SourceObservation,
-) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
+) -> StoreResult<(Vec<CriterionAssessment>, EvidenceObservation)> {
     assess_selected_observed_tx(
         transaction, assignment, attempt, results, cited_call_ids, allow_uncited, None,
         Some(observation),
@@ -124,9 +132,9 @@ async fn assess_selected_observed_tx(
     allow_uncited: bool,
     selected: Option<&[String]>,
     mut observation: Option<&mut SourceObservation>,
-) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
+) -> StoreResult<(Vec<CriterionAssessment>, EvidenceObservation)> {
     let mut cited = Vec::new();
-    let mut uncited = Vec::new();
+    let mut uncited = std::collections::BTreeSet::<&String>::new();
     let mut has_policies = false;
     let criteria = effective_criteria(assignment, attempt.amendment.as_ref());
     for criterion in criteria.iter() {
@@ -142,11 +150,12 @@ async fn assess_selected_observed_tx(
             .and_then(|result| result.evidence_ref.as_ref())
         {
             cited.push(&reference.call_id);
-        } else if allow_uncited && let Some(requirement) = &policy.required_evidence {
-            uncited.push(requirement);
+        } else if allow_uncited {
+            uncited.extend(assignment.required_evidence.iter()
+                .filter(|required| policy.matches_summary(required)));
         }
     }
-    if !has_policies { return Ok((Vec::new(), false)); }
+    if !has_policies { return Ok((Vec::new(), EvidenceObservation::default())); }
     let calls = if cited.is_empty() && uncited.is_empty() {
         Arc::default()
     } else {
@@ -184,7 +193,7 @@ pub(super) async fn assess_with_calls_tx(
     cited_call_ids: &[String],
     allow_uncited: bool,
     calls: &[ValidationCall],
-) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
+) -> StoreResult<(Vec<CriterionAssessment>, EvidenceObservation)> {
     assess_selected_with_calls_tx(
         transaction, assignment, attempt, results, cited_call_ids, allow_uncited, calls, None, None,
     ).await
@@ -201,7 +210,7 @@ pub(super) async fn assess_with_calls_observed_tx(
     allow_uncited: bool,
     calls: &[ValidationCall],
     observation: &mut SourceObservation,
-) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
+) -> StoreResult<(Vec<CriterionAssessment>, EvidenceObservation)> {
     assess_selected_with_calls_tx(
         transaction, assignment, attempt, results, cited_call_ids, allow_uncited, calls, None,
         Some(observation),
@@ -219,13 +228,13 @@ async fn assess_selected_with_calls_tx(
     calls: &[ValidationCall],
     selected: Option<&[String]>,
     observation: Option<&mut SourceObservation>,
-) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
+) -> StoreResult<(Vec<CriterionAssessment>, EvidenceObservation)> {
     let effective = effective_criteria(assignment, attempt.amendment.as_ref());
     let criteria = effective.iter()
         .filter(|criterion| selected.is_none_or(|ids| ids.contains(&criterion.id))
             && criterion.evidence_policy.kind != CriterionEvidenceRequirement::ReportOnly)
         .collect::<Vec<_>>();
-    if criteria.is_empty() { return Ok((Vec::new(), false)); }
+    if criteria.is_empty() { return Ok((Vec::new(), EvidenceObservation::default())); }
     let root = if criteria.iter().any(|criterion| {
         let policy = &criterion.evidence_policy;
         policy.kind == CriterionEvidenceRequirement::SourceInspection
@@ -257,7 +266,7 @@ async fn assess_selected_with_calls_tx(
     };
     let mut fingerprints = BTreeMap::new();
     let mut native_fingerprints = crate::model::NativeInputFingerprints::new();
-    let mut observes_live_source = false;
+    let mut evidence = EvidenceObservation::default();
     let mut assessments = Vec::with_capacity(criteria.len());
     for criterion in criteria {
         let policy = &criterion.evidence_policy;
@@ -288,13 +297,19 @@ async fn assess_selected_with_calls_tx(
                         if (allow_uncited || result.is_some_and(|r| r.status == CriterionStatus::Passed))
                             && assignment.required_evidence.iter().any(|required| required == requirement) =>
                     {
-                        observes_live_source = true;
                         let root = std::path::Path::new(root);
-                        proof.verify_current_in_observation(
+                        evidence.live = true;
+                        let outcome = proof.verify_current_in_observation(
                             &expected, root, root, None, &mut native_fingerprints,
-                        ).await
+                        ).await;
+                        evidence.fixed_gap |= outcome.is_err()
+                            && (proof.argv != expected || proof.verify_source_operand_at(&expected, root).is_err());
+                        outcome
                     }
-                    _ => Err("missing cited successful attempt-owned native validation receipt or criterion binding"),
+                    _ => {
+                        evidence.fixed_gap = true;
+                        Err("missing cited successful attempt-owned native validation receipt or criterion binding")
+                    }
                 };
                 assessments.push(CriterionAssessment {
                     criterion_id: criterion.id.clone(),
@@ -328,6 +343,7 @@ async fn assess_selected_with_calls_tx(
                 && (allow_uncited || result.is_some_and(|result| result.status == CriterionStatus::Passed))
                 && assignment.required_evidence.iter().any(|required| required == requirement)
                 && call.is_some();
+            evidence.fixed_gap |= !satisfied;
             assessments.push(CriterionAssessment {
                 criterion_id: criterion.id.clone(),
                 satisfied,
@@ -365,10 +381,13 @@ async fn assess_selected_with_calls_tx(
                 if !fingerprints.contains_key(&inspection.path) {
                     let fingerprint = match &root {
                         Some(root) => {
-                            observes_live_source = true;
+                            evidence.live = true;
                             current_fingerprint(PathBuf::from(root), inspection.path.clone()).await
                         }
-                        None => None,
+                        None => {
+                            evidence.fixed_gap = true;
+                            None
+                        }
                     };
                     fingerprints.insert(inspection.path.clone(), fingerprint);
                 }
@@ -387,6 +406,7 @@ async fn assess_selected_with_calls_tx(
                 }
             }
         } else {
+            evidence.fixed_gap = true;
             satisfied = false;
             let gap = reference_gap(assignment, attempt, requirement, result, reference,
                 cited_call_ids, allow_uncited, calls, CriterionEvidenceKind::SourceInspection)
@@ -401,7 +421,7 @@ async fn assess_selected_with_calls_tx(
         };
         assessments.push(CriterionAssessment { criterion_id: criterion.id.clone(), satisfied, reason });
     }
-    Ok((assessments, observes_live_source))
+    Ok((assessments, evidence))
 }
 
 /// First unmet citation condition, so a rejected receipt names its correction.

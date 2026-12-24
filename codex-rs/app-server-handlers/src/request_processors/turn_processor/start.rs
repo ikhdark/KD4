@@ -7,6 +7,8 @@ use super::input::validate_user_input_image_urls;
 use super::observe_task_boundary;
 use super::settings::remote_project_folder;
 use super::task_wall_time_ms;
+use codex_app_server_protocol_projection::turn_error_from_event;
+use codex_app_server_protocol_projection::turn_start_acknowledgment;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::AdditionalContextEntry as CoreAdditionalContextEntry;
 use crate::request_processors::AnalyticsJsonRpcError;
@@ -24,7 +26,6 @@ use crate::request_processors::Result;
 use crate::request_processors::TaskTracker;
 use crate::request_processors::ThreadStateManager;
 use crate::request_processors::Turn;
-use crate::request_processors::TurnError;
 use crate::request_processors::TurnItemsView;
 use crate::request_processors::TurnStartParams;
 use crate::request_processors::TurnStartResponse;
@@ -357,9 +358,7 @@ impl TurnRequestProcessor {
             let state = self.thread_state_manager.thread_state(thread_id).await;
             state.lock().await.indexed_turn_snapshot(turn_id)
         };
-        let mut turn = Turn { id: turn_id.to_owned(), items: vec![], items_view: TurnItemsView::NotLoaded,
-            error: None, status: TurnStatus::InProgress, started_at: None, completed_at: None,
-            duration_ms: None, timing: None, surfaced_result: None };
+        let mut turn = turn_start_acknowledgment(turn_id.to_owned());
         if terminal.is_none() && let Some(snapshot) = active.as_ref()
             && snapshot.status != TurnStatus::InProgress
         {
@@ -368,8 +367,7 @@ impl TurnRequestProcessor {
         match terminal {
             Some(codex_protocol::protocol::EventMsg::TurnComplete(event)) => {
                 turn.status = if event.error.is_some() { TurnStatus::Failed } else { TurnStatus::Completed };
-                turn.error = event.error.map(|error| TurnError { message: error.message,
-                    codex_error_info: error.codex_error_info.map(Into::into), additional_details: None });
+                turn.error = event.error.map(turn_error_from_event);
                 turn.completed_at = event.completed_at;
                 turn.duration_ms = event.duration_ms;
                 turn.timing = event.timing.map(|timing| *timing);
@@ -461,6 +459,11 @@ impl TurnRequestProcessor {
             return self.replay_turn_start(&request_id, thread_id, thread.as_ref(), original)
                 .await
                 .map_err(QueuedTurnStartError::OutcomeUnknown);
+        }
+        // Reconcile existing keys first. A fresh keyed submission needs a
+        // user item to complete its durable receipt; context alone has none.
+        if params.client_user_message_id.is_some() && params.input.is_empty() {
+            return Err(invalid_request("turn/start input must not be empty with clientUserMessageId").into());
         }
         let queued = reserved_turn_id.is_some();
         // A client that stopped waiting for a slow start sends the same request
@@ -779,19 +782,8 @@ impl TurnRequestProcessor {
         self.outgoing
             .record_turn_start_scope(&request_id, thread_id, &turn_id)
             .await;
-        let turn = Turn {
-            id: turn_id,
-            items: vec![],
-            items_view: TurnItemsView::NotLoaded,
-            error: None,
-            status: TurnStatus::InProgress,
-            started_at: None,
-            completed_at: None,
-            duration_ms: None,
-            timing: None,
-            surfaced_result: None,
-        };
-
-        Ok(TurnStartResponse { turn })
+        Ok(TurnStartResponse {
+            turn: turn_start_acknowledgment(turn_id),
+        })
     }
 }

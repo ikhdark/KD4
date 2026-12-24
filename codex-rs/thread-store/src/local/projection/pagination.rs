@@ -6,8 +6,6 @@ use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStatus;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::SortDirection;
-use serde::Deserialize;
-use serde::Serialize;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::LocalThreadProjection;
@@ -21,6 +19,9 @@ use super::read_cache::TrimUnloadedOnDrop;
 use super::read_cache::initialize_from_store;
 use super::read_cache::release_read_projection;
 use super::read_cache::validate_thread_visibility;
+use crate::HistoryItemCursor;
+use crate::HistoryPageCursors;
+use crate::HistoryTurnCursor;
 use crate::ItemPage;
 use crate::ListItemsParams;
 use crate::ListTurnsParams;
@@ -33,17 +34,15 @@ use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::TurnPage;
 use crate::history_page_indexes;
+use crate::parse_history_cursor;
 
 pub(in crate::local) async fn list_turns(
     store: &LocalThreadStore,
     params: ListTurnsParams,
 ) -> ThreadStoreResult<TurnPage> {
     require_positive_page_size(params.page_size)?;
-    let anchor = params
-        .cursor
-        .as_deref()
-        .map(parse_turn_cursor)
-        .transpose()?;
+    let anchor = parse_history_cursor(params.cursor.as_deref())
+        .map_err(|message| ThreadStoreError::InvalidRequest { message })?;
     let rollout_path =
         validate_thread_visibility(store, params.thread_id, params.include_archived).await?;
     let (projection, operation, unloaded) = initialize_from_store(
@@ -64,11 +63,8 @@ pub(in crate::local) async fn list_items(
     params: ListItemsParams,
 ) -> ThreadStoreResult<ItemPage> {
     require_positive_page_size(params.page_size)?;
-    let anchor = params
-        .cursor
-        .as_deref()
-        .map(parse_item_cursor)
-        .transpose()?;
+    let anchor = parse_history_cursor(params.cursor.as_deref())
+        .map_err(|message| ThreadStoreError::InvalidRequest { message })?;
     let rollout_path =
         validate_thread_visibility(store, params.thread_id, params.include_archived).await?;
     let (projection, operation, unloaded) = initialize_from_store(
@@ -111,7 +107,7 @@ impl LocalThreadProjectionEntry {
     async fn list_turns(
         &self,
         params: ListTurnsParams,
-        anchor: Option<TurnCursor>,
+        anchor: Option<HistoryTurnCursor>,
         operation: OwnedSemaphorePermit,
     ) -> ThreadStoreResult<TurnPage> {
         let state = Arc::clone(&self.state).lock_owned().await;
@@ -128,7 +124,7 @@ impl LocalThreadProjectionEntry {
     async fn list_items(
         &self,
         params: ListItemsParams,
-        anchor: Option<ItemCursor>,
+        anchor: Option<HistoryItemCursor>,
         operation: OwnedSemaphorePermit,
     ) -> ThreadStoreResult<ItemPage> {
         let state = Arc::clone(&self.state).lock_owned().await;
@@ -147,14 +143,9 @@ impl LocalThreadProjection {
     fn list_turns(
         &self,
         params: &ListTurnsParams,
-        anchor: Option<&TurnCursor>,
+        anchor: Option<&HistoryTurnCursor>,
     ) -> ThreadStoreResult<TurnPage> {
-        if self.source_partial {
-            return Err(ThreadStoreError::Conflict {
-                message: "rollout history has known reconstruction gaps; turn view is incomplete"
-                    .into(),
-            });
-        }
+        self.require_complete_view()?;
         let anchor_index =
             anchor.and_then(|anchor| self.turn_positions.get(&anchor.turn_id).copied());
         let indexes = history_page_indexes(
@@ -171,32 +162,24 @@ impl LocalThreadProjection {
             .take(params.page_size)
             .map(|index| self.materialize_turn(&self.turn_order[index], params.items_view))
             .collect::<ThreadStoreResult<Vec<_>>>()?;
-        let backwards_cursor = turns
-            .first()
-            .map(|turn| serialize_turn_cursor(turn.turn_id.as_str(), true))
-            .transpose()?;
-        let next_cursor = if has_more {
-            turns
-                .last()
-                .map(|turn| serialize_turn_cursor(turn.turn_id.as_str(), false))
-                .transpose()?
-        } else {
-            None
-        };
+        let cursors = HistoryPageCursors::turns(&turns, has_more, |turn| &turn.turn_id)
+            .map_err(|err| ThreadStoreError::Internal {
+                message: format!("failed to serialize turn cursor: {err}"),
+            })?;
 
         Ok(TurnPage {
             turns,
-            next_cursor,
-            backwards_cursor,
+            next_cursor: cursors.next_cursor,
+            backwards_cursor: cursors.backwards_cursor,
         })
     }
 
     fn list_items(
         &self,
         params: &ListItemsParams,
-        anchor: Option<&ItemCursor>,
+        anchor: Option<&HistoryItemCursor>,
     ) -> ThreadStoreResult<ItemPage> {
-        self.require_complete_item_view()?;
+        self.require_complete_view()?;
         let mut page_items = Vec::new();
         let has_more;
         if let Some(turn_id) = params.turn_id.as_deref() {
@@ -256,34 +239,30 @@ impl LocalThreadProjection {
                 page_items.push(self.materialize_item(key.turn_id.as_str(), item)?);
             }
         }
-        let backwards_cursor = page_items
-            .first()
-            .map(|item| serialize_item_cursor(item, true))
-            .transpose()?;
-        let next_cursor = if has_more {
-            page_items
-                .last()
-                .map(|item| serialize_item_cursor(item, false))
-                .transpose()?
-        } else {
-            None
-        };
+        let cursors = HistoryPageCursors::items(&page_items, has_more, |item| {
+            (item.turn_id.as_deref().unwrap_or_default(), &item.item_key)
+        })
+        .map_err(|err| ThreadStoreError::Internal {
+            message: format!("failed to serialize item cursor: {err}"),
+        })?;
 
         Ok(ItemPage {
             items: page_items,
-            next_cursor,
-            backwards_cursor,
+            next_cursor: cursors.next_cursor,
+            backwards_cursor: cursors.backwards_cursor,
         })
     }
 
-    fn require_complete_item_view(&self) -> ThreadStoreResult<()> {
+    fn require_complete_view(&self) -> ThreadStoreResult<()> {
         if self.source_partial {
             return Err(ThreadStoreError::Conflict {
-                message: "rollout history has known reconstruction gaps; item view is incomplete"
+                message: "rollout history has known reconstruction gaps; history view is incomplete"
                     .into(),
             });
         }
-        Ok(())
+        self.builder.ensure_unambiguous_turn_ids().map_err(|error| ThreadStoreError::Conflict {
+            message: error.to_string(),
+        })
     }
 
     fn item_turn(&self, thread_id: ThreadId, turn_id: &str) -> ThreadStoreResult<&ProjectedTurn> {
@@ -300,7 +279,7 @@ impl LocalThreadProjection {
         turn_id: &str,
         item_id: &str,
     ) -> ThreadStoreResult<Option<String>> {
-        self.require_complete_item_view()?;
+        self.require_complete_view()?;
         let turn = self.item_turn(thread_id, turn_id)?;
         let Some(index) = turn.item_indexes.get(item_id) else {
             return Ok(None);
@@ -308,13 +287,7 @@ impl LocalThreadProjection {
         let item = turn.items.get(*index).ok_or_else(|| {
             projection_invariant_error("projected item index is out of bounds")
         })?;
-        Ok(match &item.item {
-            ThreadItem::CommandExecution {
-                output_metadata: Some(metadata),
-                ..
-            } => metadata.raw_output_artifact_id.clone(),
-            _ => None,
-        })
+        Ok(item.item.command_output_artifact_id().map(str::to_owned))
     }
 
     fn materialize_item(
@@ -415,55 +388,4 @@ fn stored_turn_status(status: &TurnStatus) -> StoredTurnStatus {
         TurnStatus::Failed => StoredTurnStatus::Failed,
         TurnStatus::InProgress => StoredTurnStatus::InProgress,
     }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TurnCursor {
-    turn_id: String,
-    include_anchor: bool,
-}
-
-fn parse_turn_cursor(cursor: &str) -> ThreadStoreResult<TurnCursor> {
-    serde_json::from_str(cursor).map_err(|_| ThreadStoreError::InvalidRequest {
-        message: format!("invalid cursor: {cursor}"),
-    })
-}
-
-fn serialize_turn_cursor(turn_id: &str, include_anchor: bool) -> ThreadStoreResult<String> {
-    serde_json::to_string(&TurnCursor {
-        turn_id: turn_id.to_string(),
-        include_anchor,
-    })
-    .map_err(|err| ThreadStoreError::Internal {
-        message: format!("failed to serialize turn cursor: {err}"),
-    })
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ItemCursor {
-    turn_id: String,
-    item_id: String,
-    include_anchor: bool,
-}
-
-fn parse_item_cursor(cursor: &str) -> ThreadStoreResult<ItemCursor> {
-    serde_json::from_str(cursor).map_err(|_| ThreadStoreError::InvalidRequest {
-        message: format!("invalid cursor: {cursor}"),
-    })
-}
-
-fn serialize_item_cursor(
-    item: &StoredThreadItem,
-    include_anchor: bool,
-) -> ThreadStoreResult<String> {
-    serde_json::to_string(&ItemCursor {
-        turn_id: item.turn_id.clone().unwrap_or_default(),
-        item_id: item.item_key.clone(),
-        include_anchor,
-    })
-    .map_err(|err| ThreadStoreError::Internal {
-        message: format!("failed to serialize item cursor: {err}"),
-    })
 }

@@ -69,7 +69,7 @@ pub(super) async fn select(
         "path":reader.path.inferred_native_path_string(), "canonical_uri":reader.path.to_string(),
         "environment_id":environment_id, "read_mode":crate::source::ReadMode::ByteRanges,
         "selector_coordinate_space":crate::source::encoding::SelectorCoordinateSpace::SourceBytes, "file_revision":reader.revision,
-        "file_bytes":size, "file_complete":false,
+        "file_bytes":size,
         "retained_bytes":0, "retained_artifact_complete":false,
         "delivery_note":"Live selection, not a snapshot. Pass file_revision as if_file_revision to read_file for continuations, missing_context or child byte selectors.",
     });
@@ -150,14 +150,11 @@ pub(super) async fn select(
     if reader.cancellation_token.is_cancelled() {
         return Err("read_file cancelled".into());
     }
-    let fits = |value: &Value| {
-        serde_json::to_vec(value).is_ok_and(|b| b.len() <= MAX_SERIALIZED_RANGE_BYTES)
-            && args.delivery_fits.is_none_or(|fits| fits(value))
-    };
     let update_status = |output: &mut Value| {
         let rows = output["results"].as_array().map(Vec::as_slice).unwrap_or_default();
         let complete = rows.iter().all(Row::is_complete_row);
         let any = rows.iter().any(|row| Row::row_status(row) == Some(Status::Ok));
+        output["file_complete"] = json!(super::live_file_complete(rows, size));
         output["complete"] = json!(complete);
         output["delivered_selection_complete"] = json!(complete);
         output["selection_status"] = json!(crate::selector::selection_status_from_outcomes(
@@ -166,7 +163,7 @@ pub(super) async fn select(
     };
     output["results"] = Value::Array(results);
     update_status(&mut output);
-    if fits(&output) { return Ok(output); }
+    if args.fits(&output) { return Ok(output); }
 
     output["delivery_note"] = json!("Live selection exceeds delivery capacity. Retry fewer selectors or fewer matches/context lines with if_file_revision; use bounded bytes for oversized lines.");
     for (i, request) in selectors.iter().enumerate().rev() {
@@ -179,7 +176,7 @@ pub(super) async fn select(
             fields.remove("message");
         }
         update_status(&mut output);
-        if fits(&output) { return Ok(output); }
+        if args.fits(&output) { return Ok(output); }
     }
     Err("live selector metadata exceeds delivery capacity; split the batch".into())
 }

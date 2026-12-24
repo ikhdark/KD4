@@ -149,15 +149,6 @@ impl LiveThread {
         })
     }
 
-    pub async fn resume(
-        thread_store: Arc<LocalThreadStore>,
-        params: ResumeThreadParams,
-    ) -> ThreadStoreResult<Self> {
-        Self::resume_with_history(thread_store, params)
-            .await
-            .map(|(thread, _)| thread)
-    }
-
     /// Open writer custody and return the same startup history used by the live reducers.
     pub async fn resume_with_history(
         thread_store: Arc<LocalThreadStore>,
@@ -221,12 +212,56 @@ impl LiveThread {
         Ok((init_guard, live_thread, history))
     }
 
+    /// Keep a new thread lazy until its first real write. Forks and resumes
+    /// instead own their reconstructed settings and never call this method.
+    pub async fn defer_creation_settings(&self, event: codex_protocol::protocol::ThreadSettingsAppliedEvent) {
+        self.metadata_sync.lock().await.defer_creation_settings(event);
+    }
+
+    pub async fn history_changed_since_open(&self) -> bool {
+        self.metadata_sync.lock().await.history_changed_since_open
+    }
+
+    async fn queue_creation_settings(&self, sync: &mut ThreadMetadataSync) -> ThreadStoreResult<()> {
+        if sync.creation_settings.is_none() {
+            return Ok(());
+        }
+        // Resolve a cancelled previous append before deciding whether another
+        // snapshot is needed. Recovery observes any already accepted settings.
+        self.recover_uncertain_metadata(sync).await?;
+        let Some(settings) = sync.creation_settings.as_deref() else {
+            return Ok(());
+        };
+        if sync.publication.is_none() {
+            sync.publication = self.thread_store.begin_rollout_publication(self.thread_id).await?;
+        }
+        sync.history_observation_uncertain = true;
+        sync.append_ordering_uncertain = true;
+        self.thread_store
+            .append_persisted_items_ordered_with_origins(
+                self.thread_id,
+                std::slice::from_ref(settings),
+                codex_rollout::DiagnosticOriginSource::Fresh(self.thread_id),
+            )
+            .await?;
+        sync.append_ordering_uncertain = false;
+        sync.history_observation_uncertain = false;
+        if let Some(settings) = sync.creation_settings.take() {
+            sync.observe_appended_items(
+                std::slice::from_ref(settings.as_ref()),
+                crate::types::ThreadGitInfoOrigin::LiveObservation,
+            );
+        }
+        Ok(())
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "Serializes canonical history, metadata commits and recovery across asynchronous store operations"
     )]
     pub async fn persist(&self) -> ThreadStoreResult<()> {
         let mut metadata_sync = self.metadata_sync.lock().await;
+        self.queue_creation_settings(&mut metadata_sync).await?;
         // Persisting a created thread publishes its header before any row exists.
         if metadata_sync.publication.is_none() && metadata_sync.may_publish_header() {
             metadata_sync.publication = self
@@ -380,6 +415,12 @@ impl LiveThread {
                 live_thread
                     .recover_uncertain_metadata(&mut metadata_sync)
                     .await?;
+                if metadata_sync.creation_settings.is_some()
+                    && (patch.name.is_some() || patch.git_info.is_some())
+                {
+                    live_thread.queue_creation_settings(&mut metadata_sync).await?;
+                    live_thread.thread_store.persist_thread(thread_id).await?;
+                }
                 let update = metadata_sync.take_pending_update();
                 live_thread
                     .apply_pending_metadata_update(&mut metadata_sync, update)

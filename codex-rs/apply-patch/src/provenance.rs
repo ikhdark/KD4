@@ -9,12 +9,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{AppliedPatchDelta, AppliedPatchFileChange};
+use crate::{AppliedPatchDelta, AppliedPatchEndpoint};
 
 const MAX_ENDPOINTS: usize = 2048;
 const MAX_PAGE_RECORDS: usize = 24;
 const MAX_PAGE_RECORD_BYTES: usize = 16 * 1024;
-const MAX_FULL_RESPONSE_BYTES: usize = 256 * 1024;
 static HISTORY: LazyLock<Mutex<History>> = LazyLock::new(|| Mutex::new(History::default()));
 
 #[derive(Default)]
@@ -130,18 +129,6 @@ pub fn invalidate_change_ownership_hints() {
     history.unknown_since = history.sequence;
 }
 
-/// Extend the existing committed delta with its producing call and agent. All
-/// overlapping endpoint records survive (within the explicit rolling bound),
-/// including overwritten rename destinations; last-writer replacement is not
-/// used as a substitute for lineage.
-pub fn record_change_provenance(
-    agent: Option<&str>,
-    operation: Option<&str>,
-    delta: &AppliedPatchDelta,
-) {
-    delta.prepare_change_provenance()(agent, operation);
-}
-
 impl AppliedPatchDelta {
     /// Prepare digest-only edits without touching the shared history. The
     /// returned operation synchronously appends the whole delta in commit order.
@@ -156,44 +143,15 @@ impl AppliedPatchDelta {
                         .as_ref()
                         .map_or_else(|| hash(text), |receipt| receipt.sha256.clone())
                 };
-                let path = self.endpoint_path(&change.path);
-                let (before, after, destination) = match &change.change {
-                    AppliedPatchFileChange::Add {
-                        content,
-                        overwritten_content,
-                    } => (
-                        overwritten_content.as_deref().map(hash),
-                        Some(after_hash(content)),
-                        None,
-                    ),
-                    AppliedPatchFileChange::Delete { content } => (Some(hash(content)), None, None),
-                    AppliedPatchFileChange::Update {
-                        old_content,
-                        new_content,
-                        move_path,
-                        overwritten_move_content,
-                    } => {
-                        let before = Some(hash(old_content));
-                        let after = Some(after_hash(new_content));
-                        if let Some(path) = move_path {
-                            let destination = PreparedEndpoint {
-                                path: self.endpoint_path(path),
-                                before: overwritten_move_content.as_deref().map(hash),
-                                after,
-                            };
-                            (before, None, Some(destination))
-                        } else {
-                            (before, after, None)
-                        }
-                    }
+                let prepare = |endpoint: AppliedPatchEndpoint<'_>| PreparedEndpoint {
+                    path: self.endpoint_path(endpoint.path),
+                    before: endpoint.before.map(hash),
+                    after: endpoint.after.map(after_hash),
                 };
+                let endpoints = change.endpoints();
                 PreparedChange {
-                    endpoint: PreparedEndpoint {
-                        path,
-                        before,
-                        after,
-                    },
-                    destination,
+                    endpoint: prepare(endpoints.source),
+                    destination: endpoints.destination.map(prepare),
                 }
             })
             .collect::<Vec<_>>();
@@ -382,11 +340,6 @@ impl<'a> LineageIndex<'a> {
     }
 }
 
-enum LineageView {
-    Full,
-    Page { before_sequence: Option<u64> },
-}
-
 struct HistoryView {
     edits: Vec<Arc<Edit>>,
     unknown_since: u64,
@@ -410,7 +363,7 @@ impl HistoryView {
     fn describe(
         &self,
         observed: &[(PathBuf, Option<String>)],
-        lineage_view: LineageView,
+        before_sequence: Option<u64>,
     ) -> Value {
         let index = LineageIndex::new(&self.edits);
         let hints = observed.iter().map(|(path, current)| {
@@ -438,130 +391,73 @@ impl HistoryView {
             "history_evicted": self.evicted,
             "unrecorded_changes": "unknown",
         });
-        if let LineageView::Page { before_sequence } = lineage_view {
-            let hints: Vec<_> = hints.collect();
-            let mut selected = Lineage {
-                bits: vec![0; self.edits.len().div_ceil(WORD_BITS)],
-                ..Lineage::default()
-            };
-            let mut selected_roots = vec![false; self.edits.len()];
-            for id in hints.iter().filter_map(|hint| hint.latest) {
-                if !selected_roots[id] {
-                    selected.merge(&index.ancestors[id]);
-                    selected_roots[id] = true;
-                }
+        let hints: Vec<_> = hints.collect();
+        let mut selected = Lineage {
+            bits: vec![0; self.edits.len().div_ceil(WORD_BITS)],
+            ..Lineage::default()
+        };
+        let mut selected_roots = vec![false; self.edits.len()];
+        for id in hints.iter().filter_map(|hint| hint.latest) {
+            if !selected_roots[id] {
+                selected.merge(&index.ancestors[id]);
+                selected_roots[id] = true;
             }
+        }
 
-            let mut records = BTreeMap::new();
-            let mut remaining_bytes = MAX_PAGE_RECORD_BYTES;
-            let mut oversized = 0usize;
-            let mut oldest = None;
-            let mut next = None;
-            for (id, edit) in self.edits.iter().enumerate().rev() {
-                let sequence = edit.sequence;
-                if !selected.contains(id) || before_sequence.is_some_and(|before| sequence >= before) {
-                    continue;
-                }
-                if records.len() == MAX_PAGE_RECORDS {
+        let mut records = BTreeMap::new();
+        let mut remaining_bytes = MAX_PAGE_RECORD_BYTES;
+        let mut oversized = 0usize;
+        let mut oldest = None;
+        let mut next = None;
+        for (id, edit) in self.edits.iter().enumerate().rev() {
+            let sequence = edit.sequence;
+            if !selected.contains(id) || before_sequence.is_some_and(|before| sequence >= before) {
+                continue;
+            }
+            if records.len() == MAX_PAGE_RECORDS {
+                next = oldest;
+                break;
+            }
+            let record = edit.record();
+            // Charge the record JSON, its object key, colon and separator.
+            let overhead = sequence.to_string().len() + 4;
+            let size = bounded_json_size(&record, MAX_PAGE_RECORD_BYTES - overhead);
+            if let Some(bytes) = size.map(|size| size + overhead) {
+                if bytes > remaining_bytes {
                     next = oldest;
                     break;
                 }
-                let record = edit.record();
-                // Charge the record JSON, its object key, colon and separator.
-                let overhead = sequence.to_string().len() + 4;
-                let size = bounded_json_size(&record, MAX_PAGE_RECORD_BYTES - overhead);
-                if let Some(bytes) = size.map(|size| size + overhead) {
-                    if bytes > remaining_bytes {
-                        next = oldest;
-                        break;
-                    }
-                    remaining_bytes -= bytes;
-                    records.insert(sequence, (id, json!(record)));
-                } else {
-                    oversized += 1;
-                }
-                oldest = Some(sequence);
+                remaining_bytes -= bytes;
+                records.insert(sequence, (id, json!(record)));
+            } else {
+                oversized += 1;
             }
-            result["hints"] = Value::Array(hints
-                .iter()
-                .map(|hint| {
-                    let mut entry = json!(hint.header(&self.edits));
-                    let lineage = hint.latest.map(|id| &index.ancestors[id]);
-                    let references: Vec<_> = records
-                        .iter()
-                        .filter_map(|(&sequence, (id, _))| {
-                            lineage.is_some_and(|lineage| lineage.contains(*id)).then_some(sequence)
-                        })
-                        .collect();
-                    let count = lineage.map_or(0, |lineage| lineage.count);
-                    entry["latest_sequence"] = json!(hint.latest.map(|id| self.edits[id].sequence));
-                    entry["retained_lineage_count"] = json!(count);
-                    entry["lineage_page_contains_all_retained"] = json!(references.len() == count);
-                    entry["lineage_sequences"] = json!(references);
-                    entry
-                })
-                .collect());
-            result["lineage_records"] = json!(records.into_iter()
-                .map(|(sequence, (_, record))| (sequence, record))
-                .collect::<BTreeMap<_, _>>());
-            result["next_before_sequence"] = json!(next);
-            result["oversized_lineage_records_skipped"] = json!(oversized);
-        } else {
-            // Preserve the legacy inline shape for ordinary results, but
-            // charge headers and repeated records against one response cap.
-            // Reserve enough for the envelope, including the omission count.
-            let mut remaining = MAX_FULL_RESPONSE_BYTES - 1024;
-            let mut headers = Vec::new();
-            let mut record_sizes = vec![None; self.edits.len()];
-            const HEADER_OVERHEAD: usize = ",\"lineage\":[],\"lineage_truncated\":true,".len();
-            for hint in hints {
-                let header = hint.header(&self.edits);
-                let Some(limit) = remaining.checked_sub(HEADER_OVERHEAD) else {
-                    break;
-                };
-                let Some(header_size) = bounded_json_size(&header, limit) else {
-                    break;
-                };
-                remaining -= header_size + HEADER_OVERHEAD;
-
-                let mut records = Vec::new();
-                if let Some(lineage) = hint.latest.map(|id| &index.ancestors[id]) {
-                    for (word_index, &bits) in lineage.bits.iter().enumerate().rev() {
-                        let mut word = bits;
-                        while word != 0 {
-                            let bit = WORD_BITS - 1 - word.leading_zeros() as usize;
-                            let id = word_index * WORD_BITS + bit;
-                            let record = self.edits[id].record();
-                            let size = *record_sizes[id].get_or_insert_with(|| {
-                                bounded_json_size(&record, MAX_FULL_RESPONSE_BYTES)
-                            });
-                            let Some(bytes) = size.map(|size| size + 1).filter(|&bytes| bytes <= remaining) else {
-                                break;
-                            };
-                            remaining -= bytes;
-                            records.push(json!(record));
-                            word &= !(1 << bit);
-                        }
-                        if word != 0 {
-                            break;
-                        }
-                    }
-                    // Return the freshest retained ancestry under the limit;
-                    // present the chosen records in their original order.
-                    records.reverse();
-                }
-                let mut entry = json!(header);
-                if hint.latest.is_some_and(|id| records.len() < index.ancestors[id].count) {
-                    entry["lineage_truncated"] = json!(true);
-                }
-                entry["lineage"] = Value::Array(records);
-                headers.push(entry);
-            }
-            if headers.len() < observed.len() {
-                result["omitted_hints"] = json!(observed.len() - headers.len());
-            }
-            result["hints"] = Value::Array(headers);
+            oldest = Some(sequence);
         }
+        result["hints"] = Value::Array(hints
+            .iter()
+            .map(|hint| {
+                let mut entry = json!(hint.header(&self.edits));
+                let lineage = hint.latest.map(|id| &index.ancestors[id]);
+                let references: Vec<_> = records
+                    .iter()
+                    .filter_map(|(&sequence, (id, _))| {
+                        lineage.is_some_and(|lineage| lineage.contains(*id)).then_some(sequence)
+                    })
+                    .collect();
+                let count = lineage.map_or(0, |lineage| lineage.count);
+                entry["latest_sequence"] = json!(hint.latest.map(|id| self.edits[id].sequence));
+                entry["retained_lineage_count"] = json!(count);
+                entry["lineage_page_contains_all_retained"] = json!(references.len() == count);
+                entry["lineage_sequences"] = json!(references);
+                entry
+            })
+            .collect());
+        result["lineage_records"] = json!(records.into_iter()
+            .map(|(sequence, (_, record))| (sequence, record))
+            .collect::<BTreeMap<_, _>>());
+        result["next_before_sequence"] = json!(next);
+        result["oversized_lineage_records_skipped"] = json!(oversized);
         result
     }
 }
@@ -570,21 +466,12 @@ impl HistoryView {
 /// supports a hint; it cannot detect an unrecorded rewrite to identical bytes,
 /// establish exclusive ownership, or authorize an overwrite. Other processes,
 /// prior process lifetimes and all unrecorded changes remain unknown.
-/// The full view keeps inline lineage for compatibility. If the response
-/// budget is exceeded, an incomplete lineage reports `lineage_truncated`;
-/// unreturned trailing hints are counted in `omitted_hints`. Use the compact
-/// view to page retained ancestry beyond the inline limit.
-pub fn change_ownership_hints(observed: &[(PathBuf, Option<String>)]) -> Value {
-    HistoryView::capture().describe(observed, LineageView::Full)
-}
-
-/// Use the same attribution as the full view, with one bounded, deduplicated
-/// ancestry page shared across all hints. Pass the returned exclusive sequence
-/// cursor with the same observations for older records. A cursor does not pin
-/// the in-memory journal or make successive captures coherent.
+/// Returns one bounded, deduplicated ancestry page shared across all hints.
+/// Pass the returned exclusive sequence cursor with the same observations for
+/// older records. A cursor does not pin the journal or make captures coherent.
 pub fn compact_change_ownership_hints(
     observed: &[(PathBuf, Option<String>)],
     before_sequence: Option<u64>,
 ) -> Value {
-    HistoryView::capture().describe(observed, LineageView::Page { before_sequence })
+    HistoryView::capture().describe(observed, before_sequence)
 }

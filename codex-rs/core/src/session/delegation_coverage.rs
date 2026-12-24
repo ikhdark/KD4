@@ -14,7 +14,7 @@ fn delegation_settlement(task: &codex_agent_task_store::AgentTask) -> Option<Str
     let summary = receipt.summary.trim();
     let end = summary.char_indices().nth(600).map_or(summary.len(), |(offset, _)| offset);
     Some(format!(
-        "Worker assignment {} attempt {} sealed a completed receipt with all {} criteria passed. {}",
+        "Worker assignment {} attempt {} delivered a completed receipt with all {} criteria passed. Delivery is not review of the final candidate. {}",
         receipt.assignment_id,
         receipt.attempt_id,
         receipt.criterion_results.len(),
@@ -34,12 +34,19 @@ struct UnlaunchedDispatch {
     followup: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
+enum DispatchBoundary {
+    // Auto-refuse on drop until an owner takes responsibility for rollback.
+    Preparing { _commit: DurableHistoryCommitInFlight },
+    // Only confirmed rollback may settle this row. Keep the parent's commit
+    // barrier live until refusal registers its own writer or certainty is lost.
+    LaunchOwned { _commit: DurableHistoryCommitInFlight },
+    Mailbox,
+}
+
 pub(crate) struct PendingDelegation {
     pub(crate) id: String,
     owner: Option<UnlaunchedDispatch>,
-    // Keep the publication barrier live across handoff to the waiter. If
-    // dropped before dispatch, settlement joins it before this field drops.
-    pending: Option<DurableHistoryCommitInFlight>,
+    boundary: DispatchBoundary,
 }
 
 impl PendingDelegation {
@@ -47,9 +54,43 @@ impl PendingDelegation {
         self.owner.is_some()
     }
 
-    /// After this boundary even a lost response is not proof of refusal.
+    /// Persist the host-assigned identity before any child can receive input.
+    /// If the waiter drops, the preparing owner still orders refusal with this writer.
+    pub(crate) async fn bind_spawn(
+        &self,
+        assignment_id: codex_agent_task_store::AssignmentId,
+    ) -> std::io::Result<()> {
+        let owner = self.owner.as_ref().filter(|owner| {
+            owner.followup.is_none() && matches!(self.boundary, DispatchBoundary::Preparing { .. })
+        }).ok_or_else(|| std::io::Error::other("spawn coverage is no longer preparing"))?;
+        let session = Arc::clone(&owner.session);
+        let binding = codex_conversation::plan_store::PlanSpawnBinding {
+            sender_thread_id: session.thread_id.to_string(),
+            turn_id: owner.turn_id.clone(),
+            call_id: owner.call_id.clone(),
+            assignment_id,
+        };
+        let in_flight = session.retain_tool_dispatch_commit();
+        owner.session.terminal_tasks.spawn(async move {
+            let _commit = in_flight;
+            let store = &session.services.plan_store;
+            let _publication = store.publication_guard().await;
+            let (_history, _inputs) = session.plan_scope_inputs_for_turn(Some(&binding.turn_id)).await?;
+            let staged = store.stage_spawn_binding(binding).await?;
+            session.publish_delegation_coverage(Some(staged), None).await
+        }).await.map_err(std::io::Error::other)?
+    }
+
+    pub(crate) fn transfer_to_launch(&mut self) {
+        self.boundary = match std::mem::replace(&mut self.boundary, DispatchBoundary::Mailbox) {
+            DispatchBoundary::Preparing { _commit } => DispatchBoundary::LaunchOwned { _commit },
+            other => other,
+        };
+    }
+
+    /// After this boundary even a lost mailbox response is not proof of refusal.
     pub(crate) fn begin_dispatch(&mut self) {
-        drop(self.pending.take());
+        self.boundary = DispatchBoundary::Mailbox;
     }
 
     pub(crate) async fn refused(mut self) -> std::io::Result<()> {
@@ -63,8 +104,10 @@ impl PendingDelegation {
 impl Drop for PendingDelegation {
     fn drop(&mut self) {
         // A cancellation supervisor may drop the waiter while the retained
-        // plan publication is still running. No mailbox call has started.
-        if self.pending.is_some() && let Some(owner) = self.owner.take() {
+        // plan publication or launch preparation is still running.
+        if matches!(self.boundary, DispatchBoundary::Preparing { .. })
+            && let Some(owner) = self.owner.take()
+        {
             drop(owner.settle());
         }
     }
@@ -76,12 +119,17 @@ impl Session {
     async fn publish_delegation_coverage(
         &self,
         staged: Option<codex_conversation::plan_store::StagedPlanUpdate<'_>>,
+        review: Option<(&TurnContext, candidate_review::Delivery)>,
     ) -> std::io::Result<()> {
         if let Some(staged) = staged {
             self.persist_rollout_items_then_sync(&[
                 RolloutItem::ResponseItem(staged.snapshot_item()),
             ]).await?;
-            staged.commit_published();
+            if let Some((turn, binding)) = review {
+                candidate_review::commit_published(staged, turn, &[binding]);
+            } else {
+                staged.commit_published();
+            }
         }
         Ok(())
     }
@@ -90,11 +138,8 @@ impl Session {
         self: &Arc<Self>,
         turn: &TurnContext,
         call_id: &str,
-    ) -> std::io::Result<Option<String>> {
-        let mut coverage = self.retain_delegation_coverage_inner(turn, call_id, None).await?;
-        // The spawn handler now owns launch and its explicit failure cleanup.
-        coverage.begin_dispatch();
-        Ok(Some(std::mem::take(&mut coverage.id)))
+    ) -> std::io::Result<PendingDelegation> {
+        self.retain_delegation_coverage_inner(turn, call_id, None).await
     }
 
     pub(crate) async fn retain_typed_followup_coverage(
@@ -154,13 +199,13 @@ impl Session {
                     message_id: &message_id,
                 }, fresh).await.map_err(std::io::Error::other)?;
             }
-            session.publish_delegation_coverage(staged).await?;
+            session.publish_delegation_coverage(staged, None).await?;
             Ok::<_, std::io::Error>(PendingDelegation {
                 id,
                 owner: fresh.then(|| UnlaunchedDispatch {
                     session: Arc::clone(&session), turn_id, call_id, followup: admission,
                 }),
-                pending: Some(in_flight),
+                boundary: DispatchBoundary::Preparing { _commit: in_flight },
             })
         }).await.map_err(std::io::Error::other)??;
         let _ = turn.extension_data.get_or_init(
@@ -169,23 +214,7 @@ impl Session {
         Ok(coverage)
     }
 
-    /// Close the coverage row of a dispatch that launched no worker.
-    // Order durable delegation coverage with plan publication and steering.
-    pub(crate) async fn settle_unlaunched_delegation_coverage(
-        self: &Arc<Self>,
-        turn: &TurnContext,
-        call_id: &str,
-    ) -> std::io::Result<()> {
-        UnlaunchedDispatch {
-            session: Arc::clone(self),
-            turn_id: turn.sub_id.clone(),
-            call_id: call_id.to_string(),
-            followup: None,
-        }.settle().await.map_err(std::io::Error::other)?
-    }
-
-    /// Remember which assignment a coverage row was opened for, so the row can
-    /// close from that worker's own receipt.
+    /// Prime the live attempt cache. The durable plan binding remains authoritative.
     pub(crate) fn record_delegation_dispatch(
         &self,
         turn: &TurnContext,
@@ -232,27 +261,43 @@ impl Session {
         cancellation: Option<&tokio_util::sync::CancellationToken>,
         deadline: Option<tokio::time::Instant>,
     ) {
-        let Some(dispatches) = self.services.session_extension_data.get::<DelegationDispatches>() else {
+        let mut bindings = self.services.plan_store.open_spawn_bindings(&self.thread_id.to_string()).await;
+        if bindings.is_empty() {
             return;
-        };
+        }
         let coordinator = self.services.agent_control.task_coordinator();
-        let candidates = dispatches
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter(|dispatch| match selected {
-                Some(attempts) => attempts.get(&dispatch.assignment_id)
-                    .is_some_and(|id| dispatch.examined_attempt != Some(*id)),
-                None => match coordinator.tracked_attempt_terminal(dispatch.assignment_id) {
-                    Some((_, false)) => false,
-                    Some((attempt, true)) => dispatch.examined_attempt != Some(attempt),
-                    None => coordinator.binding_for_assignment(dispatch.assignment_id)
-                        .is_none_or(|binding| dispatch.examined_attempt != Some(binding.attempt_id)),
-                },
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let dispatches = self.services.session_extension_data.get_or_init(DelegationDispatches::default);
+        let candidates = {
+            let mut cached = dispatches.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cached.retain(|entry| {
+                if bindings.get(&entry.coverage_id).is_some_and(|binding| {
+                    binding.assignment_id == entry.assignment_id && binding.turn_id == entry.turn_id
+                        && binding.call_id == entry.call_id
+                }) {
+                    bindings.remove(&entry.coverage_id);
+                    true
+                } else {
+                    false
+                }
+            });
+            cached.extend(bindings.into_iter().map(|(coverage_id, binding)| DelegationDispatch {
+                coverage_id, turn_id: binding.turn_id, call_id: binding.call_id,
+                assignment_id: binding.assignment_id, examined_attempt: None,
+            }));
+            cached.iter()
+                .filter(|dispatch| match selected {
+                    Some(attempts) => attempts.get(&dispatch.assignment_id)
+                        .is_some_and(|id| dispatch.examined_attempt != Some(*id)),
+                    None => match coordinator.tracked_attempt_terminal(dispatch.assignment_id) {
+                        Some((_, false)) => false,
+                        Some((attempt, true)) => dispatch.examined_attempt != Some(attempt),
+                        None => coordinator.binding_for_assignment(dispatch.assignment_id)
+                            .is_none_or(|binding| dispatch.examined_attempt != Some(binding.attempt_id)),
+                    },
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         for dispatch in candidates {
             let task = match coordinator.get_agent_task(dispatch.assignment_id, Some(0)).await {
                 Ok(task) => task,
@@ -304,24 +349,24 @@ impl Session {
                     // Re-observe the exact accepted attempt after publication and
                     // history waits. A superseding correction or stale source
                     // must not settle the original parent's durable row.
-                    let observed = session.services.agent_control.task_coordinator()
-                        .get_agent_task(staged_dispatch.assignment_id, Some(0))
-                        .await.map_err(std::io::Error::other)?;
-                    if observed.current_attempt.attempt_id != expected_attempt {
-                        return Ok(None);
-                    }
+                    let review_turn = session.settlement_turn().await;
+                    let coordinator = session.services.agent_control.task_coordinator();
+                    let (Some(tasks), Some(root)) = (coordinator.store(), coordinator.root_session_id())
+                        else { return Ok(None); };
+                    let Some((observed, guard)) = tasks.guard_spawn_settlement(
+                        &root, staged_dispatch.assignment_id, expected_attempt,
+                    ).await.map_err(std::io::Error::other)? else { return Ok(None); };
                     let Some(evidence) = delegation_settlement(&observed) else {
                         return Ok(None);
                     };
-                    let (_id, staged) = store
-                        .stage_delegation_coverage(
-                            &staged_dispatch.turn_id,
-                            &staged_dispatch.call_id,
-                            Default::default(),
-                            Some(&evidence),
-                        )
-                        .await?;
-                    Ok::<_, std::io::Error>(Some((_publication, _history, staged)))
+                    let binding = codex_conversation::plan_store::PlanSpawnBinding {
+                        sender_thread_id: session.thread_id.to_string(),
+                        turn_id: staged_dispatch.turn_id.clone(),
+                        call_id: staged_dispatch.call_id.clone(),
+                        assignment_id: staged_dispatch.assignment_id,
+                    };
+                    let staged = store.stage_completed_spawn(&binding, &evidence).await?;
+                    Ok::<_, std::io::Error>(Some((_publication, _history, staged, review_turn, guard)))
                 };
                 let prepared = tokio::select! {
                     biased;
@@ -336,11 +381,12 @@ impl Session {
                     result = prepare => result,
                 };
                 let result = async {
-                    let Some((_publication, _history, staged)) = prepared? else { return Ok(()); };
+                    let Some((_publication, _history, staged, review_turn, _guard)) = prepared? else { return Ok(()); };
                     if stop.is_cancelled() || deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
                         return Ok(());
                     }
-                    session.publish_delegation_coverage(staged).await?;
+                    let delivery = candidate_review::Delivery::Exact(staged_dispatch.assignment_id, expected_attempt);
+                    session.publish_delegation_coverage(staged, review_turn.as_deref().map(|turn| (turn, delivery))).await?;
                     let open = session.services.session_extension_data.get_or_init(DelegationDispatches::default);
                     open.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                         .retain(|entry| entry.coverage_id != staged_dispatch.coverage_id);
@@ -354,6 +400,11 @@ impl Session {
                 warn!(target: "codex_core::session", %error, "delegation settlement owner failed");
             }
         }
+    }
+
+    async fn settlement_turn(&self) -> Option<Arc<TurnContext>> {
+        self.active_turn.lock().await.as_ref().and_then(|turn| turn.task.as_ref())
+            .map(|task| Arc::clone(&task.turn_context))
     }
 
     /// Reconcile this sender's durable follow-up links, including after restart.
@@ -371,20 +422,22 @@ impl Session {
             let _publication = plan.publication_guard().await;
             let ready = store.pending_followup_settlements(&root, &sender)
                 .await.map_err(std::io::Error::other)?;
-            for settlement in ready {
+            for candidate in ready {
+                let (_history, _inputs) = session
+                    .plan_scope_inputs_for_turn(Some(&candidate.turn_id)).await?;
+                let review_turn = session.settlement_turn().await;
+                let Some((settlement, guard)) = store.guard_followup_settlement(&root, &sender, &candidate)
+                    .await.map_err(std::io::Error::other)? else { continue; };
                 if let Some(evidence) = settlement.evidence {
-                    // Restore the sender's plan as of the original delegated turn.
-                    let (_history, _inputs) = session
-                        .plan_scope_inputs_for_turn(Some(&settlement.turn_id)).await?;
                     let staged = plan.stage_delivered_followup(
                         &settlement.turn_id, &settlement.call_id, &evidence,
                     ).await?;
-                    session.publish_delegation_coverage(staged).await?;
+                    let delivery = candidate_review::Delivery::Exact(settlement.assignment_id, settlement.attempt_id);
+                    session.publish_delegation_coverage(staged, review_turn.as_deref().map(|turn| (turn, delivery))).await?;
                 }
                 // Nonqualifying immutable receipts leave the row open; a
                 // newer attempt must not get another try at this old row.
-                store.mark_followup_reviewed(&root, &sender, &settlement.message_id)
-                    .await.map_err(std::io::Error::other)?;
+                guard.commit().await.map_err(std::io::Error::other)?;
             }
             Ok::<_, std::io::Error>(())
         }).await.map_err(std::io::Error::other).and_then(|result| result);
@@ -442,7 +495,7 @@ impl UnlaunchedDispatch {
                     "The dispatch returned an error before any worker launched; nothing was delegated.",
                 ).await?.1
             };
-            session.publish_delegation_coverage(staged).await?;
+            session.publish_delegation_coverage(staged, None).await?;
             Ok(())
         })
     }

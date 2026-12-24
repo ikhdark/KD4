@@ -2,7 +2,6 @@
 
 use super::Client;
 use super::RequestError;
-use http::Method;
 use serde::Deserialize;
 
 pub(super) const PLAN_LIMIT_HISTORY_ROUTE: &str = "usage/plan_limit_history";
@@ -60,21 +59,6 @@ fn approximate_by_default() -> bool {
 }
 
 impl Client {
-    /// Fetches seven days of snapshot history. An undeployed route has no report.
-    pub async fn get_plan_limit_history(&self) -> Result<Option<PlanLimitHistory>, RequestError> {
-        let url = self.plan_limit_history_url()?;
-        let url = url.as_str();
-        let request = self.request(Method::GET, url).headers(self.headers()?);
-        let (body, _) = match self.exec_request_detailed(request, "GET", url).await {
-            Ok(response) => response,
-            Err(error) if error.status() == Some(http::StatusCode::NOT_FOUND) => {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        decode_plan_limit_history(&body).map(Some)
-    }
-
     pub(super) fn plan_limit_history_url(&self) -> anyhow::Result<url::Url> {
         let mut url = self.route_url(PLAN_LIMIT_HISTORY_ROUTE)?;
         url.query_pairs_mut().append_pair("days", "7");

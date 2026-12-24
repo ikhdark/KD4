@@ -376,8 +376,7 @@ def main(argv=None):
         write_json_atomic(args.timing_json, record, exclusive=True)
     try:
         env = os.environ.copy()
-        env.update(local_rust_env(env, repo_root=checkout))
-        env["RUSTUP_AUTO_INSTALL"] = "0"
+        env.update(local_rust_env(env))
         options = tuple(_cargo_options(command[index + 1:]))
         env["KDA_BUILD_SELECTED_PROFILE"] = _selected_profile(options)
         resources = record["resources"]

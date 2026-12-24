@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use codex_utils_pty::ProcessHandle;
 use tokio::sync::Notify;
 
 use super::Inner;
@@ -111,7 +112,7 @@ impl LocalProcess {
                         next_seq,
                         exited: process.exit_code.is_some(),
                         exit_code: process.exit_code,
-                        closed: process.closed,
+                        closed: process.retirement_started && process.exit_code.is_some(),
                         failure: process.failure.clone(),
                         output_gap: (after_seq < through_seq).then_some(ProcessOutputGap {
                             through_seq,
@@ -165,6 +166,7 @@ pub(super) async fn stream_output(
     mut receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
     inner: Arc<Inner>,
     output_notify: Arc<Notify>,
+    session: Arc<ProcessHandle>,
 ) {
     while let Some(chunk) = receiver.recv().await {
         let chunk_bytes = chunk.len();
@@ -176,6 +178,9 @@ pub(super) async fn stream_output(
             let ProcessEntry::Running(process) = entry else {
                 break;
             };
+            if !Arc::ptr_eq(&session, &process.session) {
+                return;
+            }
             let seq = process.next_seq;
             process.next_seq += 1;
             let event = Arc::new(ExecProcessEvent::Output(ProcessOutputChunk {
@@ -205,16 +210,24 @@ pub(super) async fn stream_output(
         output_notify.notify_waiters();
     }
 
-    finish_output_stream(process_id, stream, inner).await;
+    finish_output_stream(process_id, stream, inner, &session).await;
 }
 
-async fn finish_output_stream(process_id: ProcessId, stream: ExecOutputStream, inner: Arc<Inner>) {
+async fn finish_output_stream(
+    process_id: ProcessId,
+    stream: ExecOutputStream,
+    inner: Arc<Inner>,
+    session: &Arc<ProcessHandle>,
+) {
     let gap = {
         let mut processes = inner.processes.lock().await;
         let Some(ProcessEntry::Running(process)) = processes.get_mut(&process_id) else {
             return;
         };
-        let capture = process.session.output_capture();
+        if !Arc::ptr_eq(session, &process.session) {
+            return;
+        }
+        let capture = session.output_capture();
         let complete = match stream {
             ExecOutputStream::Stdout => capture.stdout_complete(),
             ExecOutputStream::Stderr => capture.stderr_complete(),
@@ -252,5 +265,5 @@ async fn finish_output_stream(process_id: ProcessId, stream: ExecOutputStream, i
         output_notify.notify_waiters();
     }
 
-    maybe_emit_closed(process_id, inner, None).await;
+    maybe_emit_closed(process_id, inner, session, false).await;
 }

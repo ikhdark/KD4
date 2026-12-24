@@ -130,7 +130,11 @@ pub(super) async fn stdin_failure(
     incarnation: uuid::Uuid,
     bound: Option<tokio::time::Instant>,
 ) -> FunctionCallError {
-    let mut failure = ToolFailure::new(code, message);
+    let mut failure = if code == ToolFailureCode::RetryableFailure {
+        ToolFailure::no_effects(code, message)
+    } else {
+        ToolFailure::new(code, message)
+    };
     if code == ToolFailureCode::InvalidInput {
         failure.effects = codex_protocol::tool_failure::ToolEffectsState::None;
     }
@@ -152,8 +156,10 @@ pub(super) async fn stdin_failure(
     reference["owner_thread_id"] = session.thread_id.to_string().into();
     failure.details = Some(serde_json::json!({"output_reference": reference}));
     failure.live_operations.push(ToolOperationHandle::process_collection(session_id, incarnation));
-    failure.safe_next_actions.push(
-        "Use the originating handle with empty chars to inspect/collect the existing operation; do not resend input or launch a replacement command. A retired handle is not proof of rollback.".into(),
-    );
+    failure.safe_next_actions.push(if failure.retry_safe {
+        "Only this unsent input can be retried on the same handle if stdin remains available. Do not relaunch the command.".into()
+    } else {
+        "Use the originating handle with empty chars to inspect/collect the existing operation; do not resend input or launch a replacement command. A retired handle is not proof of rollback.".into()
+    });
     FunctionCallError::structured(failure)
 }

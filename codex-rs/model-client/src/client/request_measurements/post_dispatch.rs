@@ -5,7 +5,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use codex_api::ResponsesApiRequest;
 use codex_conversation::stable_context::StableContextManifest;
-use codex_protocol::models::ResponseItem;
 use codex_turn_timing::TurnTimingState;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -13,6 +12,7 @@ use tracing::warn;
 
 use crate::client_common::Prompt;
 use crate::client_common::ResponseAttemptIdentity;
+use crate::client_common::SelectedInputRepresentation;
 use super::encoding::{
     ensure_measurement_not_cancelled, parse_measurement_fields, parse_measurement_items,
 };
@@ -23,42 +23,6 @@ use super::{ModelRequestMeasurements, request_setting_digests};
 pub(in crate::client) struct PostDispatchRequestMeasurements {
     pub(in crate::client) measurements: ModelRequestMeasurements,
     pub(in crate::client) stable_context_manifest: StableContextManifest,
-}
-
-/// Which of the four prepared input representations a request dispatched.
-///
-/// The other three are prepared and discarded, so only this one's aggregate
-/// budget drops may be attributed to the request.
-#[derive(Clone, Copy, Debug, Default)]
-pub(in crate::client) struct SelectedInputRepresentation {
-    pub(in crate::client) stable_context_fallback: bool,
-    pub(in crate::client) tool_history_fallback: bool,
-}
-
-impl SelectedInputRepresentation {
-    pub(in crate::client) fn source_input(self, prompt: &Prompt) -> Arc<[ResponseItem]> {
-        Arc::clone(match (self.stable_context_fallback, self.tool_history_fallback) {
-            (false, false) => &prompt.input,
-            (true, false) => &prompt.stable_context_fallback_input,
-            (false, true) => &prompt.tool_history_fallback_input,
-            (true, true) => &prompt.stable_context_tool_history_fallback_input,
-        })
-    }
-
-    pub(in crate::client) fn as_str(self) -> &'static str {
-        match (self.stable_context_fallback, self.tool_history_fallback) {
-            (false, false) => "projected",
-            (true, false) => "stable_context_fallback",
-            (false, true) => "tool_history_fallback",
-            (true, true) => "stable_context_tool_history_fallback",
-        }
-    }
-
-    /// A fallback build replaced the logical input, so provenance has to be
-    /// recomputed from the items that were actually sent.
-    pub(super) fn is_reprojected(self) -> bool {
-        self.stable_context_fallback || self.tool_history_fallback
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

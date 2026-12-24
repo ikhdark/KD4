@@ -9,6 +9,7 @@ const APPLY_PATCH_TRACE_TARGET: &str = module_path!();
 use execution::run_owned_patch;
 use policy::effective_patch_permissions;
 use policy::refuse_test_creation;
+pub(crate) use policy::publication_refusal;
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -782,8 +783,15 @@ impl CoreToolRuntime for ApplyPatchHandler {
         let (operation_id, original_patch) = operations::split(&original)?;
         let command = operations::with_id(updated, operation_id.as_deref())?;
         let (_, patch) = operations::split(&command)?;
-        if retries::is_retry(&original_patch)
-        {
+        let check_inverse = |args: &codex_apply_patch::ApplyPatchArgs| {
+            if args.patch != patch && args.revision_guards.iter().any(|guard| guard.endpoint.is_some()) {
+                return Err(FunctionCallError::RespondToModel(
+                    "workspace inversion cannot be rewritten by a hook; regenerate the guarded plan".into(),
+                ));
+            }
+            Ok(())
+        };
+        if retries::is_retry(&original_patch) {
             let updated_guards = {
                 let args = codex_apply_patch::parse_patch(&patch)
                     .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
@@ -799,10 +807,16 @@ impl CoreToolRuntime for ApplyPatchHandler {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let retry = retained.prepare(&original_patch)
                 .map_err(FunctionCallError::RespondToModel)?;
+            check_inverse(&retry.args)?;
             // Hooks can add or reorder preconditions, but not remove any of
             // the path/revision pairs carried by the retained retry.
-            fn guard_key(guard: &codex_apply_patch::FileRevisionGuard) -> (&Path, Option<&str>) {
-                (guard.path.as_path(), guard.expected_sha256.as_ref().map(codex_apply_patch::SourceHashRef::as_str))
+            fn guard_key(guard: &codex_apply_patch::FileRevisionGuard) -> (&Path, Option<&str>, Option<&str>, Option<&str>) {
+                (
+                    guard.path.as_path(),
+                    guard.expected_sha256.as_ref().map(codex_apply_patch::SourceHashRef::as_str),
+                    guard.endpoint.as_ref().map(|endpoint| endpoint.as_str()),
+                    guard.object.as_deref(),
+                )
             }
             let updated_guard_keys = updated_guards.iter().map(guard_key).collect::<BTreeSet<_>>();
             if !retry
@@ -844,6 +858,11 @@ impl CoreToolRuntime for ApplyPatchHandler {
             };
             drop(retained);
             return Ok(invocation);
+        }
+        if original_patch != patch && original_patch.contains(" endpoint:")
+            && let Ok(args) = codex_apply_patch::parse_patch(&original_patch)
+        {
+            check_inverse(&args)?;
         }
         invocation.payload = match invocation.payload {
             ToolPayload::Custom { .. } => ToolPayload::Custom {

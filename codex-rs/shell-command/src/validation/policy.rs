@@ -333,14 +333,6 @@ fn rust_build_status_lane_child(args: &[String]) -> Option<&[String]> {
     Some(&tail[separator + 1..])
 }
 
-pub fn analyze_validation_policy_script_with_runners(
-    script: &str,
-    runners: &[RepositoryRunner],
-    powershell: bool,
-) -> (ValidationPolicyClassification, String) {
-    analyze_validation_policy_script_with_runner_lookup(script, powershell, || runners)
-}
-
 pub fn analyze_validation_policy_script_with_runner_lookup<R: AsRef<[RepositoryRunner]>>(
     script: &str,
     powershell: bool,
@@ -379,18 +371,6 @@ fn policy_selection(mut leaves: Vec<Vec<String>>, program: &str, args: &[String]
     serde_json::to_string(&leaves).unwrap_or_default()
 }
 
-pub fn source_declares_test(path: &str, source: &str) -> bool {
-    let extension = path.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase());
-    source.lines().map(str::trim).any(|line| {
-        match extension.as_deref() {
-            Some("rs") => line.starts_with("#[test]") || line.starts_with("#[tokio::test"),
-            Some("py") => line.starts_with("def test_") || line.starts_with("async def test_") || line.starts_with("@pytest."),
-            Some("java" | "kt") => line == "@Test" || line.starts_with("@Test("),
-            Some("go") => line.starts_with("func Test"),
-            Some("js" | "ts" | "jsx" | "tsx" | "mjs" | "cjs") => {
-                line.starts_with("test(") || line.starts_with("it(") || line.starts_with("describe(")
-            }
-            _ => false,
-        }
-    })
-}
+mod authorship;
+pub use authorship::source_authors_test;
+pub use authorship::source_declares_test;

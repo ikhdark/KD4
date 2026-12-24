@@ -11,6 +11,8 @@ use super::InventoryStatus;
 use super::InventoryUpdate;
 use super::PlanLineage;
 use super::PlanRequirement;
+use super::PlanValidationEvidence;
+use super::PlanValidationReceipt;
 use super::WorkerEvidenceRequirement;
 use codex_agent_task_store::FollowupStatus;
 use codex_agent_task_store::PlanWorkerProofTarget;
@@ -48,8 +50,14 @@ impl PlanRequirement {
 
 impl InventoryUpdate {
     pub fn has_worker_evidence(&self) -> bool {
-        self.required.iter().any(|row| row.worker_evidence.is_some())
-            || self.worker_proofs().next().is_some()
+        self.worker_requirements().next().is_some() || self.worker_proofs().next().is_some()
+    }
+
+    pub fn worker_requirements(&self) -> impl Iterator<Item = (super::AssignmentId, &str, &str)> {
+        self.required.iter().filter_map(|row| {
+            let policy = row.worker_evidence.as_ref()?;
+            Some((policy.assignment_id, policy.criterion_id.as_str(), policy.requirement.as_str()))
+        })
     }
 
     pub fn worker_proofs(&self) -> impl Iterator<Item = &PlanWorkerProofTarget> {
@@ -73,10 +81,6 @@ impl PlanLineage {
 
     /// Receipt-only guidance for an exhausted checklist, including a pin- or
     /// inventory-only plan. Never treat absence of a row as proof of completion.
-    pub fn pending_after_checklist(&self, unresolved: &[String]) -> BTreeMap<String, serde_json::Value> {
-        self.pending_with_followups(unresolved, None)
-    }
-
     pub fn pending_with_followups(
         &self,
         unresolved: &[String],
@@ -155,9 +159,7 @@ impl PlanLineage {
         }).collect()
     }
 
-    pub(super) fn completed_validation_receipts(
-        &self,
-    ) -> impl Iterator<Item = (&str, &PlanRequirement, &[String], &str)> {
+    pub(super) fn completed_validation_receipts(&self) -> impl Iterator<Item = PlanValidationReceipt> {
         self.requirements.iter().filter_map(|(id, requirement)| {
             let item = requirement.inventory.as_ref()?;
             let disposition = item.disposition.as_ref()?;
@@ -165,12 +167,22 @@ impl PlanLineage {
             {
                 return None;
             }
-            Some((
-                id.as_str(),
-                requirement,
-                item.validation_argv.as_deref()?,
-                disposition.validation_receipt_id.as_deref()?,
-            ))
+            let evidence = match (
+                &item.validation_argv, &item.worker_evidence,
+                &disposition.validation_receipt_id, &disposition.worker_proof,
+            ) {
+                (None, None, None, None) => return None,
+                (Some(argv), None, Some(artifact_id), None) => PlanValidationEvidence::Command {
+                    argv: argv.clone(), artifact_id: artifact_id.clone(),
+                },
+                (None, Some(policy), None, Some(proof)) if policy.matches(proof) => {
+                    PlanValidationEvidence::Worker(Box::new(proof.clone()))
+                }
+                _ => PlanValidationEvidence::InvalidBinding,
+            };
+            Some(PlanValidationReceipt {
+                obligation_id: id.clone(), requirement: requirement.text.clone(), evidence,
+            })
         })
     }
 
@@ -328,8 +340,8 @@ impl PlanLineage {
             if !valid_text(&requirement) || !seen.insert(key.clone()) {
                 return Err(format!("duplicate inventory ID or invalid requirement for {id:?}; no changes were made"));
             }
-            if validation_argv.as_ref().is_some_and(|argv| !codex_protocol::validation::has_nonblank_executable(argv)) {
-                return Err(format!("inventory ID {id:?} has an invalid validation command; no changes were made"));
+            if validation_argv.as_ref().is_some_and(|argv| codex_protocol::validation::NativeValidation::parse(argv).is_none()) {
+                return Err(format!("inventory ID {id:?} cannot receive native evidence. {} No changes were made.", codex_protocol::validation::NATIVE_VALIDATION_HELP));
             }
             if let Some(worker) = &worker_evidence
                 && (validation_argv.is_some() || !valid_text(&worker.criterion_id)

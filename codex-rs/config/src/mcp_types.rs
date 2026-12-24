@@ -97,9 +97,7 @@ impl McpServerEnvVar {
     pub fn validate_source(&self) -> Result<(), String> {
         match self.source() {
             None | Some("local") => Ok(()),
-            Some(source) => Err(format!(
-                "unsupported MCP env_vars source `{source}`; only `local` is supported"
-            )),
+            Some(_) => Err("unsupported MCP env_vars source; only `local` is supported".to_string()),
         }
     }
 }
@@ -242,6 +240,51 @@ impl RawMcpServerConfig {
     }
 }
 
+impl McpServerConfig {
+    /// Parse a plugin definition for displayable diagnostics. Serde errors may
+    /// quote values, map keys or unknown field names, including credentials.
+    /// Only identify the schema field, never a nested path or input value.
+    pub fn from_plugin_json(
+        object: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, String> {
+        let raw = serde_path_to_error::deserialize::<_, RawMcpServerConfig>(
+            serde_json::Value::Object(object),
+        )
+        .map_err(|error| {
+            let field = match error.path().iter().next() {
+                Some(serde_path_to_error::Segment::Map { key }) => key.as_str(),
+                _ => "",
+            };
+            match field {
+                "command" => "`command` must be a string",
+                "args" => "`args` must be an array of strings",
+                "env" => "`env` must map names to strings",
+                "env_vars" => "`env_vars` must be an array of names or name/source objects",
+                "cwd" => "`cwd` must be a valid path string",
+                "startup_timeout_sec" => "`startup_timeout_sec` must be a number",
+                "tool_timeout_sec" => "`tool_timeout_sec` must be a nonnegative duration",
+                "enabled" => "`enabled` must be a boolean",
+                "required" => "`required` must be a boolean",
+                "supports_parallel_tool_calls" => "`supports_parallel_tool_calls` must be a boolean",
+                "default_tools_approval_mode" => "invalid `default_tools_approval_mode`",
+                "enabled_tools" => "`enabled_tools` must be an array of strings",
+                "disabled_tools" => "`disabled_tools` must be an array of strings",
+                "tools" => "invalid `tools` configuration",
+                // Recognize common fields from other or older transports.
+                // Arbitrary unknown keys must not appear in a warning.
+                "url" | "type" | "environment_id" | "startup_timeout_ms" | "http_headers"
+                | "env_http_headers" | "auth" | "bearer_token" | "bearer_token_env_var" => {
+                    return format!("unsupported `{field}` in stdio MCP server configuration");
+                }
+                _ => "unsupported field in stdio MCP server configuration",
+            }
+            .to_string()
+        })?;
+        // Semantic checks below also return value-free diagnostics.
+        raw.try_into()
+    }
+}
+
 impl TryFrom<RawMcpServerConfig> for McpServerConfig {
     type Error = String;
 
@@ -267,7 +310,7 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
         let startup_timeout_sec = startup_timeout_sec
             .map(Duration::try_from_secs_f64)
             .transpose()
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| format!("invalid `startup_timeout_sec`: {err}"))?;
 
         let command = command.ok_or_else(|| "MCP server requires `command`".to_string())?;
         let env_vars = env_vars.unwrap_or_default();

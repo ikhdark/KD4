@@ -342,32 +342,7 @@ def archive_tree_digest(
 
 def extract_tar_data(archive_path: Path, dest_dir: Path) -> None:
     with tarfile.open(archive_path, "r:gz") as archive:
-        # Check feature availability before extraction: an execution error can
-        # occur after some members have already been written.
-        if hasattr(tarfile, "data_filter"):
-            archive.extractall(dest_dir, filter="data")
-        else:
-            validate_tar_members_for_legacy_python(archive, dest_dir)
-            archive.extractall(dest_dir)
-
-
-def validate_tar_members_for_legacy_python(
-    archive: tarfile.TarFile, dest_dir: Path
-) -> None:
-    dest_root = dest_dir.resolve()
-    for member in archive.getmembers():
-        member_path = (dest_dir / member.name).resolve()
-        if not member_path.is_relative_to(dest_root):
-            raise RuntimeError(f"unsafe archive member path: {member.name}")
-        if member.issym() or member.islnk():
-            raise RuntimeError(
-                f"archive links require Python tarfile data_filter support: {member.name}"
-            )
-        if not (member.isfile() or member.isdir()):
-            raise RuntimeError(
-                "archive special files require Python tarfile data_filter "
-                f"support: {member.name}"
-            )
+        archive.extractall(dest_dir, filter="data")
 
 
 def artifact_dir_for_target(

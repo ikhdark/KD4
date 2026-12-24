@@ -82,7 +82,6 @@ impl Session {
             turn_context,
             input,
             task,
-            /*pending_work_start*/ false,
         )
         .await
     }
@@ -100,30 +99,6 @@ impl Session {
             turn_context,
             input,
             task,
-            /*pending_work_start*/ false,
-        )
-        .await
-    }
-
-    /// Installs a task only into the taskless reservation its caller published.
-    /// Interrupt or shutdown can clear that placeholder while the caller awaits
-    /// turn-context construction; startup must then fail instead of creating a
-    /// new reservation for work the interrupt already returned to the queue.
-    pub(crate) async fn start_reserved_task_with_admission<T: SessionTask>(
-        self: &Arc<Self>,
-        task_start_permit: &tokio::sync::SemaphorePermit<'_>,
-        reservation: &Arc<tokio::sync::Mutex<TurnState>>,
-        turn_context: Arc<TurnContext>,
-        input: Vec<TurnInput>,
-        task: T,
-    ) -> CodexResult<()> {
-        self.start_task_locked(
-            task_start_permit,
-            Some(reservation),
-            turn_context,
-            input,
-            task,
-            /*pending_work_start*/ false,
         )
         .await
     }
@@ -139,8 +114,8 @@ impl Session {
         mut turn_context: Arc<TurnContext>,
         input: Vec<TurnInput>,
         task: T,
-        pending_work_start: bool,
     ) -> CodexResult<()> {
+        let pending_work_start = reservation.is_some();
         let explicit_input = !input.is_empty();
         let start_fence = input
             .iter()

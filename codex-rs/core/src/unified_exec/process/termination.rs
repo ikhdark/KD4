@@ -88,7 +88,6 @@ impl UnifiedExecProcess {
     }
 
     pub(in crate::unified_exec) fn terminate(&self) {
-        self.termination_requested.store(true, Ordering::Release);
         self.process_handle.schedule_termination();
         self.cancellation_token.cancel();
     }
@@ -102,7 +101,6 @@ impl UnifiedExecProcess {
             if self.shutdown_status() == Some(crate::tools::context::ExecShutdownStatus::ShutdownConfirmed) {
                 return Ok(());
             }
-            self.termination_requested.store(true, Ordering::Release);
             self.state_tx.send_modify(|state| {
                 state.shutdown = Some(crate::tools::context::ExecShutdownStatus::CancellationRequested);
                 state.shutdown_error = None;
@@ -137,12 +135,9 @@ impl UnifiedExecProcess {
             .map_err(|err| UnifiedExecError::process_failed(err.to_string()))?;
 
         let mut state_rx = self.state_rx.clone();
-        while !self.has_exited() {
-            if process_handle.exit_observation_lost() {
-                return Err(UnifiedExecError::process_failed(
-                    MISSING_LOCAL_EXIT_STATUS_MESSAGE.to_string(),
-                ));
-            }
+        // A closed waiter cannot produce another status. Native empty-tree
+        // confirmation below can still settle custody, never the missing code.
+        while !self.has_exited() && !process_handle.exit_observation_lost() {
             state_rx.changed().await.map_err(|_| {
                 UnifiedExecError::process_failed(
                     "process state channel closed before termination was confirmed"
@@ -153,7 +148,7 @@ impl UnifiedExecProcess {
         if !process_handle.termination_is_confirmed() {
             self.finish_termination();
             return Err(UnifiedExecError::process_failed(
-                "shutdown uncertain: native cancellation and root exit do not confirm tree shutdown".to_string(),
+                "shutdown uncertain: native cancellation did not confirm tree shutdown".to_string(),
             ));
         }
         let native_exit_code = process_handle.exit_code();
@@ -226,14 +221,21 @@ impl UnifiedExecProcess {
     }
 
     pub(in crate::unified_exec) fn termination_was_requested(&self) -> bool {
-        self.termination_requested.load(Ordering::Acquire)
+        self.process_handle.termination_was_requested()
     }
 
-    /// A naturally completed, drained owner whose native job was already
-    /// observed empty needs only retirement, not a new cancellation verdict.
+    /// Native exit can become visible before the receiver handles it. Probe
+    /// the drained job before classifying its retirement as cancellation.
     fn passive_retirement(&self) -> bool {
-        self.has_exited() && self.output_is_closed() && self.process_handle.termination_is_confirmed()
-            && self.shutdown_status().is_none() && !self.termination_was_requested()
+        if !self.has_exited() || !self.output_is_closed()
+            || self.shutdown_status().is_some() || self.termination_was_requested()
+        {
+            return false;
+        }
+        if !self.process_handle.termination_is_confirmed() {
+            self.process_handle.prepare_replay();
+        }
+        self.process_handle.termination_is_confirmed()
     }
 
     pub(in crate::unified_exec) fn request_cleanup(&self) {
@@ -263,7 +265,7 @@ impl UnifiedExecProcess {
 
     fn request_cancellation_inner(&self, interruption: Option<ValidationInterruption>) {
         let was_live = interruption.is_some() && !self.has_exited();
-        self.termination_requested.store(true, Ordering::Release);
+        self.process_handle.begin_termination();
         self.state_tx.send_if_modified(|state| {
             if state.shutdown.is_some() { return false; }
             if was_live && !state.has_exited

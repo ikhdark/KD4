@@ -17,6 +17,12 @@ impl AgentControl {
     ) -> CodexResult<()> {
         let state = self.upgrade()?;
         let graph = Self::require_agent_graph(&state)?;
+        let coordinator = self.task_coordinator();
+        let retired = match (coordinator.store(), coordinator.root_session_id()) {
+            (Some(store), Some(root)) => store.retired_thread_ids(&root).await
+                .map_err(|error| CodexErr::Fatal(error.to_string()))?,
+            _ => HashSet::new(),
+        };
         // Coverage is needed to prove absence, not to restore known children.
         // Historical gaps must not prevent recovery of an otherwise readable tree.
         // Check without waiting: resume must not stall on a certification that may never return.
@@ -70,6 +76,10 @@ impl AgentControl {
                     .map_err(|error| CodexErr::Fatal(error.to_string()))?
             };
             for child in children {
+                if retired.contains(&child.to_string()) {
+                    self.resolve_cold_descendant(child);
+                    continue;
+                }
                 if prefix.is_some_and(|prefix| !self.cold_branch_may_match(child, &parent_path, prefix)) {
                     if target.is_none() {
                         // This newly reachable edge was not visited in the
@@ -91,8 +101,7 @@ impl AgentControl {
                 if retry_unavailable
                     && let Some(path) = registered.as_ref().and_then(|metadata| metadata.agent_path.clone())
                 {
-                    if path.as_str().rsplit_once('/').map(|(prefix, _)| prefix)
-                        != Some(parent_path.as_str())
+                    if agent_parent(path.as_str()) != Some(parent_path.as_str())
                     {
                         return Err(CodexErr::InvalidRequest(format!(
                             "registered agent `{path}` has inconsistent lineage"
@@ -135,8 +144,7 @@ impl AgentControl {
                     let snapshot = thread.config_snapshot().await;
                     if snapshot.parent_thread_id != Some(parent)
                         || snapshot.session_source.parent_thread_id() != Some(parent)
-                        || path.as_str().rsplit_once('/').map(|(prefix, _)| prefix)
-                            != Some(parent_path.as_str())
+                        || agent_parent(path.as_str()) != Some(parent_path.as_str())
                     {
                         return Err(CodexErr::InvalidRequest(format!(
                             "live agent `{path}` has inconsistent lineage"
@@ -223,8 +231,7 @@ impl AgentControl {
                 };
                 if stored.parent_thread_id != Some(parent)
                     || stored.source.parent_thread_id() != Some(parent)
-                    || path.as_str().rsplit_once('/').map(|(prefix, _)| prefix)
-                        != Some(parent_path.as_str())
+                    || agent_parent(path.as_str()) != Some(parent_path.as_str())
                 {
                     self.keep_foreign_loaded_unavailable(
                         foreign_loaded,
@@ -293,10 +300,7 @@ impl AgentControl {
         if agent_matches_prefix(Some(parent), prefix) {
             return true;
         }
-        let Some(next) = prefix
-            .as_str()
-            .strip_prefix(parent.as_str())
-            .and_then(|rest| rest.strip_prefix('/'))
+        let Some(next) = descendant_suffix(prefix.as_str(), parent.as_str())
             .and_then(|rest| rest.split('/').next())
             .and_then(|name| parent.join(name).ok())
         else {

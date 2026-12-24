@@ -54,14 +54,10 @@ pub(crate) struct NamedPermissionProfile {
 impl ResolvedPermissionProfile {
     pub(crate) fn from_active_profile(
         permission_profile: PermissionProfile,
-        active_permission_profile: Option<ActivePermissionProfile>,
+        active_permission_profile: ActivePermissionProfile,
         profile_workspace_roots: Vec<AbsolutePathBuf>,
     ) -> Self {
-        let Some(active) = active_permission_profile else {
-            return Self::legacy(permission_profile);
-        };
-
-        let ActivePermissionProfile { id, extends } = active;
+        let ActivePermissionProfile { id, extends } = active_permission_profile;
         if let Some(built_in_id) = BuiltInPermissionProfileId::from_str(&id) {
             Self::BuiltIn(BuiltInPermissionProfile {
                 id: built_in_id,
@@ -157,7 +153,7 @@ impl PermissionProfileSnapshot {
         Self {
             resolved_permission_profile: ResolvedPermissionProfile::from_active_profile(
                 permission_profile,
-                Some(active_permission_profile),
+                active_permission_profile,
                 profile_workspace_roots,
             ),
         }
@@ -207,53 +203,13 @@ pub struct PermissionProfileState {
 }
 
 impl PermissionProfileState {
-    pub fn from_constrained_legacy(
-        constrained_permission_profile: Constrained<PermissionProfile>,
-    ) -> ConstraintResult<Self> {
-        let resolved =
-            ResolvedPermissionProfile::legacy(constrained_permission_profile.get().clone());
-        Self::from_constrained_resolved(constrained_permission_profile, resolved)
-    }
-
-    pub fn from_constrained_active_profile(
-        constrained_permission_profile: Constrained<PermissionProfile>,
-        active_permission_profile: Option<ActivePermissionProfile>,
-        profile_workspace_roots: Vec<AbsolutePathBuf>,
-    ) -> ConstraintResult<Self> {
-        let resolved = ResolvedPermissionProfile::from_active_profile(
-            constrained_permission_profile.get().clone(),
-            active_permission_profile,
-            profile_workspace_roots,
-        );
-        Self::from_constrained_resolved(constrained_permission_profile, resolved)
-    }
-
     pub(crate) fn from_config_selection(
         constrained_permission_profile: Constrained<PermissionProfile>,
         selection: PermissionProfileSnapshot,
         allowed_profiles: Option<BTreeMap<String, bool>>,
     ) -> ConstraintResult<Self> {
-        Self::constrain(
-            constrained_permission_profile,
-            selection.into_resolved_permission_profile(),
-            allowed_profiles,
-        )
-    }
-
-    pub(crate) fn from_constrained_resolved(
-        constrained_permission_profile: Constrained<PermissionProfile>,
-        resolved_permission_profile: ResolvedPermissionProfile,
-    ) -> ConstraintResult<Self> {
-        Self::constrain(constrained_permission_profile, resolved_permission_profile, None)
-    }
-
-    fn constrain(
-        constrained_permission_profile: Constrained<PermissionProfile>,
-        resolved_permission_profile: ResolvedPermissionProfile,
-        allowed_profiles: Option<BTreeMap<String, bool>>,
-    ) -> ConstraintResult<Self> {
         let resolved_permission_profile = Constrained::new(
-            resolved_permission_profile,
+            selection.into_resolved_permission_profile(),
             move |candidate| {
                 let id = candidate.active_permission_profile();
                 let id = id.as_ref().map(|active| active.id.as_str());
@@ -279,22 +235,6 @@ impl PermissionProfileState {
         self.resolved_permission_profile
             .get()
             .profile_workspace_roots()
-    }
-
-    pub fn can_set_legacy_permission_profile(
-        &self,
-        permission_profile: &PermissionProfile,
-    ) -> ConstraintResult<()> {
-        let candidate = ResolvedPermissionProfile::legacy(permission_profile.clone());
-        self.resolved_permission_profile.can_set(&candidate)
-    }
-
-    pub fn set_legacy_permission_profile(
-        &mut self,
-        permission_profile: PermissionProfile,
-    ) -> ConstraintResult<()> {
-        self.resolved_permission_profile
-            .set(ResolvedPermissionProfile::legacy(permission_profile))
     }
 
     pub fn set_permission_profile_snapshot(

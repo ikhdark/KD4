@@ -43,7 +43,7 @@ pub use session::{
 };
 pub use submission::{
     AdditionalContextEntry, AdditionalContextKind, AgentProgressSnapshot, AskForApproval,
-    GranularApprovalConfig, InterAgentCommunication, McpServerRefreshConfig, Op, SortDirection,
+    GranularApprovalConfig, InterAgentCommunication, Op, SortDirection,
     Submission, ThreadRelationFilter, ThreadSettingsAppliedEvent, ThreadSettingsOverrides,
     ThreadSettingsSnapshot, ThreadSortKey, W3cTraceContext,
 };
@@ -592,20 +592,6 @@ pub struct CollabAgentRef {
     /// Optional role (agent_role) assigned to an AgentControl-spawned sub-agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_role: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-pub struct CollabAgentStatusEntry {
-    /// Thread ID of the receiver/new agent.
-    pub thread_id: ThreadId,
-    /// Optional nickname assigned to an AgentControl-spawned sub-agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_nickname: Option<String>,
-    /// Optional role (agent_role) assigned to an AgentControl-spawned sub-agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_role: Option<String>,
-    /// Last known status of the agent.
-    pub status: AgentStatus,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]

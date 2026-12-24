@@ -79,20 +79,12 @@ impl<T: HttpTransport> ModelsClient<T> {
         request.url
     }
 
-    pub async fn list_models_conditional(
-        &self,
-        request_url: String,
-        extra_headers: HeaderMap,
-    ) -> Result<ModelsListResult, ApiError> {
-        self.list_models_conditional_until(request_url, extra_headers, None).await
-    }
-
     /// Share the caller's overall timeout with retry pacing and response collection.
     pub async fn list_models_conditional_until(
         &self,
         request_url: String,
         extra_headers: HeaderMap,
-        deadline: Option<tokio::time::Instant>,
+        deadline: tokio::time::Instant,
     ) -> Result<ModelsListResult, ApiError> {
         let resp = self
             .session
@@ -101,7 +93,7 @@ impl<T: HttpTransport> ModelsClient<T> {
                 Self::path(),
                 extra_headers,
                 /*body*/ None,
-                deadline,
+                Some(deadline),
                 move |req| {
                     req.url.clone_from(&request_url);
                     req.max_response_bytes = Some(32 * 1024 * 1024);

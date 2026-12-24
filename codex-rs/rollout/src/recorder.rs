@@ -43,15 +43,12 @@ const LOG_TARGET: &str = module_path!();
 mod admission;
 mod append;
 mod checkpointed_append;
-#[cfg(windows)]
-mod direct_append;
 mod encoding;
 mod history;
 mod lifecycle;
 mod writer;
 
 pub use admission::RolloutBatchAdmissionError;
-pub use append::append_rollout_item_to_path;
 use append::open_rollout_for_append_with_replay;
 use append::open_rollout_for_append_with_replay_inner;
 use append::sync_rollout_namespace;
@@ -59,8 +56,6 @@ pub use checkpointed_append::DurableRolloutAppendOutcome;
 pub use checkpointed_append::RolloutAppendCheckpoint;
 pub use checkpointed_append::append_checkpointed_session_meta;
 pub use checkpointed_append::replay_checkpointed_session_meta;
-#[cfg(windows)]
-use encoding::InlineRolloutLine;
 use encoding::RolloutLineRef;
 pub(crate) use history::RolloutRecordDecoder;
 use lifecycle::MaintenanceDecision;
@@ -118,29 +113,33 @@ pub struct RolloutRecorder {
 }
 
 #[derive(Clone)]
-pub enum RolloutRecorderParams {
-    Create {
-        session_id: SessionId,
-        conversation_id: ThreadId,
-        forked_from_id: Option<ThreadId>,
-        parent_thread_id: Option<ThreadId>,
-        source: Box<SessionSource>,
-        thread_source: Option<ThreadSource>,
-        originator: String,
-        base_instructions: BaseInstructions,
-        dynamic_tools: Vec<DynamicToolSpec>,
-        selected_capability_roots: Vec<SelectedCapabilityRoot>,
-        initial_window_id: Option<String>,
-    },
+pub struct RolloutRecorderParams {
+    session_id: SessionId,
+    conversation_id: ThreadId,
+    forked_from_id: Option<ThreadId>,
+    parent_thread_id: Option<ThreadId>,
+    source: Box<SessionSource>,
+    thread_source: Option<ThreadSource>,
+    originator: String,
+    base_instructions: BaseInstructions,
+    dynamic_tools: Vec<DynamicToolSpec>,
+    selected_capability_roots: Vec<SelectedCapabilityRoot>,
+    initial_window_id: Option<String>,
+}
+
+enum RecorderStart {
+    Create(RolloutRecorderParams),
     Resume {
         path: PathBuf,
+        writer: JsonlWriter,
+        manifests: crate::ToolManifestDictionary,
+        thread_id: ThreadId,
     },
 }
 
 /// A native append can establish origin; copied (including unattributed)
 /// history must not acquire a new origin at its destination.
 pub enum DiagnosticOriginSource {
-    Unknown,
     Fresh(ThreadId),
     Captured(DiagnosticOrigin),
     /// Call provenance only; keep normal history admission and timestamps.
@@ -159,7 +158,6 @@ impl DiagnosticOriginSource {
             return None;
         }
         match self {
-            Self::Unknown => None,
             Self::Fresh(_) if matches!(item, RolloutItem::ResponseItem(_)) => None,
             Self::Fresh(thread_id) => Some(DiagnosticOrigin::new(*thread_id, timestamp)),
             Self::Captured(origin) if index == 0 && matches!(item, RolloutItem::EventMsg(_)) => {
@@ -257,7 +255,7 @@ enum RolloutCmd {
         ack: oneshot::Sender<std::io::Result<()>>,
         decision: oneshot::Receiver<MaintenanceDecision>,
         preserve_bytes: bool,
-        publication_order: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
+        publication_order: Arc<tokio::sync::OwnedMutexGuard<()>>,
     },
 }
 
@@ -275,7 +273,7 @@ impl RolloutRecorderParams {
         base_instructions: BaseInstructions,
         dynamic_tools: Vec<DynamicToolSpec>,
     ) -> Self {
-        Self::Create {
+        Self {
             session_id: conversation_id.into(),
             conversation_id,
             forked_from_id,
@@ -291,9 +289,7 @@ impl RolloutRecorderParams {
     }
 
     pub fn with_session_id(mut self, session_id: SessionId) -> Self {
-        if let Self::Create { session_id: id, .. } = &mut self {
-            *id = session_id;
-        }
+        self.session_id = session_id;
         self
     }
 
@@ -301,29 +297,13 @@ impl RolloutRecorderParams {
         mut self,
         selected_capability_roots: Vec<SelectedCapabilityRoot>,
     ) -> Self {
-        if let Self::Create {
-            selected_capability_roots: roots,
-            ..
-        } = &mut self
-        {
-            *roots = selected_capability_roots;
-        }
+        self.selected_capability_roots = selected_capability_roots;
         self
     }
 
     pub fn with_initial_window_id(mut self, initial_window_id: String) -> Self {
-        if let Self::Create {
-            initial_window_id: window_id,
-            ..
-        } = &mut self
-        {
-            *window_id = Some(initial_window_id);
-        }
+        self.initial_window_id = Some(initial_window_id);
         self
-    }
-
-    pub fn resume(path: PathBuf) -> Self {
-        Self::Resume { path }
     }
 }
 
@@ -397,47 +377,24 @@ pub fn current_harness_build_info() -> codex_protocol::protocol::SessionBuildInf
 }
 
 impl RolloutRecorder {
-    /// Attempt to create a new [`RolloutRecorder`].
-    ///
-    /// For newly created sessions, this precomputes path/metadata and defers
-    /// file creation/open until an explicit `persist()` call.
-    ///
-    /// For resumed sessions, this immediately opens the existing rollout file.
-    pub async fn new(
-        config: &impl RolloutConfigView,
-        params: RolloutRecorderParams,
-    ) -> std::io::Result<Self> {
-        Self::new_with_repository_context(config, params, None).await
-    }
-
-    /// Creates a recorder while optionally reusing repository context discovered by the caller.
+    /// Create a recorder under the thread-store lease retained through writer shutdown.
     ///
     /// `None` means the caller has no observation and preserves the normal discovery path.
     /// `Some(None)` records a known absence without probing again.
-    pub async fn new_with_repository_context(
-        config: &impl RolloutConfigView,
-        params: RolloutRecorderParams,
-        known_repository_context: Option<Option<RepositoryContext>>,
-    ) -> std::io::Result<Self> {
-        Self::new_with_resume_state(config, params, known_repository_context, None, None).await
-    }
-
-    /// Thread-store entrypoint; the background writer retains ownership through shutdown.
     pub async fn new_with_writer_lease(
         config: &impl RolloutConfigView,
         params: RolloutRecorderParams,
         known_repository_context: Option<Option<RepositoryContext>>,
         lease: Arc<std::fs::File>,
     ) -> std::io::Result<Self> {
-        Self::new_with_resume_state(config, params, known_repository_context, None, Some(lease))
-            .await
+        Self::start(config, RecorderStart::Create(params), known_repository_context, lease)
     }
 
     pub async fn resume_and_load_with_writer_lease(
         config: &impl RolloutConfigView,
         path: PathBuf,
         expected_thread: ThreadId,
-        lease: Option<Arc<std::fs::File>>,
+        lease: Arc<std::fs::File>,
     ) -> std::io::Result<(Self, Vec<RolloutItem>)> {
         let mut items = Vec::new();
         let mut manifests = crate::ToolManifestDictionary::default();
@@ -458,23 +415,20 @@ impl RolloutRecorder {
         let (_, errors, partial_tail, unresolved_payloads) = integrity
             .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "empty session file"))?;
         Self::append_reconstruction_notice(&mut items, errors, partial_tail, unresolved_payloads);
-        let recorder = Self::new_with_resume_state(
+        let recorder = Self::start(
             config,
-            RolloutRecorderParams::resume(path),
+            RecorderStart::Resume { path, writer, manifests, thread_id: expected_thread },
             None,
-            Some((writer, manifests, expected_thread)),
             lease,
-        )
-        .await?;
+        )?;
         Ok((recorder, items))
     }
 
-    async fn new_with_resume_state(
+    fn start(
         config: &impl RolloutConfigView,
-        params: RolloutRecorderParams,
+        params: RecorderStart,
         known_repository_context: Option<Option<RepositoryContext>>,
-        resumed: Option<(JsonlWriter, crate::ToolManifestDictionary, ThreadId)>,
-        writer_lease: Option<Arc<std::fs::File>>,
+        writer_lease: Arc<std::fs::File>,
     ) -> std::io::Result<Self> {
         // Session metadata and turn identity both record the executable hash;
         // start it now rather than on the first turn.
@@ -482,7 +436,7 @@ impl RolloutRecorder {
         let _ = codex_protocol::timing::observations::prepare_terminal_lane();
         let _ = codex_protocol::timing::observations::prepare_runtime_async_lane();
         let (writer, deferred_log_file_info, rollout_path, meta, tool_manifests, thread_id) = match params {
-            RolloutRecorderParams::Create {
+            RecorderStart::Create(RolloutRecorderParams {
                 session_id,
                 conversation_id,
                 forked_from_id,
@@ -494,7 +448,7 @@ impl RolloutRecorder {
                 dynamic_tools,
                 selected_capability_roots,
                 initial_window_id,
-            } => {
+            }) => {
                 let log_file_info = precompute_log_file_info(config, conversation_id)?;
                 let path = log_file_info.path.clone();
                 let thread_id = log_file_info.conversation_id;
@@ -542,26 +496,11 @@ impl RolloutRecorder {
                     path,
                     Some(session_meta),
                     crate::ToolManifestDictionary::default(),
-                    Some(thread_id),
+                    thread_id,
                 )
             }
-            RolloutRecorderParams::Resume { path } => {
-                let (path, writer, tool_manifests, thread_id) = if let Some((writer, manifests, thread_id)) = resumed {
-                    (path, writer, manifests, Some(thread_id))
-                } else {
-                    let mut tool_manifests = crate::ToolManifestDictionary::default();
-                    let (path, writer, integrity) = open_rollout_for_append_with_replay(
-                        path.as_path(), None, |item, _| {
-                            if let RolloutItem::ToolManifest(manifest) = item
-                                && let Err(err) = tool_manifests.apply(&manifest)
-                            {
-                                warn!(%err, "failed to reconstruct persisted tool manifest");
-                            }
-                        },
-                    ).await?;
-                    (path, writer, tool_manifests, integrity.and_then(|(id, ..)| id))
-                };
-                (Some(writer), None, path, None, tool_manifests, thread_id)
+            RecorderStart::Resume { path, writer, manifests, thread_id } => {
+                (Some(writer), None, path, None, manifests, thread_id)
             }
         };
 
@@ -575,11 +514,7 @@ impl RolloutRecorder {
         // Spawn a Tokio task that owns the file handle and performs async
         // writes. Using `tokio::fs::File` keeps everything on the async I/O
         // driver instead of blocking the runtime.
-        let writer_task = Arc::new(RolloutWriterTask::new());
-        *writer_task
-            .writer_lease
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = writer_lease;
+        let writer_task = Arc::new(RolloutWriterTask::new(writer_lease));
         let writer_task_for_spawn = Arc::clone(&writer_task);
         let rollout_path_for_spawn = rollout_path.clone();
         let lease_custody = RolloutLeaseCustody(Arc::clone(&writer_task));
@@ -587,7 +522,7 @@ impl RolloutRecorder {
         let mut lifecycle = observations::runtime_async_enabled().then(|| {
             observations::Span::start_queued(
                 "rollout_writer_lifecycle",
-                &thread_id.map(|id| id.to_string()).unwrap_or_default(),
+                &thread_id.to_string(),
                 "",
                 &crate::diagnostic_revision::store_id(&rollout_path),
                 serde_json::json!({

@@ -85,6 +85,7 @@ pub(super) fn recovery_tool_output(
     output: Value,
     successful: bool,
     evidence: Option<Value>,
+    origin_call_id: Option<&str>,
 ) -> JsonToolOutput {
     let projected = codex_code_mode::model_visible_tool_result(
         &ToolName::plain(READ_TOOL_OUTPUT_TOOL_NAME),
@@ -133,9 +134,13 @@ pub(super) fn recovery_tool_output(
         }
         result = result.with_sampling_request_signal(signal);
     }
-    if let Some(receipt) = crate::tools::handlers::read_file::native_read_measurement(result.value(), &serde_json::json!({
+    if let Some(mut receipt) = crate::tools::handlers::read_file::native_read_measurement(result.value(), &serde_json::json!({
         "artifact":result.value()["artifact_id"], "thread":result.value()["source_thread_id"],
     })) {
+        if let Some(origin) = origin_call_id {
+            receipt["recoveredArtifactId"] = result.value()["artifact_id"].clone();
+            receipt["originCallId"] = serde_json::json!(origin);
+        }
         let mut signal = result.sampling_request_signal().unwrap_or_else(|| serde_json::json!({}));
         signal["native_read"] = receipt;
         result = result.with_sampling_request_signal(signal);
@@ -188,9 +193,8 @@ pub(super) async fn drain_recovery_snapshot_for_delivery(
             &envelope,
         )
         .unwrap_or(envelope);
-        let bytes = serde_json::to_vec(&projected)
-            .map_err(|error| ReadToolOutputError::Io(error.to_string()))?
-            .len();
+        let bytes = codex_protocol::artifact::script_pages::serialized_len(&projected)
+            .map_err(|error| ReadToolOutputError::Io(error.to_string()))?;
         // Check the final escaped model view in bytes. Byte policies must not
         // round up to tokens, and the drain's retry margin is inside this cap.
         if bytes <= policy.byte_budget() {

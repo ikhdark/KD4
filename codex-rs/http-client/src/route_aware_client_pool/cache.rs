@@ -16,7 +16,6 @@ use super::trace_client_selection;
 use crate::BuildRouteAwareHttpClientError;
 use crate::ClientRouteClass;
 use crate::HttpClientBuilder;
-use crate::HttpClientFactory;
 use crate::OutboundProxyRoute;
 use crate::client::ResolvedHttpClient;
 use crate::transport::TransportPreparationPhase;
@@ -31,7 +30,6 @@ pub(crate) struct RouteClientCache {
 }
 
 struct RouteClientSettings {
-    factory: HttpClientFactory,
     route_class: ClientRouteClass,
     builder: HttpClientBuilder,
 }
@@ -75,12 +73,11 @@ impl CachedRouteClients {
 
 impl RouteClientCache {
     pub(crate) fn new(
-        factory: HttpClientFactory,
         route_class: ClientRouteClass,
         builder: HttpClientBuilder,
     ) -> Self {
         Self {
-            settings: Arc::new(RouteClientSettings { factory, route_class, builder }),
+            settings: Arc::new(RouteClientSettings { route_class, builder }),
             state: Arc::default(),
         }
     }
@@ -95,7 +92,6 @@ impl RouteClientCache {
     ) -> Result<ResolvedHttpClient, BuildRouteAwareHttpClientError> {
         let settings = &self.settings;
         let client = settings.builder.clone().build_for_resolved_route(
-            &settings.factory,
             settings.route_class,
             route,
         )?;

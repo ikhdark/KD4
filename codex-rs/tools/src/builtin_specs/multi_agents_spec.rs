@@ -121,16 +121,38 @@ pub fn create_spawn_agent_tool_v2(options: SpawnAgentToolOptions) -> ToolSpec {
         },
     );
 
+    let single = JsonSchema::object(
+        properties,
+        Some(vec!["task_name".into(), "assignment".into()]),
+        Some(false.into()),
+    );
+    let batch = JsonSchema::object(
+        BTreeMap::from([(
+            "assignments".into(),
+            JsonSchema {
+                min_items: Some(1),
+                ..JsonSchema::array(
+                    JsonSchema {
+                        schema_ref: Some("#/oneOf/0".into()),
+                        ..JsonSchema::default()
+                    },
+                    Some("Independent ready spawns, each with its own task_name and assignment. Use distinct task names.".into()),
+                )
+            },
+        )]),
+        Some(vec!["assignments".into()]),
+        Some(false.into()),
+    );
+
     ToolSpec::Function(ResponsesApiTool {
         name: "spawn_agent".to_string(),
         description: spawn_agent_tool_description_v2(options.usage_hint_text),
         strict: false,
         defer_loading: None,
-        parameters: JsonSchema::object(
-            properties,
-            Some(vec!["task_name".into(), "assignment".into()]),
-            Some(false.into()),
-        ),
+        parameters: JsonSchema {
+            one_of: Some(vec![single, batch]),
+            ..JsonSchema::object(BTreeMap::new(), None, None)
+        },
         output_schema: Some(
             spawn_agent_output_schema_v2(options.hide_agent_metadata).into(),
         ),
@@ -316,10 +338,6 @@ fn spawn_agent_common_properties_v2() -> BTreeMap<String, JsonSchema> {
             JsonSchema::string(Some("Optional absolute local repository directory for this child. Use it when the parent is projectless or targets another already-authorized repository. Assignment scopes remain repository-relative. Omit to inherit the selected environment's cwd. This does not add workspace roots or broaden inherited permissions.".into())),
         ),
         (
-            "independent_review".to_string(),
-            JsonSchema::boolean(Some("For review without a sealed target (e.g. root-owned work), set true with empty write_scope, omit relation and specify the exact change and question. Defaults to false; review relations are always independent. Include all candidate paths in read_scope. This grants no permissions or acceptance.".into())),
-        ),
-        (
             "service_tier".to_string(),
             JsonSchema::string(Some(
                 SPAWN_AGENT_SERVICE_TIER_OVERRIDE_DESCRIPTION.to_string(),
@@ -357,10 +375,16 @@ Complete accepted read-only call: {"operation":"spawn","arguments":{"task_name":
 Workers inherit the root turn's active model and reasoning effort at spawn. Do not specify a role, model or effort.
 Follow the delegation policy and the applicable assignment restrictions.
 Every task requires a typed `assignment`. Include the task type, scope, exclusions, detection criteria, user restrictions, evidence, and stop condition in the contract. For a general read-only task, use a nonempty `read_scope` and `write_scope: []`; use criterion-specific evidence policies, including `report_only` for narrative findings. Writable work requires explicit write scopes and owned source-inspection evidence policies. Never infer write authority from natural-language instructions. Assign permitted worker-run builds, benchmarks and verification as additional `report_only` criteria when not covered by native input-bound evidence; ask for raw evidence and exact inputs. Native source acquisition is not semantic acceptance; root owns integration and acceptance.
-Use direct agent_control calls, never Code Mode; retain every success and failure; failed siblings do not justify respawning successes.
+Use direct agent_control calls, never Code Mode.
+For a batch, pass arguments.assignments: a nonempty array of complete single-spawn argument objects, not operation wrappers.
+Each item goes through normal admission; results are in input order, with status spawned and result or failed and tool_failure.
+An individual refusal does not roll back siblings.
+Retain successes; never replay the whole batch or relaunch successes.
+Reconcile uncertain attempts before any retry.
+Matching spawn hooks require individual calls so each launch is checked separately.
 Integrate completions with the next substantive step/final, not an acknowledgment-only model round.
 Workers may message peers but cannot spawn children or message ancestors. The host delivers terminal outcomes to root. Completed reports can include final prose; for other typed outcomes rely on the receipt summary, blockers and next_action.
-Supply `task_name` and a valid typed `assignment`; invalid contracts are rejected before execution. Workers can run commands and manage their own processes under inherited permissions, approval and validation policy. Commands are not OS-confined to assignment scopes. Keep read-only assignments free of writes, including indirect ones; route checks that write to an authorized owner. Writable workers use the scope-checked patch owner, submit native assignment-specific evidence and an exact scoped change declaration; root independently reviews acceptance. The returned assignment_id and attempt_id identify the initial attempt; overlap warnings are advisory, never redundancy or completion proof."#;
+For each worker supply `task_name` and a valid typed `assignment`; invalid contracts are rejected before execution. Workers can run commands and manage their own processes under inherited permissions, approval and validation policy. Commands are not OS-confined to assignment scopes. Keep read-only assignments free of writes, including indirect ones; route checks that write to an authorized owner. Writable workers use the scope-checked patch owner, submit native assignment-specific evidence and an exact scoped change declaration; root independently reviews acceptance. The returned assignment_id and attempt_id identify the initial attempt; overlap warnings are advisory, never redundancy or completion proof."#;
 
     if let Some(usage_hint_text) = usage_hint_text {
         return format!(

@@ -23,6 +23,7 @@ const CONFIG_LOAD_CACHE_ENTRIES: usize = 8;
 
 #[derive(Debug, Clone, PartialEq)]
 struct ConfigLoadCacheKey {
+    cli_count: usize,
     cli_overrides: Vec<(String, TomlValue)>,
     typesafe_overrides: String,
     persisted_permission_profile: Option<PermissionProfileSnapshot>,
@@ -205,6 +206,9 @@ impl ConfigManager {
         let reserved_key = keys.iter().find_map(|(key, path)| {
             (path.as_slice() == ["bypass_hook_trust"]).then(|| (*key).clone())
         });
+        let request_feature_paths = keys.into_iter().map(|(_, path)| path)
+            .filter(|path| path.first().is_some_and(|key| key == "features"))
+            .collect::<Vec<_>>();
         if let Some(value) = reserved_key.and_then(|key| request_overrides.remove(&key)) {
             typesafe_overrides.bypass_hook_trust = Some(value.as_bool().ok_or_else(|| {
                 std::io::Error::new(
@@ -227,6 +231,7 @@ impl ConfigManager {
         }
 
         let cache_key = ConfigLoadCacheKey {
+            cli_count: cli_overrides.len(),
             cli_overrides: merged_cli_overrides.clone(),
             typesafe_overrides: format!("{typesafe_overrides:?}"),
             persisted_permission_profile: persisted_permission_profile.clone(),
@@ -296,6 +301,10 @@ impl ConfigManager {
                 return Err(returned);
             }
         };
+        if !request_feature_paths.is_empty() {
+            Arc::make_mut(&mut config.config_layer_stack)
+                .record_request_feature_overrides(request_feature_paths);
+        }
         self.apply_runtime_overrides(&mut config);
         self.with_current_policy(generation, || {
             let config = Arc::new(config);

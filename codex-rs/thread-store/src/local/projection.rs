@@ -226,6 +226,11 @@ impl LocalThreadProjection {
             return Ok(());
         }
         let changes = self.builder.handle_rollout_items_with_changes(items);
+        // Never publish a merged index, but do not fail the writer barrier
+        // because this history cannot be represented by an ID-keyed view.
+        if self.builder.ensure_unambiguous_turn_ids().is_err() {
+            return Ok(());
+        }
         self.apply_changes(changes)
     }
 

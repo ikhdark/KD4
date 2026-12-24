@@ -412,7 +412,6 @@ async fn validate_capsule_contract_tx(
         || capsule.stop_condition != assignment.stop_condition
         || capsule.dependencies != assignment.dependencies || capsule.risk_hints != assignment.risk_hints
         || capsule.contract_claims != assignment.contract_claims
-        || capsule.relation != assignment.relation
         || capsule.integration_plan != assignment.integration_plan
         || capsule.prohibited_changes != assignment.prohibited_changes
         || capsule.required_evidence != assignment.required_evidence

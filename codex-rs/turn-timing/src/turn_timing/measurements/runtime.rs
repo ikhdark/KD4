@@ -4,7 +4,7 @@ use codex_protocol::protocol::ToolExecutionId;
 use serde_json::{Value, json};
 
 use super::{LIMIT, TurnTimingState, u128_to_u64_ms};
-use crate::turn_timing::{CausalAgentKind, labels::ParentJoinBasis};
+use crate::turn_timing::{CausalAgentKind, NestedParentGap, labels::ParentJoinBasis};
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,6 +16,20 @@ enum JournalStatus {
 impl JournalStatus {
     fn prepared(ready: bool) -> Self {
         if ready { Self::Expected } else { Self::Unavailable }
+    }
+}
+
+impl super::Capture {
+    fn nested_parent_gap(&mut self, key: &str, reason: NestedParentGap) {
+        if let Some(row) = self.nested_dependencies.get_mut(key) {
+            row["parentJoinGap"] = json!(if row.get("parentJoinGap").is_some() {
+                NestedParentGap::Ambiguous
+            } else {
+                reason
+            });
+        } else {
+            self.dropped_causal_records = self.dropped_causal_records.saturating_add(1);
+        }
     }
 }
 
@@ -54,9 +68,9 @@ impl TurnTimingState {
     pub fn record_nested_result_release(&self, cell: &str, call: &str) {
         let mut state = self.state();
         if state.completed_snapshot.is_some() { return; }
-        let at = state.elapsed_since_start(self.clock.sample().time.monotonic_ns);
+        let at = state.event_offset_ns(self.clock.sample().time.monotonic_ns);
         if let Some(row) = state.measurements.nested_dependencies.get_mut(&format!("{cell}:{call}")) {
-            row["releasedAtMs"] = json!(at.map(u128_to_u64_ms).unwrap_or(0));
+            row["releasedAtMs"] = json!(at.map(u128_to_u64_ms));
             row["releasedAtNs"] = json!(at.and_then(|at| u64::try_from(at).ok()));
         }
     }
@@ -70,8 +84,8 @@ impl TurnTimingState {
     }
 
     /// What the first tool continuation after a delivered advice notice did:
-    /// `changed` is the notice's own criterion, decided by its owner. A notice
-    /// the turn ended on has no row, so delivered minus both counts is those.
+    /// `changed` is the notice's own criterion, decided by its owner.
+    /// Only armed guards can have an outcome; replacement or turn end can leave none.
     pub fn record_steering_outcome(&self, kind: &'static str, changed: bool) {
         let mut state = self.state();
         if state.completed_snapshot.is_some() { return; }
@@ -89,40 +103,32 @@ impl TurnTimingState {
         suspended_at: std::time::Instant,
         resumed_at: std::time::Instant,
     ) {
-        let Some(suspended) = codex_protocol::timing::process_monotonic_ns_at(suspended_at) else {
-            return;
-        };
-        let Some(resumed) = codex_protocol::timing::process_monotonic_ns_at(resumed_at) else {
-            return;
-        };
-        if suspended >= resumed {
-            return;
-        }
         let mut state = self.state();
-        if state.completed_snapshot.is_some() {
-            return;
-        }
-        let Some(origin) = state.started_sample.map(|sample| sample.time.monotonic_ns) else {
-            return;
+        if state.completed_snapshot.is_some() { return; }
+        let offset = |at| {
+            let absolute = codex_protocol::timing::process_monotonic_ns_at(at)?;
+            u64::try_from(state.event_offset_ns(absolute)?).ok()
         };
-        let (Some(start), Some(end)) = (suspended.checked_sub(origin), resumed.checked_sub(origin)) else {
-            return;
-        };
-        let (Ok(start), Ok(end)) = (u64::try_from(start), u64::try_from(end)) else {
-            return;
-        };
+        let span = offset(suspended_at).zip(offset(resumed_at)).filter(|(start, end)| start < end);
         let capture = &mut state.measurements;
-        capture.enabled = true;
-        capture.actual_nested_parent_joins = capture.actual_nested_parent_joins.saturating_add(1);
         let key = format!("{cell}:{runtime_call}");
-        if capture.nested_parent_joins.len() >= LIMIT || capture.nested_parent_joins.contains_key(&key) {
+        let Some((start, end)) = span else {
+            capture.nested_parent_gap(&key, NestedParentGap::TimingUnavailable);
             return;
-        }
-        capture.nested_parent_joins.insert(key, json!({
+        };
+        capture.enabled = true;
+        capture.nested_parent_joins.record(key, json!({
             "basis":ParentJoinBasis::ResumedByNestedResult.as_str(),
             "cellId":cell, "runtimeCallId":runtime_call,
             "suspendedAtNs":start, "resumedAtNs":end,
         }));
+    }
+
+    /// An explicit non-wake or unavailable clock is not an empty wait span.
+    pub fn record_nested_parent_unavailable(&self, cell: &str, runtime_call: &str, reason: NestedParentGap) {
+        let mut state = self.state();
+        if state.completed_snapshot.is_some() { return; }
+        state.measurements.nested_parent_gap(&format!("{cell}:{runtime_call}"), reason);
     }
 
     /// The spawn/wait owner supplies the actual child identity and execution.
@@ -250,9 +256,7 @@ impl TurnTimingState {
         };
         let start_ns = elapsed_at(started);
         let end_ms = (ended >= started).then(|| elapsed_at(ended)).flatten().map(u128_to_u64_ms);
-        let preceding = start_ns.and_then(|at| state.model_requests.iter().rev()
-            .find(|request| request.dispatch_ns.is_some_and(|dispatch| dispatch <= at)))
-            .and_then(|request| request.sampling_request_id.clone());
+        let preceding = start_ns.and_then(|at| state.preceding_request_id(at)).map(str::to_owned);
         let capture = &mut state.measurements;
         capture.enabled = true;
         capture.actual_artifact_recoveries = capture.actual_artifact_recoveries.saturating_add(1);

@@ -33,7 +33,6 @@ pub(super) const TASK_FIRST_MEANINGFUL_PROGRESS_DURATION_METRIC: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum CapabilityLabel {
     ReadSearch,
-    ReadSearchDiff,
     ScopedWrite,
 }
 
@@ -41,7 +40,6 @@ impl CapabilityLabel {
     const fn as_str(self) -> &'static str {
         match self {
             Self::ReadSearch => "read_search",
-            Self::ReadSearchDiff => "read_search_diff",
             Self::ScopedWrite => "scoped_write",
         }
     }
@@ -51,7 +49,6 @@ impl From<CapabilityProfile> for CapabilityLabel {
     fn from(capability: CapabilityProfile) -> Self {
         match capability {
             CapabilityProfile::ReadSearch => Self::ReadSearch,
-            CapabilityProfile::ReadSearchDiff => Self::ReadSearchDiff,
             CapabilityProfile::ScopedSourceWrite => Self::ScopedWrite,
         }
     }
@@ -552,11 +549,7 @@ fn terminal_input(task: &AgentTask) -> TaskMetricTerminalInput {
         if gate.kind != GateKind::Risk || gate.status != GateStatus::Passed {
             return false;
         }
-        let reasons = gate
-            .reason
-            .strip_prefix("cold review required: ")
-            .unwrap_or(&gate.reason);
-        reasons
+        gate.reason
             .split("; ")
             .any(|reason| reason == CONCURRENT_DRIFT_REASON)
     }));

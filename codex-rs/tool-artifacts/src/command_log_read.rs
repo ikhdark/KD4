@@ -1,3 +1,4 @@
+use codex_protocol::artifact::script_pages::serialized_len;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -61,12 +62,24 @@ pub async fn read_command_log_with_limits(
     selectors: &[ToolOutputSelector], max_bytes: usize, wire_bytes: usize,
     cancellation: Option<&CancellationToken>,
 ) -> Result<Option<serde_json::Value>, super::ReadToolOutputError> {
+    read_command_log_with_origin(home, thread_id, artifact_id, selectors, max_bytes, wire_bytes, cancellation)
+        .await.map(|selected| selected.map(|(output, _)| output))
+}
+
+/// Return producer attribution separately from the unverified recovery
+/// envelope. It is diagnostic metadata, never authority to retrieve bytes.
+pub async fn read_command_log_with_origin(
+    home: &Path, thread_id: &str, artifact_id: &str,
+    selectors: &[ToolOutputSelector], max_bytes: usize, wire_bytes: usize,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<(serde_json::Value, Option<String>)>, super::ReadToolOutputError> {
     let id = ToolOutputArtifactId::parse_canonical(artifact_id)
         .ok_or(super::ReadToolOutputError::InvalidArtifactId)?;
     let cancellation = cancellation.cloned();
     let path = home.join("command-output").join(thread_id).join(format!("{id}.log"));
     let selectors = selectors.to_vec();
     let artifact_id = artifact_id.to_owned();
+    let thread_id = thread_id.to_owned();
     tokio::task::spawn_blocking(move || {
         let cancellation = cancellation.as_ref();
         let io_error = |error: std::io::Error| super::ReadToolOutputError::Io(error.to_string());
@@ -99,9 +112,10 @@ pub async fn read_command_log_with_limits(
             Err(error) => return Err(error),
         };
         let mut status = Vec::new();
-        status_file.take(4097).read_to_end(&mut status)
+        let limit = super::capture::COMMAND_STATUS_LIMIT;
+        status_file.take(limit as u64 + 1).read_to_end(&mut status)
             .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?;
-        if status.len() > 4096 {
+        if status.len() > limit {
             return Err(super::ReadToolOutputError::Io("command status exceeds its byte limit".into()));
         }
         let status: serde_json::Value = serde_json::from_slice(&status)
@@ -114,6 +128,11 @@ pub async fn read_command_log_with_limits(
                 && sha256.len() == 64
                 && sha256.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         });
+        let producer = &status["producer"];
+        let origin = producer["call_id"].as_str().filter(|call| {
+            !call.is_empty() && claimed_sha256.is_some()
+                && producer["thread_id"] == thread_id && producer["artifact_id"] == artifact_id
+        }).map(str::to_owned);
         let capture_complete = status["complete"] == true
             && claimed_sha256.is_some()
             && status["ceiling"].is_null();
@@ -230,9 +249,9 @@ pub async fn read_command_log_with_limits(
                     snapshot.select_cancellable(selector.clone(), search_wire_remaining, remaining, cancellation)
                 };
                 check_cancelled()?;
-                let bytes = serde_json::to_vec(&selected)
+                let bytes = serialized_len(&selected)
                     .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?;
-                search_wire_remaining = search_wire_remaining.saturating_sub(bytes.len());
+                search_wire_remaining = search_wire_remaining.saturating_sub(bytes);
                 remaining = remaining.saturating_sub(super::recovery_source_charge(&selected) as usize);
                 results.push(serde_json::to_value(selected)
                     .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?);
@@ -247,8 +266,8 @@ pub async fn read_command_log_with_limits(
                     continue;
                 }
                 let capacity = |frame: &super::ToolOutputSelectorResult| {
-                    frame.value.as_ref().map_or(remaining, |value| serde_json::to_vec(value)
-                        .map_or(0, |bytes| remaining.saturating_sub(bytes.len())))
+                    frame.value.as_ref().map_or(remaining, |value| serialized_len(value)
+                        .map_or(0, |bytes| remaining.saturating_sub(bytes)))
                 };
                 let mut selected = if matches!(selector, ToolOutputSelector::Structured {
                     format: super::structured::Format::Jsonl, ..
@@ -555,6 +574,6 @@ pub async fn read_command_log_with_limits(
                 {"start": metadata.len(), "end": metadata.len().saturating_add(omitted)}
             ]);
         }
-        Ok(Some(response))
+        Ok(Some((response, origin)))
     }).await.map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?
 }

@@ -52,13 +52,12 @@ pub use canonical::create::{
 pub use canonical::retention::{PendingCanonicalRetention, reserve_canonical_retention};
 pub use durable_receipts::{
     DurableReceiptLoadError, create_durable_receipt_artifact, create_durable_recovery_artifact,
-    load_durable_receipt, load_durable_receipt_checked,
+    load_durable_receipt_checked,
     release_unpublished_durable_receipt_artifact,
 };
 pub use history_protection::{
     created_source_snapshot_is_protected, protect_retrievable_tool_history_artifacts,
     prune_active_tool_history_artifact_protection,
-    reconcile_active_tool_history_artifact_protection,
 };
 pub use history_remint::remint_tool_history_artifact_for_thread;
 pub use json_pointers::raw_json_pointer_index;

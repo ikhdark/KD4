@@ -7,11 +7,14 @@ use codex_shell_command::validation::combine_validation_classifications;
 
 mod compilation_inputs;
 mod runners;
+mod typescript;
 
+pub use compilation_inputs::CompilationInputSpec;
+pub use compilation_inputs::compilation_input_spec;
+pub use typescript::TypeScriptOptions;
 pub use compilation_inputs::compilation_cargo_cwd;
 pub use compilation_inputs::compilation_source_selection;
 pub use compilation_inputs::compilation_wrapper_context;
-pub use compilation_inputs::explicit_compilation_inputs;
 pub(crate) use compilation_inputs::is_typescript_launch;
 pub use runners::repository_runners;
 
@@ -117,17 +120,6 @@ fn classify_with_runners(
             commands::classify_powershell_script_with_runners(script, runners)
         }
     }
-}
-
-
-pub async fn resolve_command_validation(
-    invocation: &CommandInvocation,
-    cwd: Option<&std::path::Path>,
-    declared: Option<codex_protocol::validation::ValidationCommandContext>,
-) -> Result<Option<CommandValidation>, tokio::task::JoinError> {
-    resolve_command_launch_analysis(invocation, cwd, declared)
-        .await
-        .map(|(validation, _)| validation)
 }
 
 /// Keep native syntax work on the analysis worker, including observation policy.

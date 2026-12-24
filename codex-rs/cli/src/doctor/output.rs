@@ -33,6 +33,7 @@ const GROUPS: &[OutputGroup] = &[
             "system",
             "runtime",
             "install",
+            "code-mode",
             "search",
             "git",
             "terminal",

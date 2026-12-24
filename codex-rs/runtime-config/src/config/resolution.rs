@@ -5,7 +5,6 @@ use codex_config::DEFAULT_CHATGPT_BASE_URL;
 use codex_config::canonicalize_chatgpt_base_url;
 use codex_config::config_toml::ConfigToml;
 use codex_config::config_toml::ProjectConfig;
-use codex_config::types::UriBasedFileOpener;
 use codex_config::validate_openai_base_url;
 use codex_exec_server::ExecutorFileSystem;
 use codex_features::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
@@ -33,8 +32,6 @@ use super::ManagedFeatures;
 use super::PermissionProfileSnapshot;
 use super::PermissionProfileState;
 use super::Permissions;
-use super::TerminalResizeReflowConfig;
-use super::TerminalResizeReflowMaxRows;
 use super::dedupe_absolute_paths;
 use super::is_builtin_permission_profile_name;
 use super::mcp::constrain_mcp_servers;
@@ -105,20 +102,6 @@ fn resolve_web_search_config(config_toml: &ConfigToml) -> Option<WebSearchConfig
         .and_then(|tools| tools.web_search.as_ref())
         .cloned()
         .map(Into::into)
-}
-
-fn resolve_terminal_resize_reflow_config(config_toml: &ConfigToml) -> TerminalResizeReflowConfig {
-    let Some(tui) = config_toml.tui.as_ref() else {
-        return TerminalResizeReflowConfig::default();
-    };
-
-    TerminalResizeReflowConfig {
-        max_rows: match tui.terminal_resize_reflow_max_rows {
-            Some(0) => TerminalResizeReflowMaxRows::Disabled,
-            Some(rows) => TerminalResizeReflowMaxRows::Limit(rows),
-            None => TerminalResizeReflowMaxRows::Auto,
-        },
-    }
 }
 
 impl Config {
@@ -361,7 +344,6 @@ impl Config {
         }
         let web_search_config = resolve_web_search_config(&cfg);
         let (multi_agent_v2, openai_base_url) = validate_runtime_settings(&cfg)?;
-        let terminal_resize_reflow = resolve_terminal_resize_reflow_config(&cfg);
 
         let base_instructions = match base_instructions {
             Some(instructions) => Some(instructions),
@@ -376,8 +358,6 @@ impl Config {
 
         let shell_environment_policy = cfg.shell_environment_policy.into();
         let allow_login_shell = cfg.allow_login_shell.unwrap_or(true);
-
-        let history = cfg.history.unwrap_or_default();
 
         let agent_interrupt_message_enabled = cfg
             .agents
@@ -529,10 +509,8 @@ impl Config {
             config_layer_stack: Arc::new(config_layer_stack),
             session_config_overrides,
             persisted_permission_profile,
-            history,
             extra_config: None,
             bypass_hook_trust,
-            file_opener: cfg.file_opener.unwrap_or(UriBasedFileOpener::VsCode),
             codex_self_exe,
 
             hide_agent_reasoning: cfg.hide_agent_reasoning.unwrap_or(false),
@@ -559,61 +537,9 @@ impl Config {
                 .unwrap_or(false),
             active_project,
             notices,
-            disable_paste_burst: cfg.disable_paste_burst.unwrap_or(false),
             analytics_enabled: cfg.analytics.as_ref().and_then(|a| a.enabled),
             tool_suggest,
-            tui_notifications: cfg
-                .tui
-                .as_ref()
-                .map(|t| t.notification_settings.clone())
-                .unwrap_or_default(),
-            animations: cfg.tui.as_ref().map(|t| t.animations).unwrap_or(true),
-            show_tooltips: cfg.tui.as_ref().map(|t| t.show_tooltips).unwrap_or(true),
-            model_availability_nux: cfg
-                .tui
-                .as_ref()
-                .map(|t| t.model_availability_nux.clone())
-                .unwrap_or_default(),
-            tui_vim_mode_default: cfg
-                .tui
-                .as_ref()
-                .map(|t| t.vim_mode_default)
-                .unwrap_or(false),
-            tui_raw_output_mode: cfg
-                .tui
-                .as_ref()
-                .map(|t| t.raw_output_mode)
-                .unwrap_or(false),
-            tui_alternate_screen: cfg
-                .tui
-                .as_ref()
-                .map(|t| t.alternate_screen)
-                .unwrap_or_default(),
-            tui_status_line: cfg.tui.as_ref().and_then(|t| t.status_line.clone()),
-            tui_status_line_use_colors: cfg
-                .tui
-                .as_ref()
-                .map(|t| t.status_line_use_colors)
-                .unwrap_or(true),
             tui_terminal_title: cfg.tui.as_ref().and_then(|t| t.terminal_title.clone()),
-            tui_theme: cfg.tui.as_ref().and_then(|t| t.theme.clone()),
-            tui_pet: cfg.tui.as_ref().and_then(|t| t.pet.clone()),
-            tui_pet_anchor: cfg
-                .tui
-                .as_ref()
-                .map(|t| t.pet_anchor)
-                .unwrap_or_default(),
-            tui_session_picker_view: cfg
-                .tui
-                .as_ref()
-                .and_then(|t| t.session_picker_view)
-                .unwrap_or_default(),
-            terminal_resize_reflow,
-            tui_keymap: cfg
-                .tui
-                .as_ref()
-                .map(|t| t.keymap.clone())
-                .unwrap_or_default(),
             otel,
         };
         Ok(config)

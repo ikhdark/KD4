@@ -94,12 +94,6 @@ impl Environment {
         &self.approval_scope_id
     }
 
-    /// Coordination identity independent of permission and approval instances.
-    pub fn coordination_resource_id(&self) -> String {
-        LOCAL_ENVIRONMENT_ID.to_string()
-    }
-
-
     pub fn get_exec_backend(&self) -> Arc<dyn ExecBackend> {
         Arc::clone(&self.exec_backend)
     }

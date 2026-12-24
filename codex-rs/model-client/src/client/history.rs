@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::trace;
 
-use super::{ModelClient, ModelClientSession, WebsocketSession, WebsocketSetupFingerprint};
+use super::{ModelClient, ModelClientSession, WebsocketSession};
 
 const WEBSOCKET_HISTORY_NORMALIZATION_POLICY_VERSION: u16 = 3;
 const WEBSOCKET_HISTORY_HASH_DOMAIN: &[u8] = b"codex.websocket.history.v1";
@@ -79,14 +79,6 @@ impl CanonicalPrefixHash {
             item_count: 0,
             digest: hasher.finalize().into(),
         }
-    }
-
-    fn from_iter<'a>(
-        items: impl IntoIterator<Item = &'a ResponseItem>,
-    ) -> serde_json::Result<Self> {
-        let mut prefix = Self::empty();
-        prefix.extend_iter(items)?;
-        Ok(prefix)
     }
 
     fn extend_items(&mut self, items: &[ResponseItem]) -> serde_json::Result<()> {
@@ -328,90 +320,7 @@ pub(crate) fn websocket_history_items_match(
         && response_item_json_matches(previous, current)
 }
 
-fn rebase_empty_startup_prewarm_stable_context(
-    baseline: &mut WebsocketHistoryBaseline,
-    previous_request_input_empty: bool,
-    stable_context_fingerprint: [u8; 32],
-) -> bool {
-    if baseline.stable_context_fingerprint == stable_context_fingerprint {
-        return true;
-    }
-    if baseline.request_prefix.item_count != 0 || !previous_request_input_empty {
-        return false;
-    }
-    baseline.stable_context_fingerprint = stable_context_fingerprint;
-    true
-}
-
 impl WebsocketSession {
-    pub(super) async fn is_compatible_startup_prewarm(
-        &mut self,
-        setup_fingerprint: Option<WebsocketSetupFingerprint>,
-        request: &ResponsesApiRequest,
-        stable_context_fingerprint: [u8; 32],
-    ) -> bool {
-        let (Some(setup_fingerprint), Some(connection), Some(previous_request), Some(baseline)) = (
-            setup_fingerprint,
-            self.connection.as_ref(),
-            self.last_request.as_ref(),
-            self.last_request_history.as_ref(),
-        ) else {
-            return false;
-        };
-        if self.setup_fingerprint != Some(setup_fingerprint)
-            || connection.is_closed().await
-            || !self.last_response_from_untraced_warmup
-            || (self.last_response_rx.is_none() && self.last_response.is_none())
-            || baseline.normalization_policy_version
-                != WEBSOCKET_HISTORY_NORMALIZATION_POLICY_VERSION
-            || previous_request.tool_choice != request.tool_choice
-            || !responses_request_properties_match(previous_request, request)
-            || responses_request_properties_fingerprint(request).ok()
-                != Some(baseline.request_properties_fingerprint)
-            || request.input.len() < baseline.request_prefix.item_count
-        {
-            return false;
-        }
-        if CanonicalPrefixHash::from_iter(
-            request
-                .input
-                .iter()
-                .take(baseline.request_prefix.item_count),
-        )
-        .ok()
-            != Some(baseline.request_prefix)
-        {
-            return false;
-        }
-
-        // The startup request deliberately has an empty input prefix. It therefore cannot have
-        // established any provider-side stable context: the complete first-turn input will still
-        // be sent as the delta. Rebase only that empty proof to the realized first-turn manifest.
-        // A non-empty warmup prefix remains fail-closed because it may already have established
-        // context that the projected request omits.
-        let previous_request_input_empty = previous_request.input.is_empty();
-        let Some(baseline) = self.last_request_history.as_mut() else {
-            return false;
-        };
-        rebase_empty_startup_prewarm_stable_context(
-            baseline,
-            previous_request_input_empty,
-            stable_context_fingerprint,
-        )
-    }
-
-    pub(super) async fn has_compatible_startup_transport(
-        &self,
-        setup_fingerprint: Option<WebsocketSetupFingerprint>,
-    ) -> bool {
-        let (Some(setup_fingerprint), Some(connection)) =
-            (setup_fingerprint, self.connection.as_ref())
-        else {
-            return false;
-        };
-        self.setup_fingerprint == Some(setup_fingerprint) && !connection.is_closed().await
-    }
-
     /// The installed proof of `last_request`'s whole input, if there is one.
     pub(super) fn proven_history_seed(&self) -> Option<WebsocketHistorySeed> {
         let request = self.last_request.as_ref()?;
@@ -445,10 +354,10 @@ impl ModelClient {
 }
 
 impl ModelClientSession {
-    pub(super) fn compute_websocket_history(
+    fn compute_websocket_history(
         request: &ResponsesApiRequest,
         seed: Option<&WebsocketHistorySeed>,
-        cancellation: Option<&CancellationToken>,
+        cancellation: &CancellationToken,
     ) -> serde_json::Result<VerifiedRequestHistory> {
         // An unknown, shorter or diverged lineage starts from the empty digest,
         // which is the complete hash this always computed.
@@ -471,7 +380,7 @@ impl ModelClientSession {
         }
         prefix.extend_iter_cancellable(
             request.input.iter().skip(prefix.item_count),
-            cancellation,
+            Some(cancellation),
         )?;
         Ok(VerifiedRequestHistory {
             prefix,
@@ -498,7 +407,7 @@ impl ModelClientSession {
                 Self::compute_websocket_history(
                     &request,
                     seed.as_ref(),
-                    Some(&cancellation),
+                    &cancellation,
                 )
             })),
             _cancel_on_drop: cancel_on_drop,

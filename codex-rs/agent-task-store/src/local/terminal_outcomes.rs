@@ -94,33 +94,6 @@ impl LocalAgentTaskStore {
         Ok(true)
     }
 
-    /// Collect a single snapshot of all pending outcomes for explicit callers.
-    /// Startup recovery uses the paged methods instead.
-    pub async fn pending_terminal_outcomes(
-        &self,
-        root: &str,
-    ) -> StoreResult<Vec<StoreResult<PendingTerminalOutcome>>> {
-        let rows = sqlx::query(
-            "SELECT p.* FROM pending_terminal_outcomes p
-             JOIN assignments a USING (assignment_id)
-             WHERE a.root_session_id = ? AND p.acknowledged = 0
-               AND CASE WHEN json_valid(a.body_json) THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END
-               AND NOT EXISTS (
-                   SELECT 1 FROM pending_terminal_outcomes newer
-                   WHERE newer.attempt_id = p.attempt_id AND newer.sequence > p.sequence
-               )
-             ORDER BY p.sequence",
-        )
-        .bind(root)
-        .bind(ASSIGNMENT_RECORD_VERSION)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows
-            .iter()
-            .map(|row| Self::decode_pending_terminal_outcome(row, root))
-            .collect())
-    }
-
     /// Bound a recovery pass even if other processes keep retaining outcomes.
     /// The sequence is an AUTOINCREMENT primary key shared across all roots.
     pub async fn terminal_outcome_high_water(&self) -> StoreResult<Option<i64>> {

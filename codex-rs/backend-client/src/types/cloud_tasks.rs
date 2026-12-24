@@ -2,8 +2,6 @@
 
 use serde::Deserialize;
 use serde::de::Deserializer;
-use serde_json::Value;
-use std::collections::HashMap;
 
 /// Hand-rolled models for the Cloud Tasks task-details response.
 /// The generated OpenAPI models are pretty bad. This is a half-step
@@ -23,14 +21,6 @@ pub struct CodeTaskDetailsResponse {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct CodeTaskIdentity {
     pub id: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct CloudEnvironment {
-    pub id: String,
-    pub label: Option<String>,
-    pub is_pinned: Option<bool>,
-    pub task_count: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -327,10 +317,4 @@ where
     T: Deserialize<'de>,
 {
     Option::<Vec<T>>::deserialize(deserializer).map(Option::unwrap_or_default)
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct TurnAttemptsSiblingTurnsResponse {
-    #[serde(default)]
-    pub sibling_turns: Vec<HashMap<String, Value>>,
 }

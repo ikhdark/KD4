@@ -13,7 +13,6 @@ use super::marketplace_manifest_present;
 use super::publish_curated_plugins_sha;
 use super::stage_curated_plugins_sha;
 use crate::bounded_command::CommandError;
-use crate::bounded_command::REPOSITORY_LOCAL_GIT_ENVIRONMENT_VARIABLES;
 use crate::bounded_command::ensure_git_success;
 use crate::bounded_command::run_command;
 use std::path::Path;
@@ -253,10 +252,7 @@ fn git_head_sha(repo_path: &Path, git_binary: &Path, deadline: Deadline) -> Resu
 }
 
 fn git_command(git_binary: &Path) -> Command {
-    let mut command = Command::new(git_binary);
+    let mut command = crate::bounded_command::git_command(git_binary);
     command.env("GIT_OPTIONAL_LOCKS", "0");
-    for name in REPOSITORY_LOCAL_GIT_ENVIRONMENT_VARIABLES {
-        command.env_remove(name);
-    }
     command
 }

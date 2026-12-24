@@ -17,18 +17,15 @@ use crate::artifact_family::{
     protection_marker_matches,
 };
 use crate::retention::index::{
-    capture_retention_token, capture_retention_token_async, normalized_retention_path,
-    note_completed_protection_reconciliation, publish_known_record, publish_known_remove,
-    reject_stale_delta,
+    capture_retention_token, publish_known_record, publish_known_remove, reject_stale_delta,
 };
 use crate::retention::listing::{
     artifact_retention_record_blocking, artifact_retention_record_with_bytes_blocking,
 };
 use crate::retention::locks::{
     record_retention_sweep_permit_failure, retention_sweep_admission_for_directory,
-    retention_sweep_permit_blocking, retention_sweep_permit_for_directory,
+    retention_sweep_permit_blocking,
 };
-use crate::retention::refresh::refresh_retention_thread_directory_blocking;
 use crate::snapshot::authentication::{
     load_logical_metadata_with_snapshot, load_validated_logical_snapshot,
 };
@@ -401,93 +398,4 @@ pub async fn prune_active_tool_history_artifact_protection(
         }
         result
     }).await.map_err(|error| format!("active tool-history protection pruning worker failed: {error}"))?
-}
-
-/// Reconciles the `active_tool_history` owner after resume, fork, compaction,
-/// or history replacement.
-pub async fn reconcile_active_tool_history_artifact_protection(
-    codex_home: &Path,
-    thread_id: &str,
-    referenced_artifacts: &BTreeMap<String, (u64, String)>,
-) -> Result<BTreeSet<String>, String> {
-    let live = protect_retrievable_tool_history_artifacts(
-        codex_home,
-        thread_id,
-        referenced_artifacts.clone(),
-    )
-    .await?;
-
-    let directory = codex_home.join("tool-output").join(thread_id);
-    let retention_token = match capture_retention_token_async(&directory).await {
-        Ok(token) => token,
-        Err(error) => {
-            tracing::warn!(target: "codex_core::tools::command_output_artifact", %error, "artifact protection reconciliation preparation failed");
-            return Ok(live);
-        }
-    };
-    let Some(permit) = retention_sweep_permit_for_directory(&directory).await else {
-        reject_stale_delta(&retention_token);
-        return Ok(live);
-    };
-    let failure_token = retention_token.clone();
-    match tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let mut entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(_) => {
-                reject_stale_delta(&retention_token);
-                return live;
-            }
-        };
-        loop {
-            let entry = match entries.next().transpose() {
-                Ok(Some(entry)) => entry,
-                Ok(None) => break,
-                Err(_) => {
-                    reject_stale_delta(&retention_token);
-                    return live;
-                }
-            };
-            let marker = entry.path();
-            if marker.extension().and_then(|extension| extension.to_str())
-                != Some(ACTIVE_TOOL_HISTORY_PROTECTION_EXTENSION)
-            {
-                continue;
-            }
-            let Some(artifact_id) = marker.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            if live.contains(artifact_id) {
-                continue;
-            }
-            match std::fs::remove_file(&marker) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => reject_stale_delta(&retention_token),
-            }
-        }
-        if sync_parent_directory(&directory.join("retention-sync")).is_err() {
-            reject_stale_delta(&retention_token);
-            return live;
-        }
-        // Only this thread's markers changed, so its directory's listing
-        // corrects the index. A full-root rebuild here held the shared lock.
-        let installed_mode = refresh_retention_thread_directory_blocking(
-            &retention_token.root,
-            &normalized_retention_path(&directory),
-        );
-        note_completed_protection_reconciliation(&retention_token.root, installed_mode);
-        live
-    })
-    .await
-    {
-        Ok(live) => Ok(live),
-        Err(error) => {
-            reject_stale_delta(&failure_token);
-            tracing::warn!(target: "codex_core::tools::command_output_artifact", %error, "artifact protection reconciliation worker failed");
-            Err(format!(
-                "artifact protection reconciliation worker failed: {error}"
-            ))
-        }
-    }
 }

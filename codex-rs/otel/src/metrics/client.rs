@@ -2,7 +2,6 @@ use crate::config::OtelExporter;
 use crate::metrics::MetricsError;
 use crate::metrics::Result;
 use crate::metrics::config::MetricsConfig;
-use crate::metrics::config::MetricsExporter;
 use crate::metrics::names;
 use crate::metrics::timer::Timer;
 use crate::metrics::validation::validate_metric_name;
@@ -72,8 +71,7 @@ const SECOND_DURATION_BOUNDARIES: &[f64] = &[
 
 fn millisecond_duration_boundaries(name: &str) -> &'static [f64] {
     match name {
-        names::SSE_PHASE_DURATION_METRIC
-        | names::STARTUP_PHASE_DURATION_METRIC
+        names::STARTUP_PHASE_DURATION_METRIC
         | names::TOOL_LIFECYCLE_PHASE_DURATION_METRIC => PHASE_DURATION_BOUNDARIES_MS,
         names::API_CALL_DURATION_METRIC
         | names::WEBSOCKET_REQUEST_DURATION_METRIC
@@ -477,12 +475,9 @@ impl MetricsClient {
             )
         });
 
-        let (meter_provider, meter) = match exporter {
-            MetricsExporter::Otlp(exporter) => {
-                let exporter = build_otlp_metric_exporter(exporter, Temporality::Delta)?;
-                build_provider(resource, exporter, export_interval, runtime_reader.clone())
-            }
-        };
+        let exporter = build_otlp_metric_exporter(exporter, Temporality::Delta)?;
+        let (meter_provider, meter) =
+            build_provider(resource, exporter, export_interval, runtime_reader.clone());
 
         Ok(Self(std::sync::Arc::new(MetricsClientInner {
             meter_provider,

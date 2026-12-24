@@ -150,7 +150,7 @@ impl Session {
                 {
                     Ok(()) => BackgroundCommandAppendReceipt::Accepted,
                     Err(error) => {
-                        error!(target: "codex_core::session", "failed to record background command completion: {error:#}");
+                        error!(target: "codex_core::session", "failed to record item completion: {error:#}");
                         BackgroundCommandAppendReceipt::Failed(error.to_string())
                     }
                 }
@@ -239,6 +239,7 @@ impl Session {
         self: &Arc<Self>,
         turn_context: &Arc<TurnContext>,
         input: &[UserInput],
+        mut response_item: ResponseItem,
         identity: UserInputIdentity,
         steering: bool,
     ) -> std::io::Result<()> {
@@ -255,7 +256,6 @@ impl Session {
         );
         user_message_item.id = response_item_id.to_string();
         user_message_item.client_id = identity.client_id().map(str::to_owned);
-        let mut response_item = self.response_item_from_user_input(input.to_vec()).await?;
         response_item.set_id(Some(response_item_id));
         // Persist the user message to history, but emit the turn item from `UserInput` so
         // UI-only `text_elements` are preserved. `ResponseItem::Message` does not carry
@@ -266,11 +266,30 @@ impl Session {
         self.record_conversation_items_committed(
             turn_context, std::slice::from_ref(&response_item), false, (None, None), anchor_steering, None,
         ).await?;
+        if let Some(receipt) = identity.accepted_receipt() {
+            receipt.recorded.store(true, std::sync::atomic::Ordering::Release);
+        }
         let turn_item = TurnItem::UserMessage(user_message_item);
         self.emit_turn_item_started(turn_context, &turn_item).await;
-        self.emit_turn_item_completed(turn_context, turn_item).await;
-        if let UserInputIdentity::Receipted(receipt) = identity
-            && let Err(error) = self.complete_accepted_input_receipt(&receipt).await
+        let UserInputIdentity::Receipted(receipt) = identity else {
+            self.emit_turn_item_completed(turn_context, turn_item).await;
+            return Ok(());
+        };
+        // Preserve the only durable copy of UI spans until the completion
+        // append, not merely the subsequent durability barrier, succeeded.
+        let appended = std::sync::OnceLock::new();
+        self.emit_turn_item_completed_inner(turn_context, turn_item, Some(&|result| {
+            let _ = appended.set(result);
+        })).await;
+        if !matches!(appended.get(), Some(BackgroundCommandAppendReceipt::Accepted)) {
+            tracing::warn!(target: "codex_core::session", "user item projection deferred to durable history reconciliation");
+            // A canonical ID prevents cold recovery from sampling this prompt.
+            if let Err(error) = self.live_thread().flush_durable().await {
+                tracing::error!(target: "codex_core::session", %error, "could not confirm recorded input durability");
+            }
+            return Ok(());
+        }
+        if let Err(error) = self.complete_accepted_input_receipt(&receipt).await
         {
             // Canonical append has committed. Never return this prompt to
             // runnable recovery merely because receipt settlement failed.

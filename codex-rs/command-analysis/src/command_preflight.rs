@@ -1,3 +1,5 @@
+use codex_shell_command::git;
+use codex_shell_command::git::GlobalOption;
 use std::path::Path;
 
 use crate::command_search::rg_search_path_indices;
@@ -14,7 +16,6 @@ pub use crate::managed_cargo_lane::CargoAdmissionError;
 pub use crate::managed_cargo_lane::CargoCompilationSources;
 pub use crate::managed_cargo_lane::cargo_operation;
 pub use crate::managed_cargo_lane::check_managed_cargo_admission;
-pub use crate::managed_cargo_lane::check_managed_cargo_lane;
 pub use crate::managed_cargo_lane::compilation_sources;
 
 mod cargo_registry;
@@ -212,13 +213,6 @@ impl CommandPreflightError {
     }
 }
 
-pub async fn preflight_invocation_with_equivalent_repair_async(
-    invocation: &CommandInvocation,
-    command: &[String],
-) -> Result<CommandPreflightOutcome, CommandPreflightError> {
-    analyze_preflight(invocation, command, None, None).await
-}
-
 async fn analyze_preflight(
     invocation: &CommandInvocation,
     command: &[String],
@@ -268,14 +262,6 @@ async fn analyze_preflight(
         issue: None,
         message: format!("command preflight worker failed: {error}"),
     })?
-}
-
-pub async fn preflight_invocation(
-    invocation: &CommandInvocation,
-    command: &[String],
-    local_cwd: Option<&Path>,
-) -> Result<CommandPreflightOutcome, CommandPreflightError> {
-    preflight_invocation_in_environment(invocation, command, local_cwd, None).await
 }
 
 pub async fn preflight_invocation_in_environment(
@@ -759,12 +745,25 @@ fn git_status_read_only_equivalent(invocation: &CommandInvocation) -> Option<Com
     let CommandInvocation::Argv { program, args } = invocation else {
         return None;
     };
-    let command = invocation.to_direct_argv()?;
-    let (subcommand_index, _) =
-        codex_shell_command::is_dangerous_command::find_git_subcommand(&command, &["status"])?;
-    let global_args = &command[1..subcommand_index];
-    let (locks_disabled, fsmonitor_disabled) = git_status_read_only_options(global_args);
-    if locks_disabled && fsmonitor_disabled {
+    if !git::is_git_program(program) {
+        return None;
+    }
+    let mut locks_disabled = false;
+    let mut fsmonitor_disabled = false;
+    let (subcommand_index, subcommand) = git::subcommand(args, |_, option| {
+        match option {
+            GlobalOption::NoOptionalLocks => locks_disabled = true,
+            GlobalOption::Config(config) | GlobalOption::ConfigEnv(config) => {
+                let (key, value) = config.split_once('=').unwrap_or((config, ""));
+                if key.eq_ignore_ascii_case("core.fsmonitor") {
+                    fsmonitor_disabled = matches!(option, GlobalOption::Config(_)) && value == "false";
+                }
+            }
+            _ => {}
+        }
+        true
+    })?;
+    if subcommand != "status" || (locks_disabled && fsmonitor_disabled) {
         return None;
     }
 
@@ -774,7 +773,7 @@ fn git_status_read_only_equivalent(invocation: &CommandInvocation) -> Option<Com
     }
     // Command-line Git config values apply in order. Place the normalization
     // after the user's globals so an earlier hook setting cannot override it.
-    let (global_args, subcommand_and_args) = args.split_at(subcommand_index - 1);
+    let (global_args, subcommand_and_args) = args.split_at(subcommand_index);
     repaired_args.extend_from_slice(global_args);
     if !fsmonitor_disabled {
         repaired_args.extend(["-c".to_string(), "core.fsmonitor=false".to_string()]);
@@ -784,37 +783,6 @@ fn git_status_read_only_equivalent(invocation: &CommandInvocation) -> Option<Com
         program: program.clone(),
         args: repaired_args,
     })
-}
-
-fn git_status_read_only_options(global_args: &[String]) -> (bool, bool) {
-    let mut locks_disabled = false;
-    let mut fsmonitor_disabled = false;
-    let mut args = global_args.iter().map(String::as_str);
-    while let Some(arg) = args.next() {
-        let (config, from_env) = match arg {
-            "--no-optional-locks" => {
-                locks_disabled = true;
-                continue;
-            }
-            "-c" => (args.next(), false),
-            "--config-env" => (args.next(), true),
-            "-C" | "--exec-path" | "--git-dir" | "--namespace" | "--super-prefix" | "--work-tree" => {
-                args.next();
-                continue;
-            }
-            _ => arg.strip_prefix("--config-env=").map_or_else(
-                || (arg.strip_prefix("-c"), false),
-                |config| (Some(config), true),
-            ),
-        };
-        if let Some(config) = config {
-            let (key, value) = config.split_once('=').unwrap_or((config, ""));
-            if key.eq_ignore_ascii_case("core.fsmonitor") {
-                fsmonitor_disabled = !from_env && value == "false";
-            }
-        }
-    }
-    (locks_disabled, fsmonitor_disabled)
 }
 
 fn read_only_repair_notice(

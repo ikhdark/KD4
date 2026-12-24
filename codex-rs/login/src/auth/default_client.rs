@@ -176,37 +176,6 @@ fn client_identity_snapshot() -> (&'static Originator, Option<String>) {
     (initial_originator, None)
 }
 
-/// Adds a valid, non-default thread originator override to request headers.
-///
-/// The default client already supplies the process originator. Thread-scoped callers should use
-/// this helper to override that value only when the thread originator differs.
-pub fn add_originator_header(headers: &mut HeaderMap, originator_value: &str) {
-    let default_originator = originator();
-    if originator_value == default_originator.value.as_str() {
-        return;
-    }
-
-    match HeaderValue::from_str(originator_value) {
-        Ok(header_value) => {
-            headers.insert("originator", header_value);
-        }
-        Err(err) => {
-            tracing::warn!("ignoring invalid thread originator header value: {err}");
-        }
-    }
-}
-
-pub fn is_first_party_originator(originator_value: &str) -> bool {
-    originator_value == DEFAULT_ORIGINATOR
-        || originator_value == "codex-tui"
-        || originator_value == "codex_vscode"
-        || originator_value.starts_with("Codex ")
-}
-
-pub fn is_first_party_chat_originator(originator_value: &str) -> bool {
-    originator_value == "codex_atlas" || originator_value == "codex_chatgpt_desktop"
-}
-
 pub fn get_codex_user_agent() -> String {
     get_codex_user_agent_with_version(env!("CARGO_PKG_VERSION"))
 }

@@ -94,12 +94,6 @@ struct RunningTodoList {
     items: Vec<TodoItem>,
 }
 
-#[derive(Debug, PartialEq)]
-pub struct CollectedThreadEvents {
-    pub events: Vec<ThreadEvent>,
-    pub status: CodexStatus,
-}
-
 impl EventProcessorWithJsonOutput {
     pub fn new(last_message_path: Option<PathBuf>) -> Self {
         Self {
@@ -127,12 +121,6 @@ impl EventProcessorWithJsonOutput {
             observation_thread_id: None,
             observation_turn_id: None,
         }
-    }
-
-    pub fn final_message(&self) -> Option<&str> {
-        self.final_message
-            .as_deref()
-            .or_else(|| self.streamed_final_message.message())
     }
 
     fn next_item_id(&self) -> String {
@@ -224,13 +212,6 @@ impl EventProcessorWithJsonOutput {
         })
     }
 
-    pub fn collect_warning(&mut self, message: String) -> CollectedThreadEvents {
-        CollectedThreadEvents {
-            events: vec![self.warning_event(message)],
-            status: CodexStatus::Running,
-        }
-    }
-
     fn warning_event(&self, message: String) -> ThreadEvent {
         ThreadEvent::ItemCompleted(ItemCompletedEvent {
             item: ExecThreadItem {
@@ -282,15 +263,6 @@ impl EventProcessorWithJsonOutput {
         events.push(ThreadEvent::Error(error.clone()));
         events.push(self.failed_turn_event(error, TurnFailureDisposition::TransportLost, None));
         events
-    }
-
-    pub fn collect_thread_events(
-        &mut self,
-        notification: ServerNotification,
-    ) -> CollectedThreadEvents {
-        let mut events = Vec::new();
-        let status = self.visit_thread_events(notification, |_, event| events.push(event));
-        CollectedThreadEvents { events, status }
     }
 }
 
@@ -351,11 +323,8 @@ impl EventProcessor for EventProcessorWithJsonOutput {
 
     fn process_warning(&mut self, message: String) -> CodexStatus {
         self.notification_received_at_ns = None;
-        let collected = self.collect_warning(message);
-        for event in collected.events {
-            self.emit(event);
-        }
-        collected.status
+        self.emit(self.warning_event(message));
+        CodexStatus::Running
     }
 
     fn process_event_stream_error(&mut self, message: String) {

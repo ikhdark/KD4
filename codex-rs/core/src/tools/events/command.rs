@@ -211,7 +211,10 @@ async fn emit_exec_end(
         let mutation = command_mutation(exec_input.command, None);
         let classified_mutation = matches!(mutation, CommandMutation::KnownMutation { .. });
         if mutation.may_have_mutated() {
-            crate::tools::source_changes::schedule(ctx.turn, exec_input.command, classified_mutation);
+            let cwd = exec_input.cwd.to_abs_path().ok();
+            crate::tools::source_changes::schedule(
+                ctx.turn, exec_input.command, cwd.as_ref().map(|path| path.as_path()), classified_mutation,
+            );
         }
         if classified_mutation {
             // Shell effects are not a verified path/identity delta. Do not

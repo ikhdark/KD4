@@ -46,6 +46,7 @@ impl SamplingToolOutcome {
             compilation_evidence_reused: signal
                 .is_some_and(crate::validation_task::is_compilation_evidence_reuse),
             plan: plan.filter(|_| !refused),
+            review_gap: signal.is_some_and(|value| is_plan_update(value) && value["review_gap"] == true),
             plan_status_revision: signal
                 .filter(|signal| is_plan_update(signal))
                 .filter(|signal| {

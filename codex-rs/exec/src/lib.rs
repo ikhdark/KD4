@@ -48,7 +48,6 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::canonicalize_existing_preserving_symlinks;
 use codex_utils_cli::SharedCliOptions;
 pub use event_processor::jsonl::CodexStatus;
-pub use event_processor::jsonl::CollectedThreadEvents;
 pub use event_processor::jsonl::EventProcessorWithJsonOutput;
 pub use exec_events::AgentMessageItem;
 pub use exec_events::CodeModeCellItem;

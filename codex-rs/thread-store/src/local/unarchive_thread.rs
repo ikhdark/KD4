@@ -10,6 +10,8 @@ use super::LocalThreadStore;
 use super::rollout_path::matching_rollout_file_name;
 use super::rollout_path::rollout_lookup_error;
 use super::rollout_path::scoped_rollout_path_async;
+use super::thread_index::IndexedRolloutMove;
+use super::thread_index::MoveDirection;
 use crate::ArchiveThreadParams;
 use crate::StoredThread;
 use crate::ThreadStoreError;
@@ -86,17 +88,14 @@ async fn unarchive_thread_owned(
             message: "archived rollout belongs to a different thread".to_string(),
         });
     }
-    if let Some(ctx) = state_db_ctx.as_ref() {
-        let logical_source = codex_rollout::plain_rollout_path(&canonical_archived_path);
-        let file_name = logical_source.file_name().ok_or_else(|| ThreadStoreError::Internal {
-            message: "rollout move source has no name".to_string(),
-        })?;
-        ctx.begin_indexed_rollout_move(thread_id, &logical_source, &dest_dir.join(file_name), false)
-            .await
-            .map_err(|error| ThreadStoreError::Internal {
-                message: format!("cannot record rollout move in the thread index: {error}"),
-            })?;
-    }
+    let index_move = IndexedRolloutMove::begin(
+        state_db_ctx,
+        thread_id,
+        &canonical_archived_path,
+        &dest_dir,
+        MoveDirection::Unarchive,
+    )
+    .await?;
     let restored_path =
         codex_rollout::move_rollout_to_directory(&canonical_archived_path, &dest_dir)
             .await
@@ -124,20 +123,7 @@ async fn unarchive_thread_owned(
         );
     }
 
-    if let Some(ctx) = state_db_ctx {
-        let settlement = async {
-            ctx.mark_unarchived(thread_id, restored_path.as_path()).await?;
-            ctx.finish_indexed_rollout_move(thread_id).await
-        }.await;
-        if let Err(err) = settlement {
-            return Err(ThreadStoreError::Internal {
-                message: format!(
-                    "thread {thread_id} moved on disk, but SQLite index settlement failed; \
-                     reconciliation is required: {err}"
-                ),
-            });
-        }
-    }
+    index_move.settle(&restored_path).await?;
     Ok(thread)
 }
 

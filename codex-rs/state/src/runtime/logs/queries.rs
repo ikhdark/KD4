@@ -14,12 +14,12 @@ use std::path::Path;
 impl StateRuntime {
     /// Query logs with optional filters.
     pub async fn query_logs(&self, query: &LogQuery) -> anyhow::Result<Vec<LogRow>> {
-        query_logs(self.logs_pool().await?, query, None).await
+        query_logs(&self.logs_pool, query, None).await
     }
 
     /// Return the max log id matching optional filters.
     pub async fn max_log_id(&self, query: &LogQuery) -> anyhow::Result<i64> {
-        max_log_id(self.logs_pool().await?, query).await
+        max_log_id(&self.logs_pool, query).await
     }
 }
 

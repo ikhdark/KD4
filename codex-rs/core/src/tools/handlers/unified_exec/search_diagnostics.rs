@@ -8,11 +8,13 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::context::ExecCommandToolOutput;
 use codex_command_analysis::command_search::missing_rg_path_advisory_with_cancellation;
 
-/// Lists only host directories, so the caller passes a native local cwd.
-pub(super) async fn attach_missing_rg_path_advisory(
+/// Only probe a native local cwd. Bounded failure handbacks omit the
+/// workspace so they do not start the second, Git-backed advisory.
+pub(super) async fn attach_search_advisories(
     response: &mut ExecCommandToolOutput,
     cwd: &Path,
     turn: &TurnContext,
+    workspace: Option<&crate::git_workspace::GitWorkspaceCache>,
 ) {
     // Raw command output is untrusted: an apparent rg error can name any host
     // path. Match read_file's policy before probing for diagnostic suggestions.
@@ -22,6 +24,13 @@ pub(super) async fn attach_missing_rg_path_advisory(
     {
         return;
     }
+    attach_missing_rg_path_advisory(response, cwd).await;
+    if let Some(workspace) = workspace {
+        attach_hidden_rg_directory_advisory(response, cwd, workspace).await;
+    }
+}
+
+async fn attach_missing_rg_path_advisory(response: &mut ExecCommandToolOutput, cwd: &Path) {
     const RG_ERROR: &[u8] = b"rg: ";
     if response.process_id.is_some()
         || response
@@ -54,18 +63,12 @@ pub(super) async fn attach_missing_rg_path_advisory(
     super::append_notice(&mut response.repair_notice, "\n\n", advisory);
 }
 
-pub(super) async fn attach_hidden_rg_directory_advisory(
+async fn attach_hidden_rg_directory_advisory(
     response: &mut ExecCommandToolOutput,
     cwd: &Path,
-    turn: &TurnContext,
     workspace: &crate::git_workspace::GitWorkspaceCache,
 ) {
-    // Both exec_command and write_stdin use host-side directory/Git queries.
-    if !turn
-        .file_system_sandbox_policy()
-        .has_full_disk_read_access()
-        || !response.search_no_match_is_success()
-    {
+    if !response.search_no_match_is_success() {
         return;
     }
     let Some(script) = response.hook_command.clone() else {

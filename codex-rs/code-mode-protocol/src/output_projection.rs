@@ -596,7 +596,7 @@ fn plan_receipt(raw: &Value) -> Option<Value> {
             matches!(
                 key.as_str(),
                 "message" | "effect" | "no_progress" | "revision" | "step_ids"
-                    | "obligations" | "pending" | "completion_authority" | "lineage_complete"
+                    | "obligations" | "pending" | "completion_authority" | "lineage_complete" | "candidate_review"
                     | "pinned_requirements" | "remaining_requirements" | "inventory"
             )
         })

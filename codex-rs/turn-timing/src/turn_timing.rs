@@ -63,7 +63,10 @@ mod wall_clock;
 use accounting::{CreditBalanceWindow, ModelUsageReceipts};
 use detail_archive::{ArchiveEvent, ArchiveProducer};
 use generation::UndispatchedGeneration;
-pub use labels::{CausalAgentKind, NativeOperationKind, NativeOperationOutcome, ResponseQueueStage, ToolDispatchOutcome};
+pub use labels::{
+    CausalAgentKind, NativeOperationKind, NativeOperationOutcome, NestedParentGap, ResponseQueueStage,
+    ToolDispatchOutcome,
+};
 use legacy::LegacyProfileState;
 pub use measurements::BudgetDecision;
 pub use measurements::ModelRequestOwnerGuard;
@@ -227,6 +230,7 @@ pub struct ModelRequestTimingFields {
     diagnostics_owner_attempt_id: Option<String>,
     physical_attempt_ids: Vec<String>,
     dispatched_attempt_ids: BTreeSet<String>,
+    proven_unsent_attempt_ids: BTreeSet<String>,
     retry_source_response_created_ids: BTreeSet<String>,
     dispatched_attempt_count: u32,
     progress_kinds: Vec<TurnTimingProgressKind>,
@@ -298,7 +302,7 @@ impl ModelRequestTiming {
 
     fn usage_for_dispatched_attempt(&self, id: &str) -> Option<&TurnTimingProviderTokenUsage> {
         self.token_usage_by_attempt.get(id).map(|usage| &usage.receipt).or_else(|| {
-            (self.token_usage_by_attempt.is_empty() && self.physical_attempt_count() == 1
+            (self.token_usage_by_attempt.is_empty() && self.expected_usage_count() == 1
                 && self.token_usage_physical_attempt_id.as_deref().is_none_or(|owner| owner == id))
                 .then_some(self.token_usage.as_ref()).flatten()
         })
@@ -313,6 +317,14 @@ impl ModelRequestTiming {
 
     fn physical_attempt_count(&self) -> usize {
         self.dispatched_attempt_count as usize
+    }
+
+    fn expected_usage_count(&self) -> usize {
+        self.physical_attempt_count().saturating_sub(self.proven_unsent_attempt_ids.len())
+    }
+
+    fn usage_attempt_ids(&self) -> impl Iterator<Item = &String> {
+        self.dispatched_attempt_ids.difference(&self.proven_unsent_attempt_ids)
     }
 
     fn decision_latency_ns(&self) -> Option<u128> {
@@ -658,6 +670,12 @@ impl TurnTimingStateInner {
     /// boundary to a later observation that acquired the state lock first.
     fn event_offset_ns(&self, observed_now_ns: u128) -> Option<u128> {
         observed_now_ns.checked_sub(self.started_sample?.time.monotonic_ns)
+    }
+
+    fn preceding_request_id(&self, offset_ns: u128) -> Option<&str> {
+        self.model_requests.iter().rev()
+            .find(|request| request.dispatch_ns.is_some_and(|start| start <= offset_ns))?
+            .sampling_request_id.as_deref()
     }
 
     fn elapsed_since_start(&self, observed_now_ns: u128) -> Option<u128> {

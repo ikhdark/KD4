@@ -123,12 +123,6 @@ impl Session {
         // Execution and its durable record are separate outcomes, so a record
         // that could not be saved is reported to the client, not only logged.
         let mut unsaved_records = Vec::new();
-        if matches!(finalization.outcome, TurnTerminalOutcome::Aborted(_))
-            && let Err(err) = self.cancel_turn_receipts(&turn_context.sub_id).await
-        {
-            warn!(target: "codex_core::tasks", turn_id = %turn_context.sub_id, "failed to revoke cancelled input receipts: {err}");
-            unsaved_records.push(format!("cancelled input receipts ({err})"));
-        }
         if let Err(err) = self
             .flush_rollout_after_ordered_commits(&turn_context)
             .await
@@ -138,6 +132,12 @@ impl Session {
                 "failed to flush rollout before terminal event: {err}"
             );
             unsaved_records.push(format!("conversation history ({err})"));
+        }
+        if matches!(finalization.outcome, TurnTerminalOutcome::Aborted(_))
+            && let Err(err) = self.revoke_pending_turn_input(&turn_context.sub_id, &finalization.turn_state).await
+        {
+            warn!(target: "codex_core::tasks", turn_id = %turn_context.sub_id, "failed to revoke cancelled input receipts: {err}");
+            unsaved_records.push(format!("cancelled input receipts ({err})"));
         }
         if let Err(err) = self
             .persist_missing_call_outputs_durable(&turn_context)
@@ -177,10 +177,13 @@ impl Session {
             } else {
                 let history = self.clone_history().await;
                 let plan = self.services.plan_store.snapshot().await;
+                let mut pending = history.tool_history_state_ref().pending_operation_calls();
+                pending.extend(self.services.unified_exec_manager.pending_launch_calls().await);
                 let guidance = crate::context::TurnAborted::interrupted_guidance(
                     history.raw_items(),
                     plan.as_ref(),
                     matches!(mode, InterruptedTurnHistoryMarker::Developer),
+                    &turn_context.sub_id, &pending,
                 );
                 turn_boundary_history_marker(mode, &guidance)
             }
@@ -528,6 +531,8 @@ impl Session {
                 .input_queue
                 .recover_pending_input_for_turn_state(finalization.turn_state.as_ref(), /*suppress_mail_start*/ false)
                 .await;
+        } else if let Err(err) = self.revoke_pending_turn_input(&turn_context.sub_id, &finalization.turn_state).await {
+            warn!(target: "codex_core::tasks", turn_id = %turn_context.sub_id, "failed to revoke cancelled input receipts in fail-safe: {err}");
         }
         if AssertUnwindSafe(self.dispatch_terminal_lifecycle(finalization))
             .catch_unwind()

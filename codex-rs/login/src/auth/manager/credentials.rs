@@ -175,10 +175,6 @@ impl PreparedAuthCommit {
     }
 }
 
-pub fn save_auth(codex_home: &Path, auth: &AuthDotJson) -> std::io::Result<()> {
-    create_auth_storage(codex_home.to_path_buf()).save(auth)
-}
-
 /// Load the raw stored auth payload.
 ///
 /// Returns `None` when no credentials are stored. Prefer `AuthManager` for

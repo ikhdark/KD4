@@ -124,7 +124,7 @@ impl LocalAgentTaskStore {
         &self,
         actor: TaskActor,
         assignment_id: AssignmentId,
-        expected_attempt_id: Option<AttemptId>,
+        expected_attempt_id: AttemptId,
     ) -> StoreResult<bool> {
         actor.require_root()?;
         let mut transaction = self.pool.begin().await?;
@@ -132,10 +132,8 @@ impl LocalAgentTaskStore {
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
         actor.require_root_for(&assignment.root_session_id)?;
         let attempt = load_current_attempt_tx(&mut transaction, assignment_id).await?;
-        if let Some(expected) = expected_attempt_id
-            && attempt.attempt_id != expected
-        {
-            return Err(StoreError::AttemptNotActive(expected));
+        if attempt.attempt_id != expected_attempt_id {
+            return Err(StoreError::AttemptNotActive(expected_attempt_id));
         }
         if !attempt.state.is_terminal() || attempt.sealed_at.is_none() {
             return Err(StoreError::InvalidAssignment(
@@ -165,6 +163,22 @@ impl LocalAgentTaskStore {
             .transpose()?;
         transaction.commit().await?;
         Ok(binding)
+    }
+
+    /// The graph also contains edges without a typed assignment. Only an
+    /// exact retired root/thread identity can be excluded from restoration.
+    pub async fn retired_thread_ids(&self, root: &str) -> StoreResult<std::collections::HashSet<String>> {
+        let ids = sqlx::query_scalar::<_, String>(
+            "SELECT b.thread_id FROM agent_task_bindings b
+             JOIN assignments a USING (assignment_id, root_session_id)
+             JOIN attempts t USING (assignment_id, attempt_id)
+             WHERE b.root_session_id = ? AND b.thread_id IS NOT NULL
+               AND CASE WHEN json_valid(a.body_json)
+                        THEN json_type(a.body_json, '$.assignment_record_version') = 'integer'
+                         AND json_extract(a.body_json, '$.assignment_record_version') = ?
+                        ELSE 0 END",
+        ).bind(root).bind(RETIRED_ASSIGNMENT_RECORD_VERSION).fetch_all(&self.pool).await?;
+        Ok(ids.into_iter().collect())
     }
 
     async fn list_agent_task_bindings_impl(
@@ -218,19 +232,11 @@ impl LocalAgentTaskStore {
         })
     }
 
-    pub fn remove_agent_task_binding(
-        &self,
-        actor: TaskActor,
-        assignment_id: AssignmentId,
-    ) -> TaskStoreFuture<'_, bool> {
-        self.remove_agent_task_binding_checked(actor, assignment_id, None)
-    }
-
     pub fn remove_agent_task_binding_checked(
         &self,
         actor: TaskActor,
         assignment_id: AssignmentId,
-        expected_attempt_id: Option<AttemptId>,
+        expected_attempt_id: AttemptId,
     ) -> TaskStoreFuture<'_, bool> {
         Box::pin(async move {
             let result = self

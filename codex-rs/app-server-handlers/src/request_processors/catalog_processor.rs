@@ -356,7 +356,7 @@ impl CatalogRequestProcessor {
         let data = codex_features::user_settable_features()
             .skip(start)
             .take(end - start)
-            .map(|spec| {
+            .filter_map(|spec| {
                 let (stage, display_name, description, announcement) = match spec.stage {
                     Stage::Experimental {
                         name,
@@ -378,10 +378,10 @@ impl CatalogRequestProcessor {
                     Stage::Deprecated => {
                         (ApiExperimentalFeatureStage::Deprecated, None, None, None)
                     }
-                    Stage::Internal => (ApiExperimentalFeatureStage::Removed, None, None, None),
+                    Stage::Internal => return None,
                 };
 
-                ApiExperimentalFeature {
+                Some(ApiExperimentalFeature {
                     name: spec.key.to_string(),
                     stage,
                     display_name,
@@ -400,7 +400,7 @@ impl CatalogRequestProcessor {
                             codex_app_server_protocol_types::ExperimentalFeatureConsumer::Client
                         }
                     }),
-                }
+                })
             })
             .collect::<Vec<_>>();
 

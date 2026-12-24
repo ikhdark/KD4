@@ -21,7 +21,6 @@ use crate::payload_artifact;
 
 use super::MAX_CONCURRENT_SEARCH_READS;
 use super::RolloutSearchMatches;
-use super::SearchDetail;
 use super::content_match_preview;
 use super::insert_rollout_match;
 
@@ -253,7 +252,6 @@ pub(super) async fn ripgrep_rollout_paths(
     root: &Path,
     json_search_term: &str,
     search_term: &Regex,
-    detail: SearchDetail,
 ) -> io::Result<Option<RolloutSearchMatches>> {
     let mut command = rollout_ripgrep_command(rg_command);
     command.arg("--max-count=1").arg("--ignore-case");
@@ -274,7 +272,7 @@ pub(super) async fn ripgrep_rollout_paths(
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("ripgrep rollout search stderr was not captured"))?;
-    let read_matches = read_ripgrep_rollout_matches(stdout, root, search_term, detail);
+    let read_matches = read_ripgrep_rollout_matches(stdout, root, search_term);
     let drain_stderr = drain_and_check_empty(stderr);
     let wait_for_exit = child.wait();
     let (matches, stderr_is_empty, status) =
@@ -329,7 +327,6 @@ async fn read_ripgrep_rollout_matches(
     stdout: impl AsyncRead + Unpin,
     root: &Path,
     search_term: &Regex,
-    detail: SearchDetail,
 ) -> io::Result<Option<RipgrepSearch<RolloutSearchMatches>>> {
     let mut matches = RipgrepMatchStream::new(stdout);
     let mut results = HashMap::new();
@@ -341,7 +338,7 @@ async fn read_ripgrep_rollout_matches(
             break;
         }
         if let Some((path, snippet)) =
-            parse_ripgrep_rollout_match(data, root, search_term, detail).await
+            parse_ripgrep_rollout_match(data, root, search_term).await
         {
             insert_rollout_match(&mut results, path, snippet);
         }
@@ -511,7 +508,6 @@ async fn parse_ripgrep_rollout_match(
     data: RipgrepMatchData,
     root: &Path,
     search_term: &Regex,
-    detail: SearchDetail,
 ) -> Option<(PathBuf, Option<String>)> {
     let path = ripgrep_path(data.path.get("text").and_then(Value::as_str), root)?;
     let path = compression::RolloutFile::from_path_async(path)
@@ -521,6 +517,6 @@ async fn parse_ripgrep_rollout_match(
         .lines
         .get("text")
         .and_then(Value::as_str)
-        .and_then(|jsonl_line| content_match_preview(jsonl_line, search_term, detail));
+        .and_then(|jsonl_line| content_match_preview(jsonl_line, search_term));
     Some((path, snippet))
 }

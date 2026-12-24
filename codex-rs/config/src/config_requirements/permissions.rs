@@ -85,10 +85,6 @@ impl FilesystemDenyReadPattern {
         &self.0
     }
 
-    pub fn contains_glob(&self) -> bool {
-        first_glob_metacharacter(&self.0).is_some()
-    }
-
     pub fn from_input(input: &str) -> Result<Self, String> {
         if first_glob_metacharacter(input).is_none() {
             let path = deserialize_absolute_path(input)?;

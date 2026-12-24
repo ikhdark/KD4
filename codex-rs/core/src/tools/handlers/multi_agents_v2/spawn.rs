@@ -11,9 +11,7 @@ use codex_agent_task_store::AgentTaskBindingDraft;
 use codex_agent_task_store::AssignmentDraft;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AssignmentKind;
-use codex_agent_task_store::AssignmentRelation;
 use codex_agent_task_store::IntegrationPlan;
-use codex_agent_task_store::RelationKind;
 use codex_agent_task_store::RelevantHandle;
 use codex_agent_task_store::RepoScope;
 use codex_agent_task_store::StoreError;
@@ -31,6 +29,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use std::path::Path;
 use std::sync::Arc;
 
+mod batch;
 mod capsule;
 mod launch;
 
@@ -81,30 +80,19 @@ impl ToolExecutor<ToolInvocation> for Handler {
     }
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move { handle_spawn_agent(invocation).await.map(boxed_tool_output) })
+        Box::pin(batch::dispatch(invocation))
     }
 }
 
-/// What a spawn call left behind for its caller to settle on failure.
-#[derive(Default)]
-struct SpawnCoverage {
-    retained: bool,
-    child_started: bool,
-}
-
 async fn handle_spawn_agent(
-    invocation: ToolInvocation,
+    invocation: &ToolInvocation,
+    args: SpawnAgentArgs,
+    index: Option<usize>,
 ) -> Result<SpawnAgentResult, FunctionCallError> {
-    let session = Arc::clone(&invocation.session);
-    let turn = Arc::clone(&invocation.step_context.turn);
-    let call_id = invocation.call_id.clone();
-    let mut coverage = SpawnCoverage::default();
-    let result = spawn_agent_with_coverage(invocation, &mut coverage).await;
-    // The row opened before admission says the parent owns work left by this
-    // dispatch. A dispatch that never started a child left none, and the open
-    // row later held the final answer for bookkeeping in the audited sessions.
-    if result.is_err() && coverage.retained && !coverage.child_started
-        && let Err(error) = session.settle_unlaunched_delegation_coverage(&turn, &call_id).await
+    let mut coverage = None;
+    let result = spawn_agent_with_coverage(invocation, args, index, &mut coverage).await;
+    if let Some(unlaunched) = coverage
+        && let Err(error) = unlaunched.refused().await
     {
         tracing::warn!(%error, "failed to settle delegation coverage for an unlaunched spawn");
     }
@@ -112,20 +100,19 @@ async fn handle_spawn_agent(
 }
 
 async fn spawn_agent_with_coverage(
-    invocation: ToolInvocation,
-    coverage: &mut SpawnCoverage,
+    invocation: &ToolInvocation,
+    args: SpawnAgentArgs,
+    index: Option<usize>,
+    coverage: &mut Option<crate::session::PendingDelegation>,
 ) -> Result<SpawnAgentResult, FunctionCallError> {
-    let ToolInvocation {
-        session,
-        step_context,
-        payload,
-        call_id,
-        cancellation_token,
-        ..
-    } = invocation;
+    let session = Arc::clone(&invocation.session);
+    let step_context = Arc::clone(&invocation.step_context);
+    let cancellation_token = invocation.cancellation_token.clone();
     let turn = Arc::clone(&step_context.turn);
-    let arguments = function_arguments(payload)?;
-    let args: SpawnAgentArgs = parse_arguments(&arguments)?;
+    // Timing joins to the outer tool call. Plan rows, rollback and activity
+    // need distinct, stable dispatch identities even when one sibling fails.
+    let call_id = &invocation.call_id;
+    let dispatch_id = index.map_or_else(|| call_id.clone(), |i| format!("{call_id}:spawn:{i}"));
     // Reject the canonical lexical domain before configuration, environment
     // observation or task-store startup can run.
     AgentPath::root()
@@ -137,10 +124,8 @@ async fn spawn_agent_with_coverage(
             "agent_control/spawn: only the root actor may admit a new worker",
         ));
     }
-    // The operation follows from the deliverable, scope and relation. Both
-    // admission stages validate the same derived contract against the store.
+    // Both admission stages validate the same scope-derived contract.
     let assignment_kind = args.assignment.kind();
-    let independent_review = args.independent_review || assignment_kind == AssignmentKind::Review;
     let session_source = turn.session_source.clone();
     let child_depth = next_thread_spawn_depth(&session_source);
     let mut config = build_agent_spawn_config_for_step(&step_context)?;
@@ -199,7 +184,7 @@ async fn spawn_agent_with_coverage(
         let cwd = admission_cwd.to_path_buf();
         let draft = args.assignment
             .clone()
-            .into_draft(session.thread_id.to_string(), assignment_kind, independent_review);
+            .into_draft(session.thread_id.to_string(), assignment_kind);
         let stop = cancellation_token.clone();
         let refusal = await_spawn_read_only(&session, &cancellation_token, move || {
             let repo_root = get_git_repo_root(&cwd).unwrap_or(cwd);
@@ -261,22 +246,23 @@ async fn spawn_agent_with_coverage(
         )
     })?;
 
-    let coverage_id = session
-        .retain_delegation_coverage(&turn, &call_id)
+    let mut retained = session
+        .retain_delegation_coverage(&turn, &dispatch_id)
         .await
         .map_err(|error| {
             FunctionCallError::RespondToModel(format!(
                 "agent_control/spawn: parent coverage could not be retained; no worker was started: {error}"
             ))
         })?;
-    coverage.retained = coverage_id.is_some();
+    let coverage_id = std::mem::take(&mut retained.id);
+    *coverage = Some(retained);
 
     // Reject known execution saturation, then reserve registry identity and V2
     // residency before durable assignment preparation. Acquire the execution
     // permit only when the prepared runtime is about to receive initial input.
     SpawnLifecycle::Attempted.record(&turn.session_telemetry, assignment_kind);
     let reservation = {
-        let mut observation = SpawnReservationObservation::new(&turn, &call_id);
+        let mut observation = SpawnReservationObservation::new(&turn, call_id);
         let result = session
             .services
             .agent_control
@@ -354,7 +340,7 @@ async fn spawn_agent_with_coverage(
             ))
         })?;
         let relevant_handles = args.assignment.relevant_handles.clone();
-        let draft = args.assignment.into_draft(root_session_id, assignment_kind, independent_review);
+        let draft = args.assignment.into_draft(root_session_id, assignment_kind);
         if cancellation_token.is_cancelled() {
             return Err(spawn_cancelled());
         }
@@ -514,6 +500,9 @@ async fn spawn_agent_with_coverage(
             worker_startup_preflight(&session, &turn, &config, &launch_environment, &cancellation_token)
                 .await
                 .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
+        coverage.as_ref().ok_or_else(|| CodexErr::Fatal("missing retained dispatch".into()))?
+            .bind_spawn(binding.assignment_id).await
+            .map_err(|error| CodexErr::InvalidRequest(format!("cannot persist spawn coverage: {error}")))?;
         await_spawn_or_cancel(
             &cancellation_token,
             Box::pin(
@@ -526,6 +515,7 @@ async fn spawn_agent_with_coverage(
                         binding,
                         options,
                         consumed_typed_spawn,
+                        coverage.take().ok_or_else(|| CodexErr::Fatal("missing retained dispatch".into()))?,
                     ),
             ),
         )
@@ -542,10 +532,6 @@ async fn spawn_agent_with_coverage(
                 .filter(|binding| binding.attempt_id == attempt_id)
                 .and_then(|binding| binding.thread_id)
                 .and_then(|id| ThreadId::from_string(&id).ok());
-            // A binding does not prove submission. Only the launch owner can
-            // distinguish a confirmed refusal from an incomplete rollback or
-            // cancellation racing post-submission metadata.
-            coverage.child_started = child_thread_id.is_some() && failure.may_have_started();
             let error = failure.into_error();
             let telemetry = turn.session_telemetry.clone();
             let failure_reason = error.to_string();
@@ -611,7 +597,18 @@ async fn spawn_agent_with_coverage(
             } else {
                 cleanup.await;
             }
-            return Err(collab_spawn_error(error));
+            let error = collab_spawn_error(error);
+            if index.is_some() {
+                let mut failure = error.failure();
+                failure.details = Some(serde_json::json!({
+                    "stage": "launch",
+                    "assignment_id": assignment_id,
+                    "attempt_id": attempt_id,
+                    "coverage_id": coverage_id,
+                }));
+                return Err(FunctionCallError::structured(failure));
+            }
+            return Err(error);
         }
     };
     drop(admitted_launch_guard.launch_lease.take());
@@ -620,14 +617,15 @@ async fn spawn_agent_with_coverage(
     typed_reservation_metric.mark_retained();
     let new_thread_id = spawned_agent.thread_id;
     if turn.turn_timing_state.runtime_async_observations_enabled() {
-        turn.turn_timing_state.observe_runtime_queued("agent_spawned", &call_id, serde_json::json!({
+        turn.turn_timing_state.observe_runtime_queued("agent_spawned", call_id, serde_json::json!({
             "parent_thread_id":session.thread_id, "parent_turn_id":turn.sub_id,
             "child_thread_id":new_thread_id, "assignment_id":typed_task.0.assignment_id.to_string(),
             "agent_path":new_agent_path.to_string()}));
     }
     // Publish the parent coverage link before optional metadata can suspend.
-    if let Some(coverage_id) = coverage_id.as_deref() {
-        session.record_delegation_dispatch(&turn, &call_id, coverage_id, typed_task.0.assignment_id);
+    session.record_delegation_dispatch(&turn, &dispatch_id, &coverage_id, typed_task.0.assignment_id);
+    if assignment_kind == AssignmentKind::ScopedWrite {
+        crate::session::candidate_review::track(&turn, typed_task.0.assignment_id, typed_task.1.attempt_id);
     }
     let agent_snapshot = session
         .services
@@ -642,7 +640,7 @@ async fn spawn_agent_with_coverage(
         &session,
         &turn,
         SubAgentActivityItem {
-            id: call_id,
+            id: dispatch_id,
             agent_thread_id: new_thread_id,
             agent_path: new_agent_path.clone(),
             kind: SubAgentActivityKind::Started,
@@ -678,6 +676,24 @@ async fn spawn_agent_with_coverage(
 }
 
 impl CoreToolRuntime for Handler {
+    // Namespace wrappers forward hook identity. A batch never has a
+    // single-worker hook payload, even if configuration changes in flight.
+    fn pre_tool_use_hook_name(
+        &self,
+        _tool_name: &ToolName,
+        payload: &ToolPayload,
+    ) -> Option<crate::tools::hook_names::HookToolName> {
+        batch::single_hook_name(payload)
+    }
+
+    fn post_tool_use_hook_name(
+        &self,
+        invocation: &ToolInvocation,
+    ) -> Option<crate::tools::hook_names::HookToolName> {
+        batch::single_hook_name(&invocation.payload)
+    }
+
+
     fn waits_for_runtime_cancellation(&self) -> bool {
         true
     }
@@ -697,8 +713,6 @@ struct SpawnAgentArgs {
     assignment: TypedAssignmentArgs,
     task_name: String,
     cwd: Option<String>,
-    #[serde(default)]
-    independent_review: bool,
     service_tier: Option<String>,
 }
 
@@ -706,12 +720,6 @@ impl SpawnAgentArgs {
     fn validate_generic(&self) -> Result<(), FunctionCallError> {
         if self.cwd.as_deref().is_some_and(|cwd| !Path::new(cwd).is_absolute()) {
             return Err(pre_effect_refusal("spawn_agent_cwd", "agent_control/spawn: cwd must be an absolute local directory; assignment scopes remain repository-relative"));
-        }
-        if self.independent_review && !self.assignment.write_scope.is_empty() {
-            return Err(pre_effect_refusal(
-                "spawn_agent_assignment",
-                "agent_control/spawn: independent review requires an empty write_scope",
-            ));
         }
         Ok(())
     }
@@ -738,15 +746,14 @@ struct TypedAssignmentArgs {
     contract_claims: Vec<String>,
     #[serde(default)]
     relevant_handles: Vec<RelevantHandle>,
-    relation: Option<AssignmentRelation>,
 }
 
 impl TypedAssignmentArgs {
     fn kind(&self) -> AssignmentKind {
-        match self.relation.as_ref().map(|relation| relation.kind) {
-            Some(RelationKind::Review) => AssignmentKind::Review,
-            None if self.write_scope.is_empty() => AssignmentKind::ReadOnly,
-            None => AssignmentKind::ScopedWrite,
+        if self.write_scope.is_empty() {
+            AssignmentKind::ReadOnly
+        } else {
+            AssignmentKind::ScopedWrite
         }
     }
 
@@ -754,11 +761,9 @@ impl TypedAssignmentArgs {
         self,
         root_session_id: String,
         assignment_kind: AssignmentKind,
-        independent_review: bool,
     ) -> AssignmentDraft {
         AssignmentDraft {
             root_session_id,
-            independent_review,
             assignment_kind,
             capability_profile: assignment_kind.capability_profile(),
             objective: self.objective,
@@ -771,7 +776,6 @@ impl TypedAssignmentArgs {
             required_evidence: self.required_evidence,
             prohibited_changes: self.prohibited_changes,
             contract_claims: self.contract_claims,
-            relation: self.relation,
         }
     }
 }
@@ -876,8 +880,7 @@ pub(crate) struct SpawnAgentResult {
     attempt_id: String,
     integration_plan: IntegrationPlan,
     overlap_warnings: Vec<codex_agent_task_store::TaskOverlapWarning>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    coverage_id: Option<String>,
+    coverage_id: String,
 }
 
 impl SpawnAgentResult {

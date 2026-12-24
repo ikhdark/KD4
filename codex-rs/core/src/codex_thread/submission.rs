@@ -89,26 +89,6 @@ impl CodexThread {
         self.submit_op_with_execution_guard(
             op,
             trace,
-            /*client_user_message_id*/ None,
-            execution_guard,
-            /*validation_origin*/ None,
-            /*task_message*/ None,
-        )
-        .await
-    }
-
-    pub async fn submit_user_input_with_client_user_message_id(
-        &self,
-        op: Op,
-        trace: Option<W3cTraceContext>,
-        client_user_message_id: Option<String>,
-    ) -> CodexResult<String> {
-        debug_assert!(matches!(op, Op::UserInput { .. }));
-        let execution_guard = self.reserve_execution_guard(&op).await?;
-        self.submit_op_with_execution_guard(
-            op,
-            trace,
-            client_user_message_id,
             execution_guard,
             /*validation_origin*/ None,
             /*task_message*/ None,
@@ -153,19 +133,6 @@ impl CodexThread {
 
     pub async fn cancel_start_input_receipts(&self, turn_id: &str) -> CodexResult<()> {
         self.codex.session.cancel_turn_receipts(turn_id).await
-    }
-
-    pub async fn submit_user_input_with_reserved_turn_id(
-        &self,
-        turn_id: String,
-        op: Op,
-        trace: Option<W3cTraceContext>,
-        client_user_message_id: Option<String>,
-    ) -> CodexResult<()> {
-        self.submit_user_input_with_reserved_turn_id_and_cancellation(
-            turn_id, op, trace, client_user_message_id,
-            tokio_util::sync::CancellationToken::new(),
-        ).await
     }
 
     #[expect(
@@ -261,35 +228,6 @@ impl CodexThread {
             .await
     }
 
-    /// Injects model-visible items into the currently active turn.
-    ///
-    /// This is the thread-level bridge to `Session::inject_if_running` for
-    /// callers that only hold a `CodexThread`.
-    /// It returns the unchanged items when this thread has no active turn.
-    pub async fn inject_if_running(
-        &self,
-        items: Vec<ResponseItem>,
-    ) -> Result<(), InjectResponseItemsError> {
-        self.codex.session.inject_if_running(items).await
-    }
-
-    /// Starts an automatic regular turn with model-visible items only when idle
-    /// work is allowed for this thread.
-    ///
-    /// This is the required entry point for extensions that want to launch
-    /// model-visible work from `ThreadLifecycleContributor::on_thread_idle`.
-    /// Admission requires no queued user/client turn and no active task.
-    ///
-    /// On rejection, the returned error includes a stable reason and carries
-    /// the original `items` unchanged so the caller can decide whether to drop
-    /// them, retry later, or log why no automatic turn was started.
-    pub async fn try_start_turn_if_idle(
-        &self,
-        items: Vec<ResponseItem>,
-    ) -> Result<(), TryStartTurnIfIdleError> {
-        self.codex.session.try_start_turn_if_idle(items).await
-    }
-
     /// Use sparingly: this is intended to be removed soon.
     pub async fn submit_with_id(&self, sub: Submission) -> CodexResult<()> {
         let execution_guard = self.reserve_execution_guard(&sub.op).await?;
@@ -333,7 +271,6 @@ impl CodexThread {
         self.submit_op_with_execution_guard(
             op,
             /*trace*/ None,
-            /*client_user_message_id*/ None,
             execution_guard,
             /*validation_origin*/ None,
             /*task_message*/ None,
@@ -351,7 +288,6 @@ impl CodexThread {
         self.submit_op_with_execution_guard(
             Op::InterAgentCommunication { communication },
             /*trace*/ None,
-            /*client_user_message_id*/ None,
             execution_guard,
             validation_origin,
             task_message,
@@ -372,7 +308,6 @@ impl CodexThread {
         &self,
         op: Op,
         trace: Option<W3cTraceContext>,
-        client_user_message_id: Option<String>,
         execution_guard: Option<AgentExecutionGuard>,
         validation_origin: Option<(String, String)>,
         task_message: Option<crate::agent::control::MailboxTaskMessage>,
@@ -382,7 +317,7 @@ impl CodexThread {
             Submission {
                 id: id.clone(),
                 op,
-                client_user_message_id,
+                client_user_message_id: None,
                 trace,
             },
             execution_guard,

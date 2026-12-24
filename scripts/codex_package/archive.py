@@ -276,8 +276,7 @@ def write_zip_archive(
             info.create_system = 3
             info.external_attr = (0o755 if path.is_dir() else 0o644) << 16
             info.compress_type = zip_compression
-            # Python 3.11/3.12 expose the member compression level only here.
-            info._compresslevel = 1 if compression == "fast" else None
+            info.compress_level = 1 if compression == "fast" else None
             if path.is_dir():
                 archive.writestr(info, b"")
             else:

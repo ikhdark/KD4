@@ -5,6 +5,7 @@ mod operations;
 mod policy;
 mod runner;
 mod shell;
+mod source;
 mod static_checks;
 mod typescript;
 
@@ -26,7 +27,7 @@ pub use policy::ValidationPolicyClassification;
 pub use policy::analyze_validation_policy_argv_with_runner_lookup;
 pub use policy::analyze_validation_policy_argv_with_runners;
 pub use policy::analyze_validation_policy_script_with_runner_lookup;
-pub use policy::analyze_validation_policy_script_with_runners;
+pub use policy::source_authors_test;
 pub use policy::source_declares_test;
 pub use policy::validation_resource_cwd_is_unambiguous;
 pub use runner::RepositoryRunner;
@@ -45,6 +46,9 @@ pub use shell::standalone_powershell_argv;
 pub use static_checks::node_typescript_args;
 pub use typescript::TypeScriptArgument;
 pub use typescript::typescript_arguments;
+pub use typescript::typescript_config;
+pub use typescript::typescript_imports;
+pub use typescript::typescript_references;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -107,10 +111,6 @@ impl ValidationClassification {
         }
         self
     }
-}
-
-pub fn classify_powershell_script(script: &str) -> ValidationClassification {
-    classify_powershell_script_with_runners(script, &[])
 }
 
 pub fn classify_powershell_script_with_runners(

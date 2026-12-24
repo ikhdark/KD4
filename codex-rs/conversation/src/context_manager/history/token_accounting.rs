@@ -3,7 +3,6 @@ use super::HypotheticalSamplingEstimate;
 use super::is_user_turn_boundary;
 use super::ItemTokenEstimateCacheNamespace;
 use super::ItemTokenEstimateProjection;
-use super::preparation::restored_user_image_projection;
 use super::PreparedHistoryPolicy;
 use super::SamplingHistoryExtent;
 use super::weak_ptr_eq_arc;
@@ -135,28 +134,6 @@ impl ContextManager {
             return (self.tool_history.apply_checkpoint_pins(items), &[]);
         }
         (Arc::clone(items), &[])
-    }
-
-    /// Compare the normalized projection used for sampling estimation.
-    /// Only the capture of the actual wire certifies the measured effect.
-    pub fn shared_retirement_sampling_prefix_items(
-        &self,
-        revised: &Self,
-        input_modalities: &[InputModality],
-    ) -> usize {
-        let project = |source: &Self| {
-            source
-                .prepare_for_sampling_estimate(input_modalities)
-                .0
-        };
-        let before = project(self);
-        let after = project(revised);
-        let (base, base_tail) = self.sampling_items_for_estimate(&before);
-        let (candidate, candidate_tail) = revised.sampling_items_for_estimate(&after);
-        base.iter().chain(base_tail)
-            .zip(candidate.iter().chain(candidate_tail))
-            .take_while(|(a, b)| a == b)
-            .count()
     }
 
     /// Estimate (shared prefix items, total tokens, divergent suffix tokens)
@@ -339,50 +316,6 @@ impl ContextManager {
             cached.insert(index, estimate);
         }
         total
-    }
-
-
-
-    pub fn estimate_items_token_count_with_base_instructions(
-        items: &[ResponseItem],
-        base_instructions: &BaseInstructions,
-    ) -> Option<i64> {
-        Self::estimate_prefix_tokens(items, base_instructions, /*supports_images*/ true)
-    }
-
-    pub fn estimate_prefix_tokens_for_modalities(
-        items: &[ResponseItem],
-        base_instructions: &BaseInstructions,
-        input_modalities: &[InputModality],
-    ) -> Option<i64> {
-        Self::estimate_prefix_tokens(
-            items,
-            base_instructions,
-            input_modalities.contains(&InputModality::Image),
-        )
-    }
-
-    fn estimate_prefix_tokens(
-        items: &[ResponseItem],
-        base_instructions: &BaseInstructions,
-        supports_images: bool,
-    ) -> Option<i64> {
-        let base_tokens =
-            i64::try_from(approx_token_count(&base_instructions.text)).unwrap_or(i64::MAX);
-
-        let items_tokens = items
-            .iter()
-            .map(|item| {
-                if !supports_images
-                    && let Some(projected) = restored_user_image_projection(item)
-                {
-                    return estimate_item_token_count(&projected);
-                }
-                estimate_item_token_count(item)
-            })
-            .fold(0i64, i64::saturating_add);
-
-        Some(base_tokens.saturating_add(items_tokens))
     }
 
     pub fn update_token_info(

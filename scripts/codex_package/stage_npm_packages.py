@@ -285,39 +285,15 @@ def load_build_module():
     return module
 
 
-def package_native_components() -> dict[str, set[str]]:
-    return getattr(load_build_module(), "PACKAGE_NATIVE_COMPONENTS", {})
-
-
-def package_expansions() -> dict[str, list[str]]:
-    return getattr(load_build_module(), "PACKAGE_EXPANSIONS", {})
-
-
-def codex_platform_packages() -> dict[str, dict[str, str]]:
-    return getattr(load_build_module(), "CODEX_PLATFORM_PACKAGES", {})
-
-
-def package_target_filters() -> dict[str, set[str]]:
-    raw_filters = getattr(load_build_module(), "PACKAGE_TARGET_FILTERS", {})
-    return {
-        package: {targets} if isinstance(targets, str) else set(targets)
-        for package, targets in raw_filters.items()
-    }
-
-
-def codex_package_component() -> str:
-    return getattr(load_build_module(), "CODEX_PACKAGE_COMPONENT", "codex-package")
-
-
 def native_components_for_package(package: str) -> tuple[str, ...]:
-    return tuple(sorted(package_native_components().get(package, [])))
+    return tuple(sorted(load_build_module().PACKAGE_NATIVE_COMPONENTS.get(package, [])))
 
 
 def native_targets_for_package(package: str) -> tuple[str, ...]:
-    target_filter = package_target_filters().get(package)
+    target_filter = load_build_module().PACKAGE_TARGET_FILTERS.get(package)
     if target_filter is None:
         return tuple(BINARY_TARGETS)
-    return tuple(target for target in BINARY_TARGETS if target in target_filter)
+    return tuple(target for target in BINARY_TARGETS if target == target_filter)
 
 
 def native_component_key_for_package(
@@ -344,7 +320,7 @@ def collect_native_component_sets(
 def expand_packages(packages: list[str]) -> list[str]:
     expanded: list[str] = []
     for package in packages:
-        for expanded_package in package_expansions().get(package, [package]):
+        for expanded_package in load_build_module().PACKAGE_EXPANSIONS.get(package, [package]):
             if expanded_package in expanded:
                 continue
             expanded.append(expanded_package)
@@ -576,7 +552,7 @@ def install_from_workflow_artifacts(
     vendor_copy_mode: str = "auto",
 ) -> list[WorkflowArtifact]:
     unknown_components = sorted(
-        set(components) - {codex_package_component()}
+        set(components) - {load_build_module().CODEX_PACKAGE_COMPONENT}
     )
     if unknown_components:
         raise ValueError(
@@ -586,7 +562,7 @@ def install_from_workflow_artifacts(
     download_artifacts(
         github_repo, artifacts_dir, artifacts, max_download_workers
     )
-    if codex_package_component() in components:
+    if load_build_module().CODEX_PACKAGE_COMPONENT in components:
         install_codex_package_archives(
             artifacts_dir,
             vendor_dir,
@@ -608,7 +584,7 @@ def select_target_artifacts(
     components: Sequence[str],
     targets: Sequence[str] = BINARY_TARGETS,
 ) -> list[WorkflowArtifact]:
-    needs_target_artifacts = codex_package_component() in components
+    needs_target_artifacts = load_build_module().CODEX_PACKAGE_COMPONENT in components
     if not needs_target_artifacts:
         return []
 
@@ -916,7 +892,7 @@ def run_command_capture(cmd: list[str], log_path: Path) -> None:
 
 
 def tarball_name_for_package(package: str, version: str) -> str:
-    if package in codex_platform_packages():
+    if package in load_build_module().CODEX_PLATFORM_PACKAGES:
         platform = package.removeprefix("codex-")
         return f"codex-npm-{platform}-{version}.tgz"
     return f"{package}-npm-{version}.tgz"
@@ -986,7 +962,7 @@ def stage_package(
         components, targets = native_component_key_for_package(package)
         vendor_manifests = (
             vendor_manifest_digests(staging_dir / "vendor", targets)
-            if codex_package_component() in components else {}
+            if load_build_module().CODEX_PACKAGE_COMPONENT in components else {}
         )
     finally:
         if not keep_staging_dirs:
@@ -1015,7 +991,7 @@ def select_sdk_smoke_native_package(packages: Sequence[str]) -> str | None:
     native_package = next(
         (
             name
-            for name, config in codex_platform_packages().items()
+            for name, config in load_build_module().CODEX_PLATFORM_PACKAGES.items()
             if config["platform_key"] == platform_key and name in packages
         ),
         None,
@@ -1612,7 +1588,7 @@ def _main() -> int:
     github_repo = args.github_repo or workflow_repo
 
     packages = expand_packages(list(args.packages))
-    if any(package not in package_native_components() for package in packages):
+    if any(package not in load_build_module().PACKAGE_NATIVE_COMPONENTS for package in packages):
         raise ValueError(f"Unsupported npm package selection: {packages}")
     names = [tarball_name_for_package(package, args.release_version) for package in packages]
     if any(not NPM_TARBALL_NAME.fullmatch(name) for name in names):

@@ -95,6 +95,7 @@ fn exact_read_offer(output: &ResponseInputItem, receipt: &Value) -> Option<(Stri
     packet["delivered_selection_complete"] = Value::Bool(false);
     packet["selection_status"] = serde_json::json!(codex_tool_artifacts::SelectionStatus::Partial);
     packet["results"] = serde_json::json!([]);
+    packet.as_object_mut()?.remove("readback_sha256");
     packet["recovery"] = recovery;
     packet["delivery_note"] = serde_json::json!(
         "The read succeeded, but this request carried no source bytes from it. Use recovery.arguments with read_tool_output for the exact retained ranges."
@@ -406,11 +407,9 @@ impl AnyToolResult {
         self.result.outcome_for_logging()
     }
 
-    pub(crate) fn cancellation_result(&self) -> Value {
+    pub(crate) fn cancellation_result(&self, inline: &mut Value) -> Value {
         let result = self.result.code_mode_result(&self.payload);
-        let children = self.result.projection_metadata().and_then(|metadata| {
-            metadata.essential_inline.get("cancelled_nested_calls").cloned()
-        });
+        let children = inline.get_mut("cancelled_nested_calls").map(Value::take);
         match children {
             Some(mut children) => {
                 // The cell text can already hold a nested result whole. Keep
@@ -419,17 +418,41 @@ impl AnyToolResult {
                     && let Some(calls) = children.get_mut("calls").and_then(Value::as_array_mut)
                 {
                     for call in calls {
-                        if let Some(settled) = call.pointer_mut("/outcome/result") {
-                            let exact = settled.to_string();
-                            if exact.len() >= 512 && text.contains(&exact) {
+                        let command = call["tool_name"].as_str().is_some_and(codex_code_mode::is_command_name)
+                            && call["call_id"].is_string()
+                            && call["call_id"] == call["outcome"]["result"]["operation_history"]["instance"]["call_id"];
+                        let Some(settled) = call.pointer_mut("/outcome/result") else { continue };
+                        let exact = settled.to_string();
+                        if exact.len() < 512 {
+                            continue;
+                        }
+                        if text.contains(&exact) {
+                            *settled = serde_json::json!({
+                                "see": "result text: outcome.result for this call_id"
+                            });
+                        } else if command {
+                            // Match only the directory's known first-attempt projection.
+                            // Retain the exact field needed to restore the native result.
+                            let mut projected = settled.clone();
+                            if projected.as_object_mut().is_some_and(codex_code_mode::omit_first_attempt_history)
+                                && text.contains(&projected.to_string())
+                            {
                                 *settled = serde_json::json!({
-                                    "see": "result text: outcome.result for this call_id"
+                                    "see": "result text: outcome.result for this call_id plus operation_history here",
+                                    "operation_history": settled["operation_history"],
                                 });
                             }
                         }
                     }
                 }
-                serde_json::json!({"result":result,"cancelled_nested_calls":children})
+                let mut value = serde_json::json!({"result":result,"cancelled_nested_calls":children});
+                if let Some(recovery) = inline.get("cell_failure_recovery")
+                    && !result.as_str().is_some_and(|text| text.contains(&recovery.to_string()))
+                {
+                    // A clipped diagnostic cannot be the sole inspection route.
+                    value["cell_failure_recovery"] = recovery.clone();
+                }
+                value
             }
             None => result,
         }

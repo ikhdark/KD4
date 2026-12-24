@@ -118,13 +118,11 @@ impl HeadTailBuffer {
         }
     }
 
-    #[allow(dead_code)]
     /// Total bytes currently retained by the buffer (head + tail).
     pub(crate) fn retained_bytes(&self) -> usize {
         self.head.len().saturating_add(self.tail.len())
     }
 
-    #[allow(dead_code)]
     /// Total bytes that were dropped from the middle due to the size cap.
     pub(crate) fn omitted_bytes(&self) -> usize {
         self.omitted_bytes
@@ -167,6 +165,12 @@ impl HeadTailBuffer {
         self.unreported_capture_incomplete = true;
         self.start_offset = None;
         self.stream_ranges = None;
+    }
+
+    /// A complete display can still differ from the raw producer order.
+    /// Only undrained cumulative snapshots require both guarantees.
+    pub(super) fn raw_snapshot_is_exact(&self) -> bool {
+        self.start_offset == Some(0) && self.output_is_exact()
     }
 
     pub(crate) fn output_is_exact(&self) -> bool {

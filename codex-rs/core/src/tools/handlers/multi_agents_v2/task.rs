@@ -1,10 +1,8 @@
 use super::*;
 use crate::agent::control::completion::AgentAttemptResult;
-use crate::agent::task_capabilities::ColdReviewContext;
 use codex_agent_task_store::AcceptanceCriterion;
 use codex_agent_task_store::AgentGate;
 use codex_agent_task_store::AgentReceipt;
-use codex_agent_task_store::AssignmentKind;
 use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::Attempt;
@@ -15,7 +13,6 @@ use codex_agent_task_store::GateKind;
 use codex_agent_task_store::GateStatus;
 use codex_agent_task_store::MAX_OBSERVATION_LIMIT;
 use codex_agent_task_store::StoreError;
-use codex_agent_task_store::ValidationCall;
 use codex_protocol::ThreadId;
 use codex_tools::JsonSchema;
 use codex_tools::ToolSpec;
@@ -23,12 +20,10 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-mod evaluation;
 mod projection;
 mod receipt;
 mod spec;
 
-use evaluation::build_evaluation_context;
 use projection::bounded_receipt_projection;
 use projection::receipt_projection_json_pointers;
 use projection::task_projection;
@@ -193,58 +188,13 @@ async fn handle_get_agent_task(
     let reads_own_task = caller_binding
         .as_ref()
         .is_some_and(|binding| binding.assignment_id == assignment_id);
-    let (cold_review_context, receipt_handoffs) = if reads_own_task {
-        build_evaluation_context(session.as_ref(), turn.config.cwd.as_path(), &task).await?
-    } else {
-        (None, Vec::new())
-    };
-    if let Some(binding) = &caller_binding
-        && !receipt_handoffs.is_empty()
-    {
-        // Handoff acquisition can span several reads. Do not publish it for a
-        // turn whose assignment was rebound to a correction in the meantime.
-        let store = require_typed_store(coordinator, GET_AGENT_TASK_TOOL)?;
-        let authorization = store
-            .get_agent_task_authorization(binding.assignment_id)
-            .await
-            .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?;
-        if authorization.root_session_id != binding.root_session_id
-            || authorization.current_attempt.attempt_id != binding.attempt_id
-        {
-            return Err(FunctionCallError::RespondToModel(format!(
-                "{GET_AGENT_TASK_TOOL}: receipt handoff requires the caller's current bound attempt"
-            )));
-        }
-    }
     coordinator
         .emit_terminal_metrics_from_snapshot(&task, &turn.session_telemetry);
     let mut result = GetAgentTaskResult {
         task,
-        cold_review_context,
-        receipt_handoffs,
-        handoff_recovery: None,
         bootstrap_recovery: None,
     };
-    if !result.receipt_handoffs.is_empty() {
-        let full = serde_json::to_value(&result).map_err(|error| {
-            FunctionCallError::RespondToModel(format!("{GET_AGENT_TASK_TOOL}: cannot serialize evidence handoff: {error}"))
-        })?;
-        let canonical = Arc::new(codex_tools::CanonicalToolResult::json(full));
-        // Recovery is the only route to the full handoff. Publish its handle only
-        // after the snapshot owner has protected and registered the complete source.
-        let artifact_id = retain_snapshot(&session, call_id, &canonical).await.map_err(|_| {
-            FunctionCallError::RespondToModel(format!(
-                "{GET_AGENT_TASK_TOOL}: complete evidence handoff could not be retained; retry this read"
-            ))
-        })?;
-        result.handoff_recovery = Some(json!({
-            "artifact_id": artifact_id,
-            "canonical_sha256": canonical.sha256,
-            "canonical_bytes": canonical.exact_bytes,
-            "tool": "read_tool_output",
-            "selector_kind": "json_pointer",
-        }));
-    } else if reads_own_task
+    if reads_own_task
         && let Some(capsule) = result.task.assignment.task_capsule.as_ref()
     {
         // The current contract and attempt are already returned in structured
@@ -270,6 +220,9 @@ async fn handle_get_agent_task(
                 "canonical_sha256": canonical.sha256,
                 "canonical_bytes": canonical.exact_bytes,
                 "json_pointer": "/task_capsule",
+                "tool": "read_tool_output",
+                "arguments": { "artifact_id": artifact_id,
+                    "selectors": [{"kind":"json_pointer", "pointer":"/task_capsule"}] },
             }));
             result.task.assignment.task_capsule = None;
         }
@@ -350,6 +303,8 @@ async fn handle_waive_agent_gate(
     let arguments = function_arguments(payload)?;
     let args: WaiveAgentGateArgs = parse_arguments(&arguments)?;
     let assignment_id = parse_assignment_id(WAIVE_AGENT_GATE_TOOL, &args.assignment_id)?;
+    let expected_attempt_id = AttemptId::parse(&args.expected_attempt_id)
+        .map_err(|error| task_store_error(WAIVE_AGENT_GATE_TOOL, error))?;
     let coordinator = session.services.agent_control.task_coordinator();
     let store = require_typed_store(coordinator, WAIVE_AGENT_GATE_TOOL)?;
     let gate = store
@@ -358,6 +313,7 @@ async fn handle_waive_agent_gate(
                 .root_actor()
                 .map_err(|error| task_store_error(WAIVE_AGENT_GATE_TOOL, error))?,
             assignment_id,
+            expected_attempt_id,
             args.gate.into(),
             args.reason,
         )
@@ -546,6 +502,7 @@ impl From<WaivableGateKind> for GateKind {
 #[serde(deny_unknown_fields)]
 struct WaiveAgentGateArgs {
     assignment_id: String,
+    expected_attempt_id: String,
     gate: WaivableGateKind,
     reason: String,
 }
@@ -558,60 +515,11 @@ struct AbandonAgentTaskArgs {
     reason: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 struct GetAgentTaskResult {
     task: AgentTask,
-    cold_review_context: Option<ColdReviewContext>,
-    receipt_handoffs: Vec<TaskReceiptHandoff>,
-    handoff_recovery: Option<JsonValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     bootstrap_recovery: Option<JsonValue>,
-}
-
-/// Closed task-to-task evidence transfer: no observations, tool history, or transcript.
-#[derive(Debug, Serialize)]
-struct TaskReceiptHandoff {
-    assignment_id: AssignmentId,
-    assignment_kind: AssignmentKind,
-    workspace_id: String,
-    current_attempt: Attempt,
-    effective_contract: codex_agent_task_store::EffectiveTaskContract,
-    admitted_dependency: Option<codex_agent_task_store::DependencyAdmission>,
-    admitted_attempt_is_current: Option<bool>,
-    receipt: Option<AgentReceipt>,
-    dependency_blockers: Vec<codex_agent_task_store::DependencyBlocker>,
-    validation_calls: Vec<ValidationCall>,
-    unavailable_evidence_call_ids: Vec<String>,
-    gates: Vec<AgentGate>,
-    evidence_scope: &'static str,
-}
-
-#[derive(Serialize)]
-struct ColdReviewContextWithReceipt<'a> {
-    #[serde(flatten)]
-    context: &'a ColdReviewContext,
-    target_receipt_handoff: Option<&'a TaskReceiptHandoff>,
-}
-
-impl Serialize for GetAgentTaskResult {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut value = serializer.serialize_struct(
-            "GetAgentTaskResult",
-            1 + usize::from(self.cold_review_context.is_some())
-                + usize::from(self.bootstrap_recovery.is_some()),
-        )?;
-        value.serialize_field("task", &self.task)?;
-        if let Some(recovery) = &self.bootstrap_recovery {
-            value.serialize_field("bootstrap_recovery", recovery)?;
-        }
-        if let Some(context) = &self.cold_review_context {
-            value.serialize_field("cold_review_context", &ColdReviewContextWithReceipt {
-                context,
-                target_receipt_handoff: self.receipt_handoffs.first(),
-            })?;
-        }
-        value.end()
-    }
 }
 
 #[derive(Debug)]
@@ -695,24 +603,9 @@ fn canonical_task_json(value: &impl Serialize) -> Option<codex_tools::CanonicalT
         .map(codex_tools::CanonicalToolResult::json)
 }
 
-impl GetAgentTaskResult {
-    // Every delivery path must leave full review evidence in the protected
-    // snapshot. Logging and the snapshot itself still serialize the full task.
-    fn handoff_projection(&self) -> Option<JsonValue> {
-        (!self.receipt_handoffs.is_empty()).then(|| task_projection(self))
-    }
-}
-
 impl ToolOutput for GetAgentTaskResult {
     fn log_preview(&self) -> String {
         tool_output_json_text(self, GET_AGENT_TASK_TOOL)
-    }
-
-    fn log_output_stats(&self) -> Option<(usize, usize)> {
-        let bytes = self.handoff_recovery.as_ref()?.get("canonical_bytes")?.as_u64()?;
-        // The retained handoff and log preview serialize the same fields as
-        // compact, single-line JSON. Recovery metadata is not serialized there.
-        Some((usize::try_from(bytes).ok()?, 1))
     }
 
     fn success_for_logging(&self) -> bool {
@@ -720,13 +613,6 @@ impl ToolOutput for GetAgentTaskResult {
     }
 
     fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
-        if let Some(projection) = self.handoff_projection() {
-            return bounded_task_projection_metadata(
-                &projection,
-                projection.clone(),
-                Vec::new(),
-            );
-        }
         bounded_task_projection_metadata(
             self,
             task_projection(self),
@@ -735,21 +621,16 @@ impl ToolOutput for GetAgentTaskResult {
     }
 
     fn canonical_result(&self, _payload: &ToolPayload) -> Option<codex_tools::CanonicalToolResult> {
-        self.handoff_projection()
-            .map(codex_tools::CanonicalToolResult::json)
-            .or_else(|| canonical_task_json(self))
+        canonical_task_json(self)
     }
 
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        let view = self.handoff_projection().unwrap_or_else(|| {
-            display::task(tool_output_code_mode_result(self, GET_AGENT_TASK_TOOL))
-        });
+        let view = display::task(tool_output_code_mode_result(self, GET_AGENT_TASK_TOOL));
         tool_output_response_item(call_id, payload, &view, Some(true), GET_AGENT_TASK_TOOL)
     }
 
     fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        self.handoff_projection()
-            .unwrap_or_else(|| tool_output_code_mode_result(self, GET_AGENT_TASK_TOOL))
+        tool_output_code_mode_result(self, GET_AGENT_TASK_TOOL)
     }
 }
 

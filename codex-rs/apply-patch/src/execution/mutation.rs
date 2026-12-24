@@ -3,6 +3,7 @@ use std::io;
 
 use anyhow::Context;
 use codex_exec_server::ExecutorFileSystem;
+use codex_exec_server::FileMutationRetention;
 use codex_exec_server::FileSystemSandboxContext;
 use codex_utils_path_uri::PathUri;
 use sha2::Digest;
@@ -26,19 +27,21 @@ pub(super) async fn rollback_committed_changes(
     fs: &dyn ExecutorFileSystem,
     sandbox: Option<&FileSystemSandboxContext>,
     recovery_path: Option<&PathUri>,
+    bound: bool,
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    let mut recovering_endpoints = std::collections::HashSet::new();
-    let capture_recovering = |path: &PathUri, endpoints: &mut std::collections::HashSet<String>| {
-        delta.endpoint_identities.get(&path.to_path_buf()).is_some_and(|identity| {
-            endpoints.insert(identity.clone());
-            true
-        })
-    };
-    // A recovery result normally comes from an endpoint already bound just
-    // before publication. If its identity is missing, no alias is safe to guess.
-    let mut recovery_identity_unknown = recovery_path
-        .is_some_and(|path| !capture_recovering(path, &mut recovering_endpoints));
+    // Every inverse on a physical endpoint depends on the entire later
+    // suffix having been reversed. Equal bytes (A → B → A → C) do not prove
+    // that the next retained object still belongs to this inverse.
+    let mut quarantined = std::collections::HashSet::new();
+    let mut unknown_endpoint = false;
+    if let Some(path) = recovery_path {
+        if let Some(identity) = delta.endpoint_identities.get(&path.to_path_buf()) {
+            quarantined.insert(identity.as_str());
+        } else {
+            unknown_endpoint = true;
+        }
+    }
     // Split moves into their actual writes so a partially restored move still
     // has an exact delta (e.g. source restored, destination remains installed).
     delta.changes = std::mem::take(&mut delta.changes)
@@ -53,18 +56,23 @@ pub(super) async fn rollback_committed_changes(
                         new_content,
                     },
                     Some(destination_uri),
-                ) => vec![
-                    AppliedPatchChange {
-                        path: destination,
-                        path_uri: destination_uri,
-                        move_path_uri: None,
-                        write_receipt: applied.write_receipt,
-                        change: AppliedPatchFileChange::Add {
-                            content: new_content,
-                            overwritten_content: overwritten_move_content,
-                        },
-                    },
-                    AppliedPatchChange {
+                ) => {
+                    let mut parts = Vec::with_capacity(2);
+                    // Identical bytes at an occupied destination committed
+                    // only a source deletion, not an owned destination write.
+                    if let Some(receipt) = applied.write_receipt {
+                        parts.push(AppliedPatchChange {
+                            path: destination,
+                            path_uri: destination_uri,
+                            move_path_uri: None,
+                            write_receipt: Some(receipt),
+                            change: AppliedPatchFileChange::Add {
+                                content: new_content,
+                                overwritten_content: overwritten_move_content,
+                            },
+                        });
+                    }
+                    parts.push(AppliedPatchChange {
                         path: applied.path,
                         path_uri: applied.path_uri,
                         move_path_uri: None,
@@ -72,8 +80,9 @@ pub(super) async fn rollback_committed_changes(
                         change: AppliedPatchFileChange::Delete {
                             content: old_content,
                         },
-                    },
-                ],
+                    });
+                    parts
+                }
                 // Committed moves record their destination URI. Without it the
                 // destination cannot be restored exactly: keep the move whole and
                 // report the delta as inexact instead of guessing a location.
@@ -105,21 +114,25 @@ pub(super) async fn rollback_committed_changes(
     for index in (0..delta.changes.len()).rev() {
         let applied = &delta.changes[index];
         let path = &applied.path_uri;
-        let on_recovering_endpoint = if recovering_endpoints.is_empty() {
-            false
-        } else {
-            delta.endpoint_identities.get(&path.to_path_buf())
-                .is_none_or(|identity| recovering_endpoints.contains(identity))
-                || endpoints::mutation_continuity_identity(fs, path, sandbox)
-                    .await
-                    .map_or(true, |identity| recovering_endpoints.contains(&identity))
-        };
-        if recovery_path == Some(path) || recovery_identity_unknown || on_recovering_endpoint {
-            // A failed suffix may have published these same bytes but left
-            // displaced-object recovery unfinished. Equality cannot authorize
-            // rolling that endpoint back as part of the earlier prefix.
+        let identity = delta.endpoint_identities.get(&applied.path);
+        unknown_endpoint |= identity.is_none();
+        let Some(identity) = identity.filter(|_| !unknown_endpoint) else {
             delta.exact = false;
             delta.manifest.uncertain(path);
+            continue;
+        };
+        // Quarantine first. Only a confirmed inverse can release its
+        // predecessor, including when the next spelling is a different alias.
+        if !quarantined.insert(identity.as_str()) {
+            continue;
+        }
+        if !fs.uses_host_native_paths()
+            && endpoints::mutation_continuity_identity(fs, path, sandbox)
+                .await.as_deref().ok() != Some(identity.as_str())
+        {
+            delta.exact = false;
+            delta.manifest.uncertain(path);
+            errors.push(format!("rollback endpoint changed or unavailable for {path}"));
             continue;
         }
         let (expected, original) = match &applied.change {
@@ -139,15 +152,37 @@ pub(super) async fn rollback_committed_changes(
                 ..
             } => (Some(new_content.as_str()), Some(old_content.as_str())),
         };
-        let regular_or_absent = match fs.get_metadata(path, sandbox).await {
-            Ok(metadata) => metadata.is_file && !metadata.is_symlink,
-            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        let endpoint = if bound || fs.uses_host_native_paths() {
+            let Some(endpoint) = delta.endpoint_uri(&applied.path) else {
+                delta.exact = false;
+                delta.manifest.uncertain(path);
+                continue;
+            };
+            Some(endpoint)
+        } else {
+            None
         };
-        if !regular_or_absent
-            || !remove_failure_was_side_effect_free(path, expected, fs, sandbox).await
+        // Compare under the native pin, not with a second bounded read:
+        // the committed postimage can exceed the executor snapshot limit.
+        // Other backends still have to prove a non-link entry or absence.
+        if !fs.uses_host_native_paths()
+            && match fs.get_metadata(path, sandbox).await {
+                Ok(metadata) => !metadata.is_file || metadata.is_symlink,
+                Err(error) => error.kind() != io::ErrorKind::NotFound,
+            }
         {
             delta.exact = false;
             delta.manifest.uncertain(path);
+            continue;
+        }
+        let object = applied.write_receipt.as_ref()
+            .and_then(|receipt| receipt.publication.as_ref())
+            .filter(|(endpoint, _)| endpoint == identity)
+            .map(|(_, object)| object.clone());
+        if fs.uses_host_native_paths() && expected.is_some() && object.is_none() {
+            delta.exact = false;
+            delta.manifest.uncertain(path);
+            errors.push(format!("rollback publication identity unavailable for {path}"));
             continue;
         }
         let retained = retained_deletions.get(path).and_then(|files| files.last());
@@ -155,7 +190,10 @@ pub(super) async fn rollback_committed_changes(
             if let Some((file, _)) = retained {
                 conditional_mutation_with_retention(
                     fs, path, expected, original.map(|content| content.as_bytes().to_vec()),
-                    codex_exec_server::FileMutationRetention::RestoreDeleted(file.clone()),
+                    match &endpoint {
+                        Some(endpoint) => FileMutationRetention::GuardedRollback { endpoint: endpoint.clone(), object, original: Some(file.clone()) },
+                        None => FileMutationRetention::RestoreDeleted(file.clone()),
+                    },
                     sandbox, &mut delta.exact, &mut delta.manifest,
                 ).await.map(|(receipt, _)| receipt)
             } else {
@@ -164,13 +202,18 @@ pub(super) async fn rollback_committed_changes(
                 Err(anyhow::anyhow!("deleted object is unavailable; refusing byte-only recreation of {path}"))
             }
         } else {
-            conditional_mutation(
+            conditional_mutation_with_retention(
                 fs, path, expected, original.map(|content| content.as_bytes().to_vec()),
+                match &endpoint {
+                    Some(endpoint) => FileMutationRetention::GuardedRollback { endpoint: endpoint.clone(), object, original: None },
+                    None => FileMutationRetention::None,
+                },
                 sandbox, &mut delta.exact, &mut delta.manifest,
-            ).await
+            ).await.map(|(receipt, _)| receipt)
         };
         match restored {
             Ok(_) => {
+                quarantined.remove(identity.as_str());
                 if let Some(files) = retained_deletions.get_mut(path) { files.pop(); }
                 delta.changes.remove(index);
             }
@@ -178,11 +221,13 @@ pub(super) async fn rollback_committed_changes(
                 // Keep any actual displaced-object recovery locator visible
                 // instead of discarding the rollback error behind the first failure.
                 errors.push(format!("{error:#}"));
-                if let Some(recovery) = error.downcast_ref::<PatchRecoveryRequired>() {
-                    recovery_identity_unknown |=
-                        !capture_recovering(&recovery.path, &mut recovering_endpoints);
+                if fs.uses_host_native_paths() && expected.is_some() {
+                    // Equal bytes cannot reconcile a lost publication identity.
+                    delta.exact = false;
+                    delta.manifest.uncertain(path);
+                } else {
+                    reconcile_failed_mutation(&error, path, expected, endpoint.as_ref(), fs, sandbox, &mut delta.exact, &mut delta.manifest).await;
                 }
-                reconcile_failed_mutation(&error, path, expected, fs, sandbox, &mut delta.exact, &mut delta.manifest).await;
             }
         }
     }
@@ -198,12 +243,13 @@ pub(super) async fn retain_deletion(
     fs: &dyn ExecutorFileSystem,
     path: &PathUri,
     content: &str,
+    retention: FileMutationRetention,
     sandbox: Option<&FileSystemSandboxContext>,
     delta: &mut AppliedPatchDelta,
     retained_deletions: &mut RetainedDeletions,
 ) -> anyhow::Result<()> {
     let (_, file) = conditional_mutation_with_retention(
-        fs, path, Some(content), None, codex_exec_server::FileMutationRetention::RetainDeleted,
+        fs, path, Some(content), None, retention,
         sandbox, &mut delta.exact, &mut delta.manifest,
     ).await?;
     let Some(file) = file else {
@@ -218,12 +264,12 @@ pub(super) async fn retain_deletion(
 async fn remove_failure_was_side_effect_free(
     path: &PathUri,
     expected_content: Option<&str>,
+    endpoint: Option<&PathUri>,
     fs: &dyn ExecutorFileSystem,
     sandbox: Option<&FileSystemSandboxContext>,
 ) -> bool {
     match expected_content {
-        Some(expected_content) => fs
-            .read_file_text(path, sandbox)
+        Some(expected_content) => endpoints::read_text(fs, path, endpoint, sandbox)
             .await
             .is_ok_and(|content| content == expected_content),
         None => fs
@@ -233,16 +279,18 @@ async fn remove_failure_was_side_effect_free(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "Reconciliation checks the same binding, executor and delta as publication")]
 pub(super) async fn reconcile_failed_mutation(
     error: &anyhow::Error,
     path: &PathUri,
     expected: Option<&str>,
+    endpoint: Option<&PathUri>,
     fs: &dyn ExecutorFileSystem,
     sandbox: Option<&FileSystemSandboxContext>,
     exact: &mut bool,
     manifest: &mut manifest::PatchManifest,
 ) {
-    let unchanged = remove_failure_was_side_effect_free(path, expected, fs, sandbox).await;
+    let unchanged = remove_failure_was_side_effect_free(path, expected, endpoint, fs, sandbox).await;
     *exact &= unchanged;
     if unchanged && !error.is::<PatchRecoveryRequired>() {
         manifest.confirm_no_write(path, expected);
@@ -285,7 +333,17 @@ pub(super) async fn write_file_with_missing_parent_retry(
                 ));
             }
             if let Some(parent) = path.parent() {
-                let lease = fs.create_patch_parents(&parent, sandbox).await.with_context(|| {
+                let lease = fs.create_patch_parents(&parent, sandbox).await.map_err(|error| {
+                    if matches!(retention, codex_exec_server::FileMutationRetention::GuardedPublish(_))
+                        && codex_exec_server::is_guarded_path_mismatch(&error)
+                    {
+                        manifest.confirm_no_write(path, expected);
+                        anyhow::Error::new(PatchNoWriteConflict { path: path.clone() })
+                            .context(endpoints::stale_endpoint(path))
+                    } else {
+                        anyhow::Error::from(error)
+                    }
+                }).with_context(|| {
                     format!(
                         "Failed to create parent directories for {}",
                         path.inferred_native_path_string()
@@ -294,6 +352,13 @@ pub(super) async fn write_file_with_missing_parent_retry(
                 if let Some(lease) = lease {
                     created_parents.leases.push((parent, lease));
                 }
+            }
+            if !fs.uses_host_native_paths() {
+                let current = endpoints::mutation_continuity_identity(fs, path, sandbox).await?;
+                anyhow::ensure!(
+                    delta.endpoint_identities.get(&path.to_path_buf()) == Some(&current),
+                    "patch destination changed during parent creation: {path}"
+                );
             }
             conditional_mutation_with_retention(fs, path, expected, Some(contents), retention, sandbox, exact, manifest)
                 .await
@@ -309,7 +374,7 @@ pub(super) async fn write_file_with_missing_parent_retry(
 
 #[derive(Debug, Error)]
 #[error(
-    "mutation requires recovery: {message}. Actual displaced file retained at {retained_path}; do not retry or restore over a competing writer"
+    "mutation requires recovery: {message}. Recovery file retained at {retained_path}; do not retry or restore over a competing writer"
 )]
 pub(super) struct PatchRecoveryRequired {
     pub(super) path: PathUri,
@@ -321,19 +386,6 @@ pub(super) struct PatchRecoveryRequired {
 #[error("source changed at mutation boundary; refusing to replace/remove {path}")]
 pub(super) struct PatchNoWriteConflict {
     path: PathUri,
-}
-
-async fn conditional_mutation(
-    fs: &dyn ExecutorFileSystem,
-    path: &PathUri,
-    expected: Option<&str>,
-    replacement: Option<Vec<u8>>,
-    sandbox: Option<&FileSystemSandboxContext>,
-    exact: &mut bool,
-    manifest: &mut manifest::PatchManifest,
-) -> anyhow::Result<Option<AppliedPatchWriteReceipt>> {
-    conditional_mutation_with_retention(fs, path, expected, replacement, codex_exec_server::FileMutationRetention::None, sandbox, exact, manifest)
-        .await.map(|(receipt, _)| receipt)
 }
 
 #[expect(clippy::too_many_arguments, reason = "Mutation settlement retains executor, sandbox and manifest ownership")]
@@ -353,10 +405,19 @@ pub(super) async fn conditional_mutation_with_retention(
     let receipt = replacement.as_ref().map(|bytes| AppliedPatchWriteReceipt {
         sha256: hex::encode(Sha256::digest(bytes)),
         bytes: bytes.len(),
+        publication: None,
     });
+    let guarded = matches!(retention, FileMutationRetention::GuardedPublish(_) | FileMutationRetention::GuardedObject { .. });
+    let no_change_requested = expected.map(str::as_bytes) == replacement.as_deref();
+    // Keep the requested spelling for the manifest, but restore the exact
+    // opened name, even for a deleted leaf or a retargeted final symlink.
+    let rollback_endpoint = match &retention {
+        FileMutationRetention::GuardedRollback { endpoint, .. } => Some(endpoint.clone()),
+        _ => None,
+    };
     let outcome = match fs
         .mutate_file_if_matches_with_retention(
-            path,
+            rollback_endpoint.as_ref().unwrap_or(path),
             expected.map(|text| text.as_bytes().to_vec()),
             replacement,
             retention,
@@ -369,14 +430,32 @@ pub(super) async fn conditional_mutation_with_retention(
                 return Err(error.into());
             }
         };
+    if matches!(outcome, FileMutationOutcome::Unchanged) && !no_change_requested {
+        manifest.uncertain(path);
+        anyhow::bail!("executor did not confirm the requested mutation at {path}");
+    }
     manifest.record(path, expected, receipt.as_ref(), &outcome);
     match outcome {
         FileMutationOutcome::Committed | FileMutationOutcome::CommittedCleanupRequired { .. } => {
             Ok((receipt, None))
         }
+        FileMutationOutcome::CommittedObject { endpoint, object, original } => {
+            let receipt = receipt.map(|mut receipt| {
+                receipt.publication = Some((endpoint.to_string(), object));
+                receipt
+            });
+            Ok((receipt, original))
+        }
         FileMutationOutcome::CommittedRetained { file } => Ok((receipt, Some(file))),
         FileMutationOutcome::Unchanged => Ok((None, None)),
-        FileMutationOutcome::Conflict => Err(PatchNoWriteConflict { path: path.clone() }.into()),
+        FileMutationOutcome::Conflict => {
+            let conflict = anyhow::Error::new(PatchNoWriteConflict { path: path.clone() });
+            Err(if guarded {
+                conflict.context(endpoints::stale_endpoint(path))
+            } else {
+                conflict
+            })
+        }
         FileMutationOutcome::RecoveryRequired {
             retained_path,
             message,

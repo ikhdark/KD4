@@ -2,7 +2,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use sha2::{Digest, Sha256};
@@ -11,6 +10,9 @@ use super::{RawOutputArtifact, ToolOutputArtifactId};
 pub use super::command_log_read::read_command_log;
 pub use super::command_log_read::read_command_log_cancellable;
 pub use super::command_log_read::read_command_log_with_limits;
+pub use super::command_log_read::read_command_log_with_origin;
+
+pub(super) const COMMAND_STATUS_LIMIT: usize = 4096;
 
 /// Plain command logs are separate from indexed source snapshots. Writes apply
 /// disk backpressure instead of retaining an unbounded queue or dropping a prefix.
@@ -26,6 +28,7 @@ pub struct RawOutputArtifactTask {
     _residency: Option<File>,
     id: ToolOutputArtifactId,
     path: PathBuf,
+    origin_call_id: Option<String>,
     bytes: u64,
     digest: Sha256,
     incomplete: bool,
@@ -35,133 +38,7 @@ pub struct RawOutputArtifactTask {
     finished: bool,
 }
 
-/// Only original producer chunks enter this sink. Display decoding, cap markers
-/// and cancellation/status notices never become canonical command bytes.
-#[derive(Debug)]
-pub struct LegacyRawCapture {
-    task: Option<RawOutputArtifactTask>,
-    inline: Vec<u8>,
-    inline_truncated: bool,
-    gap: Arc<AtomicBool>,
-    attached: bool,
-}
-
-pub type SharedLegacyRawCapture = Arc<std::sync::Mutex<LegacyRawCapture>>;
-
-tokio::task_local! {
-    static LEGACY_RAW_CAPTURE: SharedLegacyRawCapture;
-}
-
-pub fn current_legacy_capture() -> Option<SharedLegacyRawCapture> {
-    LEGACY_RAW_CAPTURE
-        .try_with(|capture| {
-            capture
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .attached = true;
-            Arc::clone(capture)
-        })
-        .ok()
-}
-
-impl LegacyRawCapture {
-    pub fn output_gap_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.gap)
-    }
-
-    pub fn write_chunk(&mut self, bytes: &[u8]) {
-        let remaining = super::MAX_RAW_OUTPUT_ARTIFACT_BYTES.saturating_sub(self.inline.len());
-        self.inline.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
-        self.inline_truncated |= bytes.len() > remaining;
-        if let Some(task) = &mut self.task {
-            task.write_chunk(bytes);
-        }
-    }
-
-    pub fn mark_output_gap(&mut self) {
-        self.gap.store(true, Ordering::Release);
-        if let Some(task) = &mut self.task {
-            task.mark_output_gap();
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct CapturedShellOutput {
-    pub artifact: RawOutputArtifact,
-    pub canonical: Option<codex_tools::CanonicalToolResult>,
-}
-
-pub async fn capture_legacy_output<F: std::future::Future>(
-    home: &std::path::Path,
-    thread_id: &str,
-    future: F,
-) -> (F::Output, CapturedShellOutput) {
-    let state = Arc::new(Mutex::new(RawOutputArtifact::pending(home, thread_id)));
-    let capture = Arc::new(std::sync::Mutex::new(LegacyRawCapture {
-        task: RawOutputArtifactTask::spawn(Some(Arc::clone(&state)), CancellationToken::new()),
-        inline: Vec::new(),
-        inline_truncated: false,
-        gap: Arc::new(AtomicBool::new(false)),
-        attached: false,
-    }));
-    let output = LEGACY_RAW_CAPTURE.scope(Arc::clone(&capture), future).await;
-    // An admitted reader can still own a disk write after its observer stops.
-    // Wait for that custody on a blocking worker, never on the async executor.
-    let captured = tokio::task::spawn_blocking(move || {
-        let mut capture = capture.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        (capture.task.take(), std::mem::take(&mut capture.inline), capture.gap.load(Ordering::Acquire), capture.attached, capture.inline_truncated)
-    }).await;
-    let (mut task, inline, gap, attached, inline_truncated) = match captured {
-        Ok(captured) => captured,
-        Err(error) => return (output, CapturedShellOutput {
-            artifact: RawOutputArtifact::Failed {
-                id: None, message: format!("command output capture worker failed: {error}"),
-                owned_path: None, bytes: 0,
-            },
-            canonical: None,
-        }),
-    };
-    if gap && let Some(task) = task.as_mut() {
-        task.mark_output_gap();
-    }
-    if !attached {
-        drop(task);
-        return (output, CapturedShellOutput {
-            artifact: RawOutputArtifact::pending(home, thread_id),
-            canonical: None,
-        });
-    }
-    if let Some(task) = task {
-        task.finish().await;
-    }
-    let artifact = state.lock().await.clone();
-    let mut canonical = codex_tools::CanonicalToolResult::bytes(inline);
-    canonical.complete = !gap && !inline_truncated;
-    (
-        output,
-        CapturedShellOutput {
-            artifact,
-            canonical: Some(canonical),
-        },
-    )
-}
-
-
-
 impl RawOutputArtifactTask {
-    pub fn spawn(state: Option<Arc<Mutex<RawOutputArtifact>>>, ready: CancellationToken) -> Option<Self> {
-        let state = state?;
-        let target = match state.try_lock() {
-            Ok(state) => state.clone(),
-            Err(_) => {
-                ready.cancel();
-                return None;
-            }
-        };
-        Self::spawn_with_target(Some(state), ready, Some(target))
-    }
-
     /// Binds a pending capture to a producer-reserved lookup ID. Reservation
     /// does not claim that the file already exists or that capture succeeded.
     pub fn spawn_pending_with_id(
@@ -192,8 +69,9 @@ impl RawOutputArtifactTask {
         reserved_id: Option<ToolOutputArtifactId>,
     ) -> Option<Self> {
         let Some(state) = state else { ready.cancel(); return None; };
-        let (codex_home, thread_id, previous) = match target {
-            Some(RawOutputArtifact::Pending { codex_home, thread_id }) => (codex_home, thread_id, None),
+        let (codex_home, thread_id, origin_call_id, previous) = match target {
+            Some(RawOutputArtifact::Pending { codex_home, thread_id, origin_call_id }) =>
+                (codex_home, thread_id, origin_call_id, None),
             Some(RawOutputArtifact::Stored { path, truncated, ceiling_gap, .. }) => {
                 let thread = path.parent()?;
                 let store = thread.parent()?;
@@ -201,13 +79,13 @@ impl RawOutputArtifactTask {
                     ready.cancel();
                     return None;
                 }
-                (store.parent()?.to_path_buf(), thread.file_name()?.to_string_lossy().into_owned(), Some((path, truncated, ceiling_gap)))
+                (store.parent()?.to_path_buf(), thread.file_name()?.to_string_lossy().into_owned(), None, Some((path, truncated, ceiling_gap)))
             }
             _ => { ready.cancel(); return None; }
         };
         let id = reserved_id.unwrap_or_default();
         let path = codex_home.join("command-output").join(&thread_id).join(format!("{id}.log"));
-        let mut capture = Self { state, ready, writer: None, handle: None, _residency: None, id, path, bytes: 0, digest: Sha256::new(),
+        let mut capture = Self { state, ready, writer: None, handle: None, _residency: None, id, path, origin_call_id, bytes: 0, digest: Sha256::new(),
             incomplete: false, ceiling_omitted: None, failure: None, finished: false };
         if let Some((previous, incomplete, ceiling_gap)) = previous {
             // Carry a previous ceiling gap as-is; only other loss stays unquantified.
@@ -264,9 +142,8 @@ impl RawOutputArtifactTask {
 
     /// Async owners call this instead of [`Self::write_chunk`]. A chunk that
     /// stays in the write buffer is appended inline. A chunk that would open
-    /// the log or reach the disk is written on a blocking worker and awaited, as
-    /// the legacy exec owner does: this keeps per-chunk disk backpressure
-    /// without stalling the async executor.
+    /// the log or reach the disk is written on a blocking worker and awaited,
+    /// keeping per-chunk disk backpressure without stalling the async executor.
     pub async fn write_chunk_off_executor(task: &mut Option<Self>, output: &[u8]) {
         let Some(current) = task.as_mut() else { return; };
         let retained = current.account_chunk(output);
@@ -429,7 +306,21 @@ impl RawOutputArtifactTask {
                 writer.flush()?;
                 writer.get_ref().sync_all()?;
                 let handle = Arc::clone(self.handle.as_ref().ok_or_else(|| std::io::Error::other("command log handle unavailable"))?);
-                let status = self.status(!self.capture_incomplete());
+                let mut status = self.status(!self.capture_incomplete());
+                // Publish provenance with terminal status, never on a live
+                // handle or abandoned capture. It must not crowd out status.
+                if let Some(call) = &self.origin_call_id {
+                    status["producer"] = serde_json::json!({
+                        "artifact_id": self.id.to_string(),
+                        "thread_id": self.path.parent().and_then(Path::file_name).and_then(|name| name.to_str()),
+                        "call_id": call,
+                    });
+                    if codex_protocol::artifact::script_pages::serialized_len(&status)
+                        .map_or(true, |len| len > COMMAND_STATUS_LIMIT)
+                    {
+                        status = self.status(!self.capture_incomplete());
+                    }
+                }
                 codex_file_system::write_bytes_atomically(
                     &self.path.with_extension("status"), &serde_json::to_vec(&status)?,
                 )?;

@@ -7,9 +7,6 @@ always use full host access without native sandbox preparation.
 
 use crate::exec::ExecCapturePolicy;
 use crate::exec::ExecExpiration;
-use crate::exec::StdoutStream;
-use crate::exec::execute_exec_request;
-use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::models::PermissionProfile;
 pub use codex_protocol::models::SandboxPermissions;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
@@ -104,11 +101,4 @@ impl ExecRequest {
             arg0: None,
         })
     }
-}
-
-pub async fn execute_env(
-    exec_request: ExecRequest,
-    stdout_stream: Option<StdoutStream>,
-) -> codex_protocol::error::Result<ExecToolCallOutput> {
-    execute_exec_request(exec_request, stdout_stream).await
 }

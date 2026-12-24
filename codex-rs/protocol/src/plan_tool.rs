@@ -5,6 +5,30 @@ use ts_rs::TS;
 
 pub mod pending;
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, strum_macros::VariantArray)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    Clean,
+    ChangesNeeded,
+    InsufficientEvidence,
+}
+
+impl ReviewVerdict {
+    pub const ALL: &'static [Self] = <Self as strum::VariantArray>::VARIANTS;
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, strum_macros::VariantArray)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingOrigin {
+    New,
+    PreExisting,
+}
+
+impl FindingOrigin {
+    pub const ALL: &'static [Self] = <Self as strum::VariantArray>::VARIANTS;
+}
+
+
 // Types for the TODO tool arguments matching codex-vscode/todo-mcp/src/main.rs
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS, strum_macros::VariantArray)]
 #[serde(rename_all = "snake_case")]

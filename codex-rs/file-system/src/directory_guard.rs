@@ -14,11 +14,11 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::ptr;
 use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Foundation::ERROR_DIR_NOT_EMPTY;
 use windows_sys::Win32::Foundation::NTSTATUS;
 use windows_sys::Win32::Foundation::OBJ_CASE_INSENSITIVE;
 use windows_sys::Win32::Foundation::OBJ_DONT_REPARSE;
 use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+use windows_sys::Win32::Foundation::STATUS_FILE_IS_A_DIRECTORY;
 use windows_sys::Win32::Foundation::STATUS_REPARSE_POINT_ENCOUNTERED;
 use windows_sys::Win32::Foundation::UNICODE_STRING;
 use windows_sys::Win32::Security::SECURITY_QUALITY_OF_SERVICE;
@@ -64,6 +64,25 @@ impl CreatedPatchParents {
     }
 }
 
+#[derive(Debug)]
+struct PatchParentRecoveryRequired {
+    creation: io::Error,
+    rollback: io::Error,
+}
+
+impl std::fmt::Display for PatchParentRecoveryRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}; parent directory rollback incomplete: {}", self.creation, self.rollback)
+    }
+}
+
+impl std::error::Error for PatchParentRecoveryRequired {}
+
+/// Failed creation left directory effects before the caller could receive a lease.
+pub fn is_patch_parent_recovery_required(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<PatchParentRecoveryRequired>())
+}
+
 /// Ensure the directory tree exists, recording only FILE_CREATE outcomes.
 /// Walk from an owned root instead of reopening mutable parent spellings.
 pub fn create_patch_parent_directories(path: &Path) -> io::Result<CreatedPatchParents> {
@@ -75,7 +94,7 @@ pub fn create_patch_parent_directories(path: &Path) -> io::Result<CreatedPatchPa
             Ok(()) => Err(error),
             Err(rollback) => Err(io::Error::new(
                 error.kind(),
-                format!("{error}; parent directory rollback incomplete: {rollback}"),
+                PatchParentRecoveryRequired { creation: error, rollback },
             )),
         };
     }
@@ -156,10 +175,9 @@ fn remove_created_empty_directory(path: &Path, original: &File) -> io::Result<()
             size_of::<FILE_DISPOSITION_INFO>() as u32,
         )
     } == 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_DIR_NOT_EMPTY as i32) {
-            return Err(error);
-        }
+        // A concurrent occupant must be preserved, but the parent we
+        // created still exists. Do not certify complete rollback.
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -292,6 +310,175 @@ fn pin_child_directory(parent: &File, name: &OsStr, current: &Path) -> io::Resul
     Ok(handle)
 }
 
+/// A pinned directory namespace for a bounded group of reads. Resolve each
+/// child against the retained handle, never by reopening an absolute path.
+pub struct PinnedDirectory {
+    path: PathBuf,
+    chain: Vec<File>,
+    _capture: File,
+}
+
+impl PinnedDirectory {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let path = normalize_guarded_path(path)?;
+        let chain = lock_normalized_directory_chain(&path)?;
+        let leaf = chain.last().ok_or_else(missing_guarded_root)?;
+        let capture = Self::capture(leaf)?;
+        Ok(Self { path, chain, _capture: capture })
+    }
+
+    fn capture(directory: &File) -> io::Result<File> {
+        crate::patch_capture::guard_read_for_resolved_parent(&crate::resolved_file_path(directory)?)
+    }
+
+    fn leaf(&self) -> io::Result<&File> {
+        self.chain.last().ok_or_else(missing_guarded_root)
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        validate_pinned_directories(&self.chain)
+    }
+
+    pub fn case_sensitive(&self) -> io::Result<Option<bool>> {
+        crate::confined_file::directory_case_sensitive_by_handle(self.leaf()?)
+    }
+
+    pub fn open_listing(&self) -> io::Result<File> {
+        let parent = self.chain.iter().rev().nth(1);
+        let listing = open_pinned_directory_for_listing(&self.path, parent)?;
+        if parent.is_none() && crate::file_identity(self.leaf()?)? != crate::file_identity(&listing)? {
+            return Err(io::Error::other("directory root changed before enumeration"));
+        }
+        Ok(listing)
+    }
+
+    pub fn open_file(&self, name: &OsStr) -> io::Result<(File, std::fs::Metadata)> {
+        crate::confined_file::open_pinned_regular_file(self.leaf()?, name, &self.path.join(name))
+    }
+
+    /// Inspect a descendant without following its final component. Missing
+    /// children are distinct from an unavailable or changed pinned root.
+    pub fn metadata(&self, relative: &Path) -> io::Result<std::fs::Metadata> {
+        if relative.components().any(|part| !matches!(part, Component::Normal(_))) {
+            return Err(guarded_parent_traversal());
+        }
+        let name = relative.file_name().ok_or_else(missing_guarded_root)?;
+        let parent = relative.parent().ok_or_else(missing_guarded_root)?;
+        let below = lock_directory_components_below(
+            &self.path, self.leaf()?, &self.path.join(parent),
+        )?;
+        let directory = below.last().unwrap_or(self.leaf()?);
+        let _capture = if below.is_empty() {
+            None
+        } else {
+            Some(Self::capture(directory).map_err(io::Error::other)?)
+        };
+        let result = open_pinned_existing(
+            directory, name, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, true,
+        ).and_then(|file| file.metadata());
+        validate_pinned_directories(&below)?;
+        self.validate()?;
+        result
+    }
+}
+
+/// Enumerate a fresh handle opened for listing. The caller owns its pins,
+/// cancellation policy and entry limit; returning false ends the walk.
+pub fn visit_directory_entries(
+    directory: &File,
+    check_cancelled: impl Fn() -> io::Result<()>,
+    mut visit: impl FnMut(
+        std::ffi::OsString,
+        &windows_sys::Win32::Storage::FileSystem::FILE_FULL_DIR_INFO,
+    ) -> io::Result<bool>,
+) -> io::Result<()> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
+    use windows_sys::Win32::Storage::FileSystem as win32;
+
+    const NAME_OFFSET: usize = std::mem::offset_of!(win32::FILE_FULL_DIR_INFO, FileName);
+    let invalid_record =
+        || io::Error::new(io::ErrorKind::InvalidData, "invalid directory enumeration record");
+    // FILE_FULL_DIR_INFO records require 8-byte alignment and hold native UTF-16.
+    let mut buffer = [0u64; 2048];
+    let mut kind = win32::FileFullDirectoryRestartInfo;
+    loop {
+        check_cancelled()?;
+        // SAFETY: the buffer is aligned, initialized and writable for its
+        // entire length; the synchronous call does not retain its pointer.
+        let ok = unsafe {
+            win32::GetFileInformationByHandleEx(
+                directory.as_raw_handle(),
+                kind,
+                buffer.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buffer) as u32,
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            // An empty volume root can report FILE_NOT_FOUND on its first query.
+            if error.raw_os_error().is_some_and(|code| {
+                matches!(code as u32, ERROR_FILE_NOT_FOUND | ERROR_NO_MORE_FILES)
+            }) {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        kind = win32::FileFullDirectoryInfo;
+        // SAFETY: u8 can read the initialized buffer's entire byte representation.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), std::mem::size_of_val(&buffer))
+        };
+        let mut offset = 0;
+        loop {
+            check_cancelled()?;
+            let remaining = bytes
+                .get(offset..)
+                .filter(|bytes| bytes.len() >= std::mem::size_of::<win32::FILE_FULL_DIR_INFO>())
+                .ok_or_else(invalid_record)?;
+            // SAFETY: enough initialized bytes are present for the integer-only
+            // structure, including its one-unit trailing member.
+            let info = unsafe {
+                remaining
+                    .as_ptr()
+                    .cast::<win32::FILE_FULL_DIR_INFO>()
+                    .read_unaligned()
+            };
+            let next = info.NextEntryOffset as usize;
+            let end = if next == 0 { remaining.len() } else { next };
+            let name_bytes = info.FileNameLength as usize;
+            if !next.is_multiple_of(8)
+                || end > remaining.len()
+                || name_bytes == 0
+                || !name_bytes.is_multiple_of(2)
+                || name_bytes > end.saturating_sub(NAME_OFFSET)
+            {
+                return Err(invalid_record());
+            }
+            // SAFETY: bounds are checked above, and both the record and the
+            // UTF-16 member offset are aligned for u16.
+            let name = unsafe {
+                std::slice::from_raw_parts(
+                    remaining.as_ptr().add(NAME_OFFSET).cast::<u16>(),
+                    name_bytes / 2,
+                )
+            };
+            // Skip Win32's virtual current and parent entries as std::fs does.
+            if !matches!(name, [46] | [46, 46])
+                && !visit(std::ffi::OsString::from_wide(name), &info)?
+            {
+                return Ok(());
+            }
+            if next == 0 {
+                break;
+            }
+            offset += next;
+        }
+    }
+}
+
 /// Open an independent enumeration cursor for a directory whose chain is
 /// still pinned. For a non-root, open only its native basename relative to
 /// the pinned parent. Without a parent, only an absolute filesystem root
@@ -334,20 +521,49 @@ fn pin_directory_by_path_with_access(current: &Path, access: u32) -> io::Result<
     Ok(handle)
 }
 
+/// A pinned handle or native open established a type/redirect conflict.
+/// An arbitrary access denial is not evidence of a stale binding.
+#[derive(Debug)]
+struct GuardedPathMismatch(String);
+
+impl std::fmt::Display for GuardedPathMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GuardedPathMismatch {}
+
+pub(crate) fn path_mismatch(kind: io::ErrorKind, message: impl Into<String>) -> io::Error {
+    io::Error::new(kind, GuardedPathMismatch(message.into()))
+}
+
+pub fn is_guarded_path_mismatch(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<GuardedPathMismatch>())
+}
+
 fn directory_pin_error(path: &Path, error: io::Error) -> io::Error {
-    io::Error::new(
-        error.kind(),
-        format!(
-            "cannot pin directory {} without following links: {error}",
-            path.display()
-        ),
-    )
+    let message = format!("cannot pin directory {} without following links: {error}", path.display());
+    if is_guarded_path_mismatch(&error) {
+        path_mismatch(error.kind(), message)
+    } else {
+        io::Error::new(error.kind(), message)
+    }
+}
+
+// A missing admission lock or a failed query on an already opened handle
+// says nothing about whether the requested directory entry exists.
+pub(crate) fn non_lookup_error(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => io::Error::other(error),
+        _ => error,
+    }
 }
 
 fn check_pinned_directory(handle: &File) -> io::Result<()> {
-    let metadata = handle.metadata()?;
+    let metadata = handle.metadata().map_err(non_lookup_error)?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(
+        return Err(path_mismatch(
             io::ErrorKind::PermissionDenied,
             "guarded directory traversal refuses a reparse point or non-directory",
         ));
@@ -511,16 +727,19 @@ fn open_pinned(
         )
     };
     if status == STATUS_REPARSE_POINT_ENCOUNTERED {
-        return Err(io::Error::new(
+        return Err(path_mismatch(
             io::ErrorKind::PermissionDenied,
             "guarded open refuses a reparse point",
         ));
     }
     if status < 0 {
         // SAFETY: the conversion accepts any NTSTATUS value and uses no pointers.
-        return Err(io::Error::from_raw_os_error(unsafe {
-            RtlNtStatusToDosError(status) as i32
-        }));
+        let error = io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) as i32 });
+        return Err(if status == STATUS_FILE_IS_A_DIRECTORY {
+            path_mismatch(error.kind(), error.to_string())
+        } else {
+            error
+        });
     }
     // SAFETY: NtCreateFile succeeded and transferred ownership of this handle.
     Ok(unsafe { File::from_raw_handle(handle) })

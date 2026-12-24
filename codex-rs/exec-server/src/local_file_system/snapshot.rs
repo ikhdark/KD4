@@ -300,9 +300,33 @@ struct NativeFileState {
 }
 
 pub(super) fn read_bounded_file_sync(
+    open: impl FnMut() -> io::Result<(std::fs::File, std::fs::Metadata)>,
+    max_bytes: usize,
+    cancel: &CancellationToken,
+) -> io::Result<Option<Vec<u8>>> {
+    read_bounded_source_sync(open, max_bytes, cancel, ReopenPolicy::Snapshot)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ReopenPolicy { Snapshot, Guarded }
+
+impl ReopenPolicy {
+    pub(super) fn handle_error(self, error: io::Error) -> io::Error {
+        // Only the initial pathname lookup can establish guarded absence.
+        match (self, error.kind()) {
+            (Self::Guarded, io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                io::Error::other(error)
+            }
+            _ => error,
+        }
+    }
+}
+
+pub(super) fn read_bounded_source_sync(
     mut open: impl FnMut() -> io::Result<(std::fs::File, std::fs::Metadata)>,
     max_bytes: usize,
     cancel: &CancellationToken,
+    policy: ReopenPolicy,
 ) -> io::Result<Option<Vec<u8>>> {
     check_file_system_cancelled(cancel)?;
     let (file, metadata) = open()?;
@@ -315,7 +339,7 @@ pub(super) fn read_bounded_file_sync(
     let mut bytes = Vec::with_capacity(capacity);
     let Some(first) = read_bounded_file_snapshot(file, metadata, max_bytes, cancel, |chunk| {
         bytes.extend_from_slice(chunk)
-    })?
+    }).map_err(|error| policy.handle_error(error))?
     else {
         return Ok(None);
     };
@@ -331,14 +355,14 @@ pub(super) fn read_bounded_file_sync(
                 matches &= bytes.get(offset..end) == Some(chunk);
                 offset = end;
                 // Do not short-circuit: later I/O errors still take precedence.
-            })?
+            }).map_err(|error| policy.handle_error(error))?
         else {
             return Ok(false);
         };
         check_file_system_cancelled(cancel)?;
         let (file, metadata) = open()?;
         let final_state = NativeFileState {
-            identity: native_file_identity(&file)?,
+            identity: native_file_identity(&file).map_err(|error| policy.handle_error(error))?,
             metadata,
         };
         Ok(matches
@@ -350,8 +374,9 @@ pub(super) fn read_bounded_file_sync(
     })();
     match verification {
         Ok(true) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Ok(false) => Ok(None),
-        Err(err) if is_changed_file_race_error(err.kind()) => Ok(None),
+        Err(err) if matches!(policy, ReopenPolicy::Snapshot) && is_changed_file_race_error(err.kind()) => Ok(None),
         Err(err) => Err(err),
     }
 }

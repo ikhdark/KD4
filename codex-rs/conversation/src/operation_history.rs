@@ -55,6 +55,8 @@ pub struct OperationAttempt {
     handler_not_started: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     observation_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    native_spawn: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     process_collection: Option<ProcessCollection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,6 +94,10 @@ impl ArchivedOperationAttempt {
 }
 
 impl OperationAttempt {
+    pub(crate) fn model_call_id(&self) -> &str {
+        self.source["parent_call_id"].as_str().unwrap_or(&self.call_id)
+    }
+
     pub(crate) fn archived_original(&self) -> Option<&ArchivedOperationAttempt> {
         self.archived_original.as_ref()
     }
@@ -158,6 +164,7 @@ impl OperationAttempt {
             archived_original: None,
             handler_not_started: false,
             observation_only: false,
+            native_spawn: false,
             process_collection: None,
             owner_resolution: None,
             persistence_unavailable: false,
@@ -187,6 +194,12 @@ impl OperationAttempt {
 
     pub fn mark_observation_only(&mut self) {
         self.observation_only = true;
+    }
+
+    // The registry knows the owner; a tool's public namespace and leaf alone
+    // cannot distinguish native collaboration from an external registration.
+    pub fn mark_native_spawn(&mut self) {
+        self.native_spawn = true;
     }
 
     // Set only by the native dispatch adapter, not from a model assertion.
@@ -240,8 +253,7 @@ impl OperationAttempt {
     fn requires_owner_recovery(&self) -> bool {
         !self.handler_not_started && self.owner_resolution.is_none()
             && self.unsuccessful() && self.original_failure.as_ref().is_some_and(|failure| {
-            let admission_refused = self.strategy.namespace.as_deref() == Some("agents")
-                && self.strategy.name == "spawn_agent"
+            let admission_refused = self.native_spawn
                 && failure.dispatch_state
                     == Some(codex_protocol::tool_failure::ToolDispatchState::NotAdmitted)
                 && failure.execution_state == codex_protocol::tool_failure::ToolExecutionState::Completed

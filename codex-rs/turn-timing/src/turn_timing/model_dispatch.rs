@@ -62,6 +62,7 @@ impl TurnTimingState {
                 detail_evicted = Some(detail_archive::ArchivedPhysicalAttempt {
                     sampling_request_id: sampling_request_id.to_owned(),
                     was_dispatched: request.dispatched_attempt_ids.remove(&evicted),
+                    proven_unsent: request.proven_unsent_attempt_ids.remove(&evicted),
                     response_created: request.retry_source_response_created_ids.remove(&evicted),
                     request_sha256: request.request_sha256_by_attempt.remove(&evicted),
                     section_sha256: request.request_section_sha256_by_attempt.remove(&evicted),
@@ -378,12 +379,5 @@ impl TurnTimingState {
                 "generation_id":resumed_generation_id, "internal_retry":internal_retry,
                 "owner_at_ns":sample.time.monotonic_ns}));
         }
-    }
-
-    pub fn mark_model_request_attempt_ended(&self) {
-        let mut state = self.state();
-        state.advance(self.clock.sample().time.monotonic_ns);
-        state.active_provider_attempt = None;
-        state.activity.provider_request_dispatched = false;
     }
 }

@@ -430,7 +430,6 @@ fn finish_pipe_process_setup(
         exit_status,
         exit_code,
         None,
-        /*resizer*/ None,
     )
     .with_output_capture(capture)
     .with_stdin_close_request(stdin_close_tx)
@@ -442,17 +441,6 @@ fn finish_pipe_process_setup(
         stderr_rx,
         exit_rx,
     })
-}
-
-/// Spawn a process using regular pipes (no PTY), returning handles for stdin, split output, and exit.
-pub async fn spawn_process(
-    program: &str,
-    args: &[String],
-    cwd: &Path,
-    env: &HashMap<String, String>,
-    arg0: &Option<String>,
-) -> Result<SpawnedProcess> {
-    spawn_process_with_inherited_fds(program, args, cwd, env, arg0, &[]).await
 }
 
 /// Spawn with writable pipe input.
@@ -476,19 +464,7 @@ pub async fn spawn_process_with_inherited_fds(
     .await
 }
 
-/// Spawn a process using regular pipes, but close stdin immediately.
-pub async fn spawn_process_no_stdin(
-    program: &str,
-    args: &[String],
-    cwd: &Path,
-    env: &HashMap<String, String>,
-    arg0: &Option<String>,
-) -> Result<SpawnedProcess> {
-    spawn_process_no_stdin_with_inherited_fds(program, args, cwd, env, arg0, &[]).await
-}
-
-/// Spawn a process using regular pipes, close stdin immediately, and preserve
-/// selected inherited file descriptors across exec on Unix.
+/// Spawn a pipe process with closed stdin.
 pub async fn spawn_process_no_stdin_with_inherited_fds(
     program: &str,
     args: &[String],

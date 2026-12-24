@@ -120,6 +120,15 @@ pub const NAMED_STATE_CAPABILITY: &str = "named-state-v1";
 pub const RECEIPT_RECOVERY_CAPABILITY: &str = "terminal-receipt-recovery-v1";
 pub const CAUSAL_INPUTS_CAPABILITY: &str = "causal-tool-inputs-v1";
 pub const NESTED_PARENT_JOIN_CAPABILITY: &str = "nested-parent-join-v1";
+pub const NESTED_PARENT_GAP_CAPABILITY: &str = "nested-parent-gap-v1";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NestedParentGap {
+    NoPendingSuspension,
+    Cancelled,
+    TimingUnavailable,
+}
 pub const TIMEOUT_PAUSE_CAPABILITY: &str = "human-wait-timeout-pause-v1";
 
 impl CapabilitySet {
@@ -133,6 +142,7 @@ impl CapabilitySet {
             feature(RECEIPT_RECOVERY_CAPABILITY)?,
             feature(CAUSAL_INPUTS_CAPABILITY)?,
             feature(NESTED_PARENT_JOIN_CAPABILITY)?,
+            feature(NESTED_PARENT_GAP_CAPABILITY)?,
             feature(HostRequest::INTERRUPT_CAUSE_CAPABILITY)?,
             feature(crate::OUTPUT_ATTRIBUTION_CAPABILITY)?,
             feature(TIMEOUT_PAUSE_CAPABILITY)?,

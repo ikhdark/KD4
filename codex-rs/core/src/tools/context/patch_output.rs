@@ -311,6 +311,7 @@ impl ApplyPatchToolOutput {
         let mut failure = self.tool_failure.clone().unwrap_or_else(||
             ToolFailure::new(ToolFailureCode::Failed, "Patch failed; inspect the retained diagnostic and change receipt."));
         failure.retry_safe = false;
+        let cleanup = self.manifest.iter().any(|entry| !entry.cleanup_required.is_empty());
         failure.effects = if !self.changes_exact {
             // The cause remains in the existing details, but uncertainty wins
             // over an otherwise correctable input classification.
@@ -319,11 +320,14 @@ impl ApplyPatchToolOutput {
             failure.details.get_or_insert_with(|| serde_json::json!({}))["cause_code"] = serde_json::json!(cause_code);
             failure.safe_next_actions.insert(0, "Inspect the committed receipt and current files; additional changes may be unreported. Do not replay the patch.".into());
             ToolEffectsState::Unknown
+        } else if cleanup {
+            failure.safe_next_actions.insert(0, "Inspect manifest[].cleanup_required and reconcile retained files before writing again. Do not replay the patch.".into());
+            ToolEffectsState::Reported
         } else if self.changes.is_empty() { ToolEffectsState::None } else {
             failure.safe_next_actions.insert(0, "Preserve the reported committed changes; reconcile and submit only the unfinished suffix.".into());
             ToolEffectsState::Reported
         };
-        if !self.changes.is_empty() {
+        if !self.changes.is_empty() || cleanup {
             failure.execution_state = codex_protocol::tool_failure::ToolExecutionState::Completed;
         } else if !self.changes_exact {
             failure.execution_state = codex_protocol::tool_failure::ToolExecutionState::Unknown;

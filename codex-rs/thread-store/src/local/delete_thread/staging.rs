@@ -196,34 +196,24 @@ async fn stage_thread_deletes_prepared<'a>(
         require_sqlite_absent(store).await?;
         DeleteStageKind::SqliteLess
     };
-    let mut found_thread_ids = Vec::new();
     let mut candidates = Vec::new();
     let mut auxiliary_threads = Vec::new();
-    let indexed_batch = match store.state_db.as_ref() {
+    let validated_batch = match store.state_db.as_ref() {
         Some(db) if requested_ids.len() > 1 => {
             // Keep the ordinary subtree path to a single SQLite read. If a
             // row is invalid or the batch fails, surface the individual error
             // at its original position relative to strict path validation.
-            db.get_threads_for_staged_deletion(&requested_ids).await.ok()
+            db.validate_threads_for_staged_deletion(&requested_ids).await.is_ok()
         }
-        _ => None,
+        _ => false,
     };
     for thread_id in &requested_ids {
         let paths = inventory.take_paths(*thread_id).await.map_err(delete_recovery_error)?;
         if archive_cutoff.is_some() && (paths.is_empty() || paths.iter().any(|p| p.parent() != Some(store.config.codex_home.join(ARCHIVED_SESSIONS_SUBDIR).as_path()))) {
             return Err(ThreadStoreError::Conflict {message: "archive has no unique archived location".into()});
         }
-        let indexed = match (&indexed_batch, store.state_db.as_ref()) {
-            (Some(ids), _) => ids.contains(thread_id),
-            (None, Some(db)) => db
-                .get_thread(*thread_id)
-                .await
-                .map_err(delete_recovery_error)?
-                .is_some(),
-            (None, None) => false,
-        };
-        if !paths.is_empty() || indexed || store.live_recorder(*thread_id).await.is_ok() {
-            found_thread_ids.push(*thread_id);
+        if !validated_batch && let Some(db) = store.state_db.as_ref() {
+            db.get_thread(*thread_id).await.map_err(delete_recovery_error)?;
         }
         // Every ID whose auxiliary storage will be retired needs a retry record.
         auxiliary_threads.push(*thread_id);
@@ -383,7 +373,6 @@ async fn stage_thread_deletes_prepared<'a>(
     Ok(StagedThreadDelete {
         store,
         thread_ids: requested_ids,
-        found_thread_ids,
         files,
     })
 }

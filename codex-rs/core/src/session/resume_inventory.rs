@@ -27,6 +27,21 @@ use process_records::reconcile;
 
 pub(crate) use codex_conversation::RESUME_STATE_LOCATOR as LOCATOR;
 
+pub(crate) fn inspection(filter: Value) -> Value {
+    json!({"tool": "read_file", "arguments": {"path": LOCATOR, "resume_filter": filter}})
+}
+
+// Filters are conjunctive. A poll can belong to the failed cell while its
+// process belongs to a different launch cell. Keep the lookups independent.
+pub(crate) fn include_session_inspections(recovery: &mut Value, ids: impl Iterator<Item = u32>) {
+    let sessions = ids.collect::<BTreeSet<_>>();
+    if !sessions.is_empty() {
+        recovery["inspect_sessions"] = Value::Array(sessions.into_iter()
+            .map(|id| inspection(json!({"session_id": id})))
+            .collect());
+    }
+}
+
 /// Only a convergence identity, never byte coverage or proof of freshness.
 /// A new inventory snapshot hashes the clock and unrelated operations too.
 /// Compare the delivered view for repeated status reads; retain every owner,
@@ -331,7 +346,8 @@ impl WorkGraph {
             let validations = plan.validation_receipts.iter().take(64).map(|receipt| {
                 let id = &receipt.obligation_id;
                 json!({
-                    "obligation_id": id, "artifact_id": receipt.artifact_id,
+                    "obligation_id": id, "artifact_id": receipt.artifact_id(),
+                    "worker_proof": receipt.worker_target(),
                     "stale": plan.stale_validation_ids.contains(id),
                     "reason": plan.stale_validation_reasons.get(id),
                 })

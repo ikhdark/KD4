@@ -23,6 +23,5 @@ pub use protocol::v1::GitSha;
 pub use protocol::v1::InitializeCapabilities;
 pub use protocol::v1::InitializeParams;
 pub use protocol::v1::InitializeResponse;
-pub use protocol::v1::Tools;
 pub use protocol::v2::*;
 pub use rpc::*;

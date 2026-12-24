@@ -71,6 +71,10 @@ pub trait WebsocketTelemetry: Send + Sync {
         None
     }
 
+    /// Only when the pump or admission owner proves that no request was sent.
+    /// The send wait, cancellation or a missing acknowledgement alone is not proof.
+    fn on_ws_request_not_sent(&self) {}
+
     fn on_ws_request(&self, duration: Duration, error: Option<&ApiError>, connection_reused: bool);
 
     fn on_ws_event(

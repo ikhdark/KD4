@@ -65,6 +65,7 @@ function capability(name) {
   installOutputRecovery(common);
   const {exactLineSpan, restoreLineWindows} = installSourceLines(common);
   installOutputSelection(common, restoreLineWindows);
+  installRecoveryDirectory(common);
   installEditEvidence(common, restoreLineWindows);
   installStructuredReads(common);
   installFileReads(common, restoreLineWindows);
@@ -76,7 +77,7 @@ function capability(name) {
   let checked = false;
   const stepStatuses = Object.freeze(Object.values(StepStatus));
   Object.defineProperty(globalThis, "set_plan_status", {
-    value: async function set_plan_status(prior, updates, resolve = [], { compact = true } = {}) {
+    value: async function set_plan_status(prior, updates, resolve = [], { compact = true, self_review } = {}) {
       if (typeof prior?.revision !== "string" || !/^[a-f0-9]{64}$/.test(prior.revision) ||
           !Array.isArray(updates) || !Array.isArray(resolve) || (!updates.length && !resolve.length))
         throw new TypeError("expected a prior plan receipt and status pairs or explicit resolution IDs");
@@ -86,10 +87,15 @@ function capability(name) {
           throw new TypeError("expected [index,status] pairs");
         return {index: pair[0], status: pair[1]};
       });
-      const closing = checked && arguments.length < 3 && set.every(row => row.status === StepStatus.Completed);
+      const armed = checked;
       checked = false;
+      // Only a clean review may use undefined to reach the options argument without opting out.
+      const closing = armed && (arguments.length < 3 ||
+        (arguments[2] === undefined && self_review?.verdict === statuses.ReviewVerdict.Clean)) &&
+        set.every(row => row.status === StepStatus.Completed);
       return capability("update_plan")({expected_revision: prior.revision,
         ...(set.length && {set}),
+        ...(self_review !== undefined && {self_review}),
         ...(resolve.length && {resolve}),
         ...(compact === true && {receipt: closing ? "checked_status_v1" : "status_v1"})});
     },

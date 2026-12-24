@@ -2,6 +2,8 @@ mod bindings;
 mod metrics;
 mod terminal;
 
+pub(crate) use terminal::TerminalRecovery;
+
 use chrono::DateTime;
 use chrono::Utc;
 use codex_agent_task_store::AdmittedAssignment;
@@ -304,7 +306,7 @@ pub(crate) struct AgentTaskCoordinator {
     bindings: Arc<RwLock<BindingIndex>>,
     metrics: Arc<Mutex<TaskMetricIndex>>,
     suite_budgets: Arc<Mutex<SuiteBudgets>>,
-    unavailable_descendants: Arc<RwLock<HashMap<String, String>>>,
+    unavailable_descendants: Arc<RwLock<HashMap<ThreadId, String>>>,
     /// One owner for retry dispatch and durable reconciliation, not delivery.
     terminal_recovery: Arc<tokio::sync::Mutex<()>>,
     /// Settled sequences still visible in the durable pending set.
@@ -382,9 +384,9 @@ impl AgentTaskCoordinator {
     pub(crate) fn record_unavailable_descendant(&self, thread: ThreadId, unavailable: bool) {
         let mut records = self.unavailable_descendants.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         if unavailable {
-            records.insert(thread.to_string(), "missing_or_archived_thread: retained graph obligation is unresolved; restore storage or explicitly resolve the obligation".into());
+            records.insert(thread, "missing_or_archived_thread: retained graph obligation is unresolved; restore storage or explicitly resolve the obligation".into());
         } else {
-            records.remove(&thread.to_string());
+            records.remove(&thread);
         }
     }
 
@@ -392,12 +394,12 @@ impl AgentTaskCoordinator {
         self.unavailable_descendants
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(thread.to_string(), "conflicting_binding: retained graph obligation is unresolved; reconcile the binding before restoring this descendant".into());
+            .insert(thread, "conflicting_binding: retained graph obligation is unresolved; reconcile the binding before restoring this descendant".into());
     }
 
-    pub(crate) fn unavailable_descendants(&self) -> Vec<(String, String)> {
+    pub(crate) fn unavailable_descendants(&self) -> Vec<(ThreadId, String)> {
         let mut records = self.unavailable_descendants.read().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter().map(|(id, reason)| (id.clone(), reason.clone())).collect::<Vec<_>>();
+            .iter().map(|(id, reason)| (*id, reason.clone())).collect::<Vec<_>>();
         records.sort();
         records
     }
@@ -473,6 +475,7 @@ impl AgentTaskCoordinator {
             .store
             .get()
             .ok_or_else(|| StoreError::InvalidAssignment("task store unavailable".into()))?;
+        self.release_stale_launch_bindings(initialized, Some(&agent_path)).await?;
         let launch_lease = TaskLaunchLease::acquire(initialized.state_runtime.codex_home()).await?;
         let admitted = initialized
             .store

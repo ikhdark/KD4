@@ -1,6 +1,5 @@
 use super::idle::PendingThreadUnloads;
 use super::idle::ThreadConnectionAdmission;
-use super::populate_thread_turns_from_history_with_token_usage;
 use super::resume_listener_changed_error;
 use super::set_thread_status_and_interrupt_stale_turns;
 use super::thread_closing_error;
@@ -8,7 +7,6 @@ use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use crate::request_processors::AgentStatus;
 use crate::request_processors::Arc;
 use crate::request_processors::CodexThread;
-use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::Mutex;
 use crate::request_processors::OutgoingMessageSender;
 use crate::request_processors::SortDirection;
@@ -21,6 +19,8 @@ use crate::request_processors::ThreadWatchManager;
 use crate::request_processors::TurnItemsView;
 use crate::request_processors::internal_error;
 use crate::request_processors::send_thread_token_usage_update_to_connection;
+use crate::request_processors::thread_processor::build_thread_resume_initial_turns_page;
+use crate::request_processors::thread_processor::finish_indexed_turns_page;
 use crate::request_processors::thread_response_active_permission_profile;
 use crate::request_processors::token_usage_replay::TokenUsageReplaySnapshot;
 
@@ -167,26 +167,18 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
     let request_id = pending.request_id;
     let connection_id = request_id.connection_id;
     let thread = pending.thread_summary;
-    let (mut thread, token_usage_snapshot, history_items, active_turn) = if pending.include_turns {
+    let listener_usage = listener_usage.map(|(turn_id, info)| TokenUsageReplaySnapshot { turn_id, info });
+    let (mut thread, token_usage_snapshot) = if let Some(turns) = resume_turns {
         // The live index already owns the response payloads. Reconstruct
         // only identities for historical token attribution, not a second
         // complete collection of command, message, and tool payloads.
         match tokio::task::spawn_blocking(move || {
             let mut thread = thread;
-            let usage = if let Some(turns) = resume_turns {
-                let usage = listener_usage
-                    .map(|(turn_id, info)| TokenUsageReplaySnapshot { turn_id, info })
-                    .or_else(|| crate::request_processors::token_usage_replay::snapshot_from_history(&history_items, &turns));
-                thread.turns = turns;
-                usage
-            } else {
-                populate_thread_turns_from_history_with_token_usage(
-                    &mut thread,
-                    &history_items,
-                    active_turn.as_ref(),
-                )
-            };
-            (thread, usage, history_items, active_turn)
+            let usage = listener_usage.or_else(|| {
+                crate::request_processors::token_usage_replay::snapshot_from_history(&history_items, &turns)
+            });
+            thread.turns = turns;
+            (thread, usage)
         })
         .await
         {
@@ -202,8 +194,7 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
             }
         }
     } else {
-        let usage = listener_usage.map(|(turn_id, info)| TokenUsageReplaySnapshot { turn_id, info });
-        (thread, usage, history_items, active_turn)
+        (thread, listener_usage)
     };
 
     let thread_status = thread_watch_manager
@@ -215,44 +206,18 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
         thread_status,
         live_turn_id.as_deref(),
     );
-    let initial_turns_page = if let Some(mut page) = indexed_initial_page {
-        crate::request_processors::thread_processor::normalize_thread_turns_status(&mut page.turns, live_turn_id.as_deref());
-        let cursors = (|| {
-            let backwards_cursor = page.turns.first()
-                .map(|turn| crate::request_processors::thread_processor::serialize_thread_turns_cursor(&turn.id, true))
-                .transpose()?;
-            let next_cursor = if page.more_turns_available {
-                page.turns.last()
-                    .map(|turn| crate::request_processors::thread_processor::serialize_thread_turns_cursor(&turn.id, false))
-                    .transpose()?
-            } else { None };
-            Ok::<_, JSONRPCErrorError>((next_cursor, backwards_cursor))
-        })();
-        let (next_cursor, backwards_cursor) = match cursors {
-            Ok(cursors) => cursors,
-            Err(error) => { outgoing.send_error(request_id, error).await; return; }
-        };
-        Some(codex_app_server_protocol_types::TurnsPage { data: page.turns, next_cursor, backwards_cursor })
-    } else if let Some(params) = pending.initial_turns_page.as_ref() {
-        let page = if pending.include_turns {
-            crate::request_processors::thread_processor::build_thread_resume_initial_turns_page(&thread.turns, params)
-        } else {
-            crate::request_processors::thread_processor::build_thread_resume_initial_turns_page_from_history(
-                &history_items,
-                live_turn_id.as_deref(),
-                active_turn,
-                params,
-            )
-        };
-        match page {
-            Ok(page) => Some(page),
-            Err(error) => {
-                outgoing.send_error(request_id, error).await;
-                return;
-            }
+    let initial_turns_page = match indexed_initial_page {
+        Some(page) => finish_indexed_turns_page(page, live_turn_id.as_deref()).map(Into::into).map(Some),
+        None => pending.initial_turns_page.as_ref()
+            .map(|params| build_thread_resume_initial_turns_page(&thread.turns, params))
+            .transpose(),
+    };
+    let initial_turns_page = match initial_turns_page {
+        Ok(page) => page,
+        Err(error) => {
+            outgoing.send_error(request_id, error).await;
+            return;
         }
-    } else {
-        None
     };
     // A settings submission can be applied and published while the RPC
     // reads history, before this connection joins the subscriber set.

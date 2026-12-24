@@ -1,6 +1,6 @@
 //! Helpers for applying unified diffs using the system `git` binary.
 //!
-//! The entry point is [`apply_git_patch`], which writes a diff to a temporary
+//! The entry point is [`apply_git_patch_async`], which writes a diff to a temporary
 //! file, shells out to `git apply` with the right flags, and then parses the
 //! command’s output into structured details. Callers can opt into dry-run
 //! mode via [`ApplyGitRequest::preflight`] and inspect the resulting paths to
@@ -22,13 +22,12 @@ use crate::historical::git_diagnostic;
 use crate::operations::DEFAULT_GIT_OUTPUT_LIMIT;
 use crate::operations::GitCommandControl;
 use patch_paths::collect_patch_paths;
-pub use patch_paths::extract_paths_from_patch;
 pub(crate) use patch_paths::parse_diff_git_paths;
 use patch_paths::patch_has_gitlink_mode;
 pub use patch_paths::unescape_c_bytes;
 use temporary_index::prepare_temporary_index;
 
-/// Parameters for invoking [`apply_git_patch`].
+/// Parameters for invoking [`apply_git_patch_async`].
 #[derive(Debug, Clone)]
 pub struct ApplyGitRequest {
     pub cwd: PathBuf,
@@ -37,7 +36,7 @@ pub struct ApplyGitRequest {
     pub preflight: bool,
 }
 
-/// Result of running [`apply_git_patch`], including paths from the patch and Git diagnostics.
+/// Result of running [`apply_git_patch_async`], including paths from the patch and Git diagnostics.
 #[derive(Debug, Clone)]
 pub struct ApplyGitResult {
     pub exit_code: i32,
@@ -54,10 +53,7 @@ pub struct ApplyGitResult {
 /// Patch application uses a private index so successful changes remain unstaged and the caller's
 /// existing staged/unstaged separation is preserved. When [`ApplyGitRequest::preflight`] is
 /// `true`, the same three-way/index state is checked without modifying the working tree.
-pub fn apply_git_patch(req: &ApplyGitRequest) -> io::Result<ApplyGitResult> {
-    apply_git_patch_inner(req, &GitCommandControl::new())
-}
-
+///
 /// Cancel contained Git work if the async caller is dropped. Cancellation is
 /// not rollback: a final apply can already have changed some working files.
 pub async fn apply_git_patch_async(req: ApplyGitRequest) -> io::Result<ApplyGitResult> {
@@ -313,7 +309,7 @@ fn os_string_from_git_path_bytes(bytes: Vec<u8>) -> OsString {
 // ============ Parser ported from VS Code (TS) ============
 
 /// Parse `git apply` output into applied/skipped/conflicted path groupings.
-pub fn parse_git_apply_output(
+fn parse_git_apply_output(
     stdout: &str,
     stderr: &str,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {

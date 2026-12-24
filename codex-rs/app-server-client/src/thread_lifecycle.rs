@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use codex_app_server_protocol_types::ThreadForkParams;
 use codex_app_server_protocol_types::ThreadResumeParams;
 use codex_app_server_protocol_types::ThreadSource;
 use codex_app_server_protocol_types::ThreadStartParams;
@@ -60,30 +59,7 @@ pub fn thread_resume_params_from_config(
     }
 }
 
-/// Builds the common thread/fork request from the resolved runtime configuration.
-pub fn thread_fork_params_from_config(
-    config: &Config,
-    thread_id: String,
-    overrides: ThreadLifecycleOverrides,
-) -> ThreadForkParams {
-    ThreadForkParams {
-        thread_id,
-        model: config.model.clone(),
-        service_tier: service_tier_override_from_config(config),
-        cwd: overrides.cwd,
-        runtime_workspace_roots: Some(config.workspace_roots.clone()),
-        approval_policy: Some(config.permissions.approval_policy.value().into()),
-        permissions: overrides.permissions,
-        config: thread_config_overrides_from_config(config),
-        base_instructions: config.base_instructions.clone(),
-        developer_instructions: overrides.developer_instructions,
-        thread_source: Some(ThreadSource::User),
-        exclude_turns: overrides.exclude_turns,
-        ..ThreadForkParams::default()
-    }
-}
-
-pub fn thread_config_overrides_from_config(config: &Config) -> Option<HashMap<String, Value>> {
+fn thread_config_overrides_from_config(config: &Config) -> Option<HashMap<String, Value>> {
     let mut overrides = HashMap::new();
     let mut insert = |key: &str, value: Option<String>| {
         if let Some(value) = value {

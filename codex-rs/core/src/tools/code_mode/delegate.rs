@@ -373,6 +373,20 @@ impl CodeModeSessionDelegate for CodeModeDispatchBroker {
         }
     }
 
+    fn nested_parent_unavailable(&self, cell_id: &CellId, call: &str, reason: codex_code_mode::host::NestedParentGap) {
+        use codex_code_mode::host::NestedParentGap as Gap;
+        use codex_turn_timing::NestedParentGap;
+        let timing = self.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cell_id).and_then(|cell| cell.parent_timing.as_ref()).and_then(Weak::upgrade);
+        if let Some(timing) = timing {
+            timing.record_nested_parent_unavailable(cell_id.as_str(), call, match reason {
+                Gap::Cancelled => NestedParentGap::Cancelled,
+                Gap::NoPendingSuspension => NestedParentGap::NoPendingSuspension,
+                Gap::TimingUnavailable => NestedParentGap::TimingUnavailable,
+            });
+        }
+    }
+
     fn cell_closed(&self, cell_id: &CellId) {
         self.close_cell(cell_id);
         self.closed_cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(cell_id.clone());

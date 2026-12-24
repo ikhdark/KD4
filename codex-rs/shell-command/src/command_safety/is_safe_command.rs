@@ -2,7 +2,7 @@ use crate::bash::parse_shell_lc_plain_commands;
 use std::collections::HashMap;
 use std::path::Path;
 use crate::command_safety::is_dangerous_command::executable_name_lookup_key;
-use crate::command_safety::is_dangerous_command::find_git_subcommand_in_args;
+use crate::git::GlobalOption;
 
 use crate::command_safety::windows_safe_commands::is_safe_command_windows;
 
@@ -377,14 +377,10 @@ pub(crate) fn is_safe_git_command(command: &[String]) -> bool {
 }
 
 fn safe_git_args(args: &[String]) -> bool {
+    let mut global = GitSafetyOptions::default();
     let Some((subcommand_idx, subcommand)) =
-        find_git_subcommand_in_args(args, &["diff", "branch", "status"])
+        crate::git::subcommand(args, |_, option| global.accept(option))
     else {
-        return false;
-    };
-
-    let global_args = &args[..subcommand_idx];
-    let Some(global) = GitSafetyOptions::parse(global_args) else {
         return false;
     };
     if !global.no_pager {
@@ -401,16 +397,9 @@ fn safe_git_args(args: &[String]) -> bool {
                 && global.auto_refresh_disabled
                 && git_diff_disables_helpers(subcommand_args)
         }
-        "branch" => {
-            git_branch_is_read_only(subcommand_args)
-        }
-        "status" => {
-            global.no_optional_locks && global.fsmonitor_disabled
-        }
-        other => {
-            debug_assert!(false, "unexpected git subcommand from matcher: {other}");
-            false
-        }
+        "branch" => git_branch_is_read_only(subcommand_args),
+        "status" => global.no_optional_locks && global.fsmonitor_disabled,
+        _ => false,
     }
 }
 
@@ -456,28 +445,15 @@ struct GitSafetyOptions {
 }
 
 impl GitSafetyOptions {
-    fn parse(args: &[String]) -> Option<Self> {
-        let mut parsed = Self::default();
-        let mut args = args.iter().map(String::as_str);
-        while let Some(arg) = args.next() {
-            match arg {
-                "--no-optional-locks" => parsed.no_optional_locks = true,
-                "--no-pager" | "-P" => parsed.no_pager = true,
-                "-c" => parsed.set_config(args.next()?)?,
-                inline if inline.starts_with("-c") => parsed.set_config(&inline[2..])?,
-                _ => return None,
-            }
+    fn accept(&mut self, option: GlobalOption<'_>) -> bool {
+        match option {
+            GlobalOption::NoOptionalLocks => self.no_optional_locks = true,
+            GlobalOption::NoPager => self.no_pager = true,
+            GlobalOption::Config("core.fsmonitor=false") => self.fsmonitor_disabled = true,
+            GlobalOption::Config("diff.autoRefreshIndex=false") => self.auto_refresh_disabled = true,
+            _ => return false,
         }
-        Some(parsed)
-    }
-
-    fn set_config(&mut self, config: &str) -> Option<()> {
-        match config {
-            "core.fsmonitor=false" => self.fsmonitor_disabled = true,
-            "diff.autoRefreshIndex=false" => self.auto_refresh_disabled = true,
-            _ => return None,
-        }
-        Some(())
+        true
     }
 }
 

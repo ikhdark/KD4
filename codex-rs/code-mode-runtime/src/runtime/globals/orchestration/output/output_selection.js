@@ -31,14 +31,8 @@ function installOutputSelection({
   function commandByteScopes(selectors, minimum = 2) {
     if (!arrayEvery(selectors, s => s?.kind === "bytes" &&
         Number.isSafeInteger(s.start) && Number.isSafeInteger(s.end) &&
-        s.start >= 0 && s.start < s.end)) return null;
-    const scopes = [];
-    for (const { start, end } of arrayMap(selectors, ({ start, end }) => ({ start, end }))
-        .sort((a, b) => a.start - b.start || a.end - b.end)) {
-      const last = scopes.at(-1);
-      if (last && start <= last.end) last.end = Math.max(last.end, end);
-      else arrayPush(scopes, { kind: "bytes", start, end });
-    }
+        s.start >= 0 && s.start <= s.end)) return null;
+    const scopes = byteScopeUnion(selectors);
     return scopes.length >= minimum ? scopes : null;
   }
   const byteWindowsLimit = "command-log byte windows exceed the recovery limits";
@@ -57,8 +51,11 @@ function installOutputSelection({
       retained += bytes(nativeStringify(packet));
       if (retained > maxBytes) reject(byteWindowsLimit);
       const pending = [];
+      // Empty siblings have canonical coordinates even after budget exhaustion
+      // and may sort ahead of an earlier omitted owner without coordinates.
+      const ordered = [...packet.results].sort((a, b) => a.selector?.start - b.selector?.start);
       for (let index = 0; index < expected.length; ++index) {
-        const window = expected[index], row = packet.results[index];
+        const window = expected[index], row = ordered[index];
         if (!matches(row?.selector, window)) reject("command-log byte windows changed scope");
         const { start, end } = window;
         if (partial && row.status === SelectorStatus.AggregateOmitted && row.complete === false &&
@@ -70,7 +67,7 @@ function installOutputSelection({
         const range = row.canonical_range;
         const next = range?.end;
         if (row.status !== SelectorStatus.Ok || range?.start !== start || !Number.isSafeInteger(next) ||
-            next <= start || next > end || row.exact_bytes !== next - start ||
+            next < start || (start < end && next === start) || next > end || row.exact_bytes !== next - start ||
             (typeof row.text === "string") === (typeof row.data_base64 === "string") ||
             row.complete !== (next === end) ||
             (next === end ? row.continuation != null :
@@ -94,14 +91,14 @@ function installOutputSelection({
     // exact gaps, not a prefix receipt or permission to advance the search.
     let pending;
     if (searchContext) {
-      if (scopes.some(scope => scope.end > canonical_bytes))
+      if (scopes.some(scope => scope.start === scope.end || scope.end > canonical_bytes))
         reject("search context is outside the retained log");
       retained = bytes(nativeStringify(initial));
       pending = scopes;
     } else {
       // The native owner clamps byte ends to its retained EOF.
       const bounded = scopes.map(scope => ({ ...scope, end: Math.min(scope.end, canonical_bytes) }));
-      if (bounded.some(({ start, end }) => start >= end)) reject("command-log byte window is outside the retained log");
+      if (bounded.some(({ start, end }) => start > end)) reject("command-log byte window is outside the retained log");
       pending = consume(initial, bounded, true);
     }
     if (!pending.length) reject("command-log byte windows have no exact remainder");

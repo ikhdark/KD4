@@ -1,40 +1,19 @@
-use super::ABANDONED_TAGS;
-use super::PendingObservation;
 use super::SessionTelemetry;
 use super::bool_tag;
 use crate::events::emission::log_and_trace_event;
 use crate::events::emission::log_event;
 use crate::events::emission::trace_event;
 use crate::events::websocket_telemetry::EventKind;
-use crate::metrics::API_CALL_COUNT_METRIC;
-use crate::metrics::API_CALL_DURATION_METRIC;
 use crate::metrics::WEBSOCKET_EVENT_COUNT_METRIC;
 use crate::metrics::WEBSOCKET_EVENT_DURATION_METRIC;
 use crate::metrics::WEBSOCKET_REQUEST_COUNT_METRIC;
 use crate::metrics::WEBSOCKET_REQUEST_DURATION_METRIC;
 use codex_api::ApiError;
 use codex_api::ResponseEvent;
-use codex_http_client::HttpError;
-use codex_http_client::HttpResponse;
 use codex_protocol::models::ResponseItem;
 use std::borrow::Cow;
-use std::future::Future;
 use std::time::Duration;
 use tracing::Span;
-
-enum ApiRequestErrorDetail<'a> {
-    Message(&'a str),
-    Http(&'a HttpError),
-}
-
-impl<'a> ApiRequestErrorDetail<'a> {
-    fn message(&self) -> Cow<'a, str> {
-        match self {
-            Self::Message(message) => Cow::Borrowed(message),
-            Self::Http(error) => Cow::Owned(error.to_string()),
-        }
-    }
-}
 
 impl SessionTelemetry {
     pub fn record_responses(&self, handle_responses_span: &Span, event: &ResponseEvent) {
@@ -73,146 +52,6 @@ impl SessionTelemetry {
             }
             _ => {}
         }
-    }
-
-    pub async fn log_request<F, Fut>(&self, attempt: u64, f: F) -> Result<HttpResponse, HttpError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<HttpResponse, HttpError>>,
-    {
-        let observation = PendingObservation::new(|duration| {
-            self.record_count_and_duration(
-                API_CALL_COUNT_METRIC,
-                API_CALL_DURATION_METRIC,
-                1,
-                duration,
-                &ABANDONED_TAGS,
-            );
-        });
-        let response = f().await;
-        let duration = observation.finish();
-
-        let (status, error) = match &response {
-            Ok(response) => (Some(response.status().as_u16()), None),
-            Err(error) => (
-                error.status().map(|s| s.as_u16()),
-                Some(ApiRequestErrorDetail::Http(error)),
-            ),
-        };
-        self.record_api_request_with_error(
-            attempt,
-            status,
-            error,
-            duration,
-            /*auth_header_attached*/ false,
-            /*auth_header_name*/ None,
-            /*retry_after_unauthorized*/ false,
-            /*recovery_mode*/ None,
-            /*recovery_phase*/ None,
-            "unknown",
-            /*request_id*/ None,
-            /*cf_ray*/ None,
-            /*auth_error*/ None,
-            /*auth_error_code*/ None,
-        );
-
-        response
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_api_request(
-        &self,
-        attempt: u64,
-        status: Option<u16>,
-        error: Option<&str>,
-        duration: Duration,
-        auth_header_attached: bool,
-        auth_header_name: Option<&str>,
-        retry_after_unauthorized: bool,
-        recovery_mode: Option<&str>,
-        recovery_phase: Option<&str>,
-        endpoint: &str,
-        request_id: Option<&str>,
-        cf_ray: Option<&str>,
-        auth_error: Option<&str>,
-        auth_error_code: Option<&str>,
-    ) {
-        self.record_api_request_with_error(
-            attempt,
-            status,
-            error.map(ApiRequestErrorDetail::Message),
-            duration,
-            auth_header_attached,
-            auth_header_name,
-            retry_after_unauthorized,
-            recovery_mode,
-            recovery_phase,
-            endpoint,
-            request_id,
-            cf_ray,
-            auth_error,
-            auth_error_code,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_api_request_with_error(
-        &self,
-        attempt: u64,
-        status: Option<u16>,
-        error: Option<ApiRequestErrorDetail<'_>>,
-        duration: Duration,
-        auth_header_attached: bool,
-        auth_header_name: Option<&str>,
-        retry_after_unauthorized: bool,
-        recovery_mode: Option<&str>,
-        recovery_phase: Option<&str>,
-        endpoint: &str,
-        request_id: Option<&str>,
-        cf_ray: Option<&str>,
-        auth_error: Option<&str>,
-        auth_error_code: Option<&str>,
-    ) {
-        if self.metrics.is_some() {
-            let success = status.is_some_and(|code| (200..=299).contains(&code)) && error.is_none();
-        let success_str = bool_tag(success);
-            let status_str = status.map_or(Cow::Borrowed("none"), |code| Cow::Owned(code.to_string()));
-            self.record_count_and_duration(
-                API_CALL_COUNT_METRIC,
-                API_CALL_DURATION_METRIC,
-                /*inc*/ 1,
-                duration,
-                &[("status", status_str.as_ref()), ("success", success_str)],
-            );
-        }
-        log_and_trace_event!(
-            self,
-            common: {
-                event.name = "codex.api_request",
-                duration_ms = %duration.as_millis(),
-                http.response.status_code = status,
-                attempt = attempt,
-                auth.header_attached = auth_header_attached,
-                auth.header_name = auth_header_name,
-                auth.retry_after_unauthorized = retry_after_unauthorized,
-                auth.recovery_mode = recovery_mode,
-                auth.recovery_phase = recovery_phase,
-                auth.env_refresh_token_url_override_present = self.metadata.auth_env.refresh_token_url_override_present,
-                auth.request_id = request_id,
-                auth.cf_ray = cf_ray,
-            },
-            log: {
-                // Only this enabled log callsite evaluates HTTP error Display.
-                error.message = error.as_ref().map(ApiRequestErrorDetail::message).as_deref(),
-                endpoint = endpoint,
-                auth.error = auth_error,
-                auth.error_code = auth_error_code,
-            },
-            trace: {
-                error.present = error.is_some(),
-                auth.error_present = auth_error.is_some() || auth_error_code.is_some(),
-            },
-        );
     }
 
     /// Content-free join exported under the same filters as phase records.

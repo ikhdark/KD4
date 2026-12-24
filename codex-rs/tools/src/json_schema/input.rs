@@ -30,13 +30,6 @@ pub(crate) fn parse_owned_tool_input_schema(
     prepare_tool_input_schema(input_schema)
 }
 
-/// Compatibility entry point; all parsing preserves authoritative guidance.
-pub fn parse_tool_input_schema_without_compaction(
-    input_schema: &JsonValue,
-) -> Result<JsonSchema, serde_json::Error> {
-    parse_tool_input_schema(input_schema)
-}
-
 fn prepare_tool_input_schema(mut input_schema: JsonValue) -> Result<JsonSchema, serde_json::Error> {
     let mut features = SchemaFeatures::default();
     validate_schema_nodes(&input_schema, "#", &mut features)?;

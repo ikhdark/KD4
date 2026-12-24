@@ -110,7 +110,7 @@ impl WebsocketSession {
 impl ModelClientSession {
     pub(super) fn foreground_dial_observers(
         &self,
-        attempt_identity: Option<&ResponseAttemptIdentity>,
+        attempt_identity: &ResponseAttemptIdentity,
     ) -> (
         Option<codex_http_client::TransportIntervalObserver>,
         Option<Arc<codex_http_client::TransportObserverHealth>>,
@@ -121,8 +121,8 @@ impl ModelClientSession {
             .turn_timing
             .as_ref()
             .map(Arc::downgrade)
-            .zip(attempt_identity.cloned())
-            .map(|(timing, identity)| {
+            .map(|timing| {
+                let identity = attempt_identity.clone();
                 Arc::new(move |observation: codex_http_client::TransportIntervalObservation| {
                     if let Some(timing) = timing.upgrade() {
                         if observation.is_warm_websocket_acquisition() {
@@ -149,15 +149,14 @@ impl ModelClientSession {
                     }
                 }) as codex_http_client::TransportIntervalObserver
             });
-        let dial_health = self.turn_timing.as_ref().zip(attempt_identity)
-            .map(|(timing, identity)| {
-                let health = Arc::new(codex_http_client::TransportObserverHealth::default());
-                timing.record_transport_observer_health(
-                    (&identity.sampling_request_id, &identity.physical_attempt_id),
-                    Arc::clone(&health),
-                );
-                health
-            });
+        let dial_health = self.turn_timing.as_ref().map(|timing| {
+            let health = Arc::new(codex_http_client::TransportObserverHealth::default());
+            timing.record_transport_observer_health(
+                (&attempt_identity.sampling_request_id, &attempt_identity.physical_attempt_id),
+                Arc::clone(&health),
+            );
+            health
+        });
         (dial_observer, dial_health)
     }
 
@@ -252,6 +251,14 @@ impl WebsocketTelemetry for ApiTelemetry {
 
     fn logical_transport_id(&self) -> Option<&str> {
         Some(&self.logical_request_id)
+    }
+
+    fn on_ws_request_not_sent(&self) {
+        if let Some((identity, _)) = &self.websocket_response
+            && let Some(timing) = self.websocket_response_timing.as_ref().and_then(std::sync::Weak::upgrade)
+        {
+            timing.exclude_proven_unsent_model_usage(identity);
+        }
     }
 
     fn on_ws_request(&self, duration: Duration, error: Option<&ApiError>, connection_reused: bool) {

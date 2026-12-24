@@ -13,6 +13,7 @@ use tracing::instrument;
 use crate::client::ModelClientSession;
 use crate::compact::remote::run_inline_remote_compact_task;
 use crate::context::world_state::WorldState;
+use crate::context_manager::ContextManager;
 use crate::session::context_window;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -30,6 +31,43 @@ mod proactive_retirement;
 // Multiply before dividing without saturating valid large model windows.
 fn retirement_target(limit: i64) -> i64 {
     (i128::from(limit) * 2 / 3) as i64
+}
+
+fn project_retirement_checkpoint(
+    history: &ContextManager,
+    turn: &TurnContext,
+    checkpoint: &ResponseItem,
+) -> ContextManager {
+    let mut projected = history.clone();
+    projected.record_items(
+        std::iter::once(checkpoint),
+        turn.model_info.truncation_policy.into(),
+    );
+    projected
+}
+
+struct RetirementRewriteCost {
+    shared_prefix_items: usize,
+    total_tokens: u64,
+    suffix_tokens: u64,
+}
+
+impl RetirementRewriteCost {
+    fn measure(history: &ContextManager, projected: &ContextManager, turn: &TurnContext) -> Self {
+        let (shared_prefix_items, total_tokens, suffix_tokens) =
+            history.retirement_sampling_rewrite(projected, &turn.model_info.input_modalities);
+        Self {
+            shared_prefix_items,
+            total_tokens,
+            suffix_tokens,
+        }
+    }
+
+    // Admission, total cost and reclaim thresholds belong to each trigger.
+    fn improves_prefix_and_suffix(&self, baseline: &Self) -> bool {
+        self.shared_prefix_items > baseline.shared_prefix_items
+            && self.suffix_tokens < baseline.suffix_tokens
+    }
 }
 
 /// Discounting a retirement marks context usage as estimated. The next active

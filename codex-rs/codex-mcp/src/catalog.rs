@@ -369,33 +369,6 @@ impl ResolvedMcpCatalog {
         self.servers == other.servers
     }
 
-    /// Replaces resolved configurations while preserving sources, precedence, and name vetoes.
-    ///
-    /// Names not present in the existing catalog are treated as config-owned.
-    pub fn with_materialized_servers(&self, servers: HashMap<String, McpServerConfig>) -> Self {
-        let mut builder = McpCatalogBuilder {
-            disabled_server_names: self.disabled_server_names.clone(),
-            ..McpCatalogBuilder::default()
-        };
-        let winning_actions = self
-            .actions
-            .iter()
-            .map(|action| (action.name(), action))
-            .collect::<HashMap<_, _>>();
-        for (name, config) in servers {
-            let (source, precedence) = match winning_actions.get(name.as_str()) {
-                Some(CatalogAction::Register(registration)) => {
-                    (registration.source.clone(), registration.precedence)
-                }
-                Some(CatalogAction::Remove { .. }) | None => {
-                    (McpServerSource::Config, RegistrationPrecedence::Config)
-                }
-            };
-            builder.register(McpServerRegistration::new(name, source, config, precedence));
-        }
-        builder.build()
-    }
-
     /// Returns package attribution for each winning plugin-owned server.
     pub fn plugin_attributions_by_server_name(&self) -> HashMap<String, McpPluginAttribution> {
         self.plugin_attributions()

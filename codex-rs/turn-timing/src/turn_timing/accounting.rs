@@ -31,7 +31,9 @@ impl ModelUsageReceipts {
     pub(super) fn retain_evicted_attempt(&mut self, request: &ModelRequestTiming, attempt: &str) {
         let Some(sampling) = &request.sampling_request_id else { return; };
         let identity = (sampling.clone(), attempt.to_owned());
-        if !self.seen.contains(&identity) && !self.unreported.contains(&identity) {
+        if !request.proven_unsent_attempt_ids.contains(attempt)
+            && !self.seen.contains(&identity) && !self.unreported.contains(&identity)
+        {
             self.evicted_unreported.insert(identity, request.unreported_details(attempt));
         }
     }
@@ -352,19 +354,49 @@ impl TurnTimingState {
             .saturating_sub(state.accounted_model_responses)
     }
 
-    /// An HTTP attempt can enter transport timing but fail to connect before
-    /// the first request is sent. Preserve timing and retry identity; only
-    /// remove it from provider usage settlement. The synchronous result
-    /// callback precedes another attempt and only undoes its own entry once.
+    /// Preserve transport timing and retry identity. Only a non-send receipt
+    /// from that physical attempt can remove its provider usage obligation.
     pub fn exclude_proven_unsent_model_usage(&self, identity: &codex_api::ResponseAttemptIdentity) {
         let mut state = self.state();
-        if state.latest_dispatched_usage_identity.as_ref().is_none_or(|(request, attempt)| {
-            *request != identity.sampling_request_id || *attempt != identity.physical_attempt_id
-        }) {
+        let key = (identity.sampling_request_id.clone(), identity.physical_attempt_id.clone());
+        let mut receipts = self.model_usage_receipts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.completed_snapshot.is_some() || receipts.seen.contains(&key)
+            || receipts.unreported.contains(&key)
+        {
+            return;
+        }
+        if let Some(request) = state.model_requests.iter_mut().rev()
+            .find(|request| request.has_attempt(&key.0, &key.1))
+        {
+            if !request.dispatched_attempt_ids.contains(&key.1)
+                || request.unreported_details(&key.1).1
+                || !request.proven_unsent_attempt_ids.insert(key.1.clone())
+            {
+                return;
+            }
+        } else if receipts.evicted_unreported.get(&key).is_some_and(|(_, created)| !created) {
+            receipts.evicted_unreported.remove(&key);
+        } else {
             return;
         }
         state.proven_unsent_model_requests = state.proven_unsent_model_requests.saturating_add(1);
-        state.latest_dispatched_usage_identity = state.prior_dispatched_usage_identity.take();
+        if state.latest_dispatched_usage_identity.as_ref() == Some(&key) {
+            let prior = state.prior_dispatched_usage_identity.take();
+            // A cancelled pump can settle after the next send enters. If both
+            // were unsent, rewind past both regardless of receipt order.
+            state.latest_dispatched_usage_identity = prior.or_else(|| {
+                state.model_requests.iter().rev().find_map(|request| {
+                    let attempt = request.physical_attempt_ids.iter().rev().find(|id| {
+                        request.dispatched_attempt_ids.contains(*id)
+                            && !request.proven_unsent_attempt_ids.contains(*id)
+                    })?;
+                    Some((request.sampling_request_id.clone()?, attempt.clone()))
+                })
+            });
+        } else if state.prior_dispatched_usage_identity.as_ref() == Some(&key) {
+            state.prior_dispatched_usage_identity = None;
+        }
     }
 
     /// Whether the most recently dispatched physical attempt has reported usage.
@@ -393,7 +425,7 @@ impl TurnTimingState {
         }
         for request in &state.model_requests {
             let Some(sampling) = request.sampling_request_id.as_ref() else { continue };
-            for attempt in &request.dispatched_attempt_ids {
+            for attempt in request.usage_attempt_ids() {
                 let identity = (sampling.clone(), attempt.clone());
                 if !receipts.seen.contains(&identity) && receipts.unreported.insert(identity) {
                     let (estimate, created) = request.unreported_details(attempt);

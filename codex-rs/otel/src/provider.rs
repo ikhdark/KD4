@@ -1,7 +1,6 @@
 use crate::config::OtelExporter;
 use crate::config::OtelSettings;
 use crate::config::OtelTlsConfig;
-use crate::config::StatsigMetricsSettings;
 use crate::metrics::MetricsClient;
 use crate::metrics::MetricsConfig;
 use crate::metrics::MetricsError;
@@ -305,15 +304,10 @@ impl OtelProvider {
             .as_ref()
             .map(|provider| provider.tracer(settings.service_name.clone()));
 
-        let statsig = matches!(settings.metrics_exporter, OtelExporter::Statsig).then(|| {
-            StatsigMetricsSettings {
-                environment: settings.environment.clone(),
-            }
-        });
         publish_globals(
             settings.tracestate.clone(),
             tracer_provider.clone(),
-            metrics.clone().map(|metrics| (metrics, statsig)),
+            metrics.clone(),
         )?;
         Ok(Some(Self {
             logger,
@@ -350,10 +344,6 @@ impl OtelProvider {
         })
     }
 
-    pub fn codex_export_filter(meta: &tracing::Metadata<'_>) -> bool {
-        Self::log_export_filter(meta)
-    }
-
     pub fn log_export_filter(meta: &tracing::Metadata<'_>) -> bool {
         is_log_export_target(meta.target())
     }
@@ -370,7 +360,7 @@ impl OtelProvider {
 fn publish_globals(
     tracestate: BTreeMap<String, BTreeMap<String, String>>,
     tracer: Option<SdkTracerProvider>,
-    metrics: Option<(MetricsClient, Option<StatsigMetricsSettings>)>,
+    metrics: Option<MetricsClient>,
 ) -> Result<(), Box<dyn Error>> {
     let publication = GLOBAL_PUBLICATION
         .lock()

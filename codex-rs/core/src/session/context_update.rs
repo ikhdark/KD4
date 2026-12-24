@@ -122,15 +122,6 @@ impl Session {
             .project_world_state_delta(&world_state, staged_world_state.as_ref())
             .await;
         if world_state_item.is_some() || !items.is_empty() {
-            // Replacing an unaccepted candidate keeps a complete receipt; a patch against
-            // its snapshot would reference state that no accepted request persisted.
-            let world_state_item = if staged_world_state.is_some() {
-                Some(WorldStateItem::full(
-                    world_state_snapshot.clone().into_value(),
-                ))
-            } else {
-                world_state_item
-            };
             // A world-state-only update must preserve the fragment receipts that were actually
             // accepted by the previous request. Rebuilding every contributor here both repeats
             // expensive context discovery and can falsely mark newly discovered fragments as
@@ -153,14 +144,13 @@ impl Session {
                     turn_context: Arc::clone(&step_context.turn),
                     world_state: Arc::clone(&world_state),
                     context_items: items,
-                    baseline: ContextBaselineCandidate {
+                    baseline: ContextBaselineCandidate::delta(
                         turn_context_item,
                         world_state_snapshot,
                         world_state_item,
+                        staged_world_state.as_ref(),
                         fragment_digests,
-                        bound_sampling_request_id: None,
-                        bound_physical_attempt_id: None,
-                    },
+                    ),
                 },
                 None,
                 false,
@@ -210,8 +200,7 @@ impl Session {
             // introduce an unresolved candidate that should clear it on replay.
             return (false, !state.has_reference_context_item());
         };
-        candidate.bound_sampling_request_id = Some(sampling_request_id.to_string());
-        candidate.bound_physical_attempt_id = Some(physical_attempt_id.to_string());
+        candidate.bind(sampling_request_id, physical_attempt_id);
         (true, true)
     }
 
@@ -219,16 +208,13 @@ impl Session {
         &self,
         sampling_request_id: &str,
         physical_attempt_id: &str,
-        prepared_attempt_id: &str,
     ) -> std::io::Result<bool> {
         let (mut authoritative, world_state_snapshot, world_state_item, fragment_digests) = {
             let state = self.state.lock().await;
             let Some(candidate) = state.pending_context_baseline_ref() else {
                 return Ok(false);
             };
-            if candidate.bound_sampling_request_id.as_deref() != Some(sampling_request_id)
-                || candidate.bound_physical_attempt_id.as_deref() != Some(prepared_attempt_id)
-            {
+            if !candidate.is_bound_to(sampling_request_id, physical_attempt_id) {
                 return Ok(false);
             }
             (
@@ -243,8 +229,7 @@ impl Session {
             accepted_attempt: AcceptedAttemptProvenance {
                 sampling_request_id: sampling_request_id.to_string(),
                 physical_attempt_id: physical_attempt_id.to_string(),
-                prepared_attempt_id: (physical_attempt_id != prepared_attempt_id)
-                    .then(|| prepared_attempt_id.to_owned()),
+                prepared_attempt_id: None,
             },
             fragment_digests,
         });
@@ -264,11 +249,7 @@ impl Session {
         state.set_reference_context_item(Some(authoritative));
         if state
             .pending_context_baseline_ref()
-            .is_some_and(|live_candidate| {
-                live_candidate.bound_sampling_request_id.as_deref() == Some(sampling_request_id)
-                    && live_candidate.bound_physical_attempt_id.as_deref()
-                        == Some(prepared_attempt_id)
-            })
+            .is_some_and(|candidate| candidate.is_bound_to(sampling_request_id, physical_attempt_id))
         {
             state.clear_pending_context_baseline();
         }
@@ -330,6 +311,9 @@ impl Session {
                     .map(|provenance| provenance.fragment_digests.as_slice())
             });
 
+        let staged_world_state = pending_context_baseline
+            .as_ref()
+            .map(|candidate| &candidate.world_state_snapshot);
         let complete_context = self
             .build_context_candidate(
                 turn_context.as_ref(),
@@ -337,9 +321,7 @@ impl Session {
                 estimate,
                 represented_context_item,
                 represented_fragment_digests,
-                pending_context_baseline
-                    .as_ref()
-                    .map(|candidate| &candidate.world_state_snapshot),
+                staged_world_state,
             )
             .await;
         let InitialContextBuild {
@@ -358,46 +340,36 @@ impl Session {
                     .iter()
                     .filter(|digest| digest.key.starts_with("turn-contributor:")))
         });
-        let (mut context_items, world_state_item, world_state_snapshot) =
-            if should_inject_full_context {
-                (
-                    complete_items,
-                    Some(WorldStateItem::full(
-                        complete_world_state_snapshot.clone().into_value(),
-                    )),
-                    complete_world_state_snapshot,
+        let (mut context_items, baseline) = if should_inject_full_context {
+            let baseline = ContextBaselineCandidate::full(
+                turn_context_item,
+                complete_world_state_snapshot,
+                fragment_digests,
+            );
+            (complete_items, baseline)
+        } else {
+            // With a fragment receipt, this branch already proved the
+            // rendered settings identical. Older history keeps the typed fallback.
+            let mut context_items = self
+                .build_settings_update_items(
+                    represented_context_item,
+                    turn_context.as_ref(),
+                    represented_fragment_digests.is_some(),
                 )
-            } else {
-                // With a fragment receipt, this branch already proved the
-                // rendered settings identical. Older history keeps the typed fallback.
-                let mut context_items = self
-                    .build_settings_update_items(
-                        represented_context_item,
-                        turn_context.as_ref(),
-                        represented_fragment_digests.is_some(),
-                    )
-                    .await;
-                let (world_state_items, world_state_item, world_state_snapshot) = self
-                    .project_world_state_delta(
-                        &world_state,
-                        pending_context_baseline
-                            .as_ref()
-                            .map(|candidate| &candidate.world_state_snapshot),
-                    )
-                    .await;
-                // Nothing represented by a staged baseline has been durably accepted yet.
-                // Preserve a full receipt across local diffs so accepting the eventual
-                // request can commit the complete latest world state in one transaction.
-                let world_state_item = if pending_context_baseline.is_some() {
-                    Some(WorldStateItem::full(
-                        world_state_snapshot.clone().into_value(),
-                    ))
-                } else {
-                    world_state_item
-                };
-                context_items.extend(world_state_items);
-                (context_items, world_state_item, world_state_snapshot)
-            };
+                .await;
+            let (world_state_items, world_state_item, world_state_snapshot) = self
+                .project_world_state_delta(&world_state, staged_world_state)
+                .await;
+            context_items.extend(world_state_items);
+            let baseline = ContextBaselineCandidate::delta(
+                turn_context_item,
+                world_state_snapshot,
+                world_state_item,
+                staged_world_state,
+                fragment_digests,
+            );
+            (context_items, baseline)
+        };
         if !should_inject_full_context && (turn_context_changed || turn_contributions_changed) {
             // These are the exact turn-contributor fragments captured while building the full
             // candidate above. Reusing them avoids a second contributor poll in the diff path.
@@ -410,7 +382,7 @@ impl Session {
             .flatten()
             .filter(|digest| {
                 digest.key.starts_with("turn-contributor:")
-                    && !fragment_digests
+                    && !baseline.fragment_digests
                         .iter()
                         .any(|current| current.key == digest.key)
             })
@@ -450,14 +422,7 @@ impl Session {
             turn_context,
             world_state,
             context_items,
-            baseline: ContextBaselineCandidate {
-                turn_context_item,
-                world_state_snapshot,
-                world_state_item,
-                fragment_digests,
-                bound_sampling_request_id: None,
-                bound_physical_attempt_id: None,
-            },
+            baseline,
         }
     }
 

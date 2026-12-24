@@ -1,6 +1,5 @@
 //! Append progress and host completion evidence with its wake event.
 use super::*;
-use sqlx::Acquire;
 use crate::MutationEventId;
 
 /// Own bounded host evidence until it can share a receipt's transaction. No
@@ -57,104 +56,6 @@ impl Drop for DeferredHostCompletionWake {
 }
 
 impl LocalAgentTaskStore {
-    async fn append_observation_impl(
-        &self,
-        attempt_id: AttemptId,
-        kind: ObservationKind,
-        summary: String,
-        call_id: Option<String>,
-    ) -> StoreResult<RuntimeObservation> {
-        if kind == ObservationKind::HostCompletion {
-            return Err(StoreError::InvalidAssignment(
-                "host completion observations require the host terminal boundary".into(),
-            ));
-        }
-        crate::model::validate_nonempty("observation summary", &summary)?;
-        let acquire_started = Instant::now();
-        let mut connection = self.pool.acquire().await.inspect_err(|error| {
-            record_coordination_timing(
-                "append_observation",
-                "connection_acquire",
-                acquire_started,
-                Some(error),
-            );
-        })?;
-        record_coordination_timing(
-            "append_observation",
-            "connection_acquire",
-            acquire_started,
-            None,
-        );
-        let begin_started = Instant::now();
-        let mut transaction = connection.begin().await.inspect_err(|error| {
-            record_coordination_timing(
-                "append_observation",
-                "transaction_begin",
-                begin_started,
-                Some(error),
-            );
-        })?;
-        record_coordination_timing(
-            "append_observation",
-            "transaction_begin",
-            begin_started,
-            None,
-        );
-        let writer_started = Instant::now();
-        let writer_result = lock_attempt_tx(&mut transaction, attempt_id).await;
-        let writer_error = writer_result.as_ref().err().and_then(|error| match error {
-            StoreError::Sql(error) => Some(error),
-            _ => None,
-        });
-        record_coordination_timing(
-            "append_observation",
-            "writer_lock",
-            writer_started,
-            writer_error,
-        );
-        writer_result?;
-        let attempt = require_active_current_attempt_tx(&mut transaction, attempt_id).await?;
-        let assignment = load_assignment_tx(&mut transaction, attempt.assignment_id).await?;
-        let observation = append_observation_tx(
-            &mut transaction,
-            &assignment,
-            attempt_id,
-            kind,
-            summary,
-            call_id,
-        )
-        .await?;
-        if kind.is_meaningful_progress() {
-            record_actor_progress_tx(
-                &mut transaction,
-                assignment.assignment_id,
-                attempt_id,
-                observation.created_at,
-            )
-            .await?;
-        }
-        transaction.commit().await?;
-        Ok(observation)
-    }
-
-    pub fn append_observation(
-        &self,
-        attempt_id: AttemptId,
-        kind: ObservationKind,
-        summary: String,
-        call_id: Option<String>,
-    ) -> TaskStoreFuture<'_, RuntimeObservation> {
-        Box::pin(async move {
-            let result = self
-                .append_observation_impl(attempt_id, kind, summary, call_id)
-                .await;
-            if result.is_ok() {
-                self.notify_wake_waiters();
-            }
-            result
-        })
-    }
-
     /// Terminal diagnostics may follow an already-sealed authored receipt.
     /// The current-attempt fence and idempotency key are checked under the writer lock.
     pub fn record_host_completion_observation(

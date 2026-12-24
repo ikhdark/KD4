@@ -9,7 +9,6 @@ use codex_core_plugins::PluginLoadOutcome;
 use codex_core_plugins::PluginsConfigInput;
 use codex_core_plugins::RecommendedPluginCandidatesInput;
 use codex_extension_api::TurnInputContext;
-use codex_extension_api::TurnInputEnvironment;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
@@ -123,36 +122,20 @@ pub(super) async fn build_extension_turn_input_items(
         return Ok(Vec::new());
     }
 
-    let local_environment = step_context.environments.primary().map(|environment| {
-        TurnInputEnvironment {
-            environment_id: environment.environment_id.clone(),
-            cwd: environment.native_cwd().clone(),
-            file_system_sandbox: codex_file_system::FileSystemSandboxContext::default(),
-        }
-    });
-
+    let environment = step_context.extension_environment(&sess.services.selected_capability_roots);
     let turn_id = turn_context.sub_id.to_string();
     let user_input = user_input.to_vec();
-    let bound_selected_capability_roots = step_context.selected_capability_roots.clone();
-    let ready_selected_capability_roots = step_context
-        .selected_capability_roots
-        .iter()
-        .map(|root| root.selected_root().clone())
-        .collect();
+    let bound_selected_capability_roots = environment.bound_roots.to_vec();
 
     let deadline = tokio::time::Instant::now() + EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT;
     let input = TurnInputContext {
         contribution_deadline: deadline.into_std(),
         turn_id,
         user_input,
-        local_environment,
+        local_environment: environment.local,
         bound_selected_capability_roots,
-        ready_selected_capability_roots,
-        selected_capability_roots_complete: sess.services.selected_capability_roots.iter().all(
-            |selected| step_context.selected_capability_roots.iter().any(
-                |ready| ready.selected_root() == selected,
-            ),
-        ),
+        ready_selected_capability_roots: environment.ready_roots,
+        selected_capability_roots_complete: environment.roots_complete,
     };
 
     // Contributors are independent read-only DAG leaves. FuturesOrdered polls

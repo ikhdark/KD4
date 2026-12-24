@@ -6,6 +6,7 @@ pub(crate) use compilation_inputs::compilation_input_fingerprints;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::sandboxing::ToolCtx;
+use codex_code_mode::command_outcome::{DependencyCoverage, ValidationReceiptStatus};
 use codex_tools::ToolOutputProjectionRange;
 
 const MAX_FAILURE_DIAGNOSTIC_BYTES: usize = 12 * 1024;
@@ -83,28 +84,11 @@ pub(crate) fn validation_diagnostic_range(
     diagnostic_window(std::str::from_utf8(canonical_output).ok()?).range(id)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ValidationReceiptStatus {
-    Reused,
-    Unvalidated,
-}
-
-impl ValidationReceiptStatus {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Reused => "reused",
-            Self::Unvalidated => "unvalidated",
-        }
-    }
-}
-
-pub(crate) const COMPLETE_DEPENDENCY_COVERAGE: &str = "complete";
-
 /// Historical proof supplied by the validation owner, not a command launch.
 pub(crate) fn is_compilation_evidence_reuse(receipt: &serde_json::Value) -> bool {
     receipt["compilation_evidence_reused"] == true
         && receipt["status"] == ValidationReceiptStatus::Reused.as_str()
-        && receipt["dependency_coverage"] == COMPLETE_DEPENDENCY_COVERAGE
+        && receipt["dependency_coverage"] == DependencyCoverage::Complete.as_str()
         && receipt["execution_state"] == codex_code_mode::command_outcome::ExecutionState::NotStarted.as_str()
         && receipt["did_run"] == false
         && receipt["process_exited"] == false
@@ -235,21 +219,43 @@ pub(crate) async fn reserve_policy(
         let native_cwd = cwd.to_abs_path().map_err(|_| {
             crate::tools::context::boxed_tool_output(policy_refusal(turn, "validation working directory is not a native absolute path"))
         })?;
+        let mut typescript = None;
         let explicit_inputs = if !unambiguous { Some(Vec::new()) } else {
-            codex_command_analysis::validation::explicit_compilation_inputs(&selection, command).and_then(|paths|
-                paths.into_iter().map(|path|
+            codex_command_analysis::validation::compilation_input_spec(&selection, command).and_then(|spec| {
+                typescript = spec.typescript;
+                spec.paths.into_iter().map(|path| {
                     codex_utils_absolute_path::AbsolutePathBuf::try_resolve_literal_path_against_base(path, &native_cwd)
                         .ok().map(|absolute| absolute.to_path_buf())
-                ).collect::<Option<Vec<_>>>())
+                }).collect::<Option<Vec<_>>>()
+            })
         };
         // Exact edits remain usable without host access. Never substitute local
         // file bytes or a local Cargo graph for a restricted or remote workspace.
         let mut paths = explicit_inputs.clone().unwrap_or_default();
-        let mut fingerprints = if allow_native_analysis && !paths.is_empty() {
-            let paths = paths.clone();
-            tokio::task::spawn_blocking(move || compilation_input_fingerprints(paths))
-                .await.unwrap_or_default()
-        } else { Default::default() };
+        let mut closed_inputs = explicit_inputs.is_some() && typescript.is_none();
+        let mut fingerprints = None;
+        if allow_native_analysis && let Some(options) = typescript && explicit_inputs.is_some() {
+            let cwd = native_cwd.to_path_buf();
+            let roots = paths.clone();
+            if let Ok(Some((named, current))) = tokio::task::spawn_blocking(move ||
+                compilation_inputs::compilation_typescript_inputs(options, &cwd, roots)
+            ).await {
+                paths = named;
+                closed_inputs = true;
+                fingerprints = Some(current);
+            }
+        }
+        // An incomplete graph cannot prove closure, but explicit roots can
+        // still prove a repair even if transitive discovery exceeded its budget.
+        let mut fingerprints = match fingerprints {
+            Some(current) => current,
+            None if allow_native_analysis && !paths.is_empty() => {
+                let roots = paths.clone();
+                tokio::task::spawn_blocking(move || compilation_input_fingerprints(roots))
+                    .await.unwrap_or_default()
+            }
+            None => Default::default(),
+        };
         if allow_native_analysis && explicit_inputs.is_none() && unambiguous {
             let (selection, command, cwd) = (selection.clone(), command.to_vec(), native_cwd.to_path_buf());
             let environment = environment.clone();
@@ -270,7 +276,7 @@ pub(crate) async fn reserve_policy(
         }
         // These fingerprints can establish a repair, not reusable success.
         turn.full_suite_budget.compilation_revision(
-            &scope, environment_id, &paths, explicit_inputs.is_some(), fingerprints,
+            &scope, environment_id, &paths, closed_inputs, fingerprints,
         )
     } else {
         let epoch = session.services.command_execution
@@ -286,12 +292,25 @@ pub(crate) async fn reserve_policy(
     if classification == Class::TargetedCompilation
         && allow_native_analysis && environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID
     {
+        if let Some(binding) = codex_protocol::validation::NativeValidation::parse(command)
+            && !matches!(binding, codex_protocol::validation::NativeValidation::Syntax(_))
+            && turn.file_system_sandbox_policy().has_full_disk_read_access()
+            && let Some(named) = codex_agent_task_store::NativeCommandResult::project_operands(
+                command, fs, Some(&sandbox), turn.config.cwd.as_path(),
+            ).await
+        {
+            let named = named.into_iter().collect::<Vec<_>>();
+            let (hashes, _) = compilation_reuse_fingerprints(fs, &sandbox, &named).await;
+            if hashes.len() == named.len() {
+                permit.bind_project_receipt(command, environment_id, before_observation, hashes);
+            }
+        }
         crate::tools::handlers::workspace::compilation::remember(turn, call_id, observed_at, raw_inputs);
     }
     Ok(Some(permit))
 }
 
-/// Identify the named source and executable for a freshly executed CommonJS
+/// Identify the named source and executable for a freshly executed Node
 /// syntax-check receipt. They do not prove that Node's startup inputs are closed.
 async fn node_syntax_receipt_inputs(
     command: &[String], cwd: &codex_utils_path_uri::PathUri,
@@ -473,6 +492,14 @@ pub(crate) async fn retain_compilation_success(
     };
     // Do not publish an ID for a receipt the task and plan owners would reject.
     if !proof.is_success(call_id) { return None; }
+    if let Some(binding) = codex_protocol::validation::NativeValidation::parse(&proof.argv)
+        && !matches!(binding, codex_protocol::validation::NativeValidation::Syntax(_))
+    {
+        proof.verify_current(
+            &proof.argv, environment.native_cwd().as_path(), turn.config.cwd.as_path(), Some(&sandbox),
+        ).await.ok()?;
+        if !still_passed() { return None; }
+    }
     let canonical = codex_tools::CanonicalToolResult::json(serde_json::json!(proof));
     let thread = session.thread_id().to_string();
     let artifact = crate::tools::command_output_artifact::create_durable_receipt_artifact(

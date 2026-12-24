@@ -281,7 +281,6 @@ impl FromStr for ThreadSource {
 #[serde(rename_all = "snake_case")]
 #[ts(rename_all = "snake_case")]
 pub enum SubAgentSource {
-    Review,
     Compact,
     ThreadSpawn {
         parent_thread_id: ThreadId,
@@ -399,7 +398,6 @@ impl SessionSource {
 impl fmt::Display for SubAgentSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SubAgentSource::Review => f.write_str("review"),
             SubAgentSource::Compact => f.write_str("compact"),
             SubAgentSource::ThreadSpawn {
                 parent_thread_id,
@@ -416,7 +414,6 @@ impl fmt::Display for SubAgentSource {
 impl SubAgentSource {
     pub fn kind(&self) -> &str {
         match self {
-            SubAgentSource::Review => "review",
             SubAgentSource::Compact => "compact",
             SubAgentSource::ThreadSpawn { .. } => "thread_spawn",
             SubAgentSource::Other(other) => other,
@@ -428,9 +425,7 @@ impl SubAgentSource {
             SubAgentSource::ThreadSpawn {
                 parent_thread_id, ..
             } => Some(*parent_thread_id),
-            SubAgentSource::Review
-            | SubAgentSource::Compact
-            | SubAgentSource::Other(_) => None,
+            SubAgentSource::Compact | SubAgentSource::Other(_) => None,
         }
     }
 }

@@ -8,7 +8,7 @@ impl Session {
             UserInput::LocalPath { content, .. } => n.saturating_add(content.len()),
             _ => n,
         });
-        if bytes == 0 {
+        if bytes == 0 && !input.iter().any(|item| matches!(item, UserInput::LocalPath { .. })) {
             return Ok(false);
         }
         let chars = input.iter().map(|item| match item {
@@ -16,7 +16,7 @@ impl Session {
             UserInput::Text { text, .. } => text.chars().count(),
             _ => 0,
         }).sum::<usize>();
-        if chars <= MAX_USER_INPUT_TEXT_CHARS {
+        if chars <= MAX_USER_INPUT_TEXT_CHARS && codex_protocol::models::local_path_context_fits(input) {
             return Ok(false);
         }
         if bytes > MAX_USER_ATTACHMENT_BYTES {

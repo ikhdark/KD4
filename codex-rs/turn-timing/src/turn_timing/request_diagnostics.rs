@@ -93,17 +93,6 @@ impl CanonicalInputSection {
 impl TurnTimingState {
     /// Capture the dispatched bytes independently of optional post-dispatch
     /// token accounting, so cancelled/failed attempts still have an identity.
-    pub fn record_model_request_payload(
-        &self,
-        sampling_request_id: &str,
-        physical_attempt_id: &str,
-        bytes: &[u8],
-    ) {
-        self.record_model_request_payload_digest(
-            sampling_request_id, physical_attempt_id, hex::encode(Sha256::digest(bytes)), bytes.len(),
-        );
-    }
-
     pub fn record_model_request_payload_digest(
         &self,
         sampling_request_id: &str,
@@ -138,21 +127,6 @@ impl TurnTimingState {
     /// Optional canonical section hashes belong to the existing blocking
     /// diagnostics worker, not the dispatch callback. Keep the wire-byte hash
     /// above available even when that worker is cancelled or fails.
-    pub fn record_model_request_sections(
-        &self,
-        sampling_request_id: &str,
-        physical_attempt_id: &str,
-        fields: &BTreeMap<&str, &serde_json::value::RawValue>,
-        input_items: Option<&[&serde_json::value::RawValue]>,
-        cancelled: &impl Fn() -> bool,
-    ) {
-        let fields = fields.iter().map(|(&key, value)| (key, value.get().as_bytes())).collect();
-        let input_items = input_items.map(|items| items.iter().map(|value| value.get().as_bytes()).collect::<Vec<_>>());
-        self.record_model_request_section_slices(
-            sampling_request_id, physical_attempt_id, &fields, input_items.as_deref(), cancelled,
-        );
-    }
-
     pub fn record_model_request_section_slices(
         &self,
         sampling_request_id: &str,

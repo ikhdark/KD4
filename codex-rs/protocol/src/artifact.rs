@@ -46,6 +46,42 @@ crate::wire_status!(ToolOutputSelectorStatus {
     Invalid => "invalid",
 });
 
+crate::wire_status!(FreshnessStatus {
+    Matches => "matches",
+    Changed => "changed",
+    Unknown => "unknown",
+});
+
+// Snapshot-specific uncertainty. Acquisition failures use the checksum owner's reasons.
+crate::wire_status!(FreshnessReason {
+    UnsupportedSource => "unsupported_source",
+    SnapshotUnavailable => "snapshot_unavailable",
+    RepresentationUnavailable => "representation_unavailable",
+    SourceAttributionUnknown => "source_attribution_unknown",
+});
+
+// Only code parsers support enclosures. Markdown and TOML are section-only.
+crate::wire_status!(StructuralExtension {
+    Rs => "rs",
+    Py => "py",
+    Js => "js",
+    Mjs => "mjs",
+    Cjs => "cjs",
+    Jsx => "jsx",
+    Ts => "ts",
+    Mts => "mts",
+    Cts => "cts",
+    Tsx => "tsx",
+    Ps1 => "ps1",
+    Psm1 => "psm1",
+});
+
+crate::wire_status!(EnclosureStatus {
+    NotFound => "not_found",
+    Ambiguous => "ambiguous",
+    Incomplete => "incomplete",
+});
+
 crate::wire_status!(ReadIntent {
     Browse => "browse",
     Exact => "exact",

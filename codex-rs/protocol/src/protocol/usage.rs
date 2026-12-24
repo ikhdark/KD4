@@ -578,30 +578,6 @@ impl TokenUsage {
         ]
     }
 
-    pub fn is_known_zero(&self) -> bool {
-        self.known_total() == Some(0)
-    }
-
-    #[deprecated(note = "checks the raw subtotal only; use is_known_zero for accounting")]
-    pub fn is_zero(&self) -> bool {
-        self.total_tokens == 0
-    }
-
-    #[deprecated(note = "returns a raw subtotal; use known_cached_input for accounting")]
-    pub fn cached_input(&self) -> i64 {
-        self.cached_input_tokens.max(0)
-    }
-
-    #[deprecated(note = "subtracts raw subtotals; use known_non_cached_input for accounting")]
-    pub fn non_cached_input(&self) -> i64 {
-        self.input_tokens
-            .saturating_sub(self.cached_input_tokens.max(0))
-            .max(0)
-    }
-
-
-
-
     /// In-place nonnegative, saturating element-wise sum, including restored DTOs.
     pub fn add_assign(&mut self, other: &TokenUsage) {
         self.discard_negative_counts();

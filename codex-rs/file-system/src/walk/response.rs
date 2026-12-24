@@ -144,6 +144,10 @@ pub struct WalkOutcome {
     /// Absence from older peers must never certify strict source scope.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_follow_enforced: bool,
+    /// Positive acknowledgement even on entry-returning walks. False for
+    /// older peers and when traversal omitted links or other unclassified entries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_entries_classified: bool,
     /// Older peers omit this and cannot certify gitignore-filtered scope.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gitignore_applied: bool,
@@ -173,6 +177,9 @@ pub struct WalkOutcome {
 }
 
 pub(super) fn record_walk_skip(outcome: &mut WalkOutcome, reason: WalkSkip) {
+    if !matches!(reason, WalkSkip::PatternFilter | WalkSkip::Gitignored) {
+        outcome.all_entries_classified = false;
+    }
     if let Some(summary) = &mut outcome.summary {
         *summary.skipped.entry(reason.as_str().into()).or_default() += 1;
     }

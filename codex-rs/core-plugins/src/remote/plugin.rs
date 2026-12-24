@@ -114,15 +114,14 @@ async fn build_remote_plugin_detail(
         },
     )
     .await?;
-    let mut app_declarations = remote_app_declarations(&plugin);
+    let app_declarations = remote_app_declarations(&plugin);
     let mcp_servers = plugin
         .release
         .mcp_servers
         .iter()
         .map(|server| (server.key.clone(), ()))
         .collect::<HashMap<_, _>>();
-    let mcp_servers =
-        projected_mcp_server_names(&mut app_declarations, mcp_servers, Some(auth.auth_mode()));
+    let mcp_servers = projected_mcp_server_names(&mcp_servers);
     let app_ids = app_connector_ids_from_declarations(&app_declarations)
         .into_iter()
         .map(|app_id| app_id.0)

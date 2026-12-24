@@ -3,7 +3,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::ConfigLayerSource;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use thiserror::Error;
 use toml::Value as TomlValue;
@@ -133,27 +132,6 @@ pub trait ThreadConfigLoader: Send + Sync {
 pub type ThreadConfigLoaderFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, ThreadConfigLoadError>> + Send + 'a>>;
 
-/// Loader backed by a static set of typed thread config sources.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct StaticThreadConfigLoader {
-    sources: Vec<ThreadConfigSource>,
-}
-
-impl StaticThreadConfigLoader {
-    pub fn new(sources: Vec<ThreadConfigSource>) -> Self {
-        Self { sources }
-    }
-}
-
-impl ThreadConfigLoader for StaticThreadConfigLoader {
-    fn load(
-        &self,
-        _context: ThreadConfigContext,
-    ) -> ThreadConfigLoaderFuture<'_, Vec<ThreadConfigSource>> {
-        Box::pin(async { Ok(self.sources.clone()) })
-    }
-}
-
 /// Loader used when no external thread config source is configured.
 #[derive(Clone, Debug, Default)]
 pub struct NoopThreadConfigLoader;
@@ -177,10 +155,7 @@ fn thread_config_source_to_layer(source: ThreadConfigSource) -> Option<ConfigLay
                 .collect();
             let mut config = toml::map::Map::new();
             config.insert("features".to_string(), TomlValue::Table(features));
-            Some(ConfigLayerEntry::new(
-                ConfigLayerSource::SessionFlags,
-                TomlValue::Table(config),
-            ))
+            Some(ConfigLayerEntry::thread_session(TomlValue::Table(config)))
         }
         // UserThreadConfig has no TOML-backed fields yet. When it grows one,
         // fold it into the existing user layer instead of adding another

@@ -151,10 +151,10 @@ fn try_parse_multitool_cli(
                 &mut prompt.image_paths,
             );
         }
-        _ if !cli.root.image_paths.is_empty() => {
+        _ if !cli.root.images.is_empty() || !cli.root.image_paths.is_empty() => {
             return Err(MultitoolCli::command().error(
                 clap::error::ErrorKind::ArgumentConflict,
-                "root --image-path is supported with exec and debug prompt-input",
+                "root -i/--image and --image-path are supported with exec and debug prompt-input",
             ));
         }
         _ => {}

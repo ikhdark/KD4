@@ -199,6 +199,7 @@ impl RoutineSuccess {
                             change.get_mut("write_receipt").and_then(Value::as_object_mut)
                         {
                             receipt.shift_remove("bytes");
+                            receipt.shift_remove("publication");
                         }
                     }
                 }

@@ -188,11 +188,8 @@ impl FunctionToolOutput {
 impl ToolOutput for FunctionToolOutput {
 
     fn log_preview(&self) -> String {
-        telemetry_preview_text_parts(self.body.iter().filter_map(|item| match item {
-            FunctionCallOutputContentItem::InputText { text } => Some(text.as_str()),
-            _ => None,
-        }))
-        .unwrap_or_default()
+        telemetry_preview_text_parts(self.body.iter().filter_map(FunctionCallOutputContentItem::input_text))
+            .unwrap_or_default()
     }
 
     fn success_for_logging(&self) -> bool {

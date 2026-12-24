@@ -133,7 +133,7 @@ fn tracker_update_for_known_delta<'a>(
     environment_id: Option<&str>,
     delta: &'a AppliedPatchDelta,
 ) -> TurnDiffTrackerUpdate<'a> {
-    if delta.is_exact() && delta.is_empty() {
+    if delta.has_no_effects() {
         TurnDiffTrackerUpdate::None
     } else {
         TurnDiffTrackerUpdate::Track {
@@ -605,33 +605,24 @@ impl ToolEmitter {
 }
 
 fn patch_effects(update: &TurnDiffTrackerUpdate<'_>) -> codex_protocol::items::FileChangeEffects {
-    use codex_apply_patch::AppliedPatchFileChange;
     use codex_protocol::items::FileChangeEffect;
     let mut changes = Vec::new();
     if let TurnDiffTrackerUpdate::Track { delta, .. } = update {
         for change in delta.changes() {
-            let path = change.path_uri().clone();
-            match &change.change {
-                AppliedPatchFileChange::Add { content, overwritten_content } => changes.push(FileChangeEffect {
-                    path, before: overwritten_content.clone(), after: Some(content.clone()),
-                }),
-                AppliedPatchFileChange::Delete { content } => changes.push(FileChangeEffect {
-                    path, before: Some(content.clone()), after: None,
-                }),
-                AppliedPatchFileChange::Update { old_content, new_content, overwritten_move_content, .. } => {
-                    if let Some(destination) = change.move_path_uri() {
-                        changes.push(FileChangeEffect { path: destination.clone(),
-                            before: overwritten_move_content.clone(), after: Some(new_content.clone()) });
-                        changes.push(FileChangeEffect { path, before: Some(old_content.clone()), after: None });
-                    } else {
-                        changes.push(FileChangeEffect { path, before: Some(old_content.clone()), after: Some(new_content.clone()) });
-                    }
-                }
+            // Report writes in publication order, not lineage order.
+            for endpoint in change.endpoints().source_first().rev() {
+                let Some(uri) = endpoint.uri else { continue };
+                changes.push(FileChangeEffect {
+                    path: uri.clone(),
+                    before: endpoint.before.map(str::to_owned),
+                    after: endpoint.after.map(str::to_owned),
+                });
             }
         }
     }
     let exact = match update {
-        TurnDiffTrackerUpdate::Track { delta, .. } => delta.is_exact(),
+        // FileChangeEffects contains only target paths, not retained cleanup files.
+        TurnDiffTrackerUpdate::Track { delta, .. } => delta.is_exact() && !delta.has_cleanup(),
         TurnDiffTrackerUpdate::None => true,
         TurnDiffTrackerUpdate::Invalidate => false,
     };

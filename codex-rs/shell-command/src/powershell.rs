@@ -573,14 +573,6 @@ fn native_executable_against_trusted_with_search(
     Some(resolved)
 }
 
-pub fn is_trusted_native_executable_in_state(
-    executable: &str,
-    cwd: &Path,
-    env: &HashMap<String, String>,
-) -> bool {
-    trusted_native_executable(executable, cwd, env).is_some()
-}
-
 fn canonical_exe(path: &Path) -> Option<PathBuf> {
     let canonical = fs::canonicalize(path).ok()?;
     (canonical.is_file()

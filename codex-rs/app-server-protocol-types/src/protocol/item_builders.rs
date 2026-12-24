@@ -23,7 +23,6 @@ use codex_protocol::review_format::REVIEW_FALLBACK_MESSAGE;
 use codex_protocol::review_format::render_review_output_text;
 use codex_shell_command::parse_command::shlex_join;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_absolute_path::is_windows_absolute_path;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use std::collections::HashMap;
@@ -37,26 +36,13 @@ pub fn review_output_text(output: Option<&ReviewOutputEvent>) -> String {
         .unwrap_or_else(|| REVIEW_FALLBACK_MESSAGE.to_string())
 }
 
-/// Format argv for app-server command presentation without changing execution semantics.
-///
-/// Commands whose executable is an absolute Windows path use Windows argv quoting so
-/// backslashes remain readable and arguments still round-trip through the CRT parsing rules.
-/// Other commands keep the existing POSIX-style display, including its NUL-byte placeholder.
-pub fn command_display_string(command: &[String]) -> String {
-    command_display_string_with_convention(command, command.first().is_some_and(|program| is_windows_absolute_path(program)))
-}
-
 /// Format using the executor's path convention, including PATH-resolved programs.
 pub fn command_display_string_for_path_uri(command: &[String], cwd: &PathUri) -> String {
-    command_display_string_with_convention(command, cwd.infer_path_convention() == Some(PathConvention::Windows))
-}
-
-fn command_display_string_with_convention(command: &[String], windows: bool) -> String {
     if command.iter().any(|arg| arg.contains('\0')) {
         return shlex_join(command);
     }
 
-    if windows {
+    if cwd.infer_path_convention() == Some(PathConvention::Windows) {
         command
             .iter()
             .map(|arg| codex_shell_command::quote_windows_arg(arg))

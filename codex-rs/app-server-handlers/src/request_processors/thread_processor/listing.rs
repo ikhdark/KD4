@@ -38,7 +38,6 @@ use crate::request_processors::internal_error;
 use crate::request_processors::invalid_params;
 use crate::request_processors::invalid_request;
 use crate::request_processors::source_kind_matches;
-use crate::request_processors::with_thread_spawn_agent_metadata;
 
 const MAX_STORAGE_PAGES_PER_LIST_RPC: usize = 16;
 
@@ -265,15 +264,7 @@ impl ThreadRequestProcessor {
                 })?;
 
             for result in page.items {
-                let source = with_thread_spawn_agent_metadata(
-                    result.thread.source.clone(),
-                    result.thread.agent_nickname.clone(),
-                    result.thread.agent_role.clone(),
-                );
-                if source_kind_filter
-                    .as_ref()
-                    .is_none_or(|filter| source_kind_matches(&source, filter))
-                {
+                if source_kind_matches(&result.thread.source, source_kind_filter.as_deref()) {
                     search_results.push(result);
                     if search_results.len() >= requested_page_size {
                         break;
@@ -451,15 +442,7 @@ impl ThreadRequestProcessor {
 
             let mut filtered = Vec::with_capacity(page.items.len());
             for it in page.items {
-                let source = with_thread_spawn_agent_metadata(
-                    it.source.clone(),
-                    it.agent_nickname.clone(),
-                    it.agent_role.clone(),
-                );
-                if source_kind_filter
-                    .as_ref()
-                    .is_none_or(|filter| source_kind_matches(&source, filter))
-                {
+                if source_kind_matches(&it.source, source_kind_filter.as_deref()) {
                     if items.is_empty() && filtered.is_empty() {
                         backwards_cursor = page
                             .item_backwards_cursors

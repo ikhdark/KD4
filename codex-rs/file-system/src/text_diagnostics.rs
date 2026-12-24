@@ -109,7 +109,21 @@ impl Encoding {
         Self::Utf32Be.name(),
     ];
 
-    const fn name(self) -> &'static str {
+    /// Inspect up to four leading bytes. A zero length means no BOM; UTF-8
+    /// is then only the default to validate, not a claim about the input.
+    pub fn detect_bom(bytes: &[u8]) -> (Self, u8) {
+        match bytes {
+            // The UTF-32LE signature starts with the UTF-16LE signature.
+            [0xff, 0xfe, 0, 0, ..] => (Self::Utf32Le, 4),
+            [0, 0, 0xfe, 0xff, ..] => (Self::Utf32Be, 4),
+            [0xef, 0xbb, 0xbf, ..] => (Self::Utf8, 3),
+            [0xff, 0xfe, ..] => (Self::Utf16Le, 2),
+            [0xfe, 0xff, ..] => (Self::Utf16Be, 2),
+            _ => (Self::Utf8, 0),
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Utf8 => "utf-8",
             Self::Utf16Le => "utf-16le",
@@ -157,19 +171,7 @@ impl TextDiagnosticsScanner {
     fn start(&mut self) {
         let prefix = self.prefix;
         let bytes = &prefix[..self.prefix_len];
-        (self.encoding, self.bom_bytes) = if bytes.starts_with(&[0xff, 0xfe, 0, 0]) {
-            (Encoding::Utf32Le, 4)
-        } else if bytes.starts_with(&[0, 0, 0xfe, 0xff]) {
-            (Encoding::Utf32Be, 4)
-        } else if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-            (Encoding::Utf8, 3)
-        } else if bytes.starts_with(&[0xff, 0xfe]) {
-            (Encoding::Utf16Le, 2)
-        } else if bytes.starts_with(&[0xfe, 0xff]) {
-            (Encoding::Utf16Be, 2)
-        } else {
-            (Encoding::Utf8, 0)
-        };
+        (self.encoding, self.bom_bytes) = Encoding::detect_bom(bytes);
         self.started = true;
         self.bytes_seen = u64::from(self.bom_bytes);
         self.scan(&bytes[usize::from(self.bom_bytes)..]);

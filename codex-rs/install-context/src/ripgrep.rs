@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
 use crate::InstallContext;
-use crate::PackageDirectory;
 use crate::canonical_absolute_path;
 
 #[cfg(windows)]
@@ -14,7 +13,9 @@ impl InstallContext {
     /// executing it so a flat publisher build keeps its verified helper open.
     pub fn rg_command(&self) -> PathBuf {
         let name = default_rg_command();
-        self.bundled_file(PackageDirectory::Path, &name)
+        self.bundled_directories()
+            .map(|(_, dir)| dir.join(&name))
+            .find(|path| path.is_file())
             .map(AbsolutePathBuf::into_path_buf)
             .unwrap_or(name)
     }
@@ -87,7 +88,7 @@ impl InstallContext {
     /// Only the helper inside the running executable's own package or
     /// managed release is eligible. Resolve links only within that layout.
     pub fn trusted_bundled_rg(&self) -> Option<AbsolutePathBuf> {
-        self.bundled_directories(PackageDirectory::Path)
+        self.bundled_directories()
             .find_map(|(root, dir)| {
                 let dir = canonical_absolute_path(dir.as_path())?;
                 if dir == *root || !dir.as_path().starts_with(root.as_path()) {

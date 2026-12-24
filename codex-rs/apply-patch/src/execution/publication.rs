@@ -1,9 +1,11 @@
 //! Revalidate the prepared read set and publish hunks in order, recording each committed change.
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::io;
 
 use anyhow::Context;
 use codex_exec_server::ExecutorFileSystem;
+use codex_exec_server::FileMutationRetention;
 use codex_exec_server::FileMetadata;
 use codex_exec_server::FileSystemSandboxContext;
 use codex_utils_path_uri::PathUri;
@@ -21,14 +23,12 @@ use crate::AppliedPatch;
 use crate::AppliedPatchChange;
 use crate::AppliedPatchDelta;
 use crate::AppliedPatchFileChange;
-use crate::ApplyPatchError;
 use crate::FileRevisionGuard;
 use crate::Hunk;
-use crate::ParseError::InvalidPatchError;
 use crate::check_patch_cancelled;
 use crate::preflight::capture_destination_preimages_interruptible;
 use crate::preflight::endpoints;
-use crate::preflight::finish_preflight;
+use crate::preflight::validate_prepared_guards;
 use crate::preflight::validate_revision_guards_interruptible;
 
 /// Apply the hunks to the filesystem, recording committed changes in the delta.
@@ -48,15 +48,18 @@ pub(super) async fn apply_hunks_to_files(
     created_parents: &mut CreatedParentJournal,
     mut prepared: Vec<Option<AppliedPatch>>,
     destinations: &HashMap<PathUri, Option<String>>,
+    approved: &endpoints::MutationEndpoints,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> anyhow::Result<()> {
     check_patch_cancelled(is_cancelled)?;
-    let endpoints::MutationEndpoints { previous_updates, conflicts, .. } =
-        endpoints::resolve_mutation_endpoints(hunks, cwd, fs, sandbox, is_cancelled).await?;
-    finish_preflight(conflicts)?;
+    let endpoints::MutationEndpoints { previous_updates, bound, .. } = approved;
 
-    anyhow::ensure!(capture_destination_preimages_interruptible(hunks, cwd, fs, sandbox, is_cancelled).await? == *destinations,
-        "patch destination changed during preparation; no files were changed");
+    let guarded = !bound.is_empty();
+    validate_prepared_guards(revision_guards, approved, cwd, hunks, &prepared, destinations, is_cancelled)?;
+    endpoints::verify_revision(
+        capture_destination_preimages_interruptible(hunks, bound, cwd, fs, sandbox, is_cancelled, Some(&prepared)).await? == *destinations,
+        guarded, || "patch destination changed during preparation; no files were changed".into(),
+    )?;
 
     // Verify the complete read set before the first write. Local endpoint leases
     // exclude participating patch processes through rollback. Per-file checks
@@ -76,14 +79,15 @@ pub(super) async fn apply_hunks_to_files(
                 let update = prepared[previous_update].as_ref().ok_or_else(|| unprepared_update(&path))?;
                 update.new_contents.clone()
             }
-            None => fs.read_file_text(&path, sandbox).await?.into(),
+            None => endpoints::read_text(fs, &path, bound.get(&path), sandbox).await?.into(),
         };
-        verify_prepared_source(&path, previous, &source)?;
+        verify_prepared_source(&path, previous, &source, guarded)?;
     }
 
     // Recheck read-only dependencies and absence as well as mutation sources.
     // Guard endpoints share the existing leases through publication/rollback.
-    validate_revision_guards_interruptible(revision_guards, cwd, fs, sandbox, is_cancelled).await?;
+    validate_revision_guards_interruptible(revision_guards, bound, cwd, fs, sandbox, is_cancelled).await?;
+    approved.revalidate(fs, sandbox, is_cancelled).await?;
 
     // Obtain remote parent custody before any hunk is published. A capacity
     // refusal unwinds only directory leases, never a committed file prefix.
@@ -99,13 +103,14 @@ pub(super) async fn apply_hunks_to_files(
                 Ok(value) => value,
                 Err(error) => {
                     if !error.is::<PatchNoWriteConflict>() {
-                        reconcile_failed_mutation(&error, $path, $before, fs, sandbox, &mut delta.exact, &mut delta.manifest).await;
+                        reconcile_failed_mutation(&error, $path, $before, bound.get($path), fs, sandbox, &mut delta.exact, &mut delta.manifest).await;
                     }
                     return Err(anyhow::Error::from(error));
                 }
             }
         };
     }
+    let mut materialized = HashSet::new();
 
     // Keep executor URIs for recovery; legacy paths are only for diff/event consumers.
     for (hunk_index, hunk) in hunks.iter().enumerate() {
@@ -118,15 +123,15 @@ pub(super) async fn apply_hunks_to_files(
         }
         let path_uri = hunk.resolve_path(cwd)?;
         delta.manifest.begin_hunk(hunk_index);
-        if let Some(mode) = preimage_mode(&path_uri, fs).await {
+        let endpoint = bound.get(&path_uri);
+        // Guarded sources must not take an advisory metadata path that
+        // discards an observed conflict. On Windows a regular file is 100644.
+        if endpoint.is_none() && let Some(mode) = preimage_mode(&path_uri, fs).await {
             delta.preimage_modes.entry(path_uri.to_path_buf()).or_insert(mode);
         }
-        let identity = endpoints::mutation_continuity_identity(fs, &path_uri, sandbox).await?;
-        delta.manifest.bind_endpoint(&path_uri, &identity);
-        let previous = delta.endpoint_identities.insert(path_uri.to_path_buf(), identity);
-        if previous.as_ref().is_some_and(|previous| delta.endpoint_identities.get(&path_uri.to_path_buf()) != Some(previous)) {
-            delta.exact = false;
-        }
+        let identity = &approved.publication_endpoint(fs, &path_uri, sandbox, &materialized).await?;
+        let parent_leases = created_parents.leases.len();
+        bind_endpoint(delta, &path_uri, identity)?;
         match hunk {
             Hunk::AddFile { contents, .. } => {
                 let overwritten_content = destinations.get(&path_uri)
@@ -142,7 +147,7 @@ pub(super) async fn apply_hunks_to_files(
                         &path_uri,
                         overwritten_content.as_deref(),
                         contents.clone().into_bytes(),
-                        codex_exec_server::FileMutationRetention::None,
+                        publication_retention(fs, endpoint, approved.objects.get(&path_uri), identity, FileMutationRetention::None),
                         sandbox,
                         PatchWriteState { delta, retained_deletions, created_parents },
                     )
@@ -150,6 +155,9 @@ pub(super) async fn apply_hunks_to_files(
                     &path_uri,
                     overwritten_content.as_deref()
                 );
+                if created_parents.leases.len() > parent_leases {
+                    approved.record_created_parents(&path_uri, identity, &mut materialized);
+                }
                 if let Some(mode) = preimage_mode(&path_uri, fs).await {
                     delta.preimage_modes.entry(path_uri.to_path_buf()).or_insert(mode);
                 }
@@ -169,20 +177,26 @@ pub(super) async fn apply_hunks_to_files(
                     "Failed to delete file {}",
                     path_uri.inferred_native_path_string()
                 );
-                let metadata = ensure_not_directory(&path_uri, fs, sandbox)
-                    .await
-                    .with_context(delete_context)?;
-                delta.exact &= metadata.is_file && !metadata.is_symlink;
-                let deleted_content = fs.read_file_text(&path_uri, sandbox).await?;
-                anyhow::ensure!(
-                    prepared[hunk_index]
-                        .as_ref()
+                if guarded {
+                    require_regular_source(&path_uri, fs, sandbox).await?;
+                    delta.preimage_modes.entry(path_uri.to_path_buf()).or_insert_with(|| "100644".into());
+                } else {
+                    let metadata = ensure_not_directory(&path_uri, fs, sandbox).await.with_context(delete_context)?;
+                    delta.exact &= metadata.is_file && !metadata.is_symlink;
+                }
+                let deleted_content = endpoints::read_text(fs, &path_uri, endpoint, sandbox).await?;
+                endpoints::verify_revision(
+                    prepared[hunk_index].as_ref()
                         .is_some_and(|source| source.original_contents.as_ref() == deleted_content),
-                    "source changed after patch preparation; refusing to delete {}",
-                    path_uri.inferred_native_path_string()
-                );
+                    guarded, || format!("source changed after patch preparation; refusing to delete {}",
+                        path_uri.inferred_native_path_string()),
+                )?;
                 try_write!(
-                    retain_deletion(fs, &path_uri, &deleted_content, sandbox, delta, retained_deletions)
+                    retain_deletion(
+                        fs, &path_uri, &deleted_content,
+                        publication_retention(fs, endpoint, approved.objects.get(&path_uri), identity, FileMutationRetention::RetainDeleted),
+                        sandbox, delta, retained_deletions,
+                    )
                         .await
                         .with_context(delete_context),
                     &path_uri,
@@ -199,9 +213,16 @@ pub(super) async fn apply_hunks_to_files(
                 });
             }
             Hunk::UpdateFile { .. } => {
-                note_existing_path_delta_support(&path_uri, fs, sandbox, &mut delta.exact).await;
+                if guarded {
+                    require_regular_source(&path_uri, fs, sandbox).await?;
+                    delta.preimage_modes.entry(path_uri.to_path_buf()).or_insert_with(|| "100644".into());
+                } else {
+                    note_existing_path_delta_support(&path_uri, fs, sandbox, &mut delta.exact).await;
+                }
                 let update = prepared[hunk_index].take().ok_or_else(|| unprepared_update(&path_uri))?;
-                verify_prepared_source(&path_uri, &update, &fs.read_file_text(&path_uri, sandbox).await?)?;
+                let source = endpoints::read_text(fs, &path_uri, endpoint, sandbox).await?;
+                verify_prepared_source(&path_uri, &update, &source, guarded)?;
+                drop(source);
                 let AppliedPatch {
                     original_contents,
                     new_contents,
@@ -210,20 +231,9 @@ pub(super) async fn apply_hunks_to_files(
                     if let Some(mode) = preimage_mode(&dest_uri, fs).await {
                         delta.preimage_modes.entry(dest_uri.to_path_buf()).or_insert(mode);
                     }
-                    let destination_identity = endpoints::mutation_continuity_identity(fs, &dest_uri, sandbox).await?;
-                    delta.manifest.bind_endpoint(&dest_uri, &destination_identity);
-                    delta.endpoint_identities.insert(dest_uri.to_path_buf(), destination_identity);
-                    let source_identity =
-                        endpoints::mutation_endpoint_identity(fs, &path_uri, sandbox).await?;
-                    if source_identity
-                        == endpoints::mutation_endpoint_identity(fs, &dest_uri, sandbox).await?
-                    {
-                        return Err(ApplyPatchError::ParseError(InvalidPatchError(format!(
-                            "move source and destination identify the same path: {}",
-                            path_uri.inferred_native_path_string()
-                        )))
-                        .into());
-                    }
+                    let destination_identity = approved.publication_endpoint(fs, &dest_uri, sandbox, &materialized).await?;
+                    bind_endpoint(delta, &dest_uri, &destination_identity)?;
+                    approved.publication_endpoint(fs, &path_uri, sandbox, &materialized).await?;
                     note_existing_path_delta_support(&dest_uri, fs, sandbox, &mut delta.exact).await;
                     let overwritten_move_content = destinations.get(&dest_uri)
                         .context("move destination was not prepared")?.clone();
@@ -233,13 +243,20 @@ pub(super) async fn apply_hunks_to_files(
                             &dest_uri,
                             overwritten_move_content.as_deref(),
                             new_contents.as_bytes().to_vec(),
-                            if overwritten_move_content.is_none() {
-                                codex_exec_server::FileMutationRetention::CopySourceSecurity {
+                            if fs.uses_host_native_paths() {
+                                FileMutationRetention::PatchPublish {
+                                    endpoint: destination_identity.clone(),
+                                    copy_source_security: overwritten_move_content.is_none().then(|| {
+                                        (path_uri.clone(), identity.clone(), original_contents.as_bytes().to_vec())
+                                    }),
+                                }
+                            } else if overwritten_move_content.is_none() {
+                                FileMutationRetention::CopySourceSecurity {
                                     source: path_uri.clone(),
                                     expected: original_contents.as_bytes().to_vec(),
                                 }
                             } else {
-                                codex_exec_server::FileMutationRetention::RetainReplaced
+                                FileMutationRetention::RetainReplaced
                             },
                             sandbox,
                             PatchWriteState { delta, retained_deletions, created_parents },
@@ -248,6 +265,9 @@ pub(super) async fn apply_hunks_to_files(
                         &dest_uri,
                         overwritten_move_content.as_deref()
                     );
+                    if created_parents.leases.len() > parent_leases {
+                        approved.record_created_parents(&dest_uri, &destination_identity, &mut materialized);
+                    }
                     if let Some(mode) = preimage_mode(&dest_uri, fs).await {
                         delta.preimage_modes.entry(dest_uri.to_path_buf()).or_insert(mode);
                     }
@@ -278,15 +298,27 @@ pub(super) async fn apply_hunks_to_files(
                     ensure_not_directory(&path_uri, fs, sandbox)
                         .await
                         .with_context(remove_context)?;
+                    approved.publication_endpoint(fs, &path_uri, sandbox, &materialized).await?;
                     anyhow::ensure!(
-                        endpoints::mutation_endpoint_identity(fs, &path_uri, sandbox).await?
-                            == source_identity
-                            && fs.read_file_text(&path_uri, sandbox).await? == original_contents.as_ref(),
+                        fs.read_file_text(&path_uri, sandbox).await? == original_contents.as_ref(),
                         "move source changed during destination publication; refusing to remove {}",
                         path_uri.inferred_native_path_string()
                     );
+                    // Even an unchanged destination must still hold the move's
+                    // postimage before we retire the only other copy.
+                    anyhow::ensure!(
+                        approved.publication_endpoint(fs, &dest_uri, sandbox, &materialized).await? == destination_identity
+                            && move_postimage_matches(fs, &dest_uri, &destination_identity, &new_contents, sandbox).await?,
+                        "move destination changed during publication; refusing to remove {}",
+                        path_uri.inferred_native_path_string()
+                    );
+                    check_patch_cancelled(is_cancelled)?;
                     try_write!(
-                        retain_deletion(fs, &path_uri, &original_contents, sandbox, delta, retained_deletions)
+                        retain_deletion(
+                            fs, &path_uri, &original_contents,
+                            publication_retention(fs, None, None, identity, FileMutationRetention::RetainDeleted),
+                            sandbox, delta, retained_deletions,
+                        )
                             .await
                             .with_context(remove_context),
                         &path_uri,
@@ -318,7 +350,7 @@ pub(super) async fn apply_hunks_to_files(
                             &path_uri,
                             Some(&original_contents),
                             Some(new_contents.as_bytes().to_vec()),
-                            codex_exec_server::FileMutationRetention::RetainReplaced,
+                            publication_retention(fs, endpoint, approved.objects.get(&path_uri), identity, FileMutationRetention::RetainReplaced),
                             sandbox,
                             &mut delta.exact,
                             &mut delta.manifest,
@@ -355,17 +387,84 @@ pub(super) async fn apply_hunks_to_files(
     Ok(())
 }
 
+async fn move_postimage_matches(
+    fs: &dyn ExecutorFileSystem,
+    path: &PathUri,
+    endpoint: &PathUri,
+    expected: &str,
+    sandbox: Option<&FileSystemSandboxContext>,
+) -> io::Result<bool> {
+    // The published bytes can exceed the ordinary read_file limit. Bound
+    // acquisition by the actual postimage and check the opened native name.
+    if fs.uses_host_native_paths() {
+        return Ok(matches!(
+            fs.read_file_bounded_no_follow(path, expected.len(), sandbox).await?,
+            Some((bytes, Some(opened))) if bytes == expected.as_bytes()
+                && PathUri::from_host_native_path(&opened).as_ref().ok() == Some(endpoint)
+        ));
+    }
+    let metadata = fs.get_metadata(path, sandbox).await?;
+    if !metadata.is_file || metadata.is_symlink {
+        return Ok(false);
+    }
+    let bytes = fs.read_file_bounded(path, expected.len(), sandbox).await?;
+    let metadata = fs.get_metadata(path, sandbox).await?;
+    Ok(metadata.is_file && !metadata.is_symlink
+        && bytes.as_deref() == Some(expected.as_bytes())
+        && fs.canonicalize(path, sandbox).await?.eq(endpoint))
+}
+
+fn bind_endpoint(
+    delta: &mut AppliedPatchDelta,
+    path: &PathUri,
+    identity: &PathUri,
+) -> anyhow::Result<()> {
+    // The legacy delta index must never overwrite an earlier binding that
+    // rollback still needs, even if two provider URIs render to one path.
+    let recorded = delta.endpoint_identities.entry(path.to_path_buf())
+        .or_insert_with(|| identity.to_string());
+    if recorded.as_str() != identity.as_str() {
+        return Err(endpoints::stale_endpoint(path).into());
+    }
+    delta.manifest.bind_endpoint(path, recorded);
+    Ok(())
+}
+
+fn publication_retention(
+    fs: &dyn ExecutorFileSystem,
+    guard: Option<&PathUri>,
+    object: Option<&String>,
+    identity: &PathUri,
+    remote: FileMutationRetention,
+) -> FileMutationRetention {
+    if let Some(guard) = guard {
+        match object {
+            Some(object) => FileMutationRetention::GuardedObject {
+                endpoint: guard.clone(), object: object.clone(),
+            },
+            None => FileMutationRetention::GuardedPublish(guard.clone()),
+        }
+    } else if fs.uses_host_native_paths() {
+        FileMutationRetention::PatchPublish {
+            endpoint: identity.clone(),
+            copy_source_security: None,
+        }
+    } else {
+        remote
+    }
+}
+
 fn unprepared_update(path: &PathUri) -> anyhow::Error {
     anyhow::anyhow!("update was not prepared before writes: {}", path.inferred_native_path_string())
 }
 
-fn verify_prepared_source(path: &PathUri, prepared: &AppliedPatch, source: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        source == prepared.original_contents.as_ref(),
+fn verify_prepared_source(
+    path: &PathUri, prepared: &AppliedPatch, source: &str, guarded: bool,
+) -> anyhow::Result<()> {
+    endpoints::verify_revision(source == prepared.original_contents.as_ref(), guarded, || format!(
         "source changed after verified edit-site preparation; refusing to reselect an update in {}",
         path.inferred_native_path_string()
-    );
-    Ok(())
+    ))
 }
 
 async fn preimage_mode(path: &PathUri, fs: &dyn ExecutorFileSystem) -> Option<String> {
@@ -378,6 +477,18 @@ async fn preimage_mode(path: &PathUri, fs: &dyn ExecutorFileSystem) -> Option<St
         if metadata.permissions().mode() & 0o111 != 0 { return Some("100755".into()); }
     }
     Some("100644".into())
+}
+
+async fn require_regular_source(
+    path: &PathUri,
+    fs: &dyn ExecutorFileSystem,
+    sandbox: Option<&FileSystemSandboxContext>,
+) -> anyhow::Result<()> {
+    match fs.get_metadata(path, sandbox).await {
+        Ok(metadata) if metadata.is_file && !metadata.is_symlink => Ok(()),
+        Err(error) if !endpoints::is_path_conflict(&error) => Err(error.into()),
+        _ => Err(endpoints::stale_endpoint(path).into()),
+    }
 }
 
 async fn ensure_not_directory(

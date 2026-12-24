@@ -23,10 +23,9 @@ mod terminals;
 pub(crate) use self::pages::normalize_thread_turns_status;
 pub(crate) use self::projection::thread_from_stored_thread;
 pub(super) use self::pages::build_thread_resume_initial_turns_page;
-pub(super) use self::pages::build_thread_resume_initial_turns_page_from_history;
+pub(super) use self::pages::finish_indexed_turns_page;
 pub(super) use self::pages::omit_initial_turn_timing;
-pub(super) use self::pages::serialize_thread_turns_cursor;
-pub(super) use self::projection::apply_live_subagent_model;
+pub(crate) use self::projection::apply_live_subagent_model;
 pub(super) use self::projection::preview_from_rollout_items;
 
 use self::history_store::FallbackHistoryProjection;

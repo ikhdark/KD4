@@ -118,6 +118,7 @@ pub(super) fn format_runtime_response(
     required_terminal: Option<CodeModeNestedTerminal>,
     recovery_whole_limit: Option<usize>,
     command_states: &[JsonValue],
+    process_handles: &std::collections::BTreeSet<(u32, uuid::Uuid)>,
     completed_cleanly: bool,
     no_nested_calls: bool,
     all_nested_calls_without_effects: bool,
@@ -293,18 +294,18 @@ pub(super) fn format_runtime_response(
                 "next_action": "address_failure_and_continue_only_needed_work",
             }), "Nested calls had no external effects. Address the reported failure only if needed; reuse successful results.")
         } else {
-            (serde_json::json!({
+            use crate::session::resume_inventory;
+            let mut recovery = serde_json::json!({
                 "nested_effects": NestedEffects::Possible,
                 "retry_safe": false,
                 "next_action": "inspect_retained_results_and_resume_only_unresolved_work",
-                "inspect": {
-                    "tool": "read_file",
-                    "arguments": {
-                        "path": "context:resume-state",
-                        "resume_filter": {"parent_cell_id": continuation_owner_key},
-                    },
-                },
-            }), "Inspect retained results and live handles. Resume only unresolved or failed work; preserve successes and never replay the cell.")
+                "inspect": resume_inventory::inspection(serde_json::json!({"parent_cell_id": continuation_owner_key})),
+            });
+            resume_inventory::include_session_inspections(&mut recovery, command_states.iter()
+                .filter(|state| super::command_owns_work(state))
+                .filter_map(|state| u32::try_from(state["session_id"].as_u64()?).ok())
+                .chain(process_handles.iter().map(|&(id, _)| id)));
+            (recovery, "Inspect retained results and live handles. Resume only unresolved or failed work; preserve successes and never replay the cell.")
         }
     });
     if let Some(error_text) = script_error {
@@ -704,12 +705,5 @@ pub(super) fn code_mode_text_content(items: &[FunctionCallOutputContentItem]) ->
 fn code_mode_text_content_iter<'a>(
     items: impl Iterator<Item = &'a FunctionCallOutputContentItem>,
 ) -> String {
-    items
-        .filter_map(|item| match item {
-            FunctionCallOutputContentItem::InputText { text } => Some(text.as_str()),
-            FunctionCallOutputContentItem::InputImage { .. }
-            | FunctionCallOutputContentItem::EncryptedContent { .. } => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    FunctionCallOutputContentItem::joined_text(items).unwrap_or_default().into_owned()
 }

@@ -1,8 +1,48 @@
 //! Command-owner facts, shared by live output, retained receipts and Code Mode.
 //! A semantic result is neither proof of output custody nor a passing check.
 use serde_json::Value;
+use std::time::Duration;
 
 use crate::status::wire_status;
+
+/// Keep snapshot, terminal bookkeeping and acknowledgement inside the manager's
+/// budget, separate from both the observation window and transport headroom.
+pub const OUTPUT_FINALIZATION_RESERVE: Duration = Duration::from_millis(250);
+/// Leave time to return a yielded handle through dispatch and transport
+/// before a nested call reaches its wrapper's hard deadline.
+pub const NESTED_POLL_MARGIN: Duration = Duration::from_millis(2_000);
+
+wire_status!(ExecObservationReason {
+    NoOutputObserved => "no_output_observed",
+});
+
+wire_status!(GroupWaitMode {
+    Any => "any",
+    All => "all",
+});
+
+impl Default for GroupWaitMode {
+    fn default() -> Self {
+        Self::All
+    }
+}
+
+// Group observations are not per-process outcomes or collection receipts.
+wire_status!(GroupWaitStatus {
+    Completed => "completed",
+    TimedOut => "timed_out",
+    DeadlineExceeded => "deadline_exceeded",
+    Cancelled => "cancelled",
+});
+
+wire_status!(ValidationReceiptStatus {
+    Reused => "reused",
+    Unvalidated => "unvalidated",
+});
+
+wire_status!(DependencyCoverage {
+    Complete => "complete",
+});
 
 wire_status!(CommandResult {
     NoMatch => "no_match",
@@ -12,6 +52,7 @@ wire_status!(CommandResult {
 });
 
 wire_status!(RecoveryScope {
+    DisplayGaps => "display_gaps",
     RetainedCommandLog => "retained_command_log",
     RetainedArtifactMayOverlapDisplay => "retained_artifact_may_overlap_display",
     CollectorScopeMayOverlapDisplay => "collector_scope_may_overlap_display",

@@ -2,7 +2,6 @@
 //! Optional fields retain absence; unknown invocation kinds do not invalidate other statistics.
 
 use super::Client;
-use super::RequestError;
 use http::Method;
 use serde::Deserialize;
 
@@ -89,16 +88,6 @@ impl Client {
         let req = self.request(Method::GET, url).headers(self.headers()?);
         let (body, ct) = self.exec_request(req, "GET", url).await?;
         self.decode_json(url, &ct, &body)
-    }
-
-    /// Read the full profile using the same route as account token usage.
-    pub async fn get_account_profile(&self) -> Result<AccountProfile, RequestError> {
-        let url = self.route_url(PROFILE_ROUTE)?;
-        let url = url.as_str();
-        let request = self.request(Method::GET, url).headers(self.headers()?);
-        let (body, _) = self.exec_request_detailed(request, "GET", url).await?;
-        serde_json::from_str(&body)
-            .map_err(|_| RequestError::Other(anyhow::anyhow!("Invalid account profile response.")))
     }
 }
 

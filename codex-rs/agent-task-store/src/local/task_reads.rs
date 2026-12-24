@@ -1,4 +1,4 @@
-//! Read task snapshots, authorization, evaluation workspaces, and exact attempts.
+//! Read task snapshots, authorization, and exact attempts.
 use super::*;
 
 impl LocalAgentTaskStore {
@@ -11,37 +11,51 @@ impl LocalAgentTaskStore {
         if limit > MAX_OBSERVATION_LIMIT {
             return Err(StoreError::InvalidObservationLimit(limit));
         }
-        let mut transaction = self.pool.begin().await?;
-        let mut assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
+        let transaction = self.pool.begin().await?;
+        let (mut task, transaction) = Self::read_task_snapshot(transaction, assignment_id, limit).await?;
+        transaction.commit().await?;
+        hydrate_task_capsule(&self.pool, &self.coordination_root, &mut task.assignment).await?;
+        Ok(task)
+    }
+
+    /// Hold the same source-sensitive snapshot through plan publication.
+    /// Settlement consumes the receipt, not the separately hydrated capsule.
+    pub async fn guard_spawn_settlement(
+        &self, root: &str, assignment_id: AssignmentId, expected: AttemptId,
+    ) -> StoreResult<Option<(AgentTask, sqlx::Transaction<'static, sqlx::Sqlite>)>> {
+        source_sensitive_write(|eager| Box::pin(async move {
+            let tx = self.pool.begin_with(
+                if eager { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" }
+            ).await?;
+            let (task, mut tx) = Self::read_task_snapshot(tx, assignment_id, 0).await?;
+            if task.assignment.root_session_id != root || task.current_attempt.attempt_id != expected {
+                return Ok(None);
+            }
+            if !eager {
+                lock_attempt_tx(&mut tx, expected).await.map_err(source_promotion_error)?;
+            }
+            Ok(Some((task, tx)))
+        })).await
+    }
+
+    async fn read_task_snapshot(
+        mut transaction: sqlx::Transaction<'static, sqlx::Sqlite>, assignment_id: AssignmentId, limit: usize,
+    ) -> StoreResult<(AgentTask, sqlx::Transaction<'static, sqlx::Sqlite>)> {
+        let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
         let current_attempt = load_current_attempt_tx(&mut transaction, assignment_id).await?;
         let receipt = load_receipt_tx(&mut transaction, &current_attempt).await?
             .map(|(receipt, _)| receipt);
-        let gate_rows =
-            sqlx::query("SELECT body_json FROM gates WHERE assignment_id = ? ORDER BY kind")
-                .bind(assignment_id.to_string())
-                .fetch_all(&mut *transaction)
-                .await?;
-        let mut gates: Vec<AgentGate> = gate_rows
-            .into_iter()
-            .map(|row| decode(row.get::<String, _>("body_json").as_str()))
-            .collect::<StoreResult<Vec<_>>>()?;
+        let mut gates = gates::load_gates_tx(&mut transaction, assignment_id).await?;
         // Sealed verdicts authorize exactly the attempt recorded in history.
         // This also fails closed for corrections persisted by older runtimes.
         for gate in &mut gates {
             if GateKind::ATTEMPT_SCOPED.contains(&gate.kind)
-                && gate.status.is_sealed() {
-                let verdict = sqlx::query_scalar::<_, String>(
-                    "SELECT body_json FROM gate_verdicts WHERE attempt_id = ? AND kind = ?",
-                )
-                .bind(current_attempt.attempt_id.to_string())
-                .bind(encode(&gate.kind)?)
-                .fetch_optional(&mut *transaction)
-                .await?;
-                if verdict.as_deref().map(decode::<AgentGate>).transpose()?.as_ref() != Some(&*gate) {
-                    gate.status = GateStatus::Pending;
-                    gate.sealed_at = None;
-                    gate.reason = "current attempt has no matching gate verdict".into();
-                }
+                && gate.status.is_sealed()
+                && !gates::matches_verdict_tx(&mut transaction, current_attempt.attempt_id, gate).await?
+            {
+                gate.status = GateStatus::Pending;
+                gate.sealed_at = None;
+                gate.reason = "current attempt has no matching gate verdict".into();
             }
         }
         let validation_calls: Vec<ValidationCall> = sqlx::query(
@@ -197,9 +211,7 @@ impl LocalAgentTaskStore {
         let next_required_action = (!actions.is_empty()).then(|| actions.join("; "));
         let stale_reason = (!dependency_blockers.is_empty())
             .then(|| "dependency authority no longer matches admission".to_string());
-        transaction.commit().await?;
-        hydrate_task_capsule(&self.pool, &self.coordination_root, &mut assignment).await?;
-        Ok(AgentTask {
+        Ok((AgentTask {
             assignment,
             dependency_admissions,
             dependency_blockers,
@@ -217,7 +229,7 @@ impl LocalAgentTaskStore {
                 nudge_sent_at,
             },
             observations,
-        })
+        }, transaction))
     }
 
     async fn get_agent_task_authorization_impl(
@@ -270,36 +282,6 @@ LIMIT 1
             repo_root: row.get("repo_root"),
             current_attempt: attempt_from_row(attempt_id, &row)?,
         })
-    }
-
-    /// Resolve an existing evaluation workspace without exposing another task's history.
-    /// Root-session and repository-lineage authority are checked before returning its path.
-    pub async fn evaluation_target_workspace(
-        &self,
-        caller_repo_root: &Path,
-        root_session_id: &str,
-        target_id: AssignmentId,
-    ) -> StoreResult<PathBuf> {
-        let caller = repository_identity_async(caller_repo_root).await?;
-        let mut transaction = self.pool.begin().await?;
-        let target = load_assignment_tx(&mut transaction, target_id).await?;
-        if target.root_session_id != root_session_id || target.repository_id != caller.id {
-            return Err(StoreError::RepositoryMismatch(target_id));
-        }
-        let root = sqlx::query_scalar::<_, String>(
-            "SELECT canonical_root FROM assignment_repositories WHERE assignment_id = ?",
-        )
-        .bind(target_id.to_string())
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or(StoreError::RepositoryBindingMissing(target_id))?;
-        transaction.commit().await?;
-        // Never hold a SQLite connection while waiting on the filesystem/Git.
-        let actual = repository_identity_async(Path::new(&root)).await?;
-        if actual.id != target.repository_id || actual.workspace_id != target.workspace_id {
-            return Err(StoreError::RepositoryMismatch(target_id));
-        }
-        Ok(actual.canonical_root)
     }
 
     pub fn get_agent_task(

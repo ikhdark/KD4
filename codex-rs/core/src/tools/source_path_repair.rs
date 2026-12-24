@@ -19,7 +19,6 @@ mod rust_interfaces;
 mod transitions;
 use std::collections::BTreeSet;
 use std::fmt::Write;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -77,7 +76,19 @@ struct Replacement {
     count: usize,
 }
 
+/// Preserve the first loss of coverage independently of bounded display
+/// samples. This is not an assertion that any particular consumer is broken.
+#[derive(Clone, Deserialize, serde::Serialize)]
+pub(super) struct CoverageGap(String);
+
+impl CoverageGap {
+    fn new(reason: &str) -> Self {
+        Self(reason[..reason.floor_char_boundary(256)].to_owned())
+    }
+}
+
 pub(super) struct Reconciliation {
+    gap: Option<CoverageGap>,
     completion: Option<completion::Preparation>,
     scan: Option<(PathBuf, inventory::Scan)>,
     diagnostics: Vec<String>,
@@ -89,13 +100,30 @@ pub(super) struct Reconciliation {
 impl Reconciliation {
     pub(super) async fn register(
         &mut self, action: &ApplyPatchAction, ctx: &ToolCtx,
-    ) -> std::io::Result<Option<completion::Admission>> {
-        if completion::managed(ctx.turn.as_ref()) && !action.is_empty()
-            && self.completion.is_none() && !self.diagnostics.is_empty()
-        {
-            return Err(std::io::Error::other(self.diagnostics.join("; ")));
+    ) -> Option<completion::Admission> {
+        let prepared = self.completion.is_some();
+        match completion::register(
+            ctx.session.as_ref(), ctx.turn.as_ref(), action, self.completion.take(), self.gap.clone(),
+        ).await {
+            Ok(admission) => admission,
+            Err(error) => {
+                tracing::debug!(target: "codex_core::tools::handlers::source_path_repair", %error, "managed-patch detail not registered");
+                let reason = if prepared {
+                    "managed-patch detail was not registered"
+                } else {
+                    self.diagnostics.last().map(String::as_str)
+                        .unwrap_or("no single checkout could be established for reconciliation")
+                };
+                let gap = self.gap.get_or_insert_with(|| CoverageGap::new(reason));
+                // A coverage record is not a mutation receipt. Keep it even
+                // if admission fails before we have an authenticated intent.
+                if let Err(error) = completion::record_gap(ctx, None, gap.clone()).await {
+                    tracing::warn!(target: "codex_core::tools::handlers::source_path_repair", %error, "managed-patch coverage could not be persisted");
+                    self.diagnostics.push("managed-patch coverage could not be persisted".into());
+                }
+                None
+            }
         }
-        completion::register(ctx.session.as_ref(), ctx.turn.as_ref(), action, self.completion.take()).await
     }
 
     pub(super) fn native_diagnostics(&self) -> &[String] {
@@ -105,27 +133,33 @@ impl Reconciliation {
     /// Called by the mutation owner, before publication of the tool's terminal
     /// outcome. A failed/partial patch cannot certify the desired post-state.
     pub(super) async fn finish(
-        mut self,
+        &mut self,
         ctx: &ToolCtx,
         admission: Option<completion::Admission>,
         applied: bool,
         delta: &codex_apply_patch::AppliedPatchDelta,
     ) -> Option<String> {
         let managed = admission.is_some();
+        let id = admission.as_ref().map(completion::Admission::id);
+        let known_gap = self.gap.is_some();
         if let Some(admission) = admission {
             match admission.finish(ctx.session.as_ref(), delta, applied, &self.diagnostics).await {
-                Ok(diagnostics) => self.diagnostics.extend(diagnostics),
+                Ok((diagnostics, gap)) => {
+                    self.gap = self.gap.take().or(gap);
+                    self.diagnostics.extend(diagnostics);
+                }
                 Err(error) => {
                     tracing::warn!(target: "codex_core::tools::handlers::source_path_repair", %error, "managed-patch evidence could not be settled");
+                    self.gap.get_or_insert_with(|| CoverageGap::new("managed-patch evidence could not be settled durably"));
                     self.diagnostics.push("managed-patch evidence could not be settled durably".into());
                 }
             }
         }
-        let may_have_mutated = !delta.is_exact() || !delta.is_empty();
+        let may_have_mutated = !delta.has_no_effects();
         if may_have_mutated && !applied {
             self.diagnostics
                 .push("partial or failed commit; projected dependencies are not certified".into());
-        } else if may_have_mutated && let Some((root, scan)) = self.scan {
+        } else if may_have_mutated && let Some((root, scan)) = self.scan.take() {
             let verified = tokio::time::timeout(NATIVE_DEADLINE, async move {
                 let permit = RECONCILIATION_SLOTS.acquire().await.ok()?;
                 tokio::task::spawn_blocking(move || {
@@ -137,17 +171,43 @@ impl Reconciliation {
             })
             .await;
             match verified {
-                Ok(Some(diagnostics)) => self.diagnostics.extend(diagnostics),
-                _ => self
-                    .diagnostics
-                    .push("post-commit verification did not complete".into()),
+                Ok(Some(diagnostics)) => {
+                    if let Some(issue) = diagnostics.first() {
+                        self.gap.get_or_insert_with(|| CoverageGap::new(issue));
+                    }
+                    self.diagnostics.extend(diagnostics);
+                }
+                _ => {
+                    let reason = "post-commit verification did not complete";
+                    self.gap.get_or_insert_with(|| CoverageGap::new(reason));
+                    self.diagnostics.push(reason.into());
+                }
             }
         }
-        if !(managed || self.active) || (!may_have_mutated && self.diagnostics.is_empty()) {
+        if !may_have_mutated {
+            self.gap = None;
+        } else if !known_gap && id.is_some() && let Some(gap) = &self.gap
+            && let Err(error) = completion::record_gap(ctx, id, gap.clone()).await
+        {
+            tracing::warn!(target: "codex_core::tools::handlers::source_path_repair", %error, "managed-patch readback gap could not be persisted");
+            self.diagnostics.push("managed-patch coverage could not be persisted".into());
+        }
+        if !(managed || self.active || self.gap.is_some()) || (!may_have_mutated && self.diagnostics.is_empty()) {
             return None;
         }
         // Full integrity is only asserted for the declared static scope.
-        let mut note = if !self.diagnostics.is_empty() {
+        let mut note = if let Some(gap) = &self.gap {
+            let mut note = format!(
+                "Dependency reconciliation incomplete: {}. External and dynamic consumers are not certified.", gap.0,
+            );
+            for diagnostic in &self.diagnostics {
+                if diagnostic != &gap.0 {
+                    note.push_str("\n- ");
+                    note.push_str(diagnostic);
+                }
+            }
+            note
+        } else if !self.diagnostics.is_empty() {
             format!(
                 "Dependency reconciliation: affected state accounted for with diagnostics (coverage limited to checkout-local static references; external and dynamic consumers are not certified):\n- {}",
                 self.diagnostics.join("\n- "),
@@ -163,6 +223,13 @@ impl Reconciliation {
         }
         Some(note)
     }
+
+    pub(super) fn coverage_notice(&self) -> Option<serde_json::Value> {
+        self.gap.as_ref().map(|gap| serde_json::json!({
+            "kind": "dependency_coverage_incomplete",
+            "reason": gap,
+        }))
+    }
 }
 
 const NATIVE_DEADLINE: Duration = Duration::from_secs(8);
@@ -177,6 +244,7 @@ pub(super) async fn prepare(
     untracked: bool,
 ) -> (ApplyPatchAction, Reconciliation) {
     let mut state = Reconciliation {
+        gap: None,
         completion: None,
         scan: None,
         diagnostics: Vec::new(),
@@ -267,7 +335,7 @@ pub(super) async fn prepare(
                 .map_err(|_| "reconciliation worker unavailable")?;
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                inventory::scan(&scan_root, &transitions, &impact.projected, &[])
+                inventory::scan(&scan_root, &transitions, &impact.projected, &[], &impact.scope)
             }).await.map_err(|_| "reference inventory worker failed")
         }) => scan.unwrap_or(Err("reference inventory timed out")),
     };
@@ -279,12 +347,16 @@ pub(super) async fn prepare(
         }
     };
     if managed {
+        state.gap = scan.gap.clone().or(impact.gap);
         match completion::prepare(
             root.to_path_buf(), impact.transitions, std::mem::take(&mut scan.proven_directories),
-            impact.rust_consumers,
+            impact.rust_consumers, scan.scope.clone(),
         ).await {
             Ok(preparation) => state.completion = Some(preparation),
-            Err(reason) => state.diagnostics.push(reason.into()),
+            Err(reason) => {
+                state.gap.get_or_insert_with(|| CoverageGap::new(reason));
+                state.diagnostics.push(reason.into());
+            }
         }
     }
     let mut candidate = None;
@@ -296,18 +368,15 @@ pub(super) async fn prepare(
                 "operation holds an additions-only workspace lease; generated writes were not authorized",
             )
         } else {
-            let args = codex_apply_patch::parse_patch(&action.patch);
             let mut excluded = action
                 .changes()
                 .keys()
                 .filter_map(|path| relative_path(root, path))
                 .collect::<BTreeSet<_>>();
-            if let Ok(args) = args {
-                excluded.extend(args.revision_guards.iter().filter_map(|guard| {
-                    let endpoint = action.cwd.join(guard.path.to_str()?).ok()?;
-                    relative_path(root, &endpoint)
-                }));
-            }
+            excluded.extend(action.revision_guards().iter().filter_map(|guard| {
+                let endpoint = action.cwd.join(guard.path.to_str()?).ok()?;
+                relative_path(root, &endpoint)
+            }));
             let edits = scan.edits.clone();
             tokio::select! {
                 biased;
@@ -446,14 +515,9 @@ pub(super) async fn checkout_for_admission(
 fn git_checkout(directory: &Path) -> Result<Option<PathBuf>, &'static str> {
     // Match the workspace gate's marker semantics and do not treat errors
     // as absence. Walking lexical parents also supports not-yet-created dirs.
-    for root in directory.ancestors() {
-        match std::fs::symlink_metadata(root.join(".git")) {
-            Ok(_) => return Ok(Some(root.to_path_buf())),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(_) => return Err("owning checkout marker could not be inspected"),
-        }
-    }
-    Ok(None)
+    crate::git_workspace::nearest_git_marker(directory, |_| {})
+        .map(|marker| marker.map(|(root, _)| root.to_path_buf()))
+        .map_err(|_| "owning checkout marker could not be inspected")
 }
 
 const INVALID_REPAIR_ENDPOINT: &str = "invalid repair endpoint";
@@ -494,18 +558,22 @@ async fn append_edits(
             ApplyPatchFileChange::Add { .. } => action.destination_preimage(path),
         };
         let Some(old) = old else { continue };
+        let digest = hex::encode(sha2::Sha256::digest(old.as_bytes()));
+        if action.revision_guards().iter().any(|guard| {
+            guard.expected_sha256.as_ref().is_some_and(|hash| hash.as_str() == digest)
+                && action.cwd.join(&guard.path.to_string_lossy()).as_ref().ok() == Some(path)
+        }) {
+            continue;
+        }
         let label = path.inferred_native_path_string().replace('\\', "/");
         if label.contains(['\r', '\n']) {
             return Err("invalid operation preimage guard");
         }
-        writeln!(
-            guards,
-            "*** Guard File: {label}\n*** Expect: sha256:{}",
-            hex::encode(sha2::Sha256::digest(old.as_bytes())),
-        )
+        writeln!(guards, "*** Guard File: {label}\n*** Expect: sha256:{digest}")
             .map_err(|_| "cannot encode operation preimage guard")?;
     }
     let mut suffix = String::new();
+    let bind_endpoints = action.revision_guards().iter().any(|guard| guard.endpoint.is_some());
     let mut endpoints = Vec::with_capacity(edits.len());
     for edit in edits {
         if !portable_relative(&edit.path)
@@ -537,7 +605,6 @@ async fn append_edits(
         {
             return Err("a repair endpoint lacks write authority or resolves elsewhere");
         }
-        endpoints.push(target_uri);
         // Native patch textual paths are absolute and use forward slashes on
         // Windows; JSON serialization keeps literal data out of patch syntax.
         let label = target.as_path().to_str()
@@ -548,6 +615,14 @@ async fn append_edits(
         } else {
             label.into()
         };
+        if bind_endpoints {
+            writeln!(
+                guards,
+                "*** Guard File: {label}\n*** Expect: sha256:{} endpoint:{}",
+                edit.source_sha256, target_uri.as_str(),
+            ).map_err(|_| REPAIR_ENCODING_FAILED)?;
+        }
+        endpoints.push(target_uri);
         writeln!(suffix, "*** Update File: {label}").map_err(|_| REPAIR_ENCODING_FAILED)?;
         for change in edit.changes {
             if change.from.is_empty() || change.from == change.to || change.count != 1 {

@@ -39,6 +39,7 @@ pub enum RawOutputArtifact {
     Pending {
         codex_home: PathBuf,
         thread_id: String,
+        origin_call_id: Option<String>,
     },
     Stored {
         id: ToolOutputArtifactId,
@@ -66,12 +67,14 @@ impl PartialEq for RawOutputArtifact {
                 Self::Pending {
                     codex_home: left_home,
                     thread_id: left_thread,
+                    origin_call_id: left_origin,
                 },
                 Self::Pending {
                     codex_home: right_home,
                     thread_id: right_thread,
+                    origin_call_id: right_origin,
                 },
-            ) => left_home == right_home && left_thread == right_thread,
+            ) => left_home == right_home && left_thread == right_thread && left_origin == right_origin,
             (
                 Self::Stored {
                     id: left_id,
@@ -200,7 +203,20 @@ impl RawOutputArtifact {
         Self::Pending {
             codex_home: codex_home.to_path_buf(),
             thread_id: thread_id.to_string(),
+            origin_call_id: None,
         }
+    }
+
+    /// Only a new launch can own a command stream, not a poll, copied log
+    /// or separately retained receipt for the same tool call.
+    pub fn with_command_origin(mut self, owner: &str, call: &str) -> Self {
+        if let Self::Pending { thread_id, origin_call_id, .. } = &mut self {
+            *origin_call_id = (thread_id == owner && !call.is_empty()
+                && call.len() <= super::capture::COMMAND_STATUS_LIMIT
+                && origin_call_id.as_deref().is_none_or(|previous| previous == call))
+                .then(|| call.to_owned());
+        }
+        self
     }
 
     pub fn is_pending(&self) -> bool {
@@ -259,30 +275,6 @@ impl RawOutputArtifact {
         }
     }
 
-    /// Format a recovery notice only for coordinates supplied by the output
-    /// producer for the retained source, not inferred from the rendered text.
-    pub fn reduction_notice(
-        &self,
-        source: &str,
-        first_omitted_lines: Option<(usize, usize)>,
-    ) -> Option<String> {
-        let Self::Stored { id, bytes, .. } = self else {
-            return None;
-        };
-        if *bytes != source.len() as u64 {
-            return None;
-        }
-        let (start, end) = first_omitted_lines?;
-        // The first recovery request stays bounded even for a large contiguous omission.
-        let end = end.min(start.saturating_add(199));
-        if start == 0 || start > end || source.lines().nth(end - 1).is_none() {
-            return None;
-        }
-        Some(format!(
-            "[command output reduced; recover the first omitted lines with read_tool_output: {{\"artifact_id\":\"{id}\",\"selectors\":[{{\"kind\":\"lines\",\"start\":{start},\"end\":{end}}}]}}. Selection completeness does not mean full artifact delivery; do not rerun the producer.]"
-        ))
-    }
-
     pub fn retained_bytes(&self) -> Option<u64> {
         match self {
             Self::Empty => Some(0),
@@ -310,10 +302,6 @@ impl RawOutputArtifact {
 
     pub fn retention_limit_hit(&self) -> bool {
         self.retention_limit().is_some()
-    }
-
-    pub fn retention_limit_reason(&self) -> Option<&'static str> {
-        self.retention_limit().map(RetentionLimitReason::as_str)
     }
 
     pub fn retention_limit(&self) -> Option<RetentionLimitReason> {

@@ -18,13 +18,18 @@ struct ReceiptInput {
 pub(crate) struct AcceptedInputReceipt {
     key: InputReceipt,
     pub(super) item_id_suffix: String,
+    pub(super) recorded: std::sync::atomic::AtomicBool,
 }
 
 impl AcceptedInputReceipt {
+    pub(super) fn is_steer(&self) -> bool {
+        self.key.kind == ReceiptKind::Steer.as_str()
+    }
+
     pub(super) fn new(mut key: InputReceipt, item_id_suffix: String) -> Arc<Self> {
         // Do not keep a second serialized copy of the queued prompt or context.
         key.payload = None;
-        Arc::new(Self { key, item_id_suffix })
+        Arc::new(Self { key, item_id_suffix, recorded: Default::default() })
     }
 }
 
@@ -55,7 +60,7 @@ impl UserInputIdentity {
     }
 
     pub(super) fn is_receipted_steering(&self) -> bool {
-        self.accepted_receipt().is_some_and(|receipt| receipt.key.kind == ReceiptKind::Steer.as_str())
+        self.accepted_receipt().is_some_and(AcceptedInputReceipt::is_steer)
     }
 
     pub(super) fn accepted_receipt(&self) -> Option<&AcceptedInputReceipt> {
@@ -121,9 +126,36 @@ impl Session {
         // Optional-state fallback remains usable for ordinary submissions. An
         // explicit durable identity could not have been admitted in this mode.
         if self.state_db().is_none() { return Ok(()); }
+        let _gate = self.input_receipt_gate.lock().await;
+        if let Some(state) = self.input_queue.cancellation_state(&self.active_turn, turn_id).await {
+            return self.revoke_pending_turn_input(turn_id, &state).await;
+        }
         self.receipt_db()?.cancel_turn_input_receipts(self.thread_id, turn_id).await.map_err(std::io::Error::other)?;
         Ok(())
     }
+    pub(crate) async fn revoke_pending_turn_input(
+        &self,
+        turn_id: &str,
+        turn_state: &tokio::sync::Mutex<crate::state::TurnState>,
+    ) -> CodexResult<()> {
+        let Some(db) = self.state_db() else { return Ok(()) };
+        let mut steers = self.input_queue.unrecorded_steers(turn_state).await;
+        if !steers.is_empty() {
+            // A dropped recorder waiter can leave its shielded append with
+            // the history owner. Do not erase its pending UI projection.
+            let state = self.state.lock().await;
+            let recorded = state.history.raw_items().iter()
+                .filter_map(|item| item.id().map(|id| id.as_str())).collect::<HashSet<_>>();
+            steers.retain(|receipt| !recorded.contains(receipt_item_id(&receipt.item_id_suffix).as_str()));
+        }
+        let keys = steers.iter().map(|receipt| &receipt.key).collect::<Vec<_>>();
+        db.cancel_pending_turn_input(self.thread_id, turn_id, &keys).await.map_err(std::io::Error::other)?;
+        for receipt in steers {
+            self.note_input_receipt_consumed(&receipt.key, &receipt.item_id_suffix);
+        }
+        Ok(())
+    }
+
     pub(super) fn receipt_db(&self) -> std::io::Result<state_integration::StateDbHandle> {
         self.state_db().ok_or_else(|| std::io::Error::other("durable client submission identities require the state database"))
     }
@@ -157,7 +189,7 @@ impl Session {
         let _gate = self.input_receipt_gate.lock().await;
         if let Some(original) = self.find_start_receipt(client_id, fingerprint).await? { return Ok(original); }
         let receipt = InputReceipt { kind: ReceiptKind::Start.as_str().into(), scope: String::new(), client_id: client_id.into(),
-            fingerprint: fingerprint.into(), turn_id: turn_id.into(), payload: None };
+            fingerprint: fingerprint.into(), turn_id: turn_id.into(), payload: None, repair_only: false };
         let db = self.receipt_db()?;
         let inserted = if replay_only {
             db.insert_input_replay_alias(self.thread_id, &receipt).await
@@ -218,10 +250,25 @@ impl Session {
         Ok((payload, item_id_suffix))
     }
 
+    // No model record is owed on rejection. The durable key, not a rollout
+    // flush or the result of inspecting a later prompt, is the disposition.
+    pub(super) async fn reject_input(self: &Arc<Self>, identity: &UserInputIdentity) -> std::io::Result<()> {
+        let UserInputIdentity::Receipted(receipt) = identity else { return Ok(()) };
+        let receipt = Arc::clone(receipt);
+        let session = Arc::clone(self);
+        self.terminal_tasks.spawn(async move {
+            session.receipt_db()?.consume_input_receipt(session.thread_id, &receipt.key)
+                .await.map_err(std::io::Error::other)?;
+            session.note_input_receipt_consumed(&receipt.key, &receipt.item_id_suffix);
+            Ok::<_, std::io::Error>(())
+        }).await.map_err(std::io::Error::other)?
+    }
+
     pub(super) async fn complete_accepted_input_receipt(&self, receipt: &AcceptedInputReceipt) -> std::io::Result<()> {
         let AcceptedInputReceipt {
             key: receipt,
             item_id_suffix: suffix,
+            ..
         } = receipt;
         // Never mark consumed before the corresponding model-visible history is
         // on stable storage; recovery also recognizes its deterministic item ID.
@@ -253,7 +300,26 @@ impl Session {
         Ok(())
     }
 
-    pub(super) async fn reconcile_input_receipts(&self, history: &[RolloutItem], turn_context: &TurnContext) -> std::io::Result<()> {
+    pub(super) async fn pending_receipts_for_reconstruction(&self) -> std::io::Result<Vec<InputReceipt>> {
+        let Some(db) = self.state_db() else { return Ok(Vec::new()) };
+        let pending = db.pending_input_receipts(self.thread_id).await.map_err(std::io::Error::other)?;
+        if pending.iter().any(|receipt| receipt.payload.is_some()) {
+            // History replacement prunes unreachable origins before receipt
+            // reconciliation can install the interrupted-input archive.
+            let mut state = self.state.lock().await;
+            let mut snapshot = state.tool_history_state();
+            snapshot.pin_pending_context_sources(pending.iter().filter_map(|receipt| receipt.payload.as_deref()));
+            state.set_tool_history_state(snapshot);
+        }
+        Ok(pending)
+    }
+
+    pub(super) async fn reconcile_input_receipts(
+        &self,
+        history: &[RolloutItem],
+        turn_context: &TurnContext,
+        pending: Vec<InputReceipt>,
+    ) -> std::io::Result<()> {
         // A queued startup event has no listener if initialization later fails.
         // The durable lifecycle item is visible on later resumes only if its
         // turn exists. Project orphan notices from that same item on every
@@ -269,7 +335,7 @@ impl Session {
             return self.publish_interrupted_steer_notices(turn_context, notices).await;
         }
         let mut completed = Vec::new();
-        let scanned = self.scan_pending_input_receipts(history, turn_context, &mut completed, notices).await;
+        let scanned = self.scan_pending_input_receipts(history, turn_context, &mut completed, notices, pending).await;
         // A failed scan still settles the receipts it finished, as each
         // per-receipt barrier did; the scan's own error is reported first.
         let settled = self.complete_input_receipts(&completed).await;
@@ -287,6 +353,26 @@ impl Session {
         Ok(())
     }
 
+    // Older steers may predate stricter attachment projection, or have
+    // crashed before image decoding. Only inspect immutable submitted bytes;
+    // never read a local image path during cold reconciliation.
+    async fn steer_can_be_restored(&self, input: &[UserInput]) -> std::io::Result<bool> {
+        if input.is_empty() || Self::validate_attachments(input).is_err() {
+            return Ok(false);
+        }
+        let inline = input.iter().filter(|item| matches!(item, UserInput::Image { .. }))
+            .cloned().collect::<Vec<_>>();
+        if !inline.is_empty()
+            && let Err(error) = self.response_item_from_user_input(inline).await
+        {
+            if error.kind() == std::io::ErrorKind::InvalidInput {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        Ok(true)
+    }
+
     /// Append recovery history for pending receipts in admission order. Receipts
     /// ready for consumption are returned in `completed`, not consumed here.
     async fn scan_pending_input_receipts(
@@ -295,6 +381,7 @@ impl Session {
         turn_context: &TurnContext,
         completed: &mut Vec<(InputReceipt, String)>,
         mut notices: IndexMap<String, String>,
+        pending: Vec<InputReceipt>,
     ) -> std::io::Result<Vec<(String, Vec<TurnInput>)>> {
         let db = self.receipt_db()?;
         // The state DB may have been replaced after corruption. Match the
@@ -327,10 +414,12 @@ impl Session {
         // A startup-only warning has no listener if a later receipt fails.
         // Keep its receipt retryable until the complete scan succeeds.
         let mut notified = Vec::new();
-        for receipt in db.pending_input_receipts(self.thread_id).await.map_err(std::io::Error::other)? {
+        for receipt in pending {
+            let mut migrated = false;
             let payload = receipt.payload.as_deref().map(|data| {
                 codex_protocol::user_input::decode_stored_input::<ReceiptInput>(data, |value| {
-                    codex_protocol::user_input::discard_retired_selections(value.get_mut("input"))
+                    migrated = codex_protocol::user_input::discard_retired_selections(value.get_mut("input"));
+                    migrated
                 })
             }).transpose().map_err(std::io::Error::other)?;
             // A crash between recording model input and completing its UI
@@ -350,8 +439,13 @@ impl Session {
                             if event.turn_id == owner && matches!(&event.item, TurnItem::UserMessage(user) if user.id == id)
                     ))
                 {
-                    let projected = self.preserve_input_attachments(input.input.clone()).await
-                        .map_err(std::io::Error::other)?;
+                    let projected = match self.preserve_input_attachments(input.input.clone()).await {
+                        Ok(projected) => projected,
+                        // Legacy inputs can exceed the current locator budget.
+                        // This is UI repair only, not a new model admission.
+                        Err(CodexErr::InvalidRequest(_)) => input.input.clone(),
+                        Err(error) => return Err(std::io::Error::other(error)),
+                    };
                     let mut user = UserMessageItem::new(&projected);
                     user.id = id;
                     user.client_id = Some(receipt.client_id.clone());
@@ -365,12 +459,28 @@ impl Session {
                     )]).await?;
                 }
             }
+            // Stop can race an ordered append. A revoked steer can repair
+            // the matching UI item above, but cannot be admitted or replayed.
+            if receipt.repair_only {
+                if let Some(payload) = payload {
+                    completed.push((InputReceipt { payload: None, ..receipt }, payload.item_id_suffix));
+                }
+                continue;
+            }
             let start = receipt.kind == ReceiptKind::Start.as_str();
-            // A retired-only steer still owns its identity and any additional
-            // context. Archive it like an interrupted start without creating
-            // a turn, aborting its target, or executing context by itself.
+            // A legacy context-only start had no prompt to record. Do not
+            // synthesize a user boundary for an already completed turn.
+            let context_only = start && !migrated
+                && payload.as_ref().is_some_and(|payload| payload.input.is_empty())
+                && history.iter().any(|item| matches!(item,
+                    RolloutItem::EventMsg(EventMsg::TurnComplete(event)) if event.turn_id == receipt.turn_id));
+            // A retired-only or permanently invalid steer owns its identity
+            // and context, but neither may run alone in a successor turn.
             if let Some(payload) = payload.as_ref()
-                && (start || (payload.input.is_empty() && !cancelled.contains(&receipt.turn_id)))
+                && !context_only
+                && (start || (!cancelled.contains(&receipt.turn_id)
+                    && !recorded.contains(receipt_item_id(&payload.item_id_suffix).as_str())
+                    && !self.steer_can_be_restored(&payload.input).await?))
             {
                 let id = receipt_item_id(&payload.item_id_suffix);
                 let recovery_id = format!("{RECOVERED_STEER_PREFIX}{}", payload.item_id_suffix);
@@ -419,7 +529,7 @@ impl Session {
                         continue;
                     }
                     let mut user_item = UserMessageItem::new(&payload.input);
-                    if Self::validate_attachments(&payload.input).map_err(std::io::Error::other)? {
+                    if !matches!(Self::validate_attachments(&payload.input), Ok(false)) {
                         // The notice already points at the exact accepted input.
                         for item in &mut user_item.content {
                             if let UserInput::LocalPath { content, .. } = item {

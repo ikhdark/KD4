@@ -39,8 +39,7 @@ fn recovery_envelope_fits(
     ceiling: usize,
 ) -> bool {
     recovery_envelope(output, stop)
-        .and_then(|value| serde_json::to_string(&value))
-        .is_ok_and(|text| codex_utils_string::approx_token_count(&text) <= ceiling)
+        .is_ok_and(|value| crate::selector::pricing::response_fits_recovery_token_ceiling(&value, ceiling))
 }
 
 struct RecoveryCheckpoint {
@@ -58,7 +57,9 @@ struct RecoveryCheckpoint {
     reason = "Recovery selectors and envelopes have infallible JSON serialization"
 )]
 fn recovery_size(value: &impl Serialize) -> TokenCountEstimate {
-    TokenCountEstimate::new(&serde_json::to_string(value).expect("recovery value serializes"))
+    TokenCountEstimate::from_byte_count(
+        codex_protocol::artifact::script_pages::serialized_len(value).expect("recovery value serializes"),
+    )
 }
 
 fn continuation_size(selector: Option<&ToolOutputSelector>) -> TokenCountEstimate {
@@ -232,16 +233,24 @@ impl RecoveryContinuationState {
         resumable: bool,
         message: String,
     ) {
-        let selector = selector.map(|selector| {
-            if resumable {
-                self.remaining_owner_selector(selector)
-            } else {
-                selector
-            }
-        });
+        let remaining_selectors = self.remaining_selectors();
+        // A child can overlap a delivered sibling, and its end can be only a
+        // subdivision boundary. Advertise the actual outstanding extent.
+        let selector = if resumable {
+            remaining_selectors.iter().find(|pending| match (selector.as_ref(), *pending) {
+                (Some(ToolOutputSelector::Bytes { start, .. }), ToolOutputSelector::Bytes { start: left, end }) =>
+                    left <= start && start < end,
+                (Some(cursor), owned) => cursor == owned,
+                _ => false,
+            }).cloned()
+                .or_else(|| remaining_selectors.first().cloned())
+        } else {
+            selector
+        };
+        let resumable = resumable && !remaining_selectors.is_empty();
         self.continuation_stop = Some(RecoveryContinuationStopV1 {
             page_selectors: Vec::new(),
-            remaining_selectors: self.remaining_selectors(),
+            remaining_selectors,
             version: 1,
             reason,
             selector,
@@ -261,49 +270,47 @@ impl RecoveryContinuationState {
     // limit. Subtract delivered fragments without widening the original range;
     // unrelated siblings must survive cancellation and output-budget stops.
     fn remaining_selectors(&self) -> Vec<ToolOutputSelector> {
-        let delivered = self.output.delivered_ranges();
+        // Search hydration is delivered context, but is not an exact page
+        // from which reconstruction can satisfy a separate byte owner.
+        let mut fragments = self.output.results.iter()
+            .filter(|page| reconstruction::byte_fragment(page))
+            .filter_map(|page| page.canonical_range.map(|range| (range.start, range.end)))
+            .collect::<Vec<_>>();
+        fragments.sort_unstable();
+        let mut delivered = None;
         let mut remaining = Vec::new();
-        for owner in self.original_selections() {
-            if owner.status == ToolOutputSelectorStatus::Ok && owner.complete {
+        for (index, owner) in self.original_selections().enumerate() {
+            if owner.is_complete() || !owner.status.is_resumable()
+                || self.output.results.iter().enumerate().skip(self.initial_result_count)
+                    .any(|(child, page)| self.result_owners[child] == index && !page.status.is_resumable())
+            {
                 continue;
             }
             if let Some(range) = owner.canonical_range {
-                push_uncovered_bytes(&mut remaining, &delivered, range.start, range.end);
+                push_uncovered_bytes(&mut remaining, &fragments, range.start, range.end);
             } else if owner.status == ToolOutputSelectorStatus::Ok && owner.selector.is_search() {
-                remaining.extend(pending_search_context(owner, &delivered));
+                let ranges = delivered.get_or_insert_with(|| self.output.delivered_ranges());
+                remaining.extend(pending_search_context(owner, ranges));
                 if let Some(cursor) = shortened_search_cursor(owner) {
                     remaining.push(cursor);
                 }
-            } else {
+            } else if owner.continuation.is_some() {
                 remaining.push(owner.selector.clone());
             }
         }
+        // Normalize only the pending byte union. Preserve independent typed
+        // selectors and their pagination limits, not duplicate overlapping work.
+        let mut bytes = Vec::new();
+        remaining.retain(|selector| match selector {
+            ToolOutputSelector::Bytes { start, end } => {
+                bytes.push((*start, *end));
+                false
+            }
+            _ => true,
+        });
+        remaining.extend(crate::normalize_byte_ranges_with_fit(bytes, |_, _| true)
+            .into_iter().map(|(start, end)| ToolOutputSelector::Bytes { start, end }));
         remaining
-    }
-
-    // Internal draining follows bounded child ranges. Across model calls the
-    // continuation must also carry the owner's remaining extent: retrying only
-    // one child would complete that child and silently lose every later page.
-    fn remaining_owner_selector(&self, selector: ToolOutputSelector) -> ToolOutputSelector {
-        let ToolOutputSelector::Bytes { start, end } = &selector else {
-            return selector;
-        };
-        let remaining_end = self
-            .output
-            .results
-            .iter()
-            .enumerate()
-            .find_map(|(index, owner)| {
-                if owner.continuation.as_ref() != Some(&selector) {
-                    return None;
-                }
-                let range = self.output.results[self.result_owners[index]].canonical_range?;
-                (range.start <= *start && *end <= range.end).then_some(range.end)
-            });
-        match remaining_end {
-            Some(end) => ToolOutputSelector::Bytes { start: *start, end },
-            None => selector,
-        }
     }
 
     fn first_pending_selector(&self) -> Option<ToolOutputSelector> {
@@ -546,42 +553,16 @@ impl RecoveryContinuationState {
     }
 
     fn finish(mut self) -> DrainedRecoveryTransaction {
-        if self.continuation_stop.is_none()
-            && let Some((reason, selector)) = self.output.results.iter().find_map(|result| {
-                result.status.stop_reason().map(|reason| (reason, result.selector.clone()))
-            })
-        {
-            // Report the local error after draining independent work, without
-            // replacing a global identity/cancellation/budget stop.
-            self.record_stop(reason, Some(selector));
-        }
-        if self.continuation_stop.is_none() {
-            let mut terminal = None;
-            let delivered = self.output.delivered_ranges();
-            for owner in self.original_selections() {
-                if owner.complete {
-                    continue;
-                }
-                let search = owner.status == ToolOutputSelectorStatus::Ok && owner.selector.is_search();
-                let pending = if search {
-                    shortened_search_cursor(owner)
-                        .or_else(|| pending_search_context(owner, &delivered).into_iter().next())
-                } else {
-                    owner.continuation.clone().or_else(|| match owner.canonical_range {
-                        Some(range) => Some(ToolOutputSelector::Bytes {
-                            start: range.start, end: range.end,
-                        }),
-                        None => owner.child_selectors.first().cloned(),
-                    })
-                };
-                if let Some(selector) = pending {
-                    // A terminal enrichment miss cannot strand a different
-                    // selector's recoverable remainder.
-                    terminal = Some((ContinuationStopReason::Budget, selector));
-                    break;
-                }
-                terminal.get_or_insert_with(|| {
-                    let reason = if search && missing_search_context(owner).is_empty()
+        if self.continuation_stop.is_none() && !self.output.complete {
+            // Local terminal failures stay in their result rows. They must
+            // not hide an executable gap in another original selection.
+            let terminal = self.remaining_selectors().into_iter().next()
+                .map(|selector| (ContinuationStopReason::Budget, selector))
+                .or_else(|| self.output.results.iter().find_map(|result| {
+                    result.status.stop_reason().map(|reason| (reason, result.selector.clone()))
+                }))
+                .or_else(|| self.original_selections().find(|owner| !owner.complete).map(|owner| {
+                    let reason = if owner.selector.is_search() && missing_search_context(owner).is_empty()
                         && owner.value.as_ref().is_some_and(|value| value["enclosing_complete"] == false)
                     {
                         ContinuationStopReason::EnrichmentUnavailable
@@ -589,8 +570,7 @@ impl RecoveryContinuationState {
                         ContinuationStopReason::IncompleteOwnerResult
                     };
                     (reason, owner.selector.clone())
-                });
-            }
+                }));
             if let Some((reason, selector)) = terminal {
                 self.record_stop(reason, Some(selector));
             }

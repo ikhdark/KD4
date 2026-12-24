@@ -7,7 +7,7 @@ use crate::SourceInspectionResult;
 use serde::Deserialize;
 
 /// Exact attempt-owned receipt evidence requested by a root plan disposition.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanWorkerProofTarget {
     pub assignment_id: AssignmentId,
@@ -29,26 +29,6 @@ pub struct VerifiedPlanWorkerProof {
 
 impl LocalAgentTaskStore {
     pub const MAX_PLAN_WORKER_PROOFS: usize = 8;
-
-    /// Guard a single proof for a caller publishing one plan update.
-    pub async fn guard_plan_worker_proof(
-        &self,
-        root_session_id: &str,
-        repository_root: &Path,
-        target: &PlanWorkerProofTarget,
-    ) -> StoreResult<(VerifiedPlanWorkerProof, sqlx::Transaction<'static, sqlx::Sqlite>)> {
-        let (mut proofs, transaction) = self
-            .guard_plan_worker_proofs(
-                root_session_id,
-                repository_root,
-                std::slice::from_ref(target),
-            )
-            .await?;
-        let proof = proofs.pop().ok_or_else(|| {
-            StoreError::CorruptData("missing verified single plan worker proof".into())
-        })?;
-        Ok((proof, transaction))
-    }
 
     /// Verify every citation in one SQLite snapshot. Promote that exact snapshot
     /// to a writer before returning, and keep it through durable plan publication
@@ -85,7 +65,7 @@ impl LocalAgentTaskStore {
         let mut proofs = Vec::with_capacity(targets.len());
         // One batch is one read-only operation in this transaction, until the
         // promotion below. A retry begins a new transaction and a new observation.
-        let mut observation = DependencyObservation::default();
+        let mut observation = DependencyObservation::settlement();
         for target in targets {
             proofs.push(
                 Self::verify_plan_worker_proof_tx(
@@ -99,20 +79,69 @@ impl LocalAgentTaskStore {
             );
         }
         if !eager {
-            lock_attempt_tx(&mut transaction, targets[0].attempt_id).await
+            lock_attempt_for_tx(&mut transaction, targets[0].attempt_id, RecordAccess::Settlement).await
                 .map_err(source_promotion_error)?;
         }
         Ok((proofs, transaction))
     }
 
-    async fn verify_plan_worker_proof_tx(
+    /// Registration binds an existing criterion, not a receipt. Corrections
+    /// may append criteria but cannot replace the policy for this identity.
+    pub async fn validate_plan_worker_requirements(
+        &self,
+        root_session_id: &str,
+        repository_root: &Path,
+        requirements: &[(AssignmentId, &str, &str)],
+    ) -> StoreResult<()> {
+        let repository = repository_identity_async(repository_root).await?;
+        let mut transaction = self.pool.begin().await?;
+        for &(assignment_id, criterion_id, expected) in requirements {
+            let (_, _, requirement) = Self::plan_worker_criterion_tx(
+                &mut transaction, root_session_id, &repository, assignment_id, criterion_id, RecordAccess::Live,
+            ).await?;
+            if requirement != expected {
+                return Err(StoreError::CriterionResultsInvalid(format!(
+                    "{criterion_id}: worker evidence must match the exact inspection requirement {requirement:?}",
+                )));
+            }
+        }
+        transaction.rollback().await?;
+        Ok(())
+    }
+
+    /// Re-observe retained claims in one read snapshot without reserving the
+    /// writer or rejecting unrelated rows when an individual claim is stale.
+    pub async fn observe_plan_worker_proofs(
+        &self,
+        root_session_id: &str,
+        repository_root: &Path,
+        targets: &[&PlanWorkerProofTarget],
+    ) -> StoreResult<HashMap<PlanWorkerProofTarget, StoreResult<VerifiedPlanWorkerProof>>> {
+        let repository = repository_identity_async(repository_root).await?;
+        let mut transaction = self.pool.begin().await?;
+        let mut observation = DependencyObservation::settlement();
+        let mut proofs = HashMap::new();
+        for &target in targets {
+            if let hash_map::Entry::Vacant(entry) = proofs.entry(target.clone()) {
+                let proof = Self::verify_plan_worker_proof_tx(
+                    &mut transaction, root_session_id, &repository, target, &mut observation,
+                ).await;
+                entry.insert(proof);
+            }
+        }
+        transaction.rollback().await?;
+        Ok(proofs)
+    }
+
+    async fn plan_worker_criterion_tx(
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         root_session_id: &str,
         repository: &RepositoryIdentity,
-        target: &PlanWorkerProofTarget,
-        observation: &mut DependencyObservation,
-    ) -> StoreResult<VerifiedPlanWorkerProof> {
-        let assignment = load_assignment_tx(transaction, target.assignment_id).await?;
+        assignment_id: AssignmentId,
+        criterion_id: &str,
+        access: RecordAccess,
+    ) -> StoreResult<(Assignment, Attempt, String)> {
+        let assignment = load_assignment_for_tx(transaction, assignment_id, access).await?;
         if assignment.root_session_id != root_session_id {
             return Err(StoreError::RootSessionMismatch {
                 expected: root_session_id.to_owned(),
@@ -127,23 +156,61 @@ impl LocalAgentTaskStore {
         let root = sqlx::query_scalar::<_, String>(
             "SELECT canonical_root FROM assignment_repositories WHERE assignment_id = ?",
         )
-        .bind(target.assignment_id.to_string())
+        .bind(assignment_id.to_string())
         .fetch_optional(&mut **transaction)
         .await?
-        .ok_or(StoreError::RepositoryBindingMissing(target.assignment_id))?;
+        .ok_or(StoreError::RepositoryBindingMissing(assignment_id))?;
         if Path::new(&root) != repository.canonical_root.as_path()
             || assignment.workspace_id != repository.workspace_id
             || assignment.repository_id != repository.id
         {
-            return Err(StoreError::RepositoryMismatch(target.assignment_id));
+            return Err(StoreError::RepositoryMismatch(assignment_id));
         }
 
-        let attempt = load_current_attempt_tx(transaction, target.assignment_id).await?;
+        let attempt = load_current_attempt_for_tx(transaction, assignment_id, access).await?;
+        let invalid = |detail: &str| {
+            StoreError::CriterionResultsInvalid(format!("{criterion_id}: {detail}"))
+        };
+        let effective = effective_criteria(&assignment, attempt.amendment.as_ref());
+        let mut criteria = effective.iter()
+            .filter(|criterion| criterion.id == criterion_id);
+        let criterion = criteria
+            .next()
+            .ok_or_else(|| invalid("criterion is not in the current attempt contract"))?;
+        if criteria.next().is_some() {
+            return Err(invalid("criterion is ambiguous in the current attempt contract"));
+        }
+        let policy = &criterion.evidence_policy;
+        let requirement = policy.required_evidence.as_ref()
+            .filter(|_| policy.kind == CriterionEvidenceRequirement::SourceInspection
+                && policy.freshness == EvidenceFreshness::Current)
+            .ok_or_else(|| invalid("plan worker proof requires current source_inspection evidence"))?;
+        if !crate::is_inspection_requirement(requirement)
+            || !assignment.required_evidence.contains(requirement)
+        {
+            return Err(invalid("plan worker proof requires an admitted inspect:path requirement"));
+        }
+        let requirement = requirement.clone();
+        Ok((assignment, attempt, requirement))
+    }
+
+    async fn verify_plan_worker_proof_tx(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        root_session_id: &str,
+        repository: &RepositoryIdentity,
+        target: &PlanWorkerProofTarget,
+        observation: &mut DependencyObservation,
+    ) -> StoreResult<VerifiedPlanWorkerProof> {
+        let (assignment, attempt, requirement) = Self::plan_worker_criterion_tx(
+            transaction, root_session_id, repository, target.assignment_id, &target.criterion_id, RecordAccess::Settlement,
+        ).await?;
         if attempt.attempt_id != target.attempt_id {
             return Err(StoreError::AttemptNotActive(target.attempt_id));
         }
         if attempt.state != AttemptState::Completed
             || gates::has_negative_verdict_tx(transaction, attempt.attempt_id).await?
+            || gates::load_gates_tx(transaction, assignment.assignment_id).await?.iter().any(|gate|
+                !GateKind::ATTEMPT_SCOPED.contains(&gate.kind) && GateStatus::REJECTED.contains(&gate.status))
         {
             return Err(StoreError::InvalidAssignment(
                 "plan worker proof requires a completed current attempt".into(),
@@ -169,20 +236,6 @@ impl LocalAgentTaskStore {
         let invalid = |detail: &str| {
             StoreError::CriterionResultsInvalid(format!("{}: {detail}", target.criterion_id))
         };
-        let effective = effective_criteria(&assignment, attempt.amendment.as_ref());
-        let mut criteria = effective.iter()
-            .filter(|criterion| criterion.id == target.criterion_id);
-        let criterion = criteria
-            .next()
-            .ok_or_else(|| invalid("criterion is not in the current attempt contract"))?;
-        if criteria.next().is_some() {
-            return Err(invalid("criterion is ambiguous in the current attempt contract"));
-        }
-        let policy = &criterion.evidence_policy;
-        let requirement = policy.required_evidence.as_ref()
-            .filter(|_| policy.kind == CriterionEvidenceRequirement::SourceInspection
-                && policy.freshness == EvidenceFreshness::Current)
-            .ok_or_else(|| invalid("plan worker proof requires current source_inspection evidence"))?;
         let mut results = receipt
             .criterion_results
             .iter()
@@ -242,7 +295,7 @@ impl LocalAgentTaskStore {
         }
         Ok(VerifiedPlanWorkerProof {
             target: target.clone(),
-            requirement: requirement.clone(),
+            requirement,
             receipt_sha256: hash_bytes(receipt_body.as_bytes()),
             evidence_ref: reference.clone(),
             source_sha256: inspection.source_sha256,
@@ -273,15 +326,53 @@ pub struct AcceptanceReadiness {
     pub observations: Vec<AcceptanceObservation>,
 }
 
+/// One root-state registration per subscription, released with the waiter.
+/// Register before observing authority, including for cross-process commits.
+struct ReadinessWake {
+    store: LocalAgentTaskStore,
+    waiter: DurableWakeWaiter,
+    shutdown: watch::Receiver<bool>,
+    observes_live_source: bool,
+}
+
+impl ReadinessWake {
+    fn register(store: &LocalAgentTaskStore, root: &str) -> Self {
+        Self {
+            store: store.clone(),
+            waiter: store.durable_wake_poller.register(root, true),
+            shutdown: store.durable_wake_poller.shutdown.subscribe(),
+            observes_live_source: false,
+        }
+    }
+
+    async fn begin_observation(&mut self) -> StoreResult<sqlx::Transaction<'static, sqlx::Sqlite>> {
+        // Acknowledge BEFORE opening the snapshot: never swallow a later commit.
+        self.waiter.wake_rx.borrow_and_update();
+        if *self.shutdown.borrow() {
+            return Err(sqlx::Error::PoolClosed.into());
+        }
+        self.observes_live_source = false;
+        Ok(self.store.pool.begin().await?)
+    }
+
+    async fn wait_for_change(&mut self) -> StoreResult<()> {
+        tokio::select! {
+            changed = self.waiter.wake_rx.changed() => {
+                changed.map_err(|_| StoreError::from(sqlx::Error::PoolClosed))
+            }
+            _ = self.shutdown.changed() => Err(sqlx::Error::PoolClosed.into()),
+            // Filesystem-only drift and restoration do not commit a task revision.
+            _ = tokio::time::sleep(EXTERNAL_WAKE_RECHECK_INTERVAL), if self.observes_live_source => Ok(()),
+        }
+    }
+}
+
 /// Reuses the root-state poller, with no task lifetime beyond the caller's wait.
 pub struct AcceptanceSubscription {
-    store: LocalAgentTaskStore,
+    wake: ReadinessWake,
     root: String,
     caller: Option<(AssignmentId, AttemptId)>,
     targets: Vec<AcceptanceTarget>,
-    recheck_source_freshness: bool,
-    waiter: DurableWakeWaiter,
-    shutdown: watch::Receiver<bool>,
 }
 
 impl LocalAgentTaskStore {
@@ -303,23 +394,18 @@ impl LocalAgentTaskStore {
             target.criterion_ids.sort();
             target.criterion_ids.dedup();
         }
-        // Registration precedes every authority read. A commit is either in the
-        // read snapshot or remains pending on this receiver, including cross-process writes.
-        let waiter = self.durable_wake_poller.register(&root, true);
         Ok(AcceptanceSubscription {
-            store: self.clone(), root, caller, targets, waiter, recheck_source_freshness: false,
-            shutdown: self.durable_wake_poller.shutdown.subscribe(),
+            wake: ReadinessWake::register(self, &root),
+            root,
+            caller,
+            targets,
         })
     }
 }
 
 impl AcceptanceSubscription {
     pub async fn observe(&mut self) -> StoreResult<AcceptanceReadiness> {
-        self.waiter.wake_rx.borrow_and_update();
-        if *self.shutdown.borrow() {
-            return Err(sqlx::Error::PoolClosed.into());
-        }
-        let mut transaction = self.store.pool.begin().await?;
+        let mut transaction = self.wake.begin_observation().await?;
         if let Some((assignment_id, attempt_id)) = self.caller {
             let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
             let attempt = load_current_attempt_tx(&mut transaction, assignment_id).await?;
@@ -329,7 +415,6 @@ impl AcceptanceSubscription {
             }
         }
         let mut observations = Vec::new();
-        let mut recheck_source_freshness = false;
         for target in &self.targets {
             let assignment = load_assignment_tx(&mut transaction, target.assignment_id).await?;
             if assignment.root_session_id != self.root {
@@ -359,7 +444,7 @@ impl AcceptanceSubscription {
                 receipt.is_none() && attempt.state == AttemptState::Active,
                 Some(&target.criterion_ids),
             ).await?;
-            recheck_source_freshness |= observes_live_source;
+            self.wake.observes_live_source |= observes_live_source;
             let selected = target.criterion_ids.iter().map(|id| {
                 assessed.iter().find(|assessment| assessment.criterion_id == *id).cloned()
                     .unwrap_or_else(|| crate::CriterionAssessment {
@@ -373,7 +458,6 @@ impl AcceptanceSubscription {
             observations.push(AcceptanceObservation { target: target.clone(), criteria: selected });
         }
         transaction.rollback().await?;
-        self.recheck_source_freshness = recheck_source_freshness;
         let cursor = hash_bytes(&serde_json::to_vec(&observations)?);
         Ok(AcceptanceReadiness {
             cursor,
@@ -390,14 +474,7 @@ impl AcceptanceSubscription {
             if after_cursor.is_none() || state.satisfied && after_cursor != Some(state.cursor.as_str()) {
                 return Ok(state);
             }
-            tokio::select! {
-                changed = self.waiter.wake_rx.changed() => {
-                    changed.map_err(|_| StoreError::from(sqlx::Error::PoolClosed))?;
-                }
-                _ = self.shutdown.changed() => return Err(sqlx::Error::PoolClosed.into()),
-                // External file restoration need not commit a task-store event.
-                _ = tokio::time::sleep(EXTERNAL_WAKE_RECHECK_INTERVAL), if self.recheck_source_freshness => {},
-            }
+            self.wake.wait_for_change().await?;
         }
     }
 }
@@ -416,12 +493,9 @@ pub struct DependencyReadiness {
 
 /// Dropping the subscription releases its poller interest; no detached worker.
 pub struct DependencySubscription {
-    store: LocalAgentTaskStore,
+    wake: ReadinessWake,
     assignment_id: AssignmentId,
     attempt_id: AttemptId,
-    observes_live_source: bool,
-    waiter: DurableWakeWaiter,
-    shutdown: watch::Receiver<bool>,
 }
 
 impl LocalAgentTaskStore {
@@ -433,26 +507,17 @@ impl LocalAgentTaskStore {
         let mut transaction = self.pool.begin().await?;
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
         transaction.rollback().await?;
-        // Subscribe before observing authority. A commit between these steps is
-        // either in that read snapshot or retained by the registered receiver.
-        let waiter = self.durable_wake_poller.register(&assignment.root_session_id, true);
         Ok(DependencySubscription {
-            store: self.clone(), assignment_id, attempt_id, waiter,
-            observes_live_source: false,
-            shutdown: self.durable_wake_poller.shutdown.subscribe(),
+            wake: ReadinessWake::register(self, &assignment.root_session_id),
+            assignment_id,
+            attempt_id,
         })
     }
 }
 
 impl DependencySubscription {
     pub async fn observe(&mut self) -> StoreResult<DependencyReadiness> {
-        // Mark the wake BEFORE the read: never acknowledge a commit absent from
-        // the observation. The transaction owns all transitive acceptance reads.
-        self.waiter.wake_rx.borrow_and_update();
-        if *self.shutdown.borrow() {
-            return Err(sqlx::Error::PoolClosed.into());
-        }
-        let mut transaction = self.store.pool.begin().await?;
+        let mut transaction = self.wake.begin_observation().await?;
         let assignment = load_assignment_tx(&mut transaction, self.assignment_id).await?;
         let attempt = load_current_attempt_tx(&mut transaction, self.assignment_id).await?;
         if attempt.attempt_id != self.attempt_id || attempt.state != AttemptState::Active {
@@ -462,9 +527,8 @@ impl DependencySubscription {
             "SELECT revision FROM root_task_state_revision WHERE root_session_id = ?",
         ).bind(&assignment.root_session_id).fetch_one(&mut *transaction).await?;
         let captured = load_dependency_admissions_tx(&mut transaction, self.assignment_id).await?;
-        self.observes_live_source = false;
         let blockers = observe_dependency_authority_tx(
-            &mut transaction, &assignment, &captured, &mut self.observes_live_source,
+            &mut transaction, &assignment, &captured, &mut self.wake.observes_live_source,
         ).await?;
         transaction.rollback().await?;
         let cursor = hash_bytes(serde_json::to_vec(&(self.assignment_id, self.attempt_id, &blockers))?.as_slice());
@@ -483,15 +547,8 @@ impl DependencySubscription {
                 return Ok(state);
             }
             tracing::trace!(target: "codex_storage_runtime", stage = "dependency_wait_parked",
-                assignment_id = %self.assignment_id, observes_live_source = self.observes_live_source);
-            tokio::select! {
-                changed = self.waiter.wake_rx.changed() => {
-                    changed.map_err(|_| StoreError::from(sqlx::Error::PoolClosed))?;
-                }
-                _ = self.shutdown.changed() => return Err(sqlx::Error::PoolClosed.into()),
-                // Filesystem-only drift and restoration do not commit a task revision.
-                _ = tokio::time::sleep(EXTERNAL_WAKE_RECHECK_INTERVAL), if self.observes_live_source => {},
-            }
+                assignment_id = %self.assignment_id, observes_live_source = self.wake.observes_live_source);
+            self.wake.wait_for_change().await?;
         }
     }
 }

@@ -24,8 +24,6 @@ mod projection;
 
 pub use access::PreparedFileSystemAccess;
 pub use access::ReadDenyMatcher;
-pub(crate) use access::path_component_matches;
-pub(crate) use access::path_is_within_denied_root;
 
 const PROTECTED_METADATA_GIT_PATH_NAME: &str = ".git";
 const PROTECTED_METADATA_AGENTS_PATH_NAME: &str = ".agents";
@@ -328,41 +326,6 @@ impl FileSystemSandboxPolicy {
             })
     }
 
-    /// Preserve explicit read-deny rules from `existing` when a caller
-    /// replaces the allow side of a policy.
-    pub fn preserve_deny_read_restrictions_from(&mut self, existing: &Self) {
-        let has_deny_read_entries = existing
-            .entries
-            .iter()
-            .any(|entry| entry.access == FileSystemAccessMode::Deny);
-        if matches!(self.kind, FileSystemSandboxKind::Unrestricted) && has_deny_read_entries {
-            *self = Self::restricted(vec![FileSystemSandboxEntry {
-                path: FileSystemPath::Special {
-                    value: FileSystemSpecialPath::Root,
-                },
-                access: FileSystemAccessMode::Write,
-            }]);
-        }
-
-        if !matches!(self.kind, FileSystemSandboxKind::Restricted) {
-            return;
-        }
-
-        if self.glob_scan_max_depth.is_none() {
-            self.glob_scan_max_depth = existing.glob_scan_max_depth;
-        }
-
-        for deny_entry in existing
-            .entries
-            .iter()
-            .filter(|entry| entry.access == FileSystemAccessMode::Deny)
-        {
-            if !self.entries.iter().any(|entry| entry == deny_entry) {
-                self.entries.push(deny_entry.clone());
-            }
-        }
-    }
-
     /// Returns true when a restricted policy contains any entry that really
     /// reduces a broader `:root = write` grant.
     ///
@@ -431,20 +394,6 @@ impl FileSystemSandboxPolicy {
                     && !self.has_write_narrowing_entries()
             }
         }
-    }
-
-    /// Returns true when platform-default readable roots should be included.
-    pub fn include_platform_defaults(&self) -> bool {
-        !self.has_full_disk_read_access()
-            && matches!(self.kind, FileSystemSandboxKind::Restricted)
-            && self.entries.iter().any(|entry| {
-                matches!(
-                    &entry.path,
-                    FileSystemPath::Special { value }
-                        if matches!(value, FileSystemSpecialPath::Minimal)
-                            && entry.access.can_read()
-                )
-            })
     }
 
     /// Replaces symbolic `:workspace_roots` entries with concrete entries for
@@ -620,20 +569,12 @@ fn resolve_file_system_special_path(
     }
 }
 
-fn dedup_absolute_paths(
-    paths: Vec<AbsolutePathBuf>,
-    normalize_effective_paths: bool,
-) -> Vec<AbsolutePathBuf> {
+fn dedup_absolute_paths(paths: Vec<AbsolutePathBuf>) -> Vec<AbsolutePathBuf> {
     let mut deduped = Vec::with_capacity(paths.len());
     let mut seen = HashSet::new();
     for path in paths {
-        let dedup_path = if normalize_effective_paths {
-            normalize_effective_absolute_path(path)
-        } else {
-            path
-        };
-        if seen.insert(dedup_path.to_path_buf()) {
-            deduped.push(dedup_path);
+        if seen.insert(path.to_path_buf()) {
+            deduped.push(path);
         }
     }
     deduped
@@ -707,7 +648,7 @@ impl GitdirCache {
             subpaths.push(top_level_codex);
         }
 
-        dedup_absolute_paths(subpaths, /*normalize_effective_paths*/ false)
+        dedup_absolute_paths(subpaths)
     }
 }
 

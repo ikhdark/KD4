@@ -31,9 +31,7 @@ use tokio_tungstenite::tungstenite::error::TlsError;
 use tokio_tungstenite::tungstenite::error::UrlError;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::Uri;
-use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::proxy::ProxyConfig;
 use tokio_tungstenite::tungstenite::stream::Mode;
@@ -53,7 +51,6 @@ pub(crate) async fn connect(
     tls_config: Arc<ClientConfig>,
     proxy_route: OutboundProxyRoute,
     tcp_nodelay: TcpNodelay,
-    local_authorization: Option<HeaderValue>,
     deadline: Instant,
 ) -> Result<(ConnectionInner, bool, Response), WebSocketError> {
     connect_route(
@@ -62,7 +59,6 @@ pub(crate) async fn connect(
         tls_config,
         proxy_route,
         tcp_nodelay,
-        local_authorization,
         deadline,
     )
     .await
@@ -71,18 +67,14 @@ pub(crate) async fn connect(
 
 /// The returned flag is true when the first TCP peer is a proxy.
 async fn connect_route(
-    mut request: Request,
+    request: Request,
     config: WebSocketConfig,
     tls_config: Arc<ClientConfig>,
     proxy_route: OutboundProxyRoute,
     tcp_nodelay: TcpNodelay,
-    local_authorization: Option<HeaderValue>,
     deadline: Instant,
 ) -> Result<(ConnectionInner, bool, Response), WebSocketError> {
     let proxied = matches!(&proxy_route, OutboundProxyRoute::Proxy { .. });
-    if local_authorization.is_some() && proxied {
-        return Err(local_peer_required());
-    }
     if Instant::now() >= deadline {
         return Err(dial_timeout("WebSocket transport setup timed out"));
     }
@@ -108,18 +100,7 @@ async fn connect_route(
         .unwrap_or_else(|_| Err(dial_timeout("WebSocket transport setup timed out")))?
     };
 
-    // Do not put local credentials on the wire unless the exact connected peer
-    // is loopback. This also covers a stream claimed from the warm pool.
-    if let Some(authorization) = local_authorization {
-        let peer = stream.tcp_stream().peer_addr().map_err(WebSocketError::Io)?;
-        if !peer.ip().is_loopback() {
-            return Err(local_peer_required());
-        }
-        request.headers_mut().insert(AUTHORIZATION, authorization);
-    }
-
-    // Send the HTTP upgrade only once, after transport establishment and any
-    // local credential check have succeeded.
+    // Send the HTTP upgrade only once, after transport establishment.
     if Instant::now() >= deadline {
         return Err(dial_timeout("WebSocket upgrade timed out"));
     }
@@ -138,13 +119,6 @@ async fn connect_route(
         schedule_warm_refill(&runtime, key, uri, &tls_config, tcp_nodelay);
     }
     Ok((stream, proxied, response))
-}
-
-fn local_peer_required() -> WebSocketError {
-    WebSocketError::Io(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "credential-bound WebSocket requires a direct loopback peer; use a loopback IP address or private stdio",
-    ))
 }
 
 fn dial_timeout(message: &'static str) -> WebSocketError {

@@ -131,21 +131,6 @@ impl StateRuntime {
         Ok(())
     }
 
-    /// A non-owning reader may verify the binding but never establish one.
-    pub async fn verify_thread_index_rollout_root(&self, canonical_root: &Path) -> anyhow::Result<()> {
-        let bound = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT rollout_root FROM backfill_state WHERE id = 1",
-        )
-        .fetch_one(self.pool.as_ref())
-        .await?;
-        anyhow::ensure!(
-            bound.as_deref().is_some_and(|root| Some(root) == canonical_root.to_str()),
-            "state database is not bound to rollout home {}",
-            canonical_root.display(),
-        );
-        Ok(())
-    }
-
     /// Observe local certification changes without polling SQLite.
     pub fn thread_index_coverage_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.backfill_worker.coverage_changed.subscribe()

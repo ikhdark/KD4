@@ -5,6 +5,10 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::warn;
 use crate::FunctionCallError;
 use codex_protocol::tool_failure::ToolEffectsState;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolOperationHandle;
+use serde::Deserialize;
+use serde_json::Value;
 use crate::tools::context::ToolInvocation;
 use crate::tools::registry::AnyToolResult;
 use crate::tools::router::ToolCall;
@@ -126,6 +130,61 @@ async fn observe_cancelled_process_before_deadline<T>(
     (TokioInstant::now() < deadline).then_some(observed)
 }
 
+// Use only native command receipts. The cell's printed text is untrusted and
+// its recovery directory can already have replaced a result with a reference.
+fn command_operations(state: &Value, operations: &mut Vec<ToolOperationHandle>) {
+    if let Some(failure) = state.get("tool_failure")
+        && let Ok(failure) = ToolFailure::deserialize(failure)
+    {
+        operations.extend(failure.live_operations);
+    }
+    if !crate::tools::code_mode::command_owns_work(state)
+        || state["session_capabilities"]["polling"] != true
+    {
+        return;
+    }
+    let Some(id) = state["session_id"].as_u64().and_then(|id| u32::try_from(id).ok()) else {
+        return;
+    };
+    let Some(incarnation) = state["session_capabilities"]["incarnation"].as_str()
+        .and_then(|id| uuid::Uuid::parse_str(id).ok()) else {
+        return;
+    };
+    let handle = ToolOperationHandle::process_collection(id, incarnation);
+    if state["continuation"] == serde_json::json!(handle) {
+        operations.push(handle);
+    }
+}
+
+// A later poll or packet settlement can retire a prior handle. A finished
+// cache entry has no launch turn and no unread output; an exited but still
+// collectible process keeps its entry. Never poll or consume output here.
+async fn outstanding_operations(
+    manager: &crate::unified_exec::UnifiedExecProcessManager,
+    deadline: TokioInstant,
+    operations: Vec<ToolOperationHandle>,
+) -> Vec<ToolOperationHandle> {
+    let mut seen = std::collections::HashSet::new();
+    let mut outstanding = Vec::new();
+    for operation in operations {
+        if let Some((id, incarnation)) = operation.process_interaction_arguments()
+            .and_then(crate::tools::operation_history::process_handle)
+        {
+            if !seen.insert((id, incarnation)) {
+                continue;
+            }
+            let identity = observe_cancelled_process_before_deadline(
+                deadline, manager.process_identity(id),
+            ).await;
+            if !matches!(identity, Some(Some((current, Some(_)))) if current == incarnation) {
+                continue;
+            }
+        }
+        outstanding.push(operation);
+    }
+    outstanding
+}
+
 pub(super) async fn supervise_cancelled_dispatch_cleanup(
     mut dispatch_handle: AbortOnDropHandle<Result<AnyToolResult, FunctionCallError>>,
     policy: CancelledDispatchCleanupPolicy,
@@ -165,7 +224,7 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
             Ok(Ok(Err(error))) => {
                 let failure = error.failure();
                 output_reference = failure.details.as_ref().and_then(|details| details.get("output_reference")).cloned();
-                live_operations.extend(failure.live_operations.iter().map(|handle| serde_json::json!(handle)));
+                live_operations.extend_from_slice(&failure.live_operations);
                 settlement = CancelledHandlerSettlement::SettledFailure {
                     call_id: call_id.clone(), result: Some(serde_json::json!({"tool_failure":failure})), error: Some(error.to_string()),
                 };
@@ -189,9 +248,66 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
                 });
             }
             Ok(Ok(Ok(result))) => {
-                output_reference = result.result.projection_metadata()
-                    .and_then(|metadata| metadata.essential_inline.get("output_reference").cloned());
-                let value = result.cancellation_result();
+                let mut inline = result.result.projection_metadata()
+                    .map(|metadata| metadata.essential_inline)
+                    .unwrap_or_default();
+                output_reference = inline.get_mut("output_reference").map(Value::take);
+                let router = step_context.tool_router();
+                if crate::tools::code_mode::is_orchestration_tool_name(&tool_name) {
+                    // Native failure identities survive spill and earlier packet
+                    // drains. They are candidates, not proof of current ownership.
+                    if let Some(handles) = inline.get(crate::tools::code_mode::CodeModeService::NESTED_PROCESS_IDENTITIES)
+                        && let Ok(handles) = Vec::<(u32, uuid::Uuid)>::deserialize(handles)
+                    {
+                        live_operations.extend(handles.into_iter().map(|(id, incarnation)| {
+                            ToolOperationHandle::process_collection(id, incarnation)
+                        }));
+                    }
+                    // An interrupted callback may have only a recovery row.
+                    if let Some(states) = inline["nested_commands"].as_array() {
+                        for state in states {
+                            command_operations(state, &mut live_operations);
+                        }
+                    }
+                    if let Some(calls) = inline.pointer("/cancelled_nested_calls/calls").and_then(Value::as_array) {
+                        for call in calls {
+                            if let Some(name) = call["tool_name"].as_str()
+                                && router.and_then(|router| router.native_name(&codex_tools::ToolName::plain(name)))
+                                    .is_some_and(codex_code_mode::is_command_name)
+                                && let Some(state) = call.pointer("/outcome/result")
+                            {
+                                command_operations(state, &mut live_operations);
+                            }
+                        }
+                    }
+                    live_operations = outstanding_operations(
+                        &session.services.unified_exec_manager, cleanup_until, live_operations,
+                    ).await;
+                    // A failed interaction may carry its only handle in a
+                    // typed failure, without a command state in the display.
+                    if let Some(recovery) = inline.get_mut("cell_failure_recovery")
+                        && recovery.get("inspect").is_some()
+                    {
+                        crate::session::resume_inventory::include_session_inspections(
+                            recovery,
+                            live_operations.iter().filter_map(|operation| {
+                                let arguments = operation.process_interaction_arguments()?;
+                                Some(crate::tools::operation_history::process_handle(arguments)?.0)
+                            }),
+                        );
+                    }
+                }
+                let value = result.cancellation_result(&mut inline);
+                // The unpublished launch owner below controls retirement and survivors.
+                if !owns_unified_exec_processes
+                    && router.and_then(|router| router.native_name(&tool_name))
+                        .is_some_and(codex_code_mode::is_command_name)
+                {
+                    command_operations(&value, &mut live_operations);
+                    live_operations = outstanding_operations(
+                        &session.services.unified_exec_manager, cleanup_until, live_operations,
+                    ).await;
+                }
                 effects = recovery_for(Some(&value), None);
                 settlement = if result.success_for_logging() {
                     CancelledHandlerSettlement::SettledSuccess { call_id: result.call_id, result: value }
@@ -311,16 +427,14 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
                         };
                         match observe_cancelled_process_before_deadline(
                             cleanup_until,
-                            manager.process_incarnation(process_id),
+                            manager.process_identity(process_id),
                         )
                         .await
                         {
-                            Some(Some(incarnation)) => {
-                                live_operations.push(serde_json::json!(
-                                    codex_protocol::tool_failure::ToolOperationHandle::process_collection(process_id, incarnation)
-                                ));
+                            Some(Some((incarnation, Some(_)))) => {
+                                live_operations.push(ToolOperationHandle::process_collection(process_id, incarnation));
                             }
-                            Some(None) => {}
+                            Some(_) => {}
                             None => break,
                         }
                     }
@@ -339,6 +453,13 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
                 );
             }
         }
+    }
+    // Explicit error and cleanup-survivor grants can name the same owner.
+    if owns_unified_exec_processes {
+        let mut seen = std::collections::HashSet::new();
+        live_operations.retain(|operation| operation.process_interaction_arguments()
+            .and_then(crate::tools::operation_history::process_handle)
+            .is_none_or(|identity| seen.insert(identity)));
     }
     // The ordinary handler marker is dropped with an aborted dispatch. Close
     // it only after the supervised process cleanup has reached a terminal

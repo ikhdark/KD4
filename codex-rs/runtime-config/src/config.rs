@@ -7,29 +7,20 @@ use codex_config::config_toml::ConfigLockfileToml;
 use codex_config::config_toml::ConfigToml;
 use codex_config::config_toml::DEFAULT_PROJECT_DOC_MAX_BYTES;
 use codex_config::config_toml::ProjectConfig;
-use codex_config::types::History;
 use codex_config::types::McpServerConfig;
-use codex_config::types::ModelAvailabilityNuxConfig;
 use codex_config::types::Notice;
-use codex_config::types::SessionPickerViewMode;
 use codex_config::types::ToolSuggestConfig;
 use codex_config::types::ToolSuggestDisabledTool;
 use codex_config::types::ToolSuggestDiscoverable;
-use codex_config::types::TuiKeymap;
-use codex_config::types::TuiNotificationSettings;
-use codex_config::types::TuiPetAnchor;
-use codex_config::types::UriBasedFileOpener;
 use codex_core_plugins::PluginsConfigInput;
 use codex_features::Feature;
 use codex_http_client::HttpClientFactory;
 use codex_login::AuthManagerConfig;
 use codex_login::AuthRouteConfig;
 use codex_models_manager::ModelsManagerConfig;
-use codex_protocol::config_types::AltScreenMode;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
-use codex_protocol::config_types::TrustLevel;
 use codex_protocol::config_types::Verbosity;
 use codex_protocol::config_types::WebSearchConfig;
 use codex_protocol::openai_models::ReasoningEffort;
@@ -68,7 +59,6 @@ pub use loading::load_config_toml_with_layer_stack;
 pub use managed_features::ManagedFeatures;
 pub use managed_features::resolve_configured_features;
 pub use managed_features::validate_feature_requirements_for_config_toml;
-pub use mcp::load_global_mcp_servers;
 pub use multi_agent_v2::MultiAgentV2Config;
 pub use permission_profile_catalog::PermissionProfileCatalogEntry;
 pub use permission_profile_catalog::permission_profile_catalog;
@@ -197,70 +187,8 @@ pub struct Config {
     /// Whether to inject the `<environment_context>` user block.
     pub include_environment_context: bool,
 
-    /// TUI notification settings, including enabled events, delivery method, and focus condition.
-    pub tui_notifications: TuiNotificationSettings,
-
-    /// Enable ASCII animations and shimmer effects in the TUI.
-    pub animations: bool,
-
-    /// Show startup tooltips in the TUI welcome screen.
-    pub show_tooltips: bool,
-
-    /// Persisted startup availability NUX state for model tooltips.
-    pub model_availability_nux: ModelAvailabilityNuxConfig,
-
-    /// Start the composer in Vim mode (`Normal`) by default.
-    pub tui_vim_mode_default: bool,
-
-    /// Start the TUI in raw scrollback mode for copy-friendly transcript output.
-    pub tui_raw_output_mode: bool,
-
-
-    /// Controls whether the TUI uses the terminal's alternate screen buffer.
-    ///
-    /// This is the same `tui.alternate_screen` value from `config.toml`.
-    /// - `auto` (default): Use alternate screen.
-    /// - `always`: Always use alternate screen.
-    /// - `never`: Never use alternate screen (inline mode, preserves scrollback).
-    pub tui_alternate_screen: AltScreenMode,
-    /// Ordered list of status line item identifiers for the TUI.
-    ///
-    /// When unset, the TUI defaults to: `model-with-reasoning` and `current-dir`.
-    pub tui_status_line: Option<Vec<String>>,
-
-    /// Whether to color status line items with colors from the active syntax theme.
-    pub tui_status_line_use_colors: bool,
-
-    /// Ordered list of terminal title item identifiers for the TUI.
-    ///
-    /// When unset, the TUI defaults to: `activity` and `project`.
-    /// The `activity` item spins while working and shows an action-required
-    /// message when blocked on the user.
+    /// Terminal title identifiers checked by `codex doctor`.
     pub tui_terminal_title: Option<Vec<String>>,
-
-    /// Syntax highlighting theme override (kebab-case name).
-    pub tui_theme: Option<String>,
-
-    /// Pet id preselected by the terminal pet picker.
-    pub tui_pet: Option<String>,
-
-    /// Vertical anchor used by terminal pet rendering.
-    pub tui_pet_anchor: TuiPetAnchor,
-
-    /// Preferred layout for resume/fork session picker results.
-    pub tui_session_picker_view: SessionPickerViewMode,
-
-    /// Terminal resize-reflow tuning knobs.
-    pub terminal_resize_reflow: TerminalResizeReflowConfig,
-
-    /// Keybinding overrides for the TUI.
-    ///
-    /// Precedence is:
-    ///
-    /// 1. context table (`tui.keymap.chat`, `tui.keymap.composer`, etc.)
-    /// 2. `tui.keymap.global`
-    /// 3. built-in defaults
-    pub tui_keymap: TuiKeymap,
 
     /// The absolute directory that should be treated as the current working
     /// directory for the session. All relative paths inside the business-logic
@@ -327,9 +255,6 @@ pub struct Config {
     pub config_lock_toml: Option<Arc<ConfigLockfileToml>>,
     pub(crate) config_lock_user_config_file: Option<AbsolutePathBuf>,
 
-    /// Compatibility settings for legacy command history. KD4 session rollouts are recorded separately.
-    pub history: History,
-
     /// Optional extra configuration fields for the thread.
     pub extra_config: Option<ExtraConfig>,
 
@@ -338,9 +263,6 @@ pub struct Config {
     /// This is a runtime-only knob populated from invocation overrides, not from config files.
     pub bypass_hook_trust: bool,
 
-    /// URI-based opener used for local Markdown links rendered by the TUI.
-    pub file_opener: UriBasedFileOpener,
-
     /// Path to the current Codex executable. This cannot be set in the config
     /// file: it must be set in code via [`ConfigOverrides`].
     pub codex_self_exe: Option<PathBuf>,
@@ -348,8 +270,6 @@ pub struct Config {
     /// Value to use for `reasoning.effort` when making a request using the
     /// Responses API.
     pub model_reasoning_effort: Option<ReasoningEffort>,
-    /// Optional Plan-mode-specific reasoning effort override used by the TUI.
-    ///
 
     /// Optional value to use for `reasoning.summary` when making a request
     /// using the Responses API. When unset, the model catalog default is used.
@@ -395,11 +315,6 @@ pub struct Config {
     /// Collection of various notices we show the user
     pub notices: Notice,
 
-    /// When true, disables burst-paste detection for typed input entirely.
-    /// All characters are inserted as they are received, and no buffering
-    /// or placeholder replacement will occur for fast keypress bursts.
-    pub disable_paste_burst: bool,
-
     /// When `false`, disables analytics across Codex product surfaces in this machine.
     /// Voluntarily left as Optional because the default value might depend on the client.
     pub analytics_enabled: Option<bool>,
@@ -409,22 +324,6 @@ pub struct Config {
 
     /// OTEL configuration (exporter type, endpoint, headers, etc.).
     pub otel: codex_config::types::OtelConfig,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TerminalResizeReflowMaxRows {
-    /// Use the runtime terminal detector to choose a scrollback-sized cap.
-    #[default]
-    Auto,
-    /// Keep all rendered transcript rows during resize reflow.
-    Disabled,
-    /// Keep at most this many rendered transcript rows during resize reflow.
-    Limit(usize),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct TerminalResizeReflowConfig {
-    pub max_rows: TerminalResizeReflowMaxRows,
 }
 
 impl AuthManagerConfig for Config {
@@ -542,20 +441,6 @@ pub fn resolve_profile_v2_config_path(
     )
 }
 
-/// Patch `CODEX_HOME/config.toml` project state to set trust level.
-/// Use with caution.
-pub fn set_project_trust_level(
-    codex_home: &Path,
-    project_path: &Path,
-    trust_level: TrustLevel,
-) -> anyhow::Result<()> {
-    use crate::config::edit::ConfigEditsBuilder;
-
-    ConfigEditsBuilder::new(codex_home)
-        .set_project_trust_level(project_path, trust_level)
-        .apply_blocking()
-}
-
 fn resolve_tool_suggest_config(
     config_toml: &ConfigToml,
     config_layer_stack: &ConfigLayerStack,
@@ -663,11 +548,3 @@ pub async fn find_codex_home_async() -> std::io::Result<AbsolutePathBuf> {
         .await
         .map_err(std::io::Error::other)?
 }
-
-/// Returns the path to the folder where Codex logs are stored. Does not verify
-/// that the directory exists.
-pub fn log_dir(cfg: &Config) -> std::io::Result<PathBuf> {
-    Ok(cfg.log_dir.clone())
-}
-
-

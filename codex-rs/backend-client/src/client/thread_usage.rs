@@ -1,11 +1,7 @@
 //! Authoritative estimated credit and dollar usage for bounded batches of Codex threads.
 
-use super::Client;
 use super::RequestError;
 use anyhow::anyhow;
-use http::Method;
-use http::header::CONTENT_TYPE;
-use http::header::HeaderValue;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -43,46 +39,6 @@ pub(super) struct ThreadUsageQueryRequest<'a> {
 #[derive(Deserialize)]
 struct ThreadUsageQueryResponse {
     threads: Vec<ThreadUsage>,
-}
-
-impl Client {
-    /// Reads authoritative estimated totals without maintaining a second usage ledger.
-    pub async fn get_thread_usage(&self, thread_id: &str) -> Result<ThreadUsage, RequestError> {
-        self.get_threads_usage(&[thread_id])
-            .await?
-            .into_iter()
-            .find(|usage| usage.thread_id == thread_id)
-            .ok_or_else(|| {
-                RequestError::from(anyhow!("thread usage response omitted requested thread"))
-            })
-    }
-
-    /// Reads at most 100 distinct threads; omitted results or fields are unavailable, not zero.
-    pub async fn get_threads_usage(
-        &self,
-        thread_ids: &[&str],
-    ) -> Result<Vec<ThreadUsage>, RequestError> {
-        if thread_ids.is_empty() || thread_ids.len() > 100 {
-            return Err(RequestError::from(anyhow!(
-                "expected 1–100 distinct thread IDs"
-            )));
-        }
-        let requested: std::collections::HashSet<_> = thread_ids.iter().copied().collect();
-        if requested.len() != thread_ids.len() {
-            return Err(RequestError::from(anyhow!(
-                "expected 1–100 distinct thread IDs"
-            )));
-        }
-        let url = self.route_url(THREAD_USAGE_ROUTE)?;
-        let url = url.as_str();
-        let request = self
-            .request(Method::POST, url)
-            .headers(self.headers()?)
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-            .json(&ThreadUsageQueryRequest { thread_ids });
-        let (body, _) = self.exec_request_detailed(request, "POST", url).await?;
-        decode_thread_usage(&body, &requested)
-    }
 }
 
 pub(super) fn decode_thread_usage(

@@ -6,34 +6,19 @@ use crate::TaskOverlapKind;
 use crate::scope::ScopeCaseSemantics;
 
 impl LocalAgentTaskStore {
-    async fn create_assignment_impl(
-        &self,
-        repo_root: &Path,
-        draft: AssignmentDraft,
-    ) -> StoreResult<(Assignment, Attempt)> {
-        let admitted = self
-            .create_assignment_with_admission_impl(repo_root, draft, false, None)
-            .await?;
-        Ok((admitted.assignment, admitted.attempt))
-    }
-
     async fn create_assignment_with_admission_impl(
         &self,
         repo_root: &Path,
         draft: AssignmentDraft,
-        selective: bool,
-        launch: Option<(String, String, String)>,
+        launch: (String, String, String),
     ) -> StoreResult<AdmittedAssignment> {
         let root = repo_root.to_path_buf();
         let (repository, mut assignment, scope_case) = tokio::task::spawn_blocking(move || {
             let repository = repository_identity(&root)?;
             let assignment = draft.normalize(&root)?;
             // Observed before the admission transaction, which must not wait on the filesystem.
-            let scope_case = if selective {
-                CandidateScopeCase::observe(&root, &assignment.read_scope, &assignment.write_scope)
-            } else {
-                CandidateScopeCase::default()
-            };
+            let scope_case =
+                CandidateScopeCase::observe(&root, &assignment.read_scope, &assignment.write_scope);
             Ok::<_, StoreError>((repository, assignment, scope_case))
         })
         .await
@@ -59,20 +44,18 @@ impl LocalAgentTaskStore {
         source_sensitive_write(|eager| {
             Box::pin(self.publish_assignment(
                 &repository, assignment.clone(), &attempt, &scope_case,
-                selective, launch.clone(), eager || !source_sensitive,
+                launch.clone(), eager || !source_sensitive,
             ))
         }).await
     }
 
-    #[expect(clippy::too_many_arguments, reason = "retry receives one immutable admission and its original invocation parameters")]
     async fn publish_assignment(
         &self,
         repository: &RepositoryIdentity,
         mut assignment: Assignment,
         attempt: &Attempt,
         scope_case: &CandidateScopeCase,
-        selective: bool,
-        launch: Option<(String, String, String)>,
+        launch: (String, String, String),
         eager: bool,
     ) -> StoreResult<AdmittedAssignment> {
         let mut transaction = self.pool.begin_with(
@@ -81,24 +64,11 @@ impl LocalAgentTaskStore {
         if eager {
             ensure_task_workspace_tx(&mut transaction, repository).await?;
         }
-        let judged_targets = judged_dependency_targets(&assignment);
-        for &target in judged_targets {
-            // The evaluation handoff can only expose a same-root result.
-            let target = load_assignment_tx(&mut transaction, target).await?;
-            if target.root_session_id != assignment.root_session_id {
-                transaction.rollback().await?;
-                return Err(StoreError::RootSessionMismatch {
-                    expected: assignment.root_session_id.clone(),
-                    requested: target.root_session_id,
-                });
-            }
-        }
         let dependency_admissions = match validate_dependencies_tx(
             &mut transaction,
             assignment.assignment_id,
             Some(&assignment.repository_id),
             &assignment.dependencies,
-            judged_targets,
             &mut false,
         )
         .await
@@ -115,19 +85,8 @@ impl LocalAgentTaskStore {
             ensure_task_workspace_tx(&mut transaction, repository).await
                 .map_err(source_promotion_error)?;
         }
-        let (overlaps, integration_plan) = if selective {
-            selective_admission_tx(
-                &mut transaction,
-                &assignment,
-                scope_case,
-            )
-            .await?
-        } else {
-            (
-                AdmissionOverlapSummary::default(),
-                IntegrationPlan::SingleWriter,
-            )
-        };
+        let (overlaps, integration_plan) =
+            selective_admission_tx(&mut transaction, &assignment, scope_case).await?;
         assignment.integration_plan = integration_plan;
         // Retain the admission-time overlap count in the same durable body so terminal
         // usage metrics can attribute duplicated repository discovery after the
@@ -159,35 +118,34 @@ impl LocalAgentTaskStore {
                 .bind(assignment.assignment_id.to_string()).bind(dependency.assignment_id.to_string())
                 .bind(encode(dependency)?).execute(&mut *transaction).await?;
         }
-        if let Some((agent_path, task_name, owner)) = launch {
-            if agent_path.trim().is_empty() || task_name.trim().is_empty() {
-                return Err(StoreError::InvalidAssignment(
-                    "launch path and name cannot be empty".into(),
-                ));
-            }
-            // A durable owner the in-memory registry no longer reserves (an
-            // unavailable cold child, or a launch whose cleanup failed) is the
-            // caller's name conflict, not a storage failure. UNIQUE stays the guard.
-            let bound = sqlx::query_scalar::<_, String>(
-                "SELECT assignment_id FROM agent_task_bindings WHERE root_session_id = ? AND agent_path = ?",
-            )
-            .bind(&assignment.root_session_id)
-            .bind(&agent_path)
-            .fetch_optional(&mut *transaction)
-            .await?;
-            if let Some(bound) = bound {
-                return Err(StoreError::InvalidAssignment(format!(
-                    "task name `{task_name}` (agent path {agent_path}) is already bound to assignment {bound} in this root session; choose a different task name"
-                )));
-            }
-            // None is the unstarted phase; binding the actual thread precedes input.
-            sqlx::query("INSERT INTO agent_task_bindings (assignment_id, attempt_id, root_session_id, agent_path, task_name, thread_id, bound_at, updated_at, launch_owner) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)")
-                .bind(assignment.assignment_id.to_string()).bind(attempt.attempt_id.to_string())
-                .bind(&assignment.root_session_id).bind(agent_path).bind(task_name)
-                .bind(encode(&attempt.created_at)?).bind(encode(&attempt.created_at)?)
-                .bind(owner)
-                .execute(&mut *transaction).await?;
+        let (agent_path, task_name, owner) = launch;
+        if agent_path.trim().is_empty() || task_name.trim().is_empty() {
+            return Err(StoreError::InvalidAssignment(
+                "launch path and name cannot be empty".into(),
+            ));
         }
+        // A durable owner the in-memory registry no longer reserves (an
+        // unavailable cold child, or a launch whose cleanup failed) is the
+        // caller's name conflict, not a storage failure. UNIQUE stays the guard.
+        let bound = sqlx::query_scalar::<_, String>(
+            "SELECT assignment_id FROM agent_task_bindings WHERE root_session_id = ? AND agent_path = ?",
+        )
+        .bind(&assignment.root_session_id)
+        .bind(&agent_path)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if let Some(bound) = bound {
+            return Err(StoreError::InvalidAssignment(format!(
+                "task name `{task_name}` (agent path {agent_path}) is already bound to assignment {bound} in this root session; choose a different task name"
+            )));
+        }
+        // None is the unstarted phase; binding the actual thread precedes input.
+        sqlx::query("INSERT INTO agent_task_bindings (assignment_id, attempt_id, root_session_id, agent_path, task_name, thread_id, bound_at, updated_at, launch_owner) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)")
+            .bind(assignment.assignment_id.to_string()).bind(attempt.attempt_id.to_string())
+            .bind(&assignment.root_session_id).bind(agent_path).bind(task_name)
+            .bind(encode(&attempt.created_at)?).bind(encode(&attempt.created_at)?)
+            .bind(owner)
+            .execute(&mut *transaction).await?;
         sqlx::query(
             "INSERT INTO workspace_actors (
                 workspace_id, actor_id, root_session_id, kind, assignment_id, attempt_id,
@@ -213,14 +171,10 @@ impl LocalAgentTaskStore {
             &assignment,
             attempt.attempt_id,
             ObservationKind::Accepted,
-            if selective {
-                format!(
-                    "typed assignment admitted; integration={integration_plan:?}; benign_read_overlap={}",
-                    overlaps.benign_read_overlap_count
-                )
-            } else {
-                "typed assignment accepted".to_string()
-            },
+            format!(
+                "typed assignment admitted; integration={integration_plan:?}; benign_read_overlap={}",
+                overlaps.benign_read_overlap_count
+            ),
             None,
         )
         .await?;
@@ -231,20 +185,6 @@ impl LocalAgentTaskStore {
             dependency_admissions,
             overlaps,
             integration_plan,
-        })
-    }
-
-    pub fn create_assignment<'a>(
-        &'a self,
-        repo_root: &'a Path,
-        draft: AssignmentDraft,
-    ) -> TaskStoreFuture<'a, (Assignment, Attempt)> {
-        Box::pin(async move {
-            let result = self.create_assignment_impl(repo_root, draft).await;
-            if result.is_ok() {
-                self.notify_wake_waiters();
-            }
-            result
         })
     }
 
@@ -261,29 +201,7 @@ impl LocalAgentTaskStore {
                 .create_assignment_with_admission_impl(
                     repo_root,
                     draft,
-                    true,
-                    Some((agent_path, task_name, owner)),
-                )
-                .await;
-            if result.is_ok() {
-                self.notify_wake_waiters();
-            }
-            result
-        })
-    }
-
-    pub fn create_admitted_assignment<'a>(
-        &'a self,
-        repo_root: &'a Path,
-        draft: AssignmentDraft,
-    ) -> TaskStoreFuture<'a, AdmittedAssignment> {
-        Box::pin(async move {
-            let result = self
-                .create_assignment_with_admission_impl(
-                    repo_root,
-                    draft,
-                    true,
-                    None,
+                    (agent_path, task_name, owner),
                 )
                 .await;
             if result.is_ok() {

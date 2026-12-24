@@ -69,6 +69,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
   const SourceChange = Object.freeze({
     Unavailable: "unavailable", NewScope: "new_scope", Unknown: "unknown", DifferentSource: "different_source",
     SameHash: "same_hash", Changed: "changed", OutsideScope: "outside_scope",
+    SameRevision: "same_revision", DifferentRevision: "different_revision",
   });
   // An index over existing receipts, never a replacement for their authority.
   // No cell-global cache: a new batch cannot inherit another read's coverage.
@@ -94,12 +95,14 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
         check(initial, "expected a read_files row with value.initial for " + path +
           "; for a direct read_file receipt use its results instead");
         const { environment_id, path: resolved, source_sha256, git_source } = initial;
-        check(typeof environment_id === "string" && environment_id && typeof resolved === "string" && resolved && typeof source_sha256 === "string" &&
-          /^[a-f0-9]{64}$/.test(source_sha256), "missing source identity: " + path);
+        const live = liveFileRevision(initial) !== undefined;
+        check(typeof environment_id === "string" && environment_id && typeof resolved === "string" && resolved &&
+          (live || (typeof source_sha256 === "string" && /^[a-f0-9]{64}$/.test(source_sha256))),
+          "missing source identity: " + path);
         const state = value.unchanged === true ? SourceState.Unchanged :
           value.selection_complete === false ? SourceState.Clipped :
-          row.file_complete && value.file_complete ? SourceState.Full : SourceState.Partial;
-        const info = { path, state, environment_id, resolved, source_sha256,
+          !live && row.file_complete && value.file_complete ? SourceState.Full : SourceState.Partial;
+        const info = { path, state, environment_id, resolved, ...readIdentity(initial),
           ...(initial.module_resolution && { requested_path: initial.requested_path,
             resolved_path: resolved, module_resolution: initial.module_resolution }),
           ...(git_source && { commit: git_source.commit_oid }) };
@@ -117,9 +120,13 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
           const old = before.get(path);
           before.delete(path);
           const status = info.state === SourceState.Rejected ? SourceChange.Unavailable : !old ? SourceChange.NewScope :
-            old.state === SourceState.Rejected || !/^[a-f0-9]{64}$/.test(old.source_sha256) ? SourceChange.Unknown :
+            old.state === SourceState.Rejected ? SourceChange.Unknown :
             old.environment_id !== info.environment_id || old.resolved !== info.resolved ||
             old.commit !== info.commit ? SourceChange.DifferentSource :
+            info.file_revision !== undefined ?
+              typeof old.file_revision !== "string" || !old.file_revision ? SourceChange.Unknown :
+              old.file_revision === info.file_revision ? SourceChange.SameRevision : SourceChange.DifferentRevision :
+            !/^[a-f0-9]{64}$/.test(old.source_sha256) ? SourceChange.Unknown :
             old.source_sha256 === info.source_sha256 ? SourceChange.SameHash : SourceChange.Changed;
           changes.push({ path, status });
         }
@@ -137,6 +144,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
         const entry = available(path);
         const { row, info } = entry;
         const initial = row.value.initial;
+        check(info.file_revision === undefined, "operation requires a snapshot, not live ranges: " + path);
         check(initial.source_sha256 === info.source_sha256 && initial.path === info.resolved &&
           initial.environment_id === info.environment_id && row.path === path, "receipt changed: " + path);
         if (entry.text === undefined) entry.text = full_read_text(row);
@@ -245,7 +253,11 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
           const selected = new Map();
           if (requests === undefined) {
             for (const path of entries.keys()) {
-              const { row } = available(path);
+              const { row, info } = available(path);
+              const initial = row.value?.initial;
+              check(initial?.path === info.resolved && initial.environment_id === info.environment_id &&
+                liveFileRevision(initial) === info.file_revision && initial.source_sha256 === info.source_sha256,
+                "receipt changed: " + path);
               check(Array.isArray(row.value?.line_windows), "expected line_ranges results: " + path);
               selected.set(path, row.value.line_windows);
             }

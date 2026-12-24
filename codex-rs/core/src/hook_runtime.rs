@@ -1,4 +1,6 @@
 mod context;
+mod subagent;
+pub(crate) use subagent::{lifecycle_hooks, lifecycle_owner};
 mod tool_use;
 
 use context::admit_stop_hook_fragments;
@@ -68,6 +70,7 @@ pub(crate) async fn run_pending_session_start_hooks(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
 ) -> bool {
+    subagent::bind_parent(sess, turn_context).await;
     while let Some(session_start_source) = sess.take_pending_session_start_source().await {
         // Pending session-start hooks are reused to dispatch thread-spawn subagent
         // starts. Other subagent sessions are internal/system work and do not run
@@ -91,27 +94,41 @@ pub(crate) async fn run_pending_session_start_hooks(
                 source: session_start_source,
             },
         };
-        let request = codex_hooks::SessionStartRequest {
+        let parent = lifecycle_owner(turn_context);
+        let mut request = codex_hooks::SessionStartRequest {
             session_id: sess.session_id().into(),
-            cwd: turn_context.cwd().clone(),
+            cwd: parent.as_ref().map_or(turn_context, |p| &p.turn).cwd().clone(),
             transcript_path: sess.hook_transcript_path().await,
             model: turn_context.model_info.slug.clone(),
             permission_mode: hook_permission_mode(turn_context),
             target,
         };
-        let hooks = sess.hooks();
-        let preview_runs =
-            hooks.preview_session_start(&request, Some(turn_context.sub_id.as_str()));
-        if run_context_injecting_hook(
-            sess,
-            turn_context,
-            preview_runs,
-            Some(turn_context.paired_lifecycle().start_hook_invocation()),
-            hooks.run_session_start(request, Some(turn_context.sub_id.clone())),
-        )
-        .await
-        .record_session_start_contexts(sess, turn_context)
-        .await
+        let outcome = if let Some(owner) = parent {
+            let hooks = owner.session.hooks();
+            if !hooks.has_handler_for(HookEventName::SubagentStart) {
+                continue;
+            }
+            request.transcript_path = owner.session.hook_transcript_path().await;
+            request.permission_mode = hook_permission_mode(&owner.turn);
+            let child = Arc::clone(sess);
+            let turn = Arc::clone(turn_context);
+            let result = crate::tools::parallel::run_workspace_hook(
+                owner.session, owner.turn, owner.tracker, owner.cancel,
+                async move { dispatch_start(&child, &turn, &hooks, request).await },
+            ).await;
+            match result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    sess.send_event(turn_context, EventMsg::Warning(WarningEvent {
+                        message: format!("SubagentStart hook owner failed: {error}"),
+                    })).await;
+                    return true;
+                }
+            }
+        } else {
+            dispatch_start(sess, turn_context, &sess.hooks(), request).await
+        };
+        if outcome.record_session_start_contexts(sess, turn_context).await
         {
             return true;
         }
@@ -120,10 +137,22 @@ pub(crate) async fn run_pending_session_start_hooks(
     false
 }
 
+async fn dispatch_start(
+    sess: &Arc<Session>, turn: &Arc<TurnContext>, hooks: &codex_hooks::Hooks,
+    request: codex_hooks::SessionStartRequest,
+) -> HookRuntimeOutcome {
+    let preview = hooks.preview_session_start(&request, Some(turn.sub_id.as_str()));
+    run_context_injecting_hook(
+        sess, turn, preview, Some(turn.paired_lifecycle().start_hook_invocation()),
+        hooks.run_session_start(request, Some(turn.sub_id.clone())),
+    ).await
+}
+
 #[instrument(level = "trace", skip_all)]
 pub(crate) async fn run_turn_stop_hooks(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
+    owner_turn: &TurnContext,
     hooks: &codex_hooks::Hooks,
     dispatched_mcp_servers: &HashSet<String>,
     stop_hook_active: bool,
@@ -155,10 +184,10 @@ pub(crate) async fn run_turn_stop_hooks(
     let mut request = codex_hooks::StopRequest {
         session_id: sess.session_id().into(),
         turn_id: turn_context.sub_id.clone(),
-        cwd: turn_context.cwd().clone(),
+        cwd: owner_turn.cwd().clone(),
         transcript_path: None,
         model: turn_context.model_info.slug.clone(),
-        permission_mode: hook_permission_mode(turn_context),
+        permission_mode: hook_permission_mode(owner_turn),
         stop_hook_active,
         last_assistant_message,
         target,
@@ -382,35 +411,6 @@ pub(crate) async fn inspect_pending_input(
         | TurnInput::InternalResponseItem(_)
         | TurnInput::InterAgentCommunication(_) => HookRuntimeOutcome::default(),
     }
-}
-
-pub(crate) async fn record_pending_input(
-    sess: &Arc<Session>,
-    turn_context: &Arc<TurnContext>,
-    pending_input: TurnInput,
-    additional_contexts: Vec<String>,
-    steering: bool,
-) -> std::io::Result<()> {
-    match pending_input {
-        TurnInput::AdditionalContext { values, .. } => {
-            sess.record_additional_context_snapshot(turn_context, values)
-                .await?;
-        }
-        TurnInput::UserInput { content, identity, .. } => {
-            let content = sess.preserve_input_attachments(content).await.map_err(std::io::Error::other)?;
-            sess.record_user_prompt_and_emit_turn_item(turn_context, content.as_slice(), identity, steering)
-                .await?;
-        }
-        TurnInput::ResponseItem(item) | TurnInput::InternalResponseItem(item) => {
-            sess.record_conversation_items_ordered(turn_context, std::slice::from_ref(&item))
-                .await?;
-        }
-        TurnInput::InterAgentCommunication(communication) => {
-            sess.record_inter_agent_communication(turn_context, communication)
-                .await?;
-        }
-    }
-    record_additional_contexts(sess, turn_context, additional_contexts).await
 }
 
 async fn run_context_injecting_hook<Fut>(

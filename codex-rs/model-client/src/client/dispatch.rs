@@ -34,6 +34,7 @@ use tracing::trace;
 
 use crate::client_common::Prompt;
 use crate::client_common::ResponseStream;
+use crate::client_common::SelectedInputRepresentation;
 use crate::responses_metadata::CodexResponsesMetadata;
 use super::attempt::ModelAttemptClock;
 use super::attempt::ModelAttemptState;
@@ -42,7 +43,6 @@ use super::attempt::finish_failed_model_attempt;
 use super::attempt::map_response_stream;
 use super::auth_recovery::AuthRequestTelemetryContext;
 use super::auth_recovery::recover_connection_error;
-use super::request_measurements::SelectedInputRepresentation;
 use super::request_measurements::SelectedOutputTools;
 use super::retained_capture::RetainedRequestCapture;
 use super::retained_capture::RetainedRequestIdentity;
@@ -50,7 +50,7 @@ use super::retained_capture::join_request_capture;
 use super::telemetry::{ApiTelemetry, session_telemetry_for_request};
 use super::transport::build_routing_hint_header;
 use super::{
-    AttemptPreparedCallback, ModelClient, ModelClientSession, PreparedStartupWebsocketAttempt,
+    AttemptPreparedCallback, ModelClient, ModelClientSession,
     WebsocketConnectParams, new_attempt_identity, new_sampling_request_id,
 };
 use accounting::AttemptAccounting;
@@ -87,7 +87,7 @@ impl ModelClientSession {
             transport = "responses_websocket",
             api.path = "responses",
             turn.has_metadata_header = responses_metadata.has_turn_metadata(),
-            websocket.warmup = warmup
+            websocket.warmup = false
         )
     )]
     pub(super) async fn stream_responses_websocket(
@@ -101,7 +101,6 @@ impl ModelClientSession {
         summary: ReasoningSummaryConfig,
         service_tier: Option<String>,
         responses_metadata: &CodexResponsesMetadata,
-        warmup: bool,
         request_trace: Option<W3cTraceContext>,
         attempt_prepared: Option<AttemptPreparedCallback>,
     ) -> Result<ResponseStream> {
@@ -112,42 +111,20 @@ impl ModelClientSession {
             .map(AuthManager::unauthorized_recovery);
         let mut pending_retry = None;
         loop {
-            // `generate=false` warmup is transport setup rather than a sampling attempt.
-            let attempt_clock = (!warmup).then(ModelAttemptClock::new);
+            let attempt_clock = ModelAttemptClock::new();
             // Allocate correlation before connection setup, without registering
             // a physical dispatch. Failed setup receipts remain outside the
             // independently counted transport-attempt inventory.
-            let attempt_identity = attempt_clock
-                .as_ref()
-                .map(|_| new_attempt_identity(sampling_request_id));
-            let prepared_attempt = if warmup {
-                None
-            } else {
-                self.prepared_startup_websocket_attempt.take()
-            };
-            let PreparedStartupWebsocketAttempt {
-                client_setup,
-                transport_readiness_guard,
-                request_transformation_guard,
-            } = match prepared_attempt {
-                Some(prepared) => prepared,
-                None => {
-                    let transport_readiness_guard = self.turn_timing.as_ref().map(|timing| {
-                        timing.begin_local_phase(TurnLocalPhase::TransportReadiness)
-                    });
-                    let client_setup = self.client.current_client_setup().await?;
-                    let request_transformation_guard =
-                        self.turn_timing.as_ref().map(|timing| {
-                            timing.begin_local_phase(TurnLocalPhase::RequestTransformation)
-                        });
-                    PreparedStartupWebsocketAttempt {
-                        client_setup,
-                        transport_readiness_guard,
-                        request_transformation_guard,
-                    }
-                }
-            };
-            // Setup is reusable; request inputs may have changed since the claim.
+            let attempt_identity = new_attempt_identity(sampling_request_id);
+            let transport_readiness_guard = self.turn_timing.as_ref().map(|timing| {
+                timing.begin_local_phase(TurnLocalPhase::TransportReadiness)
+            });
+            let client_setup = self.client.current_client_setup().await?;
+            let request_transformation_guard =
+                self.turn_timing.as_ref().map(|timing| {
+                    timing.begin_local_phase(TurnLocalPhase::RequestTransformation)
+                });
+            let mut selected_representation = SelectedInputRepresentation::Projected;
             let mut request = self.client.build_responses_request(
                 &client_setup,
                 prompt,
@@ -156,28 +133,19 @@ impl ModelClientSession {
                 summary,
                 service_tier.clone(),
                 responses_metadata,
+                selected_representation,
             ).await?;
-            let mut cache_comparison = if warmup {
-                None
-            } else {
-                self.client.attach_cache_comparison(&client_setup, model_info, &mut request)
-            };
+            let mut cache_comparison =
+                self.client.attach_cache_comparison(&client_setup, model_info, &mut request);
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.api_auth.as_ref(),
                 pending_retry,
             );
-            if !warmup {
-                self.dispatched_account = client_setup.auth.as_ref()
-                    .and_then(crate::account_identity::AccountChangeIdentity::from_auth);
-                self.websocket_ancestry_auth_mode =
-                    client_setup.auth.as_ref().map(CodexAuth::auth_mode);
-            }
-            let request_session_telemetry = if warmup {
-                // `generate=false` prewarm is connection setup, not an inference request.
-                session_telemetry.clone()
-            } else {
-                session_telemetry_for_request(session_telemetry, &request)
-            };
+            self.dispatched_account = client_setup.auth.as_ref()
+                .and_then(crate::account_identity::AccountChangeIdentity::from_auth);
+            self.websocket_ancestry_auth_mode =
+                client_setup.auth.as_ref().map(CodexAuth::auth_mode);
+            let request_session_telemetry = session_telemetry_for_request(session_telemetry, &request);
             let client_metadata = self
                 .client
                 .build_ws_client_metadata(responses_metadata);
@@ -189,22 +157,17 @@ impl ModelClientSession {
                 ..ResponseCreateWsRequest::from(&request)
             };
             drop(request_transformation_guard);
-            if warmup {
-                ws_payload.generate = Some(false);
-            }
-
-            if let Some(clock) = attempt_clock.as_ref() {
-                clock.mark_connection_setup_started();
-            }
+            attempt_clock.mark_connection_setup_started();
             let request_auth_for_recovery = Arc::clone(&client_setup.api_auth);
             let request_auth_snapshot = client_setup.auth.clone();
             let connection_started = Instant::now();
             let had_connection = self.websocket_session.connection.is_some();
             let (dial_observer, dial_health) =
-                self.foreground_dial_observers(attempt_identity.as_ref());
+                self.foreground_dial_observers(&attempt_identity);
             // The connector's future is large in Windows debug builds. Keep
             // it off the stack before the timing scopes wrap it by value.
             let connection_future = Box::pin(self.websocket_connection(WebsocketConnectParams {
+                model: &request.model,
                 session_telemetry,
                 routing_hint: build_routing_hint_header(
                     client_setup.auth.as_ref(),
@@ -238,19 +201,17 @@ impl ModelClientSession {
                 connection_future.await
             }
             .map(|_| ());
-            if let Some(clock) = attempt_clock.as_ref() {
-                clock.mark_connection_setup_finished();
-                if connection_result.is_ok() {
-                    clock.record_routing_hint(
-                        "websocket_handshake",
-                        self.websocket_session.routing_hint.as_ref(),
-                    );
-                }
+            attempt_clock.mark_connection_setup_finished();
+            if connection_result.is_ok() {
+                attempt_clock.record_routing_hint(
+                    "websocket_handshake",
+                    self.websocket_session.routing_hint.as_ref(),
+                );
             }
-            if !warmup && let (Some(timing), Some(identity)) = (&self.turn_timing, &attempt_identity) {
+            if let Some(timing) = &self.turn_timing {
                 self.websocket_session.record_foreground_connection(
                     timing,
-                    identity,
+                    &attempt_identity,
                     connection_started,
                     had_connection,
                     connection_result.is_ok(),
@@ -271,22 +232,11 @@ impl ModelClientSession {
                 }
             }
 
-            // Keep inherited affinity separate from freshly issued turn state:
-            // a later pre-send retry can resolve to a different setup.
-            if self.predecessor_repair_affinity.as_ref().is_some_and(|affinity| {
-                self.websocket_session.setup_fingerprint != Some(affinity.setup)
-                    || request.model != affinity.model
-            }) {
-                self.predecessor_repair_affinity = None;
-            }
-            let turn_state = self.turn_state.get().or_else(|| {
-                self.predecessor_repair_affinity.as_ref().map(|affinity| &affinity.turn_state)
-            });
-            if let Some(turn_state) = turn_state {
+            if let Some(turn_state) = self.turn_state.get() {
                 ws_payload
                     .client_metadata
                     .get_or_insert_with(HashMap::new)
-                    .insert(X_CODEX_TURN_STATE_HEADER.to_string(), turn_state.clone());
+                    .insert(X_CODEX_TURN_STATE_HEADER.to_string(), turn_state.to_owned());
             }
 
             let request_transformation_guard = self
@@ -298,6 +248,7 @@ impl ModelClientSession {
             let tool_history_substitutions = prompt.tool_history_substitutions_for_request(
                 /* use_stable_context_fallback */ false,
             );
+            let tool_history_replay = SelectedInputRepresentation::BothFallbacks;
             let build_tool_history_fail_open_request: Option<
                 std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResponsesApiRequest>> + Send + '_>>,
             > = if tool_history_substitutions.is_empty() {
@@ -309,7 +260,7 @@ impl ModelClientSession {
                 let fallback_service_tier = service_tier.clone();
                 let comparison_options = request.prompt_cache_options.clone();
                 Some(Box::pin(async move {
-                    let mut fallback_request = client.build_responses_request_with_fallbacks(
+                    let mut fallback_request = client.build_responses_request(
                         fallback_setup,
                         prompt,
                         model_info,
@@ -317,8 +268,7 @@ impl ModelClientSession {
                         summary,
                         fallback_service_tier,
                         responses_metadata,
-                        /* use_stable_context_fallback */ true,
-                        /* use_tool_history_fallback */ true,
+                        tool_history_replay,
                     ).await?;
                     fallback_request.prompt_cache_options = comparison_options;
                     client.prepare_response_items_for_request(&mut fallback_request.input);
@@ -332,14 +282,9 @@ impl ModelClientSession {
                     prompt,
                     build_tool_history_fail_open_request,
                 ).await?;
-            let mut selected_representation = SelectedInputRepresentation::default();
             if let Some(fallback_request) = tool_history_fail_open_override {
                 request = fallback_request;
-                // Built above with both fallbacks enabled.
-                selected_representation = SelectedInputRepresentation {
-                    stable_context_fallback: true,
-                    tool_history_fallback: true,
-                };
+                selected_representation = tool_history_replay;
             }
             let inherited_stable_context_matches = self
                 .websocket_session
@@ -356,26 +301,27 @@ impl ModelClientSession {
             {
                 trace!(target: "codex_core::client", "discarding unproven provider inheritance before stable-context dispatch");
                 final_payload.previous_response_id = None;
-                let mut fallback_request = self.client.build_responses_request_with_input(
-                    &client_setup,
-                    prompt,
-                    model_info,
-                    effort.clone(),
-                    summary,
-                    service_tier.clone(),
-                    responses_metadata,
-                    /* use_stable_context_fallback */ true,
-                ).await?;
-                fallback_request.prompt_cache_options = request.prompt_cache_options.clone();
-                self.client
-                    .prepare_response_items_for_request(&mut fallback_request.input);
-                final_payload.input = fallback_request.input.clone();
-                request = fallback_request;
+                // A replay that already removed tool-history substitutions must
+                // stay unreplaced when we also discard provider inheritance.
+                if !selected_representation.uses_tool_history_fallback() {
+                    selected_representation = SelectedInputRepresentation::StableContextFallback;
+                    let mut fallback_request = self.client.build_responses_request(
+                        &client_setup,
+                        prompt,
+                        model_info,
+                        effort.clone(),
+                        summary,
+                        service_tier.clone(),
+                        responses_metadata,
+                        selected_representation,
+                    ).await?;
+                    fallback_request.prompt_cache_options = request.prompt_cache_options.clone();
+                    self.client
+                        .prepare_response_items_for_request(&mut fallback_request.input);
+                    request = fallback_request;
+                }
+                final_payload.input = request.input.clone();
                 verified_history = None;
-                selected_representation = SelectedInputRepresentation {
-                    stable_context_fallback: true,
-                    tool_history_fallback: false,
-                };
             }
             let previous_response_id_present = final_payload.previous_response_id.is_some();
             let baseline_generation = self
@@ -404,19 +350,12 @@ impl ModelClientSession {
             }
             self.client
                 .prepare_response_items_for_request(&mut final_payload.input);
-            if let Some(clock) = attempt_clock.as_ref() {
-                clock.record_request_projection(final_payload, service_tier.as_deref());
-            }
-            let logical_request_for_measurement = if warmup {
-                None
-            } else {
-                // Preserve the full logical request for accounting even when the WebSocket
-                // transport sends a delta, and normalize it exactly like the wire payload.
-                let mut logical_request = request.clone();
-                self.client
-                    .prepare_response_items_for_request(&mut logical_request.input);
-                Some(logical_request)
-            };
+            attempt_clock.record_request_projection(final_payload, service_tier.as_deref());
+            // Preserve the full logical request for accounting even when the WebSocket
+            // transport sends a delta, and normalize it exactly like the wire payload.
+            let mut logical_request = request.clone();
+            self.client
+                .prepare_response_items_for_request(&mut logical_request.input);
             drop(request_transformation_guard);
             let websocket_connection =
                 self.websocket_session.connection.as_ref().ok_or_else(|| {
@@ -436,69 +375,55 @@ impl ModelClientSession {
                 previous_response_id_present,
                 selected_representation,
             };
-            let mut essential_attempt = attempt_identity
-                .as_ref()
-                .zip(attempt_clock.as_ref())
-                .map(|(identity, clock)| accounting.essential(self, identity, clock));
-            if let (Some(timing), Some(identity)) =
-                (self.turn_timing.as_ref(), attempt_identity.as_ref())
-            {
+            let essential = accounting.essential(self, &attempt_identity, &attempt_clock);
+            if let Some(timing) = &self.turn_timing {
                 timing.record_model_attempt_identity(
-                    &identity.sampling_request_id,
-                    &identity.physical_attempt_id,
+                    &attempt_identity.sampling_request_id,
+                    &attempt_identity.physical_attempt_id,
                 );
                 timing.record_model_estimator_model(
-                    &identity.sampling_request_id, &identity.physical_attempt_id,
+                    &attempt_identity.sampling_request_id, &attempt_identity.physical_attempt_id,
                     &model_info.slug,
                 );
             }
-            if let Some(clock) = attempt_clock.as_ref() {
-                clock.mark_queue_started();
-            }
-            let sampling_admission = match (attempt_identity.as_ref(), attempt_prepared.as_ref()) {
-                (Some(identity), Some(attempt_prepared)) => {
-                    attempt_prepared(identity.clone()).await
-                }
-                _ => Ok(None),
+            attempt_clock.mark_queue_started();
+            let sampling_admission = match attempt_prepared.as_ref() {
+                Some(prepare) => prepare(attempt_identity.clone()).await,
+                None => Ok(None),
             };
-            if let Some(clock) = attempt_clock.as_ref() {
-                clock.mark_queue_finished();
-            }
+            attempt_clock.mark_queue_finished();
             let _sampling_admission = sampling_admission?;
             // Keep replay capture and transmitted metadata byte-identical.
             stamp_ws_stream_request_preparation_ms(&mut ws_request);
-            let mut pending_capture = None;
             let dispatched_request = Arc::new(OnceLock::<bytes::Bytes>::new());
             let mut dispatch_finished = None;
-            if !warmup && let Some(identity) = attempt_identity.as_ref() {
-                pending_capture = self.client.retain_or_overlap_request_capture(
-                    RetainedRequestCapture {
-                        identity: RetainedRequestIdentity {
-                            attempt: identity.clone(),
-                            turn_id: responses_metadata.turn_id.clone(),
-                            selected_representation: selected_representation.as_str(),
-                            has_sampling_boundary: attempt_prepared.is_some(),
-                        },
-                        logical_request: request.clone(),
-                        transport_request: ws_request.clone(),
-                        replay_snapshot: prompt.replay_snapshot.clone(),
-                        dispatch_overlapped: false,
-                        publication_gate: None,
-                        dispatch_witness: prompt.replay_snapshot.as_ref().and_then(|snapshot| {
-                            if attempt_prepared.is_none() || !snapshot.canonical_history.iter()
-                                .any(|item| matches!(item, codex_protocol::models::ResponseItem::Compaction { .. }))
-                            {
-                                return None;
-                            }
-                            let (tx, rx) = tokio::sync::oneshot::channel();
-                            let election = Arc::new(OnceLock::<Arc<AtomicBool>>::new());
-                            dispatch_finished = Some((Arc::clone(&election), tx));
-                            Some((election, rx))
-                        }),
+            let pending_capture = self.client.retain_or_overlap_request_capture(
+                RetainedRequestCapture {
+                    identity: RetainedRequestIdentity {
+                        attempt: attempt_identity.clone(),
+                        turn_id: responses_metadata.turn_id.clone(),
+                        selected_representation: selected_representation.as_str(),
+                        has_sampling_boundary: attempt_prepared.is_some(),
                     },
-                    self.turn_timing.as_ref(),
-                ).await?;
-            }
+                    logical_request: request.clone(),
+                    transport_request: ws_request.clone(),
+                    replay_snapshot: prompt.replay_snapshot.clone(),
+                    dispatch_overlapped: false,
+                    publication_gate: None,
+                    dispatch_witness: prompt.replay_snapshot.as_ref().and_then(|snapshot| {
+                        if attempt_prepared.is_none() || !snapshot.canonical_history.iter()
+                            .any(|item| matches!(item, codex_protocol::models::ResponseItem::Compaction { .. }))
+                        {
+                            return None;
+                        }
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        let election = Arc::new(OnceLock::<Arc<AtomicBool>>::new());
+                        dispatch_finished = Some((Arc::clone(&election), tx));
+                        Some((election, rx))
+                    }),
+                },
+                self.turn_timing.as_ref(),
+            ).await?;
             let turn_timing = self.turn_timing.clone();
             let serialization_timing_guard = self
                 .turn_timing
@@ -521,26 +446,22 @@ impl ModelClientSession {
             let logical_transport_id = websocket_connection
                 .logical_transport_id()
                 .map(str::to_owned);
-            let response_telemetry =
-                attempt_identity
-                    .as_ref()
-                    .zip(attempt_clock.as_ref())
-                    .map(|(identity, clock)| {
-                        let mut telemetry = ApiTelemetry::new(request_session_telemetry.clone());
-                        telemetry.logical_request_id = logical_transport_id
-                            .clone()
-                            .unwrap_or_else(new_sampling_request_id);
-                        telemetry.websocket_response = Some((identity.clone(), clock.clone()));
-                        telemetry.websocket_response_timing = transport_timing.clone();
-                        Arc::new(telemetry) as Arc<dyn WebsocketTelemetry>
-                    });
+            let response_telemetry = {
+                let mut telemetry = ApiTelemetry::new(request_session_telemetry.clone());
+                telemetry.logical_request_id = logical_transport_id
+                    .clone()
+                    .unwrap_or_else(new_sampling_request_id);
+                telemetry.websocket_response = Some((attempt_identity.clone(), attempt_clock.clone()));
+                telemetry.websocket_response_timing = transport_timing.clone();
+                Arc::new(telemetry) as Arc<dyn WebsocketTelemetry>
+            };
             let startup_timing = self.startup_timing.clone();
             let used_startup_dial = self.websocket_session.adopted_startup_dial;
             let diagnostic_connection_id = self.websocket_session.diagnostic_connection_id.clone();
             let startup_connection_id = self.websocket_session.startup_observation.as_ref()
                 .map(|observation| observation.connection_id().to_owned());
             let stable_context_fingerprint = prompt.stable_context_manifest.fingerprint();
-            let pending_history = (!warmup && verified_history.is_none()).then(|| {
+            let pending_history = verified_history.is_none().then(|| {
                 self.spawn_websocket_history(&request, stable_context_fingerprint)
             });
             // Own delivery evidence across the send itself: a dispatched request
@@ -560,14 +481,10 @@ impl ModelClientSession {
                 .stream_request_with_catalog_observer(
                     &ws_request,
                     connection_reused,
-                    Some(Arc::clone(&self.turn_state)),
+                    Some(Arc::clone(&self.turn_state.issued)),
                     prompt.stream_progress_timeout,
-                    move || {
-                        if let Some(clock) = queue_clock {
-                            clock.mark_queue_started();
-                        }
-                    },
-                    !warmup && turn_timing.is_some(),
+                    move || queue_clock.mark_queue_started(),
+                    turn_timing.is_some(),
                     move |request_bytes, digest| {
                         // Encoding can precede a closed consumer or denied dispatch.
                         *prepared_for_callback.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -576,9 +493,7 @@ impl ModelClientSession {
                         drop(transport_readiness_guard);
                     },
                     move || {
-                        if let Some(clock) = established_clock {
-                            clock.mark_stream_established();
-                        }
+                        established_clock.mark_stream_established();
                         // Entering the transport can still result in a proven non-send.
                         if let Some((election, tx)) = dispatch_finished
                             && let Some(bytes) = witnessed_request.get()
@@ -588,70 +503,62 @@ impl ModelClientSession {
                         }
                     },
                     Some(Arc::new(move || {
-                            send_started_for_callback.store(true, Ordering::Release);
-                            let payload = prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-                            if let Some((request_bytes, digest)) = payload {
-                                if let Some(identity) = transport_identity.as_ref() {
-                                    let dispatch = measurement_owner
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .begin(identity.physical_attempt_id.clone());
-                                    *measurement_dispatch_for_callback
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dispatch);
-                                }
-                                if !warmup
-                                    && let Some(timing) = transport_timing.as_ref().and_then(std::sync::Weak::upgrade)
-                                    && let Some(identity) = transport_identity.as_ref()
-                                    && let Some(digest) = digest
-                                {
-                                    timing.record_model_request_payload_digest(
-                                        &identity.sampling_request_id,
-                                        &identity.physical_attempt_id,
-                                        digest,
-                                        request_bytes.len(),
-                                    );
-                                }
-                                let _ = dispatched_request_for_callback.set(request_bytes);
-                            }
-                            if let Some(clock) = &transport_clock {
-                                clock.mark_dispatch_ready();
-                            }
-                            if let Some(timing) =
-                                transport_timing.as_ref().and_then(std::sync::Weak::upgrade)
-                                && let Some(identity) = &transport_identity
+                        let identity = &transport_identity;
+                        send_started_for_callback.store(true, Ordering::Release);
+                        let payload = prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                        if let Some((request_bytes, digest)) = payload {
+                            let dispatch = measurement_owner
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .begin(identity.physical_attempt_id.clone());
+                            *measurement_dispatch_for_callback
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dispatch);
+                            if let Some(timing) = transport_timing.as_ref().and_then(std::sync::Weak::upgrade)
+                                && let Some(digest) = digest
                             {
-                                timing.mark_model_attempt_dispatched(
+                                timing.record_model_request_payload_digest(
                                     &identity.sampling_request_id,
                                     &identity.physical_attempt_id,
-                                    false,
-                                );
-                                timing.record_startup_dial_transport_attempt(
-                                    "websocket",
-                                    used_startup_dial,
-                                    diagnostic_connection_id.as_deref(),
-                                    &identity.physical_attempt_id,
+                                    digest,
+                                    request_bytes.len(),
                                 );
                             }
-                            if let Some(identity) = &transport_identity {
-                                tracing::info!(target: "codex_core::client",
-                                    { event.name = "codex.model_transport_identity",
-                                    transport = "websocket",
-                                    logical_request_id = logical_transport_id.as_deref(),
-                                    sampling_request_id = %identity.sampling_request_id,
-                                    physical_attempt_id = %identity.physical_attempt_id,
-                                    connection_reused },
-                                    "model transport identity at send attempt"
-                                );
-                            }
-                            if let Some(timing) = &startup_timing {
-                                timing.freeze_at_first_transport_attempt(
-                                    startup_connection_id.as_deref(), "websocket",
-                                    transport_identity.as_ref().map(|identity| identity.physical_attempt_id.as_str()),
-                                );
-                            }
+                            let _ = dispatched_request_for_callback.set(request_bytes);
+                        }
+                        transport_clock.mark_dispatch_ready();
+                        if let Some(timing) =
+                            transport_timing.as_ref().and_then(std::sync::Weak::upgrade)
+                        {
+                            timing.mark_model_attempt_dispatched(
+                                &identity.sampling_request_id,
+                                &identity.physical_attempt_id,
+                                false,
+                            );
+                            timing.record_startup_dial_transport_attempt(
+                                "websocket",
+                                used_startup_dial,
+                                diagnostic_connection_id.as_deref(),
+                                &identity.physical_attempt_id,
+                            );
+                        }
+                        tracing::info!(target: "codex_core::client",
+                            { event.name = "codex.model_transport_identity",
+                            transport = "websocket",
+                            logical_request_id = logical_transport_id.as_deref(),
+                            sampling_request_id = %identity.sampling_request_id,
+                            physical_attempt_id = %identity.physical_attempt_id,
+                            connection_reused },
+                            "model transport identity at send attempt"
+                        );
+                        if let Some(timing) = &startup_timing {
+                            timing.freeze_at_first_transport_attempt(
+                                startup_connection_id.as_deref(), "websocket",
+                                Some(identity.physical_attempt_id.as_str()),
+                            );
+                        }
                     }) as Arc<dyn Fn() + Send + Sync>),
-                    response_telemetry,
+                    Some(response_telemetry),
                     move |hint| {
                         if let Some(target) = &hint_target {
                             target.observe(hint);
@@ -666,52 +573,39 @@ impl ModelClientSession {
             if may_have_sent {
                 self.websocket_session.cached_accepted_ancestry = false;
             }
-            if stream_result.is_err()
-                && let Some(clock) = attempt_clock.as_ref()
-            {
-                clock.mark_completed();
+            if stream_result.is_err() {
+                attempt_clock.mark_completed();
             }
-            let mut attempt = match (
-                logical_request_for_measurement,
+            let (attempt_task, measurement_cancellation) = accounting.start_diagnostics(
+                self,
+                logical_request,
                 attempt_clock,
                 attempt_identity,
-                essential_attempt.take(),
-            ) {
-                (Some(logical_request), Some(attempt_clock), Some(attempt_identity), Some(essential)) => {
-                    let (attempt_task, measurement_cancellation) = accounting.start_diagnostics(
-                        self,
-                        logical_request,
-                        attempt_clock,
-                        attempt_identity,
-                        &dispatched_request,
-                        &measurement_dispatch,
-                    );
-                    Some(ModelAttemptState::pending(
-                        essential,
-                        attempt_task,
-                        measurement_cancellation,
-                        self.turn_timing.clone(),
-                    ))
-                }
-                _ => None,
-            };
+                &dispatched_request,
+                &measurement_dispatch,
+            );
+            let attempt = ModelAttemptState::pending(
+                essential,
+                attempt_task,
+                measurement_cancellation,
+                self.turn_timing.clone(),
+            );
             let stream_result = match stream_result {
                 Ok(stream) => stream,
                 Err(err) => {
                     let err = map_api_error(err);
                     delivery.publish(false);
-                    let captured = join_request_capture(pending_capture.take()).await;
-                    finish_failed_model_attempt(&mut attempt, SelectedOutputTools::default());
+                    let captured = join_request_capture(pending_capture).await;
+                    finish_failed_model_attempt(attempt, SelectedOutputTools::default());
                     captured?;
                     return Err(err);
                 }
             };
-            if !warmup {
-                // Bound to the returned stream; timing will require its send-entry callback.
-                self.stream_retry_source = attempt.as_ref().map(ModelAttemptState::response_identity);
-            }
+            // Bound to the returned stream; timing will require its send-entry callback.
+            self.stream_retry_source = Some(attempt.response_identity());
             self.effective_input = Some(request.input.clone());
-            self.effective_consumption_input = Some(selected_representation.source_input(prompt));
+            self.effective_consumption_input =
+                Some(Arc::clone(selected_representation.source_input(prompt)));
             if may_have_sent {
                 // This full replay's own proof is still pending. Keep its
                 // predecessor's, which a transport reset would otherwise lose
@@ -725,19 +619,11 @@ impl ModelClientSession {
                 self.websocket_session.pending_history = pending_history;
                 if let Some(verified) = verified_history {
                     self.remember_verified_request_history(stable_context_fingerprint, Ok(verified));
-                } else if warmup {
-                    // Startup compatibility consumes its empty proof immediately.
-                    let proof = Self::compute_websocket_history(
-                        &request,
-                        None,
-                        None,
-                    );
-                    self.remember_verified_request_history(stable_context_fingerprint, proof);
                 }
-                self.tool_history_fail_open_pending = selected_representation.tool_history_fallback;
+                self.tool_history_fail_open_pending =
+                    selected_representation.uses_tool_history_fallback();
                 self.websocket_session.last_request = Some(request);
                 self.dispatched_cache_scope = cache_comparison.as_ref().map(|current| current.scope);
-                self.websocket_session.last_response_from_untraced_warmup = warmup;
                 self.websocket_session.last_response = None;
             }
             let (mut stream, last_request_rx) = map_response_stream(
@@ -748,7 +634,7 @@ impl ModelClientSession {
                 cache_comparison,
                 /*retain_ancestry*/ may_have_sent,
             );
-            stream.pending_capture = pending_capture.take();
+            stream.pending_capture = pending_capture;
             if may_have_sent {
                 self.websocket_session.last_response_rx = last_request_rx;
             }

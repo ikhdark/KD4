@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::config::Config;
@@ -12,7 +11,47 @@ use codex_extension_api::McpServerContributionContext;
 use codex_mcp::McpConfig;
 use codex_mcp::McpPluginAttribution;
 use codex_mcp::McpServerRegistration;
-use codex_mcp::configured_mcp_servers;
+
+/// Keep host reloads typed until the session projects its own contributors and
+/// selected roots.
+#[derive(Clone)]
+pub(crate) enum PendingMcpRefresh {
+    Reload { refresh_id: String, config: Arc<Config> },
+    Reproject { refresh_id: Option<String>, configured_count: usize },
+    Capability,
+}
+
+impl From<(Option<String>, Config)> for PendingMcpRefresh {
+    fn from((refresh_id, config): (Option<String>, Config)) -> Self {
+        match refresh_id {
+            Some(refresh_id) => Self::Reload { refresh_id, config: Arc::new(config) },
+            // Lifecycle refreshes already published the typed config and hooks.
+            None => Self::reproject(&config, None),
+        }
+    }
+}
+
+impl PendingMcpRefresh {
+    pub(crate) fn reproject(config: &Config, refresh_id: Option<String>) -> Self {
+        Self::Reproject { refresh_id, configured_count: config.mcp_servers.get().len() }
+    }
+
+    pub(crate) fn refresh_id(&self) -> Option<String> {
+        match self {
+            Self::Reload { refresh_id, .. } => Some(refresh_id.clone()),
+            Self::Reproject { refresh_id, .. } => refresh_id.clone(),
+            Self::Capability => None,
+        }
+    }
+
+    pub(crate) fn configured_server_count(&self) -> usize {
+        match self {
+            Self::Reload { config, .. } => config.mcp_servers.get().len(),
+            Self::Reproject { configured_count, .. } => *configured_count,
+            Self::Capability => 0,
+        }
+    }
+}
 
 /// MCP configuration and capability availability derived from the same inputs.
 pub(crate) struct McpRuntimeProjection {
@@ -157,8 +196,13 @@ impl McpManager {
 
         let loaded_plugins = self
             .plugins_manager
-            .plugins_for_config(&config.plugins_config_input())
+            .plugins_for_mcp(&config.plugins_config_input())
             .await;
+        if loaded_plugins.is_none() {
+            selected_plugin_registrations.clear();
+            selected_plugin_available = false;
+        }
+        let loaded_plugins = loaded_plugins.unwrap_or_default();
         let plugins_available =
             selected_plugin_available || !loaded_plugins.capability_summaries().is_empty();
         let mut mcp_config = config
@@ -198,17 +242,5 @@ impl McpManager {
             config: mcp_config,
             plugins_available,
         }
-    }
-
-    /// Returns config- and plugin-backed servers without runtime contributions.
-    pub async fn configured_servers(&self, config: &Config) -> HashMap<String, McpServerConfig> {
-        let mcp_config = config.to_mcp_config(self.plugins_manager.as_ref()).await;
-        configured_mcp_servers(&mcp_config)
-    }
-
-    /// Returns configured and host-contributed servers.
-    pub async fn runtime_servers(&self, config: &Config) -> HashMap<String, McpServerConfig> {
-        let mcp_config = self.runtime_config(config).await;
-        configured_mcp_servers(&mcp_config)
     }
 }

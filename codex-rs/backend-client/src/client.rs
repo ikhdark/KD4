@@ -10,14 +10,12 @@ use http::Method;
 use http::StatusCode;
 use http::header::CONTENT_TYPE;
 use http::header::HeaderMap;
-use http::header::HeaderName;
 use http::header::HeaderValue;
 use http::header::USER_AGENT;
 use serde::de::DeserializeOwned;
 use std::fmt;
 
 mod accounts;
-pub(crate) mod analytics;
 mod chatgpt_turn_cost;
 mod cloud_tasks;
 pub(crate) mod plan_history;
@@ -27,18 +25,13 @@ mod rate_limits;
 mod settings;
 pub(crate) mod task_usage;
 mod thread_usage;
-pub(crate) mod turn_usage;
 pub(crate) mod usage_capture;
 mod workspace_messages;
 
 pub use accounts::AccountEntry;
 pub use accounts::AccountsCheckResponse;
 pub use accounts::AddCreditsNudgeCreditType;
-pub use chatgpt_turn_cost::ChatgptThreadTurnCosts;
-pub use chatgpt_turn_cost::ChatgptTurnCost;
-pub use cloud_tasks::CreateTaskError;
 pub use cloud_tasks::task_details_url;
-pub use settings::CodexUserSettingsResponse;
 pub use thread_usage::ThreadUsage;
 pub use thread_usage::ThreadUsageBreakdownGroup;
 pub use workspace_messages::CodexWorkspaceMessage;
@@ -171,7 +164,7 @@ impl From<anyhow::Error> for RequestError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PathStyle {
+enum PathStyle {
     /// /api/codex/…
     CodexApi,
     /// /wham/…
@@ -179,12 +172,6 @@ pub enum PathStyle {
 }
 
 impl PathStyle {
-    pub fn from_base_url(base_url: &str) -> Self {
-        url::Url::parse(base_url)
-            .as_ref()
-            .map_or(PathStyle::CodexApi, Self::from_url)
-    }
-
     fn from_url(url: &url::Url) -> Self {
         if has_backend_api_path(url) {
             Self::ChatGptApi
@@ -268,8 +255,6 @@ pub struct Client {
     http: RouteAwareClientPool,
     auth_provider: SharedAuthProvider,
     user_agent: Option<HeaderValue>,
-    chatgpt_account_id: Option<String>,
-    chatgpt_account_is_fedramp: bool,
     path_style: PathStyle,
     request_timeout: Option<std::time::Duration>,
 }
@@ -286,11 +271,6 @@ impl fmt::Debug for Client {
             )
             .field("auth_provider", &"<provider>")
             .field("user_agent", &self.user_agent)
-            .field("chatgpt_account_id", &self.chatgpt_account_id)
-            .field(
-                "chatgpt_account_is_fedramp",
-                &self.chatgpt_account_is_fedramp,
-            )
             .field("path_style", &self.path_style)
             .finish_non_exhaustive()
     }
@@ -302,19 +282,6 @@ impl Client {
             http_client_factory,
             ClientRouteClass::Api,
         );
-        Self::with_http(base_url.into(), http)
-    }
-
-    /// Creates a client that never forwards its credentials to a redirect destination.
-    pub fn new_without_redirects(
-        base_url: impl Into<String>,
-        http_client_factory: HttpClientFactory,
-    ) -> Self {
-        let http =
-            RouteAwareClientPool::with_chatgpt_cloudflare_cookies_without_redirects_or_request_logging(
-                http_client_factory,
-                ClientRouteClass::Api,
-            );
         Self::with_http(base_url.into(), http)
     }
 
@@ -347,21 +314,9 @@ impl Client {
             http,
             auth_provider: codex_model_provider::unauthenticated_auth_provider(),
             user_agent: None,
-            chatgpt_account_id: None,
-            chatgpt_account_is_fedramp: false,
             path_style,
             request_timeout: None,
         }
-    }
-
-    pub fn from_auth(
-        base_url: impl Into<String>,
-        auth: &CodexAuth,
-        http_client_factory: HttpClientFactory,
-    ) -> Self {
-        Self::new(base_url, http_client_factory)
-            .with_user_agent(get_codex_user_agent())
-            .with_auth_provider(codex_model_provider::auth_provider_from_auth(auth))
     }
 
     pub fn with_auth_provider(mut self, auth: SharedAuthProvider) -> Self {
@@ -382,21 +337,6 @@ impl Client {
         self
     }
 
-    pub fn with_chatgpt_account_id(mut self, account_id: impl Into<String>) -> Self {
-        self.chatgpt_account_id = Some(account_id.into());
-        self
-    }
-
-    pub fn with_fedramp_routing_header(mut self) -> Self {
-        self.chatgpt_account_is_fedramp = true;
-        self
-    }
-
-    pub fn with_path_style(mut self, style: PathStyle) -> Self {
-        self.path_style = style;
-        self
-    }
-
     pub fn with_request_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.request_timeout = Some(timeout);
         self
@@ -412,16 +352,6 @@ impl Client {
         self.auth_provider
             .try_add_auth_headers(&mut h)
             .map_err(|err| RequestError::LocalAuth(anyhow::Error::new(err)))?;
-        if let Some(acc) = &self.chatgpt_account_id {
-            let value = HeaderValue::from_str(acc)
-                .map_err(|err| RequestError::LocalAuth(anyhow::Error::new(err)))?;
-            h.insert(HeaderName::from_static("chatgpt-account-id"), value);
-        }
-        if self.chatgpt_account_is_fedramp
-            && let Ok(name) = HeaderName::from_bytes(b"X-OpenAI-Fedramp")
-        {
-            h.insert(name, HeaderValue::from_static("true"));
-        }
         Ok(h)
     }
 

@@ -10,7 +10,6 @@ use codex_config::Sourced;
 
 use codex_config::config_toml::ConfigToml;
 use codex_features::Feature;
-use codex_features::FeatureConfigSource;
 use codex_features::Features;
 use codex_features::feature_requirement_for_key;
 use codex_features::user_settable_feature_for_key;
@@ -42,12 +41,7 @@ impl ManagedFeatures {
         cfg: &ConfigToml,
         feature_requirements: Option<Sourced<FeatureRequirementsToml>>,
     ) -> std::io::Result<Self> {
-        let configured_features = Features::from_sources(
-            FeatureConfigSource {
-                features: cfg.features.as_ref(),
-            },
-            FeatureConfigSource::default(),
-        );
+        let configured_features = Features::from_toml(cfg.features.as_ref());
         let (pinned_features, source) = match feature_requirements {
             Some(Sourced {
                 value: feature_requirements,
@@ -82,27 +76,11 @@ impl ManagedFeatures {
         Ok(normalized)
     }
 
-    pub fn can_set(&self, candidate: &Features) -> ConstraintResult<()> {
-        self.normalize_and_validate(candidate.clone()).map(|_| ())
-    }
-
-    pub fn set(&mut self, candidate: Features) -> ConstraintResult<()> {
-        let normalized = self.normalize_and_validate(candidate)?;
-        self.value.value.set(normalized)
-    }
-
     pub fn set_enabled(&mut self, feature: Feature, enabled: bool) -> ConstraintResult<()> {
         let mut next = self.get().clone();
         next.set_enabled(feature, enabled);
-        self.set(next)
-    }
-
-    pub fn enable(&mut self, feature: Feature) -> ConstraintResult<()> {
-        self.set_enabled(feature, /*enabled*/ true)
-    }
-
-    pub fn disable(&mut self, feature: Feature) -> ConstraintResult<()> {
-        self.set_enabled(feature, /*enabled*/ false)
+        let normalized = self.normalize_and_validate(next)?;
+        self.value.value.set(normalized)
     }
 }
 
@@ -193,8 +171,8 @@ fn explicit_feature_settings_in_config(cfg: &ConfigToml) -> Vec<(String, Feature
     let mut explicit_settings = Vec::new();
 
     if let Some(features) = cfg.features.as_ref() {
-        for (key, enabled) in features.entries() {
-            if let Some(feature) = user_settable_feature_for_key(&key) {
+        for (key, enabled) in features.iter_entries() {
+            if let Some(feature) = user_settable_feature_for_key(key) {
                 explicit_settings.push((format!("features.{key}"), feature, enabled));
             }
         }

@@ -116,18 +116,6 @@ pub struct ResumeThreadParams {
     pub metadata: ThreadPersistenceMetadata,
 }
 
-/// Parameters for appending rollout items to a live thread.
-#[derive(Clone, Debug)]
-pub struct AppendThreadItemsParams {
-    /// Thread id to append to.
-    pub thread_id: ThreadId,
-    /// Raw rollout items to append in order.
-    ///
-    /// Store implementations are responsible for applying the shared rollout persistence policy
-    /// before writing durable replay history or any implementation-owned projections.
-    pub items: Vec<RolloutItem>,
-}
-
 /// Parameters for loading persisted history for resume, fork, and rollback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadThreadHistoryParams {
@@ -154,17 +142,6 @@ pub struct StoredThreadHistory {
 pub struct ReadThreadParams {
     /// Thread id to read.
     pub thread_id: ThreadId,
-    /// Whether archived threads are eligible.
-    pub include_archived: bool,
-    /// Whether persisted rollout items should be included in the response.
-    pub include_history: bool,
-}
-
-/// Parameters for reading a local rollout-backed thread by path.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadThreadByRolloutPathParams {
-    /// Local rollout JSONL path to read.
-    pub rollout_path: PathBuf,
     /// Whether archived threads are eligible.
     pub include_archived: bool,
     /// Whether persisted rollout items should be included in the response.

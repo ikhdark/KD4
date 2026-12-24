@@ -1,32 +1,55 @@
 //! Shape selected and ordinary wait outcomes, including the no-delivery cursor contract.
 use super::WaitArgs;
 use super::activity::WaitOutcome;
-use crate::agent::control::completion::Acceptance;
+use crate::agent::control::completion::ChildCompletionWait;
 use crate::agent::control::completion::CompletionReason;
 use crate::FunctionCallError;
 use crate::tools::context::{ToolOutput, ToolPayload};
 use crate::tools::handlers::multi_agents_common::{
     tool_output_code_mode_result, tool_output_json_text, tool_output_response_item,
 };
+use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::WakeEventId;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value as JsonValue;
 use serde_json::json;
 use tokio::time::Instant;
 
-#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeltaReceiver {
+    Assignment(AssignmentId),
+    Thread(codex_protocol::ThreadId),
+}
+
+// Heterogeneous progress payloads retain their existing wire shape. Attribute
+// them at the producer instead of parsing dispatch identities back out of JSON.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub(super) struct WaitDelta {
+    body: JsonValue,
+    #[serde(skip)]
+    pub(super) receiver: Option<DeltaReceiver>,
+}
+
+impl WaitDelta {
+    pub(super) fn new(body: JsonValue, receiver: Option<DeltaReceiver>) -> Self {
+        Self { body, receiver }
+    }
+}
+
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
 pub(crate) struct WaitAgentResult {
     pub(crate) message: String,
     pub(crate) timed_out: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) completion: Option<JsonValue>,
+    pub(crate) completion: Option<ChildCompletionWait>,
     pub(crate) cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) previous_delivery: Option<JsonValue>,
-    pub(crate) typed_deltas: Vec<JsonValue>,
+    pub(super) typed_deltas: Vec<WaitDelta>,
     pub(crate) truncated_count: u64,
     pub(crate) nudged_assignment_ids: Vec<String>,
     #[serde(skip)]
@@ -65,14 +88,7 @@ pub(super) fn unopened_wait_result(
 ) -> Result<WaitAgentResult, FunctionCallError> {
     if let Some(targets) = &args.targets {
         return Ok(WaitAgentResult::selected(
-            reason,
-            json!({
-                "reason": reason,
-                "mode": args.completion_mode.unwrap_or_default(),
-                "outcomes": [],
-                "unresolved_targets": targets,
-                "acceptance": Acceptance::NotEvaluated,
-            }),
+            ChildCompletionWait::unopened(reason, args.completion_mode.unwrap_or_default(), targets),
             None,
         ));
     }
@@ -165,26 +181,20 @@ fn completion_fold_note(count: usize) -> String {
 
 impl WaitAgentResult {
     pub(super) fn selected(
-        reason: CompletionReason,
-        mut completion: JsonValue,
+        mut completion: ChildCompletionWait,
         recovery: Option<JsonValue>,
     ) -> Self {
         let mut message = SELECTED_WAIT_MESSAGE.to_string();
         if let Some(recovery) = recovery
-            && let Some(first) = completion["outcomes"].as_array_mut().and_then(|outcomes| {
-                outcomes.iter_mut().find(|outcome| {
-                    outcome["receipt_available"] == true && outcome.get("receipt").is_none()
-                })
-            })
+            && completion.attach_batch_recovery(recovery)
         {
-            first["receipt_batch_recovery"] = recovery;
             message.push_str(" The first outcome with receipt_available but no inline receipt has receipt_batch_recovery for all omitted sealed receipts. \
                               Match by assignment_id and attempt_id; \
                               result_recovery remains the individual fallback.");
         }
         Self {
             message,
-            timed_out: reason == CompletionReason::TimedOut,
+            timed_out: completion.reason == CompletionReason::TimedOut,
             completion: Some(completion),
             ..Default::default()
         }
@@ -202,7 +212,7 @@ impl WaitAgentResult {
     pub(super) fn from_outcome(
         outcome: WaitOutcome,
         cursor: Option<String>,
-        typed_deltas: Vec<JsonValue>,
+        typed_deltas: Vec<WaitDelta>,
         truncated_count: u64,
         nudged_assignment_ids: Vec<String>,
     ) -> Self {

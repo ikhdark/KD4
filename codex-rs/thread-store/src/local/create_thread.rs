@@ -7,25 +7,10 @@ use codex_rollout::RolloutConfig;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::RolloutRecorderParams;
 
-pub(super) async fn create_thread(
-    store: &LocalThreadStore,
-    params: CreateThreadParams,
-) -> ThreadStoreResult<RolloutRecorder> {
-    create_thread_inner(store, params, None).await
-}
-
 pub(super) async fn create_thread_with_repository_context(
     store: &LocalThreadStore,
     params: CreateThreadParams,
     repository_context: Option<RepositoryContext>,
-) -> ThreadStoreResult<RolloutRecorder> {
-    create_thread_inner(store, params, Some(repository_context)).await
-}
-
-async fn create_thread_inner(
-    store: &LocalThreadStore,
-    params: CreateThreadParams,
-    known_repository_context: Option<Option<RepositoryContext>>,
 ) -> ThreadStoreResult<RolloutRecorder> {
     let lease = store.acquire_writer_lease(params.thread_id, false).await?;
     let cwd = params
@@ -55,7 +40,7 @@ async fn create_thread_inner(
         .with_session_id(params.session_id)
         .with_selected_capability_roots(params.selected_capability_roots)
         .with_initial_window_id(params.initial_window_id),
-        known_repository_context,
+        Some(repository_context),
         lease,
     )
     .await

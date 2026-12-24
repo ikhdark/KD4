@@ -7,6 +7,12 @@ use codex_agent_task_store::NonproductiveRecovery;
 use codex_agent_task_store::PendingTerminalOutcome;
 use codex_agent_task_store::ReceiptDraft;
 
+pub(crate) enum TerminalRecovery {
+    SettledOrPending,
+    Sealed(AssignmentId),
+    Unattributed,
+}
+
 impl AgentTaskCoordinator {
     pub(crate) async fn abandon_agent_task_checked(
         &self,
@@ -55,17 +61,38 @@ impl AgentTaskCoordinator {
                 continue;
             }
             let update = self.assignment_update(assignment);
-            let _guard = update.lock().await;
-            let recovered = initialized
-                .store
-                .recover_unstarted_assignment(assignment, threshold, owner)
-                .await?;
-            if let NonproductiveRecovery::Recovered { receipt, .. } = recovered {
-                self.mark_receipt_sealed(&receipt);
-                self.forget_binding(assignment);
-            }
+            let guard = Arc::clone(update.slot()).lock_owned().await;
+            let store = Arc::clone(&initialized.store);
+            let coordinator = self.clone();
+            // A wait deadline may drop the observer during SQLite COMMIT.
+            // Retain the assignment lock through cache publication.
+            tokio::spawn(async move {
+                let _update = update;
+                let _guard = guard;
+                let recovered = store.recover_unstarted_assignment(assignment, threshold, owner).await?;
+                if let NonproductiveRecovery::Recovered { receipt, .. } = recovered {
+                    coordinator.mark_receipt_sealed(&receipt);
+                    coordinator.forget_binding(assignment);
+                }
+                Ok::<_, StoreError>(())
+            }).await.map_err(std::io::Error::other)??;
         }
-        Ok(())
+        self.release_stale_launch_bindings(initialized, None).await
+    }
+
+    pub(super) async fn release_stale_launch_bindings(
+        &self,
+        initialized: &InitializedTaskStore,
+        agent_path: Option<&str>,
+    ) -> StoreResult<()> {
+        let home = initialized.state_runtime.codex_home();
+        let coordinator = self.clone();
+        initialized
+            .store
+            .release_stale_launch_bindings(&initialized.root_session_id, agent_path, |owner| async move {
+                TaskLaunchLease::is_live(home, &owner).await
+            }, move |assignment| coordinator.forget_binding(assignment))
+            .await
     }
 
     #[expect(
@@ -405,7 +432,7 @@ impl AgentTaskCoordinator {
         expected_thread_id: ThreadId,
         status: &AgentStatus,
         expected_attempt_id: AttemptId,
-    ) -> StoreResult<Option<AgentReceipt>> {
+    ) -> StoreResult<TerminalRecovery> {
         self.seal_missing_receipt_with_host_completion(
             agent_path, expected_thread_id, status, expected_attempt_id, None, None,
         ).await
@@ -444,7 +471,7 @@ impl AgentTaskCoordinator {
         }
         let recovery = store
             .recover_nonproductive_assignment_for_attempt(
-                observed.assignment_id, Some(observed.attempt_id), no_progress_before,
+                observed.assignment_id, observed.attempt_id, no_progress_before,
             )
             .await?;
         if let NonproductiveRecovery::Recovered { receipt, .. } = &recovery {
@@ -484,20 +511,20 @@ impl AgentTaskCoordinator {
         expected_attempt_id: AttemptId,
         retained_turn_id: Option<&str>,
         mut host_completion: Option<&mut codex_agent_task_store::DeferredHostCompletionWake>,
-    ) -> StoreResult<Option<AgentReceipt>> {
+    ) -> StoreResult<TerminalRecovery> {
         let expected_thread_id = expected_thread_id.to_string();
         let current = || self.binding_for_agent_path(agent_path).filter(|binding| {
             binding.thread_id.as_deref() == Some(expected_thread_id.as_str())
                 && binding.attempt_id == expected_attempt_id
         });
         let Some(binding) = current() else {
-            return Ok(None);
+            return Ok(TerminalRecovery::SettledOrPending);
         };
         let update = self.assignment_update(binding.assignment_id);
         let _guard = update.lock().await;
         // Neither a replacement path nor a successor attempt inherits this event.
         if !current().is_some_and(|latest| latest.assignment_id == binding.assignment_id) {
-            return Ok(None);
+            return Ok(TerminalRecovery::SettledOrPending);
         }
         let store = self.required_store()?;
         let mut task = store.get_agent_task(binding.assignment_id, Some(0)).await?;
@@ -507,12 +534,17 @@ impl AgentTaskCoordinator {
             {
                 publication.publish().await?;
             }
-            return Ok(None);
+            return Ok(TerminalRecovery::SettledOrPending);
         }
         if retained_turn_id.is_none()
             && self.terminal_dispatch_pending(store.as_ref(), binding.attempt_id).await?
         {
-            return Ok(None);
+            return Ok(TerminalRecovery::SettledOrPending);
+        }
+        // An amendment reuses the thread, not its last status. A correction
+        // needs a turn-bound outcome; otherwise only its idle lease applies.
+        if retained_turn_id.is_none() && task.current_attempt.ordinal != 0 {
+            return Ok(TerminalRecovery::Unattributed);
         }
         if super::super::status::is_final(status)
             && task
@@ -537,21 +569,21 @@ impl AgentTaskCoordinator {
                 }
                 task = store.get_agent_task(binding.assignment_id, Some(0)).await?;
                 if self.retire_settled_attempt_writes(&binding, &task) {
-                    return Ok(None);
+                    return Ok(TerminalRecovery::SettledOrPending);
                 }
             } else {
                 match store.recover_nonproductive_assignment_for_attempt(
-                    binding.assignment_id, Some(binding.attempt_id), Utc::now(),
+                    binding.assignment_id, binding.attempt_id, Utc::now(),
                 ).await? {
                     NonproductiveRecovery::Recovered { receipt, .. } => {
                         self.mark_receipt_sealed(&receipt);
-                        return Ok(Some(*receipt));
+                        return Ok(TerminalRecovery::Sealed(receipt.assignment_id));
                     }
-                    NonproductiveRecovery::Suspended(_) => return Ok(None),
+                    NonproductiveRecovery::Suspended(_) => return Ok(TerminalRecovery::SettledOrPending),
                     NonproductiveRecovery::NotEligible => {
                         // A durable row may have won since the original check.
                         if self.terminal_dispatch_pending(store.as_ref(), binding.attempt_id).await? {
-                            return Ok(None);
+                            return Ok(TerminalRecovery::SettledOrPending);
                         }
                     }
                 }
@@ -633,13 +665,13 @@ impl AgentTaskCoordinator {
         match result {
             Ok(receipt) => {
                 self.mark_receipt_sealed(&receipt);
-                Ok(Some(receipt))
+                Ok(TerminalRecovery::Sealed(receipt.assignment_id))
             }
             Err(error) => {
                 let task = store.get_agent_task(binding.assignment_id, Some(0)).await?;
                 if self.retire_settled_attempt_writes(&binding, &task) {
                     self.mark_task_inactive(binding.assignment_id, binding.attempt_id);
-                    Ok(None)
+                    Ok(TerminalRecovery::SettledOrPending)
                 } else {
                     Err(error)
                 }

@@ -1,8 +1,6 @@
 //! Advisory endpoint ownership for cooperating local patch processes. This does
 //! not exclude editors/commands that do not participate, or provide remote CAS.
 use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
@@ -15,15 +13,12 @@ use std::time::Instant;
 use anyhow::Context;
 use async_io::Timer;
 use codex_exec_server::ExecutorFileSystem;
-use codex_exec_server::FileSystemSandboxContext;
 use codex_utils_path_uri::PathUri;
 use sha2::Digest;
 use sha2::Sha256;
 use tokio::task::JoinHandle;
 
-use crate::FileRevisionGuard;
-use crate::Hunk;
-use crate::preflight::endpoints::mutation_endpoint_identity;
+use crate::preflight::endpoints::MutationEndpoints;
 
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const CONTENTION_RETRY_BUDGET: Duration = Duration::from_millis(200);
@@ -35,80 +30,24 @@ pub(crate) struct PatchTransaction {
     _locks: Vec<File>,
 }
 
-struct LeaseEndpoint {
-    path: PathUri,
-    identity: String,
-    mutated: bool,
-}
-
-async fn identities(
-    hunks: &[Hunk],
-    guards: &[FileRevisionGuard],
-    cwd: &PathUri,
-    fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
-    validated: Option<&HashMap<PathUri, String>>,
-    is_cancelled: &(dyn Fn() -> bool + Sync),
-) -> anyhow::Result<Vec<LeaseEndpoint>> {
-    let mut seen = HashSet::new();
-    let mut endpoints = Vec::new();
-    // Visit mutations first, so a matching guard never downgrades their lease.
-    // Deduplicate only equal lexical URIs here; different aliases still resolve
-    // independently, and the lock keys are coalesced separately.
-    for hunk in hunks {
-        check_cancelled(is_cancelled())?;
-        let source = hunk.resolve_path(cwd)?;
-        let destination = hunk.resolve_move_path(cwd)?;
-        for path in std::iter::once(source).chain(destination) {
-            check_cancelled(is_cancelled())?;
-            if seen.insert(path.clone()) {
-                let identity = match validated.and_then(|validated| validated.get(&path)) {
-                    Some(identity) => identity.clone(),
-                    None => mutation_endpoint_identity(fs, &path, sandbox).await?,
-                };
-                endpoints.push(LeaseEndpoint {
-                    path,
-                    identity,
-                    mutated: true,
-                });
-            }
-        }
-    }
-
-    for guard in guards {
-        check_cancelled(is_cancelled())?;
-        let path = cwd.join(&guard.path.to_string_lossy())?;
-        if seen.insert(path.clone()) {
-            let identity = mutation_endpoint_identity(fs, &path, sandbox).await?;
-            endpoints.push(LeaseEndpoint {
-                path,
-                identity,
-                mutated: false,
-            });
-        }
-    }
-    check_cancelled(is_cancelled())?;
-    Ok(endpoints)
-}
-
-fn lease_key(identity: &str) -> String {
-    // Keep prospective and existing Windows endpoints in the same namespace,
-    // including after creation changes their canonical spelling. Conservatively
-    // serialize case-distinct files even in case-sensitive Windows directories.
+fn lease_key(identity: &PathUri) -> io::Result<String> {
+    // Fold native names before URI encoding, as for prospective segments.
+    // Folding "%C3%89" cannot map É to é. Keep the existing ASCII URI
+    // namespace and conservatively serialize case-sensitive siblings too.
     if cfg!(windows) {
-        identity.to_lowercase()
-    } else {
-        identity.to_owned()
+        let native = identity.to_abs_path()?;
+        if let Some(path) = native.as_path().to_str() {
+            let folded = PathUri::from_host_native_path(crate::preflight::endpoints::windows_name_key(path))?;
+            return Ok(folded.as_str().to_ascii_lowercase());
+        }
+        return Ok(identity.as_str().to_ascii_lowercase());
     }
+    Ok(identity.to_string())
 }
 
 pub(crate) async fn acquire(
-    hunks: &[Hunk],
-    guards: &[FileRevisionGuard],
-    cwd: &PathUri,
+    approved: &MutationEndpoints,
     fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
-    validated: Option<&HashMap<PathUri, String>>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> anyhow::Result<Option<PatchTransaction>> {
     check_cancelled(is_cancelled())?;
@@ -118,11 +57,10 @@ pub(crate) async fn acquire(
         return Ok(None);
     }
 
-    let endpoints = identities(hunks, guards, cwd, fs, sandbox, validated, is_cancelled).await?;
     let mut keys = BTreeMap::new();
-    for endpoint in &endpoints {
+    for endpoint in approved.resolved.values() {
         check_cancelled(is_cancelled())?;
-        *keys.entry(lease_key(&endpoint.identity)).or_insert(false) |= endpoint.mutated;
+        *keys.entry(lease_key(&endpoint.lease)?).or_insert(false) |= endpoint.mutated;
     }
     let keys = Arc::new(keys);
     let mut deadline = None;
@@ -140,17 +78,6 @@ pub(crate) async fn acquire(
         }
     };
 
-    // Never use pre-admission identities as proof that aliases are still valid.
-    // Compare each exact path, not just the set of keys: two paths could swap
-    // identities while leaving that set unchanged.
-    for endpoint in endpoints {
-        check_cancelled(is_cancelled())?;
-        let identity = mutation_endpoint_identity(fs, &endpoint.path, sandbox).await?;
-        anyhow::ensure!(
-            identity == endpoint.identity,
-            "patch endpoint aliases changed during admission; no files were changed"
-        );
-    }
     check_cancelled(is_cancelled())?;
     Ok(Some(transaction))
 }

@@ -29,10 +29,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::uri_port;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Connects WebSockets through the mandatory outbound resolver.
 ///
@@ -71,46 +68,12 @@ impl WebSocketConnector {
         self
     }
 
-    /// Resolves and connects the WebSocket using the default connection setup timeout.
-    pub async fn connect(
-        &self,
-        request: Request,
-        config: WebSocketConfig,
-    ) -> Result<(WebSocketConnection, Response), WebSocketError> {
-        self.connect_with_deadline(request, config, Instant::now() + DEFAULT_CONNECT_TIMEOUT)
-            .await
-    }
-
-    /// Connects using an absolute deadline shared by proxy resolution, transport selection and
-    /// the WebSocket upgrade. Pass the enclosing setup deadline when the caller has one.
+    /// Share one absolute deadline across proxy resolution, transport selection and the upgrade.
     pub async fn connect_with_deadline(
         &self,
         request: Request,
         config: WebSocketConfig,
         deadline: Instant,
-    ) -> Result<(WebSocketConnection, Response), WebSocketError> {
-        self.connect_inner(request, config, deadline, None).await
-    }
-
-    /// Connects under the same resolver, adding the authorization header only if the selected
-    /// route is direct and the connected peer is loopback.
-    pub async fn connect_with_local_authorization(
-        &self,
-        request: Request,
-        config: WebSocketConfig,
-        deadline: Instant,
-        authorization: HeaderValue,
-    ) -> Result<(WebSocketConnection, Response), WebSocketError> {
-        self.connect_inner(request, config, deadline, Some(authorization))
-            .await
-    }
-
-    async fn connect_inner(
-        &self,
-        request: Request,
-        config: WebSocketConfig,
-        deadline: Instant,
-        local_authorization: Option<HeaderValue>,
     ) -> Result<(WebSocketConnection, Response), WebSocketError> {
         // Reject unsupported schemes and explicit invalid ports before proxy discovery
         // or admission of a physical dispatch.
@@ -134,7 +97,6 @@ impl WebSocketConnector {
             Arc::clone(&self.tls_config),
             proxy_route,
             self.tcp_nodelay,
-            local_authorization,
             deadline,
         ))
         .await

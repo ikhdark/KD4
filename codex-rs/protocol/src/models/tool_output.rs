@@ -38,6 +38,35 @@ pub enum FunctionCallOutputContentItem {
     },
 }
 
+impl FunctionCallOutputContentItem {
+    pub fn input_text(&self) -> Option<&str> {
+        match self {
+            Self::InputText { text } => Some(text),
+            Self::InputImage { .. } | Self::EncryptedContent { .. } => None,
+        }
+    }
+
+    /// Join verbatim parts in model order. An empty text part is not an absent part.
+    pub fn joined_text<'a>(
+        items: impl IntoIterator<Item = &'a Self>,
+    ) -> Option<Cow<'a, str>> {
+        let mut parts = items.into_iter().filter_map(Self::input_text);
+        let first = parts.next()?;
+        let Some(second) = parts.next() else {
+            return Some(Cow::Borrowed(first));
+        };
+        let mut joined = String::with_capacity(first.len() + second.len() + 1);
+        joined.push_str(first);
+        joined.push('\n');
+        joined.push_str(second);
+        for text in parts {
+            joined.push('\n');
+            joined.push_str(text);
+        }
+        Some(Cow::Owned(joined))
+    }
+}
+
 /// Converts structured function-call output content into plain text for
 /// human-readable surfaces.
 ///
@@ -54,14 +83,8 @@ pub fn function_call_output_content_items_to_text(
 ) -> Option<String> {
     let text_segments = content_items
         .iter()
-        .filter_map(|item| match item {
-            FunctionCallOutputContentItem::InputText { text } if !text.trim().is_empty() => {
-                Some(text.as_str())
-            }
-            FunctionCallOutputContentItem::InputText { .. }
-            | FunctionCallOutputContentItem::InputImage { .. }
-            | FunctionCallOutputContentItem::EncryptedContent { .. } => None,
-        })
+        .filter_map(FunctionCallOutputContentItem::input_text)
+        .filter(|text| !text.trim().is_empty())
         .collect::<Vec<_>>();
 
     if text_segments.is_empty() {
@@ -107,6 +130,25 @@ pub enum FunctionCallOutputBody {
 }
 
 impl FunctionCallOutputBody {
+    /// Return a borrowed view only when there is exactly one text part.
+    pub fn single_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::ContentItems(items) => {
+                let mut parts = items.iter().filter_map(FunctionCallOutputContentItem::input_text);
+                let first = parts.next()?;
+                parts.next().is_none().then_some(first)
+            }
+        }
+    }
+
+    pub fn joined_text(&self) -> Option<Cow<'_, str>> {
+        match self {
+            Self::Text(text) => Some(Cow::Borrowed(text)),
+            Self::ContentItems(items) => FunctionCallOutputContentItem::joined_text(items),
+        }
+    }
+
     /// Best-effort conversion of a function-call output body to plain text for
     /// human-readable surfaces.
     ///

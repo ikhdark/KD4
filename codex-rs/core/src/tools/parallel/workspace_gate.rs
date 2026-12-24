@@ -312,7 +312,12 @@ impl Drop for WorkspaceGlobalHolder {
 pub(in crate::tools) const WORKSPACE_GATE_TIMEOUT_KIND: &str = "workspace_gate_timeout";
 
 #[derive(Debug)]
-pub(super) struct WorkspaceGateTimeout(pub(super) String);
+pub(super) struct WorkspaceGateTimeout {
+    message: String,
+    wait_ms: u64,
+    holder_count: usize,
+    holder_call_ids: Vec<String>,
+}
 
 impl WorkspaceGateTimeout {
     pub(super) fn into_tool_result(self, call_id: String, payload: ToolPayload) -> AnyToolResult {
@@ -332,7 +337,10 @@ impl WorkspaceGateTimeout {
                         "output_complete": false,
                         "output_reduced": false,
                         "raw_output_artifact_retention_limit_hit": false,
-                        "output": self.0,
+                        "wait_ms": self.wait_ms,
+                        "holder_count": self.holder_count,
+                        "holder_call_ids": self.holder_call_ids,
+                        "output": self.message,
                     }),
                     Some(false),
                 )
@@ -508,11 +516,12 @@ pub(super) async fn acquire_workspace_gate_for_call(
                 .collect(),
         )
     };
+    let wait_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let mut message = format!(
         "Tool `{}` (call {}) did not run: workspace gate wait ended after {} ms because {reason}. Gate holders: {count}.",
         call.tool_name,
         call.call_id,
-        started.elapsed().as_millis(),
+        wait_ms,
     );
     for holder in &holders {
         let mode = if holder.shared { "shared" } else { "exclusive" };
@@ -531,7 +540,12 @@ pub(super) async fn acquire_workspace_gate_for_call(
     } else if count == 0 {
         message.push_str(" No holder remained at the expiry snapshot (admission may also queue behind an earlier waiter).");
     }
-    Err(WorkspaceGateTimeout(message))
+    Err(WorkspaceGateTimeout {
+        message,
+        wait_ms,
+        holder_count: count,
+        holder_call_ids: holders.iter().map(|h| h.call.call_id.clone()).collect(),
+    })
 }
 
 async fn acquire_workspace_gate_with_additions(

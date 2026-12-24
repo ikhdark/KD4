@@ -67,11 +67,6 @@ impl Default for ExecToolCallOutput {
     }
 }
 
-/// Attempts to convert arbitrary bytes to UTF-8 with best-effort encoding detection.
-pub fn bytes_to_string_smart(bytes: &[u8]) -> String {
-    bytes_to_string_smart_with_truncation(bytes, false)
-}
-
 /// Decodes retained output, using a producer-known truncation to avoid treating an incomplete
 /// final code point as evidence against the encoding of the retained prefix.
 pub fn bytes_to_string_smart_with_truncation(bytes: &[u8], truncated: bool) -> String {
