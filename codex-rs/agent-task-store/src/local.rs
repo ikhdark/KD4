@@ -853,15 +853,21 @@ fn decode_assignment_for(access: RecordAccess, body: &str) -> StoreResult<Assign
 
     let mut stored: AssignmentRecord = decode(body)?;
     if Some(stored.assignment_record_version) == access.additional_version() {
+        if stored.assignment.get("architecture_contract_ref").is_some_and(serde_json::Value::is_null) {
+            stored.assignment.remove("architecture_contract_ref");
+        }
+        if stored.assignment.get("assignment_kind").is_some_and(|kind| kind == "review") {
+            return Err(StoreError::RetiredReview);
+        }
         // Only ordinary assignments had no review relation. The same strict
         // contract decoder below rejects the retired review kind and unknown fields.
         for field in ["independent_review", "independent_verification"] {
             if stored.assignment.remove(field).is_some_and(|value| value != false) {
-                return Err(StoreError::CorruptData("retired review assignment".into()));
+                return Err(StoreError::RetiredReview);
             }
         }
         if stored.assignment.remove("relation").is_some_and(|value| !value.is_null()) {
-            return Err(StoreError::CorruptData("retired review relation".into()));
+            return Err(StoreError::RetiredReview);
         }
     } else if stored.assignment_record_version != ASSIGNMENT_RECORD_VERSION {
         return Err(StoreError::CorruptData("unsupported assignment record version".into()));

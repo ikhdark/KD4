@@ -109,9 +109,9 @@ impl CatalogRequestProcessor {
                 };
                 let workspace_span = phase("hooks_list_workspace_policy");
                 let workspace_allows_plugins = workspace_codex_plugins_enabled(
-                    &config,
+                    &self.thread_manager, &config,
                     auth.as_ref(),
-                    Some(&self.workspace_settings_cache),
+                    &self.workspace_settings_cache,
                 )
                 .await;
                 finish_phase(

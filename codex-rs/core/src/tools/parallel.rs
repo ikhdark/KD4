@@ -582,6 +582,10 @@ impl ToolCallRuntime {
                     // If a hold interrupts a queued scoped acquisition, retry
                     // conservatively under the global gate after release. The
                     // hook has already run and must never be replayed.
+                    // Use the registered owner, not a namespaced lookalike or lease mode.
+                    let gate_budget = workspace_gate::GateBudget::for_native(
+                        router.native_name(&dispatch_call.tool_name),
+                    );
                     let mut first_admission = Some(workspace_admission);
                     Some(
                         match session.services.elicitations.acquire_while_dispatch_clear(
@@ -594,6 +598,7 @@ impl ToolCallRuntime {
                                 &global_gate_holders,
                                 &dispatch_call,
                                 &source,
+                                gate_budget,
                             ),
                         )
                             .await

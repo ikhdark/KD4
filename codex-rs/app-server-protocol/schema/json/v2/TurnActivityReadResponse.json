@@ -1,0 +1,361 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "TurnTimingActivityInterval": {
+      "properties": {
+        "compaction": {
+          "type": "boolean"
+        },
+        "endNs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "interactiveWait": {
+          "type": "boolean"
+        },
+        "modelActive": {
+          "type": "boolean"
+        },
+        "phase": {
+          "description": "One of the ten canonical exclusive bucket names (without the Ns suffix).",
+          "enum": [
+            "finalization",
+            "interactiveOnlyWait",
+            "interactivePlusMachine",
+            "modelOnly",
+            "modelPlusTool",
+            "orchestration",
+            "retryOnly",
+            "standaloneWork",
+            "toolOnly",
+            "unclassified"
+          ],
+          "type": "string"
+        },
+        "planning": {
+          "type": "boolean"
+        },
+        "processInFlight": {
+          "description": "Observed process flight, NOT guarded tool runtime or CPU execution.",
+          "type": "boolean"
+        },
+        "startNs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "toolActive": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "compaction",
+        "endNs",
+        "interactiveWait",
+        "modelActive",
+        "phase",
+        "planning",
+        "processInFlight",
+        "startNs",
+        "toolActive"
+      ],
+      "type": "object"
+    },
+    "TurnTimingActivitySummary": {
+      "properties": {
+        "endNs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "exclusiveNs": {
+          "additionalProperties": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Canonical exclusive phase names to durations; sums to end minus start.",
+          "propertyNames": {
+            "enum": [
+              "finalization",
+              "interactiveOnlyWait",
+              "interactivePlusMachine",
+              "modelOnly",
+              "modelPlusTool",
+              "orchestration",
+              "retryOnly",
+              "standaloneWork",
+              "toolOnly",
+              "unclassified"
+            ]
+          },
+          "type": "object"
+        },
+        "startNs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unionsNs": {
+          "additionalProperties": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": "Union durations named after interval flags, plus modelProcessOverlap and modelToolOverlap. Missing keys are measured zero, not unknown. Values overlap and must not be added to the exclusive partition.",
+          "propertyNames": {
+            "enum": [
+              "modelActive",
+              "toolActive",
+              "processInFlight",
+              "interactiveWait",
+              "compaction",
+              "planning",
+              "modelProcessOverlap",
+              "modelToolOverlap"
+            ]
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "endNs",
+        "exclusiveNs",
+        "startNs",
+        "unionsNs"
+      ],
+      "type": "object"
+    },
+    "TurnTimingBlockingCategory": {
+      "enum": [
+        "resource_contention",
+        "dependency_wait"
+      ],
+      "type": "string"
+    },
+    "TurnTimingBlockingEvidence": {
+      "description": "Bounded evidence for instrumented awaits only. Checkpoints upsert intervals by ID and append edges; terminal records contain the complete retained lists. Resource prerequisites name a resource class, not a holder or CPU scheduler.",
+      "properties": {
+        "dependencies": {
+          "items": {
+            "$ref": "#/definitions/TurnTimingDependencyEdge"
+          },
+          "type": "array"
+        },
+        "droppedDependencies": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "droppedIntervals": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "intervals": {
+          "items": {
+            "$ref": "#/definitions/TurnTimingBlockingInterval"
+          },
+          "type": "array"
+        },
+        "version": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "dependencies",
+        "droppedDependencies",
+        "droppedIntervals",
+        "intervals",
+        "version"
+      ],
+      "type": "object"
+    },
+    "TurnTimingBlockingInterval": {
+      "description": "First Pending through Ready (or cancellation) of an awaited prerequisite. Includes wake/re-poll latency, not synchronous work before the first Pending. An absent end is right-censored at the enclosing timeline's frozen endpoint.",
+      "properties": {
+        "cancelled": {
+          "type": "boolean"
+        },
+        "category": {
+          "$ref": "#/definitions/TurnTimingBlockingCategory"
+        },
+        "dependent": {
+          "type": "string"
+        },
+        "endNs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "prerequisite": {
+          "type": "string"
+        },
+        "startNs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cancelled",
+        "category",
+        "dependent",
+        "id",
+        "prerequisite",
+        "startNs"
+      ],
+      "type": "object"
+    },
+    "TurnTimingDependencyEdge": {
+      "description": "Direction is dependent -> prerequisite. Generation and execution IDs are scoped to this turn and clock domain; chronology alone never adds an edge.",
+      "properties": {
+        "dependent": {
+          "type": "string"
+        },
+        "prerequisite": {
+          "type": "string"
+        },
+        "relation": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "dependent",
+        "prerequisite",
+        "relation"
+      ],
+      "type": "object"
+    },
+    "TurnTimingTimeline": {
+      "properties": {
+        "blocking": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TurnTimingBlockingEvidence"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Observed await suspensions and explicit dependency edges, not a complete task DAG. Absence is legacy unknown; idle time is never a blocking wait."
+        },
+        "clockDomainId": {
+          "description": "Absent for clocks without proven alignment (including legacy records).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "coarseIntervals": {
+          "description": "Complete, bounded suffix summaries after exact interval retention fills. Order inside a summary is unknown. Checkpoints carry the entire current suffix, replacing (not appending to) the preceding coarse snapshot.",
+          "items": {
+            "$ref": "#/definitions/TurnTimingActivitySummary"
+          },
+          "type": "array"
+        },
+        "coverageComplete": {
+          "type": "boolean"
+        },
+        "coverageIncludingCoarseComplete": {
+          "description": "Complete elapsed coverage including coarse summaries, not exact ordering. Absent for legacy records; independent of exact `coverage_complete`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "droppedIntervals": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "durationNs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "intervals": {
+          "items": {
+            "$ref": "#/definitions/TurnTimingActivityInterval"
+          },
+          "type": "array"
+        },
+        "openProcessCount": {
+          "description": "Processes still observed in flight at the frozen window end are censored.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "startedAtNs": {
+          "description": "Turn start in the named process domain; intervals below are turn-relative.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tailUnknown": {
+          "description": "Checkpoints do not assert a terminal endpoint.",
+          "type": "boolean"
+        },
+        "version": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "coverageComplete",
+        "droppedIntervals",
+        "durationNs",
+        "intervals",
+        "openProcessCount",
+        "startedAtNs",
+        "tailUnknown",
+        "version"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "activityTimeline": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/TurnTimingTimeline"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Measured phases through the observation, or null if this turn is no longer active."
+    }
+  },
+  "title": "TurnActivityReadResponse",
+  "type": "object"
+}

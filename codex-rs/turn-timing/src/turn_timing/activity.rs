@@ -1,4 +1,5 @@
-use super::{ActiveSet, ExclusiveTiming, TurnTimingStateInner, add_saturating};
+use super::{ActiveSet, ExclusiveTiming, TurnTimingState, TurnTimingStateInner, add_saturating};
+use codex_protocol::timing::TurnTimingTimeline;
 
 impl ExclusiveTiming {
     pub(super) fn total_ns(&self) -> u128 {
@@ -108,6 +109,43 @@ impl ActiveSet {
         }
         ExclusivePhase::Orchestration
     }
+
+    fn record_interval(self, timeline: &mut TurnTimingTimeline, prefix: usize, start_ns: u64, end_ns: u64) {
+        let mut interval = codex_protocol::timing::TurnTimingActivityInterval {
+            start_ns,
+            end_ns,
+            phase: self.exclusive_phase().wire_name().to_string(),
+            model_active: self.provider_model_active(),
+            tool_active: self.tool > 0,
+            process_in_flight: self.observed_processes > 0,
+            interactive_wait: self.interactive > 0,
+            compaction: self.compaction > 0,
+            planning: self.planning > 0,
+        };
+        let intervals = &mut timeline.intervals;
+        let merged = intervals.last_mut().is_some_and(|last| {
+            let saved_start = interval.start_ns;
+            interval.start_ns = last.start_ns;
+            let saved_end = interval.end_ns;
+            interval.end_ns = last.end_ns;
+            let same = last.end_ns == saved_start && *last == interval;
+            interval.start_ns = saved_start;
+            interval.end_ns = saved_end;
+            if same {
+                last.end_ns = end_ns;
+            }
+            same
+        });
+        if !merged {
+            if prefix + intervals.len() < 8192 {
+                intervals.push(interval);
+            } else {
+                timeline.dropped_intervals =
+                    timeline.dropped_intervals.saturating_add(1);
+                timeline.record_coarse_interval(&interval);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +179,46 @@ impl ExclusivePhase {
     }
 }
 
+impl TurnTimingState {
+    /// Freeze the activity partition through now without moving the event clock
+    /// or consuming the rollout checkpoint cursor. Omit blocking and tool detail.
+    pub fn live_activity(&self) -> Option<TurnTimingTimeline> {
+        let state = self.state();
+        if state.completed_snapshot.is_some() {
+            return None;
+        }
+        let previous = state.last_monotonic_ns?;
+        let now = self.clock.sample().time.monotonic_ns;
+        let start_ns = u64::try_from(state.event_offset_ns(previous)?).ok()?;
+        let duration_ns = u64::try_from(state.event_offset_ns(now)?).ok()?;
+        if duration_ns < start_ns {
+            return None;
+        }
+        let valid = state.profile_valid(state.exclusive.total_ns() == u128::from(start_ns));
+        let activity = state.activity;
+        let source = &state.activity_timeline;
+        let mut timeline = TurnTimingTimeline {
+            version: source.version,
+            clock_domain_id: source.clock_domain_id.clone(),
+            started_at_ns: source.started_at_ns,
+            duration_ns,
+            intervals: source.intervals.clone(),
+            coarse_intervals: source.coarse_intervals.clone(),
+            dropped_intervals: source.dropped_intervals,
+            coverage_including_coarse_complete: Some(valid),
+            tail_unknown: true,
+            open_process_count: activity.observed_processes,
+            ..Default::default()
+        };
+        drop(state);
+        if duration_ns > start_ns {
+            activity.record_interval(&mut timeline, 0, start_ns, duration_ns);
+        }
+        timeline.coverage_complete = valid && timeline.dropped_intervals == 0;
+        Some(timeline)
+    }
+}
+
 impl TurnTimingStateInner {
     pub(super) fn advance(&mut self, observed_now_ns: u128) {
         if self.completed_snapshot.is_some() {
@@ -165,40 +243,12 @@ impl TurnTimingStateInner {
                 .unwrap_or(u64::MAX);
             let end_ns =
                 u64::try_from(now_ns.saturating_sub(started.time.monotonic_ns)).unwrap_or(u64::MAX);
-            let mut interval = codex_protocol::timing::TurnTimingActivityInterval {
+            self.activity.record_interval(
+                &mut self.activity_timeline,
+                self.checkpoint_activity_prefix,
                 start_ns,
                 end_ns,
-                phase: self.activity.exclusive_phase().wire_name().to_string(),
-                model_active: self.activity.provider_model_active(),
-                tool_active: self.activity.tool > 0,
-                process_in_flight: self.activity.observed_processes > 0,
-                interactive_wait: self.activity.interactive > 0,
-                compaction: self.activity.compaction > 0,
-                planning: self.activity.planning > 0,
-            };
-            let intervals = &mut self.activity_timeline.intervals;
-            let merged = intervals.last_mut().is_some_and(|last| {
-                let saved_start = interval.start_ns;
-                interval.start_ns = last.start_ns;
-                let saved_end = interval.end_ns;
-                interval.end_ns = last.end_ns;
-                let same = last.end_ns == saved_start && *last == interval;
-                interval.start_ns = saved_start;
-                interval.end_ns = saved_end;
-                if same {
-                    last.end_ns = end_ns;
-                }
-                same
-            });
-            if !merged {
-                if self.checkpoint_activity_prefix + intervals.len() < 8192 {
-                    intervals.push(interval);
-                } else {
-                    self.activity_timeline.dropped_intervals =
-                        self.activity_timeline.dropped_intervals.saturating_add(1);
-                    self.activity_timeline.record_coarse_interval(&interval);
-                }
-            }
+            );
         }
         if self
             .exclusive

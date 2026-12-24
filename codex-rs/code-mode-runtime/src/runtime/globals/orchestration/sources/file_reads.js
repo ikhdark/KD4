@@ -25,6 +25,11 @@ function fileReadFailure(read, message, fallbackHint = "") {
     const line = value.replace(/[\r\n]+/g, " ");
     return line.length > 240 ? line.slice(0, 239).toWellFormed() + "…" : line;
   };
+  // Admission failures are returned as data so other reads can settle.
+  // They supply no partial file content; preserve the native refusal instead.
+  if (read?.did_run === false && read.execution_state === ExecutionState.NotStarted &&
+      typeof read.output === "string" && read.output)
+    return "file read not started: " + compact(read.output);
   const retention = read?.snapshot_error ? "; snapshot_error: " + compact(read.snapshot_error) : "";
   if (read?.read_mode !== ReadMode.UnsupportedText) {
     if (read?.read_mode === ReadMode.NotFound) return message + ": " + compact(read.delivery_note ?? "path not found");

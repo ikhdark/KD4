@@ -197,9 +197,9 @@ impl PluginRequestProcessor {
         };
         let auth = self.auth_manager.auth().await;
         if !workspace_codex_plugins_enabled(
-            &config,
+            &self.thread_manager, &config,
             auth.as_ref(),
-            Some(&self.workspace_settings_cache),
+            &self.workspace_settings_cache,
         )
         .await
         {
@@ -466,9 +466,9 @@ impl PluginRequestProcessor {
         let (scopes, scope_load_errors) = self.load_marketplace_scopes(&roots, &config).await;
         let auth = self.auth_manager.auth().await;
         if !workspace_codex_plugins_enabled(
-            &config,
+            &self.thread_manager, &config,
             auth.as_ref(),
-            Some(&self.workspace_settings_cache),
+            &self.workspace_settings_cache,
         )
         .await
         {

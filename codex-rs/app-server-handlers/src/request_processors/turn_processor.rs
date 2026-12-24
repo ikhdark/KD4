@@ -45,6 +45,8 @@ use super::internal_error;
 use super::invalid_request;
 use super::thread_access::load_thread;
 use super::thread_access::parse_thread_id_for_request;
+use codex_app_server_protocol_types::TurnActivityReadParams;
+use codex_app_server_protocol_types::TurnActivityReadResponse;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::AdditionalContextEntry as CoreAdditionalContextEntry;
 use indexmap::IndexMap;
@@ -338,6 +340,18 @@ impl TurnRequestProcessor {
             error
         })?;
         Ok(TurnSteerResponse { turn_id })
+    }
+
+    pub(crate) async fn turn_activity_read(
+        &self,
+        params: TurnActivityReadParams,
+    ) -> Result<TurnActivityReadResponse, JSONRPCErrorError> {
+        let thread_id = parse_thread_id_for_request(&params.thread_id)?;
+        let activity_timeline = match self.thread_manager.get_thread(thread_id).await {
+            Ok(thread) => thread.live_turn_activity(&params.turn_id).await,
+            Err(_) => None,
+        };
+        Ok(TurnActivityReadResponse { activity_timeline })
     }
 
     pub(crate) async fn turn_compact(

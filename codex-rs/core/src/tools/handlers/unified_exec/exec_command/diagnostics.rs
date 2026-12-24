@@ -44,12 +44,11 @@ pub(super) fn attach_command_failure_advisory(
                 let log = codex_shell_command::is_dangerous_command::find_git_subcommand(
                     &argv, &["log"],
                 );
-                let output = String::from_utf8_lossy(&response.raw_output);
-                (log.is_some() && output.lines().any(|line| {
-                    line.starts_with("fatal: file ") && line.contains(" has only ")
-                })).then_some(
-                    "git log -L uses line numbers at the starting commit (default HEAD), not the working tree. In the same checkout, map the requested range with git diff --no-ext-diff --no-textconv -U0 <commit> -- <path>. Use the old hunk coordinates for replacements; added lines have no prior history. Do not clamp to EOF.",
-                )
+                log.and_then(|_| {
+                    String::from_utf8_lossy(&response.raw_output)
+                        .lines()
+                        .find_map(git_line_history_advisory)
+                })
             }
             _ => None,
         },
@@ -64,6 +63,29 @@ pub(super) fn attach_command_failure_advisory(
     };
     if let Some(advisory) = advisory {
         super::super::append_notice(&mut response.repair_notice, "\n\n", advisory);
+    }
+}
+
+fn git_line_history_advisory(line: &str) -> Option<&'static str> {
+    let reason = line.strip_prefix("fatal: ")?;
+    if reason.starts_with("file ") && reason.contains(" has only ") {
+        Some(
+            "git log -L uses line numbers at the starting commit (default HEAD), not the working tree. In the same checkout, map the requested range with git diff --no-ext-diff --no-textconv -U0 <commit> -- <path>. Use the old hunk coordinates for replacements; added lines have no prior history. Do not clamp to EOF.",
+        )
+    } else if reason.starts_with("There is no path ") && reason.ends_with(" in the commit") {
+        Some(
+            "git log -L needs a path present in the starting commit (default HEAD). Verify the checkout and path. For moved or split code, use git grep -n -F -e <symbol> <commit> -- <scope> to find the predecessor. Use only verified committed paths and lines.",
+        )
+    } else if reason.starts_with("-L parameter ") && reason.ends_with(": No match") {
+        Some(
+            "git log -L searches the starting commit (default HEAD), not local edits. Locate the intended code with git grep -n -F -e <literal> <commit> -- <path> and use its verified numeric range instead of guessing another regex.",
+        )
+    } else if reason.starts_with("-L argument not 'start,end:file' or ':funcname:file':") {
+        Some(
+            "git log -L does not accept $ as the end line or /regex/+offset as the start. Locate the lines in the starting commit (default HEAD) with git grep -n -F -e <literal> <commit> -- <path>. Pass the verified numeric range and path as one argument after -L (start,end:path).",
+        )
+    } else {
+        None
     }
 }
 

@@ -43,6 +43,8 @@ pub(crate) type ElicitationReply = Result<ElicitationResponse, ElicitationReplyF
 
 /// Metadata about the currently running turn.
 pub(crate) struct ActiveTurn {
+    /// Retained by both parts of every steer through terminal transfer.
+    pub(crate) steering_stop: CancellationToken,
     pub(crate) task: Option<RunningTask>,
     pub(crate) turn_state: Arc<Mutex<TurnState>>,
     pub(crate) terminal: Option<Arc<TurnTerminalCoordinator>>,
@@ -72,6 +74,7 @@ pub(crate) enum MailboxDeliveryPhase {
 impl Default for ActiveTurn {
     fn default() -> Self {
         Self {
+            steering_stop: CancellationToken::new(),
             task: None,
             turn_state: Arc::new(Mutex::new(TurnState::default())),
             terminal: None,

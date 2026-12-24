@@ -319,7 +319,7 @@ pub struct ConfigLayerStack {
     /// layers.
     requirements: ConfigRequirements,
 
-    /// Raw requirements data as loaded from requirements.toml/MDM/legacy
+    /// Raw requirements data as loaded from requirements.toml and legacy
     /// sources. This preserves the original allow-lists so they can be
     /// surfaced via APIs.
     requirements_toml: ConfigRequirementsToml,

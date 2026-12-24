@@ -219,6 +219,22 @@ pub struct TurnSteerResponse {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
+pub struct TurnActivityReadParams {
+    pub thread_id: String,
+    pub turn_id: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct TurnActivityReadResponse {
+    /// Measured phases through the observation, or null if this turn is no longer active.
+    pub activity_timeline: Option<codex_protocol::timing::TurnTimingTimeline>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
 pub struct TurnCompactParams {
     pub thread_id: String,
     /// Only compact this running turn. Never start or replace a turn.

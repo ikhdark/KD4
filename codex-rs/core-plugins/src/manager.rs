@@ -221,7 +221,7 @@ type WorkspacePolicy = Box<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future
 
 pub struct PluginsManager {
     workspace_policy: std::sync::OnceLock<WorkspacePolicy>,
-    workspace_allowed: std::sync::atomic::AtomicBool,
+    workspace_access: tokio::sync::watch::Sender<codex_config::types::WorkspacePluginPolicy>,
     workspace_changed: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     codex_home: PathBuf,
     store: PluginStore,
@@ -319,7 +319,10 @@ impl PluginsManager {
         Self {
             codex_home: codex_home.clone(),
             workspace_policy: std::sync::OnceLock::new(),
-            workspace_allowed: std::sync::atomic::AtomicBool::new(true),
+            workspace_access: tokio::sync::watch::Sender::new(codex_config::types::WorkspacePluginPolicy {
+                enabled: true,
+                revision: 0,
+            }),
             workspace_changed: std::sync::OnceLock::new(),
             store: PluginStore::new(codex_home),
             featured_plugin_ids_cache: RwLock::new(None),
@@ -357,11 +360,12 @@ impl PluginsManager {
 
     /// Bind the host's account-aware settings reader before loading plugins. The host
     /// owns the settings cache and the distinction between denial and a failed read.
-    pub fn set_workspace_policy<F, Fut>(&self, policy: F)
+    pub fn set_workspace_policy<F, Fut>(&self, policy: F, changed: Arc<dyn Fn() + Send + Sync>)
     where
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = bool> + Send + 'static,
     {
+        self.workspace_changed.get_or_init(|| changed);
         self.workspace_policy.get_or_init(|| Box::new(move || Box::pin(policy())));
     }
 
@@ -372,19 +376,35 @@ impl PluginsManager {
         loop {
             use std::sync::atomic::Ordering;
             let generation = self.remote_installed_plugins_cache_generation.load(Ordering::Acquire);
+            let revision = self.workspace_access.borrow().revision;
             let allowed = policy().await;
-            if self.remote_installed_plugins_cache_generation.load(Ordering::Acquire) != generation {
+            // Do not publish a late observation over a newer decision. Retry
+            // through the host reader, which reacquires the current account.
+            let mut stale = false;
+            let changed = self.workspace_access.send_if_modified(|state| {
+                stale = state.revision != revision
+                    || self.remote_installed_plugins_cache_generation.load(Ordering::Acquire) != generation;
+                if stale || state.enabled == allowed {
+                    return false;
+                }
+                state.enabled = allowed;
+                state.revision = state.revision.wrapping_add(1);
+                true
+            });
+            if stale {
                 continue;
             }
-            if self.workspace_allowed.swap(allowed, Ordering::AcqRel) != allowed
-                && let Some(changed) = self.workspace_changed.get()
-            {
+            if changed && let Some(changed) = self.workspace_changed.get() {
                 // The shared settings cache may observe a change after startup.
                 // Reconcile previously published hooks and managers as for a plugin toggle.
                 changed();
             }
             return allowed;
         }
+    }
+
+    pub fn workspace_access(&self) -> tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy> {
+        self.workspace_access.subscribe()
     }
 
     pub fn set_auth_mode(&self, auth_mode: Option<AuthMode>) -> bool {

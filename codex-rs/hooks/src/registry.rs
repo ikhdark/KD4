@@ -67,6 +67,11 @@ impl Hooks {
         Self { engine }
     }
 
+    pub fn with_workspace_access(mut self, access: tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy>) -> Self {
+        self.engine.bind_workspace_access(access);
+        self
+    }
+
     pub fn with_mcp_executor(mut self, executor: std::sync::Arc<dyn crate::mcp::HookMcpExecutor>) -> Self {
         self.engine = self.engine.with_mcp_executor(executor);
         self

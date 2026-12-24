@@ -264,6 +264,7 @@ impl RmcpClient {
                                 )),
                                 options,
                                 Some(attempted),
+                                observation.allow_dispatch,
                                 if round == 0 { observation.on_dispatch } else { None },
                             )
                             .await?;

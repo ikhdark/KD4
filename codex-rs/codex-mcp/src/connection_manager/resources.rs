@@ -52,6 +52,7 @@ const RESOURCE_TEMPLATES: ResourceList = ResourceList {
 // extracting one server) and as a diagnostic for the aggregate.
 async fn collect_resource_pages<T, Page, F, Fut>(
     budget: Duration,
+    admitted: impl Fn() -> bool,
     stop_after_page: impl Fn(&[T]) -> bool,
     mut fetch: F,
     build_page: impl FnOnce(Vec<T>, Option<String>, Option<MetaObject>) -> Page,
@@ -66,6 +67,9 @@ where
     let mut seen = HashSet::new();
     let mut completed_pages = 0;
     let failure = loop {
+        if !admitted() {
+            return Err(anyhow!("workspace policy disabled this plugin server"));
+        }
         if completed_pages == MAX_MCP_COLLECTION_PAGES {
             break "collection page limit reached".to_string();
         }
@@ -209,7 +213,7 @@ fn sanitize_server_collection_error(message: impl Display) -> String {
 impl McpConnectionManager {
     /// Returns the coarse negotiated resources capability for fully started servers.
     pub async fn has_ready_server_with_resources(&self) -> bool {
-        for client in self.clients.values() {
+        for (_, client) in self.admitted_clients() {
             if client.is_deferred_unstarted()
                 && client
                     .deferred_snapshot()
@@ -255,10 +259,11 @@ impl McpConnectionManager {
         uri_prefix: Option<&str>,
     ) -> McpServerCollection<ListResourcesResult> {
         let uri_prefix = uri_prefix.map(std::sync::Arc::<str>::from);
-        self.list_on_resource_servers(include_server, RESOURCES, move |managed| async move {
+        self.list_on_resource_servers(include_server, RESOURCES, move |managed, provenance, name| async move {
             let client = &managed.client;
             collect_resource_pages(
                 managed.tool_timeout,
+                || provenance.admits(&name),
                 |page: &[rmcp::model::Resource]| {
                     uri_prefix.as_deref().is_some_and(|prefix| {
                         page.iter().any(|resource| resource.uri.starts_with(prefix))
@@ -288,10 +293,11 @@ impl McpConnectionManager {
         &self,
         include_server: impl Fn(&str) -> bool,
     ) -> McpServerCollection<ListResourceTemplatesResult> {
-        self.list_on_resource_servers(include_server, RESOURCE_TEMPLATES, |managed| async move {
+        self.list_on_resource_servers(include_server, RESOURCE_TEMPLATES, |managed, provenance, name| async move {
             let client = &managed.client;
             collect_resource_pages(
                 managed.tool_timeout,
+                || provenance.admits(&name),
                 |_| false,
                 |params, remaining| async move {
                     let page = client
@@ -317,7 +323,7 @@ impl McpConnectionManager {
         &self,
         include_server: impl Fn(&str) -> bool,
         operation: ResourceList,
-        list: impl FnOnce(ManagedClient) -> Fut + Clone + Send + 'static,
+        list: impl FnOnce(ManagedClient, std::sync::Arc<super::ToolPluginProvenance>, String) -> Fut + Clone + Send + 'static,
     ) -> McpServerCollection<Page>
     where
         Page: Send + 'static,
@@ -325,12 +331,13 @@ impl McpConnectionManager {
     {
         let mut tasks = JoinSet::new();
         let mut task_servers = HashMap::new();
-        for (server, client) in &self.clients {
+        for (server, client) in self.admitted_clients() {
             if !include_server(server) {
                 continue;
             }
             let client = client.clone();
             let list = list.clone();
+            let name = server.clone();
             let task = tasks.spawn(async move {
                 let managed = client
                     .client_for_operation()
@@ -342,7 +349,7 @@ impl McpConnectionManager {
                 if !catalog.server_supports_resources_capability {
                     return Ok(None);
                 }
-                list(managed).await.map(Some)
+                list(managed, std::sync::Arc::clone(&client.tool_plugin_provenance), name).await.map(Some)
             });
             task_servers.insert(task.id(), server.as_str());
         }

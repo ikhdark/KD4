@@ -8,6 +8,7 @@ use codex_code_mode::CellId;
 use codex_code_mode::CodeModeToolKind;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_tools::ToolName;
+use codex_tools::ToolOutputOutcome;
 use futures::FutureExt;
 use serde_json::Value as JsonValue;
 
@@ -134,7 +135,7 @@ pub(super) fn publish(
     identity: CallIdentity<'_>,
     payload: &ToolPayload,
     result: Arc<JsonValue>,
-    failed: bool,
+    outcome: ToolOutputOutcome,
     duration: Duration,
     exact_result: Option<ExactResultArtifact>,
     preceding: Option<futures::future::BoxFuture<'static, ()>>,
@@ -144,7 +145,7 @@ pub(super) fn publish(
     // completion can substitute for this receipt.
     publish_envelope(
         identity,
-        payload_json(payload), result, failed, duration, exact_result, preceding,
+        payload_json(payload), result, outcome, duration, exact_result, preceding,
     )
 }
 
@@ -187,7 +188,7 @@ pub(super) fn publish_rejection(
     });
     publish_envelope(
         identity,
-        payload, Arc::new(result), true, duration, None, preceding,
+        payload, Arc::new(result), ToolOutputOutcome::Failure, duration, None, preceding,
     )
 }
 
@@ -195,7 +196,7 @@ fn publish_envelope(
     identity: CallIdentity<'_>,
     payload: JsonValue,
     result: Arc<JsonValue>,
-    failed: bool,
+    outcome: ToolOutputOutcome,
     duration: Duration,
     exact_result: Option<ExactResultArtifact>,
     preceding: Option<futures::future::BoxFuture<'static, ()>>,
@@ -207,6 +208,16 @@ fn publish_envelope(
         "runtime_tool_call_id": runtime_tool_call_id,
         "tool_name": tool_name.to_string(),
     });
+    // A wait-budget acknowledgement completes the bookkeeping call only.
+    // Neither boolean value proves a command outcome. Keep the packet skipped
+    // for delivery and leave the real timeout with the collector.
+    let success = match outcome {
+        ToolOutputOutcome::Success | ToolOutputOutcome::Yielded => Some(true),
+        ToolOutputOutcome::Skipped if native_name == Some("write_stdin")
+            && result["status_only"] == true && result["build_wait_timeout_recorded"].is_boolean() => None,
+        ToolOutputOutcome::Failure | ToolOutputOutcome::TimedOut | ToolOutputOutcome::Skipped => Some(false),
+    };
+    let failed = success == Some(false);
     let tool_is_launch = native_name.is_some_and(codex_code_mode::is_command_launch_name);
     let read = native_name == Some("read_file");
     // These receipts are also native lifecycle boundaries, rather than only
@@ -317,7 +328,7 @@ fn publish_envelope(
                     } else {
                         codex_protocol::items::DynamicToolCallStatus::Completed
                     },
-                    success: Some(!failed),
+                    success,
                     error,
                     duration: Some(duration),
                 },

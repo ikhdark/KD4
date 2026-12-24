@@ -44,6 +44,9 @@ impl CompilationChanges {
 struct CompilationInputs {
     compilation_inputs_v1: String,
     edit_revision: u64,
+    /// An open graph may later name paths edited before this observation.
+    #[serde(default, skip_serializing_if = "is_zero_revision")]
+    observed_through: u64,
     /// Latest exact edit to an input whose path cannot be a JSON string.
     #[serde(default)]
     non_unicode_edit_revision: u64,
@@ -139,7 +142,8 @@ fn compilation_inputs_changed(previous: Option<&CompilationInputs>, current: Opt
     }
     // Matching serializable fingerprints cannot disprove a fresh exact edit
     // to an input whose path was omitted from the checkpoint.
-    if current.non_unicode_edit_revision.max(current.unfingerprinted_edit_revision) > previous.edit_revision {
+    let baseline = previous.edit_revision.max(previous.observed_through);
+    if current.non_unicode_edit_revision.max(current.unfingerprinted_edit_revision) > baseline {
         return true;
     }
     if current.compilation_inputs_v1 == previous.compilation_inputs_v1
@@ -147,7 +151,7 @@ fn compilation_inputs_changed(previous: Option<&CompilationInputs>, current: Opt
         return false;
     }
     current.compilation_inputs_v1 != previous.compilation_inputs_v1
-        || current.edit_revision > previous.edit_revision
+        || current.edit_revision > baseline
         || current.fingerprints.iter().any(|(path, fingerprint)|
             previous.fingerprints.get(path).is_some_and(|before| before != fingerprint))
 }
@@ -356,8 +360,10 @@ impl FullSuiteBudget {
                 unfingerprinted_edit_revision = unfingerprinted_edit_revision.max(revision);
             }
         };
+        let mut observed_through;
         {
             let changes = self.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            observed_through = changes.revision;
             if let Some(edits) = changes.paths.get(environment) {
                 if relevant_inputs.len() <= edits.len() {
                     for path in relevant_inputs {
@@ -371,6 +377,7 @@ impl FullSuiteBudget {
                     drop(changes);
                     let candidates = relevant_inputs.iter().collect::<HashSet<_>>();
                     let changes = self.2.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    observed_through = changes.revision;
                     if let Some(edits) = changes.paths.get(environment) {
                         if candidates.len() <= edits.len() {
                             for path in candidates {
@@ -400,6 +407,7 @@ impl FullSuiteBudget {
             && relevant_inputs.iter().all(|path| fingerprints.contains_key(path));
         serde_json::to_string(&CompilationInputs {
             compilation_inputs_v1: scope.to_owned(), edit_revision,
+            observed_through: if closed_inputs { 0 } else { observed_through },
             non_unicode_edit_revision,
             unfingerprinted_edit_revision,
             closed_inputs,
@@ -575,7 +583,7 @@ impl FullSuiteBudget {
             let compiled = serde_json::from_str::<PersistedCompilationSelection>(&attempt.0).ok();
             let mut inputs = serde_json::from_str::<CompilationInputs>(&attempt.1).ok();
             if let Some(inputs) = inputs.as_ref() {
-                restored_revision = restored_revision.max(inputs.edit_revision);
+                restored_revision = restored_revision.max(inputs.edit_revision).max(inputs.observed_through);
             }
             let retry = match inputs.as_mut().and_then(|inputs| inputs.retry_checkpoint.take()) {
                 Some(CompilationRetryCheckpoint::ConfirmedInterruption { command, tracks_typescript })

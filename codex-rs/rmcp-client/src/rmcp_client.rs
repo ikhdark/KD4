@@ -92,6 +92,8 @@ enum ClientOperationError {
 /// Optional observations owned by the tool-call caller.
 #[derive(Clone, Copy, Default)]
 pub struct ToolCallObservation<'a> {
+    /// Recheck authority after setup and before every transport handoff.
+    pub allow_dispatch: Option<&'a (dyn Fn() -> bool + Sync)>,
     pub wall_timed_out: Option<&'a AtomicBool>,
     /// Set before handing the request to the transport; not a wire receipt.
     pub dispatch_started: Option<&'a AtomicBool>,

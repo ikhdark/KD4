@@ -20,17 +20,33 @@ pub use suggestions::nearest_existing_paths;
 
 pub(crate) const RG_PATH_ERROR_NOTE: &str = "a path error is not evidence of no matches.";
 
+// Admission recognizes aliases and shell shims too, but their exit codes
+// do not establish a native ripgrep outcome.
+fn native_rg_argv(argv: &[String]) -> bool {
+    argv.first().and_then(|program| Path::new(program).file_name()?.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("rg") || name.eq_ignore_ascii_case("rg.exe"))
+}
+
 /// Classify an attributable search exit without filesystem probes or result reuse.
 pub fn rg_search_no_match_eligible(command: &[String], shell_wrapper_is_owned: bool) -> bool {
+    rg_search_no_match_for_launch(command, shell_wrapper_is_owned, false)
+}
+
+/// Only a direct launch with closed stdin can disambiguate rg's implicit root.
+pub fn rg_search_no_match_for_launch(
+    command: &[String],
+    shell_wrapper_is_owned: bool,
+    stdin_closed: bool,
+) -> bool {
     // Explicit shell argv keeps the shell's exit status. Only an actual rg
     // process or an owned PowerShell wrapper can attribute exit 1 to rg.
-    if !shell_wrapper_is_owned && !command.first().is_some_and(|program| is_rg_program(program)) {
+    if !shell_wrapper_is_owned && !native_rg_argv(command) {
         return false;
     }
     let Ok(commands) = rg_argv_commands(command) else { return false };
     let [argv] = commands.as_slice() else { return false };
-    if !argv.first().is_some_and(|program| is_rg_program(program)) { return false; }
-    let roles = RgArgumentRoles::parse(argv);
+    if !native_rg_argv(argv) { return false; }
+    let roles = RgArgumentRoles::parse_with_input(argv, shell_wrapper_is_owned || !stdin_closed);
     // Ignore-file dependencies affect result reuse, not rg's exit-status contract.
     // Keep stdin and executable transforms excluded; exact terminal streams and
     // empty stderr are checked by the command owner before accepting exit 1.
@@ -38,7 +54,7 @@ pub fn rg_search_no_match_eligible(command: &[String], shell_wrapper_is_owned: b
         && !roles.uses_stdin
         && !roles.has_path_list
         // Only direct argv has the prepared process environment unchanged.
-        // CommandAttemptKey::with_search_environment vetoes ambient configs.
+        // The launch owner vetoes ambient configs before selecting the search window.
         && (codex_shell_command::is_safe_command::is_known_safe_direct_argv(argv)
             || (!shell_wrapper_is_owned
                 && codex_shell_command::is_safe_command::plain_rg_status_candidate(argv)))
@@ -305,8 +321,7 @@ pub struct RgRecordScope {
 }
 
 pub fn rg_record_scope(argv: &[String], configured: bool) -> Option<RgRecordScope> {
-    let program = Path::new(argv.first()?).file_name()?.to_str()?;
-    if !program.eq_ignore_ascii_case("rg") && !program.eq_ignore_ascii_case("rg.exe") {
+    if !native_rg_argv(argv) {
         return None;
     }
     let roles = RgArgumentRoles::parse(argv);
@@ -683,6 +698,10 @@ impl<'a> RgArgumentRoles<'a> {
     }
 
     fn parse(argv: &'a [String]) -> Self {
+        Self::parse_with_input(argv, true)
+    }
+
+    fn parse_with_input(argv: &'a [String], stdin_may_be_readable: bool) -> Self {
         let mut roles = Self {
             hidden: false,
             unrestricted: 0,
@@ -752,7 +771,8 @@ impl<'a> RgArgumentRoles<'a> {
             roles.path_indices.remove(0);
         }
         // With no explicit path, rg may select a readable stdin stream.
-        roles.uses_stdin |= !roles.files_mode && roles.path_indices.is_empty() && !roles.has_path_list;
+        roles.uses_stdin |= stdin_may_be_readable && !roles.files_mode
+            && roles.path_indices.is_empty() && !roles.has_path_list;
         roles.path_indices.retain(|&index| {
             if argv[index] == "-" {
                 roles.uses_stdin = true;

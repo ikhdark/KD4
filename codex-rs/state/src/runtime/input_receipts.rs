@@ -181,8 +181,8 @@ impl StateRuntime {
         self.settle_input_receipts(thread_id, receipts, None).await
     }
 
-    /// A successor can own steers admitted on earlier turns. Revoke only
-    /// those exact pending keys, never a recorded prompt's UI-repair source.
+    /// Revoke this turn's steers (including volatile appends) and exact
+    /// transferred keys. Accepted starts still require recovery settlement.
     pub async fn cancel_pending_turn_input(
         &self, thread_id: ThreadId, turn_id: &str, steers: &[&InputReceipt],
     ) -> anyhow::Result<()> {
@@ -198,7 +198,7 @@ impl StateRuntime {
         let thread_id = thread_id.to_string();
         let mut tx = self.input_receipts_pool().await?.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(turn_id) = cancelled_turn {
-            sqlx::query("UPDATE input_receipts SET consumed = 1 WHERE thread_id = ? AND turn_id = ? AND kind = 'start' AND payload IS NULL")
+            sqlx::query("UPDATE input_receipts SET consumed = 1 WHERE thread_id = ? AND turn_id = ? AND (kind = 'steer' OR (kind = 'start' AND payload IS NULL))")
                 .bind(&thread_id).bind(turn_id).execute(&mut *tx).await?;
         }
         // Mark cancelled steers non-runnable immediately, without discarding
@@ -215,16 +215,6 @@ impl StateRuntime {
                 .execute(&mut *tx).await?;
         }
         tx.commit().await?;
-        Ok(())
-    }
-
-    pub async fn cancel_turn_input_receipts(&self, thread_id: ThreadId, turn_id: &str) -> anyhow::Result<()> {
-        // Accepted start payloads must reach the nonexecuting cold-recovery
-        // history/artifact barrier before consumption. Revoke steering and
-        // unaccepted reservations without erasing that accepted source.
-        sqlx::query("UPDATE input_receipts SET consumed = 1 WHERE thread_id = ? AND turn_id = ? AND (kind != 'start' OR payload IS NULL)")
-            .bind(thread_id.to_string()).bind(turn_id)
-            .execute(&self.input_receipts_pool().await?).await?;
         Ok(())
     }
 }

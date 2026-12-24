@@ -426,12 +426,22 @@ impl Session {
             return Err(SteerInputError::NoActiveTurn(input));
         }
 
-        // Keep the map with accepted input until its ordered recording commits.
-        let mut pending_input = vec![TurnInput::AdditionalContext { values: additional_context, start_fence: None }];
+        // Admission and Stop share the active-turn lock. The token travels
+        // with both halves even if normal completion wins terminal ownership.
+        if active_turn.steering_stop.is_cancelled() {
+            return Err(SteerInputError::NoActiveTurn(input));
+        }
+        let fence = super::input_queue::StartInputFence {
+            turn_id: active_turn_id.clone(),
+            cancellation: active_turn.steering_stop.child_token(),
+        };
+        let mut pending_input = vec![TurnInput::AdditionalContext {
+            values: additional_context, start_fence: Some(fence.clone()),
+        }];
         pending_input.push(TurnInput::UserInput {
             content: input,
             identity,
-            start_fence: None,
+            start_fence: Some(fence),
         });
         self.input_queue
             .extend_pending_input_and_accept_mailbox_delivery_for_turn_state(

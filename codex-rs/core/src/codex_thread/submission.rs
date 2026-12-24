@@ -16,6 +16,22 @@ impl CodexThread {
             .map(|task| task.turn_context.sub_id.clone())
     }
 
+    /// Bind the observation to the selected worker, never its successor.
+    pub async fn live_turn_activity(
+        &self,
+        turn_id: &str,
+    ) -> Option<codex_protocol::timing::TurnTimingTimeline> {
+        let timing = {
+            let active = self.codex.session.active_turn.lock().await;
+            let task = active.as_ref()?.task.as_ref()?;
+            if task.turn_context.sub_id != turn_id {
+                return None;
+            }
+            task.turn_context.turn_timing_state.clone()
+        };
+        timing.live_activity()
+    }
+
     /// Stop may still revoke a terminalizing turn's agents after the worker
     /// has detached. This identity must not admit steering or compaction.
     pub async fn interrupt_target_id(&self) -> Option<String> {

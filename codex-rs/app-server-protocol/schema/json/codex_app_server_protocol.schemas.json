@@ -1880,6 +1880,30 @@
             },
             "method": {
               "enum": [
+                "turn/activity/read"
+              ],
+              "title": "Turn/activity/readRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/TurnActivityReadParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Turn/activity/readRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
                 "turn/compact"
               ],
               "title": "Turn/compactRequestMethod",
@@ -8898,31 +8922,6 @@
       "ConfigLayerSource": {
         "oneOf": [
           {
-            "description": "Managed preferences layer delivered by MDM (macOS only).",
-            "properties": {
-              "domain": {
-                "type": "string"
-              },
-              "key": {
-                "type": "string"
-              },
-              "type": {
-                "enum": [
-                  "mdm"
-                ],
-                "title": "MdmConfigLayerSourceType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "domain",
-              "key",
-              "type"
-            ],
-            "title": "MdmConfigLayerSource",
-            "type": "object"
-          },
-          {
             "description": "Managed config layer from a file (usually `managed_config.toml`).",
             "properties": {
               "file": {
@@ -9065,22 +9064,6 @@
               "type"
             ],
             "title": "LegacyManagedConfigTomlFromFileConfigLayerSource",
-            "type": "object"
-          },
-          {
-            "properties": {
-              "type": {
-                "enum": [
-                  "legacyManagedConfigTomlFromMdm"
-                ],
-                "title": "LegacyManagedConfigTomlFromMdmConfigLayerSourceType",
-                "type": "string"
-              }
-            },
-            "required": [
-              "type"
-            ],
-            "title": "LegacyManagedConfigTomlFromMdmConfigLayerSource",
             "type": "object"
           }
         ]
@@ -9270,7 +9253,7 @@
                 "type": "null"
               }
             ],
-            "description": "Null if no requirements are configured (e.g. no requirements.toml/MDM entries)."
+            "description": "Null if no requirements are configured (e.g. no requirements.toml entries)."
           }
         },
         "title": "ConfigRequirementsReadResponse",
@@ -10028,13 +10011,6 @@
             "description": "Feature is deprecated and should be avoided.",
             "enum": [
               "deprecated"
-            ],
-            "type": "string"
-          },
-          {
-            "description": "Feature flag is retained only for backwards compatibility.",
-            "enum": [
-              "removed"
             ],
             "type": "string"
           }
@@ -11916,13 +11892,11 @@
           "system",
           "user",
           "project",
-          "mdm",
           "sessionFlags",
           "plugin",
           "cloudRequirements",
           "cloudManagedConfig",
           "legacyManagedConfigFile",
-          "legacyManagedConfigMdm",
           "unknown"
         ],
         "type": "string"
@@ -21234,17 +21208,6 @@
       },
       "ThreadQueueReplaceReceipt": {
         "properties": {
-          "obsoleteModelRequestsPrevented": {
-            "description": "Deprecated compatibility field; current servers always return zero. Legacy servers could return one.",
-            "enum": [
-              0,
-              1
-            ],
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
           "pendingSubmissionsSuperseded": {
             "description": "Original pending-submission supersession count; absent on legacy servers.",
             "enum": [
@@ -21265,7 +21228,6 @@
           }
         },
         "required": [
-          "obsoleteModelRequestsPrevented",
           "queuedSubmissionId"
         ],
         "type": "object"
@@ -21273,17 +21235,6 @@
       "ThreadQueueReplaceResponse": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
-          "obsoleteModelRequestsPrevented": {
-            "description": "Deprecated compatibility field; current servers always return zero. Legacy servers could return one; neither value proves a provider request was prevented.",
-            "enum": [
-              0,
-              1
-            ],
-            "format": "uint8",
-            "maximum": 255,
-            "minimum": 0,
-            "type": "integer"
-          },
           "pendingSubmissionsSuperseded": {
             "description": "One pending submission superseded if its effective input changed, otherwise zero. Absent only when reading a response from a legacy server.",
             "enum": [
@@ -21309,7 +21260,6 @@
           }
         },
         "required": [
-          "obsoleteModelRequestsPrevented",
           "queuedSubmission"
         ],
         "title": "ThreadQueueReplaceResponse",
@@ -23417,6 +23367,41 @@
           "items",
           "status"
         ],
+        "type": "object"
+      },
+      "TurnActivityReadParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "threadId": {
+            "type": "string"
+          },
+          "turnId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "threadId",
+          "turnId"
+        ],
+        "title": "TurnActivityReadParams",
+        "type": "object"
+      },
+      "TurnActivityReadResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "activityTimeline": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TurnTimingTimeline"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Measured phases through the observation, or null if this turn is no longer active."
+          }
+        },
+        "title": "TurnActivityReadResponse",
         "type": "object"
       },
       "TurnCompactParams": {

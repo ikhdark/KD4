@@ -578,6 +578,7 @@ impl<'a> Discovery<'a> {
                         display_order: self.display_order,
                         env: source.env.clone(),
                         plugin_trust,
+                        workspace_access: None,
                     });
                 }
                 self.display_order += 1;

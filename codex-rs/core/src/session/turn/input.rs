@@ -240,6 +240,7 @@ async fn record_inspected_batch(
         };
         let result = match item {
             TurnInput::UserInput { content, identity, .. } => {
+                if item.is_cancelled_start() { return Err(CodexErr::TurnAborted); }
                 let projected = sess.preserve_input_attachments(content.clone()).await?;
                 let response = match sess.response_item_from_user_input(projected.clone()).await {
                     Ok(response) => response,
@@ -254,6 +255,7 @@ async fn record_inspected_batch(
                     }
                     Err(error) => return Err(error.into()),
                 };
+                if item.is_cancelled_start() { return Err(CodexErr::TurnAborted); }
                 if let Some(values) = context {
                     sess.record_additional_context_snapshot(turn, values.clone()).await?;
                 }
@@ -302,6 +304,7 @@ pub(super) async fn inspect_inputs(
         // Admission pairs each supplied snapshot with the following prompt.
         // Inspect them as one submission: a rejected prompt cannot leave its
         // automatic (even empty/unchanged) context carrier as accepted work.
+        if input_item.is_cancelled_start() { continue; }
         if matches!(input_item, TurnInput::AdditionalContext { .. })
             && matches!(input.get(index + 1), Some(TurnInput::UserInput { .. }))
         {
@@ -313,6 +316,7 @@ pub(super) async fn inspect_inputs(
             continue;
         }
         let hook_outcome = inspect_pending_input(sess, turn_context, input_item).await;
+        if input_item.is_cancelled_start() { continue; }
         if hook_outcome.should_stop {
             if let TurnInput::UserInput { identity, .. } = input_item {
                 // Remove the exact occurrence before any later await can fail.

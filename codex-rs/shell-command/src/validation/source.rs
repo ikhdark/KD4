@@ -10,6 +10,7 @@ pub(super) enum Syntax {
     PowerShell,
     JavaScript,
     CFamily,
+    VisualBasic,
     Json,
 }
 
@@ -102,7 +103,8 @@ pub(super) fn mask(source: &str, syntax: Syntax) -> String {
         if let Some(len) = script_literal_len(&bytes[..index], rest, syntax) {
             index += len;
             end = index;
-        } else if (hash_comments && rest[0] == b'#') || (!hash_comments && rest.starts_with(b"//")) {
+        } else if (syntax == VisualBasic && rest[0] == b'\'')
+            || (hash_comments && rest[0] == b'#') || (!hash_comments && rest.starts_with(b"//")) {
             end = index + rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
             index = end;
         } else if (!hash_comments && rest.starts_with(b"/*"))
@@ -146,13 +148,17 @@ pub(super) fn mask(source: &str, syntax: Syntax) -> String {
                 if syntax == JavaScript && rest[0] != 96 && matches!(bytes[index], b'\n' | b'\r') {
                     break;
                 }
+                if syntax == VisualBasic && bytes[index..].starts_with(b"\"\"") {
+                    index += 2;
+                    continue;
+                }
                 if bytes[index..].starts_with(&rest[..width])
                     && (!raw || bytes[index + width..].starts_with(&bytes[start - width - hashes..start - width]))
                 {
                     index += width;
                     break;
                 }
-                if !raw && bytes[index] == escape && index + 1 < bytes.len() {
+                if syntax != VisualBasic && !raw && bytes[index] == escape && index + 1 < bytes.len() {
                     index += 1;
                     if syntax == JavaScript && bytes[index..].starts_with(b"\r\n") { index += 1; }
                 }

@@ -366,7 +366,7 @@ impl PluginsManager {
         self: &Arc<Self>,
         input: RecommendedPluginCandidatesInput<'_>,
     ) -> Option<Vec<DiscoverablePluginInfo>> {
-        if !self.workspace_allowed.load(Ordering::Acquire) {
+        if !self.workspace_access.borrow().enabled {
             return Some(Vec::new());
         }
         if !input.auth.is_some() {

@@ -28,6 +28,7 @@ impl HookMcpExecutor for CoreHookMcpExecutor {
                     Some(Value::Object(call.input)),
                     Some(serde_json::json!({"threadId": self.thread_id.to_string()})),
                     call.wall_deadline,
+                    call.workspace_access.as_ref(),
                 )
                 .await?;
             let mut text = String::new();

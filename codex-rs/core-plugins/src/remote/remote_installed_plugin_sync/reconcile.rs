@@ -465,6 +465,9 @@ fn retire_stale_remote_plugin_caches(
             })? {
                 continue;
             }
+            if !crate::store::is_remote_publication(&cache_path).map_err(|err| err.to_string())? {
+                continue;
+            }
             let retired = tempfile::Builder::new()
                 .prefix(".plugin-stale-")
                 .tempdir_in(&marketplace_root)

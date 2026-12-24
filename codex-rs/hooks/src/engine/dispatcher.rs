@@ -81,7 +81,7 @@ pub(crate) fn matches_handler(
     event_name: HookEventName,
     matcher_inputs: &[&str],
 ) -> bool {
-    handler.event_name == event_name
+    handler.event_name == event_name && handler.admitted()
         && (!crate::hook_event_supports_matcher(event_name)
             || handler.matcher.as_ref().is_none_or(|matcher| {
                 if matcher_inputs.is_empty() {

@@ -5,6 +5,9 @@ use std::time::Duration;
 
 use crate::status::wire_status;
 
+/// Silence window before a normal command can yield its live handle.
+pub const DEFAULT_COMMAND_STALL_TIMEOUT_MS: u64 = 60_000;
+
 /// Keep snapshot, terminal bookkeeping and acknowledgement inside the manager's
 /// budget, separate from both the observation window and transport headroom.
 pub const OUTPUT_FINALIZATION_RESERVE: Duration = Duration::from_millis(250);

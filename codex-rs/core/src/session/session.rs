@@ -1006,7 +1006,7 @@ impl Session {
                 sess.services
                     .supports_openai_form_elicitation
                     .load(std::sync::atomic::Ordering::Relaxed),
-                tool_plugin_provenance,
+                tool_plugin_provenance.with_workspace_access(sess.services.plugins_manager.workspace_access()),
                 Some(sess.mcp_elicitation_lifecycle()),
                 startup_route.router(),
                 /*previous_manager*/ None,

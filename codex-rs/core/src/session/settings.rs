@@ -555,5 +555,8 @@ pub(super) async fn build_hooks_for_config(
         plugin_hook_load_warnings,
         pwsh_path,
     };
-    tokio::task::spawn_blocking(move || Hooks::new(hooks_config).with_host_managed_output()).await
+    let access = plugins_manager.workspace_access();
+    tokio::task::spawn_blocking(move || {
+        Hooks::new(hooks_config).with_workspace_access(access).with_host_managed_output()
+    }).await
 }

@@ -95,11 +95,13 @@ impl McpConnectionManager {
         arguments: Option<serde_json::Value>,
         meta: Option<serde_json::Value>,
         deadline: tokio::time::Instant,
+        workspace_access: Option<&tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy>>,
     ) -> Result<CallToolResult> {
         if tokio::time::Instant::now() >= deadline {
             return Err(anyhow!("MCP hook timed out; remote effects may be unknown"));
         }
         let wall_timed_out = AtomicBool::new(false);
+        let hook_admitted = || workspace_access.is_none_or(|access| access.borrow().enabled);
         let operation = self.call_tool_inner(
             server,
             tool,
@@ -107,6 +109,7 @@ impl McpConnectionManager {
             arguments,
             meta,
             ToolCallObservation {
+                allow_dispatch: Some(&hook_admitted),
                 wall_timed_out: Some(&wall_timed_out),
                 ..Default::default()
             },
@@ -186,6 +189,8 @@ impl McpConnectionManager {
         }) {
             return Err(anyhow!("MCP tool catalog for `{server}` changed before dispatch; no call was sent"));
         }
+        let allow_dispatch = || self.tool_plugin_provenance.admits(server)
+            && observation.allow_dispatch.is_none_or(|admit| admit());
         let result: rmcp::model::CallToolResult = client
             .client
             .call_tool_observed(
@@ -193,7 +198,7 @@ impl McpConnectionManager {
                 arguments,
                 meta,
                 Some(client.tool_timeout),
-                observation,
+                ToolCallObservation { allow_dispatch: Some(&allow_dispatch), ..observation },
             )
             .await
             .with_context(|| format!("tool call failed for `{server}/{tool}`"))?;

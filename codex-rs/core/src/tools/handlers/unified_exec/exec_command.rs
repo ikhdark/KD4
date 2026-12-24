@@ -15,7 +15,7 @@ use crate::tools::handlers::before_launch;
 use crate::tools::handlers::command_argument_refusal;
 use crate::tools::handlers::command_not_started;
 use codex_command_analysis::command_preflight::preflight_invocation_in_environment;
-use codex_command_analysis::command_search::rg_search_no_match_eligible;
+use codex_command_analysis::command_search::rg_search_no_match_for_launch;
 use codex_command_analysis::command_shape::CommandInvocation;
 use crate::tools::handlers::normalize_and_validate_additional_permissions_uri;
 use crate::tools::handlers::parse_arguments;
@@ -359,8 +359,9 @@ impl ExecCommandHandler {
         let shell_wrapper_is_owned = !command_invocation.is_argv();
         let search_analysis = async {
             let command = resolved_command.safety_command.clone();
+            let stdin_closed = !args.tty && !args.pipe_stdin;
             crate::tools::run_blocking_command_analysis(move || {
-                rg_search_no_match_eligible(&command, shell_wrapper_is_owned)
+                rg_search_no_match_for_launch(&command, shell_wrapper_is_owned, stdin_closed)
             })
             .await
             .map_err(|error| diagnostics::analysis_failure("search", error))
@@ -400,7 +401,7 @@ impl ExecCommandHandler {
         let search_no_match_eligible = if validation_launch {
             false
         } else {
-            search_no_match_eligible?
+            search_no_match_eligible? && CommandAttemptKey::plain_search_environment(&effective_environment)
         };
         let hook_command = command_invocation.display_command();
         let command = resolved_command.command;
@@ -550,10 +551,8 @@ impl ExecCommandHandler {
         .with_input_context(&input_context)
         .with_runtime_context(&runtime_context)
         .with_repository_epoch(repository_epoch)
-        .with_workspace_identity(workspace_identity.as_deref());
-        let attempt_key = attempt_key
-            .with_search_no_match_eligibility(search_no_match_eligible)
-            .with_search_environment(&effective_environment);
+        .with_workspace_identity(workspace_identity.as_deref())
+        .with_search_no_match_eligibility(search_no_match_eligible);
         drop(key_phase);
         let managed_build_wait_key = managed_build.then(|| ManagedBuildWaitKey {
             request_id: turn.sub_id.clone(),

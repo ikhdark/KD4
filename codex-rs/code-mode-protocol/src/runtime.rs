@@ -39,6 +39,15 @@ pub const MAX_TOOL_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
 /// Leave dispatch/transport time around a deadline owned by the invoked tool.
 pub const NESTED_TOOL_TIMEOUT_GRACE_MS: u64 = 15_000;
 
+/// A sibling command can hold the workspace through its full silence
+/// window. Budget for its handback, not the potentially much longer poll.
+pub const WORKSPACE_HANDOFF_MS: u64 =
+    crate::command_outcome::DEFAULT_COMMAND_STALL_TIMEOUT_MS + NESTED_TOOL_TIMEOUT_GRACE_MS;
+
+pub fn workspace_read_admission_ms(native_name: &str) -> Option<u64> {
+    matches!(native_name, "read_file" | "list_files").then_some(WORKSPACE_HANDOFF_MS)
+}
+
 pub fn tool_owned_timeout_with_grace(timeout_ms: u64) -> u64 {
     let extended = timeout_ms.saturating_add(NESTED_TOOL_TIMEOUT_GRACE_MS);
     if extended > MAX_TOOL_TIMEOUT_MS {

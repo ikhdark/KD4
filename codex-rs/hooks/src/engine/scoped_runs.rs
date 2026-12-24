@@ -109,7 +109,7 @@ impl<'a> ScopedRunGate<'a> {
     }
 
     fn applies(&self, handler: &ConfiguredHandler) -> bool {
-        self.terminal_mcp_servers
+        handler.admitted() && self.terminal_mcp_servers
             .is_none_or(|servers| handler.applies_to_terminal_event(servers))
     }
 

@@ -15,9 +15,4 @@ queuedSubmission: QueuedSubmission,
  * One pending submission superseded if its effective input changed, otherwise zero.
  * Absent only when reading a response from a legacy server.
  */
-pendingSubmissionsSuperseded?: number,
-/**
- * Deprecated compatibility field; current servers always return zero.
- * Legacy servers could return one; neither value proves a provider request was prevented.
- */
-obsoleteModelRequestsPrevented: number, };
+pendingSubmissionsSuperseded?: number, };

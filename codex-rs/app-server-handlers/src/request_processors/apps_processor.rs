@@ -56,9 +56,9 @@ impl AppsRequestProcessor {
         let auth = self.auth_manager.auth().await;
         if auth.is_none()
             || !workspace_codex_plugins_enabled(
-                &config,
+                &self.thread_manager, &config,
                 auth.as_ref(),
-                Some(&self.workspace_settings_cache),
+                &self.workspace_settings_cache,
             )
             .await
         {
@@ -105,9 +105,9 @@ impl AppsRequestProcessor {
         let auth = self.auth_manager.auth().await;
         if auth.is_none()
             || !workspace_codex_plugins_enabled(
-                &config,
+                &self.thread_manager, &config,
                 auth.as_ref(),
-                Some(&self.workspace_settings_cache),
+                &self.workspace_settings_cache,
             )
             .await
         {

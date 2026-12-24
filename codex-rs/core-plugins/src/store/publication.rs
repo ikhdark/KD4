@@ -556,29 +556,26 @@ fn cache_entry_containing_source(
         .map_err(|err| PluginStoreError::Invalid(format!("invalid cached plugin source: {err}")))
 }
 
-pub(super) fn stage_plugin_uninstall(store: &PluginStore, path: &Path) -> Result<PendingPluginUninstall, PluginStoreError> {
+pub(super) fn stage_plugin_uninstall(store: &PluginStore, path: &Path, remote_id: Option<&str>) -> Result<PendingPluginUninstall, PluginStoreError> {
     let entry_lock = try_lock_plugin_cache_entry(path)
         .map_err(|err| PluginStoreError::io("plugin cache entry is busy or unavailable", err))?;
     store.recover_under_entry_lock(path)
         .map_err(|err| PluginStoreError::io("failed to recover plugin transaction", err))?;
-    match fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(PendingPluginUninstall {
-                target_root: path.to_path_buf(),
-                backup_root: None,
-                transaction_dir: None,
-                committed: false,
-                _entry_lock: entry_lock,
-                recovery: None,
-            });
-        }
-        Err(err) => {
-            return Err(PluginStoreError::io(
-                "failed to inspect plugin cache entry before removal",
-                err,
-            ));
-        }
+    // Remote and local installations share a Windows cache namespace. Check
+    // the recovered publication under the same lock that owns the rename.
+    let present = plugin_path_exists(path)
+        .map_err(|err| PluginStoreError::io("failed to inspect plugin cache entry before removal", err))?;
+    if !present || (remote_id.is_some() && super::read_remote_plugin_install_metadata_at(
+        &path.join(super::REMOTE_PLUGIN_INSTALL_METADATA_FILE),
+    )?.as_deref() != remote_id) {
+        return Ok(PendingPluginUninstall {
+            target_root: path.to_path_buf(),
+            backup_root: None,
+            transaction_dir: None,
+            committed: false,
+            _entry_lock: entry_lock,
+            recovery: None,
+        });
     }
     let parent = path.parent().ok_or_else(|| {
         PluginStoreError::Invalid(format!(

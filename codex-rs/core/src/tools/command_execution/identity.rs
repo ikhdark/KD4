@@ -88,15 +88,12 @@ impl CommandAttemptKey {
         self
     }
 
-    pub(crate) fn with_search_environment(mut self, environment: &HashMap<String, String>) -> Self {
-        if environment.iter().any(|(key, value)| {
+    pub(crate) fn plain_search_environment(environment: &HashMap<String, String>) -> bool {
+        !environment.iter().any(|(key, value)| {
             !value.is_empty()
                 && ["RIPGREP_CONFIG_PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"]
                     .iter().any(|name| key.eq_ignore_ascii_case(name))
-        }) {
-            self.search_no_match_eligible = false;
-        }
-        self
+        })
     }
 
     pub(crate) fn is_search_no_match(&self, exit_code: Option<i32>) -> bool {

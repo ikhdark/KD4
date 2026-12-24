@@ -196,6 +196,7 @@ impl McpRequestProcessor {
 
         let snapshot = collect_mcp_server_status_snapshot_for_servers_with_detail(
             &mcp_config,
+            self.thread_manager.plugins_manager().workspace_access(),
             request_id,
             runtime_context,
             detail,
@@ -211,7 +212,7 @@ impl McpRequestProcessor {
             mut resource_templates,
             tool_errors,
             resource_errors,
-            server_names: _,
+            server_names: admitted_servers,
         } = snapshot;
 
         let mut tool_errors_by_server = std::collections::HashMap::<String, Vec<String>>::new();
@@ -230,7 +231,7 @@ impl McpRequestProcessor {
                 .push(error.message);
         }
 
-        let data: Vec<McpServerStatus> = selected_server_names
+        let data: Vec<McpServerStatus> = admitted_servers
             .iter()
             .map(|name| McpServerStatus {
                 name: name.clone(),
@@ -286,6 +287,7 @@ impl McpRequestProcessor {
 
         let result = read_mcp_resource_without_thread(
             &mcp_config,
+            self.thread_manager.plugins_manager().workspace_access(),
             runtime_context,
             &server,
             &uri,

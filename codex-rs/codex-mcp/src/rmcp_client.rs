@@ -209,6 +209,7 @@ struct ManagedClientStartup {
     supports_openai_form_elicitation: bool,
     tool_catalog_revision: Arc<AtomicU64>,
     cancel_token: CancellationToken,
+    provenance: Arc<ToolPluginProvenance>,
     deferred_registration: Option<Arc<DeferredCatalogRegistration>>,
     startup_complete: Arc<AtomicBool>,
     discover_tools: bool,
@@ -227,6 +228,7 @@ impl ManagedClientStartup {
             supports_openai_form_elicitation,
             tool_catalog_revision,
             cancel_token,
+            provenance,
             deferred_registration,
             startup_complete,
             discover_tools,
@@ -235,6 +237,9 @@ impl ManagedClientStartup {
         let cancel_token_for_fut = cancel_token;
         async move {
             let outcome = match async {
+                if !provenance.admits(&server_name) {
+                    return Err(StartupOutcomeError::Cancelled);
+                }
                 if let Err(error) = validate_mcp_server_name(&server_name) {
                     return Err(StartupOutcomeError::InvalidConfiguration {
                         error: error.to_string(),
@@ -405,6 +410,7 @@ impl AsyncManagedClient {
             supports_openai_form_elicitation,
             tool_catalog_revision: Arc::clone(&tool_catalog_revision),
             cancel_token: cancel_token.clone(),
+            provenance: Arc::clone(&tool_plugin_provenance),
             deferred_registration: deferred_registration.clone(),
             startup_complete: Arc::clone(&startup_complete),
             discover_tools,

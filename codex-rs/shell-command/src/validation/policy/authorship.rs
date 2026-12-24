@@ -10,6 +10,8 @@ enum Boundary {
     Braces,
     Invocation,
     Indentation,
+    FSharp,
+    VisualBasic,
     Ruby,
     Elixir,
 }
@@ -30,8 +32,17 @@ fn rules(path: &str) -> Option<(Syntax, Boundary, &'static Result<Regex, regex::
         "go" => rule!(CFamily, Braces, r"\bfunc\s+(?:Test|Fuzz|Example)\w*"),
         "java" | "kt" | "kts" | "scala" | "groovy" | "swift" => rule!(CFamily, Braces,
             r"@\s*(?:\w+\s*\.\s*)*(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate|Theory|Testable)\b|\bfunc\s+test\w*\s*\("),
-        "cs" | "fs" | "vb" => rule!(CFamily, Braces,
-            r"(?:\[|<)\s*(?:\w+\s*\.\s*)*(?:Fact|Theory|Test|TestCase|TestCaseSource|TestMethod|DataTestMethod|TestClass|TestFixture)(?:Attribute)?\b"),
+        extension @ ("cs" | "fs" | "vb") => {
+            let (syntax, boundary) = match extension {
+                "fs" => (Syntax::CFamily, Boundary::FSharp),
+                "vb" => (Syntax::VisualBasic, Boundary::VisualBasic),
+                _ => (Syntax::CFamily, Boundary::Braces),
+            };
+            static ATTRIBUTE: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+                Regex::new(r"(?:\[|<)\s*(?:\w+\s*\.\s*)*(?:Fact|Theory|Test|TestCase|TestCaseSource|TestMethod|DataTestMethod|TestClass|TestFixture)(?:Attribute)?\b")
+            });
+            (syntax, boundary, &*ATTRIBUTE)
+        }
         "js" | "ts" | "jsx" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte" | "dart" => rule!(JavaScript, Invocation,
             r"(?m)(?:^|[;{}(:,=>])\s*(?:await\s+)?(?:(?:Deno|Bun|QUnit|Jest|vitest|suite)\s*\.\s*)?(?:[fx]?(?:test|it|describe)|suite|specify|testWidgets)(?:\s*\.\s*\w+)*\s*(?:<[^;()]+>\s*)?\("),
         "cpp" | "cc" | "cxx" | "c" | "h" | "hpp" | "mm" | "m" => rule!(CFamily, Braces,
@@ -121,6 +132,41 @@ fn end_of_declaration(code: &str, start: usize, boundary: Boundary) -> usize {
                 code.len()
             }
         }
+        Boundary::VisualBasic => {
+            // A multiline lambda inside a method has its own End Sub/Function.
+            // Single-line lambdas have an expression after their parameters.
+            static BLOCK: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+                Regex::new(r"(?im)^[ \t]*End[ \t]+(Sub|Function|Class|Module|Structure)\b|\b(Sub|Function|Class|Module|Structure)[ \t]+(?:\w|\[)|\b(?:Sub|Function)[ \t]*\((?:[^()\r\n]|\([^()\r\n]*\))*\)[ \t]*(?:As[ \t]+[^\r\n]+)?\r?$")
+            });
+            let Ok(block) = &*BLOCK else { return code.len(); };
+            let mut enclosing = None;
+            let mut nested = 0usize;
+            for token in block.captures_iter(tail) {
+                if let Some(end) = token.get(1) {
+                    if nested > 0 {
+                        nested -= 1;
+                    } else if enclosing.is_some_and(|name: &str| name.eq_ignore_ascii_case(end.as_str())) {
+                        return start + end.end();
+                    }
+                } else if enclosing.is_none() {
+                    enclosing = token.get(2).map(|name| name.as_str());
+                } else if token.get(2).is_none() {
+                    nested += 1;
+                }
+            }
+            code.len()
+        }
+        Boundary::FSharp => {
+            // The attributed binding can start at the same indentation as its attributes.
+            let mut attributes = tail;
+            let binding = loop {
+                let Some((_, rest)) = attributes.split_once(">]") else { return code.len(); };
+                attributes = rest.trim_start();
+                if !attributes.starts_with("[<") { break code.len() - attributes.len(); }
+            };
+            let line = code[..binding].rfind('\n').map_or(0, |pos| pos + 1);
+            end_of_declaration(code, line, Boundary::Indentation)
+        }
         Boundary::Indentation => {
             let mut lines = tail.split_inclusive('\n');
             let first = lines.next().unwrap_or_default();
@@ -139,7 +185,17 @@ fn end_of_declaration(code: &str, start: usize, boundary: Boundary) -> usize {
         Boundary::Braces | Boundary::Invocation => {
             let (open, close) = if matches!(boundary, Boundary::Invocation) { (b'(', b')') } else { (b'{', b'}') };
             let mut depth = 0;
+            let mut arguments = 0usize;
             for (offset, byte) in tail.bytes().enumerate() {
+                // Attribute arrays and default arguments precede the declaration body.
+                if depth == 0 && matches!(boundary, Boundary::Braces) {
+                    match byte {
+                        b'(' | b'[' => arguments += 1,
+                        b')' | b']' => arguments = arguments.saturating_sub(1),
+                        _ => {}
+                    }
+                    if arguments != 0 { continue; }
+                }
                 if byte == open {
                     depth += 1;
                 } else if byte == close && depth != 0 {

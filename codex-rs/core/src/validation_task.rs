@@ -237,11 +237,13 @@ pub(crate) async fn reserve_policy(
         if allow_native_analysis && let Some(options) = typescript && explicit_inputs.is_some() {
             let cwd = native_cwd.to_path_buf();
             let roots = paths.clone();
-            if let Ok(Some((named, current))) = tokio::task::spawn_blocking(move ||
+            if let Ok((named, current)) = tokio::task::spawn_blocking(move ||
                 compilation_inputs::compilation_typescript_inputs(options, &cwd, roots)
             ).await {
-                paths = named;
-                closed_inputs = true;
+                if let Some(named) = named {
+                    paths = named;
+                    closed_inputs = true;
+                }
                 fingerprints = Some(current);
             }
         }

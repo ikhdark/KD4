@@ -266,9 +266,6 @@ impl Session {
         self.record_conversation_items_committed(
             turn_context, std::slice::from_ref(&response_item), false, (None, None), anchor_steering, None,
         ).await?;
-        if let Some(receipt) = identity.accepted_receipt() {
-            receipt.recorded.store(true, std::sync::atomic::Ordering::Release);
-        }
         let turn_item = TurnItem::UserMessage(user_message_item);
         self.emit_turn_item_started(turn_context, &turn_item).await;
         let UserInputIdentity::Receipted(receipt) = identity else {

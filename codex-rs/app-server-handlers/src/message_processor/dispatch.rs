@@ -510,6 +510,11 @@ impl MessageProcessor {
                     ClientRequest::TurnSteer { params, .. } => {
                         self.thread_queue_processor.steer(&request_id, params).await
                     }
+                    ClientRequest::TurnActivityRead { params, .. } => self
+                        .turn_processor
+                        .turn_activity_read(params)
+                        .await
+                        .map(|response| Some(response.into())),
                     ClientRequest::TurnCompact { params, .. } => self
                         .turn_processor
                         .turn_compact(params)

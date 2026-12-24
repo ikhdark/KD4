@@ -166,7 +166,7 @@ impl McpConnectionManager {
     pub async fn catalog_availability(&self) -> (Vec<String>, Vec<String>) {
         let mut pending = Vec::new();
         let mut failed = Vec::new();
-        for (name, client) in &self.clients {
+        for (name, client) in self.admitted_clients() {
             if client.is_deferred_unstarted() {
                 // Its identical catalog is already advertised; nothing is pending.
                 continue;
@@ -189,8 +189,12 @@ impl McpConnectionManager {
         (pending, failed)
     }
 
+    fn admitted_clients(&self) -> impl Iterator<Item = (&String, &AsyncManagedClient)> {
+        self.clients.iter().filter(|(name, _)| self.tool_plugin_provenance.admits(name))
+    }
+
     pub fn has_servers(&self) -> bool {
-        !self.clients.is_empty()
+        self.admitted_clients().next().is_some()
     }
 
     /// Invalidates resource contents even when a runtime update reuses live connections.
@@ -207,12 +211,13 @@ impl McpConnectionManager {
     /// tool catalog. Replacing the manager is tracked by the owning runtime
     /// generation; this revision covers refreshes that reuse the manager.
     pub async fn tool_catalog_revision(&self) -> u64 {
-        for client in self.clients.values() {
+        for (_, client) in self.admitted_clients() {
             // Revoke invalid donor snapshots before reusing an aggregate.
             client.deferred_snapshot();
             client.observe_catalog_transport_health().await;
         }
         self.tool_catalog_revision.load(Ordering::Acquire)
+            + self.tool_plugin_provenance.workspace_revision()
             // Pending servers are omitted from snapshots. Their first completed
             // startup must invalidate that snapshot even without a tools change
             // notification (including servers exposing only resources).
@@ -337,6 +342,9 @@ impl McpConnectionManager {
         server_name: &str,
     ) -> Result<(), McpServerCollectionError> {
         let diagnostic = |message| McpServerCollectionError::new(server_name.to_owned(), message);
+        if !self.tool_plugin_provenance.admits(server_name) {
+            return Err(diagnostic("workspace policy disabled this plugin server"));
+        }
         let client = self.clients.get(server_name)
             .ok_or_else(|| diagnostic("MCP tool startup is unavailable"))?;
         let config = self.server_definitions.get(server_name);
@@ -362,6 +370,7 @@ impl McpConnectionManager {
     }
 
     pub async fn wait_for_server_ready(&self, server_name: &str, timeout: Duration) -> bool {
+        if !self.tool_plugin_provenance.admits(server_name) { return false; }
         let Some(async_managed_client) = self.clients.get(server_name) else {
             return false;
         };
@@ -371,6 +380,7 @@ impl McpConnectionManager {
                 return false;
             };
             client.client.is_healthy().await && client.current_catalog().is_some()
+                && self.tool_plugin_provenance.admits(server_name)
         };
         // Connector discovery also uses this as a non-waiting probe. A ready
         // client is not enough if its live health check is still pending.
@@ -431,7 +441,7 @@ impl McpConnectionManager {
         let mut available_server_count = 0;
         let mut unavailable_server_count = 0;
         let mut listings = JoinSet::new();
-        for (server_name, managed_client) in &self.clients {
+        for (server_name, managed_client) in self.admitted_clients() {
             if !managed_client.startup_complete.load(Ordering::Acquire)
                 && !managed_client.has_deferred_tools()
             {
@@ -498,6 +508,7 @@ impl McpConnectionManager {
     /// Returns the current information for one raw tool name without rebuilding
     /// the aggregate catalog for every configured server.
     pub async fn tool_info(&self, server_name: &str, tool_name: &str) -> Option<ToolInfo> {
+        if !self.tool_plugin_provenance.admits(server_name) { return None; }
         let managed_client = self.clients.get(server_name)?;
         managed_client
             .tool_info(tool_name)
@@ -523,7 +534,7 @@ impl McpConnectionManager {
     ) -> (HashMap<String, McpServerInfo>, HashMap<String, serde_json::Value>) {
         let mut server_infos = HashMap::new();
         let mut server_capabilities = HashMap::new();
-        for (server_name, client) in &self.clients {
+        for (server_name, client) in self.admitted_clients() {
             if !client.startup_complete.load(Ordering::Acquire) {
                 continue;
             }
@@ -552,13 +563,20 @@ impl McpConnectionManager {
         tool
     }
 
+    pub(crate) fn ensure_server_admitted(&self, name: &str) -> Result<()> {
+        anyhow::ensure!(self.tool_plugin_provenance.admits(name),
+            "workspace policy disabled plugin MCP server '{name}'");
+        Ok(())
+    }
+
     async fn client_by_name(&self, name: &str) -> Result<ManagedClient> {
+        self.ensure_server_admitted(name)?;
         let client = self.clients
             .get(name)
             .ok_or_else(|| anyhow!("unknown MCP server '{name}'"))?;
-        client.client_for_operation()
-            .await
-            .context("failed to get client")
+        let managed = client.client_for_operation().await.context("failed to get client")?;
+        self.ensure_server_admitted(name)?;
+        Ok(managed)
     }
 
 }

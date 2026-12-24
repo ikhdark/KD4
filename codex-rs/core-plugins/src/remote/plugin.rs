@@ -276,8 +276,6 @@ pub async fn uninstall_remote_plugin(
         remote_plugin_id,
         fallback_capability_summary: _,
     } = target;
-    let marketplace_name = plugin_id.marketplace_name().to_string();
-    let plugin_name = plugin_id.plugin_name().to_string();
 
     let url =
         remote_plugin_service_url(config, &["ps", "plugins", &remote_plugin_id, "uninstall"])?;
@@ -299,7 +297,7 @@ pub async fn uninstall_remote_plugin(
     }
 
     tokio::task::spawn_blocking(move || {
-        remove_remote_plugin_cache(codex_home, marketplace_name, plugin_name)
+        remove_remote_plugin_cache(codex_home, plugin_id, remote_plugin_id)
     })
     .await
     .map_err(|err| {
@@ -314,19 +312,13 @@ pub async fn uninstall_remote_plugin(
 
 fn remove_remote_plugin_cache(
     codex_home: PathBuf,
-    marketplace_name: String,
-    plugin_name: String,
+    plugin_id: PluginId,
+    remote_plugin_id: String,
 ) -> Result<(), String> {
     let store = PluginStore::try_new(codex_home)
         .map_err(|err| format!("failed to resolve remote plugin cache root: {err}"))?;
-    let plugin_id =
-        PluginId::new(plugin_name.clone(), marketplace_name.clone()).map_err(|err| {
-            format!(
-                "invalid remote plugin cache id for `{plugin_name}` in `{marketplace_name}`: {err}"
-            )
-        })?;
     let plugin_cache_root = store.plugin_base_root(&plugin_id);
-    store.uninstall(&plugin_id).map_err(|err| {
+    store.uninstall_remote(&plugin_id, &remote_plugin_id).map_err(|err| {
         format!(
             "failed to remove remote plugin cache entry {}: {err}",
             plugin_cache_root.display()

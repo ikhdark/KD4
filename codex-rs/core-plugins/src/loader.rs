@@ -101,6 +101,7 @@ pub(crate) async fn load_plugins_from_layer_stack(
         let configured_plugins = merge_configured_plugins_with_remote_installed(
             configured,
             configs,
+            marketplace_config.get("plugins").and_then(toml::Value::as_table),
             &store_for_config,
             remote_global_catalog_active,
         );
@@ -140,6 +141,7 @@ pub(crate) async fn load_plugins_from_layer_stack(
             };
             let expected_source = PluginId::parse(&configured_name)
                 .ok()
+                .filter(|_| !remote_ids.contains_key(&configured_name))
                 .and_then(|id| marketplace_sources.get(id.marketplace_name()).cloned());
             let store = store.clone();
             let lease = leases.remove(&configured_name);
@@ -178,21 +180,28 @@ fn remote_plugin_key(key: &str) -> bool {
 fn merge_configured_plugins_with_remote_installed(
     mut configured_plugins: HashMap<String, PluginConfig>,
     extra_plugins: HashMap<String, PluginConfig>,
+    settings: Option<&toml::Table>,
     store: &PluginStore,
     remote_global_catalog_active: bool,
 ) -> HashMap<String, PluginConfig> {
     // Local settings can restrict an admitted remote installation, never admit one.
     let mut extra_plugins = extra_plugins;
-    configured_plugins.retain(|key, config| {
-        if !remote_plugin_key(key) {
-            return true;
+    for (key, remote) in &mut extra_plugins {
+        // Local source policy filters admission, not restrictions on verified bundles.
+        if let Some(settings) = settings {
+            let mut overlays = settings.iter().filter(|(name, _)| name.eq_ignore_ascii_case(key));
+            if let Some((_, value)) = overlays.next() {
+                match value.clone().try_into::<PluginConfig>() {
+                    Ok(config) if overlays.next().is_none() => {
+                        remote.enabled &= config.enabled;
+                        remote.mcp_servers = config.mcp_servers;
+                    }
+                    _ => remote.enabled = false,
+                }
+            }
         }
-        if let Some(remote) = extra_plugins.get_mut(key) {
-            remote.enabled &= config.enabled;
-            remote.mcp_servers = std::mem::take(&mut config.mcp_servers);
-        }
-        false
-    });
+    }
+    configured_plugins.retain(|key, _| !extra_plugins.contains_key(key));
     if remote_global_catalog_active {
         configured_plugins.retain(|plugin_key, _| match PluginId::parse(plugin_key) {
             Ok(plugin_id) => plugin_id.marketplace_name() != crate::OPENAI_CURATED_MARKETPLACE_NAME,
@@ -303,6 +312,7 @@ async fn load_plugin(
     verified: Option<crate::store::PluginReadLease>,
 ) -> (LoadedPlugin<McpServerConfig>, bool) {
     let plugin_id = PluginId::parse(&config_name);
+    let local_collision = verified.is_none() && remote_plugin_key(&config_name);
     let installation_retryable = plugin_id.is_ok();
     let installation = if let Some(lease) = verified {
         Ok(lease)
@@ -352,6 +362,14 @@ async fn load_plugin(
             return (loaded_plugin, installation_retryable);
         }
     };
+    if local_collision && let Ok(id) = &plugin_id {
+        // A shared cache name is not an admission credential. Require local
+        // provenance under this lease, never a remote or unidentified bundle.
+        if !installation.has_local_source() || !matches!(store.remote_plugin_id(id), Ok(None)) {
+            loaded_plugin.error = Some("no verified local plugin installation".to_string());
+            return (loaded_plugin, false);
+        }
+    }
     if let Some(expected_source) = expected_source {
         match expected_source {
             Ok(expected) if installation.matches_marketplace_source(&expected) => {}

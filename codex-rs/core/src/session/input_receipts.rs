@@ -18,7 +18,6 @@ struct ReceiptInput {
 pub(crate) struct AcceptedInputReceipt {
     key: InputReceipt,
     pub(super) item_id_suffix: String,
-    pub(super) recorded: std::sync::atomic::AtomicBool,
 }
 
 impl AcceptedInputReceipt {
@@ -29,7 +28,7 @@ impl AcceptedInputReceipt {
     pub(super) fn new(mut key: InputReceipt, item_id_suffix: String) -> Arc<Self> {
         // Do not keep a second serialized copy of the queued prompt or context.
         key.payload = None;
-        Arc::new(Self { key, item_id_suffix, recorded: Default::default() })
+        Arc::new(Self { key, item_id_suffix })
     }
 }
 
@@ -123,14 +122,13 @@ impl Session {
         Ok(())
     }
     pub(crate) async fn cancel_turn_receipts(&self, turn_id: &str) -> CodexResult<()> {
-        // Optional-state fallback remains usable for ordinary submissions. An
-        // explicit durable identity could not have been admitted in this mode.
-        if self.state_db().is_none() { return Ok(()); }
         let _gate = self.input_receipt_gate.lock().await;
-        if let Some(state) = self.input_queue.cancellation_state(&self.active_turn, turn_id).await {
+        if let Some(state) = self.input_queue.stop_steering(&self.active_turn, turn_id).await {
             return self.revoke_pending_turn_input(turn_id, &state).await;
         }
-        self.receipt_db()?.cancel_turn_input_receipts(self.thread_id, turn_id).await.map_err(std::io::Error::other)?;
+        if let Some(db) = self.state_db() {
+            db.cancel_pending_turn_input(self.thread_id, turn_id, &[]).await.map_err(std::io::Error::other)?;
+        }
         Ok(())
     }
     pub(crate) async fn revoke_pending_turn_input(
@@ -139,16 +137,9 @@ impl Session {
         turn_state: &tokio::sync::Mutex<crate::state::TurnState>,
     ) -> CodexResult<()> {
         let Some(db) = self.state_db() else { return Ok(()) };
-        let mut steers = self.input_queue.unrecorded_steers(turn_state).await;
-        if !steers.is_empty() {
-            // A dropped recorder waiter can leave its shielded append with
-            // the history owner. Do not erase its pending UI projection.
-            let state = self.state.lock().await;
-            let recorded = state.history.raw_items().iter()
-                .filter_map(|item| item.id().map(|id| id.as_str())).collect::<HashSet<_>>();
-            steers.retain(|receipt| !recorded.contains(receipt_item_id(&receipt.item_id_suffix).as_str()));
-        }
-        let keys = steers.iter().map(|receipt| &receipt.key).collect::<Vec<_>>();
+        let steers = self.input_queue.revoke_steers(turn_state).await;
+        let keys = steers.iter().filter(|receipt| receipt.key.turn_id != turn_id)
+            .map(|receipt| &receipt.key).collect::<Vec<_>>();
         db.cancel_pending_turn_input(self.thread_id, turn_id, &keys).await.map_err(std::io::Error::other)?;
         for receipt in steers {
             self.note_input_receipt_consumed(&receipt.key, &receipt.item_id_suffix);
@@ -591,13 +582,17 @@ impl Session {
             if recorded.contains(&item_id) || cancelled.contains(&receipt.turn_id) || payload.input.is_empty() {
                 completed.push((InputReceipt { payload: None, ..receipt }, payload.item_id_suffix));
             } else {
+                let fence = super::input_queue::StartInputFence {
+                    turn_id: receipt.turn_id.clone(),
+                    cancellation: tokio_util::sync::CancellationToken::new(),
+                };
                 let identity = UserInputIdentity::Receipted(AcceptedInputReceipt::new(
                     receipt,
                     payload.item_id_suffix.clone(),
                 ));
                 recovered_input.push((payload.item_id_suffix, vec![
-                    TurnInput::AdditionalContext { values: payload.additional_context, start_fence: None },
-                    TurnInput::UserInput { content: payload.input, identity, start_fence: None },
+                    TurnInput::AdditionalContext { values: payload.additional_context, start_fence: Some(fence.clone()) },
+                    TurnInput::UserInput { content: payload.input, identity, start_fence: Some(fence) },
                 ]));
             }
         }

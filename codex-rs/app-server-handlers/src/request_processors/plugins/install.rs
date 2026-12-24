@@ -85,9 +85,9 @@ impl PluginRequestProcessor {
         let auth = self.auth_manager.auth().await;
 
         if !workspace_codex_plugins_enabled(
-            &config,
+            &self.thread_manager, &config,
             auth.as_ref(),
-            Some(&self.workspace_settings_cache),
+            &self.workspace_settings_cache,
         )
         .await
         {
@@ -169,9 +169,9 @@ impl PluginRequestProcessor {
 
         let auth = self.remote_plugin_mutation_auth(auth_epoch).await?;
         if !workspace_codex_plugins_enabled(
-            &config,
+            &self.thread_manager, &config,
             auth.as_ref(),
-            Some(&self.workspace_settings_cache),
+            &self.workspace_settings_cache,
         ).await {
             return Err(invalid_request("Codex plugins are disabled for this workspace"));
         }

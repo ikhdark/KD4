@@ -135,10 +135,8 @@ async fn run_command_with_reservation(
     run_owned_command(
         command,
         input_json,
-        handler.timeout_sec,
-        handler.event_name,
+        handler,
         reservation,
-        handler.plugin_trust.as_ref(),
         execution,
     )
     .await
@@ -147,12 +145,13 @@ async fn run_command_with_reservation(
 async fn run_owned_command(
     mut command: Command,
     input_json: &str,
-    timeout_sec: u64,
-    event_name: HookEventName,
+    handler: &ConfiguredHandler,
     reservation: impl Future<Output = io::Result<codex_utils_pty::ManagedRootProcess>>,
-    plugin_trust: Option<&super::plugin_trust::PluginHookTrust>,
     execution: &HookExecution,
 ) -> CommandRunResult {
+    let timeout_sec = handler.timeout_sec;
+    let event_name = handler.event_name;
+    let plugin_trust = handler.plugin_trust.as_ref();
     let started_at = chrono::Utc::now().timestamp();
     let started = Instant::now();
     let Some(timeout_deadline) = TokioInstant::now().checked_add(Duration::from_secs(timeout_sec))
@@ -241,6 +240,7 @@ async fn run_owned_command(
     let runtime = tokio::runtime::Handle::current();
     #[cfg(windows)]
     let observation = ProcessObservationContext::current();
+    let access = handler.workspace_access.clone();
     let mut launch = tokio::task::spawn_blocking(move || {
         let spawn = || {
             // The process stays suspended until the launch fence permits execution.
@@ -269,6 +269,13 @@ async fn run_owned_command(
                 };
                 // Dropping a process starts retained cleanup, including
                 // for a suspended child received after caller timeout.
+                let policy = access.as_ref().map(|access| access.borrow());
+                if policy.as_ref().is_some_and(|state| !state.enabled) {
+                    return Err(HookLaunchError::Containment(
+                        io::Error::new(io::ErrorKind::PermissionDenied, "workspace policy disabled this plugin hook"),
+                        Box::new(process),
+                    ));
+                }
                 begin_hook_launch(&launch_state, timeout_deadline)?;
                 if let Err(err) = owned.managed.root.attach_and_resume(pid) {
                     return Err(HookLaunchError::Containment(err, Box::new(process)));

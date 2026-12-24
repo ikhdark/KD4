@@ -306,6 +306,14 @@ impl MessageProcessor {
         let thread_list_state_permit = Arc::new(crate::request_processors::ThreadListState::default());
         let workspace_settings_cache =
             Arc::new(workspace_settings::WorkspaceSettingsCache::default());
+        let plugin_processor = PluginRequestProcessor::new(
+            auth_manager.clone(),
+            Arc::clone(&thread_manager),
+            analytics_events_client.clone(),
+            config_manager.clone(),
+            Arc::clone(&workspace_settings_cache),
+        );
+        let plugins_changed = plugin_processor.effective_plugins_changed_callback();
         thread_manager.plugins_manager().set_workspace_policy({
             let config = Arc::clone(&config);
             let auth_manager = Arc::clone(&auth_manager);
@@ -320,7 +328,7 @@ impl MessageProcessor {
                     ).await
                 }
             }
-        });
+        }, Arc::clone(&plugins_changed));
         let account_processor = AccountRequestProcessor::new(
             auth_manager.clone(),
             Arc::clone(&thread_manager),
@@ -339,7 +347,7 @@ impl MessageProcessor {
             Arc::clone(&thread_manager),
             Arc::clone(&config),
             config_manager.clone(),
-            Arc::clone(&workspace_settings_cache),
+            workspace_settings_cache,
         );
         let command_exec_processor = CommandExecRequestProcessor::new(
             Arc::clone(&config),
@@ -363,13 +371,6 @@ impl MessageProcessor {
         let mcp_processor = McpRequestProcessor::new(
             Arc::clone(&thread_manager),
             config_manager.clone(),
-        );
-        let plugin_processor = PluginRequestProcessor::new(
-            auth_manager.clone(),
-            Arc::clone(&thread_manager),
-            analytics_events_client.clone(),
-            config_manager.clone(),
-            workspace_settings_cache,
         );
         let remote_control_processor = RemoteControlRequestProcessor::new(remote_control_handle);
         let search_processor = SearchRequestProcessor::new(outgoing.clone());
@@ -421,7 +422,7 @@ impl MessageProcessor {
                     &input,
                     auth_manager,
                     config_manager.plugin_config_reload_for_cwd(config.cwd.clone()),
-                    Some(plugin_processor.effective_plugins_changed_callback()),
+                    Some(plugins_changed),
                 );
             }
         }

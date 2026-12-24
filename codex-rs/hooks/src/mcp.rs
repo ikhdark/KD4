@@ -50,6 +50,7 @@ impl McpHookTarget {
 }
 
 pub struct HookMcpCall {
+    pub workspace_access: Option<tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy>>,
     pub server: String,
     pub tool: String,
     pub input: Map<String, Value>,
@@ -114,6 +115,7 @@ pub(crate) async fn run_mcp_tool(
             }
         }
         let call = HookMcpCall {
+            workspace_access: handler.workspace_access.clone(),
             server: target.server.clone(),
             tool: target.tool.clone(),
             input,
@@ -124,6 +126,7 @@ pub(crate) async fn run_mcp_tool(
             TokioInstant::now() < wall_deadline,
             "MCP hook timed out before dispatch"
         );
+        ensure!(handler.admitted(), "workspace policy disabled this plugin hook");
         // This shares the existing effects ledger; timing out is not rollback.
         execution.mark_effects_possible();
         let text = executor.execute(call).await?;

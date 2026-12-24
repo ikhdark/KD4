@@ -101,8 +101,22 @@ fn validation_schema<'a>(
 /// Only facts already present in the tool's own schema are reported: the
 /// accepted property names, or the named `oneOf`/`anyOf` branches with the
 /// required keys of each. Nothing is inferred about intent.
-fn accepted_shape(node: &Value) -> Option<String> {
-    for keyword in ["oneOf", "anyOf"] {
+fn accepted_shape(error: &jsonschema::ValidationError<'_>, schema: &Value) -> Option<String> {
+    use jsonschema::error::ValidationErrorKind;
+
+    let node = validation_schema(error, schema)?;
+    let properties = schema_property_names(node);
+    // A sibling union can constrain just a mode flag (e.g. audit_only), not
+    // describe the object's fields. Report the constraint that actually failed.
+    let keywords: &[&str] = match error.kind() {
+        ValidationErrorKind::AnyOf { .. } => &["anyOf"],
+        ValidationErrorKind::OneOfNotValid { .. }
+        | ValidationErrorKind::OneOfMultipleValid { .. } => &["oneOf"],
+        ValidationErrorKind::AdditionalProperties { .. }
+        | ValidationErrorKind::Required { .. } if !properties.is_empty() => &[],
+        _ => &["oneOf", "anyOf"],
+    };
+    for &keyword in keywords {
         if let Some(branches) = node.get(keyword).and_then(Value::as_array) {
             let mut described = branches
                 .iter()
@@ -157,7 +171,6 @@ fn accepted_shape(node: &Value) -> Option<String> {
         }
     }
 
-    let properties = schema_property_names(node);
     if properties.is_empty() {
         return None;
     }
@@ -329,7 +342,6 @@ pub(super) fn argument_schema_diagnostic_with_focus(
             return (Vec::new(), true);
         }
         let mut omitted = false;
-        let node = validation_schema(error, schema);
         let (paths, expected, correction) = match error.kind() {
             ValidationErrorKind::Required { property } => {
                 let path = if let Some(name) = property.as_str() {
@@ -340,7 +352,8 @@ pub(super) fn argument_schema_diagnostic_with_focus(
                 } else {
                     pointer.to_string()
                 };
-                let property_schema = node.and_then(|node| node.get("properties"))
+                let property_schema = validation_schema(error, schema)
+                    .and_then(|node| node.get("properties"))
                     .and_then(|properties| properties.get(property.as_str()?))
                     .or_else(|| schema_at(schema, &path));
                 let expected = property_schema.and_then(|node| node.get("enum").or_else(|| node.get("const")).or_else(|| node.get("type")))
@@ -355,7 +368,7 @@ pub(super) fn argument_schema_diagnostic_with_focus(
                     omitted |= path.is_none();
                     path
                 }).collect(),
-                node.and_then(accepted_shape).unwrap_or_else(|| "only properties accepted by the advertised schema".into()),
+                accepted_shape(error, schema).unwrap_or_else(|| "only properties accepted by the advertised schema".into()),
                 "Remove this unsupported field; use an advertised property instead.",
             ),
             // Do not display the rejected key or the nested unmasked instance.
@@ -365,7 +378,7 @@ pub(super) fn argument_schema_diagnostic_with_focus(
             ),
             ValidationErrorKind::AnyOf { .. } | ValidationErrorKind::OneOfNotValid { .. }
             | ValidationErrorKind::OneOfMultipleValid { .. } => (
-                vec![pointer.to_string()], node.and_then(accepted_shape)
+                vec![pointer.to_string()], accepted_shape(error, schema)
                     .unwrap_or_else(|| "the advertised schema alternatives".into()),
                 "Choose an advertised form and satisfy its fields; branch diagnostics are alternatives, not cumulative requirements.",
             ),
@@ -405,7 +418,7 @@ pub(super) fn argument_schema_diagnostic_with_focus(
         let path = bounded_preflight_diagnostic(format_args!("${pointer}"));
         let constraint = bounded_preflight_diagnostic(error.schema_path());
         let mut description = format!("{path}: {message} (schema {constraint})");
-        if let Some(shape) = validation_schema(error, schema).and_then(accepted_shape) {
+        if let Some(shape) = accepted_shape(error, schema) {
             description.push_str(&format!(" ({})", bounded_preflight_diagnostic(shape)));
         }
         description

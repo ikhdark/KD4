@@ -27,6 +27,7 @@ pub struct FollowupStatus {
     pending_gates: Vec<GateKind>,
     superseded: bool,
     reviewed: bool,
+    retired: bool,
 }
 
 impl FollowupStatus {
@@ -39,13 +40,14 @@ impl FollowupStatus {
     }
 
     pub fn needs_gate_review(&self) -> bool {
-        self.attempt_state == Some(AttemptState::Completed) && !self.pending_gates.is_empty()
+        !self.retired && self.attempt_state == Some(AttemptState::Completed) && !self.pending_gates.is_empty()
     }
 
     /// Consumption only commits while active. Pending gates, replaceable
     /// historical verdicts and restorable evidence do not prove a dead end.
     pub fn requires_handoff(&self) -> bool {
-        self.superseded || self.reviewed || self.sealed_gate_rejected || match self.attempt_state {
+        (self.retired && (self.attempt_state != Some(AttemptState::Completed) || !self.pending_gates.is_empty()))
+            || self.superseded || self.reviewed || self.sealed_gate_rejected || match self.attempt_state {
             Some(AttemptState::Active) | None => false,
             Some(AttemptState::Completed) => self.consumed_turn_id.is_none(),
             Some(AttemptState::NeedsMain | AttemptState::Violated | AttemptState::Abandoned) => true,
@@ -250,7 +252,8 @@ impl LocalAgentTaskStore {
                             OR (json_extract(s.body_json, '$.assignment_record_version') = ?
                                 AND json_extract(s.body_json, '$.assignment_kind') IN ('scoped_write', 'read_only')
                                 AND json_extract(s.body_json, '$.relation') IS NULL
-                                AND NOT COALESCE(json_extract(s.body_json, '$.independent_review'), 0))
+                                AND NOT COALESCE(json_extract(s.body_json, '$.independent_review'), 0)
+                                AND NOT COALESCE(json_extract(s.body_json, '$.independent_verification'), 0))
                             ELSE 0 END
                    AND f.consumed_turn_id IS NOT NULL AND f.reviewed = 0
                    AND a.state = ?
@@ -286,7 +289,12 @@ impl LocalAgentTaskStore {
                 let seal = match seals.entry((assignment_id, attempt_id)) {
                     hash_map::Entry::Occupied(entry) => *entry.get(),
                     hash_map::Entry::Vacant(entry) => {
-                        *entry.insert(followup_seal_tx(tx, assignment_id, attempt_id).await?)
+                        *entry.insert(match followup_seal_tx(tx, assignment_id, attempt_id).await {
+                            // This contract cannot be re-admitted. Leave its obligation
+                            // open for handoff without blocking unrelated settlements.
+                            Err(StoreError::RetiredReview) => FollowupSeal::Ineligible,
+                            result => result?,
+                        })
                     }
                 };
                 let message_id: String = row.try_get("message_id")?;
@@ -329,6 +337,7 @@ impl LocalAgentTaskStore {
         let rows = sqlx::query(
             "SELECT f.coverage_id, f.assignment_id, f.attempt_id, f.message_id,
                     f.consumed_turn_id, f.reviewed, a.state,
+                    CASE WHEN json_valid(s.body_json) THEN json_extract(s.body_json, '$.assignment_record_version') = ? ELSE 0 END AS retired,
                     EXISTS (SELECT 1 FROM gates g WHERE g.assignment_id = a.assignment_id
                             AND g.status IN (?, ?, ?)
                             AND (g.kind NOT IN (?, ?) OR EXISTS (
@@ -346,16 +355,13 @@ impl LocalAgentTaskStore {
              FROM followup_coverage f
              LEFT JOIN assignments s ON s.assignment_id = f.assignment_id AND s.root_session_id = f.root_session_id
                AND CASE WHEN json_valid(s.body_json)
-                        THEN json_extract(s.body_json, '$.assignment_record_version') = ?
-                            OR (json_extract(s.body_json, '$.assignment_record_version') = ?
-                                AND json_extract(s.body_json, '$.assignment_kind') IN ('scoped_write', 'read_only')
-                                AND json_extract(s.body_json, '$.relation') IS NULL
-                                AND NOT COALESCE(json_extract(s.body_json, '$.independent_review'), 0))
+                        THEN json_extract(s.body_json, '$.assignment_record_version') IN (?, ?)
                         ELSE 0 END
              LEFT JOIN attempts a ON a.attempt_id = f.attempt_id AND a.assignment_id = s.assignment_id
              WHERE f.root_session_id = ? AND f.sender_thread_id = ?
                AND f.coverage_id IN (SELECT value FROM json_each(?))",
         )
+        .bind(RETIRED_ASSIGNMENT_RECORD_VERSION)
         .bind(encode(&failed)?)
         .bind(encode(&changes_requested)?)
         .bind(encode(&violated)?)
@@ -377,12 +383,13 @@ impl LocalAgentTaskStore {
                 attempt_id: AttemptId::parse(row.try_get::<&str, _>("attempt_id")?)?,
                 message_id: row.try_get("message_id")?,
                 consumed_turn_id: row.try_get("consumed_turn_id")?,
-                // A legacy registration is still owner-managed even when
-                // its exact attempt cannot be interpreted in this version.
+                // Missing legacy registrations remain owner-managed; retired
+                // gates and attempts are visible only to diagnose handoff.
                 attempt_state: row.try_get::<Option<&str>, _>("state")?.map(decode).transpose()?,
                 pending_gates: decode(row.try_get::<&str, _>("pending_gates")?)?,
                 sealed_gate_rejected: row.try_get("sealed_gate_rejected")?,
                 superseded: row.try_get("superseded")?,
+                retired: row.try_get("retired")?,
                 reviewed: row.try_get("reviewed")?,
             }))
         }).collect()

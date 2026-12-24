@@ -106,9 +106,6 @@ impl PluginsManager {
         reload_config: ConfigLayerReload,
         on_effective_plugins_changed: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
     ) {
-        if let Some(changed) = &on_effective_plugins_changed {
-            self.workspace_changed.get_or_init(|| Arc::clone(changed));
-        }
         // Before any turn loads plugins and before the startup fetch below.
         self.arm_remote_installed_plugins_seed(config, auth_manager.auth_cached().as_ref());
         let local_cache_refresh_notifier =

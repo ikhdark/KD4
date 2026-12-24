@@ -128,6 +128,7 @@ impl McpConnectionManager {
         server_name: &str,
         server: &McpServerConfig,
     ) -> Option<&AsyncManagedClient> {
+        if !self.tool_plugin_provenance.admits(server_name) { return None; }
         let previous_server = self.server_definitions.get(server_name)?;
         let client = self.clients.get(server_name)?;
         if previous_server == server && client.is_deferred_unstarted() {
@@ -205,9 +206,10 @@ impl McpConnectionManager {
         discover_tools: bool,
         defer_optional_servers: bool,
     ) -> Self {
+        let admitted = |name: &str| tool_plugin_provenance.admits(name);
         let mut required_servers = mcp_servers
             .iter()
-            .filter(|(_, server)| server.enabled && server.required)
+            .filter(|(name, server)| admitted(name) && server.enabled && server.required)
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
         required_servers.sort();
@@ -278,7 +280,7 @@ impl McpConnectionManager {
             shutdown_complete: tokio::sync::watch::channel(false).0,
             startup_diagnostics_complete: tokio::sync::watch::channel(diagnostics.is_none()).0,
         };
-        for (server_name, server) in mcp_servers.iter().filter(|(_, server)| server.enabled)
+        for (server_name, server) in mcp_servers.iter().filter(|(name, server)| tool_plugin_provenance.admits(name) && server.enabled)
         {
             manager
                 .server_metadata

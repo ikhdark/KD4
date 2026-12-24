@@ -3,17 +3,6 @@
   "definitions": {
     "ThreadQueueReplaceReceipt": {
       "properties": {
-        "obsoleteModelRequestsPrevented": {
-          "description": "Deprecated compatibility field; current servers always return zero. Legacy servers could return one.",
-          "enum": [
-            0,
-            1
-          ],
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
         "pendingSubmissionsSuperseded": {
           "description": "Original pending-submission supersession count; absent on legacy servers.",
           "enum": [
@@ -34,7 +23,6 @@
         }
       },
       "required": [
-        "obsoleteModelRequestsPrevented",
         "queuedSubmissionId"
       ],
       "type": "object"

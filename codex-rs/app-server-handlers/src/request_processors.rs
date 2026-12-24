@@ -225,7 +225,6 @@ use codex_backend_client::RequestError as BackendRequestError;
 use codex_backend_client::TokenUsageProfile;
 use codex_chatgpt::connectors;
 use codex_chatgpt::workspace_settings;
-use codex_chatgpt::workspace_settings::codex_plugins_enabled_for_workspace_or_default as workspace_codex_plugins_enabled;
 use codex_config::CloudConfigBundleLoadError;
 use codex_config::CloudConfigBundleLoadErrorCode;
 use codex_config::ConfigLayerStack;
@@ -406,6 +405,20 @@ async fn load_latest_config(
         .load_latest_config(fallback_cwd)
         .await
         .map_config_load_error()
+}
+
+async fn workspace_codex_plugins_enabled(
+    threads: &ThreadManager,
+    config: &Config,
+    auth: Option<&CodexAuth>,
+    cache: &workspace_settings::WorkspaceSettingsCache,
+) -> bool {
+    let requested = workspace_settings::codex_plugins_enabled_for_workspace_or_default(
+        config, auth, Some(cache),
+    ).await;
+    // A request may carry an old account or a different endpoint. Only the
+    // host's current account reader can publish the shared cache decision.
+    threads.plugins_manager().workspace_plugins_enabled().await && requested
 }
 
 // Catalog reads refresh the on-disk configuration, but runtime feature flags

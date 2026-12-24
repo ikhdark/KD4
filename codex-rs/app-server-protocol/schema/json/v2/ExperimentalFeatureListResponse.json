@@ -125,13 +125,6 @@
             "deprecated"
           ],
           "type": "string"
-        },
-        {
-          "description": "Feature flag is retained only for backwards compatibility.",
-          "enum": [
-            "removed"
-          ],
-          "type": "string"
         }
       ]
     }

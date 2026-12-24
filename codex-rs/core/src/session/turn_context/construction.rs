@@ -239,6 +239,8 @@ impl Session {
         if self.adopt_queued_mcp_config().await? {
             session_configuration.original_config_do_not_use = self.get_config().await;
         }
+        // Observe an expired workspace decision before any retained startup hooks run.
+        self.services.plugins_manager.workspace_plugins_enabled().await;
         self.new_turn_context_from_configuration(
             sub_id,
             session_configuration,

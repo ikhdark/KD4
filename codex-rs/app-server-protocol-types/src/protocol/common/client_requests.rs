@@ -536,6 +536,11 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::TurnSteerResponse,
     },
+    TurnActivityRead => "turn/activity/read" {
+        params: v2::TurnActivityReadParams,
+        serialization: None,
+        response: v2::TurnActivityReadResponse,
+    },
     TurnCompact => "turn/compact" {
         params: v2::TurnCompactParams,
         serialization: thread_id(params.thread_id),

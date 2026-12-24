@@ -392,6 +392,14 @@ impl TurnTimingState {
 }
 
 impl TurnTimingStateInner {
+    pub(super) fn profile_valid(&self, partition_valid: bool) -> bool {
+        self.started_sample.is_some()
+            && partition_valid
+            && self.counters.invalid_transition_count == 0
+            && self.counters.clock_regression_count == 0
+            && self.counters.saturation_count == 0
+    }
+
     fn complete(&mut self, sample: ClockSample, emit_retry_transition: bool) -> TurnTimingSnapshot {
         if let Some(snapshot) = self.completed_snapshot.as_ref() {
             return snapshot.clone();
@@ -421,11 +429,7 @@ impl TurnTimingStateInner {
                 );
             }
         }
-        let profile_valid = started_sample.is_some()
-            && partition_valid
-            && self.counters.invalid_transition_count == 0
-            && self.counters.clock_regression_count == 0
-            && self.counters.saturation_count == 0;
+        let profile_valid = self.profile_valid(partition_valid);
         let profile = TurnTimingProfile {
             measurements: self.measurements.clone(),
             retry_measurements: self.retry_decisions.measurement_snapshot(started_sample.map(|sample| sample.time.monotonic_ns)),

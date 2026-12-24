@@ -381,20 +381,42 @@ impl InputQueue {
     }
 
     /// Cancellation also owns detached turns. Never use this for input admission.
-    pub(super) async fn cancellation_state(
+    pub(super) async fn stop_steering(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
         sub_id: &str,
     ) -> Option<Arc<Mutex<TurnState>>> {
         let active = active_turn.lock().await;
-        active.as_ref().and_then(|active_turn| {
+        let owner = active.as_ref().map(|active_turn| {
             let matches = active_turn.task.as_ref().is_some_and(|task| task.turn_context.sub_id == sub_id)
                 || active_turn.terminal.as_ref().is_some_and(|terminal| terminal.turn_id() == sub_id);
-            matches.then(|| Arc::clone(&active_turn.turn_state))
-        })
+            if matches {
+                active_turn.steering_stop.cancel();
+            }
+            (Arc::clone(&active_turn.turn_state), matches)
+        });
+        // A completed owner may already have transferred its queue. Follow
+        // the recovery -> state lock order and fence only that turn's inputs.
+        let recovered = self.startup_recovery_items.lock().await;
+        let state = match &owner {
+            Some((state, _)) => Some(state.lock().await),
+            None => None,
+        };
+        for item in recovered.items.iter().chain(state.iter().flat_map(|state| {
+            state.input_in_flight.items.iter().map(|(item, ..)| item).chain(&state.pending_input.items)
+        })) {
+            if let TurnInput::UserInput { identity, start_fence: Some(fence), .. } = item
+                && fence.turn_id == sub_id
+                && identity.accepted_receipt().is_none_or(|receipt| receipt.is_steer())
+            {
+                fence.cancellation.cancel();
+            }
+        }
+        drop(state);
+        owner.and_then(|(state, matches)| matches.then_some(state))
     }
 
-    pub(super) async fn unrecorded_steers(
+    pub(super) async fn revoke_steers(
         &self,
         turn_state: &Mutex<TurnState>,
     ) -> Vec<Arc<super::input_receipts::AcceptedInputReceipt>> {
@@ -402,9 +424,11 @@ impl InputQueue {
         state.input_in_flight.items.iter().map(|(item, ..)| item)
             .chain(&state.pending_input.items)
             .filter_map(|item| match item {
-                TurnInput::UserInput { identity: UserInputIdentity::Receipted(receipt), .. }
-                    if !receipt.recorded.load(Ordering::Acquire) && receipt.is_steer() =>
-                    Some(Arc::clone(receipt)),
+                TurnInput::UserInput { identity: UserInputIdentity::Receipted(receipt), start_fence, .. }
+                    if receipt.is_steer() => {
+                        if let Some(fence) = start_fence { fence.cancellation.cancel(); }
+                        Some(Arc::clone(receipt))
+                    }
                 _ => None,
             })
             .collect()

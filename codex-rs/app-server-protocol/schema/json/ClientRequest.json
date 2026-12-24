@@ -5081,6 +5081,21 @@
       ],
       "type": "object"
     },
+    "TurnActivityReadParams": {
+      "properties": {
+        "threadId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "threadId",
+        "turnId"
+      ],
+      "type": "object"
+    },
     "TurnCompactParams": {
       "properties": {
         "expectedTurnId": {
@@ -7439,6 +7454,30 @@
         "params"
       ],
       "title": "Turn/steerRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "turn/activity/read"
+          ],
+          "title": "Turn/activity/readRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/TurnActivityReadParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Turn/activity/readRequest",
       "type": "object"
     },
     {

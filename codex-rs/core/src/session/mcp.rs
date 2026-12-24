@@ -108,7 +108,7 @@ impl Session {
         let environments = self.services.turn_environments.snapshot().await;
         let current = self.services.latest_mcp_runtime();
         let context = self.local_mcp_context(&environments, current.runtime_context());
-        if current.runtime_context().selected_scope_matches(&context) {
+        if self.workspace_admits_runtime(&current).await && current.runtime_context().selected_scope_matches(&context) {
             return Ok(current);
         }
         let roots = self.resolve_selected_capability_roots_for_step(&environments);
@@ -158,6 +158,10 @@ impl Session {
             .with_deferred_optional_stdio_startup(previous.defers_optional_stdio_startup())
     }
 
+    async fn workspace_admits_runtime(&self, runtime: &McpRuntimeSnapshot) -> bool {
+        !runtime.plugins_available() || self.services.plugins_manager.workspace_plugins_enabled().await
+    }
+
     async fn mcp_runtime_for_binding(
         self: &Arc<Self>,
         binding: &McpRequestBinding<'_>,
@@ -182,6 +186,7 @@ impl Session {
             if expected_runtime
                 .runtime_context()
                 .selected_scope_matches(&local_context)
+                && self.workspace_admits_runtime(&expected_runtime).await
             {
                 return Ok(expected_runtime);
             }
@@ -213,9 +218,6 @@ impl Session {
                     unreachable!("MCP projection semaphore is never closed");
                 };
                 let current = self.services.latest_mcp_runtime();
-                if current.runtime_context().selected_scope_matches(&local_context) {
-                    return Ok(current);
-                }
                 if !Arc::ptr_eq(&current, &expected_runtime) {
                     continue;
                 }
@@ -349,7 +351,7 @@ impl Session {
             self.services
                 .supports_openai_form_elicitation
                 .load(std::sync::atomic::Ordering::Relaxed),
-            tool_plugin_provenance,
+            tool_plugin_provenance.with_workspace_access(self.services.plugins_manager.workspace_access()),
             Some(self.mcp_elicitation_lifecycle()),
             expected_runtime.manager().elicitation_router(),
             Some(expected_runtime.manager()),
@@ -446,6 +448,7 @@ impl Session {
             // A negotiation-only change can retain the selected catalog, but
             // must not restore a plugin removed by a newer authority decision.
             if capability_only
+                && expected_runtime.plugins_available() == mcp_projection.plugins_available
                 && expected_runtime.config().mcp_server_catalog.plugin_attributions_by_server_name().is_empty()
                 && mcp_projection.config.mcp_server_catalog.plugin_attributions_by_server_name().is_empty()
                 && expected_runtime.runtime_context().selected_scope_matches(

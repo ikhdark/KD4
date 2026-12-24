@@ -1,3 +1,12 @@
+function focusRangeError(index, path) {
+  return "query " + index + " for " + path +
+    ": expected [start,end,filter?] with positive ordered line numbers; use a literal or RegExp alone to search";
+}
+
+function isFocusFilter(query) {
+  return query instanceof RegExp || typeof query === "string" && query && !/[\r\n]/.test(query);
+}
+
 function focusSource({integer, group, lines, check, isLineWindow, window, bytes}, requests, context) {
   // Preserve individual answers (even misses), but emit shared lines
   // only once for literal searches and explicit ranges over a snapshot.
@@ -22,7 +31,7 @@ function focusSource({integer, group, lines, check, isLineWindow, window, bytes}
       if (query.length) {
         [start, end] = query;
         check((query.length === 2 || query.length === 3) && isLineWindow("lines", start, end),
-          "query " + answer.index + " for " + path + ": expected [start,end,filter?] with positive ordered line numbers; use a literal or RegExp alone to search");
+          focusRangeError(answer.index, path));
         check(start <= last, "query " + answer.index + " for " + path + " starts at " + start +
           " past EOF (" + last + " lines); verify the selected file and range");
       }
@@ -40,7 +49,7 @@ function focusSource({integer, group, lines, check, isLineWindow, window, bytes}
       query = query[2];
     }
     const pattern = query instanceof RegExp ? new RegExp(query.source, query.flags) : null;
-    check(pattern || typeof query === "string" && query && !/[\r\n]/.test(query),
+    check(isFocusFilter(query),
       "expected a line literal, RegExp or [start,end,filter?]: " + path);
     answer.hits = [];
     literals.push({query, pattern, hits: answer.hits, start, end});

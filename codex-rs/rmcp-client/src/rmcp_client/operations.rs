@@ -271,7 +271,7 @@ async fn send_tracked_request(
     request: ClientRequest,
     options: rmcp::service::PeerRequestOptions,
 ) -> std::result::Result<ServerResult, rmcp::service::ServiceError> {
-    send_tracked_request_observed(service, tracker, request, options, None, None).await
+    send_tracked_request_observed(service, tracker, request, options, None, None, None).await
 }
 
 async fn send_tracked_request_observed(
@@ -280,6 +280,7 @@ async fn send_tracked_request_observed(
     request: ClientRequest,
     options: rmcp::service::PeerRequestOptions,
     attempted: Option<&AtomicBool>,
+    allow_dispatch: Option<&(dyn Fn() -> bool + Sync)>,
     on_dispatch: Option<&(dyn Fn() + Sync)>,
 ) -> std::result::Result<ServerResult, rmcp::service::ServiceError> {
     let item_token = options
@@ -296,6 +297,11 @@ async fn send_tracked_request_observed(
         Some(_) => Some(routes.registration.lock().await),
         None => None,
     };
+    if allow_dispatch.is_some_and(|admit| !admit()) {
+        return Err(rmcp::service::ServiceError::Cancelled {
+            reason: Some("MCP dispatch permission revoked".to_string()),
+        });
+    }
     let _pause_registration = tracker.register_pause();
     // A transport error or future drop from here does not prove no send.
     tracker.dispatch_started.store(true, Ordering::Release);

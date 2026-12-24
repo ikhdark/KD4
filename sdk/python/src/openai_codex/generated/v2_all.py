@@ -637,15 +637,6 @@ class ComputerUseRequirements(BaseModel):
     allow_locked_computer_use: Annotated[bool | None, Field(alias="allowLockedComputerUse")] = None
 
 
-class MdmConfigLayerSource(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    domain: str
-    key: str
-    type: Annotated[Literal["mdm"], Field(title="MdmConfigLayerSourceType")]
-
-
 class SystemConfigLayerSource(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -720,37 +711,23 @@ class LegacyManagedConfigTomlFromFileConfigLayerSource(BaseModel):
     ]
 
 
-class LegacyManagedConfigTomlFromMdmConfigLayerSource(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    type: Annotated[
-        Literal["legacyManagedConfigTomlFromMdm"],
-        Field(title="LegacyManagedConfigTomlFromMdmConfigLayerSourceType"),
-    ]
-
-
 class ConfigLayerSource(
     RootModel[
-        MdmConfigLayerSource
-        | SystemConfigLayerSource
+        SystemConfigLayerSource
         | EnterpriseManagedConfigLayerSource
         | UserConfigLayerSource
         | ProjectConfigLayerSource
         | SessionFlagsConfigLayerSource
         | LegacyManagedConfigTomlFromFileConfigLayerSource
-        | LegacyManagedConfigTomlFromMdmConfigLayerSource
     ]
 ):
     root: (
-        MdmConfigLayerSource
-        | SystemConfigLayerSource
+        SystemConfigLayerSource
         | EnterpriseManagedConfigLayerSource
         | UserConfigLayerSource
         | ProjectConfigLayerSource
         | SessionFlagsConfigLayerSource
         | LegacyManagedConfigTomlFromFileConfigLayerSource
-        | LegacyManagedConfigTomlFromMdmConfigLayerSource
     )
 
 
@@ -1150,7 +1127,6 @@ class ExperimentalFeatureStage(Enum):
     under_development = "underDevelopment"
     stable = "stable"
     deprecated = "deprecated"
-    removed = "removed"
 
 
 class FileSystemAccessMode(Enum):
@@ -1960,13 +1936,11 @@ class HookSource(Enum):
     system = "system"
     user = "user"
     project = "project"
-    mdm = "mdm"
     session_flags = "sessionFlags"
     plugin = "plugin"
     cloud_requirements = "cloudRequirements"
     cloud_managed_config = "cloudManagedConfig"
     legacy_managed_config_file = "legacyManagedConfigFile"
-    legacy_managed_config_mdm = "legacyManagedConfigMdm"
     unknown = "unknown"
 
 
@@ -4698,11 +4672,6 @@ class ThreadQueueReorderResponse(BaseModel):
     ] = None
 
 
-class ObsoleteModelRequestsPrevented(Enum):
-    integer_0 = 0
-    integer_1 = 1
-
-
 class PendingSubmissionsSuperseded(Enum):
     int_0 = 0
     int_1 = 1
@@ -4713,13 +4682,6 @@ class ThreadQueueReplaceReceipt(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
-    obsolete_model_requests_prevented: Annotated[
-        ObsoleteModelRequestsPrevented,
-        Field(
-            alias="obsoleteModelRequestsPrevented",
-            description="Deprecated compatibility field; current servers always return zero. Legacy servers could return one.",
-        ),
-    ]
     pending_submissions_superseded: Annotated[
         PendingSubmissionsSuperseded | None,
         Field(
@@ -10042,13 +10004,6 @@ class ThreadQueueReplaceResponse(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
-    obsolete_model_requests_prevented: Annotated[
-        ObsoleteModelRequestsPrevented,
-        Field(
-            alias="obsoleteModelRequestsPrevented",
-            description="Deprecated compatibility field; current servers always return zero. Legacy servers could return one; neither value proves a provider request was prevented.",
-        ),
-    ]
     pending_submissions_superseded: Annotated[
         PendingSubmissionsSuperseded | None,
         Field(
@@ -10060,7 +10015,7 @@ class ThreadQueueReplaceResponse(BaseModel):
         QueuedSubmission,
         Field(
             alias="queuedSubmission",
-            description="The stored submission. If `omitEchoedInput` was requested and supported, `input` is empty in this acknowledgement only. Use the queue list for the authoritative input.",
+            description="Acknowledges the replacement. With `operationId`, both the initial reply and retries omit inherited `additionalContext`. With `omitEchoedInput` supported and requested, `input` is empty in the reply only. Use the queue list for the authoritative pending submission.",
         ),
     ]
 
@@ -12709,7 +12664,7 @@ class ConfigRequirementsReadResponse(BaseModel):
     requirements: Annotated[
         ConfigRequirements | None,
         Field(
-            description="Null if no requirements are configured (e.g. no requirements.toml/MDM entries)."
+            description="Null if no requirements are configured (e.g. no requirements.toml entries)."
         ),
     ] = None
 

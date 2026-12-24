@@ -4,7 +4,7 @@ function numberedSourceText(body, n) {
   return body.replace(/\r?\n$/, "").split(/\r?\n/).map(line => n++ + " " + line).join("\n");
 }
 
-function installSourceView({fail, integer}) {
+function installSourceView({fail, integer, isLineWindow}) {
   Object.defineProperty(globalThis, "show_source", {
     value: function show_source(input, ...requests) {
       integer(requests.length, 1, 64, "source view count");
@@ -13,7 +13,7 @@ function installSourceView({fail, integer}) {
       if (!rows.length) throw new TypeError("show_source: no rows; check the input batch before indexing");
       // One unavailable row must not hide the other requested views: name it,
       // skip its requests and keep the caller's numbers for the rest.
-      const selected = new Map(), unavailable = new Map(), numbers = [];
+      const selected = new Map(), unavailable = new Map(), skipped = [], numbers = [];
       const queries = requests.map((request, number) => {
         if (!Array.isArray(request) || request.length < 1 || request.length > 4)
           fail("show_source: expected [file,start,end,filter?] or [file,query]", request);
@@ -41,20 +41,34 @@ function installSourceView({fail, integer}) {
         }
         const row = selected.get(index);
         if (!row) return;
+        const search = request.length === 2 && (typeof start === "string" || start instanceof RegExp);
+        let query = search ? start : [];
+        if (request.length > 1 && !search) {
+          const last = row.value.initial.total_lines;
+          // Validate before filtering so errors also use the caller's query number.
+          if (!isLineWindow("lines", start, end === undefined ? start : end))
+            fail("show_source: " + focusRangeError(number, row.path), rows);
+          if (request.length === 4 && !isFocusFilter(filter))
+            fail("show_source: query " + number + " for " + row.path + ": expected a line literal or RegExp", rows);
+          if (start > last) {
+            skipped.push("query " + number + " for " + row.path + " not shown: starts at " + start +
+              " past EOF (" + last + " lines); verify the selected file and range");
+            return;
+          }
+          query = [start, end === undefined ? last : end];
+          if (request.length === 4) query.push(filter);
+        }
         numbers.push(number);
-        if (request.length === 1) return [row.path, []];
-        if (request.length === 2 && (typeof start === "string" || start instanceof RegExp))
-          return [row.path, start];
-        const range = [start, end === undefined ? row.value.initial.total_lines : end];
-        if (request.length === 4) range.push(filter);
-        return [row.path, range];
+        return [row.path, query];
       }).filter(Boolean);
       if (!selected.size) {
         const [{name, cause, row}] = unavailable.values();
         fail("show_source: " + name + ": " + cause, row);
       }
-      const files = source_batch([...selected.values()]).focus(queries);
       const output = Array.from(unavailable.values(), ({name, cause}) => name + " not shown: " + cause);
+      output.push(...skipped);
+      if (!queries.length) fail("show_source: " + output.join("\n"));
+      const files = source_batch([...selected.values()]).focus(queries);
       let remaining = 50000;
       for (const {path, source_sha256, commit, requested_path, queries, windows} of files) {
         output.push(path + " @" + source_sha256.slice(0, 12) +

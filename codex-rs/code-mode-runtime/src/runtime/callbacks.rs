@@ -86,6 +86,18 @@ pub(super) fn tool_callback(
                 (&tool.tool_name, timeout_input, tool.default_timeout_ms)
             }
         };
+        // Reserve admission separately from the ordinary read budget. Keep
+        // producer overrides, custom cell defaults and explicit options intact.
+        let timeout_override = timeout_override.or_else(|| {
+            if state.default_tool_timeout_ms != codex_code_mode_protocol::DEFAULT_TOOL_TIMEOUT_MS
+                || semantic_name.namespace.is_some()
+                || state.enabled_tools.native_index(&tool.global_name) != Some(tool_index)
+            {
+                return None;
+            }
+            codex_code_mode_protocol::workspace_read_admission_ms(&semantic_name.name)
+                .map(|admission| state.default_tool_timeout_ms.saturating_add(admission))
+        });
         let default_timeout_ms = tool_timeout_default(
             semantic_name,
             timeout_input,

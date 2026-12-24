@@ -76,14 +76,30 @@ pub struct McpConfig {
     pub mcp_server_catalog: ResolvedMcpCatalog,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct ToolPluginProvenance {
     plugin_display_names_by_mcp_server_name: HashMap<String, Vec<String>>,
     plugin_ids_by_mcp_server_name: HashMap<String, String>,
     selected_plugin_mcp_server_names: HashSet<String>,
+    workspace_access: Option<tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy>>,
 }
 
 impl ToolPluginProvenance {
+    pub fn with_workspace_access(mut self, access: tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy>) -> Self {
+        self.workspace_access = Some(access);
+        self
+    }
+
+    pub(crate) fn workspace_revision(&self) -> u64 {
+        self.workspace_access.as_ref().map_or(0, |access| access.borrow().revision)
+    }
+
+    pub(crate) fn admits(&self, server: &str) -> bool {
+        self.workspace_access.as_ref().is_none_or(|access| access.borrow().enabled)
+            || (!self.plugin_ids_by_mcp_server_name.contains_key(server)
+                && !self.is_selected_plugin_mcp_server(server))
+    }
+
     pub fn plugin_display_names_for_mcp_server_name(&self, server_name: &str) -> &[String] {
         self.plugin_display_names_by_mcp_server_name
             .get(server_name)
@@ -157,6 +173,7 @@ pub fn tool_plugin_provenance(config: &McpConfig) -> ToolPluginProvenance {
 
 pub async fn read_mcp_resource(
     config: &McpConfig,
+    workspace_access: tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy>,
     runtime_context: McpRuntimeContext,
     server: &str,
     uri: &str,
@@ -177,7 +194,7 @@ pub async fn read_mcp_resource(
         config.prefix_mcp_tool_names,
         config.client_elicitation_capability.clone(),
         /*supports_openai_form_elicitation*/ false,
-        ToolPluginProvenance::default(),
+        ToolPluginProvenance::for_servers(config, Some(&mcp_servers)).with_workspace_access(workspace_access),
         /*elicitation_lifecycle*/ None,
         crate::elicitation::ElicitationRequestRouter::default(),
         /*previous_manager*/ None,
@@ -208,6 +225,7 @@ pub struct McpServerStatusSnapshot {
 
 pub async fn collect_mcp_server_status_snapshot_for_servers_with_detail(
     config: &McpConfig,
+    workspace_access: tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy>,
     submit_id: String,
     runtime_context: McpRuntimeContext,
     detail: McpSnapshotDetail,
@@ -246,7 +264,7 @@ pub async fn collect_mcp_server_status_snapshot_for_servers_with_detail(
         config.prefix_mcp_tool_names,
         config.client_elicitation_capability.clone(),
         /*supports_openai_form_elicitation*/ false,
-        ToolPluginProvenance::for_servers(config, Some(&mcp_servers)),
+        ToolPluginProvenance::for_servers(config, Some(&mcp_servers)).with_workspace_access(workspace_access),
         /*elicitation_lifecycle*/ None,
         crate::elicitation::ElicitationRequestRouter::default(),
         /*previous_manager*/ None,
@@ -277,6 +295,7 @@ pub async fn collect_mcp_server_status_snapshot_for_servers_with_detail(
             }
         },
     );
+    server_names.retain(|name| mcp_connection_manager.ensure_server_admitted(name).is_ok());
     let snapshot = collect_mcp_server_status_snapshot_from_manager(
         &mcp_connection_manager,
         server_names,

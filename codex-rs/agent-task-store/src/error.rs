@@ -64,6 +64,8 @@ pub enum StoreError {
     RepositoryMismatch(AssignmentId),
     #[error("binding limit must be between 0 and 256, got {0}")]
     InvalidBindingLimit(usize),
+    #[error("a retired review cannot establish an archived obligation")]
+    RetiredReview,
     #[error("agent task store contains invalid persisted data: {0}")]
     CorruptData(String),
     #[error(transparent)]

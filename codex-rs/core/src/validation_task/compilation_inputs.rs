@@ -65,14 +65,22 @@ fn read_module(
 
 pub(super) fn compilation_typescript_inputs(
     options: codex_command_analysis::validation::TypeScriptOptions, cwd: &Path, roots: Vec<PathBuf>,
-) -> Option<(Vec<PathBuf>, BTreeMap<PathBuf, String>)> {
+) -> (Option<Vec<PathBuf>>, BTreeMap<PathBuf, String>) {
     let mut remaining = 128 * 1024 * 1024u64;
     let mut fingerprints = BTreeMap::new();
-    let paths = options.discover(cwd, roots, |path| {
+    let paths = options.discover(cwd, roots.clone(), |path| {
         let (bytes, _) = read_module(path, &mut remaining, &mut fingerprints)?;
         String::from_utf8(bytes).ok()
-    })?;
-    (remaining > 0).then_some((paths, fingerprints))
+    }).filter(|_| remaining > 0);
+    if paths.is_none() {
+        // Keep all explicit inputs already observed by the graph reader,
+        // even beyond the smaller fallback budget. No speculative edges.
+        let named = roots.iter().collect::<BTreeSet<_>>();
+        fingerprints.retain(|path, _| named.contains(path));
+        let missing = roots.into_iter().filter(|path| !fingerprints.contains_key(path)).collect();
+        fingerprints.extend(compilation_input_fingerprints(missing));
+    }
+    (paths, fingerprints)
 }
 
 /// Follow only selected Cargo manifests and declared Rust module links. This

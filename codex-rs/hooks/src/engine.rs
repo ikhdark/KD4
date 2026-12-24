@@ -54,7 +54,7 @@ pub(crate) struct CommandShell {
     pub mcp_executor: Option<Arc<dyn crate::mcp::HookMcpExecutor>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct ConfiguredHandler {
     pub event_name: codex_protocol::protocol::HookEventName,
     pub matcher: Option<crate::matcher::HookMatcher>,
@@ -68,9 +68,14 @@ pub(crate) struct ConfiguredHandler {
     pub env: HashMap<String, String>,
     /// Approved plugin contents, re-verified before each command or MCP execution.
     pub plugin_trust: Option<plugin_trust::PluginHookTrust>,
+    pub(crate) workspace_access: Option<tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy>>,
 }
 
 impl ConfiguredHandler {
+    pub(crate) fn admitted(&self) -> bool {
+        self.workspace_access.as_ref().is_none_or(|access| access.borrow().enabled)
+    }
+
     pub fn run_id(&self) -> String {
         hook_run_id(self.event_name, self.display_order, &self.source_path)
     }
@@ -173,6 +178,14 @@ impl ClaudeHooksEngine {
         }
     }
 
+    pub(crate) fn bind_workspace_access(&mut self, access: tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy>) {
+        for handler in Arc::make_mut(&mut self.handlers) {
+            if handler.source == HookSource::Plugin {
+                handler.workspace_access = Some(access.clone());
+            }
+        }
+    }
+
     pub(crate) fn with_mcp_executor(mut self, executor: Arc<dyn crate::mcp::HookMcpExecutor>) -> Self {
         self.shell.mcp_executor = Some(executor);
         self
@@ -205,7 +218,7 @@ impl ClaudeHooksEngine {
     pub(crate) fn has_handler_for(&self, event_name: HookEventName) -> bool {
         self.handlers
             .iter()
-            .any(|handler| handler.event_name == event_name)
+            .any(|handler| handler.event_name == event_name && handler.admitted())
     }
 
     pub(crate) fn has_terminal_handler_for(
@@ -214,7 +227,7 @@ impl ClaudeHooksEngine {
         dispatched_mcp_servers: &HashSet<String>,
     ) -> bool {
         self.handlers.iter().any(|handler| {
-            handler.event_name == event_name
+            handler.event_name == event_name && handler.admitted()
                 && handler.applies_to_terminal_event(dispatched_mcp_servers)
         })
     }

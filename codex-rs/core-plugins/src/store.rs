@@ -77,6 +77,10 @@ pub(crate) struct PluginReadLease {
 }
 
 impl PluginReadLease {
+    pub(crate) fn has_local_source(&self) -> bool {
+        self.marketplace_source.is_some() || self.plugin_source_revision.is_some()
+    }
+
     pub(crate) fn plugin_source_revision(&self) -> Option<&str> {
         self.plugin_source_revision.as_deref()
     }
@@ -343,8 +347,9 @@ impl PluginStore {
         plugin_id: &PluginId,
         expected_remote_id: Option<&str>,
     ) -> Option<String> {
-        let _lease = self.lock_committed_plugin(&self.plugin_base_root(plugin_id)).ok()?;
-        let version = self.active_version_under_entry_lock(plugin_id)?;
+        let lease = self.read_plugin(plugin_id).ok()?;
+        if lease.has_local_source() { return None; }
+        let version = lease.root.as_ref()?.as_path().file_name()?.to_str()?.to_owned();
         if let Some(stored_id) = self.read_remote_plugin_install_metadata(plugin_id).ok()?
             && Some(stored_id.as_str()) != expected_remote_id
         {
@@ -482,13 +487,25 @@ impl PluginStore {
         plugin_version: String,
         before_publication: impl FnOnce() -> Result<G, PluginStoreError>,
     ) -> Result<PendingPluginInstall<G>, PluginStoreError> {
+        let target = self.plugin_base_root(&plugin_id);
         self.begin_install_with_version_and_manifest(
             source_path,
             plugin_id,
             Some(plugin_version),
             InstallManifest::OnDisk,
             Some(extraction),
-            before_publication,
+            || {
+                let guard = before_publication()?;
+                if target.as_path().try_exists()
+                    .map_err(|err| PluginStoreError::io("failed to inspect plugin cache entry", err))?
+                    && !is_remote_publication(target.as_path())?
+                {
+                    return Err(PluginStoreError::Invalid(
+                        "cannot replace a local or unverified plugin with a remote bundle".to_string(),
+                    ));
+                }
+                Ok(guard)
+            },
         )
     }
 
@@ -565,11 +582,18 @@ impl PluginStore {
             .and_then(PendingPluginUninstall::commit)
     }
 
+    pub(crate) fn uninstall_remote(
+        &self, plugin_id: &PluginId, remote_id: &str,
+    ) -> Result<(), PluginStoreError> {
+        stage_plugin_uninstall(self, self.plugin_base_root(plugin_id).as_path(), Some(remote_id))?
+            .commit()
+    }
+
     pub(crate) fn begin_uninstall(
         &self,
         plugin_id: &PluginId,
     ) -> Result<PendingPluginUninstall, PluginStoreError> {
-        stage_plugin_uninstall(self, self.plugin_base_root(plugin_id).as_path())
+        stage_plugin_uninstall(self, self.plugin_base_root(plugin_id).as_path(), None)
     }
 
     fn remote_plugin_install_metadata_path(&self, plugin_id: &PluginId) -> AbsolutePathBuf {
@@ -781,6 +805,11 @@ fn active_plugin_version_in(base: &Path) -> Option<String> {
         }
         Ok(entry.file_name().into_string().ok())
     }))
+}
+
+/// Inspect only while holding the recovered cache entry's publication lock.
+pub(crate) fn is_remote_publication(base: &Path) -> Result<bool, PluginStoreError> {
+    Ok(read_remote_plugin_install_metadata_at(&base.join(REMOTE_PLUGIN_INSTALL_METADATA_FILE))?.is_some())
 }
 
 fn read_remote_plugin_install_metadata_at(path: &Path) -> Result<Option<String>, PluginStoreError> {
