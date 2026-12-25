@@ -16,7 +16,8 @@ use crate::tools::parallel::workspace_classification::refreshes_native_command_d
 
 impl ToolCallRuntime {
     /// Reuse must not bypass either phase of a configured tool hook.
-    pub(super) fn pre_tool_use_hook_may_run(&self, call: &ToolCall) -> bool {
+    /// Whether a hook before or after this call may see or change it.
+    pub(super) fn dispatch_hook_may_run(&self, call: &ToolCall) -> bool {
         let hooks = self.session.hooks();
         match self.step_context.tool_router() {
             Some(router) => {
@@ -69,7 +70,7 @@ impl ToolCallRuntime {
             || (read_only
                 && call.tool_name.namespace.is_none()
                 && call.tool_name.name.as_str() == crate::tools::EXEC_COMMAND_TOOL_NAME
-                && !self.pre_tool_use_hook_may_run(call));
+                && !self.dispatch_hook_may_run(call));
         let parallel_read = safe_read
             && self
                 .step_context
@@ -156,10 +157,10 @@ impl ToolCallRuntime {
                 // Dispatch owns the one late native dependency refresh.
                 &self.step_context, false,
             ).await.map_err(|error| CodexErr::Fatal(error.to_string()))?;
-            let pre_tool_use_hook_may_run = self.pre_tool_use_hook_may_run(&call);
+            let dispatch_hook_may_run = self.dispatch_hook_may_run(&call);
             // A matching hook can change the wait or require its own effects.
             // The owner snapshot alone cannot stand in for that dispatch.
-            if !pre_tool_use_hook_may_run
+            if !dispatch_hook_may_run
                 && let Some(registration) = signal_registration.as_ref()
                 && let Some(completion) = self.answer_redundant_call(&call, &timing, registration).await
             {
@@ -170,7 +171,7 @@ impl ToolCallRuntime {
                 .map(|registration| registration.ordinal);
             let evidence_slots = DirectEvidenceSlots::open(
                 workspace_call_classification.observes_workspace,
-                pre_tool_use_hook_may_run,
+                dispatch_hook_may_run,
                 passive_poll,
                 command_dependencies_at_dispatch,
             );

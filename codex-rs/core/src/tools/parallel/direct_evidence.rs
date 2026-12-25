@@ -34,14 +34,14 @@ pub(super) struct DirectEvidenceSlots {
 impl DirectEvidenceSlots {
     pub(super) fn open(
         observes_workspace: bool,
-        pre_tool_use_hook_may_run: bool,
+        dispatch_hook_may_run: bool,
         passive_poll: bool,
         command_dependencies_at_dispatch: bool,
     ) -> Self {
         // The dispatch lane fills this slot only after it owns the
         // repository lease. The outer direct-call path then retains
         // evidence registration without observing a pre-admission state.
-        let workspace_evidence_baseline_slot = (observes_workspace || pre_tool_use_hook_may_run).then(|| {
+        let workspace_evidence_baseline_slot = (observes_workspace || dispatch_hook_may_run).then(|| {
             Arc::new(Mutex::new(None))
         });
         let history_gate_slot = (observes_workspace && !passive_poll)
