@@ -127,12 +127,7 @@ impl LocalAgentTaskStore {
             state = AttemptState::NeedsMain;
         }
         seal_active_receipt_tx(&mut transaction, &receipt, state).await?;
-        // A pre-seal negative verdict ends the actor just like a later rejection.
-        if state != AttemptState::Completed
-            || pending_gate_count(&mut transaction, attempt.assignment_id).await? == 0
-        {
-            finish_task_actor(&mut transaction, attempt.assignment_id).await?;
-        }
+        gates::finish_sealed_task_tx(&mut transaction, attempt.assignment_id, state).await?;
         if let Some((origin, summary)) = host_completion {
             append_host_completion_tx(
                 &mut transaction, &assignment, attempt_id, origin.clone(), summary.clone(), None,

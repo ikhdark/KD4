@@ -50,7 +50,6 @@ use dependencies::{
     load_dependency_admissions_tx, observe_dependency_authority_observed_tx,
     observe_dependency_authority_tx, validate_dependencies_tx,
 };
-use gates::pending_gate_count;
 use observations::{
     append_host_completion_tx, append_observation_tx, validate_host_completion_observation,
 };

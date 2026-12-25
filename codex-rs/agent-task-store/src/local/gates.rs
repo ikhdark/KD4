@@ -340,7 +340,23 @@ async fn finish_successful_task_if_unblocked_tx(
     .fetch_one(&mut **transaction)
     .await?
         != 0;
-    if successful && pending_gate_count(transaction, assignment_id).await? == 0 {
+    if successful {
+        finish_sealed_task_tx(transaction, assignment_id, AttemptState::Completed).await?;
+    }
+    Ok(())
+}
+
+/// End the actor of a sealed attempt, unless a completed one still awaits a
+/// gate. Any other state ends it at once, including a completed claim that
+/// already had a negative verdict when it was sealed.
+pub(super) async fn finish_sealed_task_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment_id: AssignmentId,
+    state: AttemptState,
+) -> StoreResult<()> {
+    if state != AttemptState::Completed
+        || pending_gate_count(transaction, assignment_id).await? == 0
+    {
         finish_task_actor(transaction, assignment_id).await?;
     }
     Ok(())
@@ -367,7 +383,7 @@ async fn transition_attempt_to_needs_main_tx(
     finish_task_actor(transaction, attempt.assignment_id).await
 }
 
-pub(super) async fn pending_gate_count(
+async fn pending_gate_count(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment_id: AssignmentId,
 ) -> StoreResult<i64> {
