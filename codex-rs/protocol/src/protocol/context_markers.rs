@@ -1,5 +1,8 @@
 //! Defines the markers that wrap injected context in model input.
 
+const IDE_CONTEXT_HEADING: &str = "# Context from my IDE setup:";
+const MENTIONED_FILES_HEADING: &str = "# Files mentioned by the user:";
+
 pub const ENVIRONMENT_CONTEXT_OPEN_TAG: &str = "<environment_context>";
 
 pub const ENVIRONMENT_CONTEXT_CLOSE_TAG: &str = "</environment_context>";
@@ -26,8 +29,8 @@ pub fn strip_user_message_prefix(text: &str) -> &str {
     }
     // Desktop/IDE wrappers put the request header on its own line after a
     // recognized context preamble. A quoted marker in ordinary prose is data.
-    if text.starts_with("# Context from my IDE setup:")
-        || text.starts_with("# Files mentioned by the user:")
+    if text.starts_with(IDE_CONTEXT_HEADING)
+        || text.starts_with(MENTIONED_FILES_HEADING)
     {
         for (offset, _) in text.match_indices(USER_MESSAGE_BEGIN) {
             if text[..offset].ends_with('\n')

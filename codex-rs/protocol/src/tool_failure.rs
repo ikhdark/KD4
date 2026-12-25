@@ -3,6 +3,14 @@ use serde::Serialize;
 use serde_json::Value;
 use std::fmt;
 
+const VALID_JSON_OBJECT: &str = "a valid JSON object";
+const REDUCE_NESTING: &str =
+    "Reduce nesting to at most 127 arrays and objects along each path, including the argument object.";
+const COMPLETE_ARGUMENT_OBJECT: &str = "Supply the complete JSON argument object.";
+const NUMBER_IN_RANGE: &str = "Supply a number in the supported range.";
+const CHECK_ARGUMENT_CONTRACT: &str = "Check the value against the argument contract.";
+const CORRECT_JSON_SYNTAX: &str = "Correct JSON syntax at the reported line and column.";
+
 /// Stable failure categories, independent of human-readable diagnostics.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -199,14 +207,14 @@ impl ToolFailure {
             (
                 "nesting_limit",
                 "JSON nesting limit exceeded",
-                "Reduce nesting to at most 127 arrays and objects along each path, including the argument object.",
+                REDUCE_NESTING,
             )
         } else if error.is_eof() {
-            ("unexpected_eof", "incomplete JSON", "Supply the complete JSON argument object.")
+            ("unexpected_eof", "incomplete JSON", COMPLETE_ARGUMENT_OBJECT)
         } else if error.is_number_out_of_range() {
-            ("number_out_of_range", "JSON number out of range", "Supply a number in the supported range.")
+            ("number_out_of_range", "JSON number out of range", NUMBER_IN_RANGE)
         } else if error.is_data() {
-            ("invalid_data", "invalid JSON data", "Check the value against the argument contract.")
+            ("invalid_data", "invalid JSON data", CHECK_ARGUMENT_CONTRACT)
         } else {
             return Self::invalid_json(error.line(), error.column());
         };
@@ -219,7 +227,7 @@ impl ToolFailure {
         failure.safe_next_actions = vec![correction.to_string()];
         failure.field_errors.push(ToolFieldError {
             path: String::new(),
-            expected: "a valid JSON object".into(),
+            expected: VALID_JSON_OBJECT.into(),
             correction: correction.into(),
         });
         failure.details = Some(serde_json::json!({"line": line, "column": column, "reason": reason}));
@@ -230,8 +238,8 @@ impl ToolFailure {
         let mut failure = Self::no_effects(ToolFailureCode::InvalidSyntax,
             format!("Arguments rejected before execution: invalid JSON at line {line}, column {column}."));
         failure.field_errors.push(ToolFieldError {
-            path: String::new(), expected: "a valid JSON object".into(),
-            correction: "Correct JSON syntax at the reported line and column.".into(),
+            path: String::new(), expected: VALID_JSON_OBJECT.into(),
+            correction: CORRECT_JSON_SYNTAX.into(),
         });
         failure.details = Some(serde_json::json!({"line": line, "column": column}));
         failure

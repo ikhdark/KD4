@@ -13,6 +13,13 @@ use super::FunctionCallOutputPayload;
 use super::super::DEFAULT_IMAGE_DETAIL;
 use super::super::ImageDetail;
 
+const AUDIO_OMITTED: &str =
+    "MCP audio omitted: the model interface does not accept audio tool output.";
+const BINARY_RESOURCE_OMITTED: &str =
+    "MCP binary resource omitted: the model interface does not accept resource bytes.";
+const MALFORMED_IMAGE_OMITTED: &str =
+    "Malformed MCP image omitted: expected string image data and a string mimeType when present.";
+
 impl CallToolResult {
     pub const ERROR_NOTICE: &str = "MCP tool reported an error.";
 
@@ -140,12 +147,12 @@ enum McpContent<'a> {
 fn omitted_mcp_binary(content: &serde_json::Value) -> Option<&'static str> {
     let object = content.as_object()?;
     match object.get("type")?.as_str()? {
-        "audio" => Some("MCP audio omitted: the model interface does not accept audio tool output."),
+        "audio" => Some(AUDIO_OMITTED),
         "resource" if object.get("resource").is_some_and(|resource| {
             resource.get("blob").is_some_and(|blob| !blob.is_null())
-        }) => Some("MCP binary resource omitted: the model interface does not accept resource bytes."),
+        }) => Some(BINARY_RESOURCE_OMITTED),
         "image" if !has_mcp_image_fields(object) => {
-            Some("Malformed MCP image omitted: expected string image data and a string mimeType when present.")
+            Some(MALFORMED_IMAGE_OMITTED)
         }
         _ => None,
     }

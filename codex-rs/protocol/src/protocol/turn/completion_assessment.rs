@@ -7,6 +7,18 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
+const NOT_VERIFIED_COMPLETION: &str = "This turn is not a verified completion of that scope.";
+const HOST_OBSERVATIONS_SCOPE: &str =
+    "(not acceptance or test authorization). Missing attribution does not require tests; follow applicable user instructions, including intentional omission. Input attribution is not proof that changed behavior was exercised. Saved process identities are not live or callable handles.";
+const VALIDATION_UNCERTAINTY_HEADING: &str = "\nNative validation uncertainty at turn settlement:";
+const LOG_CAPTURE_INCOMPLETE: &str =
+    "\n- At least one validation command log capture was incomplete; this does not change the observed check exit status.";
+const PENDING_CHECK_SAMPLE: &str =
+    "pending check sample (terminal result not observed; older totals unknown)";
+const PENDING_CHECKS: &str = "pending checks (terminal result not observed)";
+const OBSERVATIONS_OMITTED: &str =
+    "\n[additional observations omitted; see the turn timing record]";
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -46,7 +58,7 @@ impl TurnCompletionAssessment {
     pub fn verification_warning(&self) -> Option<String> {
         (!self.failed_checks.is_empty() || !self.verification_gaps.is_empty()).then(|| {
             format!(
-                "{} This turn is not a verified completion of that scope.",
+                "{} {NOT_VERIFIED_COMPLETION}",
                 self.failed_checks
                     .iter()
                     .chain(&self.verification_gaps)
@@ -86,14 +98,14 @@ impl TurnCompletionAssessment {
             return None;
         }
         let mut result = format!(
-            "Host completion observations for turn {turn_id} (not acceptance or test authorization). Missing attribution does not require tests; follow applicable user instructions, including intentional omission. Input attribution is not proof that changed behavior was exercised. Saved process identities are not live or callable handles."
+            "Host completion observations for turn {turn_id} {HOST_OBSERVATIONS_SCOPE}"
         );
         let mut additional_failures = Vec::new();
         let mut pending_checks = &[][..];
         if let Some(evidence) = uncertainty {
-            result.push_str("\nNative validation uncertainty at turn settlement:");
+            result.push_str(VALIDATION_UNCERTAINTY_HEADING);
             if evidence.capture_incomplete {
-                result.push_str("\n- At least one validation command log capture was incomplete; this does not change the observed check exit status.");
+                result.push_str(LOG_CAPTURE_INCOMPLETE);
             }
             // The native producer can store a bounded projection of the legacy list.
             // Recognize that exact projection; otherwise only exact text identifies a
@@ -126,9 +138,9 @@ impl TurnCompletionAssessment {
         Self::append_observations(
             &mut result,
             if pending_checks.len() == 4 {
-                "pending check sample (terminal result not observed; older totals unknown)"
+                PENDING_CHECK_SAMPLE
             } else {
-                "pending checks (terminal result not observed)"
+                PENDING_CHECKS
             },
             pending_checks,
             &[],
@@ -157,7 +169,7 @@ impl TurnCompletionAssessment {
             }
         }
         if count > 4 {
-            result.push_str("\n[additional observations omitted; see the turn timing record]");
+            result.push_str(OBSERVATIONS_OMITTED);
         }
     }
 }

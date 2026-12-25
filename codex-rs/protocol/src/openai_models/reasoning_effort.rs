@@ -17,6 +17,9 @@ use serde::Serializer;
 use serde::de::Error;
 use ts_rs::TS;
 
+const REASONING_EFFORT_DESCRIPTION: &str =
+    "A non-empty reasoning effort value advertised by the model.";
+
 /// See https://platform.openai.com/docs/guides/reasoning?api-mode=responses#get-started-with-reasoning
 #[derive(Debug, Default, Clone, PartialEq, Eq, TS, Hash)]
 #[ts(type = "string")]
@@ -67,7 +70,7 @@ impl JsonSchema for ReasoningEffort {
             instance_type: Some(InstanceType::String.into()),
             metadata: Some(Box::new(Metadata {
                 description: Some(
-                    "A non-empty reasoning effort value advertised by the model.".to_string(),
+                    REASONING_EFFORT_DESCRIPTION.to_string(),
                 ),
                 ..Default::default()
             })),

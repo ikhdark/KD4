@@ -9,6 +9,8 @@ use std::io;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use tracing::error;
 
+const GITDIR_POINTER_TOO_LARGE: &str = "gitdir pointer exceeds 1 MiB";
+
 const PROTECTED_METADATA_GIT_PATH_NAME: &str = ".git";
 
 const PROTECTED_METADATA_AGENTS_PATH_NAME: &str = ".agents";
@@ -100,7 +102,7 @@ fn resolve_gitdir_from_file(dot_git: &AbsolutePathBuf) -> Option<AbsolutePathBuf
         if metadata.len() > MAX_GITFILE_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "gitdir pointer exceeds 1 MiB",
+                GITDIR_POINTER_TOO_LARGE,
             ));
         }
         let mut contents = Vec::new();
@@ -109,7 +111,7 @@ fn resolve_gitdir_from_file(dot_git: &AbsolutePathBuf) -> Option<AbsolutePathBuf
         if contents.len() as u64 > MAX_GITFILE_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "gitdir pointer exceeds 1 MiB",
+                GITDIR_POINTER_TOO_LARGE,
             ));
         }
         Ok(contents)

@@ -6,6 +6,8 @@ use std::ops::Deref;
 use std::str::FromStr;
 use ts_rs::TS;
 
+const ABSOLUTE_PATH_START: &str = "absolute agent paths must start with `/root` or be `/morpheus`";
+
 #[derive(
     Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema, TS,
 )]
@@ -149,14 +151,14 @@ fn validate_absolute_path(path: &str) -> Result<(), String> {
     }
 
     let Some(stripped) = path.strip_prefix('/') else {
-        return Err("absolute agent paths must start with `/root` or be `/morpheus`".to_string());
+        return Err(ABSOLUTE_PATH_START.to_string());
     };
     let mut segments = stripped.split('/');
     let Some(root) = segments.next() else {
         return Err("absolute agent path must not be empty".to_string());
     };
     if root != AgentPath::ROOT_SEGMENT {
-        return Err("absolute agent paths must start with `/root` or be `/morpheus`".to_string());
+        return Err(ABSOLUTE_PATH_START.to_string());
     }
     if stripped.ends_with('/') {
         return Err("absolute agent path must not end with `/`".to_string());

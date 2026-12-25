@@ -5,6 +5,9 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
+const SEARCH_FIELDS: &str =
+    "tool_search accepts only query and limit; to restrict a provider, put source:<canonical namespace> in query.";
+
 #[derive(Serialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct SearchToolCallParams {
@@ -25,7 +28,7 @@ impl<'de> Deserialize<'de> for SearchToolCallParams {
         }
         let params = Params::deserialize(deserializer).map_err(|error| {
             serde::de::Error::custom(format!(
-                "{error}. tool_search accepts only query and limit; to restrict a provider, put source:<canonical namespace> in query."
+                "{error}. {SEARCH_FIELDS}"
             ))
         })?;
         Ok(Self {
