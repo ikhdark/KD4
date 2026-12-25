@@ -46,10 +46,15 @@ pub(crate) use project_lookup::ProjectLookup;
 pub(crate) use project_lookup::normalize_project_lookup_key;
 pub(crate) use project_lookup::normalized_project_lookup_keys;
 
+// Decoded tables get these through serde; `ConfigToml::default()` leaves the
+// fields empty, so resolution applies the same values.
 pub const DEFAULT_PROJECT_DOC_MAX_BYTES: usize = 32 * 1024;
+pub const DEFAULT_ALLOW_LOGIN_SHELL: bool = true;
+pub const DEFAULT_HIDE_AGENT_REASONING: bool = false;
+pub const DEFAULT_SHOW_RAW_AGENT_REASONING: bool = true;
 
 const fn default_allow_login_shell() -> Option<bool> {
-    Some(true)
+    Some(DEFAULT_ALLOW_LOGIN_SHELL)
 }
 
 fn default_history() -> Option<History> {
@@ -65,11 +70,11 @@ fn default_project_doc_fallback_filenames() -> Option<Vec<String>> {
 }
 
 const fn default_hide_agent_reasoning() -> Option<bool> {
-    Some(false)
+    Some(DEFAULT_HIDE_AGENT_REASONING)
 }
 
 const fn default_show_raw_agent_reasoning() -> Option<bool> {
-    Some(true)
+    Some(DEFAULT_SHOW_RAW_AGENT_REASONING)
 }
 
 /// Backward-compatible shape for ChatGPT workspace login restrictions in config.toml.

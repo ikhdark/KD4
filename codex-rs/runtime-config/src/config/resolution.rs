@@ -4,6 +4,9 @@ use codex_config::ConstrainedWithSource;
 use codex_config::DEFAULT_CHATGPT_BASE_URL;
 use codex_config::canonicalize_chatgpt_base_url;
 use codex_config::config_toml::ConfigToml;
+use codex_config::config_toml::DEFAULT_ALLOW_LOGIN_SHELL;
+use codex_config::config_toml::DEFAULT_HIDE_AGENT_REASONING;
+use codex_config::config_toml::DEFAULT_SHOW_RAW_AGENT_REASONING;
 use codex_config::validate_openai_base_url;
 use codex_exec_server::ExecutorFileSystem;
 use codex_features::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
@@ -301,7 +304,7 @@ impl Config {
         };
 
         let shell_environment_policy = cfg.shell_environment_policy.into();
-        let allow_login_shell = cfg.allow_login_shell.unwrap_or(true);
+        let allow_login_shell = cfg.allow_login_shell.unwrap_or(DEFAULT_ALLOW_LOGIN_SHELL);
 
         let agent_interrupt_message_enabled = cfg
             .agents
@@ -457,10 +460,12 @@ impl Config {
             bypass_hook_trust,
             codex_self_exe,
 
-            hide_agent_reasoning: cfg.hide_agent_reasoning.unwrap_or(false),
+            hide_agent_reasoning: cfg
+                .hide_agent_reasoning
+                .unwrap_or(DEFAULT_HIDE_AGENT_REASONING),
             show_raw_agent_reasoning: show_raw_agent_reasoning
                 .or(cfg.show_raw_agent_reasoning)
-                .unwrap_or(true),
+                .unwrap_or(DEFAULT_SHOW_RAW_AGENT_REASONING),
             model_reasoning_effort: cfg.model_reasoning_effort,
             model_reasoning_summary: cfg.model_reasoning_summary,
             model_verbosity: cfg.model_verbosity,
