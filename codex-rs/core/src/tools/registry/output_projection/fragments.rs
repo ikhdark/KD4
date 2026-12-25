@@ -1,3 +1,5 @@
+//! Owns which typed fragments a projection shows.
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 use codex_tools::CanonicalByteRange;
@@ -11,6 +13,7 @@ use codex_tools::ToolProjectionInclusion;
 use codex_tools::ToolProjectionSection;
 use codex_utils_output_truncation::approx_token_count;
 use codex_utils_output_truncation::truncate_text_to_token_ceiling;
+use serde_json::Value;
 
 use super::ProjectionSelectionFacts;
 use super::ProjectionSelectionMode;
@@ -460,4 +463,21 @@ pub(super) fn select_fragments(
             (Some(text), facts)
         };
     (typed_projection_bounded, typed_projected_text, selection_facts)
+}
+
+pub(super) fn drop_essential_diagnostics(fragments: &mut Vec<ToolOutputProjectionFragment>, essential: &Value) {
+    // A diagnostic explicitly carried under its own essential key is
+    // already present even at the smallest budget. Don't print or charge
+    // it again at the expense of distinct diagnostics and output.
+    if fragments.iter().any(|fragment| {
+        fragment.kind != ToolOutputProjectionFragmentKind::ErrorOrDiagnostic
+    }) {
+        fragments.retain(|fragment| {
+            fragment.kind != ToolOutputProjectionFragmentKind::ErrorOrDiagnostic
+                || !fragment.id.as_deref().is_some_and(|id| {
+                    matches!(id, "repair_notice" | "output_decoding_notice")
+                        && essential.get(id).and_then(Value::as_str) == Some(fragment.text.as_ref())
+                })
+        });
+    }
 }

@@ -8,10 +8,7 @@ use codex_tools::ToolOutputDiagnosticClass;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputProjectionFragmentKind;
 use codex_tools::ToolOutputProjectionMetadata;
-use codex_utils_output_truncation::approx_token_count;
-use codex_utils_output_truncation::resolve_projected_output_limits;
 use serde_json::Value;
-use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::flat_tool_name;
@@ -23,13 +20,15 @@ use super::history_output_text;
 use super::ModelProjectionInput;
 use super::ProjectionMaterialization;
 use crate::tools::registry::output_projection::response_text::non_text_projection_byte_cost;
-use crate::tools::registry::output_projection::response_text::non_text_projection_token_cost;
 use crate::tools::registry::output_projection::response_text::preserved_non_text_content;
 use crate::tools::registry::output_projection::response_text::projected_response_item;
 use super::super::AnyToolResult;
 use super::super::authorized_tool_invocation_sha256;
-use super::super::UnavailableModelProjectionOutput;
+use crate::tools::registry::output_projection::fragments::drop_essential_diagnostics;
 use crate::tools::registry::output_projection::fragments::select_fragments;
+use crate::tools::registry::output_projection::limits::ProjectionLimits;
+use crate::tools::registry::output_projection::limits::resolve_limits;
+use crate::tools::registry::unavailable_delivery::withhold_private_output;
 use crate::tools::registry::output_projection::source_dependencies::resolve_dependencies;
 
 pub(in crate::tools::registry) fn projection_is_provider_visible(source: &ToolCallSource) -> bool {
@@ -146,55 +145,25 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
     if spillable_text.is_empty() && preserved_content.is_empty() && metadata.fragments.is_empty() {
         return None;
     }
-    let outcome = metadata.outcome.for_output_limit();
-    let diagnostic_class = metadata.diagnostic_class;
-    let requested_limit = metadata.requested_limit;
-    // A cell's producer limit is a soft text request. Recovery controls
-    // also need the same configured/context ceiling as the exec or wait.
-    let cell_token_limit = if force_inline_carrier || admit_code_mode_output {
-        let maximum = codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
-        let configured = invocation.step_context.turn.config.tool_output_token_limit.unwrap_or(maximum);
-        Some(invocation.step_context.model_output_token_limit(&invocation.session, maximum.min(configured)).await)
-    } else {
-        None
-    };
-    let hard_limit = if admit_code_mode_output || force_inline_carrier {
-        invocation.step_context.model_output_token_limit(&invocation.session, 8_000).await
-    } else {
-        crate::tools::context::direct_projection_limit(invocation).await
-    };
-    let limits =
-        resolve_projected_output_limits(requested_limit, outcome, diagnostic_class, hard_limit);
-    // This pass only decides whether canonical recovery is needed. The actual
-    // projection is rendered below; constructing and discarding a truncated
-    // copy here repeats the most expensive work on oversized results.
-    let exceeds_limit =
-        codex_utils_string::approx_token_count_exceeds(spillable_text, limits.applied_limit);
-    let non_text_tokens = non_text_projection_token_cost(&preserved_content);
-    // Truncation already proves the canonical text exceeds the applied budget.
-    // Avoid a second full-buffer token scan on the large-output path; the
-    // canonical producer remains the accounting source for the artifact.
-    let model_output_tokens = if exceeds_limit {
-        limits.applied_limit.saturating_add(1)
-    } else {
-        approx_token_count(spillable_text)
-    }
-    .saturating_add(non_text_tokens);
-    let projection_truncated = exceeds_limit || model_output_tokens > limits.applied_limit;
+    let ProjectionLimits {
+        cell_token_limit,
+        applied_token_limit,
+        exceeds_limit,
+        non_text_tokens,
+        model_output_tokens,
+        projection_truncated,
+    } = resolve_limits(
+        invocation,
+        &metadata,
+        spillable_text,
+        &preserved_content,
+        force_inline_carrier,
+        admit_code_mode_output,
+    )
+    .await;
     if !result.result.allows_generic_artifact_retention() {
         if projection_truncated {
-            let model_visible = FunctionToolOutput::from_text(
-                "Private tool execution completed, but result delivery is unavailable at this size. No generic recovery artifact was created. Use a narrower read, line/character range, or search; do not repeat a mutation merely to recover its response.".to_string(),
-                Some(result.success_for_logging()),
-            );
-            let original = std::mem::replace(
-                &mut result.result,
-                Box::new(FunctionToolOutput::from_text(String::new(), None)),
-            );
-            result.result = Box::new(UnavailableModelProjectionOutput {
-                original,
-                model_visible,
-            });
+            withhold_private_output(result);
         }
         // Do not admit even fitting private attachments into completed-tool
         // recovery storage. Their producer-owned canonical packet is not a
@@ -229,33 +198,9 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
     } else {
         ProjectionMaterialization::AdmissionOnly
     };
-    // A diagnostic explicitly carried under its own essential key is
-    // already present even at the smallest budget. Don't print or charge
-    // it again at the expense of distinct diagnostics and output.
-    if materialization == ProjectionMaterialization::CanonicalArtifact
-        && metadata.fragments.iter().any(|fragment| {
-            fragment.kind != ToolOutputProjectionFragmentKind::ErrorOrDiagnostic
-        })
-    {
-        let essential = &metadata.essential_inline;
-        metadata.fragments.retain(|fragment| {
-            fragment.kind != ToolOutputProjectionFragmentKind::ErrorOrDiagnostic
-                || !fragment.id.as_deref().is_some_and(|id| {
-                    matches!(id, "repair_notice" | "output_decoding_notice")
-                        && essential.get(id).and_then(Value::as_str) == Some(fragment.text.as_ref())
-                })
-        });
+    if materialization == ProjectionMaterialization::CanonicalArtifact {
+        drop_essential_diagnostics(&mut metadata.fragments, &metadata.essential_inline);
     }
-    // An owner result is the last host boundary for deterministic nested
-    // continuations. Give that coherent packet the full model-safe budget so
-    // retained continuation evidence is merged before the model is sampled
-    // again. Ordinary per-result projection limits apply only after this
-    // generation-level packet has been formed.
-    let applied_token_limit = projection_packet_token_limit(
-        force_inline_carrier,
-        limits.applied_limit,
-        limits.hard_limit,
-    );
     let (typed_projection_bounded, typed_projected_text, selection_facts) =
         select_fragments(&metadata, materialization, applied_token_limit);
     let projection_truncated = projection_truncated || typed_projection_bounded;
@@ -440,16 +385,4 @@ pub(in crate::tools::registry) fn generic_projection_is_exempt(tool_name: &ToolN
             .as_deref()
             .is_some_and(|namespace| namespace.starts_with("mcp__"))
         || (crate::tools::code_mode::is_orchestration_tool_name(tool_name) && !force_inline_carrier)
-}
-
-pub(super) fn projection_packet_token_limit(
-    has_owner_drained_continuations: bool,
-    ordinary_limit: usize,
-    hard_limit: usize,
-) -> usize {
-    if has_owner_drained_continuations {
-        hard_limit
-    } else {
-        ordinary_limit
-    }
 }

@@ -17,6 +17,10 @@ mod cell_paging;
 mod response_text;
 mod canonical_storage;
 mod recovery_notice;
+mod envelope_draft;
+mod inline_carrier;
+mod typed_fit;
+mod limits;
 
 use std::sync::Arc;
 use codex_protocol::models::ResponseInputItem;
@@ -25,8 +29,6 @@ use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputProjectionFragment;
 use codex_tools::ToolOutputProjectionJsonPointer;
 use codex_tools::ToolOutputProjectionRange;
-use codex_tools::ToolProjectionInclusion;
-use codex_tools::ToolProjectionV1;
 use codex_utils_output_truncation::approx_token_count;
 use serde_json::Value;
 
@@ -36,23 +38,20 @@ pub(super) use admission::projection_admission_required;
 pub(super) use admission::projection_is_provider_visible;
 pub(crate) use crate::tools::registry::output_projection::source_dependencies::with_precomputed_projection_source_dependencies;
 pub(super) use admission::prepare_model_projection;
-use fragments::bounded_fragment_text;
-use recovery::append_projection_recovery;
-use crate::tools::registry::output_projection::cell_paging::cell_recovery_note;
 use crate::tools::registry::output_projection::cell_paging::cell_recovery_pages;
-use crate::tools::registry::output_projection::cell_paging::cell_recovery_section_selector;
-use crate::tools::registry::output_projection::cell_paging::CELL_RECOVERY_START;
-use recovery::drain_predetermined_artifact_selectors;
-use recovery::drained_content_survived;
-use recovery::mark_delivered_recovery_sections;
-use recovery::validated_omitted_predetermined_selectors;
 pub(super) use crate::tools::registry::output_projection::response_text::preserved_non_text_content;
 use crate::tools::registry::output_projection::response_text::projected_response_item;
-use rendering::render_projection_with_exact_metrics;
-use rendering::serialize_projection_fragments;
 use rendering::refresh_omitted_sections;
 use canonical_storage::persist_canonical;
+use recovery_notice::ProducerPacket;
 use recovery_notice::overflow_notice;
+use crate::tools::registry::output_projection::cell_paging::CellGap;
+use crate::tools::registry::output_projection::envelope_draft::EnvelopeDraft;
+use crate::tools::registry::output_projection::inline_carrier::InlineCarrier;
+use crate::tools::registry::output_projection::inline_carrier::fit_inline_carrier;
+use crate::tools::registry::output_projection::typed_fit::RetainedCanonical;
+use crate::tools::registry::output_projection::typed_fit::TypedSelection;
+use crate::tools::registry::output_projection::typed_fit::fit_typed_projection;
 
 const MIN_PROJECTION_ENVELOPE_TOKENS: usize = 64;
 
@@ -209,84 +208,32 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
     }
     let outcome = outcome.projection_label();
     // Inline and artifact-backed projections expose the same selection facts.
-    let new_envelope = |essential_inline: &Value, projected_text: &str, artifact_id: Option<String>| {
-        let result_value = serde_json::json!({
-            "essential": essential_inline,
-            "selection": {
-                "mode": selection_facts.mode,
-                "origin_call_id": origin_call_id,
-                "available_fragments": selection_facts.available_fragments,
-                "selected_fragments": selection_facts.selected_fragments,
-                "exact_duplicates_removed": selection_facts.exact_duplicates_removed,
-                "selected_ids": selection_facts.selected_ids,
-                "omitted_inline_ids": selection_facts.omitted_inline_ids,
-                "partial_ids": selection_facts.partial_ids,
-            },
-            "selected_text": projected_text,
-            "preserved_content": preserved_content,
-            "artifact": null,
-        });
-        ToolProjectionV1 {
-            version: 1,
-            tool: tool_name.clone(),
-            outcome: outcome.to_string(),
-            canonical_sha256: canonical.sha256.clone(),
-            canonical_bytes: canonical.exact_bytes,
-            canonical_approximate_tokens: canonical.approximate_tokens,
-            canonical_complete: canonical.complete,
-            model_bytes: 0,
-            model_approximate_tokens: 0,
-            artifact_id,
-            sections: Vec::new(),
-            omitted_sections: Vec::new(),
-            result: result_value,
-        }
+    let draft = EnvelopeDraft {
+        selection_facts: &selection_facts,
+        origin_call_id: &origin_call_id,
+        preserved_content: &preserved_content,
+        tool_name: &tool_name,
+        outcome,
+        canonical: &canonical,
     };
-    // A carrier, an inline truncation and a deferred host notice must all
-    // address the same retained gap, not guess coordinates from visible text.
-    let cell_recovery = |id: &str| {
-        let selector = if cell_pages.is_some() {
-            cell_recovery_section_selector(CELL_RECOVERY_START)
-        } else {
-            let mut selector = missing_selector.cloned().unwrap_or_else(|| {
-                serde_json::json!({"kind":"bytes","start":0,"end":canonical.exact_bytes.min(4096)})
-            });
-            // `ranges` is internal paging input, not a read_tool_output field.
-            if let Some(selector) = selector.as_object_mut() {
-                selector.remove("ranges");
-            }
-            selector
-        };
-        serde_json::json!({"tool":"read_tool_output", "arguments":{
-            "artifact_id":id, "selectors":[selector],
-        }})
+    let gap = CellGap {
+        visible_output_truncated,
+        pages: cell_pages,
+        missing_selector,
+        canonical_bytes: canonical.exact_bytes,
     };
     let inline_carrier = materialization == ProjectionMaterialization::InlineCarrier;
     if inline_carrier {
-        let mut essential_inline = essential_inline.clone();
-        // The canonical body includes archival-only nested diagnostics.
-        // Use the cell's fitted display, including its live command controls.
-        let projected_text = &original_output_text;
         let artifact_id = persisted_artifact.as_ref().map(|(_, id, _)| id.clone());
-        // Recovery belongs to the envelope, never to a substring of tool output.
-        if let Some(id) = artifact_id.as_deref() {
-            essential_inline["cell_output_recovery"] = cell_recovery(id);
-        } else if visible_output_truncated {
-            essential_inline["cell_output_recovery"] = serde_json::json!({"status":"saved_output_unavailable"});
-        }
-        let mut envelope = new_envelope(&essential_inline, projected_text, artifact_id);
-        let rendered = render_projection_with_exact_metrics(&mut envelope)?;
-        // If the header alone displaces producer output, use ordinary
-        // admission below, including its compact recovery notice. Recutting
-        // this packet would invalidate the producer's exact gap selectors.
-        if envelope.model_approximate_tokens <= applied_token_limit as u64
-            && cell_token_limit.is_none_or(|cap|
-                codex_utils_output_truncation::model_token_count_capped(&rendered, cap) <= cap)
-        {
-            let bounded = BoundedModelProjection::Envelope {
-                envelope: Box::new(envelope),
-                rendered,
-            };
+        if let InlineCarrier::Fits(bounded) = fit_inline_carrier(
+            &draft,
+            &essential_inline,
+            &original_output_text,
+            artifact_id,
+            &gap,
+            applied_token_limit,
+            cell_token_limit,
+        )? {
             let rendered = bounded.rendered();
             let projected_tokens = approx_token_count(rendered)
                 .saturating_add(retained_non_text_tokens) as u64;
@@ -317,35 +264,17 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             });
         }
     }
-    // Admission preserves the producer's packet rather than applying the
-    // hypothetical generic projection. Count its actual truncation, including
-    // when artifact storage fails, without projecting nested results twice.
-    let producer_limit = essential_inline
-        .get("cell_output_packet_token_limit")
-        .and_then(Value::as_u64)
-        .and_then(|limit| usize::try_from(limit).ok());
-    let fit_limit = producer_limit.into_iter().chain(cell_token_limit).min();
-    let fits_cell_packet = |text: &str| fit_limit.is_none_or(|limit| {
-        codex_utils_output_truncation::model_token_count(text) <= limit
-    });
-    // A tiny soft request can leave only mandatory controls. Never recut
-    // those or widen the discretionary text budget to deliver the recovery
-    // ID. Check the entire joined control against the actual cell ceiling.
-    let append_control = |notice: &str| {
-        let text = if original_output_text.is_empty() {
-            notice.to_owned()
-        } else {
-            format!("{original_output_text}\n{notice}")
-        };
-        cell_token_limit.or(fit_limit).is_none_or(|limit| {
-            codex_utils_output_truncation::model_token_count_capped(&text, limit) <= limit
-        }).then_some(text)
-    };
-    let admission_only_fallback = || {
+    let packet = ProducerPacket::new(&original_output_text, &essential_inline, cell_token_limit);
+    let Some((artifact, artifact_id, artifact_created)) = persisted_artifact else {
+        if materialization == ProjectionMaterialization::CanonicalArtifact
+            && !(essential_inline.get("raw_output_artifact_id").and_then(Value::as_str).is_some()
+                && approx_token_count(&original_output_text).saturating_add(non_text_tokens)
+                    <= total_applied_token_limit)
+        {
+            return None;
+        }
         let text = if visible_output_truncated {
-            append_control("[output truncated; saved output unavailable]")
-                .or_else(|| append_control("[output truncated]"))
-                .unwrap_or_else(|| original_output_text.clone())
+            packet.without_artifact()
         } else {
             original_output_text.clone()
         };
@@ -357,7 +286,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         let bounded = BoundedModelProjection::Fallback {
             rendered: text.clone(),
         };
-        ModelToolProjection {
+        return Some(ModelToolProjection {
             deferred_cell_recovery: (visible_output_truncated && text == original_output_text)
                 .then(|| super::feedback::model_delivery_unavailable_receipt(&origin_call_id)),
             original_response: response,
@@ -381,14 +310,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             cell_token_limit,
             response_non_text_tokens: retained_non_text_tokens,
             response_non_text_bytes: retained_non_text_bytes,
-        }
-    };
-    let Some((artifact, artifact_id, artifact_created)) = persisted_artifact else {
-        return (materialization != ProjectionMaterialization::CanonicalArtifact
-            || (essential_inline.get("raw_output_artifact_id").and_then(Value::as_str).is_some()
-                && approx_token_count(&original_output_text).saturating_add(non_text_tokens)
-                    <= total_applied_token_limit))
-            .then(admission_only_fallback);
+        });
     };
     let supersession_identity = invocation_sha256.map(|invocation_sha256| {
         format!(
@@ -403,109 +325,21 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         // Code mode bounds its own packet before admission. When that packet
         // dropped output, name the durable canonical artifact so the omitted
         // range is recoverable without rerunning the producer.
-        let mut deferred_cell_recovery = None;
-        let (original_response, original_output_text) = if visible_output_truncated {
-            let qualified = &original_output_text;
-            let scope = if missing_selector.is_some() {
-                ProjectionRecoveryScope::OmittedOutput
-            } else {
-                ProjectionRecoveryScope::PrefixDiscovery
-            };
-            let mut compact = serde_json::json!({
-                "output_truncated": true,
-                "artifact_id": artifact_id,
-                "recovery_tool": "read_tool_output",
-                "recovery_scope": scope,
-                "recovery": cell_recovery(&artifact_id),
-            });
-            if let Some(directory) = essential_inline.get("nested_result_directory") {
-                compact["nested_result_directory"] = directory.clone();
-            }
-            let fits = fits_cell_packet;
-            let mut compact_text = || {
-                let full = format!("{qualified}\n{compact}");
-                if fits(&full) {
-                    return full;
-                }
-                // The ordered host receipt carries exact selectors when only
-                // the ID (or less) fits alongside the original output. A soft
-                // display cap is not evidence of physical context starvation.
-                let mut defer = |text| {
-                    deferred_cell_recovery = Some(super::feedback::cell_recovery_receipt(
-                        &origin_call_id, compact.clone(),
-                    ));
-                    text
-                };
-                let minimal = serde_json::json!({"output_truncated": true, "artifact_id": artifact_id}).to_string();
-                let Some(joined) = append_control(&minimal) else {
-                    let id = serde_json::json!({"artifact_id":artifact_id}).to_string();
-                    if let Some(text) = append_control(&id)
-                        .or_else(|| append_control(&format!("artifact_id:{artifact_id}")))
-                    {
-                        return defer(text);
-                    }
-                    return defer(append_control("[output truncated]").unwrap_or_else(|| qualified.clone()));
-                };
-                if live_code_mode_output || !fits(&joined) {
-                    return defer(joined);
-                }
-                // A second cut can remove lines outside the producer's gaps.
-                // In that case offer the entire canonical output, not a stale
-                // omission directory. A tiny budget may fit only the ID.
-                let mut recovery = compact.clone();
-                recovery["recovery_scope"] = serde_json::json!(ProjectionRecoveryScope::FullOutput);
-                recovery["recovery"]["arguments"]["selectors"] = serde_json::json!([
-                    {"kind":"bytes", "start":0, "end":canonical.exact_bytes}
-                ]);
-                let tail = recovery.to_string();
-                if !fits(&tail) {
-                    return defer(joined);
-                }
-                let mut budget = fit_limit.unwrap_or(usize::MAX).saturating_sub(
-                    codex_utils_output_truncation::model_token_count(&tail),
-                );
-                while budget > 0 {
-                    let preview = bounded_fragment_text(qualified, budget);
-                    let joined = format!("{preview}\n{tail}");
-                    if fits(&joined) {
-                        return joined;
-                    }
-                    budget /= 2;
-                }
-                tail
-            };
-            let text = if let Some(pages) = &cell_pages {
-                let continuation = pages.continuation();
-                let mut notice = compact.clone();
-                notice["recovery"]["arguments"]["selectors"] = serde_json::json!(pages.selectors);
-                notice["recovery"]["arguments"]["max_bytes"] = pages.max_bytes.into();
-                notice["recovery"]["arguments"]["cell_recovery"] = true.into();
-                if pages.selectors.len() > 1 || continuation.is_some() {
-                    notice["note"] =
-                        cell_recovery_note(pages.selectors.len(), continuation.is_some()).into();
-                }
-                if let Some(continuation) = continuation {
-                    notice["continuation"] = continuation;
-                }
-                let text = format!("{qualified}\n{notice}");
-                if fits(&text) {
-                    text
-                } else {
-                    // First preserve the original executable recovery arguments
-                    // without prose, then fall back to their durable directory.
-                    notice.as_object_mut()?.remove("note");
-                    let text = format!("{qualified}\n{notice}");
-                    if fits(&text) { text } else { compact_text() }
-                }
-            } else {
-                compact_text()
-            };
+        let (original_response, original_output_text, deferred_cell_recovery) = if visible_output_truncated {
+            let (text, deferred_cell_recovery) = packet.with_artifact(
+                &artifact_id,
+                &gap,
+                essential_inline.get("nested_result_directory"),
+                &origin_call_id,
+                live_code_mode_output,
+            )?;
             (
                 projected_response_item(original_response, text.clone(), true),
                 text,
+                deferred_cell_recovery,
             )
         } else {
-            (original_response, original_output_text)
+            (original_response, original_output_text, None)
         };
         let bounded = BoundedModelProjection::Fallback {
             rendered: original_output_text.clone(),
@@ -557,7 +391,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         });
     }
     let preserved_content_start = preserved_content.len();
-    let mut envelope = new_envelope(&essential_inline, "", Some(artifact_id.clone()));
+    let mut envelope = draft.new_envelope(&essential_inline, "", Some(artifact_id.clone()));
     envelope.result["artifact"] = serde_json::json!({
         "retained_bytes": artifact.retained_bytes,
         "complete": artifact.complete,
@@ -566,79 +400,24 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
     });
     envelope.sections = canonical.sections.clone();
     refresh_omitted_sections(&mut envelope);
-    let (bounded, drained_content, deterministic_continuation_receipt) = {
-        let may_drain = !predetermined_ranges.is_empty() || !predetermined_json_pointers.is_empty();
-        let original_envelope = may_drain.then(|| envelope.clone());
-        let fitted =
-            serialize_projection_fragments(envelope, &projected_text, &fragments, applied_token_limit, &[])?;
-        let mut merged = None;
-        if let Some(mut original_envelope) = original_envelope {
-            let base = fitted.envelope()?;
-            let (ranges, pointers) = validated_omitted_predetermined_selectors(
-                &predetermined_ranges,
-                &predetermined_json_pointers,
-                &base.sections,
-                &canonical.json_pointers,
-            );
-            if !ranges.is_empty() || !pointers.is_empty() {
-                let mut carrier = original_envelope.clone();
-                carrier.result["selected_text"] = Value::String(String::new());
-                for section in &mut carrier.sections {
-                    section.inclusion = ToolProjectionInclusion::Omitted;
-                }
-                carrier.omitted_sections = carrier.sections.iter().map(|section| section.id.clone()).collect();
-                let carrier_tokens =
-                    approx_token_count(&render_projection_with_exact_metrics(&mut carrier)?);
-                let recovery_budget = applied_token_limit
-                    .saturating_sub(carrier_tokens.min(base.model_approximate_tokens as usize));
-                let (content, receipt) = drain_predetermined_artifact_selectors(
-                    &codex_home,
-                    &thread_id,
-                    &artifact_id,
-                    &canonical.sha256,
-                    &ranges,
-                    &pointers,
-                    &base.sections,
-                    &canonical.json_pointers,
-                    recovery_budget,
-                    Some(&canonical),
-                )
-                .await;
-                if let Some(receipt) = receipt {
-                    let mut with_content = base.clone();
-                    append_projection_recovery(&mut with_content, &content);
-                    mark_delivered_recovery_sections(&mut with_content, &content);
-                    let rendered = render_projection_with_exact_metrics(&mut with_content)?;
-                    let recovered = if with_content.model_approximate_tokens
-                        <= applied_token_limit as u64
-                    {
-                        Some(BoundedModelProjection::Envelope {
-                            envelope: Box::new(with_content),
-                            rendered,
-                        })
-                    } else {
-                        append_projection_recovery(&mut original_envelope, &content);
-                        serialize_projection_fragments(
-                            original_envelope,
-                            &projected_text,
-                            &fragments,
-                            applied_token_limit,
-                            &content,
-                        )
-                    };
-                    if let Some(recovered) = recovered
-                        && recovered.envelope().is_some_and(|envelope| {
-                            drained_content_survived(envelope, preserved_content_start, &content)
-                        })
-                    {
-                        merged = Some((recovered, content, Some(receipt)));
-                    }
-                }
-            }
-        }
-        // This fit is already final if no authenticated content was added.
-        merged.unwrap_or((fitted, Vec::new(), None))
-    };
+    let (bounded, drained_content, deterministic_continuation_receipt) = fit_typed_projection(
+        envelope,
+        TypedSelection {
+            projected_text: &projected_text,
+            fragments: &fragments,
+            predetermined_ranges: &predetermined_ranges,
+            predetermined_json_pointers: &predetermined_json_pointers,
+        },
+        RetainedCanonical {
+            codex_home: &codex_home,
+            thread_id: &thread_id,
+            artifact_id: &artifact_id,
+            canonical: &canonical,
+        },
+        applied_token_limit,
+        preserved_content_start,
+    )
+    .await?;
     // Mandatory controls can exceed a soft request. A hard history cut
     // would corrupt their JSON and could falsely acknowledge a merged read.
     // Keep only a complete recovery identity when the carrier cannot fit.

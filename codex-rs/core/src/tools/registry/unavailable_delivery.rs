@@ -12,10 +12,27 @@ use crate::tool_history::MODEL_DELIVERY_UNAVAILABLE_PREFIX;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
+use crate::tools::registry::result::AnyToolResult;
 
 pub(in crate::tools::registry) struct UnavailableModelProjectionOutput {
     pub(in crate::tools::registry) original: Box<dyn ToolOutput>,
     pub(in crate::tools::registry) model_visible: FunctionToolOutput,
+}
+
+/// An output its producer keeps private, at a size that cannot be shown inline.
+pub(in crate::tools::registry) fn withhold_private_output(result: &mut AnyToolResult) {
+    let model_visible = FunctionToolOutput::from_text(
+        "Private tool execution completed, but result delivery is unavailable at this size. No generic recovery artifact was created. Use a narrower read, line/character range, or search; do not repeat a mutation merely to recover its response.".to_string(),
+        Some(result.success_for_logging()),
+    );
+    let original = std::mem::replace(
+        &mut result.result,
+        Box::new(FunctionToolOutput::from_text(String::new(), None)),
+    );
+    result.result = Box::new(UnavailableModelProjectionOutput {
+        original,
+        model_visible,
+    });
 }
 
 /// A host control, not cell output. Only emitted for a durable, complete

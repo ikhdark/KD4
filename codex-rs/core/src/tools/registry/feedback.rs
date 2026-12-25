@@ -23,7 +23,6 @@ pub(crate) use crate::tools::registry::unavailable_delivery::model_delivery_unav
 use crate::tools::registry::host_notice::with_model_delivery_notice;
 use crate::tools::registry::phase_timing::LifecyclePhase;
 use crate::tools::registry::phase_timing::record_lifecycle_phase;
-pub(super) use crate::tools::registry::unavailable_delivery::cell_recovery_receipt;
 
 pub(super) struct PostToolUseFeedbackOutput {
     pub(super) original: Box<dyn ToolOutput>,

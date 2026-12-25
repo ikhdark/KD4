@@ -23,6 +23,36 @@ const CELL_RECOVERY_MAX_PAGES: usize = {
     if pages == 0 { 1 } else { pages }
 };
 
+/// What a truncated cell left out, as the retained artifact addresses it.
+pub(in crate::tools::registry::output_projection) struct CellGap<'a> {
+    pub(in crate::tools::registry::output_projection) visible_output_truncated: bool,
+    pub(in crate::tools::registry::output_projection) pages: Option<CellRecoveryPages>,
+    pub(in crate::tools::registry::output_projection) missing_selector: Option<&'a Value>,
+    pub(in crate::tools::registry::output_projection) canonical_bytes: u64,
+}
+
+impl CellGap<'_> {
+    // A carrier, an inline truncation and a deferred host notice must all
+    // address the same retained gap, not guess coordinates from visible text.
+    pub(in crate::tools::registry::output_projection) fn cell_recovery(&self, id: &str) -> Value {
+        let selector = if self.pages.is_some() {
+            cell_recovery_section_selector(CELL_RECOVERY_START)
+        } else {
+            let mut selector = self.missing_selector.cloned().unwrap_or_else(|| {
+                serde_json::json!({"kind":"bytes","start":0,"end":self.canonical_bytes.min(4096)})
+            });
+            // `ranges` is internal paging input, not a read_tool_output field.
+            if let Some(selector) = selector.as_object_mut() {
+                selector.remove("ranges");
+            }
+            selector
+        };
+        serde_json::json!({"tool":"read_tool_output", "arguments":{
+            "artifact_id":id, "selectors":[selector],
+        }})
+    }
+}
+
 pub(in crate::tools::registry::output_projection) struct CellRecoveryPages {
     pub(in crate::tools::registry::output_projection) selectors: Vec<Value>,
     /// Total bytes of `selectors`, so one read delivers every page.
@@ -104,9 +134,9 @@ pub(in crate::tools::registry::output_projection) fn cell_recovery_pages(
     })
 }
 
-pub(in crate::tools::registry::output_projection) const CELL_RECOVERY_START: &str = "cell-recovery:start";
+const CELL_RECOVERY_START: &str = "cell-recovery:start";
 
-pub(in crate::tools::registry::output_projection) fn cell_recovery_section_selector(id: &str) -> Value {
+fn cell_recovery_section_selector(id: &str) -> Value {
     serde_json::json!({"kind":"section", "id":id})
 }
 

@@ -58,7 +58,6 @@ use projection_delivery::deliver_model_projection;
 use provider_read_offer::settle_offer_eligibility;
 use retry_gate::admit_retry;
 pub(crate) use crate::tools::registry::unavailable_delivery::model_delivery_unavailable_receipt;
-use crate::tools::registry::unavailable_delivery::UnavailableModelProjectionOutput;
 pub(crate) use output_projection::precomputed_projection_source_dependencies;
 use output_projection::projection_is_provider_visible;
 pub(crate) use output_projection::with_precomputed_projection_source_dependencies;

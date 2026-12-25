@@ -1,9 +1,177 @@
 //! Owns the recovery notice that fits the remaining room.
 
+use codex_protocol::models::ResponseItem;
 use codex_utils_output_truncation::approx_token_count;
 use serde_json::Value;
 
+use super::ProjectionRecoveryScope;
+use super::fragments::bounded_fragment_text;
 use super::rendering::BoundedModelProjection;
+use crate::tools::registry::output_projection::cell_paging::CellGap;
+use crate::tools::registry::output_projection::cell_paging::cell_recovery_note;
+use crate::tools::registry::unavailable_delivery::cell_recovery_receipt;
+
+/// The packet a producer already bounded, with the room left beside it.
+pub(super) struct ProducerPacket<'a> {
+    original_output_text: &'a str,
+    cell_token_limit: Option<usize>,
+    fit_limit: Option<usize>,
+}
+
+impl<'a> ProducerPacket<'a> {
+    pub(super) fn new(
+        original_output_text: &'a str,
+        essential_inline: &Value,
+        cell_token_limit: Option<usize>,
+    ) -> Self {
+        // Admission preserves the producer's packet rather than applying the
+        // hypothetical generic projection. Count its actual truncation, including
+        // when artifact storage fails, without projecting nested results twice.
+        let producer_limit = essential_inline
+            .get("cell_output_packet_token_limit")
+            .and_then(Value::as_u64)
+            .and_then(|limit| usize::try_from(limit).ok());
+        let fit_limit = producer_limit.into_iter().chain(cell_token_limit).min();
+        Self { original_output_text, cell_token_limit, fit_limit }
+    }
+
+    fn fits(&self, text: &str) -> bool {
+        self.fit_limit.is_none_or(|limit| {
+            codex_utils_output_truncation::model_token_count(text) <= limit
+        })
+    }
+
+    // A tiny soft request can leave only mandatory controls. Never recut
+    // those or widen the discretionary text budget to deliver the recovery
+    // ID. Check the entire joined control against the actual cell ceiling.
+    fn append_control(&self, notice: &str) -> Option<String> {
+        let original_output_text = self.original_output_text;
+        let text = if original_output_text.is_empty() {
+            notice.to_owned()
+        } else {
+            format!("{original_output_text}\n{notice}")
+        };
+        self.cell_token_limit.or(self.fit_limit).is_none_or(|limit| {
+            codex_utils_output_truncation::model_token_count_capped(&text, limit) <= limit
+        }).then_some(text)
+    }
+
+    /// The truncated packet when nothing was retained to recover it from.
+    pub(super) fn without_artifact(&self) -> String {
+        self.append_control("[output truncated; saved output unavailable]")
+            .or_else(|| self.append_control("[output truncated]"))
+            .unwrap_or_else(|| self.original_output_text.to_owned())
+    }
+
+    /// The truncated packet with its recovery, and the host receipt that carries
+    /// the exact selectors when they do not fit inline.
+    pub(super) fn with_artifact(
+        &self,
+        artifact_id: &str,
+        gap: &CellGap<'_>,
+        nested_result_directory: Option<&Value>,
+        origin_call_id: &str,
+        live_code_mode_output: bool,
+    ) -> Option<(String, Option<ResponseItem>)> {
+        let mut deferred_cell_recovery = None;
+        let qualified = self.original_output_text;
+        let scope = if gap.missing_selector.is_some() {
+            ProjectionRecoveryScope::OmittedOutput
+        } else {
+            ProjectionRecoveryScope::PrefixDiscovery
+        };
+        let mut compact = serde_json::json!({
+            "output_truncated": true,
+            "artifact_id": artifact_id,
+            "recovery_tool": "read_tool_output",
+            "recovery_scope": scope,
+            "recovery": gap.cell_recovery(artifact_id),
+        });
+        if let Some(directory) = nested_result_directory {
+            compact["nested_result_directory"] = directory.clone();
+        }
+        let fits = |text: &str| self.fits(text);
+        let mut compact_text = || {
+            let full = format!("{qualified}\n{compact}");
+            if fits(&full) {
+                return full;
+            }
+            // The ordered host receipt carries exact selectors when only
+            // the ID (or less) fits alongside the original output. A soft
+            // display cap is not evidence of physical context starvation.
+            let mut defer = |text| {
+                deferred_cell_recovery = Some(cell_recovery_receipt(
+                    origin_call_id, compact.clone(),
+                ));
+                text
+            };
+            let minimal = serde_json::json!({"output_truncated": true, "artifact_id": artifact_id}).to_string();
+            let Some(joined) = self.append_control(&minimal) else {
+                let id = serde_json::json!({"artifact_id":artifact_id}).to_string();
+                if let Some(text) = self.append_control(&id)
+                    .or_else(|| self.append_control(&format!("artifact_id:{artifact_id}")))
+                {
+                    return defer(text);
+                }
+                return defer(self.append_control("[output truncated]").unwrap_or_else(|| qualified.to_owned()));
+            };
+            if live_code_mode_output || !fits(&joined) {
+                return defer(joined);
+            }
+            // A second cut can remove lines outside the producer's gaps.
+            // In that case offer the entire canonical output, not a stale
+            // omission directory. A tiny budget may fit only the ID.
+            let mut recovery = compact.clone();
+            recovery["recovery_scope"] = serde_json::json!(ProjectionRecoveryScope::FullOutput);
+            recovery["recovery"]["arguments"]["selectors"] = serde_json::json!([
+                {"kind":"bytes", "start":0, "end":gap.canonical_bytes}
+            ]);
+            let tail = recovery.to_string();
+            if !fits(&tail) {
+                return defer(joined);
+            }
+            let mut budget = self.fit_limit.unwrap_or(usize::MAX).saturating_sub(
+                codex_utils_output_truncation::model_token_count(&tail),
+            );
+            while budget > 0 {
+                let preview = bounded_fragment_text(qualified, budget);
+                let joined = format!("{preview}\n{tail}");
+                if fits(&joined) {
+                    return joined;
+                }
+                budget /= 2;
+            }
+            tail
+        };
+        let text = if let Some(pages) = &gap.pages {
+            let continuation = pages.continuation();
+            let mut notice = compact.clone();
+            notice["recovery"]["arguments"]["selectors"] = serde_json::json!(pages.selectors);
+            notice["recovery"]["arguments"]["max_bytes"] = pages.max_bytes.into();
+            notice["recovery"]["arguments"]["cell_recovery"] = true.into();
+            if pages.selectors.len() > 1 || continuation.is_some() {
+                notice["note"] =
+                    cell_recovery_note(pages.selectors.len(), continuation.is_some()).into();
+            }
+            if let Some(continuation) = continuation {
+                notice["continuation"] = continuation;
+            }
+            let text = format!("{qualified}\n{notice}");
+            if fits(&text) {
+                text
+            } else {
+                // First preserve the original executable recovery arguments
+                // without prose, then fall back to their durable directory.
+                notice.as_object_mut()?.remove("note");
+                let text = format!("{qualified}\n{notice}");
+                if fits(&text) { text } else { compact_text() }
+            }
+        } else {
+            compact_text()
+        };
+        Some((text, deferred_cell_recovery))
+    }
+}
 
 pub(super) fn overflow_notice(
     direct_history_bytes: usize,
