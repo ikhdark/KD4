@@ -40,9 +40,6 @@ impl PlanStore {
         let activates = statuses.iter().any(|row| row.status == StepStatus::InProgress);
         let mut steps = PlanRepairRows::default();
         let mut other_steps = PlanRepairRows::default();
-        let represented = state.plan.as_ref()
-            .map(|plan| state.lineage.represented_requirement_ids(plan))
-            .unwrap_or_default();
         for (index, row) in state.plan.iter().flat_map(|plan| &plan.plan).enumerate() {
             let id = state.lineage.step_id(&row.step);
             let is_requested = requested_steps.contains(id.as_str())
@@ -109,13 +106,9 @@ impl PlanStore {
         let summary = state.plan.as_ref().map(|plan| state.lineage.obligation_summary(plan))
             .unwrap_or_default();
         let mut carried = PlanRepairRows::default();
-        for id in &summary.unresolved {
-            let Some(requirement) = state.lineage.requirements.get(id)
-                .filter(|row| row.source.is_none() && row.inventory.is_none()
-                    && !represented.contains(id.as_str()))
-            else {
-                continue;
-            };
+        for (id, requirement) in state.plan.iter()
+            .flat_map(|plan| state.lineage.unrepresented_requirements(plan))
+        {
             let mut row = serde_json::json!({"id": id, "status": requirement.status});
             if requirement.text.len() <= 160 {
                 row["requirement"] = serde_json::json!(requirement.text);

@@ -78,24 +78,33 @@ impl PlanLineage {
 
     /// Nontrivial scope not already carried by display rows or pinned requirements.
     pub fn remaining_requirements(&self, plan: &UpdatePlanArgs) -> BTreeMap<String, String> {
-        let represented = std::cell::OnceCell::new();
-        let mut remaining: BTreeMap<_, _> = self.requirements.iter().filter_map(|(id, requirement)| {
-            let closed = self.requirement_superseded(id, requirement)
-                || Self::requirement_completed(requirement);
-            // Both consumers project pins and inventory separately.
-            (!closed && (requirement.source.is_none() || id.starts_with(APPROVED_PLAN_ID_PREFIX))
-                && requirement.inventory.is_none()
-                && !represented.get_or_init(|| self.represented_requirement_ids(plan)).contains(id.as_str()))
-                .then(|| (id.clone(), requirement.text.clone()))
-        }).collect();
+        let mut remaining: BTreeMap<_, _> = self.unrepresented_requirements(plan)
+            .map(|(id, requirement)| (id.clone(), requirement.text.clone()))
+            .collect();
         if self.lineage_gap {
             remaining.insert(PLAN_LINEAGE_GAP_ID.to_owned(), PLAN_LINEAGE_GAP_TEXT.to_owned());
         }
         remaining
     }
 
+    /// Open obligations that no checklist row shows. Every consumer projects
+    /// pins and inventory separately.
+    pub(super) fn unrepresented_requirements<'a>(
+        &'a self,
+        plan: &'a UpdatePlanArgs,
+    ) -> impl Iterator<Item = (&'a String, &'a PlanRequirement)> {
+        let represented = std::cell::OnceCell::new();
+        self.requirements.iter().filter(move |(id, requirement)| {
+            let closed = self.requirement_superseded(id, requirement)
+                || Self::requirement_completed(requirement);
+            !closed && (requirement.source.is_none() || id.starts_with(APPROVED_PLAN_ID_PREFIX))
+                && requirement.inventory.is_none()
+                && !represented.get_or_init(|| self.represented_requirement_ids(plan)).contains(id.as_str())
+        })
+    }
+
     /// Obligations that a checklist row already shows with their exact text.
-    pub(super) fn represented_requirement_ids(&self, plan: &UpdatePlanArgs) -> HashSet<&str> {
+    fn represented_requirement_ids(&self, plan: &UpdatePlanArgs) -> HashSet<&str> {
         let mut represented = HashSet::new();
         for step in &plan.plan {
             let id = self.step_id(&step.step);
