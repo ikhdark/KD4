@@ -223,17 +223,19 @@ impl ThreadRequestProcessor {
             .validate_policy_generation(policy_generation)
             .map_config_load_error()
         {
-            if !self
+            let rolled_back = self
                 .thread_manager
                 .rollback_thread_spawn(thread_id, &forked_thread)
-                .await
-            {
+                .await;
+            self.listener_task_context()
+                .finalize_failed_thread_setup(thread_id, rolled_back)
+                .await;
+            if !rolled_back {
                 return Err(internal_error(format!(
                     "{message}; failed to roll back forked thread {thread_id}; admission was not retried",
                     message = error.message,
                 )));
             }
-            self.finalize_thread_teardown(thread_id).await;
             return Err(error);
         }
         let fork_setup_result = async {
@@ -292,6 +294,7 @@ impl ThreadRequestProcessor {
                         .rollback_thread_spawn(thread_id, &forked_thread)
                         .await;
                     if self
+                        .listener_task_context()
                         .finalize_failed_thread_setup(thread_id, rollback_succeeded)
                         .await
                         .is_some()
@@ -329,7 +332,9 @@ impl ThreadRequestProcessor {
                     .thread_manager
                     .rollback_thread_spawn(thread_id, &forked_thread)
                     .await;
-                self.finalize_failed_thread_setup(thread_id, rolled_back).await;
+                self.listener_task_context()
+                    .finalize_failed_thread_setup(thread_id, rolled_back)
+                    .await;
                 return Err(error);
             }
         }

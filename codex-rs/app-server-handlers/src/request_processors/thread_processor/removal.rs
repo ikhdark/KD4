@@ -5,6 +5,7 @@ use super::super::Arc;
 use super::super::CodexErr;
 use super::super::CodexThread;
 use super::super::JSONRPCErrorError;
+use super::super::ListenerTaskContext;
 use super::super::Result;
 use super::super::thread_lifecycle::clear_retired_thread_state;
 use super::super::THREAD_SHUTDOWN_TIMEOUT;
@@ -14,7 +15,7 @@ use super::super::retry_owned_thread_retirement;
 use super::super::wait_for_thread_shutdown;
 use super::super::warn;
 
-impl ThreadRequestProcessor {
+impl ListenerTaskContext {
     /// Clears app-server state after a failed setup was rolled back, unless a
     /// thread is still loaded under that ID. Returns that thread.
     pub(super) async fn finalize_failed_thread_setup(
@@ -58,13 +59,17 @@ impl ThreadRequestProcessor {
         )
         .await;
     }
+}
 
+impl ThreadRequestProcessor {
     pub(super) async fn retire_subtree_thread_runtime(
         &self,
         thread_id: ThreadId,
         expected_thread: &Arc<CodexThread>,
         deleted: bool,
     ) -> Result<bool, CodexErr> {
+        let context = self.listener_task_context();
+        let context = &context;
         self.thread_manager
             .retire_thread_with_cleanup(
                 thread_id,
@@ -73,7 +78,7 @@ impl ThreadRequestProcessor {
                 /*allow_confirmed_loop_failure*/ false,
                 |_, replacement_present| async move {
                     if !replacement_present {
-                        self.cleanup_retired_thread_state(thread_id, deleted).await;
+                        context.cleanup_retired_thread_state(thread_id, deleted).await;
                     }
                 },
             )
@@ -107,7 +112,8 @@ impl ThreadRequestProcessor {
                 warn!(target: super::LOG_TARGET, %thread_id, "preserving unexpected replacement during committed thread teardown");
             }
         } else {
-            self.finalize_thread_teardown_with_disposition(thread_id, /*deleted*/ true)
+            self.listener_task_context()
+                .finalize_thread_teardown_with_disposition(thread_id, /*deleted*/ true)
                 .await;
         }
     }

@@ -315,11 +315,14 @@ impl ThreadRequestProcessor {
             .validate_policy_generation(policy_generation)
             .map_config_load_error()
         {
-            if !listener_task_context
+            let rolled_back = listener_task_context
                 .thread_manager
                 .rollback_thread_spawn(thread_id, &thread)
-                .await
-            {
+                .await;
+            listener_task_context
+                .finalize_failed_thread_setup(thread_id, rolled_back)
+                .await;
+            if !rolled_back {
                 return Err(internal_error(format!(
                     "{error_message}; failed to roll back thread {thread_id}; admission was not retried",
                     error_message = error.message,
@@ -357,11 +360,14 @@ impl ThreadRequestProcessor {
         }
         .await;
         if let Err(err) = setup_result {
-            if !listener_task_context
+            let rolled_back = listener_task_context
                 .thread_manager
                 .rollback_thread_spawn(thread_id, &thread)
-                .await
-            {
+                .await;
+            listener_task_context
+                .finalize_failed_thread_setup(thread_id, rolled_back)
+                .await;
+            if !rolled_back {
                 warn!(target: "codex_app_server_handlers::request_processors::thread_processor", "failed to roll back thread {thread_id} after thread/start setup failed");
             }
             return Err(err);
@@ -387,9 +393,12 @@ impl ThreadRequestProcessor {
                 ));
             }
             Err(error) => {
-                listener_task_context
+                let rolled_back = listener_task_context
                     .thread_manager
                     .rollback_thread_spawn(thread_id, &thread)
+                    .await;
+                listener_task_context
+                    .finalize_failed_thread_setup(thread_id, rolled_back)
                     .await;
                 return Err(error);
             }

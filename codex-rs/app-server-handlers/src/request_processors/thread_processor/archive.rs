@@ -138,7 +138,7 @@ impl ThreadRequestProcessor {
                 )));
             }
         } else {
-            self.finalize_thread_teardown(thread_id).await;
+            self.listener_task_context().finalize_thread_teardown(thread_id).await;
         }
         Ok(())
     }

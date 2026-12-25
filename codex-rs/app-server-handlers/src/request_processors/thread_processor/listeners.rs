@@ -29,7 +29,7 @@ impl ThreadRequestProcessor {
         let thread_id = parse_thread_id_for_request(&params.thread_id)?;
 
         if self.thread_manager.get_thread(thread_id).await.is_err() {
-            self.finalize_thread_teardown(thread_id).await;
+            self.listener_task_context().finalize_thread_teardown(thread_id).await;
             return Ok(ThreadUnsubscribeResponse {
                 status: ThreadUnsubscribeStatus::NotLoaded,
             });
@@ -125,7 +125,7 @@ impl ThreadRequestProcessor {
             if self.thread_manager.get_thread(thread_id).await.is_err() {
                 // Reconcile stale app-server bookkeeping when the thread has already been
                 // removed from the core manager.
-                self.finalize_thread_teardown(thread_id).await;
+                self.listener_task_context().finalize_thread_teardown(thread_id).await;
             }
         }
     }

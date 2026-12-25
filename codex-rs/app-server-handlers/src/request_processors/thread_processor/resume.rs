@@ -49,6 +49,7 @@ impl ThreadRequestProcessor {
             .rollback_resumed_thread_spawn(thread_id, thread)
             .await;
         match self
+            .listener_task_context()
             .finalize_failed_thread_setup(thread_id, rollback_succeeded)
             .await
         {
