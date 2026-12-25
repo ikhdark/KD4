@@ -20,6 +20,7 @@ pub mod doctor;
 pub mod dynamic_tools;
 pub mod error;
 pub mod exec_output;
+pub mod git_eol_warning;
 pub mod items;
 mod json_members;
 pub mod mcp;

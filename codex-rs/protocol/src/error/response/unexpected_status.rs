@@ -133,12 +133,12 @@ impl UnexpectedResponseError {
     /// raw body remains available for diagnostics and classification.
     pub fn prepare_display(&mut self) {
         if self.user_message.is_none() {
-            self.user_message = Some(format!(
-                "unexpected status {}: {}",
-                self.status,
-                self.display_body()
-            ));
+            self.user_message = Some(self.default_message());
         }
+    }
+
+    fn default_message(&self) -> String {
+        format!("unexpected status {}: {}", self.status, self.display_body())
     }
 
     fn display_body(&self) -> String {
@@ -159,7 +159,7 @@ impl std::fmt::Display for UnexpectedResponseError {
         if let Some(user_message) = &self.user_message {
             f.write_str(user_message)?;
         } else {
-            write!(f, "unexpected status {}: {}", self.status, self.display_body())?;
+            f.write_str(&self.default_message())?;
         }
         if let Some(url) = &self.url {
             write!(f, ", url: {url}")?;
@@ -167,9 +167,7 @@ impl std::fmt::Display for UnexpectedResponseError {
         if let Some(cf_ray) = &self.cf_ray {
             write!(f, ", cf-ray: {cf_ray}")?;
         }
-        if let Some(id) = &self.request_id {
-            write!(f, ", request id: {id}")?;
-        }
+        f.write_str(&super::request_id_suffix(self.request_id.as_deref()))?;
         if let Some(auth_error) = &self.identity_authorization_error {
             write!(f, ", auth error: {auth_error}")?;
         }

@@ -60,16 +60,17 @@ pub struct ResponseStreamFailed {
     pub close_code: Option<u16>,
 }
 
+fn request_id_suffix(request_id: Option<&str>) -> String {
+    request_id.map(|id| format!(", request id: {id}")).unwrap_or_default()
+}
+
 impl std::fmt::Display for ResponseStreamFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "Error while reading the server response: {}{}",
             self.message,
-            self.request_id
-                .as_ref()
-                .map(|id| format!(", request id: {id}"))
-                .unwrap_or_default()
+            request_id_suffix(self.request_id.as_deref())
         )
     }
 }
@@ -87,10 +88,7 @@ impl std::fmt::Display for RetryLimitReachedError {
             f,
             "exceeded retry limit, last status: {}{}",
             self.status,
-            self.request_id
-                .as_ref()
-                .map(|id| format!(", request id: {id}"))
-                .unwrap_or_default()
+            request_id_suffix(self.request_id.as_deref())
         )
     }
 }

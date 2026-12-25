@@ -5,6 +5,9 @@ use ts_rs::TS;
 
 pub mod pending;
 
+/// Starts the obligation ID of an inventory entry, before the entry's own key.
+pub const INVENTORY_ID_PREFIX: &str = "inventory:";
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, strum_macros::VariantArray)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewVerdict {
