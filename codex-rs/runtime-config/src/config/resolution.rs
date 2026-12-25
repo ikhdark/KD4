@@ -37,11 +37,11 @@ use super::mcp::constrain_mcp_servers;
 use super::multi_agent_v2::resolve_multi_agent_v2_config;
 use super::otel;
 use super::permission_profile_catalog::permission_profile_catalog_from_permissions;
-use super::permissions::BUILT_IN_DANGER_FULL_ACCESS_PROFILE;
 use super::permissions::compile_permission_profile_selection;
 use super::permissions::validate_user_permission_profile_names;
 use super::resolve_sqlite_home_env;
 use super::resolve_tool_suggest_config;
+use crate::config::permission_selection::DefaultPermissions;
 use crate::config::permission_selection::merge_managed_permission_profiles;
 use crate::config::permission_selection::resolve_default_permissions;
 use crate::config::active_project::locate_active_project;
@@ -206,14 +206,13 @@ impl Config {
                 // name may no longer resolve to the same definition on disk.
                 (snapshot.clone(), None, false)
             } else {
-                let selected_profile_id = resolve_default_permissions(
+                let DefaultPermissions { profile_id, selected } = resolve_default_permissions(
                     profiles.as_ref(),
                     default_permissions_override.as_deref(),
                     cfg.default_permissions.as_deref(),
                     requirements_toml,
                     &mut startup_warnings,
                 )?;
-                let profile_id = selected_profile_id.unwrap_or(BUILT_IN_DANGER_FULL_ACCESS_PROFILE);
                 let warnings_start = startup_warnings.len();
                 let compiled = compile_permission_profile_selection(
                         profiles.as_ref(),
@@ -238,7 +237,7 @@ impl Config {
                         profile_id, &permission_profile, resolved_cwd.as_path(), codex_home.as_path(),
                     )?;
                 }
-                let trusts_project = selected_profile_id.is_some()
+                let trusts_project = selected
                     && default_permissions_override
                         .as_deref()
                         .or(cfg.default_permissions.as_deref())

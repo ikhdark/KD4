@@ -40,13 +40,20 @@ pub(in crate::config) fn merge_managed_permission_profiles(
     Ok(Some(merged_permissions))
 }
 
+pub(in crate::config) struct DefaultPermissions<'a> {
+    pub(in crate::config) profile_id: &'a str,
+    /// Whether an override, the configuration or the requirements named the
+    /// profile. False when it is only the built-in fallback.
+    pub(in crate::config) selected: bool,
+}
+
 pub(in crate::config) fn resolve_default_permissions<'a>(
     profiles: Option<&PermissionsToml>,
     default_permissions_override: Option<&'a str>,
     configured_default_permissions: Option<&'a str>,
     requirements_toml: &'a ConfigRequirementsToml,
     startup_warnings: &mut Vec<String>,
-) -> std::io::Result<Option<&'a str>> {
+) -> std::io::Result<DefaultPermissions<'a>> {
     let is_known_profile = |id: &str| {
         is_builtin_permission_profile_name(id)
             || profiles.is_some_and(|profiles| profiles.entries.contains_key(id))
@@ -63,6 +70,10 @@ pub(in crate::config) fn resolve_default_permissions<'a>(
             }
         }
     }
+    let without_configured = DefaultPermissions {
+        profile_id: managed_default.unwrap_or(BUILT_IN_DANGER_FULL_ACCESS_PROFILE),
+        selected: managed_default.is_some(),
+    };
     let check_id = |id: &str| check_managed_profile_id(allowed_profiles, Some(id));
     if let Some(id) = managed_default {
         if !is_known_profile(id) {
@@ -75,21 +86,21 @@ pub(in crate::config) fn resolve_default_permissions<'a>(
     }
     if let Some(id) = default_permissions_override {
         check_id(id)?;
-        return Ok(Some(id));
+        return Ok(DefaultPermissions { profile_id: id, selected: true });
     }
     if let Some(configured) = configured_default_permissions {
         let Err(denial) = check_id(configured) else {
-            return Ok(Some(configured));
+            return Ok(DefaultPermissions { profile_id: configured, selected: true });
         };
         if codex_sandboxing::is_retrieval_profile(configured) {
             return Err(denial.into());
         }
-        let fallback = managed_default.unwrap_or(BUILT_IN_DANGER_FULL_ACCESS_PROFILE);
+        let fallback = without_configured.profile_id;
         check_id(fallback).map_err(|_| denial)?;
         startup_warnings.push(format!(
             "Configured value for `default_permissions` is disallowed by requirements; falling back from `{configured}` to required value `{fallback}`."
         ));
-        return Ok(managed_default);
+        return Ok(without_configured);
     }
     if managed_default.is_none() && profiles.is_some_and(|profiles| !profiles.is_empty()) {
         return Err(std::io::Error::new(
@@ -97,6 +108,6 @@ pub(in crate::config) fn resolve_default_permissions<'a>(
             "config defines `[permissions]` profiles but does not set `default_permissions`",
         ));
     }
-    check_id(managed_default.unwrap_or(BUILT_IN_DANGER_FULL_ACCESS_PROFILE))?;
-    Ok(managed_default)
+    check_id(without_configured.profile_id)?;
+    Ok(without_configured)
 }
