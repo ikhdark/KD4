@@ -17,6 +17,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::DISABLED_HOOKS_PATH;
+use crate::git_path::git_path_line;
 use crate::operations::read::git_diagnostic;
 use crate::operations::DEFAULT_GIT_OUTPUT_LIMIT;
 use crate::operations::GitCommandControl;
@@ -255,11 +256,7 @@ fn git_output_error(action: &str, output: &std::process::Output) -> io::Error {
 }
 
 fn git_path_from_line(bytes: &[u8]) -> io::Result<PathBuf> {
-    #[cfg(windows)]
-    let path = bytes.strip_suffix(b"\r\n").or_else(|| bytes.strip_suffix(b"\n"));
-    #[cfg(not(windows))]
-    let path = bytes.strip_suffix(b"\n");
-    path.filter(|path| !path.is_empty())
+    git_path_line(bytes)
         .map(|path| PathBuf::from(os_string_from_git_path_bytes(path.to_vec())))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expected a Git pathname line"))
 }

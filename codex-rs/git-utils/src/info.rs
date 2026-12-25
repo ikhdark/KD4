@@ -8,7 +8,6 @@ mod remotes;
 mod repository_root;
 mod trust_root;
 
-use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -16,6 +15,8 @@ use tokio::time::Duration as TokioDuration;
 use tokio::time::timeout;
 
 use crate::GitSha;
+use crate::git_path::git_path_line;
+use crate::git_path::os_string_from_git_bytes;
 pub(crate) use command::is_dubious_ownership_stderr;
 use command::run_git_command_with_timeout;
 pub use codex_protocol::protocol::GitInfo;
@@ -126,13 +127,7 @@ async fn read_git_identity_path(cwd: &Path, flag: &str) -> Option<PathBuf> {
 }
 
 fn parse_git_path_record(output: &[u8]) -> Option<PathBuf> {
-    let path = output.strip_suffix(b"\n")?;
-    #[cfg(windows)]
-    let path = path.strip_suffix(b"\r").unwrap_or(path);
-    if path.is_empty() {
-        return None;
-    }
-    os_string_from_git_bytes(path).map(PathBuf::from)
+    os_string_from_git_bytes(git_path_line(output)?).ok().map(PathBuf::from)
 }
 
 fn resolve_git_identity_path(cwd: &Path, path: PathBuf) -> Option<PathBuf> {
@@ -235,16 +230,4 @@ pub async fn get_has_changes(cwd: &Path) -> Option<bool> {
         .await
         .ok()?
         .ok()
-}
-
-fn os_string_from_git_bytes(bytes: &[u8]) -> Option<OsString> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        Some(std::ffi::OsStr::from_bytes(bytes).to_os_string())
-    }
-    #[cfg(not(unix))]
-    {
-        str::from_utf8(bytes).ok().map(OsString::from)
-    }
 }

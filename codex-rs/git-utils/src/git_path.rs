@@ -1,6 +1,8 @@
 //! Owns converting between native paths and the path records Git reads or prints.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
+use std::str::Utf8Error;
 
 use crate::operations::read::git_diagnostic;
 use crate::operations::read::read_git_command;
@@ -49,13 +51,29 @@ pub(crate) fn path_from_git_bytes(bytes: &[u8]) -> Result<PathBuf, String> {
     if bytes.contains(&0) {
         return Err("invalid Git path record".into());
     }
+    os_string_from_git_bytes(bytes)
+        .map(PathBuf::from)
+        .map_err(|error| error.to_string())
+}
+
+/// Decode bytes Git printed. On Windows they must be UTF-8.
+pub(crate) fn os_string_from_git_bytes(bytes: &[u8]) -> Result<OsString, Utf8Error> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+        Ok(std::ffi::OsStr::from_bytes(bytes).to_os_string())
     }
     #[cfg(not(unix))]
     {
-        Ok(PathBuf::from(std::str::from_utf8(bytes).map_err(|error| error.to_string())?))
+        std::str::from_utf8(bytes).map(OsString::from)
     }
+}
+
+/// The path in one line Git printed: exactly one line ending is removed, since
+/// the path itself may end in one. None without a line ending or a path.
+pub(crate) fn git_path_line(line: &[u8]) -> Option<&[u8]> {
+    let path = line.strip_suffix(b"\n")?;
+    #[cfg(windows)]
+    let path = path.strip_suffix(b"\r").unwrap_or(path);
+    (!path.is_empty()).then_some(path)
 }

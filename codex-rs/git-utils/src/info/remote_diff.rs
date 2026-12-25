@@ -21,10 +21,10 @@ use super::command::run_git_command_with_timeout;
 use super::get_default_branch;
 use super::get_git_remotes;
 use super::get_git_repo_root;
-use super::os_string_from_git_bytes;
 use super::parse_git_path_record;
 use crate::DISABLED_HOOKS_PATH;
 use crate::GitSha;
+use crate::git_path::os_string_from_git_bytes;
 
 const UNTRACKED_DIFF_CONCURRENCY: usize = 8;
 const MAX_DIFF_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -263,7 +263,7 @@ async fn remote_diff_filter_config(git: &Path, cwd: &Path) -> Option<Vec<(OsStri
         } else {
             return None;
         };
-        overrides.insert(os_string_from_git_bytes(key)?, value);
+        overrides.insert(os_string_from_git_bytes(key).ok()?, value);
     }
     Some(overrides.into_iter().collect())
 }
@@ -763,6 +763,6 @@ fn parse_nul_terminated_paths(output: Vec<u8>) -> Option<Vec<OsString>> {
     output
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
-        .map(os_string_from_git_bytes)
+        .map(|path| os_string_from_git_bytes(path).ok())
         .collect()
 }
