@@ -233,13 +233,18 @@ fn apply_user_message(metadata: &mut ThreadMetadata, user: &UserMessageItem) {
         }
         set_preview_if_empty(metadata, preview);
     }
-    if !metadata.title_is_explicit && metadata.title.is_empty() {
-        let message = user.message();
-        let title = strip_user_message_prefix(&message);
-        if !title.is_empty() {
-            metadata.title = title.to_string();
-        }
+    if !metadata.title_is_explicit && metadata.title.is_empty()
+        && let Some(title) = user_message_title(user)
+    {
+        metadata.title = title;
     }
+}
+
+/// The default title a user message gives an unnamed thread.
+pub fn user_message_title(user: &UserMessageItem) -> Option<String> {
+    let message = user.message();
+    let title = strip_user_message_prefix(&message);
+    (!title.is_empty()).then(|| title.to_string())
 }
 
 fn set_preview_if_empty(metadata: &mut ThreadMetadata, preview: Option<String>) {

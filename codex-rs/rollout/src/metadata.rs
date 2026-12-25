@@ -15,6 +15,7 @@ mod source_fence;
 
 pub(crate) use backfill::backfill_sessions_until;
 pub use crate::metadata::row_builder::builder_from_items;
+pub use crate::metadata::row_builder::parse_session_timestamp;
 pub(crate) use scan::extract_metadata_from_rollout;
 pub use scan::has_unavailable_session_meta;
 pub(crate) use backfill::BACKFILL_LEASE_SECONDS;

@@ -1,8 +1,6 @@
 use std::time::Duration;
 use std::time::Instant;
 
-use chrono::DateTime;
-use chrono::NaiveDateTime;
 use chrono::Utc;
 use codex_git_utils::RepositoryContext;
 use codex_git_utils::discover_repository_context;
@@ -16,7 +14,6 @@ use codex_protocol::persisted_thread_settings::PersistedThreadSettingsReducer;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::RolloutItem;
-use codex_protocol::protocol::strip_user_message_prefix;
 use codex_state::RolloutProviderAttribution;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
@@ -422,7 +419,7 @@ impl ThreadMetadataSync {
             }
             match item {
                 RolloutItem::SessionMeta(meta_line) if meta_line.meta.id == self.thread_id => {
-                    update.created_at = parse_session_timestamp(meta_line.meta.timestamp.as_str());
+                    update.created_at = codex_rollout::parse_session_timestamp(meta_line.meta.timestamp.as_str());
                     update.source = Some(meta_line.meta.source.clone());
                     let historical = git_origin == ThreadGitInfoOrigin::HistoricalFill;
                     observe_optional_header(
@@ -495,13 +492,11 @@ impl ThreadMetadataSync {
                 update.preview = Some(preview);
             }
         }
-        if !self.title_seen {
-            let message = user.message();
-            let title = strip_user_message_prefix(&message);
-            if !title.is_empty() {
-                self.title_seen = true;
-                update.title = Some(title.to_string());
-            }
+        if !self.title_seen
+            && let Some(title) = codex_state::user_message_title(user)
+        {
+            self.title_seen = true;
+            update.title = Some(title);
         }
     }
 
@@ -628,16 +623,6 @@ fn apply_persisted_settings_delta(
     {
         update.permission_profile = Some(permission_profile);
     }
-}
-
-fn parse_session_timestamp(value: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|timestamp| timestamp.with_timezone(&Utc))
-        .or_else(|_| {
-            NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H-%M-%S")
-                .map(|timestamp| DateTime::from_naive_utc_and_offset(timestamp, Utc))
-        })
-        .ok()
 }
 
 fn thread_updated_at_touch() -> ThreadMetadataPatch {

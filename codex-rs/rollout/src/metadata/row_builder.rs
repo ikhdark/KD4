@@ -21,7 +21,7 @@ pub(crate) fn builder_from_session_meta(
     session_meta: &SessionMetaLine,
     rollout_path: &Path,
 ) -> Option<ThreadMetadataBuilder> {
-    let created_at = parse_timestamp_to_utc(session_meta.meta.timestamp.as_str())?;
+    let created_at = parse_session_timestamp(session_meta.meta.timestamp.as_str())?;
     let mut builder = ThreadMetadataBuilder::new(
         session_meta.meta.id,
         rollout_path.to_path_buf(),
@@ -84,7 +84,8 @@ pub fn builder_from_items(
     ))
 }
 
-fn parse_timestamp_to_utc(ts: &str) -> Option<DateTime<Utc>> {
+/// Parse a session header timestamp, in RFC 3339 or in the older filename spelling.
+pub fn parse_session_timestamp(ts: &str) -> Option<DateTime<Utc>> {
     const FILENAME_TS_FORMAT: &str = "%Y-%m-%dT%H-%M-%S";
     if let Ok(naive) = NaiveDateTime::parse_from_str(ts, FILENAME_TS_FORMAT) {
         let dt = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);

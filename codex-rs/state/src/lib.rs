@@ -38,6 +38,7 @@ pub use extract::ThreadMetadataRolloutReducer;
 pub use extract::apply_rollout_items;
 pub use extract::latest_rollout_recency_at;
 pub use extract::rollout_item_affects_thread_metadata;
+pub use extract::user_message_title;
 pub use migrations::migrate_tolerating_concurrent_initializers;
 pub use model::Anchor;
 pub use model::BackfillState;
