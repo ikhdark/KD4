@@ -25,21 +25,7 @@ impl LocalAgentTaskStore {
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
         let workspace_id = assignment.workspace_id;
         let now = comparison_now();
-        let active_operation = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS(
-                SELECT 1 FROM validation_calls
-                WHERE attempt_id = ? AND status = ?
-                  AND julianday(json_extract(body_json, '$.evidence.lease_expires_at'))
-                      >= julianday(json_extract(?, '$'))
-             )",
-        )
-        .bind(attempt.attempt_id.to_string())
-        .bind(encode(&ValidationCallStatus::Running)?)
-        .bind(encode(&now)?)
-        .fetch_one(&mut *transaction)
-        .await?
-            != 0;
-        if active_operation {
+        if active_validation_leases_tx(&mut transaction, attempt.attempt_id, now).await? > 0 {
             transaction.commit().await?;
             return Ok(false);
         }
