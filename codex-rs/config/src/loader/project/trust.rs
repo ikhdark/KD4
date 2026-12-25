@@ -55,13 +55,26 @@ impl ProjectTrustContext {
         })
     }
 
+    /// The entry that picks the default approval policy, in the order of `decision_for_dir`.
     pub(in crate::loader) fn active_project_lookup_keys_for_cwd(&self, cwd: &AbsolutePathBuf) -> Vec<String> {
         let mut lookup_keys = normalized_project_lookup_keys(cwd.as_path());
-        if let Some(repo_root_lookup_keys) = self.repo_root_lookup_keys.as_ref() {
-            for key in repo_root_lookup_keys {
-                if !lookup_keys.contains(key) {
-                    lookup_keys.push(key.clone());
-                }
+        let repo_root_lookup_keys = self.repo_root_lookup_keys.as_deref().unwrap_or_default();
+        // A trusted project root loads its config, but does not relax approvals in a
+        // repository that is marked untrusted.
+        let repo_is_untrusted = self
+            .decision_for_lookup_keys(repo_root_lookup_keys.iter().cloned())
+            .is_some_and(|decision| decision.trust_level == Some(TrustLevel::Untrusted));
+        let project_root_is_trusted = self
+            .decision_for_lookup_keys(self.project_root_lookup_keys.iter().cloned())
+            .is_some_and(|decision| decision.is_trusted());
+        let project_root_lookup_keys = if repo_is_untrusted && project_root_is_trusted {
+            &[]
+        } else {
+            self.project_root_lookup_keys.as_slice()
+        };
+        for key in project_root_lookup_keys.iter().chain(repo_root_lookup_keys) {
+            if !lookup_keys.contains(key) {
+                lookup_keys.push(key.clone());
             }
         }
         lookup_keys
