@@ -46,8 +46,6 @@ pub use managed_process::WINDOWS_CREATE_SUSPENDED;
 #[cfg(windows)]
 pub use managed_process::WINDOWS_PROCESS_OPERATION_TIMEOUT;
 pub use managed_process::install_managed_root_admission_reclaimer;
-#[cfg(windows)]
-pub use managed_process::run_windows_process_operation;
 pub use process::OutputCapture;
 pub use process::ProcessResources;
 pub use process::only_printed;

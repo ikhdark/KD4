@@ -47,15 +47,6 @@ fn windows_operation_timeout() -> io::Error {
 /// Run a synchronous Windows process operation on Tokio's blocking pool with
 /// a bounded wait so a stuck loader cannot stall an async worker thread.
 #[cfg(windows)]
-pub async fn run_windows_process_operation<T, F>(timeout: Duration, operation: F) -> io::Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> io::Result<T> + Send + 'static,
-{
-    run_windows_process_operation_before(Instant::now() + timeout, move |_| operation()).await
-}
-
-#[cfg(windows)]
 pub(crate) async fn run_windows_process_operation_before<T, E, F>(
     deadline: Instant,
     operation: F,

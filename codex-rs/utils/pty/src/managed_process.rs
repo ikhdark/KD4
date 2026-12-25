@@ -19,8 +19,6 @@ pub use admission::install_managed_root_admission_reclaimer;
 #[cfg(windows)]
 pub use native_operation::WINDOWS_PROCESS_OPERATION_TIMEOUT;
 #[cfg(windows)]
-pub use native_operation::run_windows_process_operation;
-#[cfg(windows)]
 pub(crate) use native_operation::WindowsOperation;
 #[cfg(windows)]
 pub(crate) use native_operation::run_windows_process_operation_before;
@@ -208,24 +206,7 @@ impl ManagedRootProcess {
         self,
         child: tokio::process::Child,
     ) -> impl Future<Output = io::Result<()>> {
-        self.cleanup_child(child, /*always_terminate_root*/ true, None, None)
-    }
-
-    /// Like failed-attachment cleanup, with a root exit observer owned by the
-    /// cleanup task. The observer runs only on a native exit status, even if
-    /// the caller timed out or tree termination failed.
-    #[cfg(windows)]
-    pub fn cleanup_after_failed_attach_with_exit_observer(
-        self,
-        child: tokio::process::Child,
-        on_root_exit: impl FnOnce(std::process::ExitStatus) + Send + 'static,
-    ) -> impl Future<Output = io::Result<()>> {
-        self.cleanup_child(
-            child,
-            /*always_terminate_root*/ true,
-            None,
-            Some(Box::new(on_root_exit)),
-        )
+        self.cleanup_child(child, /*always_terminate_root*/ true, None)
     }
 
     /// Terminate a contained process tree and retain its admission until reaped.
@@ -235,22 +216,7 @@ impl ManagedRootProcess {
         self,
         child: tokio::process::Child,
     ) -> impl Future<Output = io::Result<()>> {
-        self.cleanup_child(child, /*always_terminate_root*/ false, None, None)
-    }
-
-    /// Observe the root being reaped independently of descendant cleanup.
-    #[cfg(windows)]
-    pub fn terminate_and_reap_with_exit_observer(
-        self,
-        child: tokio::process::Child,
-        on_root_exit: impl FnOnce(std::process::ExitStatus) + Send + 'static,
-    ) -> impl Future<Output = io::Result<()>> {
-        self.cleanup_child(
-            child,
-            /*always_terminate_root*/ false,
-            None,
-            Some(Box::new(on_root_exit)),
-        )
+        self.cleanup_child(child, /*always_terminate_root*/ false, None)
     }
 
     /// Transfer an observed child to retained cleanup. Pass `attached = true`
@@ -263,7 +229,7 @@ impl ManagedRootProcess {
         observation: crate::process_observation::ObservedProcess,
         attached: bool,
     ) -> impl Future<Output = io::Result<()>> {
-        self.cleanup_child(child, !attached, Some(observation), None)
+        self.cleanup_child(child, !attached, Some(observation))
     }
 
     #[cfg(windows)]
@@ -272,19 +238,11 @@ impl ManagedRootProcess {
         mut child: tokio::process::Child,
         always_terminate_root: bool,
         observation: Option<crate::process_observation::ObservedProcess>,
-        on_root_exit: Option<Box<dyn FnOnce(std::process::ExitStatus) + Send>>,
     ) -> impl Future<Output = io::Result<()>> {
         self.admission.observe(RootCustody::CleanupWait);
         let (finished, completion) = tokio::sync::oneshot::channel();
         let mut finished = Some(finished);
         let mut owner = Some(self);
-        let (mut on_root_exit, observer_completion) = match on_root_exit {
-            Some(observer) => {
-                let (finished, completion) = tokio::sync::oneshot::channel();
-                (Some((observer, finished)), Some(completion))
-            }
-            None => (None, None),
-        };
         let mut root_reaped = false;
         let mut tree_empty = false;
         let mut warned_job = false;
@@ -323,27 +281,11 @@ impl ManagedRootProcess {
                         warned_root = true;
                     }
                     match child.try_wait() {
-                        Ok(Some(status)) => {
+                        Ok(Some(_)) => {
                             root_reaped = true;
                             managed.admission.observe(RootCustody::RootExited);
                             if let Some(observation) = &observation {
                                 observation.root_reaped();
-                            }
-                            if let Some((observer, finished)) = on_root_exit.take() {
-                                // An arbitrary observer must not hold admission
-                                // or block the shared native cleanup queue.
-                                let mut notification = Some((observer, finished, status));
-                                crate::process::retain_blocking_process_reconciliation(
-                                    "codex-managed-root-exit-observer",
-                                    move || {
-                                        if let Some((observer, finished, status)) = notification.take() {
-                                            observer(status);
-                                            let _ = finished.send(());
-                                        }
-                                        Ok(())
-                                    },
-                                    |error| log::error!("could not start root exit observer worker; callback retained: {error}"),
-                                );
                             }
                         }
                         Ok(None) => {}
@@ -378,19 +320,6 @@ impl ManagedRootProcess {
                     )
                 })?
                 .map_err(|error| io::Error::other(format!("managed process cleanup owner failed: {error}")))?;
-            if let Some(observer_completion) = observer_completion {
-                // Preserve callback-before-success for callers that observe
-                // exit, without gating native cleanup or admission release.
-                // An observer panic is not a native shutdown failure.
-                let _ = tokio::time::timeout_at(deadline, observer_completion)
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "managed process root exit observer did not finish within five seconds; native shutdown was confirmed",
-                        )
-                    })?;
-            }
             Ok(())
         }
     }
