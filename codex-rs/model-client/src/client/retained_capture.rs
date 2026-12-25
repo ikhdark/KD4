@@ -1,6 +1,9 @@
 //! Retained request capture: marker durability, publication ordering and receipt ownership.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use codex_api::ResponsesApiRequest;
 use codex_api::ResponsesWsRequest;
@@ -43,10 +46,42 @@ pub struct RetainedRequestCapture {
     /// Preparation may run before the marker, but the body can only publish after it.
     pub publication_gate: Option<oneshot::Receiver<()>>,
     /// Only the transport callback may publish this attempt's witness.
-    pub dispatch_witness: Option<(
-        Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>>,
-        oneshot::Receiver<(bytes::Bytes, Option<bool>)>,
-    )>,
+    pub dispatch_witness: Option<DispatchWitness>,
+}
+
+type DispatchWitness = (
+    Arc<OnceLock<Arc<AtomicBool>>>,
+    oneshot::Receiver<(bytes::Bytes, Option<bool>)>,
+);
+
+/// Transport end of a capture's `dispatch_witness`.
+pub(super) struct DispatchWitnessSender {
+    election: Arc<OnceLock<Arc<AtomicBool>>>,
+    tx: oneshot::Sender<(bytes::Bytes, Option<bool>)>,
+}
+
+impl DispatchWitnessSender {
+    /// Pair a witness with its capture, only for a sampling request whose
+    /// replayed history holds a compaction.
+    pub(super) fn for_capture(
+        replay_snapshot: Option<&codex_conversation::context_manager::SamplingReplaySnapshot>,
+        has_sampling_boundary: bool,
+    ) -> Option<(Self, DispatchWitness)> {
+        let snapshot = replay_snapshot?;
+        if !has_sampling_boundary || !snapshot.canonical_history.iter()
+            .any(|item| matches!(item, codex_protocol::models::ResponseItem::Compaction { .. }))
+        {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        let election = Arc::new(OnceLock::<Arc<AtomicBool>>::new());
+        Some((Self { election: Arc::clone(&election), tx }, (election, rx)))
+    }
+
+    pub(super) fn publish(self, bytes: &bytes::Bytes) {
+        let first = self.election.get().map(|sent| !sent.swap(true, Ordering::AcqRel));
+        let _ = self.tx.send((bytes.clone(), first));
+    }
 }
 
 pub type RetainedRequestCaptureCallback = Arc<

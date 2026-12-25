@@ -5,6 +5,7 @@ use std::sync::Mutex as StdMutex;
 use std::time::Instant;
 
 use tokio::sync::oneshot;
+use tracing::trace;
 
 use super::request_measurements::ModelRequestMeasurements;
 use super::request_measurements::PromptContextBaseline;
@@ -69,6 +70,24 @@ pub(super) struct CacheComparisonCompletion {
     pub(super) owner: Arc<StdMutex<PromptContextMeasurements>>,
     pub(super) connection: String,
     pub(super) incremental: bool,
+}
+
+impl CacheComparisonCompletion {
+    /// Bind the comparison to the connection and replay mode this request uses,
+    /// and log what the predecessor's receipt forecasts for it.
+    pub(super) fn bind_dispatch(&mut self, connection: String, incremental: bool) {
+        self.connection = connection;
+        self.incremental = incremental;
+        let state = self.owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(last) = &state.last_cache_receipt {
+            let idle = last.completed.elapsed();
+            let forecast = last.forecast(self.incremental && self.connection == last.connection);
+            trace!(target: "codex_core::client", forecast = forecast.as_str(), ?idle, prior_input = ?last.input,
+                prior_cached = ?last.cached, prior_incremental = last.incremental,
+                responses = last.responses, idle_cache_risk = idle.as_secs() >= 240
+                    && last.input.is_some_and(|n| n >= 96_000), "cache forecast");
+        }
+    }
 }
 
 impl PromptContextMeasurements {
