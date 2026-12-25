@@ -15,6 +15,7 @@ mod terminal_publication;
 mod terminal_records;
 mod terminal_result;
 mod terminal_schedule;
+mod terminal_timing;
 mod user_shell;
 
 pub(crate) use pending_work::TasklessTurnStartupGuard;

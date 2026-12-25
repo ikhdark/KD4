@@ -15,10 +15,7 @@ use codex_analytics::TurnTokenUsageFact;
 use codex_otel::TURN_E2E_DURATION_METRIC;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ErrorEvent;
-use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::TurnAbortReason;
-use codex_protocol::protocol::TurnAbortedEvent;
-use codex_protocol::protocol::TurnCompleteEvent;
 
 use codex_protocol::error::CodexErr;
 
@@ -29,6 +26,9 @@ use super::TurnTerminalOutcome;
 use super::abort_worker_and_wait;
 use super::failed_turn_agents::failed_turn_stops_agents;
 use super::last_message_before_turn_error;
+use super::terminal_timing::TurnEnding;
+use super::terminal_timing::archive_terminal_timing;
+use super::terminal_timing::terminal_event;
 use super::unsaved_turn_record_warning;
 
 impl Session {
@@ -230,37 +230,30 @@ impl Session {
                 &[("boundary", "core_terminal_snapshot")],
             );
         }
-        let mut archived_timing = timing_snapshot.protocol_timing();
-        turn_context.turn_timing_state.retain_overflow_details(&mut archived_timing).await;
-        let mut timing = archived_timing;
-        if let TurnTerminalOutcome::Completed { result } = &finalization.outcome {
-            timing.stop_cause = result.stop_cause;
-            timing.completion_assessment = result.completion_assessment.clone();
-            timing.final_answer = Some(codex_protocol::protocol::TurnFinalAnswer {
-                tail: if error.is_none() && abort_reason.is_none() {
-                    turn_context.turn_timing_state.final_tail(
-                        result.accepted_final_message.as_ref(),
-                        result.surfaced_result.as_ref(),
-                    )
-                } else {
-                    None
-                },
-                message: if error.is_none() && abort_reason.is_none() {
-                    result.accepted_final_message.clone()
-                } else {
-                    None
-                },
-            });
-            let message = timing.final_answer.as_ref().and_then(|answer| answer.message.as_ref());
-            timing.measurement_evidence.get_or_insert_with(|| serde_json::json!({"schemaVersion":1}))["finalRequest"] =
-                turn_context.turn_timing_state.accepted_final_request(message);
-        }
-        crate::turn_timing::attach_wall_clock_profile(&mut timing);
-        let mut timing = crate::turn_timing::retain_turn_timing_details(
-            timing,
-            &turn_context.config.codex_home,
-            &self.thread_id.to_string(),
-        )
+        let mut timing = archive_terminal_timing(&turn_context, self.thread_id, &timing_snapshot, |timing| {
+            if let TurnTerminalOutcome::Completed { result } = &finalization.outcome {
+                timing.stop_cause = result.stop_cause;
+                timing.completion_assessment = result.completion_assessment.clone();
+                timing.final_answer = Some(codex_protocol::protocol::TurnFinalAnswer {
+                    tail: if error.is_none() && abort_reason.is_none() {
+                        turn_context.turn_timing_state.final_tail(
+                            result.accepted_final_message.as_ref(),
+                            result.surfaced_result.as_ref(),
+                        )
+                    } else {
+                        None
+                    },
+                    message: if error.is_none() && abort_reason.is_none() {
+                        result.accepted_final_message.clone()
+                    } else {
+                        None
+                    },
+                });
+                let message = timing.final_answer.as_ref().and_then(|answer| answer.message.as_ref());
+                timing.measurement_evidence.get_or_insert_with(|| serde_json::json!({"schemaVersion":1}))["finalRequest"] =
+                    turn_context.turn_timing_state.accepted_final_request(message);
+            }
+        })
         .await;
         if let Some(disposition) = turn_context.extension_data.get::<codex_protocol::protocol::TurnTaskDisposition>() {
             timing.completion_assessment.get_or_insert_with(Default::default)
@@ -298,26 +291,11 @@ impl Session {
                     timing: Some(timing.clone()),
                 });
         }
-        let event = if let Some(reason) = abort_reason.clone() {
-            EventMsg::TurnAborted(TurnAbortedEvent {
-                turn_id: Some(turn_context.sub_id.clone()),
-                reason,
-                completed_at: timing_snapshot.completed_at_unix_secs,
-                duration_ms: timing_snapshot.duration_ms,
-                timing: Some(Box::new(timing)),
-            })
-        } else {
-            EventMsg::TurnComplete(TurnCompleteEvent {
-                turn_id: turn_context.sub_id.clone(),
-                last_agent_message,
-                surfaced_result,
-                error,
-                completed_at: timing_snapshot.completed_at_unix_secs,
-                duration_ms: timing_snapshot.duration_ms,
-                time_to_first_token_ms: timing_snapshot.time_to_first_token_ms,
-                timing: Some(Box::new(timing)),
-            })
+        let ending = match abort_reason.clone() {
+            Some(reason) => TurnEnding::Aborted(reason),
+            None => TurnEnding::Complete { last_agent_message, surfaced_result, error },
         };
+        let event = terminal_event(&turn_context, &timing_snapshot, timing, ending);
 
         // Freeze accounting while this turn still owns the active slot. Deferred
         // reporting must never attribute a newer turn's tokens to this one.
@@ -423,41 +401,23 @@ impl Session {
         let timing_snapshot = turn_context
             .turn_timing_state
             .complete_snapshot(&self.thread_id.to_string(), &turn_context.sub_id);
-        let mut archived_timing = timing_snapshot.protocol_timing();
-        turn_context.turn_timing_state.retain_overflow_details(&mut archived_timing).await;
-        let mut timing = archived_timing;
-        crate::turn_timing::attach_wall_clock_profile(&mut timing);
-        let timing = crate::turn_timing::retain_turn_timing_details(
-            timing,
-            &turn_context.config.codex_home,
-            &self.thread_id.to_string(),
-        )
-        .await;
-        let event = if let Some(reason) = finalization.abort_reason.clone() {
-            EventMsg::TurnAborted(TurnAbortedEvent {
-                turn_id: Some(turn_context.sub_id.clone()),
-                reason,
-                completed_at: timing_snapshot.completed_at_unix_secs,
-                duration_ms: timing_snapshot.duration_ms,
-                timing: Some(Box::new(timing)),
-            })
-        } else {
-            let message =
-                "The turn finalizer failed before ordinary terminal cleanup completed.".to_string();
-            EventMsg::TurnComplete(TurnCompleteEvent {
-                turn_id: turn_context.sub_id.clone(),
-                last_agent_message: Some(message.clone()),
-                surfaced_result: None,
-                error: Some(ErrorEvent {
-                    message,
-                    codex_error_info: Some(CodexErrorInfo::InternalServerError),
-                }),
-                completed_at: timing_snapshot.completed_at_unix_secs,
-                duration_ms: timing_snapshot.duration_ms,
-                time_to_first_token_ms: timing_snapshot.time_to_first_token_ms,
-                timing: Some(Box::new(timing)),
-            })
+        let timing = archive_terminal_timing(&turn_context, self.thread_id, &timing_snapshot, |_| {}).await;
+        let ending = match finalization.abort_reason.clone() {
+            Some(reason) => TurnEnding::Aborted(reason),
+            None => {
+                let message =
+                    "The turn finalizer failed before ordinary terminal cleanup completed.".to_string();
+                TurnEnding::Complete {
+                    last_agent_message: Some(message.clone()),
+                    surfaced_result: None,
+                    error: Some(ErrorEvent {
+                        message,
+                        codex_error_info: Some(CodexErrorInfo::InternalServerError),
+                    }),
+                }
+            }
         };
+        let event = terminal_event(&turn_context, &timing_snapshot, timing, ending);
         self.input_queue
             .clear_pending_for_turn_state(finalization.turn_state.as_ref())
             .await;
