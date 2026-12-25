@@ -1,23 +1,20 @@
+//! Owns the general config edits: batching them, the version check and the receipt of the exact bytes.
+
 use anyhow::Context;
-use codex_config::CONFIG_TOML_FILE;
-use codex_config::types::ToolSuggestDisabledTool;
-use codex_config::version_for_toml;
-use codex_file_system::acquire_resolved_atomic_write_lock;
-use codex_file_system::write_atomically;
 use codex_protocol::config_types::TrustLevel;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::path::Path;
 use std::path::PathBuf;
 use tokio::task;
-use toml_edit::DocumentMut;
 use toml_edit::Item as TomlItem;
 
-use document::ConfigDocument;
-
-mod disabled_tool_suggestions;
-mod document;
-mod project_trust;
-mod toml_values;
+use crate::CONFIG_TOML_FILE;
+use crate::fingerprint::version_for_toml;
+use crate::types::ToolSuggestDisabledTool;
+use super::document::ConfigDocument;
+use super::locked_file::Edited;
+use super::locked_file::LockedConfigFile;
+use super::locked_file::stage_edit;
 
 /// Discrete config mutations supported by the persistence engine.
 #[derive(Clone, Debug)]
@@ -45,89 +42,42 @@ fn config_base_dir(config_path: &Path) -> anyhow::Result<AbsolutePathBuf> {
         .context("config path has no parent")
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ConfigApplyOutcome {
-    Applied,
-    VersionConflict,
-}
-
-impl ConfigApplyOutcome {
-    fn require_applied(self) -> anyhow::Result<()> {
-        match self {
-            Self::Applied => Ok(()),
-            Self::VersionConflict => {
-                anyhow::bail!(
-                    "configuration was modified since last read; fetch the latest version and retry"
-                )
-            }
-        }
-    }
-}
-
-fn apply_blocking_to_resolved_file(
-    resolved_config_file: &Path,
-    edits: &[ConfigEdit],
-    expected_version: Option<&str>,
-) -> anyhow::Result<ConfigApplyOutcome> {
-    prepare_blocking_to_resolved_file_with_snapshot(
-        resolved_config_file, edits, expected_version, |_, _| Ok(()),
-    )?.commit().map(|receipt| match receipt {
-        Some(()) => ConfigApplyOutcome::Applied,
-        None => ConfigApplyOutcome::VersionConflict,
-    })
-}
-
 struct PreparedConfigWrite<T> {
-    _lock: codex_file_system::AtomicWriteLock,
-    write_path: PathBuf,
+    file: LockedConfigFile,
     contents: Option<String>,
+    /// `None` when the file no longer has the expected version.
     receipt: Option<T>,
 }
 
 impl<T> PreparedConfigWrite<T> {
     fn commit(self) -> anyhow::Result<Option<T>> {
         if let Some(contents) = self.contents {
-            write_atomically(&self.write_path, &contents).with_context(|| {
-                format!("failed to persist config at {}", self.write_path.display())
+            self.file.publish(&contents).with_context(|| {
+                format!("failed to persist config at {}", self.file.path().display())
             })?;
         }
         Ok(self.receipt)
     }
 }
 
-fn prepare_blocking_to_resolved_file_with_snapshot<T>(
-    resolved_config_file: &Path,
+fn prepare_blocking<T>(
+    config_path: &Path,
     edits: &[ConfigEdit],
     expected_version: Option<&str>,
     snapshot: impl FnOnce(&str, Option<toml::Value>) -> anyhow::Result<T>,
 ) -> anyhow::Result<PreparedConfigWrite<T>> {
-    let (write_paths, lock) = acquire_resolved_atomic_write_lock(resolved_config_file)
-        .with_context(|| {
-            format!(
-                "failed to lock config at {}",
-                resolved_config_file.display()
-            )
-        })?;
-
-    let prepare = |receipt, contents| PreparedConfigWrite {
-        _lock: lock,
-        write_path: write_paths.write_path,
-        contents,
-        receipt,
-    };
-    let serialized = match write_paths.read_path {
-        Some(path) => match std::fs::read_to_string(&path) {
-            Ok(contents) => contents,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(err) => return Err(err.into()),
-        },
-        None => String::new(),
-    };
+    let file = LockedConfigFile::acquire(config_path)
+        .with_context(|| format!("failed to lock config at {}", config_path.display()))?;
+    let serialized = file.read()?;
 
     let versioned_value = if let Some(expected_version) = expected_version {
         let value = toml::from_str(&serialized)?;
         if version_for_toml(&value) != expected_version {
-            return Ok(prepare(None, None));
+            return Ok(PreparedConfigWrite {
+                file,
+                contents: None,
+                receipt: None,
+            });
         }
         Some(value)
     } else {
@@ -135,40 +85,40 @@ fn prepare_blocking_to_resolved_file_with_snapshot<T>(
     };
 
     if edits.is_empty() {
-        return Ok(prepare(Some(snapshot(&serialized, versioned_value)?), None));
+        return Ok(PreparedConfigWrite {
+            file,
+            contents: None,
+            receipt: Some(snapshot(&serialized, versioned_value)?),
+        });
     }
 
-    let doc = if serialized.is_empty() {
-        DocumentMut::new()
-    } else {
-        serialized.parse::<DocumentMut>()?
-    };
-
-    let original = match versioned_value {
-        Some(value) => value,
-        None => toml::from_str(&serialized)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?,
-    };
-    let mut document = ConfigDocument::new(doc);
-    let mut mutated = false;
-
-    for edit in edits {
-        mutated |= document.apply(edit)?;
-    }
-
-    // An already-persisted preference is a byte-level no-op.
-    if !mutated {
-        return Ok(prepare(Some(snapshot(&serialized, Some(original))?), None));
-    }
-
-    let updated = document.doc.to_string();
-    // The edit steps can report a change even when the final bytes are identical.
-    if updated == serialized {
-        return Ok(prepare(Some(snapshot(&serialized, Some(original))?), None));
-    }
+    let (original, updated) = stage_edit(&serialized, |doc| {
+        let original = match versioned_value {
+            Some(value) => value,
+            None => toml::from_str(&serialized)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?,
+        };
+        let mut document = ConfigDocument::new(doc);
+        let mut changed = false;
+        for edit in edits {
+            changed |= document.apply(edit)?;
+        }
+        anyhow::Ok(Edited {
+            changed,
+            outcome: original,
+        })
+    })?;
     // Construct any fallible receipt from the exact buffer before committing,
     // while the same lock still excludes independent writers.
-    Ok(prepare(Some(snapshot(&updated, None)?), Some(updated)))
+    let receipt = match &updated {
+        Some(updated) => snapshot(updated, None)?,
+        None => snapshot(&serialized, Some(original))?,
+    };
+    Ok(PreparedConfigWrite {
+        file,
+        contents: updated,
+        receipt: Some(receipt),
+    })
 }
 
 /// Fluent builder to batch config edits and apply them atomically.
@@ -182,14 +132,6 @@ pub struct ConfigEditsBuilder {
 impl ConfigEditsBuilder {
     pub fn new(codex_home: &Path) -> Self {
         Self::for_config_path(&codex_home.join(CONFIG_TOML_FILE))
-    }
-
-    pub fn for_config(config: &crate::config::Config) -> Self {
-        let config_path = config
-            .writable_user_config_file()
-            .map(codex_utils_absolute_path::AbsolutePathBuf::to_path_buf)
-            .unwrap_or_else(|| config.codex_home.join(CONFIG_TOML_FILE).to_path_buf());
-        Self::for_config_path(&config_path)
     }
 
     pub fn for_config_path(config_path: &Path) -> Self {
@@ -242,7 +184,7 @@ impl ConfigEditsBuilder {
     pub fn prepare_blocking_with_config(
         self,
     ) -> anyhow::Result<impl FnOnce() -> anyhow::Result<Option<toml::Value>>> {
-        let prepared = prepare_blocking_to_resolved_file_with_snapshot(
+        let prepared = prepare_blocking(
             &self.config_path,
             &self.edits,
             self.expected_version.as_deref(),
@@ -252,7 +194,7 @@ impl ConfigEditsBuilder {
                     None => toml::from_str(serialized)?,
                 };
                 let base_dir = config_base_dir(&self.config_path)?;
-                Ok(codex_config::loader::resolve_relative_paths_in_config_toml(
+                Ok(crate::loader::resolve_relative_paths_in_config_toml(
                     value, base_dir.as_path(),
                 )?)
             },
@@ -262,15 +204,16 @@ impl ConfigEditsBuilder {
 
     /// Apply edits asynchronously via a blocking offload, returning an error on version conflict.
     pub async fn apply(self) -> anyhow::Result<()> {
-        self.apply_with_outcome().await?.require_applied()
-    }
-
-    pub async fn apply_with_outcome(self) -> anyhow::Result<ConfigApplyOutcome> {
         task::spawn_blocking(move || {
-            apply_blocking_to_resolved_file(
+            let receipt = prepare_blocking(
                 &self.config_path,
                 &self.edits,
                 self.expected_version.as_deref(),
+                |_, _| Ok(()),
+            )?
+            .commit()?;
+            receipt.context(
+                "configuration was modified since last read; fetch the latest version and retry",
             )
         })
         .await

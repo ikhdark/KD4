@@ -2205,12 +2205,10 @@ dependencies = [
 name = "codex-runtime-config"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "codex-config",
  "codex-core-plugins",
  "codex-exec-server",
  "codex-features",
- "codex-file-system",
  "codex-git-utils",
  "codex-http-client",
  "codex-login",
@@ -2230,7 +2228,6 @@ dependencies = [
  "serde",
  "tokio",
  "toml",
- "toml_edit",
  "tracing",
 ]
 

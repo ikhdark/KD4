@@ -2,12 +2,13 @@
 
 use std::path::Path;
 
-use codex_config::loader::project_trust_key;
-use codex_config::new_implicit_table;
 use codex_protocol::config_types::TrustLevel;
 use toml_edit::DocumentMut;
 
-pub(in crate::config::edit) fn set_project_trust_level(
+use crate::loader::project_trust_key;
+use super::layout::new_implicit_table;
+
+pub(super) fn set_project_trust_level(
     doc: &mut DocumentMut,
     project_path: &Path,
     trust_level: TrustLevel,

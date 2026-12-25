@@ -1,21 +1,23 @@
+//! Owns the enabled flag and the entry of one configured plugin, with the rollback of an install.
+
 use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
 
-use codex_file_system::AtomicWriteLock;
-use codex_file_system::acquire_resolved_atomic_write_lock;
 use codex_file_system::atomic_write_error_was_published;
-use codex_file_system::write_atomically;
 use toml_edit::DocumentMut;
 use toml_edit::Item as TomlItem;
 use toml_edit::value;
 
 use crate::CONFIG_TOML_FILE;
-use super::ConfigEdit;
-use super::edit_user_config;
-use super::new_implicit_table;
-use super::preserve_decor;
-use super::read_or_create_config_document;
+use super::layout::TablePolicy;
+use super::layout::coerce_to_table;
+use super::layout::new_implicit_table;
+use super::layout::preserve_decor;
+use super::locked_file::Edited;
+use super::locked_file::LockedConfigFile;
+use super::locked_file::edit_user_config;
+use super::locked_file::stage_edit;
 
 /// Clear one plugin while the caller owns the uninstall transaction.
 pub fn clear_user_plugin_config_blocking(
@@ -23,10 +25,9 @@ pub fn clear_user_plugin_config_blocking(
     plugin_key: &str,
 ) -> std::io::Result<()> {
     edit_user_config(codex_home, |doc| {
-        Ok(if clear_plugin(doc, plugin_key)? {
-            ConfigEdit::Write(())
-        } else {
-            ConfigEdit::Unchanged(())
+        Ok(Edited {
+            changed: clear_plugin(doc, plugin_key)?,
+            outcome: (),
         })
     })
 }
@@ -36,12 +37,11 @@ pub fn clear_user_plugin_config_blocking(
 /// [`restore_user_plugin_enabled_blocking`] to roll back before unlocking.
 pub struct PluginEnabledRestore {
     config_path: PathBuf,
-    write_path: PathBuf,
+    file: LockedConfigFile,
     plugin_key: String,
     enabled: bool,
     previous: Option<TomlItem>,
     created_entry: bool,
-    _lock: AtomicWriteLock,
 }
 
 impl fmt::Debug for PluginEnabledRestore {
@@ -64,30 +64,34 @@ pub fn set_user_plugin_enabled_blocking_with_restore(
     enabled: bool,
 ) -> std::io::Result<Option<PluginEnabledRestore>> {
     let config_path = codex_home.join(CONFIG_TOML_FILE);
-    let (write_paths, lock) = acquire_resolved_atomic_write_lock(&config_path)?;
-    let mut doc = read_or_create_config_document(write_paths.read_path.as_deref())?;
-    let existing_entry = doc
-        .get("plugins")
-        .and_then(TomlItem::as_table_like)
-        .and_then(|plugins| plugins.get(&plugin_key));
-    let created_entry = existing_entry.is_none();
-    let previous = existing_entry
-        .and_then(TomlItem::as_table_like)
-        .and_then(|plugin| plugin.get("enabled"))
-        .cloned();
-    if !set_plugin_enabled(&mut doc, &plugin_key, enabled)? {
+    let file = LockedConfigFile::acquire(&config_path)?;
+    let ((previous, created_entry), updated) = stage_edit(&file.read()?, |doc| {
+        let existing_entry = doc
+            .get("plugins")
+            .and_then(TomlItem::as_table_like)
+            .and_then(|plugins| plugins.get(&plugin_key));
+        let created_entry = existing_entry.is_none();
+        let previous = existing_entry
+            .and_then(TomlItem::as_table_like)
+            .and_then(|plugin| plugin.get("enabled"))
+            .cloned();
+        std::io::Result::Ok(Edited {
+            changed: set_plugin_enabled(doc, &plugin_key, enabled)?,
+            outcome: (previous, created_entry),
+        })
+    })?;
+    let Some(updated) = updated else {
         return Ok(None);
-    }
+    };
     let restore = PluginEnabledRestore {
         config_path,
-        write_path: write_paths.write_path,
+        file,
         plugin_key,
         enabled,
         previous,
         created_entry,
-        _lock: lock,
     };
-    if let Err(error) = write_atomically(&restore.write_path, &doc.to_string()) {
+    if let Err(error) = restore.file.publish(&updated) {
         // Rename already installed the value on a late durability error.
         // Recover before dropping config custody and the caller's file install.
         if atomic_write_error_was_published(&error)
@@ -112,7 +116,7 @@ pub fn restore_user_plugin_enabled_blocking(
 ) -> std::io::Result<()> {
     let config_path = codex_home.join(CONFIG_TOML_FILE);
     if config_path != restore.config_path
-        && std::fs::canonicalize(&config_path)? != std::fs::canonicalize(&restore.write_path)?
+        && std::fs::canonicalize(&config_path)? != std::fs::canonicalize(restore.file.path())?
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -123,25 +127,37 @@ pub fn restore_user_plugin_enabled_blocking(
 }
 
 fn restore_plugin_enabled_locked(restore: PluginEnabledRestore) -> std::io::Result<()> {
-    let mut doc = read_or_create_config_document(Some(&restore.write_path))?;
+    let ((), updated) = stage_edit(&restore.file.read()?, |doc| {
+        std::io::Result::Ok(Edited {
+            changed: restore_plugin_entry(doc, &restore),
+            outcome: (),
+        })
+    })?;
+    match updated {
+        Some(updated) => restore.file.publish(&updated),
+        None => Ok(()),
+    }
+}
+
+fn restore_plugin_entry(doc: &mut DocumentMut, restore: &PluginEnabledRestore) -> bool {
     let Some(plugins) = doc
         .get_mut("plugins")
         .and_then(TomlItem::as_table_like_mut)
     else {
-        return Ok(());
+        return false;
     };
     let Some(plugin) = plugins
         .get_mut(&restore.plugin_key)
         .and_then(TomlItem::as_table_like_mut)
     else {
-        return Ok(());
+        return false;
     };
     if plugin.get("enabled").and_then(TomlItem::as_bool) != Some(restore.enabled) {
-        return Ok(());
+        return false;
     }
-    match restore.previous {
+    match &restore.previous {
         Some(previous) => {
-            plugin.insert("enabled", previous);
+            plugin.insert("enabled", previous.clone());
         }
         None if restore.created_entry && plugin.len() == 1 => {
             plugins.remove(&restore.plugin_key);
@@ -150,7 +166,7 @@ fn restore_plugin_enabled_locked(restore: PluginEnabledRestore) -> std::io::Resu
             plugin.remove("enabled");
         }
     }
-    write_atomically(&restore.write_path, &doc.to_string())
+    true
 }
 
 fn set_plugin_enabled(
@@ -159,8 +175,8 @@ fn set_plugin_enabled(
     enabled: bool,
 ) -> std::io::Result<bool> {
     let inline = doc.get("plugins").is_some_and(TomlItem::is_inline_table);
-    let plugins = ensure_table_for_write(&mut doc["plugins"])?;
-    let plugin = ensure_table_for_write(plugins.entry(plugin_key).or_insert_with(|| {
+    let plugins = plugin_table(&mut doc["plugins"])?;
+    let plugin = plugin_table(plugins.entry(plugin_key).or_insert_with(|| {
         if inline {
             TomlItem::Value(toml_edit::InlineTable::new().into())
         } else {
@@ -183,7 +199,7 @@ fn clear_plugin(doc: &mut DocumentMut, plugin_key: &str) -> std::io::Result<bool
     let Some(plugins_item) = root.get_mut("plugins") else {
         return Ok(false);
     };
-    let plugins = ensure_table_for_write(plugins_item)?;
+    let plugins = plugin_table(plugins_item)?;
     let Some(plugin) = plugins.get(plugin_key) else {
         return Ok(false);
     };
@@ -193,10 +209,8 @@ fn clear_plugin(doc: &mut DocumentMut, plugin_key: &str) -> std::io::Result<bool
     Ok(plugins.remove(plugin_key).is_some())
 }
 
-fn ensure_table_for_write(item: &mut TomlItem) -> std::io::Result<&mut dyn toml_edit::TableLike> {
-    if item.is_none() {
-        *item = TomlItem::Table(new_implicit_table());
-    }
+fn plugin_table(item: &mut TomlItem) -> std::io::Result<&mut dyn toml_edit::TableLike> {
+    coerce_to_table(item, TablePolicy::KeepInlineKeepOther);
     item.as_table_like_mut().ok_or_else(invalid_plugin_table)
 }
 

@@ -1,5 +1,7 @@
 //! Owns remembering that a user does not want a suggestion again.
 
+use codex_config::ConfigEdit;
+use codex_config::ConfigEditsBuilder;
 use codex_config::types::ToolSuggestDisabledTool;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::WarningEvent;
@@ -10,9 +12,6 @@ use codex_tools::REQUEST_PLUGIN_INSTALL_PERSIST_ALWAYS_VALUE;
 use codex_tools::REQUEST_PLUGIN_INSTALL_PERSIST_KEY;
 use serde_json::Value;
 use tracing::warn;
-
-use crate::config::edit::ConfigEdit;
-use crate::config::edit::ConfigEditsBuilder;
 
 async fn maybe_persist_disabled_install_request(
     codex_home: &codex_utils_absolute_path::AbsolutePathBuf,

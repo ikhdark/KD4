@@ -1,3 +1,5 @@
+//! Owns reading the names of the MCP servers in the user file and rendering one server entry.
+
 use std::io::ErrorKind;
 use std::path::Path;
 

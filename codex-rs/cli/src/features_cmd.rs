@@ -1,6 +1,6 @@
 use clap::Parser;
+use codex_config::ConfigEditsBuilder;
 use codex_core::config::ConfigBuilder;
-use codex_core::config::edit::ConfigEditsBuilder;
 use codex_core::config::find_codex_home_async;
 use codex_features::Stage;
 use codex_features::feature_for_key;

@@ -38,7 +38,7 @@ pub(super) async fn trust_requested_project(
         // write for the same reason (`is_projectless`).
         let persisted = if config.config_layer_stack.is_projectless() {
             false
-        } else if let Err(err) = ConfigEditsBuilder::for_config(&*config)
+        } else if let Err(err) = ConfigEditsBuilder::for_config_path(&config.user_config_file_to_edit())
             .set_project_trust_level(trust_target.as_path(), TrustLevel::Trusted)
             .apply()
             .await

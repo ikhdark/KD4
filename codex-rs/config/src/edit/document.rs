@@ -1,19 +1,20 @@
 //! Setting or removing a value at a path while preserving comments and layout.
 
-use codex_config::new_implicit_table;
-use codex_config::preserve_decor;
-use codex_config::types::ToolSuggestDisabledTool;
 use std::collections::HashSet;
 use toml_edit::DocumentMut;
 use toml_edit::Item as TomlItem;
 use toml_edit::Table as TomlTable;
 use toml_edit::value;
 
-use super::ConfigEdit;
-use super::toml_values;
+use crate::types::ToolSuggestDisabledTool;
+use super::builder::ConfigEdit;
+use super::layout::TablePolicy;
+use super::layout::coerce_to_table;
+use super::layout::preserve_decor;
+use super::project_trust::set_project_trust_level;
 
-pub(super) struct ConfigDocument {
-    pub(super) doc: DocumentMut,
+pub(super) struct ConfigDocument<'a> {
+    pub(super) doc: &'a mut DocumentMut,
     pub(super) disabled_tool_index: Option<HashSet<ToolSuggestDisabledTool>>,
 }
 
@@ -23,8 +24,8 @@ enum TraversalMode {
     Existing,
 }
 
-impl ConfigDocument {
-    pub(super) fn new(doc: DocumentMut) -> Self {
+impl<'a> ConfigDocument<'a> {
+    pub(super) fn new(doc: &'a mut DocumentMut) -> Self {
         Self {
             doc,
             disabled_tool_index: None,
@@ -46,7 +47,7 @@ impl ConfigDocument {
             ConfigEdit::SetPath { segments, value } => Ok(self.insert(segments, value.clone())),
             ConfigEdit::ClearPath { segments } => Ok(self.remove(segments)),
             ConfigEdit::SetProjectTrustLevel { path, level } => {
-                toml_values::set_project_trust_level(&mut self.doc, path.as_path(), *level)?;
+                set_project_trust_level(self.doc, path.as_path(), *level)?;
                 Ok(true)
             }
         }
@@ -95,16 +96,16 @@ impl ConfigDocument {
         for segment in segments {
             match mode {
                 TraversalMode::Create => {
-                    if !current.contains_key(segment.as_str()) {
-                        current.insert(segment.as_str(), TomlItem::Table(new_implicit_table()));
-                    }
-
-                    let item = current.get_mut(segment.as_str())?;
-                    current = toml_values::ensure_table_for_write(item)?;
+                    let item = current.entry(segment.as_str()).or_insert(TomlItem::None);
+                    coerce_to_table(item, TablePolicy::ExplicitTable);
+                    current = item.as_table_mut()?;
                 }
                 TraversalMode::Existing => {
                     let item = current.get_mut(segment.as_str())?;
-                    current = toml_values::ensure_table_for_read(item)?;
+                    if item.is_inline_table() {
+                        coerce_to_table(item, TablePolicy::ExplicitTable);
+                    }
+                    current = item.as_table_mut()?;
                 }
             }
         }

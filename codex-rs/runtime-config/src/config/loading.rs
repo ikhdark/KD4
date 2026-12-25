@@ -1,5 +1,6 @@
 //! Building a Config from the on-disk layers plus caller overrides.
 
+use codex_config::CONFIG_TOML_FILE;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::ConfigLayerEntry;
 use codex_config::ConfigLayerSource;
@@ -237,6 +238,13 @@ impl Config {
         } else {
             self.config_layer_stack.get_user_config_file()
         }
+    }
+
+    /// The file that receives edits of the user's settings.
+    pub fn user_config_file_to_edit(&self) -> AbsolutePathBuf {
+        self.writable_user_config_file()
+            .cloned()
+            .unwrap_or_else(|| self.codex_home.join(CONFIG_TOML_FILE))
     }
 
     /// This is the preferred way to create an instance of [Config].

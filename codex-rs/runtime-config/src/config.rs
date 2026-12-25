@@ -31,7 +31,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub mod edit;
 mod loading;
 mod managed_features;
 mod mcp;

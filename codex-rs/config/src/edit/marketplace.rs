@@ -1,3 +1,5 @@
+//! Owns recording and removing one configured marketplace.
+
 use std::path::Path;
 
 use toml_edit::DocumentMut;
@@ -6,9 +8,10 @@ use toml_edit::Table as TomlTable;
 use toml_edit::Value as TomlValue;
 use toml_edit::value;
 
-use super::ConfigEdit;
-use super::edit_user_config;
-use super::new_implicit_table;
+use super::layout::TablePolicy;
+use super::layout::coerce_to_table;
+use super::locked_file::Edited;
+use super::locked_file::edit_user_config;
 
 pub struct MarketplaceConfigUpdate<'a> {
     pub last_updated: &'a str,
@@ -33,7 +36,10 @@ pub fn record_user_marketplace(
 ) -> std::io::Result<()> {
     edit_user_config(codex_home, |doc| {
         upsert_marketplace(doc, marketplace_name, update);
-        Ok(ConfigEdit::Write(()))
+        Ok(Edited {
+            changed: true,
+            outcome: (),
+        })
     })
 }
 
@@ -43,10 +49,9 @@ pub fn remove_user_marketplace_config(
 ) -> std::io::Result<RemoveMarketplaceConfigOutcome> {
     edit_user_config(codex_home, |doc| {
         let outcome = remove_marketplace(doc, marketplace_name);
-        Ok(match outcome {
-            RemoveMarketplaceConfigOutcome::Removed => ConfigEdit::Write(outcome),
-            RemoveMarketplaceConfigOutcome::NotFound
-            | RemoveMarketplaceConfigOutcome::NameCaseMismatch { .. } => ConfigEdit::Unchanged(outcome),
+        Ok(Edited {
+            changed: outcome == RemoveMarketplaceConfigOutcome::Removed,
+            outcome,
         })
     })
 }
@@ -56,25 +61,15 @@ fn upsert_marketplace(
     marketplace_name: &str,
     update: &MarketplaceConfigUpdate<'_>,
 ) {
-    let root = doc.as_table_mut();
-    if !root.contains_key("marketplaces") {
-        root.insert("marketplaces", TomlItem::Table(new_implicit_table()));
-    }
-
-    let Some(marketplaces_item) = root.get_mut("marketplaces") else {
-        return;
-    };
+    let marketplaces_item = &mut doc["marketplaces"];
     let entry = marketplace_entry(update);
     // An inline table holds the other configured marketplaces; replacing it
     // with an empty table would delete them.
+    coerce_to_table(marketplaces_item, TablePolicy::KeepInlineReplaceOther);
     if let Some(marketplaces) = marketplaces_item.as_inline_table_mut() {
         marketplaces.insert(marketplace_name, entry.into_inline_table().into());
         return;
     }
-    if !marketplaces_item.is_table() {
-        *marketplaces_item = TomlItem::Table(new_implicit_table());
-    }
-
     let Some(marketplaces) = marketplaces_item.as_table_mut() else {
         return;
     };

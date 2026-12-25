@@ -106,15 +106,14 @@ pub use hook_config::ManagedHooksRequirementsToml;
 pub use hook_config::MatcherGroup;
 pub use host_name::host_name;
 pub use json_to_toml::json_to_toml;
+pub use edit::builder::ConfigEdit;
+pub use edit::builder::ConfigEditsBuilder;
 pub use edit::marketplace::MarketplaceConfigUpdate;
 pub use edit::marketplace::RemoveMarketplaceConfigOutcome;
 pub use edit::marketplace::record_user_marketplace;
 pub use edit::marketplace::remove_user_marketplace_config;
 pub use edit::mcp::load_global_mcp_server_names;
 pub use edit::mcp::serialize_mcp_server;
-#[doc(hidden)]
-pub use edit::new_implicit_table;
-pub use edit::preserve_decor;
 pub use mcp_requirements::McpServerCommandMatcher;
 pub use mcp_requirements::McpServerIdentity;
 pub use mcp_requirements::McpServerRegex;

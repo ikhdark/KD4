@@ -2,17 +2,16 @@
 
 use std::collections::HashSet;
 
-use codex_config::preserve_decor;
-use codex_config::types::ToolSuggestDisabledTool;
 use toml_edit::Item as TomlItem;
 
-use crate::config::edit::document::ConfigDocument;
-use crate::config::edit::toml_values;
-use codex_config::types::ToolSuggestDiscoverableType;
+use crate::types::ToolSuggestDisabledTool;
+use crate::types::ToolSuggestDiscoverableType;
+use super::document::ConfigDocument;
+use super::layout::preserve_decor;
 use toml_edit::Array as TomlArray;
 use toml_edit::InlineTable;
 
-impl ConfigDocument {
+impl ConfigDocument<'_> {
     // Index the current batch's normalized IDs without rewriting stored entries.
     fn has_tool_suggest_disabled_tool(&mut self, disabled_tool: &ToolSuggestDisabledTool) -> bool {
         if self.disabled_tool_index.is_none() {
@@ -22,11 +21,11 @@ impl ConfigDocument {
                 Some(TomlItem::Value(toml_edit::Value::Array(array))) => array
                     .iter()
                     .filter_map(toml_edit::Value::as_inline_table)
-                    .filter_map(toml_values::parse_tool_suggest_disabled_tool)
+                    .filter_map(parse_tool_suggest_disabled_tool)
                     .collect(),
                 Some(TomlItem::ArrayOfTables(tables)) => tables
                     .iter()
-                    .filter_map(toml_values::parse_tool_suggest_disabled_tool)
+                    .filter_map(parse_tool_suggest_disabled_tool)
                     .collect(),
                 _ => HashSet::new(),
             };
@@ -43,7 +42,7 @@ impl ConfigDocument {
             return false;
         }
 
-        let mut new_items = toml_values::tool_suggest_disabled_tools_value(
+        let mut new_items = tool_suggest_disabled_tools_value(
             std::slice::from_ref(&disabled_tool),
         );
         let Some(parent) = self
@@ -92,7 +91,7 @@ impl ConfigDocument {
     }
 }
 
-pub(in crate::config::edit) fn parse_tool_suggest_disabled_tool(
+fn parse_tool_suggest_disabled_tool(
     table: &impl toml_edit::TableLike,
 ) -> Option<ToolSuggestDisabledTool> {
     let kind = match table.get("type").and_then(TomlItem::as_str) {
@@ -108,7 +107,7 @@ pub(in crate::config::edit) fn parse_tool_suggest_disabled_tool(
     .normalized()
 }
 
-pub(in crate::config::edit) fn tool_suggest_disabled_tools_value(
+fn tool_suggest_disabled_tools_value(
     disabled_tools: &[ToolSuggestDisabledTool],
 ) -> TomlItem {
     let mut array = TomlArray::new();
