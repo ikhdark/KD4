@@ -140,10 +140,7 @@ fn compile_scoped_filesystem_path(
             FileSystemSpecialPath::Unknown { path, .. } => Ok(FileSystemPath::Special {
                 value: FileSystemSpecialPath::unknown(path, Some(subpath)),
             }),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("filesystem path `{path}` does not support nested entries"),
-            )),
+            _ => Err(nested_entries_unsupported(path)),
         }?;
         if let FileSystemPath::Special { value } = &special {
             maybe_push_unknown_special_path_warning(value, startup_warnings);
@@ -180,10 +177,7 @@ fn compile_scoped_filesystem_pattern(
             // runtime/profile-added workspace roots together.
             Ok(project_roots_glob_pattern(&subpath))
         }
-        Some(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("filesystem path `{path}` does not support nested entries"),
-        )),
+        Some(_) => Err(nested_entries_unsupported(path)),
         None => {
             let base = parse_absolute_path(path)?;
             Ok(base.join(&subpath).to_string_lossy().into_owned())
@@ -384,4 +378,11 @@ fn maybe_push_unknown_special_path_warning(
             "Configured filesystem path `{path}` is not recognized by this version of Codex and will be ignored. Upgrade Codex if this path is required."
         ),
     });
+}
+
+fn nested_entries_unsupported(path: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("filesystem path `{path}` does not support nested entries"),
+    )
 }

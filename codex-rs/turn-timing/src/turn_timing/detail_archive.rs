@@ -21,6 +21,9 @@ mod records;
 
 pub(super) use records::{ArchiveEvent, ArchivedPhysicalAttempt, ArchivedRequest};
 
+const WRITER_SLOTS_CLOSED: &str = "static writer semaphore is never closed";
+const FINALIZATION_FAILED: &str = "archive finalization worker failed";
+
 const MAX_PENDING_RECORDS: usize = 1024;
 const MAX_PENDING_RAW_BYTES: usize = 8 * 1024 * 1024;
 // Only the blocking writer encodes, with one bounded JSONL buffer at a time.
@@ -444,7 +447,7 @@ async fn run_writer(
         let writer_slot = WRITER_SLOTS
             .acquire()
             .await
-            .unwrap_or_else(|_| unreachable!("static writer semaphore is never closed"));
+            .unwrap_or_else(|_| unreachable!("{WRITER_SLOTS_CLOSED}"));
         writer = tokio::task::spawn_blocking(move || {
             let _writer_slot = writer_slot;
             for (record, _slot) in batch {
@@ -457,7 +460,7 @@ async fn run_writer(
     let writer_slot = WRITER_SLOTS
         .acquire()
         .await
-        .unwrap_or_else(|_| unreachable!("static writer semaphore is never closed"));
+        .unwrap_or_else(|_| unreachable!("{WRITER_SLOTS_CLOSED}"));
     tokio::task::spawn_blocking(move || {
         let _writer_slot = writer_slot;
         writer.finish();
@@ -611,7 +614,7 @@ impl SealedArchive {
                 .await
                 {
                     Ok(Ok(_)) => (None, false),
-                    Ok(Err(_)) => (Some("archive finalization worker failed"), false),
+                    Ok(Err(_)) => (Some(FINALIZATION_FAILED), false),
                     Err(_) => (Some("archive observation timed out"), true),
                 };
                 // Finished takes precedence over a pending lookup key even at
@@ -632,7 +635,7 @@ impl SealedArchive {
             "schema_version": 1, "format": family.format(),
             "complete": false, "capture_bound": owner_thread_id.is_some(),
             "expected_records": expected,
-            "reason": reason.unwrap_or("archive finalization worker failed"),
+            "reason": reason.unwrap_or(FINALIZATION_FAILED),
         });
         if let Some(shared) = shared {
             let ingress_missing = shared.ingress_missing.load(Ordering::Acquire);

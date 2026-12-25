@@ -66,7 +66,7 @@ pub(in crate::loader) async fn discover_project_layers(
                     discovery_layers().rev(),
                     None,
                     &path,
-                    "project_root_markers must be an array of strings",
+                    crate::project_root_markers::INVALID_PROJECT_ROOT_MARKERS,
                     CONFIG_TOML_FILE,
                 ) {
                     Some(diagnostic) => io_error_from_config_error(

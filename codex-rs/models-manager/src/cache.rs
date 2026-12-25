@@ -58,6 +58,8 @@ pub(crate) struct ModelsCacheSnapshot {
     pub(crate) write_basis: Option<CacheWriteBasis>,
 }
 
+pub(crate) const TTL_RENEWAL_FAILED: &str = "failed to renew cache TTL after conditional refresh";
+
 /// A cache write whose revision was already validated under the cross-process
 /// lock. Its blocking job owns that lock and the validated snapshot, so it
 /// finishes whether or not anyone waits for it.
@@ -71,8 +73,9 @@ impl PendingCacheWrite {
         (&mut self.0).await.map_err(|err| {
             // The job logs its own write errors; a panicked or never-started
             // job has no other report.
-            error!("models cache write task failed: {err}");
-            io::Error::other(format!("models cache write task failed: {err}"))
+            let message = format!("models cache write task failed: {err}");
+            error!("{message}");
+            io::Error::other(message)
         })?
     }
 }
@@ -299,9 +302,9 @@ impl ModelsCacheManager {
         let snapshot = self
             .read_contents()
             .await?
-            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "cache identity not found"))?;
+            .ok_or_else(cache_identity_missing)?;
         let entry = select_cache_entry(&snapshot, expected_version, expected_identity)
-            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "cache identity not found"))?;
+            .ok_or_else(cache_identity_missing)?;
         if !expected_basis.matches(Some(&entry), expected_version, expected_identity) {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
@@ -349,7 +352,7 @@ impl ModelsCacheManager {
             },
             Some(snapshot),
             _file_lock,
-            "failed to renew cache TTL after conditional refresh",
+            TTL_RENEWAL_FAILED,
         )))
     }
 
@@ -461,4 +464,8 @@ fn remaining_freshness(age: Duration, ttl: Duration) -> Option<Duration> {
     }
     ttl.checked_sub(age)
         .filter(|remaining| !remaining.is_zero())
+}
+
+fn cache_identity_missing() -> io::Error {
+    io::Error::new(ErrorKind::NotFound, "cache identity not found")
 }

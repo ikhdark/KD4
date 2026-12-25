@@ -136,9 +136,13 @@ pub(super) async fn discovery_metadata(
         {
             Ok(None)
         }
-        Err(err) => Err(io::Error::new(
-            err.kind(),
-            format!("Failed to inspect {}: {err}", path.display()),
-        )),
+        Err(err) => Err(not_inspectable(path, err)),
     }
+}
+
+pub(super) fn not_inspectable(path: &AbsolutePathBuf, err: io::Error) -> io::Error {
+    io::Error::new(
+        err.kind(),
+        format!("Failed to inspect {}: {err}", path.display()),
+    )
 }

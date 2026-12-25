@@ -147,12 +147,7 @@ async fn load_project_layer(
         // Keep a disabled placeholder for an inaccessible project, but
         // do not let irrelevant filesystem errors reject trusted layers.
         Err(_) if disabled_reason.is_some() => (true, false),
-        Err(err) => {
-            return Err(io::Error::new(
-                err.kind(),
-                format!("Failed to inspect {}: {err}", dot_codex_abs.display()),
-            ));
-        }
+        Err(err) => return Err(discovery::not_inspectable(&dot_codex_abs, err)),
     };
     let hooks_exist = if !local_exists {
         if let Some(folder) = &hooks_config_folder_override {

@@ -2,6 +2,8 @@ use std::io;
 
 use toml::Value as TomlValue;
 
+pub(crate) const INVALID_PROJECT_ROOT_MARKERS: &str = "project_root_markers must be an array of strings";
+
 const DEFAULT_PROJECT_ROOT_MARKERS: &[&str] = &[".git"];
 
 /// Reads `project_root_markers` from a merged `config.toml` [toml::Value].
@@ -23,7 +25,7 @@ pub fn project_root_markers_from_config(config: &TomlValue) -> io::Result<Option
     let TomlValue::Array(entries) = markers_value else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "project_root_markers must be an array of strings",
+            INVALID_PROJECT_ROOT_MARKERS,
         ));
     };
     if entries.is_empty() {
@@ -34,7 +36,7 @@ pub fn project_root_markers_from_config(config: &TomlValue) -> io::Result<Option
         let Some(marker) = entry.as_str() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "project_root_markers must be an array of strings",
+                INVALID_PROJECT_ROOT_MARKERS,
             ));
         };
         markers.push(marker.to_string());

@@ -112,7 +112,7 @@ impl OpenAiModelsManager {
         {
             Ok(write) => write,
             Err(err) => {
-                error!(target: super::LOG_TARGET, "failed to renew cache TTL after conditional refresh: {err}");
+                error!(target: super::LOG_TARGET, "{}: {err}", crate::cache::TTL_RENEWAL_FAILED);
                 if err.kind() == std::io::ErrorKind::InvalidData {
                     self.mark_memory_unconfirmed(scope).await;
                 }

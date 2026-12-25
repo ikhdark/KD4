@@ -105,10 +105,7 @@ fn validate_managed_config_toml_strictly(
     value: &TomlValue,
 ) -> io::Result<()> {
     let Some(base_dir) = path.as_path().parent() else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Config file {} has no parent directory", path.display()),
-        ));
+        return Err(config_file_without_parent(path));
     };
     validate_config_toml_strictly(path.as_path(), contents, value, base_dir)
 }
@@ -183,15 +180,7 @@ pub(super) async fn load_config_toml_for_required_layer(
     let mut raw_source = None;
     let toml_value = match fs.read_file_text(&toml_file_uri).await {
         Ok(contents) => {
-            let config_parent = toml_file.as_path().parent().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "Config file {} has no parent directory",
-                        toml_file.as_path().display()
-                    ),
-                )
-            })?;
+            let config_parent = toml_file.as_path().parent().ok_or_else(|| config_file_without_parent(toml_file.as_path()))?;
             let config: TomlValue = toml::from_str(&contents).map_err(|err| {
                 let config_error =
                     config_error_from_toml(toml_file.as_path(), &contents, err.clone());
@@ -232,4 +221,11 @@ pub(super) async fn load_config_toml_for_required_layer(
         Some((contents, base_dir)) => entry.with_raw_toml(contents, base_dir),
         None => entry,
     })
+}
+
+fn config_file_without_parent(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("Config file {} has no parent directory", path.display()),
+    )
 }
