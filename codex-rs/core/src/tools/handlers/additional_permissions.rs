@@ -28,18 +28,30 @@ pub(crate) fn allows_inline_sandbox_approval(policy: AskForApproval) -> bool {
     }
 }
 
+/// Whether this call may ask for a sandbox override that nothing granted yet.
+pub(in crate::tools) fn check_sandbox_override_allowed(
+    approval_policy: AskForApproval,
+    permissions: &EffectiveAdditionalPermissions,
+) -> Result<(), FunctionCallError> {
+    if permissions.sandbox_permissions.requests_sandbox_override()
+        && !permissions.permissions_preapproved
+        && !allows_inline_sandbox_approval(approval_policy)
+    {
+        return Err(command_permission_refusal(format!(
+            "approval policy is {approval_policy:?}; reject command — you cannot ask for escalated permissions if the approval policy is {approval_policy:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Permission URI paths must convert to native paths before normalization.
 pub(in crate::tools) fn normalize_and_validate_additional_permissions_uri(
-    approval_policy: AskForApproval,
     sandbox_permissions: SandboxPermissions,
     additional_permissions: Option<UriAdditionalPermissionProfile>,
-    permissions_preapproved: bool,
 ) -> Result<Option<UriAdditionalPermissionProfile>, FunctionCallError> {
     normalize_and_validate_permission_profile(
-        approval_policy,
         sandbox_permissions,
         additional_permissions,
-        permissions_preapproved,
         |permissions| {
             let native = AdditionalPermissionProfile::try_from(permissions)
                 .map_err(|error| error.to_string())?;
@@ -50,10 +62,8 @@ pub(in crate::tools) fn normalize_and_validate_additional_permissions_uri(
 }
 
 fn normalize_and_validate_permission_profile<T>(
-    approval_policy: AskForApproval,
     sandbox_permissions: SandboxPermissions,
     additional_permissions: Option<T>,
-    permissions_preapproved: bool,
     normalize: fn(T) -> Result<T, String>,
     is_empty: fn(&T) -> bool,
 ) -> Result<Option<T>, FunctionCallError> {
@@ -63,11 +73,6 @@ fn normalize_and_validate_permission_profile<T>(
     );
 
     if uses_additional_permissions {
-        if !permissions_preapproved && !allows_inline_sandbox_approval(approval_policy) {
-            return Err(command_permission_refusal(format!(
-                "approval policy is {approval_policy:?}; reject command — this policy does not allow inline sandbox approval requests"
-            )));
-        }
         let Some(additional_permissions) = additional_permissions else {
             return Err(command_argument_refusal(
                 "missing `additional_permissions`; provide at least one of `network` or `file_system` when using `with_additional_permissions`"

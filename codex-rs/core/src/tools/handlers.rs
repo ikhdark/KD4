@@ -119,6 +119,7 @@ pub(crate) use tool_environment::wait_for_tool_environment;
 pub(super) use additional_permissions::EffectiveAdditionalPermissions;
 pub(super) use additional_permissions::apply_granted_turn_permissions;
 pub(super) use additional_permissions::apply_granted_turn_permissions_uri;
+pub(super) use additional_permissions::check_sandbox_override_allowed;
 pub(super) use additional_permissions::normalize_and_validate_additional_permissions_uri;
 use crate::tools::handlers::unified_exec::arguments::SHELL_OVERRIDE_REMOVED;
 use function_arguments::deserialize_argument_value;

@@ -5,8 +5,8 @@ use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
 
 use crate::FunctionCallError;
 use crate::sandboxing::SandboxPermissions;
-use crate::tools::handlers::allows_inline_sandbox_approval;
 use crate::tools::handlers::apply_granted_turn_permissions_uri;
+use crate::tools::handlers::check_sandbox_override_allowed;
 use crate::tools::handlers::command_argument_refusal;
 use crate::tools::handlers::normalize_and_validate_additional_permissions_uri;
 use crate::tools::handlers::EffectiveAdditionalPermissions;
@@ -39,21 +39,10 @@ pub(super) async fn resolve_permissions(
 
     // Sticky turn permissions have already been approved, so they should
     // continue through the normal exec approval flow for the command.
-    if effective_additional_permissions
-        .sandbox_permissions
-        .requests_sandbox_override()
-        && !effective_additional_permissions.permissions_preapproved
-        && !allows_inline_sandbox_approval(context.turn.approval_policy.value())
-    {
-        let approval_policy = context.turn.approval_policy.value();
-        return Err(FunctionCallError::permission_denied_before_execution(
-            format!(
-                "approval policy is {approval_policy:?}; reject command — you cannot ask for escalated permissions if the approval policy is {approval_policy:?}"
-            ),
-            "approval_policy",
-            "command_sandbox_override",
-        ));
-    }
+    check_sandbox_override_allowed(
+        context.turn.approval_policy.value(),
+        &effective_additional_permissions,
+    )?;
 
     let implicit_grant = !sandbox_permissions.uses_additional_permissions()
         && !matches!(sandbox_permissions, SandboxPermissions::RequireEscalated)
@@ -64,12 +53,10 @@ pub(super) async fn resolve_permissions(
             .clone())
     } else {
         normalize_and_validate_additional_permissions_uri(
-            context.turn.approval_policy.value(),
             effective_additional_permissions.sandbox_permissions,
             effective_additional_permissions
                 .additional_permissions_uri
                 .clone(),
-            effective_additional_permissions.permissions_preapproved,
         )
     } {
         Ok(normalized) => normalized,
