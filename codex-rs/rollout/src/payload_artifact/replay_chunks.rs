@@ -1,6 +1,8 @@
 //! Ordered, one-level manifest of immutable zstd blocks. The enclosing reference
 //! continues to authenticate the complete original JSON byte stream.
 use super::*;
+use super::item_routing::CONTEXT_REPLAY_ITEM_TYPE;
+use super::item_routing::TURN_CONTEXT_ITEM_TYPE;
 use std::io::Cursor;
 
 pub(super) const KEY: &str = "replay_chunks_v1";
@@ -26,7 +28,7 @@ pub(super) fn manifest(payload: &serde_json::Value) -> io::Result<Option<Vec<Blo
 }
 
 fn supports_kind(kind: Option<&str>) -> bool {
-    matches!(kind, Some("context_replay" | "event_msg" | "turn_context"))
+    matches!(kind, Some(CONTEXT_REPLAY_ITEM_TYPE | EVENT_ITEM_TYPE | TURN_CONTEXT_ITEM_TYPE))
 }
 
 pub(super) fn valid_manifest(blocks: &[Block], bytes: u64) -> bool {

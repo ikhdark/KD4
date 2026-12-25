@@ -55,6 +55,7 @@ pub(crate) use reference_record::may_be_reference;
 pub(crate) use retention_lock::lock_publication;
 pub(crate) use retention_lock::request_collection_yield;
 pub(crate) use retention_lock::try_lock_compression;
+use item_routing::EVENT_ITEM_TYPE;
 use item_routing::chunked_item_type;
 use item_routing::is_spooled_event;
 use reference_record::payload_reference;
@@ -213,7 +214,7 @@ pub(crate) fn store_replay(
         RolloutItem::SamplingBoundary(boundary) if boundary.timing_checkpoint.is_some() => {
             "sampling_boundary"
         }
-        RolloutItem::EventMsg(event) if is_spooled_event(event) => "event_msg",
+        RolloutItem::EventMsg(event) if is_spooled_event(event) => EVENT_ITEM_TYPE,
         _ => return Err(io::Error::other("unsupported spooled rollout payload")),
     };
     store_serialized(

@@ -4,6 +4,11 @@ use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
 
+// The item types that replay chunks can hold, as a stored reference names them.
+pub(super) const CONTEXT_REPLAY_ITEM_TYPE: &str = "context_replay";
+pub(super) const TURN_CONTEXT_ITEM_TYPE: &str = "turn_context";
+pub(super) const EVENT_ITEM_TYPE: &str = "event_msg";
+
 /// Decide from the canonical item before serializing or scheduling filesystem work.
 pub(crate) fn is_artifact_candidate(item: &RolloutItem) -> bool {
     match item {
@@ -56,10 +61,10 @@ pub(crate) fn is_large_validation_context(item: &RolloutItem) -> bool {
 /// The reference type of a record stored as replay chunks, not as one whole object.
 pub(super) fn chunked_item_type(item: &RolloutItem) -> Option<&'static str> {
     match item {
-        RolloutItem::ContextReplay { .. } => Some("context_replay"),
-        RolloutItem::TurnContext(_) => Some("turn_context"),
-        RolloutItem::EventMsg(EventMsg::TurnDiff(_)) => Some("event_msg"),
-        _ if is_file_change_record(item) => Some("event_msg"),
+        RolloutItem::ContextReplay { .. } => Some(CONTEXT_REPLAY_ITEM_TYPE),
+        RolloutItem::TurnContext(_) => Some(TURN_CONTEXT_ITEM_TYPE),
+        RolloutItem::EventMsg(EventMsg::TurnDiff(_)) => Some(EVENT_ITEM_TYPE),
+        _ if is_file_change_record(item) => Some(EVENT_ITEM_TYPE),
         _ => None,
     }
 }
