@@ -33,10 +33,42 @@ fn effect_free_failure(failure: &JsonValue) -> Option<(ToolFailureCode, ToolExec
     Some((super::super::receipt_status(&failure["code"])?, super::super::receipt_status(&failure["execution_state"])?))
 }
 
+/// Stores the exact result under `id` and records which call it came from.
+/// `None` when the artifact is missing or incomplete.
+async fn store_canonical_result(
+    exec: &ExecContext,
+    call_id: Option<&str>,
+    canonical: &codex_tools::CanonicalToolResult,
+    id: crate::tools::command_output_artifact::ToolOutputArtifactId,
+    reservation: Option<crate::tools::command_output_artifact::PendingCanonicalRetention>,
+) -> Option<(String, String, u64)> {
+    let artifact = crate::tools::command_output_artifact::create_canonical_output_artifact_with_id(
+        &exec.turn.config.codex_home,
+        &exec.session.thread_id.to_string(),
+        canonical,
+        id,
+    )
+    .await;
+    if let Some(reservation) = reservation {
+        reservation.settle(&artifact);
+    }
+    let id = artifact.artifact_id().filter(|_| artifact.complete)?;
+    if let Some(call_id) = call_id {
+        exec.session
+            .register_tool_artifact_origin(
+                id.clone(),
+                call_id.to_owned(),
+                canonical.exact_bytes,
+                canonical.sha256.clone(),
+            )
+            .await;
+    }
+    Some((id, canonical.sha256.clone(), canonical.exact_bytes))
+}
+
 /// Move a bulky settled result out of a retained packet, not out of custody.
 pub(in crate::tools::code_mode) async fn retain_bulk_settled_result(exec: &ExecContext, entry: &mut JsonValue) {
     use crate::tools::command_output_artifact::ToolOutputArtifactId;
-    use crate::tools::command_output_artifact::create_canonical_output_artifact_with_id;
 
     let Some(result) = entry.pointer("/outcome/result") else {
         return;
@@ -150,28 +182,15 @@ pub(in crate::tools::code_mode) async fn retain_bulk_settled_result(exec: &ExecC
     {
         return;
     }
-    let artifact = create_canonical_output_artifact_with_id(
-        &exec.turn.config.codex_home,
-        &exec.session.thread_id.to_string(),
-        &canonical,
-        ToolOutputArtifactId::new(),
+    let Some((id, _, _)) = store_canonical_result(
+        exec, entry["call_id"].as_str(), &canonical, ToolOutputArtifactId::new(), None,
     )
-    .await;
-    let Some(id) = artifact.artifact_id().filter(|_| artifact.complete) else {
+    .await
+    else {
         // The inline copy was already admitted; never trade it for a failed
         // or pending artifact write.
         return;
     };
-    if let Some(call_id) = entry["call_id"].as_str() {
-        exec.session
-            .register_tool_artifact_origin(
-                id.clone(),
-                call_id.to_owned(),
-                canonical.exact_bytes,
-                canonical.sha256.clone(),
-            )
-            .await;
-    }
     entry["outcome"] = serde_json::json!({
         "summary": summary,
         "artifact_id": id,
@@ -373,29 +392,11 @@ pub(in crate::tools::code_mode) async fn retain_settled_result(
         async move {
             if let Some(id) = retention_id {
                 let canonical = codex_tools::CanonicalToolResult::json_bytes(&result_value);
-                let artifact =
-                    crate::tools::command_output_artifact::create_canonical_output_artifact_with_id(
-                        &exec.turn.config.codex_home,
-                        &exec.session.thread_id.to_string(),
-                        &canonical,
-                        id,
-                    )
-                    .await;
-                if let Some(owner) = retention_owner {
-                    owner.settle(&artifact);
-                }
-                if artifact.complete
-                    && let Some(id) = artifact.artifact_id()
+                if let Some(exact) = store_canonical_result(
+                    &exec, Some(&nested_call_id), &canonical, id, retention_owner,
+                )
+                .await
                 {
-                    exec.session
-                        .register_tool_artifact_origin(
-                            id.clone(),
-                            nested_call_id.clone(),
-                            canonical.exact_bytes,
-                            canonical.sha256.clone(),
-                        )
-                        .await;
-                    let exact = (id, canonical.sha256, canonical.exact_bytes);
                     if let Some(slot) = exact_operation_result {
                         let _ = slot.set(exact.clone());
                     }
@@ -511,19 +512,15 @@ pub(in crate::tools::code_mode) fn retain_failed_dispatch_result(
     let retention_exec = exec.clone();
     let retention_cell = CellId::clone(cell_id);
     let retention = async move {
-        let artifact = crate::tools::command_output_artifact::create_canonical_output_artifact_with_id(
-            &retention_exec.turn.config.codex_home, &retention_exec.session.thread_id.to_string(),
-            &canonical, id,
+        let stored = store_canonical_result(
+            &retention_exec, Some(&nested_call_id), &canonical, id, Some(owner),
         ).await;
-        owner.settle(&artifact);
-        let outcome = if artifact.complete && let Some(id) = artifact.artifact_id() {
-            retention_exec.session.register_tool_artifact_origin(
-                id.clone(), nested_call_id.clone(), canonical.exact_bytes, canonical.sha256.clone(),
-            ).await;
+        let outcome = if let Some((id, sha256, bytes)) = stored {
+            let reference = artifact_reference(&id, &sha256, bytes);
             if let Some(slot) = exact_owner {
-                let _ = slot.set((id.clone(), canonical.sha256.clone(), canonical.exact_bytes));
+                let _ = slot.set((id, sha256, bytes));
             }
-            artifact_reference(&id, &canonical.sha256, canonical.exact_bytes)
+            reference
         } else if exact_recovery_for_compact_display
             && retention_exec.session.services.code_mode_service.try_record_inline_packet_recovery(
                 &retention_cell, packet_ordinal, InlineResult::Canonical { bytes: result_bytes },
