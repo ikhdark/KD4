@@ -12,6 +12,7 @@ use super::{
     ArchiveEvent, ArchiveProducer, PROCESS_WAIT_ATTRIBUTION_SEALED, TurnTimingState,
     TurnTimingStateInner, u128_to_u64_ms,
 };
+use super::tools::model_resumption::rows_since_last_resumed;
 pub(super) use live_phase::LiveTurnPhase;
 
 impl TurnTimingState {
@@ -75,10 +76,7 @@ impl TurnTimingState {
         } else {
             None
         };
-        for tool_call in state.tool_calls.iter_mut().rev() {
-            if tool_call.model_resumed_at_ms.is_some() {
-                break;
-            }
+        for tool_call in rows_since_last_resumed(&mut state.tool_calls) {
             tool_call.next_sample_block_reason = reason;
         }
     }
@@ -108,10 +106,7 @@ impl TurnTimingState {
         let mut archive = ArchiveProducer::default();
         let mut state = self.state();
         state.archive_record(&mut archive, false, || ArchiveEvent::TimerWait { wait: wait.clone() });
-        for tool_call in state.tool_calls.iter_mut().rev() {
-            if tool_call.model_resumed_at_ms.is_some() {
-                break;
-            }
+        for tool_call in rows_since_last_resumed(&mut state.tool_calls) {
             crate::tool_dispatch_trace::push_bounded_timer_wait(
                 &mut tool_call.timer_waits,
                 &mut tool_call.timer_waits_omitted_count,

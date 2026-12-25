@@ -1,7 +1,8 @@
-//! Links a dispatched model request to the tool results it consumes.
+//! Links a dispatched model request to the tool results it consumes, and says which rows still wait for one.
 
 use codex_protocol::protocol::NextSampleBlockReason;
 use codex_protocol::protocol::ToolLifecycleBoundary;
+use codex_protocol::protocol::TurnTimingToolCall;
 
 use crate::turn_timing::ArchiveEvent;
 use crate::turn_timing::ArchiveProducer;
@@ -9,6 +10,16 @@ use crate::turn_timing::TurnTimingStateInner;
 use crate::turn_timing::blocking;
 use crate::turn_timing::labels::DependencyRelation;
 use crate::turn_timing::u128_to_u64_ms;
+
+/// The rows added since the last one a model request resumed, newest first.
+/// An undelivered row older than a resumed one is not included, although
+/// [`consume_tool_results`] can still resume it.
+pub(in crate::turn_timing) fn rows_since_last_resumed(
+    tool_calls: &mut [TurnTimingToolCall],
+) -> impl Iterator<Item = &mut TurnTimingToolCall> {
+    tool_calls.iter_mut().rev()
+        .take_while(|tool_call| tool_call.model_resumed_at_ms.is_none())
+}
 
 pub(in crate::turn_timing) fn consume_tool_results(
     archive: &mut ArchiveProducer,
@@ -26,6 +37,7 @@ pub(in crate::turn_timing) fn consume_tool_results(
     {
         state.archive_record(archive, false, || ArchiveEvent::ModelResumed { at_ms: model_resumed_at_ms, context: lifecycle_context, generation_id: resumed_generation_id.to_owned(), dispatch_scoped: true });
         for tool_call in state.tool_calls.iter_mut().rev() {
+            // Rows without delivery stay pending behind newer resumed ones.
             if tool_call.model_resumed_at_ms.is_some() {
                 continue;
             }
