@@ -1,4 +1,4 @@
-//! Folds history changes into an ordered index of turns and items.
+//! Owns the index of a thread's durable history and the versions of the source it was built from.
 
 mod deferred_history;
 mod pagination;
@@ -6,16 +6,12 @@ mod read_cache;
 mod registry;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::Instant;
 
 use codex_app_server_protocol_projection::ThreadHistoryBuilder;
-use codex_app_server_protocol_projection::ThreadHistoryChangeSet;
-use codex_app_server_protocol_projection::ThreadHistoryTurnChange;
-use codex_app_server_protocol_types::ThreadItem;
+use codex_app_server_protocol_projection::TurnItemIndex;
 use codex_protocol::protocol::RolloutItem;
 use codex_rollout::is_persisted_rollout_item;
 use codex_rollout::persisted_rollout_items;
@@ -52,29 +48,12 @@ pub(super) struct LocalThreadProjectionEntry {
     last_unloaded_read: StdMutex<Option<Instant>>,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct ProjectedItemKey {
-    turn_id: String,
-    item_id: String,
-}
-
-#[derive(Default)]
-struct ProjectedTurn {
-    metadata: Option<ThreadHistoryTurnChange>,
-    items: Vec<ThreadItem>,
-    item_indexes: HashMap<String, usize>,
-}
-
 pub(super) struct LocalThreadProjection {
     builder: ThreadHistoryBuilder,
     initialized: bool,
     deferred: Option<DeferredHistory>,
     source_partial: bool,
-    turn_order: Vec<String>,
-    turn_positions: HashMap<String, usize>,
-    turns: HashMap<String, ProjectedTurn>,
-    item_order: Vec<ProjectedItemKey>,
-    item_positions: HashMap<ProjectedItemKey, usize>,
+    index: TurnItemIndex,
     pending_items: Vec<RolloutItem>,
 }
 
@@ -85,11 +64,7 @@ impl Default for LocalThreadProjection {
             initialized: false,
             deferred: None,
             source_partial: false,
-            turn_order: Vec::new(),
-            turn_positions: HashMap::new(),
-            turns: HashMap::new(),
-            item_order: Vec::new(),
-            item_positions: HashMap::new(),
+            index: TurnItemIndex::default(),
             pending_items: Vec::new(),
         }
     }
@@ -128,131 +103,8 @@ impl LocalThreadProjection {
         if self.builder.ensure_unambiguous_turn_ids().is_err() {
             return Ok(());
         }
-        self.apply_changes(changes)
-    }
-
-    fn apply_changes(&mut self, changes: ThreadHistoryChangeSet) -> ThreadStoreResult<()> {
-        let mut rebuild_from_turn: Option<usize> = None;
-        if !changes.removed_turn_ids.is_empty() {
-            let removed = changes.removed_turn_ids.into_iter().collect::<HashSet<_>>();
-            for turn_id in &removed {
-                self.turns.remove(turn_id);
-            }
-            self.turn_order.retain(|turn_id| !removed.contains(turn_id));
-            self.turn_positions.clear();
-            self.turn_positions.extend(
-                self.turn_order
-                    .iter()
-                    .cloned()
-                    .enumerate()
-                    .map(|(position, turn_id)| (turn_id, position)),
-            );
-            self.item_order.clear();
-            self.item_positions.clear();
-            rebuild_from_turn = Some(0);
-        }
-
-        // New turn positions follow the reducer's turn creation order, even
-        // when a turn has no items.
-        for change in changes.changed_turns {
-            let turn_id = change.turn_id.clone();
-            self.ensure_turn(turn_id.as_str());
-            self.turns
-                .get_mut(&turn_id)
-                .ok_or_else(|| projection_invariant_error("projected turn was not inserted"))?
-                .metadata = Some(change);
-        }
-
-        for change in changes.changed_items {
-            let turn_id = change.turn_id;
-            self.ensure_turn(turn_id.as_str());
-            let item_key = change.item.id().to_string();
-            let existing_index = self
-                .turns
-                .get(&turn_id)
-                .and_then(|turn| turn.item_indexes.get(&item_key).copied());
-            if let Some(index) = existing_index {
-                let turn = self
-                    .turns
-                    .get_mut(&turn_id)
-                    .ok_or_else(|| projection_invariant_error("projected turn was not inserted"))?;
-                let item = turn.items.get_mut(index).ok_or_else(|| {
-                    projection_invariant_error("projected item index is out of bounds")
-                })?;
-                *item = change.item;
-            } else {
-                {
-                    let turn = self.turns.get_mut(&turn_id).ok_or_else(|| {
-                        projection_invariant_error("projected turn was not inserted")
-                    })?;
-                    let index = turn.items.len();
-                    turn.item_indexes.insert(item_key.clone(), index);
-                    turn.items.push(change.item);
-                }
-                let turn_position = self.turn_positions[&turn_id];
-                if let Some(first) = &mut rebuild_from_turn {
-                    *first = (*first).min(turn_position);
-                } else if self
-                    .item_order
-                    .last()
-                    .is_some_and(|last| self.turn_positions[&last.turn_id] > turn_position)
-                {
-                    // Keep the append fast path, but rebuild a late batch's
-                    // affected suffix only once.
-                    rebuild_from_turn = Some(turn_position);
-                } else {
-                    let key = ProjectedItemKey {
-                        turn_id,
-                        item_id: item_key,
-                    };
-                    self.item_positions
-                        .insert(key.clone(), self.item_order.len());
-                    self.item_order.push(key);
-                }
-            }
-        }
-        if let Some(first_turn) = rebuild_from_turn {
-            self.rebuild_item_suffix(first_turn);
-        }
+        self.index.apply_changes(changes);
         Ok(())
-    }
-
-    fn ensure_turn(&mut self, turn_id: &str) {
-        if self.turns.contains_key(turn_id) {
-            return;
-        }
-        self.turn_positions
-            .insert(turn_id.to_string(), self.turn_order.len());
-        self.turn_order.push(turn_id.to_string());
-        self.turns
-            .insert(turn_id.to_string(), ProjectedTurn::default());
-    }
-
-    fn rebuild_item_suffix(&mut self, first_turn: usize) {
-        // Preserve already indexed items of the first affected turn; its new
-        // items follow them. All later positions are refreshed from turn order.
-        let first_item = self
-            .item_order
-            .partition_point(|key| self.turn_positions[&key.turn_id] < first_turn);
-        let prefix_len = self
-            .item_order
-            .partition_point(|key| self.turn_positions[&key.turn_id] <= first_turn);
-        self.item_order.truncate(prefix_len);
-        for (offset, turn_id) in self.turn_order[first_turn..].iter().enumerate() {
-            let Some(turn) = self.turns.get(turn_id) else {
-                continue;
-            };
-            let already_indexed = if offset == 0 { prefix_len - first_item } else { 0 };
-            for item in turn.items.iter().skip(already_indexed) {
-                let key = ProjectedItemKey {
-                    turn_id: turn_id.clone(),
-                    item_id: item.id().to_string(),
-                };
-                self.item_positions
-                    .insert(key.clone(), self.item_order.len());
-                self.item_order.push(key);
-            }
-        }
     }
 
     pub(super) fn append_pending(&mut self, items: Vec<RolloutItem>) {

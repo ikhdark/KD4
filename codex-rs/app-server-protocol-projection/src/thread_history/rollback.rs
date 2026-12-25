@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 use codex_app_server_protocol_types::ThreadItem;
-use codex_app_server_protocol_types::Turn;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ThreadRolledBackEvent;
 
 use super::ThreadHistoryBuilder;
+use crate::TurnItemIndex;
 
 #[derive(Clone)]
 pub(super) enum ImplicitInput {
@@ -108,15 +108,14 @@ impl ImplicitRollbackBoundaries {
         &mut self,
         live: Self,
         live_order: &[String],
-        positions: &HashMap<String, usize>,
+        index: &TurnItemIndex,
         persisted_len: usize,
-        turns: &HashMap<String, Turn>,
         eligible: &mut std::collections::HashSet<String>,
     ) {
         self.removed_owners.extend(live.removed_owners);
         self.removed_inputs.extend(live.removed_inputs);
         for (owner, input) in live.opening_inputs {
-            if positions.get(&owner).is_some_and(|&position| position >= persisted_len) {
+            if index.turn_position(&owner).is_some_and(|position| position >= persisted_len) {
                 self.opening_inputs.insert(owner, input);
             }
         }
@@ -126,12 +125,14 @@ impl ImplicitRollbackBoundaries {
         let mut promoted = Vec::new();
         let mut unpaired = Vec::new();
         for id in live_order {
-            if !self.raw.is_empty() && let Some(turn) = turns.get(id) {
+            if !self.raw.is_empty()
+                && let Some(turn) = index.turn(id)
+                && let Some(position) = index.turn_position(id)
+            {
                 for item in &turn.items {
                     if matches!(item, ThreadItem::UserMessage { .. })
                         && matches!(self.inputs.get(item.id()), Some(ImplicitInput::Raw(_)))
                     {
-                        let position = positions[id];
                         let new_owner = position >= persisted_len && promoted.last() != Some(&position);
                         if new_owner {
                             promoted.push(position);
@@ -162,7 +163,7 @@ impl ImplicitRollbackBoundaries {
         let mut combined: Vec<_> = std::mem::take(&mut self.raw).into_values().collect();
         for mut raw in live.raw.into_values() {
             raw.visible = live_order.get(raw.visible..).unwrap_or_default().iter()
-                .find_map(|id| positions.get(id)).copied().unwrap_or(positions.len());
+                .find_map(|id| index.turn_position(id)).unwrap_or(index.turn_order().len());
             if raw.owner.as_ref().is_some_and(|id| self.removed_owners.contains(id))
                 || raw.input_id.as_ref().is_some_and(|id| self.removed_inputs.contains(id)
                     || matches!(self.inputs.get(id), Some(ImplicitInput::Completed)))
@@ -190,7 +191,7 @@ impl ImplicitRollbackBoundaries {
                 continue;
             }
             if let Some(owner) = raw.owner.as_ref()
-                && positions.get(owner).is_some_and(|position| *position < persisted_len)
+                && index.turn_position(owner).is_some_and(|position| position < persisted_len)
             {
                 // The raw event arrived before the listener had a visible
                 // owner. The installed index now supplies that owner.

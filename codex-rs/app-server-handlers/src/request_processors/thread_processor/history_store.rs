@@ -1,6 +1,7 @@
 use super::ThreadRequestProcessor;
 use super::read::ThreadReadViewError;
 use super::read::thread_read_view_error;
+use codex_app_server_protocol_projection::HistoryPageError;
 use codex_app_server_protocol_types::ThreadErrorReason;
 use crate::request_processors::Arc;
 use crate::request_processors::JSONRPCErrorError;
@@ -53,17 +54,14 @@ impl ThreadRequestProcessor {
         thread_id: ThreadId,
         kind: HistoryPageKind,
         existing: Option<(HistoryProjection, u64)>,
-        read: impl Fn(&ThreadState) -> Result<Option<P>, ()>,
+        read: impl Fn(&ThreadState) -> Result<Option<P>, HistoryPageError>,
     ) -> Result<P, JSONRPCErrorError> {
         let (thread_state, listener_generation) = match existing {
             Some((state, generation)) => (state, Some(generation)),
             None => (HistoryProjection::default(), None),
         };
         let page = |state: &ThreadState| {
-            read(state).map_err(|()| invalid_request(match kind {
-                HistoryPageKind::Turns => "invalid cursor: anchor turn is no longer present",
-                HistoryPageKind::Items => "invalid cursor: anchor item is no longer present",
-            }))
+            read(state).map_err(|error| invalid_request(error.to_string()))
         };
         let history_generation = {
             let state = thread_state.lock().await;

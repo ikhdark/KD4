@@ -1,34 +1,29 @@
+//! Owns reading pages and items of a thread's durable history.
+
 use std::sync::Arc;
 
-use codex_app_server_protocol_types::ThreadItem;
-use codex_app_server_protocol_types::Turn;
-use codex_app_server_protocol_types::TurnItemsView;
-use codex_app_server_protocol_types::TurnStatus;
+use codex_app_server_protocol_projection::HistoryItemCursor;
+use codex_app_server_protocol_projection::HistoryPageCursors;
+use codex_app_server_protocol_projection::HistoryPageError;
+use codex_app_server_protocol_projection::HistoryTurnCursor;
+use codex_app_server_protocol_projection::UnknownTurn;
+use codex_app_server_protocol_projection::parse_history_cursor;
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::SortDirection;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::LocalThreadProjection;
 use super::LocalThreadProjectionEntry;
 use super::LocalThreadStore;
-use super::ProjectedItemKey;
-use super::ProjectedTurn;
-use super::projection_invariant_error;
 use super::read_cache::TrimUnloadedOnDrop;
 use super::read_cache::initialize_from_store;
 use super::read_cache::release_read_projection;
 use super::read_cache::validate_thread_visibility;
-use crate::HistoryItemCursor;
-use crate::HistoryPageCursors;
-use crate::HistoryTurnCursor;
 use crate::ItemPage;
 use crate::ListItemsParams;
 use crate::ListTurnsParams;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::TurnPage;
-use crate::history_page_indexes;
-use crate::parse_history_cursor;
 
 pub(in crate::local) async fn list_turns(
     store: &LocalThreadStore,
@@ -140,29 +135,19 @@ impl LocalThreadProjection {
         anchor: Option<&HistoryTurnCursor>,
     ) -> ThreadStoreResult<TurnPage> {
         self.require_complete_view()?;
-        let anchor_index =
-            anchor.and_then(|anchor| self.turn_positions.get(&anchor.turn_id).copied());
-        let indexes = history_page_indexes(
-            self.turn_order.len(),
-            anchor_index,
-            anchor.map(|anchor| anchor.include_anchor),
-            params.sort_direction == SortDirection::Desc,
-        )
-        .ok_or_else(|| ThreadStoreError::InvalidRequest {
-            message: "invalid cursor: anchor turn is no longer present".to_string(),
-        })?;
-        let has_more = indexes.len() > params.page_size;
-        let turns = indexes
-            .take(params.page_size)
-            .map(|index| self.materialize_turn(&self.turn_order[index], params.items_view))
-            .collect::<ThreadStoreResult<Vec<_>>>()?;
-        let cursors = HistoryPageCursors::turns(&turns, has_more, |turn| &turn.id)
+        let page = self
+            .index
+            .turns_page(anchor, params.page_size, params.sort_direction, params.items_view)
+            .map_err(|error| ThreadStoreError::InvalidRequest {
+                message: error.to_string(),
+            })?;
+        let cursors = HistoryPageCursors::turns(&page.turns, page.more_turns_available, |turn| &turn.id)
             .map_err(|err| ThreadStoreError::Internal {
                 message: format!("failed to serialize turn cursor: {err}"),
             })?;
 
         Ok(TurnPage {
-            turns,
+            turns: page.turns,
             next_cursor: cursors.next_cursor,
             backwards_cursor: cursors.backwards_cursor,
         })
@@ -174,74 +159,33 @@ impl LocalThreadProjection {
         anchor: Option<&HistoryItemCursor>,
     ) -> ThreadStoreResult<ItemPage> {
         self.require_complete_view()?;
-        let mut page_items = Vec::new();
-        let has_more;
-        if let Some(turn_id) = params.turn_id.as_deref() {
-            let turn = self.item_turn(params.thread_id, turn_id)?;
-            let anchor_index = anchor.and_then(|anchor| {
-                (anchor.turn_id == turn_id)
-                    .then(|| turn.item_indexes.get(&anchor.item_id).copied())
-                    .flatten()
-            });
-            let indexes = history_page_indexes(
-                turn.items.len(),
-                anchor_index,
-                anchor.map(|anchor| anchor.include_anchor),
-                params.sort_direction == SortDirection::Desc,
+        let turn_id = params.turn_id.as_deref();
+        let page = self
+            .index
+            .items_page(
+                turn_id,
+                UnknownTurn::Reject,
+                anchor,
+                params.page_size,
+                params.sort_direction,
             )
-            .ok_or_else(|| ThreadStoreError::InvalidRequest {
-                message: "invalid cursor: anchor item is no longer present".to_string(),
+            .map_err(|error| match (error, turn_id) {
+                (HistoryPageError::UnknownTurn, Some(turn_id)) => {
+                    unknown_turn_error(params.thread_id, turn_id)
+                }
+                (error, _) => ThreadStoreError::InvalidRequest {
+                    message: error.to_string(),
+                },
             })?;
-            has_more = indexes.len() > params.page_size;
-            page_items.reserve(params.page_size.min(indexes.len()));
-            for index in indexes.take(params.page_size) {
-                page_items.push((turn_id, turn.items[index].clone()));
-            }
-        } else {
-            let anchor_index = anchor.and_then(|anchor| {
-                self.item_positions
-                    .get(&ProjectedItemKey {
-                        turn_id: anchor.turn_id.clone(),
-                        item_id: anchor.item_id.clone(),
-                    })
-                    .copied()
-            });
-            let indexes = history_page_indexes(
-                self.item_order.len(),
-                anchor_index,
-                anchor.map(|anchor| anchor.include_anchor),
-                params.sort_direction == SortDirection::Desc,
-            )
-            .ok_or_else(|| ThreadStoreError::InvalidRequest {
-                message: "invalid cursor: anchor item is no longer present".to_string(),
-            })?;
-            has_more = indexes.len() > params.page_size;
-            page_items.reserve(params.page_size.min(indexes.len()));
-            for index in indexes.take(params.page_size) {
-                let key = &self.item_order[index];
-                let item = self
-                    .turns
-                    .get(&key.turn_id)
-                    .and_then(|turn| {
-                        turn.item_indexes
-                            .get(&key.item_id)
-                            .and_then(|index| turn.items.get(*index))
-                    })
-                    .ok_or_else(|| {
-                        projection_invariant_error("item order contains an unknown projected item")
-                    })?;
-                page_items.push((key.turn_id.as_str(), item.clone()));
-            }
-        }
-        let cursors = HistoryPageCursors::items(&page_items, has_more, |(turn_id, item)| {
-            (turn_id, item.id())
+        let cursors = HistoryPageCursors::items(&page.items, page.more_items_available, |entry| {
+            (&entry.turn_id, entry.item.id())
         })
         .map_err(|err| ThreadStoreError::Internal {
             message: format!("failed to serialize item cursor: {err}"),
         })?;
 
         Ok(ItemPage {
-            items: page_items.into_iter().map(|(_, item)| item).collect(),
+            items: page.items.into_iter().map(|entry| entry.item).collect(),
             next_cursor: cursors.next_cursor,
             backwards_cursor: cursors.backwards_cursor,
         })
@@ -259,14 +203,6 @@ impl LocalThreadProjection {
         })
     }
 
-    fn item_turn(&self, thread_id: ThreadId, turn_id: &str) -> ThreadStoreResult<&ProjectedTurn> {
-        self.turns
-            .get(turn_id)
-            .ok_or_else(|| ThreadStoreError::InvalidRequest {
-                message: format!("turn {turn_id} is not present in thread {thread_id}"),
-            })
-    }
-
     fn command_output_artifact_id(
         &self,
         thread_id: ThreadId,
@@ -274,48 +210,20 @@ impl LocalThreadProjection {
         item_id: &str,
     ) -> ThreadStoreResult<Option<String>> {
         self.require_complete_view()?;
-        let turn = self.item_turn(thread_id, turn_id)?;
-        let Some(index) = turn.item_indexes.get(item_id) else {
-            return Ok(None);
-        };
-        let item = turn.items.get(*index).ok_or_else(|| {
-            projection_invariant_error("projected item index is out of bounds")
-        })?;
-        Ok(item.command_output_artifact_id().map(str::to_owned))
+        if !self.index.contains_turn(turn_id) {
+            return Err(unknown_turn_error(thread_id, turn_id));
+        }
+        Ok(self
+            .index
+            .item(turn_id, item_id)
+            .and_then(|item| item.command_output_artifact_id())
+            .map(str::to_owned))
     }
+}
 
-    fn materialize_turn(
-        &self,
-        turn_id: &str,
-        items_view: TurnItemsView,
-    ) -> ThreadStoreResult<Turn> {
-        let projected = self.turns.get(turn_id).ok_or_else(|| {
-            projection_invariant_error("turn order contains an unknown projected turn")
-        })?;
-        let metadata = projected.metadata.as_ref();
-        let items = match items_view {
-            TurnItemsView::NotLoaded => Vec::new(),
-            TurnItemsView::Summary => summary_items(&projected.items),
-            TurnItemsView::Full => projected.items.clone(),
-        };
-        Ok(Turn {
-            id: turn_id.to_string(),
-            items,
-            items_view,
-            status: metadata
-                .map(|metadata| metadata.status.clone())
-                .unwrap_or(TurnStatus::InProgress),
-            error: metadata.and_then(|metadata| metadata.error.clone()),
-            started_at: metadata.and_then(|metadata| metadata.started_at),
-            completed_at: metadata.and_then(|metadata| metadata.completed_at),
-            duration_ms: metadata.and_then(|metadata| metadata.duration_ms),
-            timing: if matches!(items_view, TurnItemsView::Full) {
-                metadata.and_then(|metadata| metadata.timing.clone())
-            } else {
-                None
-            },
-            surfaced_result: metadata.and_then(|metadata| metadata.surfaced_result.clone()),
-        })
+fn unknown_turn_error(thread_id: ThreadId, turn_id: &str) -> ThreadStoreError {
+    ThreadStoreError::InvalidRequest {
+        message: format!("turn {turn_id} is not present in thread {thread_id}"),
     }
 }
 
@@ -326,9 +234,4 @@ fn require_positive_page_size(page_size: usize) -> ThreadStoreResult<()> {
         });
     }
     Ok(())
-}
-
-fn summary_items(items: &[ThreadItem]) -> Vec<ThreadItem> {
-    let (user, agent) = codex_app_server_protocol_projection::turn_summary_item_indices(items, |item| item);
-    user.into_iter().chain(agent).map(|index| items[index].clone()).collect()
 }

@@ -28,7 +28,7 @@ pub use rollback::ImplicitRollbackBoundaries;
 pub use turn_lifecycle::turn_abort_status;
 pub use turn_lifecycle::turn_error_from_event;
 pub use turn_lifecycle::turn_start_acknowledgment;
-pub use turn_summary::turn_summary_item_indices;
+pub use turn_summary::clone_turn_with_items_view;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();

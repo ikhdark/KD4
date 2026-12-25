@@ -9,9 +9,9 @@ use crate::request_processors::Turn;
 use crate::request_processors::TurnItemsView;
 use crate::request_processors::TurnStatus;
 use crate::request_processors::internal_error;
-use crate::thread_state::IndexedTurnPage;
-use crate::thread_state::clone_turn_with_items_view;
-use codex_thread_store::HistoryPageCursors;
+use codex_app_server_protocol_projection::HistoryPageCursors;
+use codex_app_server_protocol_projection::IndexedTurnPage;
+use codex_app_server_protocol_projection::clone_turn_with_items_view;
 
 pub(in crate::request_processors) fn omit_initial_turn_timing(
     mut page: codex_app_server_protocol_types::TurnsPage,

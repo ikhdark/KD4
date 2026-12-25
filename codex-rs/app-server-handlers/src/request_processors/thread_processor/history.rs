@@ -22,8 +22,8 @@ use crate::request_processors::TurnItemsView;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::thread_access::parse_thread_id_for_request;
-use codex_thread_store::HistoryPageCursors;
-use codex_thread_store::parse_history_cursor;
+use codex_app_server_protocol_projection::HistoryPageCursors;
+use codex_app_server_protocol_projection::parse_history_cursor;
 
 impl ThreadRequestProcessor {
     async fn live_history_state(&self, thread_id: ThreadId) -> Option<(HistoryProjection, u64)> {

@@ -955,6 +955,7 @@ dependencies = [
  "codex-extension-items",
  "codex-protocol",
  "indexmap 2.15.0",
+ "serde",
  "serde_json",
  "tracing",
 ]

@@ -146,7 +146,7 @@ fn build_rollout_turn_window<'a>(
             TurnItemsView::Full => {}
             TurnItemsView::NotLoaded => turn.items = Vec::new(),
             TurnItemsView::Summary => {
-                let (user, agent) = super::turn_summary_item_indices(&turn.items, |item| item);
+                let (user, agent) = super::turn_summary::turn_summary_item_indices(&turn.items);
                 turn.items = user.into_iter().chain(agent).map(|item| {
                     let source = message_sources[&ItemLocation { turn: position, item }];
                     let mut hydrated = ThreadItem::from((*source).clone());

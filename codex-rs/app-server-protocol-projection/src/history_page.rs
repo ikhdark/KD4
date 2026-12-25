@@ -1,9 +1,10 @@
+//! Owns the cursors of a history page and the order of its candidates.
+
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// JSON anchors shared by the local projection and reconstructed history.
-/// Other stores may issue opaque cursors of their own.
+/// JSON anchors of stored and live history pages.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryTurnCursor {

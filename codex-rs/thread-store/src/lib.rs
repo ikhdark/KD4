@@ -17,7 +17,6 @@ pub use projects::UpdateProjectParams;
 pub use projects::UpdatedProject;
 
 mod error;
-mod history_page;
 mod live_thread;
 mod local;
 mod projects;
@@ -27,11 +26,6 @@ mod types;
 
 pub use error::ThreadStoreError;
 pub use error::ThreadStoreResult;
-pub use history_page::HistoryItemCursor;
-pub use history_page::HistoryPageCursors;
-pub use history_page::HistoryTurnCursor;
-pub use history_page::history_page_indexes;
-pub use history_page::parse_history_cursor;
 pub use live_thread::LiveThread;
 pub use live_thread::LiveThreadInitGuard;
 pub use local::LocalThreadStore;
