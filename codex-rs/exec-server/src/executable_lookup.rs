@@ -4,7 +4,6 @@ use std::io;
 use std::path::Component;
 use std::path::Path;
 
-use codex_file_system::FileSystemSandboxContext;
 use codex_utils_path_uri::PathUri;
 
 use crate::ExecutorFileSystem;
@@ -19,7 +18,6 @@ pub const MAX_LOOKUP_PROBES: usize = 16_384;
 pub struct LookupExecutablesParams {
     pub names: Vec<String>,
     pub cwd: PathUri,
-    pub sandbox: Option<FileSystemSandboxContext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +25,6 @@ pub struct LookupExecutableParams {
     pub name: String,
     pub all_matches: bool,
     pub cwd: PathUri,
-    pub sandbox: Option<FileSystemSandboxContext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,7 +300,7 @@ pub(crate) async fn lookup_executables(
     let mut probes_left = MAX_LOOKUP_PROBES;
     let mut bytes_left = MAX_CANDIDATE_BYTES;
     for name in &params.names {
-        let lookup = LookupExecutableParams { name: name.clone(), all_matches: false, cwd: params.cwd.clone(), sandbox: None };
+        let lookup = LookupExecutableParams { name: name.clone(), all_matches: false, cwd: params.cwd.clone() };
         match prepare_lookup(
             &lookup,
             MAX_CANDIDATES.min(probes_left),

@@ -228,7 +228,6 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
             if let Some(names) = args.names {
                 let params = codex_exec_server::LookupExecutablesParams {
                     names: names.clone(), cwd: environment.cwd().clone(),
-                    sandbox: None,
                 };
                 let results = execute_lookup(
                     &invocation,
@@ -264,7 +263,6 @@ impl ToolExecutor<ToolInvocation> for LookupExecutableHandler {
                 name: name.clone(),
                 all_matches: args.all_matches,
                 cwd: environment.cwd().clone(),
-                sandbox: None,
             };
             let response = execute_lookup(
                 &invocation,
