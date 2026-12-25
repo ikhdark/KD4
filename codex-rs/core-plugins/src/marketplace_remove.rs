@@ -1,4 +1,6 @@
 use crate::installed_marketplaces::lock_marketplace_publication;
+use crate::installed_marketplaces::marketplace_operation_unavailable;
+use crate::installed_marketplaces::marketplace_publication_not_locked;
 use crate::installed_marketplaces::marketplace_install_root;
 use crate::installed_marketplaces::resolve_configured_marketplace_root;
 use crate::marketplace_upgrade::ConfigLayerReload;
@@ -58,7 +60,7 @@ fn remove_marketplace_sync(
     validate_plugin_segment(&marketplace_name, "marketplace name")
         .map_err(MarketplaceRemoveError::InvalidRequest)?;
     let operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
-        .map_err(|err| MarketplaceRemoveError::Internal(format!("marketplace operation is busy or unavailable: {err}")))?;
+        .map_err(|err| MarketplaceRemoveError::Internal(marketplace_operation_unavailable(err)))?;
 
     let reload_layers = || reload_config().map_err(|err| MarketplaceRemoveError::Internal(
         format!("failed to reload config while removing marketplace: {err}"),
@@ -69,7 +71,7 @@ fn remove_marketplace_sync(
     let destination = install_root.join(&marketplace_name);
     // Declare the fence before the staged root so rollback runs while it is held.
     let publication = lock_marketplace_publication(&install_root, &marketplace_name).map_err(|err| {
-        MarketplaceRemoveError::Internal(format!("failed to lock marketplace publication: {err}"))
+        MarketplaceRemoveError::Internal(marketplace_publication_not_locked(err))
     })?;
     let staged_root = stage_marketplace_root(&destination)?;
     let removed_installed_root = staged_root.removed_root().cloned();

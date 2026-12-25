@@ -7,6 +7,7 @@ use tempfile::TempDir;
 use tracing::warn;
 
 use super::Deadline;
+use super::checkout::curated_repo_without_parent;
 
 const CURATED_PLUGINS_STALE_SCAN_LIMIT: usize = 256;
 
@@ -17,10 +18,7 @@ const CURATED_PLUGINS_STALE_TEMP_DIR_MAX_AGE: Duration = Duration::from_secs(10 
 
 pub(super) fn prepare_curated_repo_parent_and_temp_dir(repo_path: &Path) -> Result<TempDir, String> {
     let Some(parent) = repo_path.parent() else {
-        return Err(format!(
-            "failed to determine curated plugins parent directory for {}",
-            repo_path.display()
-        ));
+        return Err(curated_repo_without_parent(repo_path));
     };
     std::fs::create_dir_all(parent).map_err(|err| {
         format!(

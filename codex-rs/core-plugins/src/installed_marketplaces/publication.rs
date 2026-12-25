@@ -38,6 +38,19 @@ pub(crate) fn try_lock_marketplace_operation(codex_home: &Path, name: &str) -> s
     crate::store::try_lock_plugin_cache_entry(&marketplace_install_root(codex_home).join(name))
 }
 
+/// Another process holds the operation lease, or its file cannot be opened.
+pub(crate) fn marketplace_operation_unavailable(err: io::Error) -> String {
+    format!("marketplace operation is busy or unavailable: {err}")
+}
+
+pub(crate) fn marketplace_publication_not_locked(err: io::Error) -> String {
+    format!("failed to lock marketplace publication: {err}")
+}
+
+fn publication_fence_not_opened(err: io::Error) -> String {
+    format!("failed to open marketplace publication fence: {err}")
+}
+
 fn publication_lock_path(install_root: &Path, name: &str) -> PathBuf {
     install_root.join(format!(".marketplace-publication-{name}"))
 }
@@ -79,7 +92,7 @@ pub(crate) fn lock_marketplace_publication_for_detail(
             std::fs::create_dir_all(&install_root)?;
             open_or_create_marketplace_publication(&path)
         })
-        .map_err(|err| format!("failed to open marketplace publication fence: {err}"))?;
+        .map_err(publication_fence_not_opened)?;
     lock_marketplace_publication_shared(file, &mut MarketplacePublicationReadBudget::default())
 }
 
@@ -91,7 +104,7 @@ fn read_marketplace_publication(
     let file = match File::open(publication_lock_path(install_root, name)) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("failed to open marketplace publication fence: {err}")),
+        Err(err) => return Err(publication_fence_not_opened(err)),
     };
     lock_marketplace_publication_shared(file, budget).map(Some)
 }

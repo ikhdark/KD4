@@ -28,7 +28,7 @@ pub fn refresh_curated_plugin_cache(
     // Re-read the version under the same authority as manifests and source copy.
     let _snapshot = crate::startup_sync::lock_curated_plugins_startup_sync(codex_home)?;
     let plugin_version = crate::startup_sync::read_curated_plugins_sha(codex_home)
-        .ok_or_else(|| "local curated marketplace sha is not available".to_string())?;
+        .ok_or_else(|| crate::startup_sync::CURATED_SHA_UNAVAILABLE.to_string())?;
     let cache_plugin_version = curated_plugin_cache_version(&plugin_version);
     let store = PluginStore::try_new(codex_home.to_path_buf()).map_err(|err| err.to_string())?;
     let curated_marketplace_paths = curated_marketplace_paths_for_cache_refresh(codex_home)?;

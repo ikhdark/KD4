@@ -118,20 +118,20 @@ pub(crate) fn read_installed_marketplace_metadata(
     let file = match std::fs::File::open(installed_marketplace_metadata_path(root)) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("failed to read marketplace source identity: {err}")),
+        Err(err) => return Err(source_identity_unreadable(err)),
     };
     let mut contents = Vec::new();
     file.take(MAX_MARKETPLACE_INSTALL_METADATA_BYTES as u64 + 1)
         .read_to_end(&mut contents)
-        .map_err(|err| format!("failed to read marketplace source identity: {err}"))?;
+        .map_err(source_identity_unreadable)?;
     check_metadata_size(&contents)?;
     let mut metadata: InstalledMarketplaceMetadata = serde_json::from_slice(&contents)
-        .map_err(|err| format!("invalid marketplace source identity: {err}"))?;
+        .map_err(source_identity_invalid)?;
 
     if metadata.source_type == MarketplaceSourceType::Git {
         let MarketplaceSource::Git { url, ref_name } =
             canonicalize_configured_git_source(&metadata.source, metadata.ref_name.take())
-                .map_err(|err| format!("invalid marketplace source identity: {err}"))?
+                .map_err(source_identity_invalid)?
         else {
             unreachable!("canonicalize_configured_git_source only returns Git sources");
         };
@@ -270,4 +270,12 @@ fn local_marketplace_source_identity(root: &Path) -> Result<String, String> {
 pub(crate) fn marketplace_source_identity(root: &Path) -> Result<String, String> {
     metadata::installed_marketplace_source_identity(root)?
         .map_or_else(|| local_marketplace_source_identity(root), Ok)
+}
+
+fn source_identity_unreadable(err: std::io::Error) -> String {
+    format!("failed to read marketplace source identity: {err}")
+}
+
+fn source_identity_invalid(err: impl std::fmt::Display) -> String {
+    format!("invalid marketplace source identity: {err}")
 }

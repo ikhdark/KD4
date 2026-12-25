@@ -17,6 +17,12 @@ use starter_prompts::resolve_default_prompts;
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
+pub(crate) const PLUGIN_ROOT_MISSING: &str = "path does not exist or is not a directory";
+pub(crate) const PLUGIN_MANIFEST_UNUSABLE: &str = "missing or invalid plugin.json";
+pub(crate) const PLUGIN_MANIFEST_READ_FAILED: &str = "failed to read plugin manifest";
+pub(crate) const PLUGIN_MANIFEST_PARSE_FAILED: &str = "failed to parse plugin manifest";
+const OUTSIDE_PLUGIN_ROOT: &str = "path must stay within the plugin root";
+
 pub type PluginManifest = codex_plugin::manifest::PluginManifest<AbsolutePathBuf>;
 pub type PluginManifestHooks = codex_plugin::manifest::PluginManifestHooks<AbsolutePathBuf>;
 pub type PluginManifestInterface = codex_plugin::manifest::PluginManifestInterface<AbsolutePathBuf>;
@@ -138,7 +144,7 @@ pub(crate) fn load_plugin_manifest_at_path(
     let contents = match read_manifest_text(manifest_path) {
         Ok(contents) => contents,
         Err(err) => {
-            tracing::warn!(path = %manifest_path.display(), "failed to read plugin manifest: {err}");
+            tracing::warn!(path = %manifest_path.display(), "{PLUGIN_MANIFEST_READ_FAILED}: {err}");
             return None;
         }
     };
@@ -147,7 +153,7 @@ pub(crate) fn load_plugin_manifest_at_path(
         Err(err) => {
             tracing::warn!(
                 path = %manifest_path.display(),
-                "failed to parse plugin manifest: {err}"
+                "{PLUGIN_MANIFEST_PARSE_FAILED}: {err}"
             );
             None
         }
@@ -437,7 +443,7 @@ fn resolve_manifest_path(
         && (relative_path.starts_with('\\')
             || matches!(relative_path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()));
     if relative_path.starts_with('/') || has_windows_root {
-        tracing::warn!("ignoring {field}: path must stay within the plugin root");
+        tracing::warn!("ignoring {field}: {OUTSIDE_PLUGIN_ROOT}");
         return None;
     }
 
@@ -449,7 +455,7 @@ fn resolve_manifest_path(
         }
     };
     if !resolved.starts_with(plugin_root) {
-        tracing::warn!("ignoring {field}: path must stay within the plugin root");
+        tracing::warn!("ignoring {field}: {OUTSIDE_PLUGIN_ROOT}");
         return None;
     }
     Some(resolved)

@@ -51,7 +51,7 @@ pub(super) fn activate_marketplace_root(
     // The caller already owns the operation lease; no Git work may occur here.
     let backup_dir;
     let _publication = lock_marketplace_publication(parent, marketplace_name)
-        .map_err(|err| format!("failed to lock marketplace publication: {err}"))?;
+        .map_err(crate::installed_marketplaces::marketplace_publication_not_locked)?;
     if destination.exists() {
         backup_dir = tempfile::Builder::new()
             .prefix("marketplace-backup-")
@@ -73,15 +73,12 @@ pub(super) fn activate_marketplace_root(
         if let Err(err) = std::fs::rename(staged_root, destination) {
             let rollback_result = std::fs::rename(&backup_root, destination);
             return match rollback_result {
-                Ok(()) => Err(format!(
-                    "failed to activate upgraded marketplace at {}: {err}",
-                    destination.display()
-                )),
+                Ok(()) => Err(activation_failed(destination, err)),
                 Err(rollback_err) => {
                     let backup_path = backup_dir.keep().join("root");
                     Err(format!(
-                        "failed to activate upgraded marketplace at {}: {err}; failed to restore previous marketplace root (left at {}): {rollback_err}",
-                        destination.display(),
+                        "{}; failed to restore previous marketplace root (left at {}): {rollback_err}",
+                        activation_failed(destination, err),
                         backup_path.display()
                     ))
                 }
@@ -107,12 +104,7 @@ pub(super) fn activate_marketplace_root(
         return Ok(());
     }
 
-    std::fs::rename(staged_root, destination).map_err(|err| {
-        format!(
-            "failed to activate upgraded marketplace at {}: {err}",
-            destination.display()
-        )
-    })?;
+    std::fs::rename(staged_root, destination).map_err(|err| activation_failed(destination, err))?;
     if let Err(err) = after_activate() {
         return match std::fs::rename(destination, staged_root) {
             Ok(()) => Err(err),
@@ -124,4 +116,11 @@ pub(super) fn activate_marketplace_root(
     }
 
     Ok(())
+}
+
+fn activation_failed(destination: &Path, err: std::io::Error) -> String {
+    format!(
+        "failed to activate upgraded marketplace at {}: {err}",
+        destination.display()
+    )
 }

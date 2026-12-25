@@ -10,6 +10,8 @@ use std::path::Component;
 use std::path::Path;
 use tracing::warn;
 
+const OUTSIDE_MARKETPLACE_ROOT: &str = "relative git plugin source url must stay within the marketplace root";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NpmPackageScope {
     Scoped,
@@ -218,8 +220,7 @@ fn normalize_relative_git_plugin_source_url(
             ".." => {
                 return Err(MarketplaceError::InvalidMarketplaceFile {
                     path: marketplace_path.to_path_buf(),
-                    message: "relative git plugin source url must stay within the marketplace root"
-                        .to_string(),
+                    message: OUTSIDE_MARKETPLACE_ROOT.to_string(),
                 });
             }
             // Pushed alone, a `C:` or `C:name` segment is a drive prefix and
@@ -232,8 +233,7 @@ fn normalize_relative_git_plugin_source_url(
             {
                 return Err(MarketplaceError::InvalidMarketplaceFile {
                     path: marketplace_path.to_path_buf(),
-                    message: "relative git plugin source url must stay within the marketplace root"
-                        .to_string(),
+                    message: OUTSIDE_MARKETPLACE_ROOT.to_string(),
                 });
             }
             segment => normalized.push(segment),
@@ -324,11 +324,11 @@ fn normalize_optional_npm_registry(
     else {
         return Ok(None);
     };
-    let parsed =
-        url::Url::parse(&registry).map_err(|_| MarketplaceError::InvalidMarketplaceFile {
-            path: marketplace_path.to_path_buf(),
-            message: format!("invalid npm plugin source registry: {registry}"),
-        })?;
+    let invalid = || MarketplaceError::InvalidMarketplaceFile {
+        path: marketplace_path.to_path_buf(),
+        message: format!("invalid npm plugin source registry: {registry}"),
+    };
+    let parsed = url::Url::parse(&registry).map_err(|_| invalid())?;
     if parsed.scheme() != "https"
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
@@ -336,10 +336,7 @@ fn normalize_optional_npm_registry(
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
-        return Err(MarketplaceError::InvalidMarketplaceFile {
-            path: marketplace_path.to_path_buf(),
-            message: format!("invalid npm plugin source registry: {registry}"),
-        });
+        return Err(invalid());
     }
     Ok(Some(parsed.to_string()))
 }

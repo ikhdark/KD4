@@ -74,19 +74,9 @@ pub(super) fn installed_marketplace_root_for_source(
     let config = match fs::read_to_string(&config_path) {
         Ok(config) => config,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(MarketplaceAddError::Internal(format!(
-                "failed to read user config {}: {err}",
-                config_path.display()
-            )));
-        }
+        Err(err) => return Err(user_config_unreadable(&config_path, err)),
     };
-    let config: toml::Value = toml::from_str(&config).map_err(|err| {
-        MarketplaceAddError::Internal(format!(
-            "failed to parse user config {}: {err}",
-            config_path.display()
-        ))
-    })?;
+    let config: toml::Value = toml::from_str(&config).map_err(|err| user_config_invalid(&config_path, err))?;
     let Some(marketplaces) = config.get("marketplaces").and_then(toml::Value::as_table) else {
         return Ok(None);
     };
@@ -136,19 +126,9 @@ pub(super) fn find_marketplace_root_by_name(
     let config = match fs::read_to_string(&config_path) {
         Ok(config) => config,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(MarketplaceAddError::Internal(format!(
-                "failed to read user config {}: {err}",
-                config_path.display()
-            )));
-        }
+        Err(err) => return Err(user_config_unreadable(&config_path, err)),
     };
-    let config: toml::Value = toml::from_str(&config).map_err(|err| {
-        MarketplaceAddError::Internal(format!(
-            "failed to parse user config {}: {err}",
-            config_path.display()
-        ))
-    })?;
+    let config: toml::Value = toml::from_str(&config).map_err(|err| user_config_invalid(&config_path, err))?;
     let Some(marketplace) = config
         .get("marketplaces")
         .and_then(toml::Value::as_table)
@@ -179,7 +159,7 @@ impl MarketplaceInstallMetadata {
             },
             MarketplaceSource::Local { path } => InstalledMarketplaceSource::Local {
                 path: path.to_str().ok_or_else(|| MarketplaceAddError::InvalidRequest(
-                    "resolved marketplace path cannot be represented in configuration".to_string()
+                    super::source::PATH_NOT_REPRESENTABLE.to_string()
                 ))?.to_owned(),
             },
         };
@@ -276,4 +256,18 @@ fn utc_timestamp_now() -> Result<String, MarketplaceAddError> {
         MarketplaceAddError::Internal(format!("system clock is before Unix epoch: {err}"))
     })?;
     Ok(last_updated_timestamp(now))
+}
+
+fn user_config_unreadable(config_path: &Path, err: std::io::Error) -> MarketplaceAddError {
+    MarketplaceAddError::Internal(format!(
+        "failed to read user config {}: {err}",
+        config_path.display()
+    ))
+}
+
+fn user_config_invalid(config_path: &Path, err: toml::de::Error) -> MarketplaceAddError {
+    MarketplaceAddError::Internal(format!(
+        "failed to parse user config {}: {err}",
+        config_path.display()
+    ))
 }

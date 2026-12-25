@@ -16,6 +16,8 @@ pub(crate) use metadata::marketplace_source_identity;
 pub(crate) use publication::MarketplacePublicationReadBudget;
 pub(crate) use publication::lock_marketplace_publication;
 pub(crate) use publication::lock_marketplace_publication_for_detail;
+pub(crate) use publication::marketplace_operation_unavailable;
+pub(crate) use publication::marketplace_publication_not_locked;
 pub(crate) use publication::try_lock_marketplace_operation;
 pub(crate) use publication::with_marketplace_publication_read;
 

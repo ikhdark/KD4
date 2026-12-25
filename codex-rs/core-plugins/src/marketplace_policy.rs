@@ -33,6 +33,8 @@ pub use configured_plugins::allowed_configured_marketplace_names;
 pub(crate) use configured_plugins::configured_plugins_from_stack;
 pub(crate) use configured_plugins::project_effective_user_config;
 
+const LOCAL_PATH_NOT_ABSOLUTE: &str = "local path must be absolute";
+
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
@@ -344,10 +346,10 @@ fn compile_allowed_source(
                 .filter(|path| !path.as_os_str().is_empty())
                 .ok_or_else(|| invalid("missing path"))?;
             if !path.is_absolute() {
-                return Err(invalid("local path must be absolute"));
+                return Err(invalid(LOCAL_PATH_NOT_ABSOLUTE));
             }
             let path = AbsolutePathBuf::from_absolute_path_checked(path)
-                .map_err(|_| invalid("local path must be absolute"))?;
+                .map_err(|_| invalid(LOCAL_PATH_NOT_ABSOLUTE))?;
             Ok(AllowedMarketplaceSource::Local(path))
         }
     }

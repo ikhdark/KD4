@@ -88,7 +88,7 @@ impl<G> PendingPluginInstall<G> {
             // Acquisition proof is optional. Do not let it make an otherwise
             // readable transaction fail or commit an unreadable publication.
             if self.plugin_source_revision.take().is_none() {
-                return Err(PluginStoreError::Invalid("plugin installation identity is too large".to_string()));
+                return Err(PluginStoreError::Invalid(super::installation_record::INSTALLATION_IDENTITY_TOO_LARGE.to_string()));
             }
         };
         write_bytes_atomically(&self.target_root.join(PLUGIN_INSTALL_METADATA_FILE), &metadata)
@@ -212,10 +212,7 @@ pub(super) fn replace_plugin_root_atomically<G>(
     before_publication: impl FnOnce() -> Result<G, PluginStoreError>,
 ) -> Result<PendingPluginInstall<G>, PluginStoreError> {
     let Some(parent) = target_root.parent() else {
-        return Err(PluginStoreError::Invalid(format!(
-            "plugin cache path has no parent: {}",
-            target_root.display()
-        )));
+        return Err(super::cache_path_without_parent(target_root));
     };
 
     fs::create_dir_all(parent)
@@ -235,9 +232,9 @@ pub(super) fn replace_plugin_root_atomically<G>(
     // during staging: another publisher could otherwise remove it mid-copy.
     let lock_target = || {
         let lock = try_lock_plugin_cache_entry(target_root)
-            .map_err(|err| PluginStoreError::io("plugin cache entry is busy or unavailable", err))?;
+            .map_err(|err| PluginStoreError::io(super::ENTRY_UNAVAILABLE, err))?;
         store.recover_under_entry_lock(target_root)
-            .map_err(|err| PluginStoreError::io("failed to recover plugin transaction", err))?;
+            .map_err(|err| PluginStoreError::io(super::TRANSACTION_NOT_RECOVERED, err))?;
         Ok::<_, PluginStoreError>(lock)
     };
     let self_install = canonical_source.starts_with(&canonical_target)
@@ -296,7 +293,7 @@ pub(super) fn replace_plugin_root_atomically<G>(
             ));
         }
         fs::create_dir(&staged_root)
-            .map_err(|err| PluginStoreError::io("failed to create plugin target directory", err))?;
+            .map_err(|err| PluginStoreError::io(super::source_copy::TARGET_DIRECTORY_NOT_CREATED, err))?;
         match fs::rename(&canonical_source, &staged_version_root) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
@@ -356,7 +353,7 @@ pub(super) fn replace_plugin_root_atomically<G>(
     // Revalidate only after staging, under the per-entry publication lock.
     let publication_guard = before_publication()?;
     let had_previous = plugin_path_exists(target_root)
-        .map_err(|err| PluginStoreError::io("failed to inspect plugin cache entry", err))?;
+        .map_err(|err| PluginStoreError::io(super::ENTRY_NOT_INSPECTED, err))?;
     let backup_root = had_previous.then(|| staged_dir.path().join("previous-plugin-root"));
     let recovery = TransactionRecovery::begin(
         target_root, staged_dir.path(), TransactionPhase::Installing, had_previous,
@@ -410,7 +407,7 @@ fn validate_staged_manifest(
     let mut contents = crate::manifest::read_manifest_text(&path)
         .map_err(|err| PluginStoreError::io("failed to read staged plugin.json", err))?;
     let raw_name: RawName = serde_json::from_str(&contents)
-        .map_err(|err| PluginStoreError::Invalid(format!("failed to parse staged plugin.json: {err}")))?;
+        .map_err(staged_manifest_unparsable)?;
     let normalize_name = raw_name.name.trim().is_empty();
     if inferred_version
         && plugin_manifest_version_from_text(&contents)?.as_deref()
@@ -424,9 +421,9 @@ fn validate_staged_manifest(
         // Resolve against the original source basename, enforcing full
         // manifest validation before a JSON map could collapse duplicate keys.
         let original = parse_plugin_manifest(source, &path, &contents)
-            .map_err(|err| PluginStoreError::Invalid(format!("failed to validate staged plugin.json: {err}")))?;
+            .map_err(staged_manifest_invalid)?;
         let mut value: JsonValue = serde_json::from_str(&contents)
-            .map_err(|err| PluginStoreError::Invalid(format!("failed to parse staged plugin.json: {err}")))?;
+            .map_err(staged_manifest_unparsable)?;
         let object = value.as_object_mut().ok_or_else(|| {
             PluginStoreError::Invalid("staged plugin.json must be an object".to_string())
         })?;
@@ -439,7 +436,7 @@ fn validate_staged_manifest(
         }
     }
     let finalized = parse_plugin_manifest(staged_root, &path, &contents)
-        .map_err(|err| PluginStoreError::Invalid(format!("failed to validate staged plugin.json: {err}")))?;
+        .map_err(staged_manifest_invalid)?;
     if finalized.name != result.plugin_id.plugin_name() {
         return Err(PluginStoreError::Invalid(
             "staged plugin name differs from the selected source".to_string(),
@@ -457,7 +454,7 @@ fn cache_entry_containing_source(
     canonical_source: &Path,
 ) -> Result<Option<AbsolutePathBuf>, PluginStoreError> {
     let canonical_cache = fs::canonicalize(store.root().as_path())
-        .map_err(|err| PluginStoreError::io("failed to resolve plugin cache root", err))?;
+        .map_err(|err| PluginStoreError::io(super::CACHE_ROOT_UNRESOLVED, err))?;
     let Ok(relative) = canonical_source.strip_prefix(&canonical_cache) else {
         return Ok(None);
     };
@@ -471,4 +468,12 @@ fn cache_entry_containing_source(
     AbsolutePathBuf::try_from(canonical_cache.join(marketplace).join(plugin))
         .map(Some)
         .map_err(|err| PluginStoreError::Invalid(format!("invalid cached plugin source: {err}")))
+}
+
+fn staged_manifest_unparsable(err: serde_json::Error) -> PluginStoreError {
+    PluginStoreError::Invalid(format!("failed to parse staged plugin.json: {err}"))
+}
+
+fn staged_manifest_invalid(err: serde_json::Error) -> PluginStoreError {
+    PluginStoreError::Invalid(format!("failed to validate staged plugin.json: {err}"))
 }

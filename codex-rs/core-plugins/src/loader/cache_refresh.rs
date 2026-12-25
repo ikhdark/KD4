@@ -4,6 +4,7 @@ use super::materialize::materialize_marketplace_plugin_source;
 use super::materialize::observe_refresh_plugin_source_revision;
 use super::materialize::refresh_git_observation_key;
 use crate::is_openai_curated_marketplace_name;
+use crate::marketplace::MarketplaceListError;
 use crate::marketplace::MarketplaceListOutcome;
 use crate::marketplace::MarketplacePluginSource;
 use crate::marketplace::list_marketplaces_with_home;
@@ -67,10 +68,7 @@ pub(crate) fn refresh_non_curated_plugin_cache_from_marketplaces(
         NonCuratedCacheRefreshMode::IfVersionChanged,
         || Ok(marketplaces),
     )?;
-    outcome.errors.extend(discovery_errors.into_iter().map(|error| NonCuratedCacheRefreshError {
-        marketplace_name: error.path.display().to_string(),
-        message: format!("failed to discover marketplace {}: {}", error.path.display(), error.message),
-    }));
+    outcome.errors.extend(discovery_errors.into_iter().map(marketplace_discovery_error));
     Ok(outcome)
 }
 
@@ -162,14 +160,7 @@ fn refresh_non_curated_plugin_cache_with_discovery(
     let mut refresh_errors = marketplace_outcome
         .errors
         .into_iter()
-        .map(|error| NonCuratedCacheRefreshError {
-            marketplace_name: error.path.display().to_string(),
-            message: format!(
-                "failed to discover marketplace {}: {}",
-                error.path.display(),
-                error.message
-            ),
-        })
+        .map(marketplace_discovery_error)
         .collect::<Vec<_>>();
     // One successful observation of a network Git selector is enough for the
     // warm candidates in this refresh. The per-plugin checks below still bind
@@ -374,7 +365,7 @@ fn lease_current_marketplace_plugin(
         codex_home,
         plugin_id.marketplace_name(),
     )
-    .map_err(|err| format!("marketplace operation is busy or unavailable: {err}"))?;
+    .map_err(crate::installed_marketplaces::marketplace_operation_unavailable)?;
     let current = crate::marketplace::load_marketplace_for_plugin(
         marketplace_path,
         plugin_id.plugin_name(),
@@ -410,4 +401,11 @@ pub(crate) struct NonCuratedCacheRefreshOutcome {
 pub(crate) struct NonCuratedCacheRefreshError {
     pub(crate) marketplace_name: String,
     pub(crate) message: String,
+}
+
+fn marketplace_discovery_error(error: MarketplaceListError) -> NonCuratedCacheRefreshError {
+    NonCuratedCacheRefreshError {
+        marketplace_name: error.path.display().to_string(),
+        message: format!("failed to discover marketplace {}: {}", error.path.display(), error.message),
+    }
 }

@@ -46,7 +46,7 @@ pub(crate) fn materialize_npm_plugin_source(
     }
     validate_npm_package_metadata(&plugin_root, package)?;
     let plugin_root = AbsolutePathBuf::try_from(plugin_root)
-        .map_err(|err| format!("failed to resolve materialized plugin source path: {err}"))?;
+        .map_err(crate::loader::materialized_path_unresolved)?;
     // Derive proof from the exact bounded archive bytes we validated and
     // extracted, without requesting npm pack's potentially large file listing.
     let integrity = format!("sha512-{}", STANDARD.encode(&Sha512::digest(&archive_bytes)[..]));

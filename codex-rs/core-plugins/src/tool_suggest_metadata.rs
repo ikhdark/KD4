@@ -23,6 +23,10 @@ use crate::loader::load_plugin_mcp_servers_from_manifest;
 use crate::manager::ConfiguredMarketplacePlugin;
 use crate::manager::CuratedToolSuggestSnapshot;
 use crate::manager::remote_plugin_install_required_description;
+use crate::manifest::PLUGIN_MANIFEST_PARSE_FAILED;
+use crate::manifest::PLUGIN_MANIFEST_READ_FAILED;
+use crate::manifest::PLUGIN_MANIFEST_UNUSABLE;
+use crate::manifest::PLUGIN_ROOT_MISSING;
 use crate::manifest::PluginManifest;
 use crate::manifest::parse_plugin_manifest;
 use crate::marketplace::MarketplaceError;
@@ -45,7 +49,7 @@ impl From<ToolSuggestMetadataError> for MarketplaceError {
         Self::InvalidPlugin(match err {
             ToolSuggestMetadataError::InvalidIdentity(message)
             | ToolSuggestMetadataError::Unavailable(message) => message,
-            ToolSuggestMetadataError::InvalidManifest => "missing or invalid plugin.json".to_string(),
+            ToolSuggestMetadataError::InvalidManifest => PLUGIN_MANIFEST_UNUSABLE.to_string(),
         })
     }
 }
@@ -391,21 +395,21 @@ fn read_local_manifest(
 ) -> Result<PluginManifest, ToolSuggestMetadataError> {
     if !plugin_root.as_path().is_dir() {
         return Err(ToolSuggestMetadataError::Unavailable(
-            "path does not exist or is not a directory".to_string(),
+            PLUGIN_ROOT_MISSING.to_string(),
         ));
     }
 
     let unavailable_manifest = || {
-        ToolSuggestMetadataError::Unavailable("missing or invalid plugin.json".to_string())
+        ToolSuggestMetadataError::Unavailable(PLUGIN_MANIFEST_UNUSABLE.to_string())
     };
     let manifest_path =
         find_plugin_manifest_path(plugin_root.as_path()).ok_or_else(unavailable_manifest)?;
     let contents = crate::manifest::read_manifest_text(&manifest_path).map_err(|err| {
-        tracing::warn!(path = %manifest_path.display(), "failed to read plugin manifest: {err}");
+        tracing::warn!(path = %manifest_path.display(), "{PLUGIN_MANIFEST_READ_FAILED}: {err}");
         unavailable_manifest()
     })?;
     parse_plugin_manifest(plugin_root.as_path(), &manifest_path, &contents).map_err(|err| {
-        tracing::warn!(path = %manifest_path.display(), "failed to parse plugin manifest: {err}");
+        tracing::warn!(path = %manifest_path.display(), "{PLUGIN_MANIFEST_PARSE_FAILED}: {err}");
         if err.is_syntax() || err.is_data() {
             ToolSuggestMetadataError::InvalidManifest
         } else {
@@ -424,7 +428,7 @@ async fn load_local_plugin_metadata(
     let manifest = tokio::task::spawn_blocking(move || read_local_manifest(&root_for_manifest))
         .await
         .map_err(|err| {
-            ToolSuggestMetadataError::Unavailable(format!("failed to read plugin manifest: {err}"))
+            ToolSuggestMetadataError::Unavailable(format!("{PLUGIN_MANIFEST_READ_FAILED}: {err}"))
         })??;
     // Auth routing is projected per lookup, so load the declared capabilities from the
     // manifest already parsed above.

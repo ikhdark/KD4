@@ -17,6 +17,9 @@ use super::PluginStore;
 use super::PluginStoreError;
 use super::try_lock_plugin_cache_entry;
 
+const INSTALLATION_IDENTITY_UNREADABLE: &str = "failed to read plugin installation identity";
+pub(super) const INSTALLATION_IDENTITY_TOO_LARGE: &str = "plugin installation identity is too large";
+
 /// Stored in the same publication as the plugin files, not a parallel cache registry.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct PluginInstallMetadata {
@@ -41,7 +44,7 @@ impl PluginInstallMetadata {
             publication_id: &self.publication_id,
             marketplace_source: self.marketplace_source.as_deref(),
         })
-        .map_err(|err| PluginStoreError::Invalid(format!("invalid plugin installation identity: {err}")))
+        .map_err(installation_identity_invalid)
     }
 }
 
@@ -91,17 +94,17 @@ impl PluginStore {
             Ok(file) => {
                 let mut contents = String::new();
                 file.take(MAX_PLUGIN_INSTALL_METADATA_BYTES as u64 + 1).read_to_string(&mut contents)
-                    .map_err(|err| PluginStoreError::io("failed to read plugin installation identity", err))?;
+                    .map_err(|err| PluginStoreError::io(INSTALLATION_IDENTITY_UNREADABLE, err))?;
                 if contents.len() > MAX_PLUGIN_INSTALL_METADATA_BYTES {
-                    return Err(PluginStoreError::Invalid("plugin installation identity is too large".to_string()));
+                    return Err(PluginStoreError::Invalid(INSTALLATION_IDENTITY_TOO_LARGE.to_string()));
                 }
                 Some(contents)
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(err) => return Err(PluginStoreError::io("failed to read plugin installation identity", err)),
+            Err(err) => return Err(PluginStoreError::io(INSTALLATION_IDENTITY_UNREADABLE, err)),
         };
         let metadata = contents.as_deref().map(serde_json::from_str::<PluginInstallMetadata>)
-            .transpose().map_err(|err| PluginStoreError::Invalid(format!("invalid plugin installation identity: {err}")))?;
+            .transpose().map_err(installation_identity_invalid)?;
         if metadata.as_ref().is_some_and(|metadata| metadata.publication_id.is_empty()) {
             return Err(PluginStoreError::Invalid("empty plugin installation identity".to_string()));
         }
@@ -135,9 +138,9 @@ impl PluginStore {
             Err(error) => return Err(PluginStoreError::io("failed to lock plugin provenance", error)),
         };
         self.recover_under_entry_lock(base.as_path())
-            .map_err(|err| PluginStoreError::io("failed to recover plugin transaction", err))?;
+            .map_err(|err| PluginStoreError::io(super::TRANSACTION_NOT_RECOVERED, err))?;
         if base.join(INSTALL_OWNER_FILE).as_path().try_exists()
-            .map_err(|err| PluginStoreError::io("failed to inspect plugin publication state", err))?
+            .map_err(|err| PluginStoreError::io(super::PUBLICATION_STATE_NOT_INSPECTED, err))?
         {
             return Ok(false);
         }
@@ -172,4 +175,8 @@ impl PluginStore {
             .map_err(|err| PluginStoreError::io("failed to update plugin provenance", err))?;
         Ok(true)
     }
+}
+
+fn installation_identity_invalid(err: serde_json::Error) -> PluginStoreError {
+    PluginStoreError::Invalid(format!("invalid plugin installation identity: {err}"))
 }

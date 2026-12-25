@@ -247,7 +247,7 @@ fn prepare_marketplace_upgrade(
     let destination = install_root.join(&marketplace.name);
     let (observed_metadata, existing_root_valid) = {
         let _operation = try_lock_marketplace_operation(codex_home, &marketplace.name)
-            .map_err(|err| format!("marketplace operation is busy or unavailable: {err}"))?;
+            .map_err(crate::installed_marketplaces::marketplace_operation_unavailable)?;
         ensure_configured_git_marketplace_unchanged(
             reload_config,
             marketplace,
@@ -354,7 +354,7 @@ fn publish_marketplace_upgrade(
     prepared: PreparedMarketplaceUpgrade,
 ) -> Result<Option<AbsolutePathBuf>, String> {
     let _operation = try_lock_marketplace_operation(codex_home, &marketplace.name)
-        .map_err(|err| format!("marketplace operation is busy or unavailable: {err}"))?;
+        .map_err(crate::installed_marketplaces::marketplace_operation_unavailable)?;
     ensure_configured_git_marketplace_unchanged(
         reload_config,
         marketplace,

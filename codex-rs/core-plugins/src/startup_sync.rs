@@ -26,6 +26,7 @@ use git::sync_openai_plugins_repo_via_git;
 pub use checkout::curated_plugins_api_marketplace_path;
 pub use checkout::curated_plugins_repo_path;
 pub use checkout::read_curated_plugins_sha;
+pub(crate) use checkout::CURATED_SHA_UNAVAILABLE;
 pub(crate) use checkout::curated_plugins_marketplace_path;
 pub(crate) use checkout::lock_curated_plugins_catalog;
 pub(crate) use checkout::lock_curated_plugins_startup_sync;

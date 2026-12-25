@@ -98,9 +98,9 @@ impl Drop for PendingPluginUninstall {
 
 pub(in crate::store) fn stage_plugin_uninstall(store: &PluginStore, path: &Path, remote_id: Option<&str>) -> Result<PendingPluginUninstall, PluginStoreError> {
     let entry_lock = try_lock_plugin_cache_entry(path)
-        .map_err(|err| PluginStoreError::io("plugin cache entry is busy or unavailable", err))?;
+        .map_err(|err| PluginStoreError::io(super::ENTRY_UNAVAILABLE, err))?;
     store.recover_under_entry_lock(path)
-        .map_err(|err| PluginStoreError::io("failed to recover plugin transaction", err))?;
+        .map_err(|err| PluginStoreError::io(super::TRANSACTION_NOT_RECOVERED, err))?;
     // Remote and local installations share a Windows cache namespace. Check
     // the recovered publication under the same lock that owns the rename.
     let present = plugin_path_exists(path)
@@ -117,12 +117,7 @@ pub(in crate::store) fn stage_plugin_uninstall(store: &PluginStore, path: &Path,
             recovery: None,
         });
     }
-    let parent = path.parent().ok_or_else(|| {
-        PluginStoreError::Invalid(format!(
-            "plugin cache path has no parent: {}",
-            path.display()
-        ))
-    })?;
+    let parent = path.parent().ok_or_else(|| super::cache_path_without_parent(path))?;
     let transaction_dir = tempfile::Builder::new()
         .prefix(UNINSTALL_TRANSACTION_PREFIX)
         .tempdir_in(parent)

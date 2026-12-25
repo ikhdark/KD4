@@ -31,7 +31,7 @@ fn overwrite_plugin_manifest_version(
 ) -> Result<(), RemotePluginBundleInstallError> {
     let manifest_path = find_plugin_manifest_path(plugin_root).ok_or_else(|| {
         RemotePluginBundleInstallError::InvalidBundle(
-            "remote plugin bundle did not contain a valid plugin.json".to_string(),
+            super::BUNDLE_MANIFEST_INVALID.to_string(),
         )
     })?;
     let contents = crate::manifest::read_manifest_text(&manifest_path).map_err(|source| {

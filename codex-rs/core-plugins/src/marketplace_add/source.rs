@@ -4,6 +4,9 @@ use codex_utils_absolute_path::is_windows_absolute_path;
 use std::path::Path;
 use std::path::PathBuf;
 
+const EMPTY_SOURCE: &str = "marketplace source must not be empty";
+pub(super) const PATH_NOT_REPRESENTABLE: &str = "resolved marketplace path cannot be represented in configuration";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MarketplaceSource {
     Git {
@@ -22,7 +25,7 @@ pub(crate) fn parse_marketplace_source(
     let source = source.trim();
     if source.is_empty() {
         return Err(MarketplaceAddError::InvalidRequest(
-            "marketplace source must not be empty".to_string(),
+            EMPTY_SOURCE.to_string(),
         ));
     }
 
@@ -35,7 +38,7 @@ pub(crate) fn parse_marketplace_source(
         let path = resolve_local_source_path(source)?;
         if path.to_str().is_none() {
             return Err(MarketplaceAddError::InvalidRequest(
-                "resolved marketplace path cannot be represented in configuration".to_string(),
+                PATH_NOT_REPRESENTABLE.to_string(),
             ));
         }
         if path.is_file() {
@@ -73,7 +76,7 @@ pub(crate) fn canonicalize_configured_git_source(
     let source = source.trim();
     if source.is_empty() {
         return Err(MarketplaceAddError::InvalidRequest(
-            "marketplace source must not be empty".to_string(),
+            EMPTY_SOURCE.to_string(),
         ));
     }
 

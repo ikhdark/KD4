@@ -7,6 +7,9 @@ use crate::loader::load_plugin_apps_from_manifest;
 use crate::loader::load_plugin_hooks;
 use crate::loader::load_plugin_mcp_servers_from_manifest;
 use crate::loader::materialize_marketplace_plugin_source;
+use crate::loader::plugin_hooks_unreadable;
+use crate::manifest::PLUGIN_MANIFEST_UNUSABLE;
+use crate::manifest::PLUGIN_ROOT_MISSING;
 use crate::manifest::load_plugin_manifest_at_path;
 use crate::marketplace::MarketplaceError;
 use crate::marketplace::MarketplacePluginSource;
@@ -268,7 +271,7 @@ impl PluginsManager {
             };
             if !source_path.as_path().is_dir() {
                 return Err(MarketplaceError::InvalidPlugin(
-                    "path does not exist or is not a directory".to_string(),
+                    PLUGIN_ROOT_MISSING.to_string(),
                 ));
             }
             let manifest =
@@ -280,7 +283,7 @@ impl PluginsManager {
                         .and_then(|fallback| fallback.parse_for_plugin_root(source_path.as_path()))
                 }
                 .ok_or_else(|| {
-                    MarketplaceError::InvalidPlugin("missing or invalid plugin.json".to_string())
+                    MarketplaceError::InvalidPlugin(PLUGIN_MANIFEST_UNUSABLE.to_string())
                 })?;
             Ok::<_, MarketplaceError>((source_path, manifest, installation, marketplace_lease, curated_snapshot))
         })
@@ -329,7 +332,7 @@ impl PluginsManager {
             .await
             .map_err(|err| MarketplaceError::InvalidPlugin(format!("failed to read plugin detail: {err}")))?;
         let (hook_sources, _hook_load_warnings) = hook_result
-            .map_err(|err| MarketplaceError::InvalidPlugin(format!("failed to read plugin hooks: {err}")))?;
+            .map_err(|err| MarketplaceError::InvalidPlugin(plugin_hooks_unreadable(err)))?;
         let hooks = plugin_hook_declarations(&hook_sources)
             .into_iter()
             .map(|hook| PluginHookSummary {

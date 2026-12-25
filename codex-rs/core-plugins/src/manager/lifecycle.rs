@@ -95,7 +95,7 @@ impl PluginsManager {
                 let lease = crate::installed_marketplaces::try_lock_marketplace_operation(&codex_home, &marketplace_name)
                     .map_err(|err| MarketplaceError::InvalidMarketplaceFile {
                         path: request.marketplace_path.to_path_buf(),
-                        message: format!("marketplace operation is busy or unavailable: {err}"),
+                        message: crate::installed_marketplaces::marketplace_operation_unavailable(err),
                     })?;
                 resolved = find_installable_marketplace_plugin(
                     &request.marketplace_path, &request.plugin_name, restriction_product,
@@ -129,7 +129,7 @@ impl PluginsManager {
             let curated_snapshot = if is_openai_curated_marketplace_name(resolved.plugin_id.marketplace_name()) {
                 let version = read_curated_plugins_sha(&codex_home).ok_or_else(|| MarketplaceError::InvalidMarketplaceFile {
                     path: request.marketplace_path.to_path_buf(),
-                    message: "local curated marketplace sha is not available".to_string(),
+                    message: crate::startup_sync::CURATED_SHA_UNAVAILABLE.to_string(),
                 })?;
                 let snapshot = snapshot.ok_or_else(|| MarketplaceError::InvalidMarketplaceFile {
                     path: request.marketplace_path.to_path_buf(),

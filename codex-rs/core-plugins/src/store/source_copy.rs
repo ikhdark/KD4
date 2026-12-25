@@ -5,6 +5,9 @@ use std::path::Path;
 
 use crate::store::PluginStoreError;
 
+pub(super) const TARGET_DIRECTORY_NOT_CREATED: &str = "failed to create plugin target directory";
+const TOTAL_FILE_BYTES: &str = "total file bytes";
+
 // A local source directory is the package, including dependencies and ordinary
 // dotfiles. Budget traversal rather than guessing which names are disposable.
 pub(crate) const MAX_LOCAL_PLUGIN_SOURCE_ENTRIES: usize = 100_000;
@@ -36,7 +39,7 @@ pub(super) fn copy_dir_recursive(
         ));
     }
     fs::create_dir_all(target)
-        .map_err(|err| PluginStoreError::io("failed to create plugin target directory", err))?;
+        .map_err(|err| PluginStoreError::io(TARGET_DIRECTORY_NOT_CREATED, err))?;
 
     for entry in fs::read_dir(source)
         .map_err(|err| PluginStoreError::io("failed to read plugin source directory", err))?
@@ -68,7 +71,7 @@ pub(super) fn copy_dir_recursive(
                     .len();
                 if size > MAX_LOCAL_PLUGIN_SOURCE_BYTES - budget.bytes {
                     return Err(local_copy_budget_exceeded(
-                        "total file bytes",
+                        TOTAL_FILE_BYTES,
                         MAX_LOCAL_PLUGIN_SOURCE_BYTES,
                     ));
                 }
@@ -81,7 +84,7 @@ pub(super) fn copy_dir_recursive(
             if let Some(budget) = budget.as_deref_mut() {
                 if copied > MAX_LOCAL_PLUGIN_SOURCE_BYTES - budget.bytes {
                     return Err(local_copy_budget_exceeded(
-                        "total file bytes",
+                        TOTAL_FILE_BYTES,
                         MAX_LOCAL_PLUGIN_SOURCE_BYTES,
                     ));
                 }

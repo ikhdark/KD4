@@ -86,7 +86,7 @@ fn stage_plugin_checkout(
         .tempdir_in(parent)
         .map_err(|source| {
             RemotePluginBundleInstallError::io(
-                "failed to create remote plugin bundle extraction directory",
+                super::EXTRACTION_DIRECTORY_NOT_CREATED,
                 source,
             )
         })
@@ -102,7 +102,7 @@ fn extract_remote_plugin_bundle_to_path(
     let plugin_root = find_extracted_plugin_root(extract_dir.path())?;
     let manifest = crate::manifest::load_plugin_manifest(&plugin_root).ok_or_else(|| {
         RemotePluginBundleInstallError::InvalidBundle(
-            "remote plugin bundle did not contain a valid plugin.json".to_string(),
+            super::BUNDLE_MANIFEST_INVALID.to_string(),
         )
     })?;
     if manifest.name != bundle.plugin_id.plugin_name() {

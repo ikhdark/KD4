@@ -1,5 +1,7 @@
 use crate::installed_marketplaces::lock_marketplace_publication;
 use crate::installed_marketplaces::marketplace_install_root;
+use crate::installed_marketplaces::marketplace_operation_unavailable;
+use crate::installed_marketplaces::marketplace_publication_not_locked;
 use crate::marketplace_policy::validate_marketplace_name_for_add;
 use crate::marketplace_policy::validate_marketplace_source_for_add;
 use crate::installed_marketplaces::metadata::check_git_marketplace_metadata_size;
@@ -89,11 +91,7 @@ fn already_added_outcome(
     Ok(MarketplaceAddOutcome {
         marketplace_name,
         source_display: source.display(),
-        installed_root: AbsolutePathBuf::try_from(existing_root).map_err(|err| {
-            MarketplaceAddError::Internal(format!(
-                "failed to resolve installed marketplace root: {err}"
-            ))
-        })?,
+        installed_root: AbsolutePathBuf::try_from(existing_root).map_err(installed_root_unresolved)?,
         already_added: true,
     })
 }
@@ -135,7 +133,7 @@ fn add_marketplace_sync(
         validate_marketplace_name_for_add(managed_marketplace_name, &marketplace_name)
             .map_err(MarketplaceAddError::InvalidRequest)?;
         let _operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
-            .map_err(|err| MarketplaceAddError::Internal(format!("marketplace operation is busy or unavailable: {err}")))?;
+            .map_err(|err| MarketplaceAddError::Internal(marketplace_operation_unavailable(err)))?;
         // The optimistic source lookup is not publication authority. Re-read
         // source, root and revision under the same lease used by remove/upgrade.
         let current =
@@ -156,7 +154,7 @@ fn add_marketplace_sync(
         validate_marketplace_name_for_add(managed_marketplace_name, &marketplace_name)
             .map_err(MarketplaceAddError::InvalidRequest)?;
         let _operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
-            .map_err(|err| MarketplaceAddError::Internal(format!("marketplace operation is busy or unavailable: {err}")))?;
+            .map_err(|err| MarketplaceAddError::Internal(marketplace_operation_unavailable(err)))?;
         if validate_marketplace_source_root(path)? != marketplace_name {
             return Err(MarketplaceAddError::changed_during_add());
         }
@@ -178,11 +176,7 @@ fn add_marketplace_sync(
         return Ok(MarketplaceAddOutcome {
             marketplace_name,
             source_display: source.display(),
-            installed_root: AbsolutePathBuf::try_from(path.clone()).map_err(|err| {
-                MarketplaceAddError::Internal(format!(
-                    "failed to resolve installed marketplace root: {err}"
-                ))
-            })?,
+            installed_root: AbsolutePathBuf::try_from(path.clone()).map_err(installed_root_unresolved)?,
             already_added: false,
         });
     }
@@ -229,7 +223,7 @@ fn add_marketplace_sync(
     // Downloads remain private and independent. Serialize only this name's
     // final revalidation/publication/config transaction and its rollback.
     let _operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
-        .map_err(|err| MarketplaceAddError::Internal(format!("marketplace operation is busy or unavailable: {err}")))?;
+        .map_err(|err| MarketplaceAddError::Internal(marketplace_operation_unavailable(err)))?;
     // An identical source may have published while this checkout was being
     // prepared. Reuse the verified winner without changing its revision/config.
     let existing_root = find_marketplace_root_by_name(codex_home, &install_root, &marketplace_name)?;
@@ -249,7 +243,7 @@ fn add_marketplace_sync(
     }
     let _publication =
         lock_marketplace_publication(&install_root, &marketplace_name).map_err(|err| {
-            MarketplaceAddError::Internal(format!("failed to lock marketplace publication: {err}"))
+            MarketplaceAddError::Internal(marketplace_publication_not_locked(err))
         })?;
     replace_marketplace_root(&staged_root, &destination).map_err(|err| {
         MarketplaceAddError::Internal(format!(
@@ -275,11 +269,11 @@ fn add_marketplace_sync(
     Ok(MarketplaceAddOutcome {
         marketplace_name,
         source_display: source.display(),
-        installed_root: AbsolutePathBuf::try_from(destination).map_err(|err| {
-            MarketplaceAddError::Internal(format!(
-                "failed to resolve installed marketplace root: {err}"
-            ))
-        })?,
+        installed_root: AbsolutePathBuf::try_from(destination).map_err(installed_root_unresolved)?,
         already_added: false,
     })
+}
+
+fn installed_root_unresolved(err: std::io::Error) -> MarketplaceAddError {
+    MarketplaceAddError::Internal(format!("failed to resolve installed marketplace root: {err}"))
 }

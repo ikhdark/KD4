@@ -32,6 +32,9 @@ use download::REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES;
 use download::download_remote_plugin_bundle_with_limit;
 use release_metadata::prepare_extracted_remote_plugin_root;
 
+const EXTRACTION_DIRECTORY_NOT_CREATED: &str = "failed to create remote plugin bundle extraction directory";
+const BUNDLE_MANIFEST_INVALID: &str = "remote plugin bundle did not contain a valid plugin.json";
+
 const REMOTE_PLUGIN_BUNDLE_MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 const REMOTE_PLUGIN_INSTALL_STAGING_DIR: &str = "plugins/.remote-plugin-install-staging";
 
@@ -316,7 +319,7 @@ fn install_remote_plugin_bundle(
         .tempdir_in(&staging_root)
         .map_err(|source| {
             RemotePluginBundleInstallError::io(
-                "failed to create remote plugin bundle extraction directory",
+                EXTRACTION_DIRECTORY_NOT_CREATED,
                 source,
             )
         })?;

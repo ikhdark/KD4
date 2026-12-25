@@ -140,6 +140,10 @@ fn observe_marketplace_plugin_source_revision(
     }
 }
 
+pub(crate) fn materialized_path_unresolved(err: std::io::Error) -> String {
+    format!("failed to resolve materialized plugin source path: {err}")
+}
+
 pub fn materialize_marketplace_plugin_source(
     codex_home: &Path,
     source: &MarketplacePluginSource,
@@ -173,9 +177,7 @@ pub fn materialize_marketplace_plugin_source(
             .and_then(|output| parse_git_plugin_revision(&output.stdout))
             .map(MarketplacePluginSourceRevision::Git);
             let path = path.as_deref().map_or(checkout.clone(), |path| checkout.join(path));
-            let path = AbsolutePathBuf::try_from(path).map_err(|err| {
-                format!("failed to resolve materialized plugin source path: {err}")
-            })?;
+            let path = AbsolutePathBuf::try_from(path).map_err(materialized_path_unresolved)?;
             Ok(MaterializedMarketplacePluginSource {
                 path,
                 source_revision,

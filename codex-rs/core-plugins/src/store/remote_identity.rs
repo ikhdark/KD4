@@ -16,6 +16,8 @@ use super::PluginStoreError;
 use super::REMOTE_PLUGIN_INSTALL_METADATA_FILE;
 use super::plugin_version::DEFAULT_PLUGIN_VERSION;
 
+const REMOTE_PLUGIN_ID_BLANK: &str = "invalid remote plugin install metadata: remote plugin id must not be blank";
+
 const REMOTE_PLUGIN_INSTALL_METADATA_SCHEMA_VERSION: u8 = 1;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -93,8 +95,7 @@ impl PluginStore {
         let remote_plugin_id = remote_plugin_id.trim();
         if remote_plugin_id.is_empty() {
             return Err(PluginStoreError::Invalid(
-                "invalid remote plugin install metadata: remote plugin id must not be blank"
-                    .to_string(),
+                REMOTE_PLUGIN_ID_BLANK.to_string(),
             ));
         }
         let path = self.remote_plugin_install_metadata_path(plugin_id);
@@ -151,8 +152,7 @@ pub(super) fn read_remote_plugin_install_metadata_at(path: &Path) -> Result<Opti
     let remote_plugin_id = metadata.remote_plugin_id.trim();
     if remote_plugin_id.is_empty() {
         return Err(PluginStoreError::Invalid(
-            "invalid remote plugin install metadata: remote plugin id must not be blank"
-                .to_string(),
+            REMOTE_PLUGIN_ID_BLANK.to_string(),
         ));
     }
     Ok(Some(remote_plugin_id.to_string()))

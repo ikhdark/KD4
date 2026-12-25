@@ -12,10 +12,12 @@ use tar::Archive;
 
 const MAX_PLUGIN_ARCHIVE_ENTRIES: usize = 20_000;
 const MAX_PLUGIN_ARCHIVE_PAYLOAD_BYTES: u64 = 250 * 1024 * 1024;
+const TOO_MANY_ENTRIES: &str = "plugin archive exceeds entry limit";
+const DIRECTORY_NOT_CREATED: &str = "failed to create plugin bundle directory";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PluginBundlePackError {
-    #[error("invalid plugin path `{path}`: {reason}")]
+    #[error("{}", invalid_plugin_path(.path, .reason))]
     InvalidPluginPath { path: PathBuf, reason: String },
 
     #[error("plugin archive would be {bytes} bytes, exceeding maximum size of {max_bytes} bytes")]
@@ -99,7 +101,7 @@ fn append_plugin_tree<W: Write>(
             }
         }
         if entries.len() >= MAX_PLUGIN_ARCHIVE_ENTRIES - *entry_count {
-            return Err(io::Error::other("plugin archive exceeds entry limit"));
+            return Err(io::Error::other(TOO_MANY_ENTRIES));
         }
         entries.push(entry);
     }
@@ -107,7 +109,7 @@ fn append_plugin_tree<W: Write>(
     for entry in entries {
         *entry_count += 1;
         if *entry_count > MAX_PLUGIN_ARCHIVE_ENTRIES {
-            return Err(io::Error::other("plugin archive exceeds entry limit"));
+            return Err(io::Error::other(TOO_MANY_ENTRIES));
         }
         let path = entry.path();
         let file_type = entry.file_type()?;
@@ -197,7 +199,7 @@ fn unpack_plugin_bundle_tar<R: Read>(
     for (index, entry) in entries.enumerate() {
         if index >= MAX_PLUGIN_ARCHIVE_ENTRIES {
             return Err(PluginBundleUnpackError::InvalidBundle(
-                "plugin archive exceeds entry limit".to_string(),
+                TOO_MANY_ENTRIES.to_string(),
             ));
         }
         let mut entry = entry.map_err(|source| {
@@ -221,7 +223,7 @@ fn unpack_plugin_bundle_tar<R: Read>(
 
         if entry_type.is_dir() {
             fs::create_dir_all(&output_path).map_err(|source| {
-                PluginBundleUnpackError::io("failed to create plugin bundle directory", source)
+                PluginBundleUnpackError::io(DIRECTORY_NOT_CREATED, source)
             })?;
             continue;
         }
@@ -235,7 +237,7 @@ fn unpack_plugin_bundle_tar<R: Read>(
                 )));
             };
             fs::create_dir_all(parent).map_err(|source| {
-                PluginBundleUnpackError::io("failed to create plugin bundle directory", source)
+                PluginBundleUnpackError::io(DIRECTORY_NOT_CREATED, source)
             })?;
             entry.unpack(&output_path).map_err(|source| {
                 PluginBundleUnpackError::io("failed to unpack plugin bundle entry", source)
@@ -385,3 +387,7 @@ impl fmt::Display for ArchiveSizeLimitExceeded {
 }
 
 impl std::error::Error for ArchiveSizeLimitExceeded {}
+
+pub(crate) fn invalid_plugin_path(path: &Path, reason: &str) -> String {
+    format!("invalid plugin path `{}`: {reason}", path.display())
+}

@@ -12,6 +12,9 @@ use super::PluginStoreError;
 use super::plugin_version::DEFAULT_PLUGIN_VERSION;
 use super::plugin_version::validate_plugin_version_segment;
 
+const MANIFEST_MISSING: &str = "missing plugin.json";
+const MANIFEST_UNREADABLE: &str = "failed to read plugin.json";
+
 #[derive(Clone, Copy)]
 pub(super) enum InstallManifest<'a> {
     OnDisk,
@@ -63,9 +66,9 @@ pub(super) fn plugin_manifest_for_source_at(
     let (path, contents) = match manifest {
         InstallManifest::OnDisk => {
             let path = find_plugin_manifest_path(canonical_source)
-                .ok_or_else(|| PluginStoreError::Invalid("missing plugin.json".to_string()))?;
+                .ok_or_else(|| PluginStoreError::Invalid(MANIFEST_MISSING.to_string()))?;
             let contents = crate::manifest::read_manifest_text(&path)
-                .map_err(|err| PluginStoreError::io("failed to read plugin.json", err))?;
+                .map_err(|err| PluginStoreError::io(MANIFEST_UNREADABLE, err))?;
             (path, contents)
         }
         InstallManifest::Fallback(contents) => {
@@ -76,7 +79,7 @@ pub(super) fn plugin_manifest_for_source_at(
         }
     };
     parse_plugin_manifest(source_path, &path, &contents)
-        .map_err(|err| PluginStoreError::Invalid(format!("failed to parse plugin.json: {err}")))
+        .map_err(manifest_unparsable)
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,9 +96,9 @@ fn plugin_manifest_version_for_source(
     let contents = match manifest {
         InstallManifest::OnDisk => {
             let manifest_path = find_plugin_manifest_path(source_path)
-                .ok_or_else(|| PluginStoreError::Invalid("missing plugin.json".to_string()))?;
+                .ok_or_else(|| PluginStoreError::Invalid(MANIFEST_MISSING.to_string()))?;
             crate::manifest::read_manifest_text(&manifest_path)
-                .map_err(|err| PluginStoreError::io("failed to read plugin.json", err))?
+                .map_err(|err| PluginStoreError::io(MANIFEST_UNREADABLE, err))?
         }
         InstallManifest::Fallback(contents) => contents.to_string(),
     };
@@ -104,7 +107,7 @@ fn plugin_manifest_version_for_source(
 
 pub(super) fn plugin_manifest_version_from_text(contents: &str) -> Result<Option<String>, PluginStoreError> {
     let manifest: RawPluginManifestVersion = serde_json::from_str(contents)
-        .map_err(|err| PluginStoreError::Invalid(format!("failed to parse plugin.json: {err}")))?;
+        .map_err(manifest_unparsable)?;
     let Some(version) = manifest.version else {
         return Ok(None);
     };
@@ -120,4 +123,8 @@ pub(super) fn plugin_manifest_version_from_text(contents: &str) -> Result<Option
         ));
     }
     Ok(Some(version.to_string()))
+}
+
+fn manifest_unparsable(err: serde_json::Error) -> PluginStoreError {
+    PluginStoreError::Invalid(format!("failed to parse plugin.json: {err}"))
 }

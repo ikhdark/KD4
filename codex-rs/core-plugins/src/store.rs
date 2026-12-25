@@ -49,6 +49,13 @@ const INSTALL_OWNER_FILE: &str = ".codex-install-owner";
 const PLUGIN_INSTALL_METADATA_FILE: &str = ".codex-plugin-install.json";
 const MAX_PLUGIN_INSTALL_METADATA_BYTES: usize = 65_536;
 
+const CACHE_ROOT_UNRESOLVED: &str = "failed to resolve plugin cache root";
+const ENTRY_UNAVAILABLE: &str = "plugin cache entry is busy or unavailable";
+const ENTRY_NOT_INSPECTED: &str = "failed to inspect plugin cache entry";
+const ENTRY_WITHOUT_NAME: &str = "plugin cache entry has no name";
+const TRANSACTION_NOT_RECOVERED: &str = "failed to recover plugin transaction";
+const PUBLICATION_STATE_NOT_INSPECTED: &str = "failed to inspect plugin publication state";
+
 /// Whether an entry beside plugin cache roots is reserved store state (a live transaction, or
 /// one preserved after a failed rollback) rather than a plugin cache root.
 pub(crate) fn is_reserved_plugin_cache_entry(file_name: &str) -> bool {
@@ -93,7 +100,7 @@ impl PluginStore {
 
     pub fn try_new(codex_home: PathBuf) -> Result<Self, PluginStoreError> {
         let root = AbsolutePathBuf::from_absolute_path_checked(codex_home.join(PLUGINS_CACHE_DIR))
-            .map_err(|err| PluginStoreError::io("failed to resolve plugin cache root", err))?;
+            .map_err(|err| PluginStoreError::io(CACHE_ROOT_UNRESOLVED, err))?;
         let data_root =
             AbsolutePathBuf::from_absolute_path_checked(codex_home.join(PLUGINS_DATA_DIR))
                 .map_err(|err| PluginStoreError::io("failed to resolve plugin data root", err))?;
@@ -150,7 +157,7 @@ impl PluginStore {
     }
 
     fn lock_committed_plugin(&self, base: &AbsolutePathBuf) -> Result<fs::File, PluginStoreError> {
-        let busy = |err| PluginStoreError::io("plugin cache entry is busy or unavailable", err);
+        let busy = |err| PluginStoreError::io(ENTRY_UNAVAILABLE, err);
         let entry_lock = try_read_plugin_cache_entry(base.as_path()).map_err(busy)?;
         let record = transaction_record_path(base.as_path())
             .map_err(|err| PluginStoreError::io("failed to locate plugin transaction", err))?;
@@ -162,13 +169,13 @@ impl PluginStore {
             drop(entry_lock);
             let exclusive = try_lock_plugin_cache_entry(base.as_path()).map_err(busy)?;
             self.recover_under_entry_lock(base.as_path())
-                .map_err(|err| PluginStoreError::io("failed to recover plugin transaction", err))?;
+                .map_err(|err| PluginStoreError::io(TRANSACTION_NOT_RECOVERED, err))?;
             exclusive
         } else {
             entry_lock
         };
         if base.join(INSTALL_OWNER_FILE).as_path().try_exists()
-            .map_err(|err| PluginStoreError::io("failed to inspect plugin publication state", err))? {
+            .map_err(|err| PluginStoreError::io(PUBLICATION_STATE_NOT_INSPECTED, err))? {
             return Err(PluginStoreError::Invalid("plugin installation is not committed; reinstall the plugin".to_string()));
         }
         Ok(entry_lock)
@@ -250,7 +257,7 @@ impl PluginStore {
             || {
                 let guard = before_publication()?;
                 if target.as_path().try_exists()
-                    .map_err(|err| PluginStoreError::io("failed to inspect plugin cache entry", err))?
+                    .map_err(|err| PluginStoreError::io(ENTRY_NOT_INSPECTED, err))?
                     && !is_remote_publication(target.as_path())?
                 {
                     return Err(PluginStoreError::Invalid(
@@ -404,7 +411,7 @@ fn open_plugin_cache_entry_lock(target_root: &Path) -> io::Result<fs::File> {
     let parent = fs::canonicalize(parent)?;
     let name = target_root
         .file_name()
-        .ok_or_else(|| io::Error::other("plugin cache entry has no name"))?;
+        .ok_or_else(|| io::Error::other(ENTRY_WITHOUT_NAME))?;
     let mut lock_name = std::ffi::OsString::from(".plugin-lock-");
     lock_name.push(name);
     let file = fs::File::options()
@@ -414,4 +421,8 @@ fn open_plugin_cache_entry_lock(target_root: &Path) -> io::Result<fs::File> {
         .write(true)
         .open(parent.join(lock_name))?;
     Ok(file)
+}
+
+fn cache_path_without_parent(path: &Path) -> PluginStoreError {
+    PluginStoreError::Invalid(format!("plugin cache path has no parent: {}", path.display()))
 }

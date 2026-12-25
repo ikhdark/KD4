@@ -44,6 +44,9 @@ pub(super) const CURATED_TREE_REVISION: &str = ".codex-curated-revision";
 
 const CURATED_PREVIOUS_TREE: &str = ".tmp/plugins.previous";
 
+/// `read_curated_plugins_sha` found no checkout to install or refresh from.
+pub(crate) const CURATED_SHA_UNAVAILABLE: &str = "local curated marketplace sha is not available";
+
 pub fn read_curated_plugins_sha(codex_home: &Path) -> Option<String> {
     read_tree_revision(codex_home).ok().flatten()
 }
@@ -60,7 +63,7 @@ pub(crate) fn lock_curated_plugins_startup_sync(codex_home: &Path) -> Result<Fil
         .map_err(|err| format!("failed to lock curated plugins sync: {err}"))?;
     if curated_checkout_needs_restore(codex_home)? {
         let publication = open_curated_lock(codex_home, CURATED_PLUGINS_PUBLICATION_LOCK_FILE, "publication")?;
-        publication.lock().map_err(|err| format!("failed to lock curated plugins publication: {err}"))?;
+        publication.lock().map_err(publication_not_locked)?;
         restore_curated_checkout(codex_home)?;
     }
     Ok(file)
@@ -72,7 +75,7 @@ pub(crate) fn lock_curated_plugins_startup_sync(codex_home: &Path) -> Result<Fil
 pub(crate) fn lock_curated_plugins_catalog(codex_home: &Path) -> Result<File, String> {
     let file = open_curated_lock(codex_home, CURATED_PLUGINS_PUBLICATION_LOCK_FILE, "publication")?;
     file.lock_shared()
-        .map_err(|err| format!("failed to lock curated plugins publication: {err}"))?;
+        .map_err(publication_not_locked)?;
     if !curated_checkout_needs_restore(codex_home)? {
         return Ok(file);
     }
@@ -80,8 +83,20 @@ pub(crate) fn lock_curated_plugins_catalog(codex_home: &Path) -> Result<File, St
     let _snapshot = lock_curated_plugins_startup_sync(codex_home)?;
     let file = open_curated_lock(codex_home, CURATED_PLUGINS_PUBLICATION_LOCK_FILE, "publication")?;
     file.lock_shared()
-        .map_err(|err| format!("failed to lock curated plugins publication: {err}"))?;
+        .map_err(publication_not_locked)?;
     Ok(file)
+}
+
+fn publication_not_locked(err: io::Error) -> String {
+    format!("failed to lock curated plugins publication: {err}")
+}
+
+/// The checkout path is a root, so nothing can be staged beside it.
+pub(super) fn curated_repo_without_parent(repo_path: &Path) -> String {
+    format!(
+        "failed to determine curated plugins parent directory for {}",
+        repo_path.display()
+    )
 }
 
 pub(super) fn open_curated_lock(codex_home: &Path, relative: &str, context: &str) -> Result<File, String> {
@@ -205,10 +220,7 @@ pub(super) fn activate_curated_repo(
     publish_curated_plugins_sha(embedded, &tree_sha).map_err(SyncError::Local)?;
     let staged_sha = stage_curated_plugins_sha(&sha_path, revision).map_err(SyncError::Local)?;
     let parent = repo_path.parent().ok_or_else(|| {
-        SyncError::Local(format!(
-            "failed to determine curated plugins parent directory for {}",
-            repo_path.display()
-        ))
+        SyncError::Local(curated_repo_without_parent(&repo_path))
     })?;
     let previous = refresh.home.join(CURATED_PREVIOUS_TREE);
     let retired = tempfile::Builder::new().prefix("plugins-backup-").tempdir_in(parent)

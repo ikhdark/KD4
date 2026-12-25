@@ -39,6 +39,7 @@ pub use crate::loader::apps::plugin_app_declarations_from_value;
 pub use capabilities::plugin_capability_summary_from_root;
 pub use materialize::MaterializedMarketplacePluginSource;
 pub use materialize::materialize_marketplace_plugin_source;
+pub(crate) use materialize::materialized_path_unresolved;
 pub(crate) use remote_projection::ProjectedPlugins;
 pub(crate) use remote_projection::project_remote_installed_plugins;
 pub(crate) use remote_projection::remote_installed_plugin_seed_to_config;
@@ -271,14 +272,14 @@ async fn load_plugin(
     let root_for_manifest = plugin_root.clone();
     let manifest = tokio::task::spawn_blocking(move || {
         if !root_for_manifest.as_path().is_dir() {
-            return Err("path does not exist or is not a directory".to_string());
+            return Err(crate::manifest::PLUGIN_ROOT_MISSING.to_string());
         }
         let manifest = load_plugin_manifest(root_for_manifest.as_path())
-            .ok_or_else(|| "missing or invalid plugin.json".to_string())?;
+            .ok_or_else(|| crate::manifest::PLUGIN_MANIFEST_UNUSABLE.to_string())?;
         Ok(manifest)
     })
     .await
-    .unwrap_or_else(|err| Err(format!("failed to read plugin manifest: {err}")));
+    .unwrap_or_else(|err| Err(format!("{}: {err}", crate::manifest::PLUGIN_MANIFEST_READ_FAILED)));
     let manifest = match manifest {
         Ok(manifest) => manifest,
         Err(err) => {
@@ -326,9 +327,14 @@ async fn load_plugin(
             retryable_failure |= hooks.retryable_failure;
         }
         Err(err) => {
-            loaded_plugin.error = Some(format!("failed to read plugin hooks: {err}"));
+            loaded_plugin.error = Some(plugin_hooks_unreadable(err));
             retryable_failure = true;
         }
     }
     (loaded_plugin, retryable_failure)
+}
+
+/// The task that loads the hooks of one plugin ended without a result.
+pub(crate) fn plugin_hooks_unreadable(err: impl std::fmt::Display) -> String {
+    format!("failed to read plugin hooks: {err}")
 }

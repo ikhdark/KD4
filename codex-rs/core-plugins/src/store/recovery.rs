@@ -105,7 +105,7 @@ pub(crate) fn plugin_cache_entry_from_transaction_record(file_name: &str) -> Opt
 }
 
 pub(super) fn transaction_record_path(target: &Path) -> io::Result<PathBuf> {
-    let name = target.file_name().ok_or_else(|| io::Error::other("plugin cache entry has no name"))?;
+    let name = target.file_name().ok_or_else(|| io::Error::other(super::ENTRY_WITHOUT_NAME))?;
     let mut prefixed = std::ffi::OsString::from(TRANSACTION_RECORD_PREFIX);
     prefixed.push(name);
     Ok(target.with_file_name(prefixed))

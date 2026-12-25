@@ -83,7 +83,7 @@ pub enum RemotePluginCatalogError {
         actual_enabled: bool,
     },
 
-    #[error("invalid plugin path `{path}`: {reason}")]
+    #[error("{}", crate::plugin_bundle_archive::invalid_plugin_path(.path, .reason))]
     InvalidPluginPath { path: PathBuf, reason: String },
 
     #[error("remote plugin `{remote_plugin_id}` is not available for plugin/share/checkout")]

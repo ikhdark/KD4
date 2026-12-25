@@ -12,6 +12,8 @@ use crate::manager::lifecycle::PluginInstallError;
 use crate::marketplace::MarketplaceError;
 use crate::store::PluginStoreError;
 
+const REMOTE_IDENTITY_UNREADABLE: &str = "failed to read persisted remote plugin identity";
+
 impl PluginsManager {
     pub(super) fn cached_remote_plugin_id(&self, plugin_id: &PluginId) -> Option<String> {
         let cache = self.remote_installed_plugins_cache.read()
@@ -36,7 +38,7 @@ impl PluginsManager {
                     target: "codex_core_plugins::manager",
                     plugin_id = %plugin_id.as_key(),
                     error = %err,
-                    "failed to read persisted remote plugin identity"
+                    "{REMOTE_IDENTITY_UNREADABLE}"
                 );
                 None
             }
@@ -87,7 +89,7 @@ impl PluginsManager {
                 Ok(Err(err)) => {
                     warn!(
                         target: "codex_core_plugins::manager",
-                        plugin_id = %plugin_id.as_key(), error = %err, "failed to read persisted remote plugin identity"
+                        plugin_id = %plugin_id.as_key(), error = %err, "{REMOTE_IDENTITY_UNREADABLE}"
                     );
                     None
                 }

@@ -30,6 +30,9 @@ const CURATED_PLUGINS_MAX_ARCHIVE_BYTES: usize = 50 * 1024 * 1024;
 const CURATED_PLUGINS_MAX_EXTRACTED_BYTES: u64 = 250 * 1024 * 1024;
 const CURATED_PLUGINS_MAX_ARCHIVE_ENTRIES: usize = 20_000;
 
+const DOWNLOADING_EXPORT_ARCHIVE: &str = "downloading the curated plugins export archive";
+const EXTRACTING_ARCHIVE: &str = "extracting the curated plugins archive";
+
 #[derive(Debug, Deserialize)]
 struct GitHubRepositorySummary {
     default_branch: String,
@@ -97,7 +100,7 @@ pub(super) fn sync_openai_plugins_repo_via_backup_archive(
     let zipball_bytes = run_curated_http(
         &runtime,
         refresh.deadline,
-        "downloading the curated plugins export archive",
+        DOWNLOADING_EXPORT_ARCHIVE,
         fetch_curated_repo_backup_archive_zip(backup_archive_api_url, http_clients, refresh.deadline),
     )?;
     extract_zipball_to_dir(&zipball_bytes, staged_repo_dir.path(), refresh.deadline)?;
@@ -214,7 +217,7 @@ async fn fetch_curated_repo_backup_archive_zip(
         )));
     }
 
-    deadline.remaining("downloading the curated plugins export archive")?;
+    deadline.remaining(DOWNLOADING_EXPORT_ARCHIVE)?;
     fetch_public_bytes(
         http_clients,
         &export_response.download_url,
@@ -314,6 +317,24 @@ fn read_git_ref_sha(git_dir: &Path, reference: &str) -> Result<String, String> {
     ))
 }
 
+fn request_failed(context: &str, url: impl std::fmt::Display, err: impl std::fmt::Display) -> String {
+    format!("failed to {context} from {url}: {err}")
+}
+
+fn response_unreadable(
+    context: &str,
+    url: impl std::fmt::Display,
+    err: impl std::fmt::Display,
+) -> String {
+    format!("failed to read {context} response from {url}: {err}")
+}
+
+fn entry_escapes_destination(entry: impl std::fmt::Display) -> SyncError {
+    SyncError::Archive(format!(
+        "curated plugins zip entry `{entry}` escapes extraction root"
+    ))
+}
+
 async fn fetch_github_text(
     http_clients: &RouteAwareClientPool,
     url: &str,
@@ -322,11 +343,11 @@ async fn fetch_github_text(
     let response = github_request(http_clients, url)
         .send()
         .await
-        .map_err(|err| format!("failed to {context} from {url}: {err}"))?;
+        .map_err(|err| request_failed(context, url, err))?;
     let body =
         crate::remote::read_plugin_http_response(response, crate::remote::MAX_PLUGIN_JSON_BYTES)
             .await
-            .map_err(|err| format!("failed to read {context} response from {url}: {err}"))?;
+            .map_err(|err| response_unreadable(context, url, err))?;
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
@@ -338,11 +359,11 @@ async fn fetch_github_bytes(
     let response = github_request(http_clients, url)
         .send()
         .await
-        .map_err(|err| format!("failed to {context} from {url}: {err}"))?;
+        .map_err(|err| request_failed(context, url, err))?;
     let body =
         crate::remote::read_plugin_http_response(response, CURATED_PLUGINS_MAX_ARCHIVE_BYTES)
             .await
-            .map_err(|err| format!("failed to read {context} response from {url}: {err}"))?;
+            .map_err(|err| response_unreadable(context, url, err))?;
     Ok(body)
 }
 
@@ -356,11 +377,11 @@ async fn fetch_public_text(
         .timeout(CURATED_PLUGINS_BACKUP_ARCHIVE_TIMEOUT)
         .send()
         .await
-        .map_err(|err| format!("failed to {context} from {url}: {err}"))?;
+        .map_err(|err| request_failed(context, url, err))?;
     let body =
         crate::remote::read_plugin_http_response(response, crate::remote::MAX_PLUGIN_JSON_BYTES)
             .await
-            .map_err(|err| format!("failed to read {context} response from {url}: {err}"))?;
+            .map_err(|err| response_unreadable(context, url, err))?;
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
@@ -389,16 +410,18 @@ async fn fetch_public_bytes(
         })
         .send()
         .await
-        .map_err(|err| format!("failed to {context} from {safe_url}: {}", err.without_url()))?;
+        .map_err(|err| request_failed(context, &safe_url, err.without_url()))?;
     let body =
         crate::remote::read_plugin_http_response(response, CURATED_PLUGINS_MAX_ARCHIVE_BYTES)
             .await
             .map_err(|err| match err {
                 // A server can echo the signed URL or its credentials in arbitrary body text.
-                crate::remote::PluginHttpResponseError::Status { status, .. } => format!(
-                    "failed to read {context} response from {safe_url}: HTTP status {status} [response body omitted]"
+                crate::remote::PluginHttpResponseError::Status { status, .. } => response_unreadable(
+                    context,
+                    &safe_url,
+                    format_args!("HTTP status {status} [response body omitted]"),
                 ),
-                err => format!("failed to read {context} response from {safe_url}: {err}"),
+                err => response_unreadable(context, &safe_url, err),
             })?;
     Ok(body)
 }
@@ -440,7 +463,7 @@ fn extract_zipball_to_dir(
     let mut extracted_bytes = 0;
     let mut buffer = [0; 64 * 1024];
     for index in 0..archive.len() {
-        deadline.remaining("extracting the curated plugins archive")?;
+        deadline.remaining(EXTRACTING_ARCHIVE)?;
         let mut entry = archive.by_index(index).map_err(|err| {
             SyncError::Archive(format!("failed to read curated plugins zip entry: {err}"))
         })?;
@@ -458,12 +481,11 @@ fn extract_zipball_to_dir(
             )));
         }
         let Some(relative_path) = entry.enclosed_name() else {
-            return Err(SyncError::Archive(format!(
-                "curated plugins zip entry `{}` escapes extraction root",
+            return Err(entry_escapes_destination(
                 entry
                     .name()
-                    .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()))
-            )));
+                    .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw())),
+            ));
         };
 
         let mut components = relative_path.components();
@@ -485,10 +507,7 @@ fn extract_zipball_to_dir(
         // A mid-path `C:name` segment passes `enclosed_name` as an ordinary
         // segment but is a drive prefix once pushed, replacing `destination`.
         if !output_path.starts_with(destination) {
-            return Err(SyncError::Archive(format!(
-                "curated plugins zip entry `{}` escapes extraction root",
-                relative_path.display()
-            )));
+            return Err(entry_escapes_destination(relative_path.display()));
         }
         if entry.is_dir() {
             std::fs::create_dir_all(&output_path).map_err(|err| {
@@ -506,7 +525,7 @@ fn extract_zipball_to_dir(
             archive_output_path_error(&output_path, /*directory*/ false, err)
         })?;
         loop {
-            deadline.remaining("extracting the curated plugins archive")?;
+            deadline.remaining(EXTRACTING_ARCHIVE)?;
             let remaining = CURATED_PLUGINS_MAX_EXTRACTED_BYTES - extracted_bytes;
             let limit = (remaining + 1).min(buffer.len() as u64) as usize;
             let copied = match entry.read(&mut buffer[..limit]) {

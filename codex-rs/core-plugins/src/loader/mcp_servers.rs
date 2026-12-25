@@ -13,6 +13,8 @@ use crate::loader::capabilities::default_config_path;
 use crate::manifest::PluginManifestMcpServers;
 use crate::manifest::PluginManifestPaths;
 
+const MANIFEST_MCP_OBJECT_INVALID: &str = "failed to parse plugin manifest MCP object";
+
 const DEFAULT_MCP_CONFIG_FILE: &str = ".mcp.json";
 
 fn apply_plugin_mcp_server_policy(config: &mut McpServerConfig, policy: &PluginMcpServerConfig) {
@@ -195,10 +197,10 @@ fn load_mcp_servers_from_manifest_object(
             warn!(
                 target: "codex_core_plugins::loader",
                 plugin = %plugin_root.display(),
-                "failed to parse plugin manifest MCP object: {err}"
+                "{MANIFEST_MCP_OBJECT_INVALID}: {err}"
             );
             return PluginMcpDiscovery {
-                warnings: vec!["failed to parse plugin manifest MCP object".to_string()],
+                warnings: vec![MANIFEST_MCP_OBJECT_INVALID.to_string()],
                 ..Default::default()
             };
         }
