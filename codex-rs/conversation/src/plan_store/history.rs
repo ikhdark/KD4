@@ -1,4 +1,4 @@
-//! Encode staged plan snapshots and validate their ordered replay.
+//! Encode staged plan snapshots and validate their ordered replay. Owns the list of lineage maps.
 
 use super::PlanLineage;
 use super::PlanRequirement;
@@ -113,6 +113,15 @@ macro_rules! plan_lineage_maps {
             )+
             #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
             resolved_requirements: BTreeMap<String, bool>,
+        }
+
+        impl PlanLineage {
+            /// Destructuring without `..` makes a new lineage field fail to
+            /// compile until this macro lists it for every rule it generates.
+            pub(super) fn is_empty(&self) -> bool {
+                let Self { $($field,)+ resolved_requirements, lineage_gap: _ } = self;
+                $($field.is_empty() &&)+ resolved_requirements.is_empty()
+            }
         }
 
         impl LineageDigest {

@@ -165,16 +165,6 @@ impl PlanLineage {
         });
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.requirements.is_empty()
-            && self.step_requirements.is_empty()
-            && self.step_identities.is_empty()
-            && self.resolved_requirements.is_empty()
-            && self.step_revisions.is_empty()
-            && self.accepted_supersessions.is_empty()
-
-    }
-
     /// Model-facing checklist identity; durable snapshots retain scope history.
     pub fn checklist_metadata(&self) -> Self {
         Self {
