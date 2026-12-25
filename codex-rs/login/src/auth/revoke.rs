@@ -18,9 +18,11 @@ use crate::auth_body::OAUTH_ERROR_BODY_LIMIT;
 use crate::auth_body::bounded_auth_response;
 use crate::auth::request_deadline::AuthRequestDeadline;
 use crate::default_client::create_default_auth_client;
+use crate::oauth_login::DEFAULT_ISSUER;
+use crate::oauth_login::REVOKE_ENDPOINT_PATH;
+use crate::oauth_login::TOKEN_ENDPOINT_PATH;
 use crate::outbound_proxy::AuthRouteConfig;
 
-const REVOKE_TOKEN_URL: &str = "https://auth.openai.com/oauth/revoke";
 pub const REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR: &str = "CODEX_REVOKE_TOKEN_URL_OVERRIDE";
 const REVOKE_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -58,7 +60,7 @@ pub(super) async fn revoke_auth_tokens(
     let deadline = AuthRequestDeadline::new(REVOKE_HTTP_TIMEOUT);
     let context = auth_dot_json.and_then(|auth| auth.oauth_context.as_ref());
     let endpoint = match context {
-        Some(context) => context.endpoint("/oauth/revoke")?,
+        Some(context) => context.endpoint(REVOKE_ENDPOINT_PATH)?,
         None => revoke_token_endpoint()?,
     };
     let client_id = match kind {
@@ -150,13 +152,13 @@ fn revoke_token_endpoint() -> std::io::Result<String> {
         });
     }
 
-    Ok(REVOKE_TOKEN_URL.to_string())
+    Ok(format!("{DEFAULT_ISSUER}{REVOKE_ENDPOINT_PATH}"))
 }
 
 fn derive_revoke_token_endpoint(refresh_endpoint: &str) -> Option<String> {
     let mut url = url::Url::parse(refresh_endpoint).ok()?;
-    let prefix = url.path().strip_suffix("/oauth/token")?;
-    url.set_path(&format!("{prefix}/oauth/revoke"));
+    let prefix = url.path().strip_suffix(TOKEN_ENDPOINT_PATH)?;
+    url.set_path(&format!("{prefix}{REVOKE_ENDPOINT_PATH}"));
     url.set_query(None);
     url.set_fragment(None);
     Some(url.to_string())

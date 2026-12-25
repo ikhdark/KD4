@@ -11,6 +11,7 @@ use super::AuthDotJson;
 use super::AuthManager;
 use crate::auth::storage::AuthStorage;
 use crate::auth::storage::create_auth_storage;
+use crate::oauth_login::TOKEN_ENDPOINT_PATH;
 use crate::token_data::TokenData;
 use crate::token_data::access_token_expiration;
 use crate::token_data::validate_chatgpt_tokens;
@@ -61,7 +62,7 @@ impl CodexAuth {
         })?;
         validate_chatgpt_tokens(&tokens.access_token, &tokens.refresh_token)?;
         if let Some(context) = &auth_dot_json.oauth_context {
-            context.endpoint("/oauth/token")?;
+            context.endpoint(TOKEN_ENDPOINT_PATH)?;
         }
         // Refresh owns a route-aware pool; a client built while loading cached
         // credentials was never used by that request or any other auth consumer.

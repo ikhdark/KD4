@@ -19,12 +19,13 @@ use crate::auth_body::BoundedAuthBodyError;
 use crate::auth_body::OAUTH_ERROR_BODY_LIMIT;
 use crate::auth_body::OAUTH_TOKEN_BODY_LIMIT;
 use crate::auth_body::bounded_auth_response;
+use crate::oauth_login::DEFAULT_ISSUER;
+use crate::oauth_login::TOKEN_ENDPOINT_PATH;
 use crate::outbound_proxy::AuthRouteConfig;
 use crate::token_data::IdTokenInfo;
 use crate::token_data::access_token_expiration;
 use crate::token_data::parse_chatgpt_jwt_claims;
 
-const REFRESH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 pub const REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR: &str = "CODEX_REFRESH_TOKEN_URL_OVERRIDE";
 
 const REFRESH_TOKEN_EXPIRED_MESSAGE: &str = "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.";
@@ -43,7 +44,7 @@ impl OAuthRefreshAuthority {
     pub(super) fn from_context(context: Option<&OAuthContext>) -> std::io::Result<Self> {
         Ok(match context {
             Some(context) => Self {
-                endpoint: context.endpoint("/oauth/token")?,
+                endpoint: context.endpoint(TOKEN_ENDPOINT_PATH)?,
                 client_id: context.client_id.clone(),
             },
             None => Self {
@@ -225,5 +226,5 @@ pub(super) fn malformed_refresh_response() -> std::io::Error {
 
 fn refresh_token_endpoint() -> String {
     std::env::var(REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR)
-        .unwrap_or_else(|_| REFRESH_TOKEN_URL.to_string())
+        .unwrap_or_else(|_| format!("{DEFAULT_ISSUER}{TOKEN_ENDPOINT_PATH}"))
 }

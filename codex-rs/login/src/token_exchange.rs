@@ -14,6 +14,7 @@ use crate::auth_body::OAUTH_ERROR_BODY_LIMIT;
 use crate::auth_body::OAUTH_TOKEN_BODY_LIMIT;
 use crate::auth_body::bounded_auth_response;
 use crate::default_client::create_raw_auth_client_pool;
+use crate::oauth_login::TOKEN_ENDPOINT_PATH;
 use crate::outbound_proxy::AuthRouteConfig;
 use crate::pkce::PkceCodes;
 use error_redaction::parse_token_endpoint_error;
@@ -80,7 +81,7 @@ async fn exchange_code_for_tokens_unbounded(
     auth_route_config: &AuthRouteConfig,
 ) -> io::Result<ExchangedTokens> {
     let client = create_raw_auth_client_pool(auth_route_config);
-    let token_endpoint = format!("{}/oauth/token", issuer.trim_end_matches('/'));
+    let token_endpoint = format!("{}{TOKEN_ENDPOINT_PATH}", issuer.trim_end_matches('/'));
     info!(target: LOG_TARGET,
         issuer = %sanitize_url_for_logging(issuer),
         token_endpoint = %sanitize_url_for_logging(&token_endpoint),

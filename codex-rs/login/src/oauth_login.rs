@@ -20,6 +20,9 @@ use crate::token_data::parse_chatgpt_jwt_claims;
 use crate::token_exchange::ExchangedTokens;
 
 pub(super) const DEFAULT_ISSUER: &str = "https://auth.openai.com";
+/// Paths of the issuer's endpoints, for the default issuer and any stored one.
+pub(super) const TOKEN_ENDPOINT_PATH: &str = "/oauth/token";
+pub(super) const REVOKE_ENDPOINT_PATH: &str = "/oauth/revoke";
 pub(super) const DEFAULT_PORT: u16 = 1455;
 
 /// Options for launching the local login callback server.
@@ -67,7 +70,7 @@ pub(crate) fn normalize_login_options(opts: &mut ServerOptions) -> io::Result<()
         issuer: issuer.as_str().trim_end_matches('/').to_owned(),
         client_id: opts.client_id.clone(),
     };
-    context.endpoint("/oauth/token")?;
+    context.endpoint(TOKEN_ENDPOINT_PATH)?;
     opts.issuer = context.issuer;
     Ok(())
 }
@@ -106,7 +109,7 @@ pub(crate) async fn persist_tokens_async(
             client_id: opts.client_id.clone(),
         });
     if let Some(context) = &oauth_context {
-        context.endpoint("/oauth/token")?;
+        context.endpoint(TOKEN_ENDPOINT_PATH)?;
     }
     tokio::task::spawn_blocking(move || {
         let id_token = parse_chatgpt_jwt_claims(&id_token).map_err(io::Error::other)?;
