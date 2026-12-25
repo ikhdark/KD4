@@ -12,17 +12,21 @@ use super::successful_exact_selector_result;
 
 /// The extra lookbehind byte distinguishes a clipped first line from a line
 /// boundary without scanning the prefix. Neither it nor the prefix is delivered.
+fn tail_range() -> String {
+    format!("tail requires 1..{ARTIFACT_TAIL_MAX_LINES} lines and 1..{ARTIFACT_TAIL_MAX_BYTES} max_bytes")
+}
+
 pub(crate) fn tail_window_limit(
     selector: &ToolOutputSelector,
     source_budget: usize,
-) -> Result<usize, &'static str> {
+) -> Result<usize, String> {
     let ToolOutputSelector::Tail { lines, max_bytes } = selector else {
-        return Err("expected a tail selector");
+        return Err("expected a tail selector".into());
     };
     if !(1..=ARTIFACT_TAIL_MAX_LINES).contains(lines)
         || !(1..=ARTIFACT_TAIL_MAX_BYTES).contains(max_bytes)
     {
-        return Err("tail requires 1..2000 lines and 1..1048576 max_bytes");
+        return Err(tail_range());
     }
     Ok((*max_bytes).min(source_budget).saturating_add(1))
 }

@@ -1,7 +1,7 @@
 //! Deadline-bounded symbol, enclosing-item and diagnostic candidate lookup.
 use std::time::Instant;
 
-use super::{CodeItem, FileSelector, PARSE_LIMIT_MESSAGE, StructureSelector};
+use super::{CodeItem, FileSelector, StructureSelector, parse_limit_message};
 use crate::ToolOutputSelector;
 
 pub(super) enum LookupError {
@@ -298,11 +298,12 @@ fn display_symbol(name: &str) -> String {
     format!("{prefix:?}{omitted}")
 }
 
+fn ambiguous_symbol_message(symbol: impl std::fmt::Display) -> String {
+    format!("symbol {symbol} is ambiguous; use a qualified name such as Type::method or <Type as Trait>::method (Python/JavaScript/TypeScript/TSX/PowerShell: Class.method), or enclosing with a known line")
+}
+
 fn ambiguous_symbol(name: &str) -> LookupError {
-    LookupError::InvalidRange(format!(
-        "symbol {} is ambiguous; use a qualified name such as Type::method or <Type as Trait>::method (Python/JavaScript/TypeScript/TSX/PowerShell: Class.method), or enclosing with a known line",
-        display_symbol(name),
-    ))
+    LookupError::InvalidRange(ambiguous_symbol_message(display_symbol(name)))
 }
 
 // A scan can stop early, but a stopped scan can never prove uniqueness or absence.
@@ -311,6 +312,16 @@ fn within_deadline(items: &[CodeItem], deadline: Instant) -> impl Iterator<Item 
         index % 128 != 0 || Instant::now() < deadline
     }).map(|(_, item)| item)
 }
+
+const IMPORT_CANDIDATES_ARE_LEXICAL: &str =
+    " Candidates are lexical token matches in import declarations, not resolved imports or re-exports. Check aliases, scope and cfg before following a possible owner.";
+const IMPORT_SCAN_BUDGET_EXCEEDED: &str =
+    " Some imports exceeded the diagnostic scan budget; use fixed-string search for the name.";
+const OUTLINE_IS_A_SECTION: &str = " Request the outline as a section, not a symbol.";
+const UNINDEXED_ITEMS: &str =
+    " Assignments, fields, variants and generated items may not be indexed. Use fixed-string search or lines for exact source.";
+const NEARBY_ITEMS_ARE_NOT_ENCLOSURES: &str = " Candidates are nearby code items, not verified enclosures.";
+const CANDIDATE_SEARCH_STOPPED: &str = " Candidate search stopped at the structural deadline.";
 
 pub(super) fn lookup_candidates(
     items: &[CodeItem],
@@ -384,11 +395,11 @@ pub(super) fn lookup_candidates(
                 }
             }
             if found {
-                message.push_str(" Candidates are lexical token matches in import declarations, not resolved imports or re-exports. Check aliases, scope and cfg before following a possible owner.");
+                message.push_str(IMPORT_CANDIDATES_ARE_LEXICAL);
             }
             if skipped {
                 complete = false;
-                message.push_str(" Some imports exceeded the diagnostic scan budget; use fixed-string search for the name.");
+                message.push_str(IMPORT_SCAN_BUDGET_EXCEEDED);
             }
         }
         if !found && Instant::now() < deadline {
@@ -396,9 +407,9 @@ pub(super) fn lookup_candidates(
                 count += 1;
                 candidates.push(serde_json::json!({"qualified_name":"outline",
                     "selector":{"kind":"section", "id":"outline"}}));
-                message.push_str(" Request the outline as a section, not a symbol.");
+                message.push_str(OUTLINE_IS_A_SECTION);
             } else {
-                message.push_str(" Assignments, fields, variants and generated items may not be indexed. Use fixed-string search or lines for exact source.");
+                message.push_str(UNINDEXED_ITEMS);
             }
         }
     } else if let FileSelector::Structure(StructureSelector::Enclosing { line }) = selector {
@@ -423,11 +434,11 @@ pub(super) fn lookup_candidates(
             "selector":{"kind":"lines","start":item.start_line,"end":item.end_line}
         })));
         if !candidates.is_empty() {
-            message.push_str(" Candidates are nearby code items, not verified enclosures.");
+            message.push_str(NEARBY_ITEMS_ARE_NOT_ENCLOSURES);
         }
     }
     if Instant::now() >= deadline {
-        message.push_str(" Candidate search stopped at the structural deadline.");
+        message.push_str(CANDIDATE_SEARCH_STOPPED);
     }
     (candidates, count, complete && Instant::now() < deadline)
 }
@@ -477,5 +488,5 @@ pub(super) fn resolve_item<'a>(
 }
 
 fn lookup_timeout() -> LookupError {
-    LookupError::InvalidRange(PARSE_LIMIT_MESSAGE.into())
+    LookupError::InvalidRange(parse_limit_message())
 }

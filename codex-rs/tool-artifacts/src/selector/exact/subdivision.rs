@@ -60,6 +60,9 @@ pub(crate) fn aggregate_omitted_result(
     omitted
 }
 
+const EXACT_SELECTOR_TOO_LARGE: &str =
+    "exact selector exceeds the bounded response; retry only with continuation or child_selectors, never the parent selector";
+
 pub(crate) fn too_large_result(
     selector: ToolOutputSelector,
     range: CanonicalByteRange,
@@ -99,7 +102,7 @@ pub(crate) fn too_large_result(
         child_selectors: children,
         continuation: None,
         message: Some(
-            "exact selector exceeds the bounded response; retry only with continuation or child_selectors, never the parent selector"
+            EXACT_SELECTOR_TOO_LARGE
                 .to_string(),
         ),
     };

@@ -47,6 +47,10 @@ pub(crate) struct EvictionReceipt {
     pub(super) value: Value,
 }
 
+const REQUIRED_WORK_UNKNOWN: &str = "unknown; consult the owning history and original selectors";
+const AFTER_EVICTION: &str =
+    "Use already delivered output or inspect affected state; do not replay producer effects.";
+
 /// Called only after writer/protection admission, and never for a missing file.
 /// Receipt publication is advisory; it changes neither deletion nor recovery.
 pub(crate) fn record_eviction(path: &Path, reason: EvictionReason, before: Value, outcome: EvictionOutcome) {
@@ -70,9 +74,9 @@ pub(crate) fn record_eviction(path: &Path, reason: EvictionReason, before: Value
             "tool":"read_tool_output",
             "impact":outcome.impact(),
             "protected_history":false,
-            "required_work":"unknown; consult the owning history and original selectors",
+            "required_work":REQUIRED_WORK_UNKNOWN,
         }],
-        "next_action":"Use already delivered output or inspect affected state; do not replay producer effects.",
+        "next_action":AFTER_EVICTION,
     });
     tracing::info!(target: "codex_retention_pressure",
         thread_id = %path.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy(),

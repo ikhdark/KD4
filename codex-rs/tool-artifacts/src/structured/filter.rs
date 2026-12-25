@@ -50,18 +50,21 @@ pub(crate) fn valid_pointer(pointer: &str) -> bool {
             .any(|part| !part.starts_with(['0', '1']))
 }
 
+const MAX_OPERAND_BYTES: usize = 4096;
+const MAX_EXPONENT: i64 = 4096;
+
 fn decimal(number: &serde_json::Number) -> Result<bigdecimal::BigDecimal, String> {
     let text = number.to_string();
     // Bound both parsing and scale alignment during comparison. Oversized
     // operands are selector errors, never silently treated as non-matching.
-    if text.len() > 4096 {
-        return Err("numeric ordering operand exceeds 4096 bytes".into());
+    if text.len() > MAX_OPERAND_BYTES {
+        return Err(format!("numeric ordering operand exceeds {MAX_OPERAND_BYTES} bytes"));
     }
     let exponent = text.split(['e', 'E']).nth(1)
         .map(str::parse::<i64>).transpose()
         .map_err(|_| "numeric ordering exponent out of range")?.unwrap_or(0);
-    if !(-4096..=4096).contains(&exponent) {
-        return Err("numeric ordering exponent exceeds +/-4096".into());
+    if !(-MAX_EXPONENT..=MAX_EXPONENT).contains(&exponent) {
+        return Err(format!("numeric ordering exponent exceeds +/-{MAX_EXPONENT}"));
     }
     text.parse().map_err(|error| format!("invalid numeric ordering operand: {error}"))
 }

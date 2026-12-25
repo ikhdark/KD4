@@ -134,6 +134,9 @@ pub(super) struct ValidatedJsonPointers {
     unavailable_targets: BTreeMap<String, String>,
 }
 
+const INCOMPLETE_JSON_HAS_NO_ADDRESSES: &str =
+    "Incomplete JSON cannot establish unique semantic addresses; recover retained bytes.";
+
 impl ValidatedJsonPointers {
     pub(super) fn new(metadata: &LogicalArtifactMetadata, bytes: &[u8]) -> Self {
         // Small complete indexes remain transaction-local and reusable. Large
@@ -198,7 +201,7 @@ impl ValidatedJsonPointers {
     ) -> Self {
         let error = if !metadata.complete {
             Some(
-                "Incomplete JSON cannot establish unique semantic addresses; recover retained bytes.",
+                INCOMPLETE_JSON_HAS_NO_ADDRESSES,
             )
         } else if let Some(index) = &index {
             // Persisted pointers are only a cache. Hints may differ, but paths,

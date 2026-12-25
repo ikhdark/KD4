@@ -88,14 +88,16 @@ impl PendingCanonicalRetention {
     }
 }
 
+fn retention_failed(error: impl std::fmt::Display) -> String {
+    format!("canonical retention failed: {error}; do not replay effects")
+}
+
 pub(crate) fn observe_canonical_retention(path: &Path) -> Result<Option<ReadToolOutputError>, ReadToolOutputError> {
     let registry = lock_canonical_retention_registry();
     if registry.pending_canonical.contains_key(path) {
         return Err(ReadToolOutputError::StillWriting);
     }
-    Ok(registry.failed_canonical.get(path).map(|error| ReadToolOutputError::Io(format!(
-        "canonical retention failed: {error}; do not replay effects"
-    ))))
+    Ok(registry.failed_canonical.get(path).map(|error| ReadToolOutputError::Io(retention_failed(error))))
 }
 
 pub(crate) fn read_with_canonical_retention_failure<T>(
@@ -113,11 +115,14 @@ pub(crate) fn read_with_canonical_retention_failure<T>(
     }
 }
 
+const RETENTION_OWNER_ENDED: &str =
+    "canonical retention owner ended before settlement; do not replay effects";
+
 impl Drop for PendingCanonicalRetention {
     fn drop(&mut self) {
         if !self.settled {
             self.finish(Some(
-                "canonical retention owner ended before settlement; do not replay effects".into(),
+                RETENTION_OWNER_ENDED.into(),
             ));
         }
     }

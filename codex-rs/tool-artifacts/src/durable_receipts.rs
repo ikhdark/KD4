@@ -47,7 +47,7 @@ pub async fn create_durable_receipt_artifact(
             unavailable_ranges: normalized_unavailable_ranges(
                 canonical.exact_bytes, &canonical.unavailable_ranges, 0,
             ),
-            error: Some("durable receipt requires complete JSON of at most 64 KiB with a matching digest".into()),
+            error: Some(durable_receipt_requirements()),
         };
     }
     create_durable_recovery_artifact(codex_home, thread_id, canonical).await
@@ -147,6 +147,13 @@ pub async fn release_unpublished_durable_receipt_artifact(
 }
 
 const MAX_DURABLE_RECEIPT_BYTES: usize = 64 * 1024;
+
+fn durable_receipt_requirements() -> String {
+    format!(
+        "durable receipt requires complete JSON of at most {} KiB with a matching digest",
+        MAX_DURABLE_RECEIPT_BYTES / 1024,
+    )
+}
 
 fn decode_durable_receipt(bytes: &[u8]) -> Option<serde_json::Value> {
     if bytes.len() > MAX_DURABLE_RECEIPT_BYTES {

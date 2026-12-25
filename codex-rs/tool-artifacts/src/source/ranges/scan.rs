@@ -23,6 +23,9 @@ pub(super) struct Reader<'a> {
     pub size: Option<u64>,
 }
 
+const REVISION_CHANGED: &str =
+    "file revision changed or range incomplete during byte-range batch; no mixed-revision bytes delivered";
+
 impl Reader<'_> {
     pub async fn read(&mut self, start: u64, len: usize) -> Result<Vec<u8>, String> {
         let read = tokio::select! {
@@ -36,7 +39,7 @@ impl Reader<'_> {
             || self.revision.as_ref().is_some_and(|expected| expected != &read.revision)
             || read.bytes.len() as u64 != end.min(read.file_bytes).saturating_sub(start)
         {
-            return Err("file revision changed or range incomplete during byte-range batch; no mixed-revision bytes delivered".into());
+            return Err(REVISION_CHANGED.into());
         }
         self.size = Some(read.file_bytes);
         self.revision = Some(read.revision);
@@ -92,7 +95,16 @@ pub(super) struct Index {
     pub searches: BTreeMap<usize, Result<Hits, String>>,
     pub lines: usize,
     boundaries: BTreeMap<usize, u64>,
-    pub refusal: Option<&'static str>,
+    pub refusal: Option<String>,
+}
+
+const LIVE_TEXT_NEEDS_UTF8: &str =
+    "Live line/search selection requires displayable UTF-8; use revision-guarded bytes with encoding:hex or base64.";
+
+pub(super) const SCAN_BYTES: u64 = 512 * 1024 * 1024;
+
+fn scan_too_large() -> String {
+    format!("Live line/search scan exceeds {} MiB; use revision-guarded bytes.", SCAN_BYTES / (1024 * 1024))
 }
 
 impl Index {
@@ -124,9 +136,8 @@ impl Index {
         if index.searches.is_empty() && index.boundaries.is_empty() {
             return Ok(index);
         }
-        const SCAN_BYTES: u64 = 512 * 1024 * 1024;
         if size > SCAN_BYTES {
-            index.refusal = Some("Live line/search scan exceeds 512 MiB; use revision-guarded bytes.");
+            index.refusal = Some(scan_too_large());
             return Ok(index);
         }
         // One streaming pass serves the line windows and as many independent
@@ -154,7 +165,7 @@ impl Index {
                     utf8.drain(..valid);
                 }
                 _ => {
-                    index.refusal = Some("Live line/search selection requires displayable UTF-8; use revision-guarded bytes with encoding:hex or base64.");
+                    index.refusal = Some(LIVE_TEXT_NEEDS_UTF8.into());
                     return Ok(index);
                 }
             }

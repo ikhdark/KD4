@@ -65,6 +65,9 @@ pub(crate) fn successful_exact_selector_result(
     result
 }
 
+const JSON_ADDRESSES_UNAVAILABLE: &str =
+    "JSON semantic addresses are unavailable for this selection; raw snapshot bytes and sibling selections remain available";
+
 pub(crate) fn exact_selector_result(
     source: &SelectorSource<'_>,
     selector: ToolOutputSelector,
@@ -75,7 +78,7 @@ pub(crate) fn exact_selector_result(
     {
         return invalid_selector_result(
             selector,
-            "JSON semantic addresses are unavailable for this selection; raw snapshot bytes and sibling selections remain available",
+            JSON_ADDRESSES_UNAVAILABLE,
         );
     }
     let (range, children, directory_value) = match selector_range_and_children(&selector, source)

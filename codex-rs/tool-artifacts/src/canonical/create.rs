@@ -318,7 +318,7 @@ fn commit_create_canonical_output_artifact(
                 error: None,
             });
         }
-        Err(error) => return Ok(failed(format!("failed to inspect target artifact namespace: {error}"))),
+        Err(error) => return Ok(failed(crate::canonical::namespace_inspection_failed(error))),
     }
     // A complete source is protected in this same transaction, so it adds no
     // evictable cache bytes or entries. Do not scan every other thread (or

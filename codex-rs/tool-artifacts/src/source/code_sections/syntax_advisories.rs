@@ -80,6 +80,19 @@ pub fn javascript_extra_closer(before: &str, after: &str, deadline: Instant) -> 
     expression(&parse_source("fragment.js", &without, deadline)?).then_some(span.start)
 }
 
+const SYNTAX_COMPARISON_UNAVAILABLE: &str =
+    "Syntax comparison unavailable; no compilation or correctness evidence.";
+const SYNTAX_CHECK_BUDGET_EXHAUSTED: &str =
+    "Shared syntax-check time budget exhausted; this and later Rust/Python files in this patch were not compared. No compilation or correctness evidence.";
+
+fn possible_syntax_regression(
+    language: &str,
+    before_errors: impl std::fmt::Display,
+    after_errors: impl std::fmt::Display,
+) -> String {
+    format!("Possible {language} syntax regression: parser recovery errors increased from {before_errors} to {after_errors}. Parsing is not compilation or correctness evidence.")
+}
+
 /// Deliberately conservative: only an increased recovery count is advisory
 /// evidence of a possible regression. Equal/decreased counts may hide new errors,
 /// but must not blame moved or differently recovered pre-existing errors.
@@ -105,7 +118,7 @@ pub fn syntax_regression(
     let skipped = |reason| json!({
         "kind": "syntax_check_skipped", "path": path, "language": language,
         "advisory": true, "reason": reason,
-        "message": "Syntax comparison unavailable; no compilation or correctness evidence.",
+        "message": SYNTAX_COMPARISON_UNAVAILABLE,
     });
     // A move can change grammars even with identical bytes. Check the actual
     // grammar, not just its display name, before treating a move as a no-op.
@@ -137,7 +150,7 @@ pub fn syntax_regression(
             if std::mem::replace(budget_reported, true) {
                 return None;
             }
-            skip["message"] = json!("Shared syntax-check time budget exhausted; this and later Rust/Python files in this patch were not compared. No compilation or correctness evidence.");
+            skip["message"] = json!(SYNTAX_CHECK_BUDGET_EXHAUSTED);
         }
         return Some(skip);
     };
@@ -147,6 +160,6 @@ pub fn syntax_regression(
         "before_errors": before_errors, "after_errors": after_errors,
         // Recovery can be downstream of the actual mistake, or pre-existing.
         "first_recovery_line": first_line,
-        "message": format!("Possible {language} syntax regression: parser recovery errors increased from {before_errors} to {after_errors}. Parsing is not compilation or correctness evidence."),
+        "message": possible_syntax_regression(language, before_errors, after_errors),
     }))
 }

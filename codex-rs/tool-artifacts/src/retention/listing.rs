@@ -14,6 +14,9 @@ use crate::canonical::staging::recover_abandoned_stages;
 use crate::protection_marker::check_listed_protection_marker;
 use crate::retention::index::{ArtifactRetentionRecord, RetentionIndex, normalized_retention_path};
 
+const PATH_IS_A_LINK: &str = "artifact path is a link or reparse point";
+const PATH_IS_NOT_A_FILE: &str = "artifact path is not a regular file";
+
 #[derive(Debug)]
 pub(crate) enum RetentionScanCandidate {
     Indexed(RetentionIndex),
@@ -39,7 +42,7 @@ pub(crate) fn artifact_retention_record_with_bytes_blocking(
     if link_metadata.file_type().is_symlink() || metadata_is_reparse_point(&link_metadata) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "artifact path is a link or reparse point",
+            PATH_IS_A_LINK,
         ));
     }
     let metadata = match std::fs::metadata(path) {
@@ -50,7 +53,7 @@ pub(crate) fn artifact_retention_record_with_bytes_blocking(
     if !metadata.is_file() || metadata_is_reparse_point(&metadata) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "artifact path is not a regular file",
+            PATH_IS_NOT_A_FILE,
         ));
     }
     let protected = artifact_is_protected_blocking(path)?;
@@ -98,13 +101,13 @@ fn listed_retention_record(
     if metadata.file_type().is_symlink() || metadata_is_reparse_point(metadata) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "artifact path is a link or reparse point",
+            PATH_IS_A_LINK,
         ));
     }
     if !metadata.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "artifact path is not a regular file",
+            PATH_IS_NOT_A_FILE,
         ));
     }
     let protected = match marker {
@@ -229,7 +232,7 @@ pub(crate) fn list_thread_retention_directory_blocking(
         *entry_bytes = entry_bytes.checked_add(bytes).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "logical artifact byte total overflowed",
+                crate::artifact_family::FAMILY_BYTES_OVERFLOWED,
             )
         })?;
         if is_log {
@@ -319,7 +322,7 @@ fn collect_bounded_thread_retention_records(
             Err(error) => return Err(error),
         };
         *bytes = bytes.checked_add(metadata.len()).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "logical artifact byte total overflowed")
+            std::io::Error::new(std::io::ErrorKind::InvalidData, crate::artifact_family::FAMILY_BYTES_OVERFLOWED)
         })?;
     }
     let observed_sizes = listing.records.iter().map(|record| {

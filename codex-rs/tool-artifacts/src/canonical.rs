@@ -144,6 +144,10 @@ impl PreparedCanonicalCommit {
     }
 }
 
+pub(crate) fn namespace_inspection_failed(error: impl std::fmt::Display) -> String {
+    format!("failed to inspect target artifact namespace: {error}")
+}
+
 const RETENTION_LOCK_LOST: &str = "lost the canonical artifact retention lock";
 const METADATA_OVER_BUDGET: &str = "artifact metadata does not fit the retained-family budget";
 

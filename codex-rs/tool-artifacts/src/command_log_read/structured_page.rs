@@ -16,6 +16,9 @@ use super::undelivered_rows::invalid;
 use super::undelivered_rows::omitted;
 use crate::ToolOutputSelector;
 
+const LOG_PAGE_TOO_LARGE: &str =
+    "Structured page exceeds remaining max_bytes; request separately with more space.";
+
 pub(super) fn select_structured(
     log: FinishedLog<'_>,
     selector: &ToolOutputSelector,
@@ -24,7 +27,7 @@ pub(super) fn select_structured(
     let FinishedLog { path, capture, cancellation } = log;
     if *remaining == 0 {
         return match crate::structured::argument_error(selector) {
-            Some(message) => invalid(selector, message.into()),
+            Some(message) => invalid(selector, message),
             None => omitted(selector),
         };
     }
@@ -71,7 +74,7 @@ pub(super) fn select_structured(
     if charge > *remaining {
         crate::structured::mark_page_too_large(
             &mut selected,
-            "Structured page exceeds remaining max_bytes; request separately with more space.",
+            LOG_PAGE_TOO_LARGE,
         );
     } else {
         *remaining -= charge;

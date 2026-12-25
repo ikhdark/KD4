@@ -13,7 +13,7 @@ mod existing_test_changes;
 mod item_kind;
 mod language;
 mod module_files;
-mod outline_budget;
+pub(super) mod outline_budget;
 mod parsing;
 mod powershell;
 mod projections;

@@ -22,6 +22,10 @@ pub(super) enum Step {
     End,
 }
 
+fn row_too_large() -> String {
+    format!("row over {} MiB", MAX_ROW_BYTES / (1024 * 1024))
+}
+
 pub(super) struct RecordFraming<'a> {
     name: &'a str,
     format: Format,
@@ -140,7 +144,7 @@ impl<'a> RecordFraming<'a> {
                 }
                 reader.consume(used);
                 if buf.len() > MAX_ROW_BYTES {
-                    return Err("JSON row over 8 MiB".into());
+                    return Err(format!("JSON {}", row_too_large()));
                 }
                 if delimiter != 0 {
                     break;
@@ -160,7 +164,7 @@ impl<'a> RecordFraming<'a> {
             row_bytes -= if buf.ends_with(b"\r\n") { 2 } else { 1 };
         }
         if row_bytes > MAX_ROW_BYTES {
-            return Err(format!("{name}:{record_line} row over 8 MiB"));
+            return Err(format!("{name}:{record_line} {}", row_too_large()));
         }
         if *format != Format::Json {
             if old == buf.len() || buf.last() != Some(&b'\n') {

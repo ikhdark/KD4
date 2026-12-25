@@ -14,6 +14,10 @@ use crate::ToolOutputSelectorStatus;
 use crate::selector::exact::tail_selector_result;
 use crate::selector::exact::tail_window_limit;
 
+fn tail_of_retained_prefix(note: impl std::fmt::Display) -> String {
+    format!("This tail ends the retained prefix, not the command's output: {note}.")
+}
+
 pub(super) fn select_tail(
     log: FinishedLog<'_>,
     selector: &ToolOutputSelector,
@@ -45,9 +49,7 @@ pub(super) fn select_tail(
         && selected.status == ToolOutputSelectorStatus::Ok
         && selected.message.is_none()
     {
-        selected.message = Some(format!(
-            "This tail ends the retained prefix, not the command's output: {note}."
-        ));
+        selected.message = Some(tail_of_retained_prefix(note));
     }
     *remaining = remaining.saturating_sub(crate::recovery_source_charge(&selected) as usize);
     serde_json::to_value(selected)

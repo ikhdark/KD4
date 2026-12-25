@@ -75,6 +75,9 @@ impl RangeReadOptions<'_> {
     }
 }
 
+const LIVE_RANGES_NOTE: &str =
+    "Live ranges, not a snapshot. Pass file_revision as if_file_revision to read_file for continuations or missing_context; it is not a content hash.";
+
 fn live_output(path: &PathUri, environment_id: &str, revision: &str, size: u64) -> Value {
     json!({
         "path":path.inferred_native_path_string(), "canonical_uri":path.to_string(),
@@ -82,7 +85,7 @@ fn live_output(path: &PathUri, environment_id: &str, revision: &str, size: u64) 
         "selector_coordinate_space":super::encoding::SelectorCoordinateSpace::SourceBytes,
         "file_revision":revision, "file_bytes":size,
         "retained_bytes":0, "retained_artifact_complete":false,
-        "delivery_note":"Live ranges, not a snapshot. Pass file_revision as if_file_revision to read_file for continuations or missing_context; it is not a content hash.",
+        "delivery_note":LIVE_RANGES_NOTE,
     })
 }
 
@@ -104,6 +107,11 @@ pub fn text_preview(
     update_range_coverage(&mut output, &[requested], size, None)?;
     Some(output)
 }
+
+const ENCODING_NEEDS_BYTES: &str = "encoding requires bytes selectors";
+const BYTE_RANGE_FORM: &str = "byte ranges require end > start";
+const BYTE_RANGE_OVER_BUDGET: &str =
+    "Exact byte range and its recovery metadata cannot fit the delivery budget. Request fewer or narrower selectors; no complete-range claim was delivered.";
 
 pub async fn read_ranges(
     args: RangeReadOptions<'_>,
@@ -133,7 +141,7 @@ pub async fn read_ranges(
     };
     if selectors.iter().any(|s| !matches!(s, FileSelector::Exact(ToolOutputSelector::Bytes { .. }))) {
         if args.encoding.is_some() {
-            return Err(error("encoding requires bytes selectors".into()));
+            return Err(error(ENCODING_NEEDS_BYTES.into()));
         }
         return live::select(&mut reader, selectors, &args, environment_id).await.map_err(error);
     }
@@ -143,7 +151,7 @@ pub async fn read_ranges(
             unreachable!("non-byte selections routed to live selection");
         };
         if end <= start {
-            return Err(error("byte ranges require end > start".into()));
+            return Err(error(BYTE_RANGE_FORM.into()));
         }
         requested.push((*start, *end));
     }
@@ -281,7 +289,7 @@ pub async fn read_ranges(
             }
         }
     }
-    Err(error("Exact byte range and its recovery metadata cannot fit the delivery budget. Request fewer or narrower selectors; no complete-range claim was delivered.".into()))
+    Err(error(BYTE_RANGE_OVER_BUDGET.into()))
 }
 
 fn range_row(

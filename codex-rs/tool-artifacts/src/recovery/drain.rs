@@ -48,6 +48,11 @@ pub async fn drain_recovery_snapshot_with_byte_limit(
 }
 
 
+const STRUCTURED_PAGE_TOO_LARGE: &str =
+    "Structured page exceeds the max_bytes left by earlier selections; request this selector without siblings or with a larger max_bytes.";
+const EXACT_SELECTION_OVER_BUDGET: &str =
+    "Exact selection exceeds the remaining source-byte budget; continue with the unconsumed byte range.";
+
 // Source bytes and envelope metadata have independent budgets. Turn an exact
 // oversized selection into the same byte-subdivision contract used by the
 // selector owner, rather than shrinking the token budget below its metadata floor.
@@ -69,7 +74,7 @@ fn bound_recovery_source_bytes(output: &mut ReadToolOutputResult, max_bytes: usi
                 // page whose empty frame cannot fit lands here.
                 crate::structured::mark_page_too_large(
                     result,
-                    "Structured page exceeds the max_bytes left by earlier selections; request this selector without siblings or with a larger max_bytes.",
+                    STRUCTURED_PAGE_TOO_LARGE,
                 );
                 output.complete = false;
             }
@@ -146,7 +151,7 @@ fn bound_recovery_source_bytes(output: &mut ReadToolOutputResult, max_bytes: usi
                 end: range.start.saturating_add(remaining.max(1)).min(range.end),
             },
         ));
-        result.message = Some("Exact selection exceeds the remaining source-byte budget; continue with the unconsumed byte range.".into());
+        result.message = Some(EXACT_SELECTION_OVER_BUDGET.into());
         output.complete = false;
     }
 }
@@ -160,6 +165,9 @@ fn envelope_bytes(
         .and_then(|value| serialized_len(&value))
         .map_err(|error| ReadToolOutputError::Io(error.to_string()))
 }
+
+const RECOVERY_METADATA_OVER_BUDGET: &str =
+    "Recovery metadata exceeds the output budget; request fewer or smaller selectors.";
 
 async fn drain_recovery_snapshot_with_source_budget(
     snapshot: &std::sync::Arc<ToolOutputSnapshot>,
@@ -353,7 +361,7 @@ async fn drain_recovery_snapshot_with_source_budget(
         }
         if result.continuation_stop.as_mut().and_then(|stop| stop.page_selectors.pop()).is_none() {
             return Err(ReadToolOutputError::InvalidRange(
-                "Recovery metadata exceeds the output budget; request fewer or smaller selectors."
+                RECOVERY_METADATA_OVER_BUDGET
                     .to_string(),
             ));
         }

@@ -38,6 +38,16 @@ fn equality_filter<'de, D: serde::Deserializer<'de>>(
 
 pub(super) type Patterns = BTreeMap<String, regex::Regex>;
 
+const MAX_REGEX_BYTES: usize = 1024;
+
+fn invalid_query_regex(error: impl std::fmt::Display) -> String {
+    format!("Invalid Rust regex (1 MiB compile limit, no lookaround or backreferences): {error}. Simplify or use an exact in filter.")
+}
+
+fn regex_field_too_large() -> String {
+    format!("Regex field exceeds {} bytes; choose a smaller field or an exact in filter", crate::ARTIFACT_REGEX_MAX_SEARCH_BYTES)
+}
+
 impl Predicate {
     pub(super) fn prepare(&self, paths: &mut BTreeSet<String>, patterns: &mut Patterns) -> Result<()> {
         match self {
@@ -48,8 +58,8 @@ impl Predicate {
             }
             Self::Not { not } => not.prepare(paths, patterns)?,
             Self::Regex { pointer, regex } => {
-                if regex.len() > 1024 || patterns.len() >= 8 {
-                    return Err("Use at most eight regex filters of at most 1024 bytes each, or use an exact in filter".into());
+                if regex.len() > MAX_REGEX_BYTES || patterns.len() >= 8 {
+                    return Err(format!("Use at most eight regex filters of at most {MAX_REGEX_BYTES} bytes each, or use an exact in filter"));
                 }
                 patterns.insert(
                     regex.clone(),
@@ -57,7 +67,7 @@ impl Predicate {
                         .size_limit(MIB)
                         .dfa_size_limit(MIB)
                         .build()
-                        .map_err(|error| format!("Invalid Rust regex (1 MiB compile limit, no lookaround or backreferences): {error}. Simplify or use an exact in filter."))?,
+                        .map_err(|error| invalid_query_regex(error))?,
                 );
                 paths.insert(pointer.clone());
             }
@@ -97,7 +107,7 @@ impl Predicate {
                     return Ok(false);
                 };
                 if s.len() > crate::ARTIFACT_REGEX_MAX_SEARCH_BYTES {
-                    return Err(format!("Regex field exceeds {} bytes; choose a smaller field or an exact in filter", crate::ARTIFACT_REGEX_MAX_SEARCH_BYTES));
+                    return Err(regex_field_too_large());
                 }
                 Ok(patterns[regex].is_match(s))
             }

@@ -23,6 +23,11 @@ pub(crate) struct SearchPage<'a> {
     pub enrichment_available: bool,
 }
 
+const MORE_MATCHES: &str =
+    "more matches are available; exact context for this page is already hydrated and continuation advances to the next page";
+const ENCLOSING_UNAVAILABLE: &str =
+    "Enclosing enrichment unavailable: this snapshot lacks a complete code index (absent or recovered syntax). Ordinary search evidence is returned; it is not a complete enclosing item.";
+
 impl SearchPage<'_> {
     pub fn build(&self, matches_returned: usize) -> ToolOutputSelectorResult {
         let Self { selector, indexed_matches, contexts, total_matches, match_count_complete,
@@ -108,17 +113,20 @@ impl SearchPage<'_> {
         result.continuation = continuation;
         result.message = match remaining_match_count > 0 {
             true => Some(
-                "more matches are available; exact context for this page is already hydrated and continuation advances to the next page"
+                MORE_MATCHES
                     .to_string(),
             ),
             false => None,
         };
         if !enrichment_available {
-            result.message = Some("Enclosing enrichment unavailable: this snapshot lacks a complete code index (absent or recovered syntax). Ordinary search evidence is returned; it is not a complete enclosing item.".into());
+            result.message = Some(ENCLOSING_UNAVAILABLE.into());
         }
         result
     }
 }
+
+const MISSING_SEARCH_CONTEXT: &str =
+    "Match coordinates delivered; some context exceeds this budget. Read missing_context for exact context; the search continuation starts after the delivered matches.";
 
 /// Keep the original exact child directory for direct consumers, and expose
 /// only undelivered context to the recovery continuation owner.
@@ -131,5 +139,5 @@ pub(crate) fn mark_missing_search_context(result: &mut ToolOutputSelectorResult,
             value["enclosing_complete"] = Value::Bool(false);
         }
     }
-    result.message = Some("Match coordinates delivered; some context exceeds this budget. Read missing_context for exact context; the search continuation starts after the delivered matches.".into());
+    result.message = Some(MISSING_SEARCH_CONTEXT.into());
 }

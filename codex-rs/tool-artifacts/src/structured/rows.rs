@@ -100,14 +100,21 @@ pub(super) fn skip_jsonl_rows(
     Ok(())
 }
 
+fn document_too_large() -> String {
+    format!(
+        "JSON/CSV/TSV extraction supports at most {} MiB; use JSONL for streaming logs",
+        MAX_DOCUMENT_BYTES / (1024 * 1024),
+    )
+}
+
 pub(super) fn check_document_size(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
-        return Err(
-            "JSON/CSV/TSV extraction supports at most 16 MiB; use JSONL for streaming logs".into(),
-        );
+        return Err(document_too_large());
     }
     Ok(())
 }
+
+const ROWS_POINTER_TARGET: &str = "JSON rows pointer must select an array or object";
 
 pub(super) fn json_rows<'a, R>(
     document: Cow<'a, Value>,
@@ -122,7 +129,7 @@ pub(super) fn json_rows<'a, R>(
         Cow::Borrowed(Value::Array(rows)) => Box::new(rows.iter().skip(skip).map(|row| Ok(Cow::Borrowed(row)))),
         Cow::Owned(Value::Array(rows)) => Box::new(rows.into_iter().skip(skip).map(|row| Ok(Cow::Owned(row)))),
         row if row.is_object() => Box::new(std::iter::once(Ok(row)).skip(skip)),
-        _ => return Err("JSON rows pointer must select an array or object".into()),
+        _ => return Err(ROWS_POINTER_TARGET.into()),
     };
     Ok(Rows::Document(rows))
 }
@@ -132,6 +139,8 @@ pub(crate) fn unique_column_names(headers: &csv::StringRecord) -> bool {
     let mut seen = std::collections::BTreeSet::new();
     headers.iter().all(|header| seen.insert(header))
 }
+
+const HEADER_ROW_REQUIRED: &str = "CSV/TSV requires a header row with unique column names";
 
 pub(super) fn delimited_reader<R: Read>(
     input: R,
@@ -145,7 +154,7 @@ pub(super) fn delimited_reader<R: Read>(
         .map_err(|error| format!("invalid header: {error}"))?
         .clone();
     if headers.is_empty() || !unique_column_names(&headers) {
-        return Err("CSV/TSV requires a header row with unique column names".into());
+        return Err(HEADER_ROW_REQUIRED.into());
     }
     Ok((csv, headers))
 }

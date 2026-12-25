@@ -18,6 +18,7 @@ pub(super) use crate::protection_marker::artifact_is_protected_blocking;
 pub(super) use crate::protection_marker::open_protection_marker;
 pub(super) use crate::protection_marker::protection_marker_matches;
 
+pub(super) const FAMILY_BYTES_OVERFLOWED: &str = "logical artifact byte total overflowed";
 pub(super) const LOG_SUFFIX: &str = ".log";
 pub(super) const METADATA_SUFFIX: &str = ".meta.json";
 pub(super) const SEGMENT_INFIX: &str = ".segment-";
@@ -309,7 +310,7 @@ pub(super) fn logical_artifact_sizes_in_directory(directory: &Path) -> std::io::
         *bytes = bytes.checked_add(entry.metadata()?.len()).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "logical artifact byte total overflowed",
+                FAMILY_BYTES_OVERFLOWED,
             )
         })?;
     }
@@ -330,7 +331,7 @@ pub(super) fn logical_artifact_disk_bytes(path: &Path) -> std::io::Result<u64> {
     };
     let mut charge = |len| -> std::io::Result<()> {
         bytes = bytes.checked_add(len).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "logical artifact byte total overflowed")
+            std::io::Error::new(std::io::ErrorKind::InvalidData, FAMILY_BYTES_OVERFLOWED)
         })?;
         Ok(())
     };

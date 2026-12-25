@@ -98,6 +98,25 @@ fn find_literal_search_match(
     None
 }
 
+const ZERO_WIDTH_REGEX: &str = "zero-width regex matches are unsupported; use a pattern that consumes bytes";
+const MATCH_RECORD_OVER_BUDGET: &str =
+    "Match record exceeds this budget; no matches delivered and the search cursor has not advanced.";
+
+fn invalid_regex_message(error: &str) -> String {
+    format!(
+        "invalid or oversized regex: {error}. No matches evaluated for this selector. \
+        Retry on the same source with a simpler consuming Rust byte regex (no lookaround or backreferences), \
+        or search for a literal anchor with regex:false and filter the returned lines."
+    )
+}
+
+fn regex_needs_prefilter() -> String {
+    format!(
+        "regex search above {ARTIFACT_REGEX_MAX_SEARCH_BYTES} retained bytes requires a bounded literal prefilter on at most {MAX_RAW_OUTPUT_ARTIFACT_BYTES} bytes; \
+        use literal search or {}", exact_selection_hint!()
+    )
+}
+
 pub(crate) fn search_logical_artifact(
     source: &SelectorSource<'_>,
     selector: ToolOutputSelector,
@@ -147,11 +166,7 @@ pub(crate) fn search_logical_artifact(
     // find_at uses the original bytes so anchors and boundaries survive paging.
     let mut candidates = None;
     let compiled = if regex {
-        let invalid_regex = |error: String| format!(
-            "invalid or oversized regex: {error}. No matches evaluated for this selector. \
-             Retry on the same source with a simpler consuming Rust byte regex (no lookaround or backreferences), \
-             or search for a literal anchor with regex:false and filter the returned lines."
-        );
+        let invalid_regex = |error: String| invalid_regex_message(&error);
         if snapshot.len() > ARTIFACT_REGEX_MAX_SEARCH_BYTES {
             if snapshot.len() <= MAX_RAW_OUTPUT_ARTIFACT_BYTES {
                 candidates = match regex_candidates::Candidates::new(&query, case_insensitive) {
@@ -160,11 +175,7 @@ pub(crate) fn search_logical_artifact(
                 };
             }
             if candidates.is_none() {
-                return invalid_selector_result(selector, format!(
-                    "regex search above {ARTIFACT_REGEX_MAX_SEARCH_BYTES} retained bytes requires a bounded literal prefilter on at most {MAX_RAW_OUTPUT_ARTIFACT_BYTES} bytes; \
-                     use literal search or {}",
-                    exact_selection_hint!(),
-                ));
+                return invalid_selector_result(selector, regex_needs_prefilter());
             }
         }
         match regex::bytes::RegexBuilder::new(&query)
@@ -252,7 +263,7 @@ pub(crate) fn search_logical_artifact(
         };
         let Some((relative_match_start, relative_match_end)) = found else { break };
         if relative_match_start == relative_match_end {
-            return invalid_selector_result(selector, "zero-width regex matches are unsupported; use a pattern that consumes bytes");
+            return invalid_selector_result(selector, ZERO_WIDTH_REGEX);
         }
         cursor = relative_match_end;
         let match_start = search_offset.saturating_add(relative_match_start);
@@ -420,7 +431,7 @@ pub(crate) fn search_logical_artifact(
     let mut result = build_result(0);
     if !indexed_matches.is_empty() {
         result.status = ToolOutputSelectorStatus::SelectorTooLarge;
-        result.message = Some("Match record exceeds this budget; no matches delivered and the search cursor has not advanced.".to_string());
+        result.message = Some(MATCH_RECORD_OVER_BUDGET.to_string());
     }
     remember_continuation(&result);
     result

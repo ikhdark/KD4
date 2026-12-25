@@ -15,6 +15,19 @@ use crate::metadata_is_reparse_point;
 use crate::run_blocking_artifact_io;
 use super::load_tool_output_snapshot;
 
+const READABLE_NOW: &str =
+    "Readable now in this thread; check delivered no source bytes. Retained bytes and capture completeness are separate from selection delivery or semantic examination. This grants no future retention, cross-thread access or current-source freshness.";
+const RECOVER_ARTIFACT_UUID: &str =
+    "Recover the exact canonical artifact UUID from the original owner receipt; do not retry the malformed handle or replay its producer.";
+const RESUME_LIVE_OPERATION: &str =
+    "Resume the live operation with its original owner-issued handle; wait for retention to finish. Do not poll this artifact or replay its producer.";
+const ASK_OWNING_THREAD: &str =
+    "Have the owning thread recover and share the required evidence using its original selectors. Do not retry this handle in the calling thread or replay its producer.";
+const ARTIFACT_NOT_FOUND_HERE: &str =
+    "Use output already delivered or inspect affected state. Preserve the handle and original selectors; absence here does not prove global expiry or authorize producer replay.";
+const RESOLVE_ACCESS_FAILURE: &str =
+    "Preserve the handle and original selectors; resolve the reported storage or access failure before recovery. Use already delivered output; do not replay producer effects.";
+
 /// Shared by handle audits and compaction. Authentication stays with recovery's
 /// storage owners; an empty selection never records delivery or examination.
 pub async fn audit_tool_output_reference(
@@ -71,7 +84,7 @@ pub async fn audit_tool_output_reference(
                 "selectors": [{"kind": "bytes", "start": 0,
                     "end": output["canonical_bytes"].as_u64().unwrap_or_default().min(recovery_bytes as u64)}],
             });
-            audit["message"] = "Readable now in this thread; check delivered no source bytes. Retained bytes and capture completeness are separate from selection delivery or semantic examination. This grants no future retention, cross-thread access or current-source freshness.".into();
+            audit["message"] = READABLE_NOW.into();
         }
         Err(error) => {
             let error = if error == ReadToolOutputError::Expired {
@@ -85,13 +98,13 @@ pub async fn audit_tool_output_reference(
             let (access, reason) = match &error {
                 ReadToolOutputError::InvalidArtifactId => {
                     audit["recovery"] = serde_json::json!({
-                        "instruction": "Recover the exact canonical artifact UUID from the original owner receipt; do not retry the malformed handle or replay its producer.",
+                        "instruction": RECOVER_ARTIFACT_UUID,
                     });
                     (ArtifactAccess::Invalid, ArtifactAccessReason::InvalidArtifactId)
                 }
                 ReadToolOutputError::StillWriting => {
                     audit["recovery"] = serde_json::json!({
-                        "instruction": "Resume the live operation with its original owner-issued handle; wait for retention to finish. Do not poll this artifact or replay its producer.",
+                        "instruction": RESUME_LIVE_OPERATION,
                     });
                     (ArtifactAccess::Writing, ArtifactAccessReason::RetentionPending)
                 }
@@ -99,16 +112,16 @@ pub async fn audit_tool_output_reference(
                     audit["owner_thread_id"] = owner_thread_id.clone().into();
                     audit["recovery"] = serde_json::json!({
                         "owner_thread_id": owner_thread_id,
-                        "instruction": "Have the owning thread recover and share the required evidence using its original selectors. Do not retry this handle in the calling thread or replay its producer.",
+                        "instruction": ASK_OWNING_THREAD,
                     });
                     (ArtifactAccess::OtherThread, ArtifactAccessReason::DifferentOwner)
                 }
                 ReadToolOutputError::Expired => {
-                    audit["recovery"]["instruction"] = "Use output already delivered or inspect affected state. Preserve the handle and original selectors; absence here does not prove global expiry or authorize producer replay.".into();
+                    audit["recovery"]["instruction"] = ARTIFACT_NOT_FOUND_HERE.into();
                     (ArtifactAccess::Unavailable, ArtifactAccessReason::NotFoundInCallingThread)
                 }
                 ReadToolOutputError::Io(_) | ReadToolOutputError::InvalidRange(_) | ReadToolOutputError::Corrupt(_) => {
-                    audit["recovery"]["instruction"] = "Preserve the handle and original selectors; resolve the reported storage or access failure before recovery. Use already delivered output; do not replay producer effects.".into();
+                    audit["recovery"]["instruction"] = RESOLVE_ACCESS_FAILURE.into();
                     (ArtifactAccess::Unavailable, ArtifactAccessReason::StorageError)
                 }
             };

@@ -78,6 +78,14 @@ pub async fn read_command_log_with_limits(
         .await.map(|selected| selected.map(|(output, _)| output))
 }
 
+const UNSUPPORTED_LOG_SELECTOR: &str =
+    "Command logs support bytes, lines, tail, search and structured selectors; source snapshots retain sections and JSON pointers. Preserve this artifact_id and do not rerun its producer.";
+const LINE_RANGE_FORM: &str = "expected 1-based start <= end";
+
+fn retained_prefix_note(note: impl std::fmt::Display) -> String {
+    format!("This log is the retained prefix of the command's output: {note}; any unavailable_ranges end is a lower bound.")
+}
+
 /// Return producer attribution separately from the unverified recovery
 /// envelope. It is diagnostic metadata, never authority to retrieve bytes.
 pub async fn read_command_log_with_origin(
@@ -130,11 +138,11 @@ pub async fn read_command_log_with_origin(
             }
             let ToolOutputSelector::Lines { start, end } = selector else {
                 results.push(invalid(selector,
-                    "Command logs support bytes, lines, tail, search and structured selectors; source snapshots retain sections and JSON pointers. Preserve this artifact_id and do not rerun its producer.".into())?);
+                    UNSUPPORTED_LOG_SELECTOR.into())?);
                 continue;
             };
             if *start == 0 || end < start {
-                results.push(invalid(selector, "expected 1-based start <= end".into())?);
+                results.push(invalid(selector, LINE_RANGE_FORM.into())?);
                 continue;
             }
             if *start as u64 > capture.retained_bytes.max(1) {
@@ -171,9 +179,7 @@ pub async fn read_command_log_with_origin(
                 if ToolOutputSelectorResult::row_status(result) == Some(ToolOutputSelectorStatus::Ok)
                     && result["message"].is_null()
                 {
-                    result["message"] = format!(
-                        "This log is the retained prefix of the command's output: {note}; any unavailable_ranges end is a lower bound."
-                    ).into();
+                    result["message"] = retained_prefix_note(note).into();
                 }
             }
         }

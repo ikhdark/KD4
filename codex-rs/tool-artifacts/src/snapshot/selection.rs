@@ -326,6 +326,9 @@ fn materialize_deferred_sections(
     Some(enriched)
 }
 
+const SELECTOR_MANIFEST_TOO_LARGE: &str =
+    "normalized selector manifest cannot fit a bounded typed-overflow response; use fewer selectors";
+
 pub(crate) fn select_tool_output_snapshot_indexed(
     (metadata, snapshot): (&LogicalArtifactMetadata, &[u8]),
     selectors: Vec<ToolOutputSelector>,
@@ -501,7 +504,7 @@ pub(crate) fn select_tool_output_snapshot_indexed(
         }
         if cost.size(false).tokens() > token_ceiling {
             return Err(ReadToolOutputError::InvalidRange(
-                "normalized selector manifest cannot fit a bounded typed-overflow response; use fewer selectors"
+                SELECTOR_MANIFEST_TOO_LARGE
                     .to_string(),
             ));
         }

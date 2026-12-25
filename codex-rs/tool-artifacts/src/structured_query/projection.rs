@@ -80,6 +80,14 @@ pub(super) fn project(expr: &Expression, row: &Value) -> Result<Value> {
     })
 }
 
+fn alias_returned_container(alias: &str, first: impl std::fmt::Display) -> String {
+    format!("select alias {alias} at line {first} returned a container; point to a scalar field or array element")
+}
+
+fn alias_too_large(alias: &str, first: impl std::fmt::Display, bytes: usize) -> String {
+    format!("select alias {alias} at line {first} returned {bytes} UTF-8 bytes (maximum {}); use {{op:'prefix',pointer,n:160}} for a preview or {{op:'byte_len',pointer}} for the size", MAX_SCALAR_BYTES)
+}
+
 pub(super) fn project_fields(
     select: &BTreeMap<String, Expression>,
     row: &Value,
@@ -89,17 +97,12 @@ pub(super) fn project_fields(
     for (alias, expr) in select {
         let v = project(expr, row)?;
         if v.is_object() || v.is_array() {
-            return Err(format!(
-                "select alias {alias} at line {first} returned a container; point to a scalar field or array element"
-            ));
+            return Err(alias_returned_container(alias, first));
         }
         if let Some(s) = v.as_str()
             && s.len() > MAX_SCALAR_BYTES
         {
-            return Err(format!(
-                "select alias {alias} at line {first} returned {} UTF-8 bytes (maximum {}); use {{op:'prefix',pointer,n:160}} for a preview or {{op:'byte_len',pointer}} for the size",
-                s.len(), MAX_SCALAR_BYTES
-            ));
+            return Err(alias_too_large(alias, first, s.len()));
         }
         fields.insert(alias.clone(), v);
     }

@@ -31,6 +31,10 @@ use row_decode::RowDecoder;
 use top_rows::TopRows;
 
 const MIB: usize = 1 << 20;
+const MAX_QUERY_ARTIFACT_BYTES: usize = 8 * MIB;
+// Names `MAX_QUERY_ARTIFACT_BYTES`; the read limit takes only static text.
+const QUERY_ARTIFACT_TOO_LARGE: &str = "query artifact exceeds 8 MiB";
+const MAX_SCAN_MIB: u64 = 512;
 type Result<T> = std::result::Result<T, String>;
 type Fields = BTreeMap<String, Value>;
 
@@ -92,6 +96,8 @@ impl Source {
     }
 }
 
+const REDUCE_LIMIT_OR_PROJECTION: &str = "reduce limit or projection";
+
 impl Query {
     pub const DEFAULT_ROW_LIMIT: usize = 20;
     pub const MAX_ROW_LIMIT: usize = 1000;
@@ -122,8 +128,8 @@ impl Query {
         for (name, source) in &sources {
             let (reader, size) = source.open()?;
             bytes = bytes.checked_add(size).ok_or("scan size overflow")?;
-            if bytes > 512 << 20 || !pins[name].is_null() {
-                return Err("duplicate source or scan over 512 MiB".into());
+            if bytes > MAX_SCAN_MIB << 20 || !pins[name].is_null() {
+                return Err(format!("duplicate source or scan over {MAX_SCAN_MIB} MiB"));
             }
             let mut framing = RecordFraming::new(name, self.format, reader, size);
             let prior = after.remove(name);
@@ -192,7 +198,7 @@ impl Query {
                 if rows.len() < limit {
                     retained += serialized_len(&event).map_err(|err| err.to_string())?;
                     if retained > MIB {
-                        return Err("reduce limit or projection".into());
+                        return Err(REDUCE_LIMIT_OR_PROJECTION.into());
                     }
                     rows.push(event.clone());
                 }
@@ -231,10 +237,14 @@ impl Query {
         });
         let result = json!({"feature_evidence":evidence,"derived":true,"pins":pins,"scanned":scanned,"matched":matched,"pairs":pairs,"malformed":malformed,"errors":errors,"rows_omitted":matched-rows.len(),"rows":rows,"groups":stats,"top":top.top});
         if serialized_len(&result).map_err(|err| err.to_string())? > MIB {
-            return Err("result over 1 MiB; narrow projection/groups".into());
+            return Err(format!("result over {} MiB; narrow projection/groups", MIB >> 20));
         }
         Ok(result)
     }
+}
+
+fn query_needs_snapshot(expired: impl std::fmt::Display) -> String {
+    format!("{expired} Query requires an authenticated snapshot; for command logs use read_tool_output with a structured selector.")
 }
 
 pub async fn snapshot(
@@ -248,18 +258,15 @@ pub async fn snapshot(
         thread,
         id,
         Some(crate::SnapshotReadLimit {
-            max_bytes: 8 * MIB,
+            max_bytes: MAX_QUERY_ARTIFACT_BYTES,
             cancellation: cancel.clone(),
             cancelled_message: "query cancelled",
-            oversized_message: "query artifact exceeds 8 MiB",
+            oversized_message: QUERY_ARTIFACT_TOO_LARGE,
         }),
     )
     .await
     .map_err(|error| match error {
-        crate::ReadToolOutputError::Expired => format!(
-            "{} Query requires an authenticated snapshot; for command logs use read_tool_output with a structured selector.",
-            error.for_model()
-        ),
+        crate::ReadToolOutputError::Expired => query_needs_snapshot(error.for_model()),
         _ => error.for_model(),
     })
 }

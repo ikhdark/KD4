@@ -8,6 +8,7 @@ use codex_tools::CanonicalToolResult;
 
 use super::code_sections;
 use super::code_sections::CodeItem;
+use super::code_sections::outline_budget::MAX_OUTLINE_BYTES;
 use super::{markdown_sections, toml_sections};
 use super::structural_metrics::{self, Limit, Mode, Observation, Operation};
 use crate::ToolOutputSelector;
@@ -23,7 +24,23 @@ pub use file_selector::FileSelector;
 pub use file_selector::StructureSelector;
 use parse_cache::parsed_source;
 
-const PARSE_LIMIT_MESSAGE: &str = "symbol, enclosing and enclosing search require .rs, .py, JavaScript (.js, .mjs, .cjs, .jsx), TypeScript (.ts, .mts, .cts, .tsx), or PowerShell (.ps1, .psm1); sections also support .md, .markdown and TOML tables (.toml up to 256 KiB). Parsing and selection must finish within the time limit; use lines or ordinary search otherwise";
+fn parse_limit_message() -> String {
+    format!("symbol, enclosing and enclosing search require .rs, .py, JavaScript (.js, .mjs, .cjs, .jsx), TypeScript (.ts, .mts, .cts, .tsx), or PowerShell (.ps1, .psm1); sections also support .md, .markdown and TOML tables (.toml up to {} KiB). Parsing and selection must finish within the time limit; use lines or ordinary search otherwise", toml_sections::MAX_BYTES / 1024)
+}
+
+const TOML_INDEX_UNAVAILABLE: &str =
+    "TOML table index unavailable; check syntax or use ordinary search or lines.";
+const PARSER_RECOVERED_PART: &str =
+    " The parser recovered only part of this source; use exact bytes or lines for complete coverage.";
+const STRUCTURAL_LOOKUP_FAILED: &str = "Structural lookup failed; use the original selector index to retry.";
+
+fn use_search_or_lines(limit: &str) -> String {
+    format!("{limit}; use ordinary search or lines.")
+}
+
+fn ambiguous_enclosure(line: impl std::fmt::Display) -> String {
+    format!("multiple code items share line {line}; use a symbol or a different line")
+}
 
 pub fn resolve_batch(
     path: &str,
@@ -140,13 +157,14 @@ pub fn resolve_batch(
             resolve_item(items.unwrap_or_default(), &selector, request.as_ref(), deadline,
                 metrics.ambiguous_count.get_or_insert(0))
         } else {
-            let exceeded = |limit: &str| format!("{limit}; use ordinary search or lines.");
             let reason = match metrics.limit.as_deref() {
-                Some(limit) if limit == Limit::OutlineBytes.label() => exceeded("Structural index exceeded its 8 MiB metadata budget"),
-                _ if Instant::now() >= deadline => exceeded("Structural selection exceeded its two-second deadline"),
+                Some(limit) if limit == Limit::OutlineBytes.label() => use_search_or_lines(&format!(
+                    "Structural index exceeded its {} MiB metadata budget", MAX_OUTLINE_BYTES / (1024 * 1024),
+                )),
+                _ if Instant::now() >= deadline => use_search_or_lines("Structural selection exceeded its two-second deadline"),
                 _ if metrics.mode.as_deref() == Some(Mode::Toml.label()) && !has_toml =>
-                    "TOML table index unavailable; check syntax or use ordinary search or lines.".into(),
-                _ => PARSE_LIMIT_MESSAGE.into(),
+                    TOML_INDEX_UNAVAILABLE.into(),
+                _ => parse_limit_message(),
             };
             Err(LookupError::InvalidRange(reason))
         };
@@ -192,7 +210,7 @@ pub fn resolve_batch(
                         EnclosureStatus::NotFound,
                     ),
                     LookupError::AmbiguousEnclosure(line) => (
-                        format!("multiple code items share line {line}; use a symbol or a different line"),
+                        ambiguous_enclosure(line),
                         EnclosureStatus::Ambiguous,
                     ),
                     LookupError::InvalidRange(message) => (message, EnclosureStatus::Incomplete),
@@ -206,7 +224,7 @@ pub fn resolve_batch(
                     (Vec::new(), 0, false)
                 };
                 if parse_complete == Some(false) {
-                    message.push_str(" The parser recovered only part of this source; use exact bytes or lines for complete coverage.");
+                    message.push_str(PARSER_RECOVERED_PART);
                 }
                 let (mut echoed, mut selector_excerpt) = match &selector {
                     FileSelector::Structure(StructureSelector::Symbol { name }) =>
@@ -229,7 +247,7 @@ pub fn resolve_batch(
                 }
                 let mut failure = serde_json::json!({"selector_index":index, "selector":echoed,
                     "status":INVALID_SELECTOR_STATUS, "complete":false,
-                    "message":"Structural lookup failed; use the original selector index to retry.",
+                    "message":STRUCTURAL_LOOKUP_FAILED,
                     "source_sha256":canonical.sha256, "candidates":[],
                     "omitted_candidates":candidate_count,
                     "parse_complete":parse_complete == Some(true)});
@@ -318,6 +336,9 @@ pub(crate) fn deferred_sections(
     result
 }
 
+const PARSER_OMITTED_SYNTAX: &str =
+    "Parser recovery omitted unindexed syntax; use exact bytes or lines for full source coverage.";
+
 fn annotated_outline(
     items: &[CodeItem],
     parse_complete: bool,
@@ -332,7 +353,7 @@ fn annotated_outline(
         if let Some(value) = section.value.as_mut() {
             value["parse_complete"] = parse_complete.into();
             if !parse_complete {
-                value["warning"] = "Parser recovery omitted unindexed syntax; use exact bytes or lines for full source coverage.".into();
+                value["warning"] = PARSER_OMITTED_SYNTAX.into();
                 value["fallback"] = serde_json::json!({"kind":"bytes", "start":0, "end":exact_bytes});
             }
         }

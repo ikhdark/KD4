@@ -11,6 +11,8 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+// Names `MAX_SOURCE_BYTES`; the read limit takes only static text.
+const SOURCE_TOO_LARGE: &str = "line map source exceeds 1 MiB; no partial map delivered";
 pub const MAX_REQUEST_LINES: usize = 1000;
 const MAX_SOURCE_LINES: usize = 20_000;
 const CANCELLED_MESSAGE: &str = "line map cancelled; no mapping delivered";
@@ -56,6 +58,14 @@ pub struct LineMap {
     limitations: [&'static str; 2],
 }
 
+fn line_request_range() -> String {
+    format!("request an inclusive before-line range of 1..{MAX_REQUEST_LINES} lines")
+}
+
+fn too_many_source_lines() -> String {
+    format!("line map source exceeds {MAX_SOURCE_LINES} lines")
+}
+
 fn refused(message: impl Into<String>) -> ReadToolOutputError {
     ReadToolOutputError::Io(message.into())
 }
@@ -67,6 +77,10 @@ fn check_cancelled(cancellation: &CancellationToken) -> Result<(), ReadToolOutpu
         Ok(())
     }
 }
+
+const LINE_MAP_NEEDS_COMPLETE_CAPTURES: &str =
+    "line maps require authenticated complete captures without gaps";
+const LINE_MAP_HASH_MISMATCH: &str = "line map SHA-256 mismatch; use the exact before/after canonical hashes";
 
 async fn load_source(
     home: &Path,
@@ -83,7 +97,7 @@ async fn load_source(
             max_bytes: MAX_SOURCE_BYTES,
             cancellation: cancellation.clone(),
             cancelled_message: CANCELLED_MESSAGE,
-            oversized_message: "line map source exceeds 1 MiB; no partial map delivered",
+            oversized_message: SOURCE_TOO_LARGE,
         }),
     )
     .await?;
@@ -94,12 +108,12 @@ async fn load_source(
         || meta.canonical_bytes != snapshot.bytes.len() as u64
     {
         return Err(refused(
-            "line maps require authenticated complete captures without gaps",
+            LINE_MAP_NEEDS_COMPLETE_CAPTURES,
         ));
     }
     if !meta.canonical_sha256.eq_ignore_ascii_case(expected_sha256) {
         return Err(refused(
-            "line map SHA-256 mismatch; use the exact before/after canonical hashes",
+            LINE_MAP_HASH_MISMATCH,
         ));
     }
     Ok(snapshot)
@@ -114,6 +128,8 @@ fn source(snapshot: &ToolOutputSnapshot, total_lines: usize) -> LineMapSource {
     }
 }
 
+const LINE_MAP_HASH_FORM: &str = "before_sha256 and after_sha256 must be 64 hexadecimal digits";
+
 pub async fn map_lines(
     home: &Path,
     thread: &str,
@@ -123,14 +139,12 @@ pub async fn map_lines(
     cancellation: &CancellationToken,
 ) -> Result<LineMap, ReadToolOutputError> {
     if start_line == 0 || end_line < start_line || end_line - start_line >= MAX_REQUEST_LINES {
-        return Err(refused(
-            "request an inclusive before-line range of 1..1000 lines",
-        ));
+        return Err(refused(line_request_range()));
     }
     for hash in [before_sha256, after_sha256] {
         if !codex_utils_string::is_sha256_hex(hash) {
             return Err(refused(
-                "before_sha256 and after_sha256 must be 64 hexadecimal digits",
+                LINE_MAP_HASH_FORM,
             ));
         }
     }
@@ -152,7 +166,7 @@ pub async fn map_lines(
         let old_lines: Vec<_> = old.split_inclusive('\n').collect();
         let new_lines: Vec<_> = new.split_inclusive('\n').collect();
         if old_lines.len() > MAX_SOURCE_LINES || new_lines.len() > MAX_SOURCE_LINES {
-            return Err(refused("line map source exceeds 20000 lines"));
+            return Err(refused(too_many_source_lines()));
         }
         if end_line > old_lines.len() {
             return Err(refused("before-line range extends past EOF"));

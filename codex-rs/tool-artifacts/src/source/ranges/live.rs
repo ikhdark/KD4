@@ -14,12 +14,14 @@ fn bytes(range: CanonicalByteRange) -> Selector {
     Selector::Bytes { start: range.start, end: range.end }
 }
 
+const READ_BYTE_CONTINUATION: &str = "Read the byte continuation with if_file_revision for the exact lines.";
+
 fn too_large(selector: &Selector, range: CanonicalByteRange) -> Row {
     let mut row = Row::state(selector.clone(), Status::SelectorTooLarge);
     row.canonical_range = Some(range);
     row.child_selectors.push(bytes(range));
     row.continuation = Some(bytes(range));
-    row.message = Some("Read the byte continuation with if_file_revision for the exact lines.".into());
+    row.message = Some(READ_BYTE_CONTINUATION.into());
     row
 }
 
@@ -81,9 +83,21 @@ async fn search(
     Ok(row)
 }
 
+fn search_not_scanned() -> String {
+    format!(
+        "Search not scanned within the {} MiB aggregate limit. Read this continuation separately with if_file_revision.",
+        super::scan::SCAN_BYTES / (1024 * 1024),
+    )
+}
+
 fn refused(selector: &FileSelector, message: &str) -> Value {
     json!({"selector":selector, "status":Status::Invalid, "complete":false, "message":message})
 }
+
+const LIVE_BYTE_RANGE_FORM: &str = "byte ranges require start within file and end > start";
+const LIVE_SELECTION_OVER_BUDGET: &str =
+    "Live selection exceeds delivery capacity. Use read_file with if_file_revision; recover byte extents via range_recovery, other omitted selections individually.";
+const LIVE_METADATA_OVER_BUDGET: &str = "live selector metadata exceeds delivery capacity; split the batch";
 
 pub(super) async fn select(
     reader: &mut Reader<'_>, selectors: &[FileSelector], args: &RangeReadOptions<'_>,
@@ -111,7 +125,7 @@ pub(super) async fn select(
         let mut row = match request {
             FileSelector::Exact(Selector::Bytes { start, end }) => {
                 if end <= start || *start > size {
-                    refused(request, "byte ranges require start within file and end > start")
+                    refused(request, LIVE_BYTE_RANGE_FORM)
                 } else if raw.min(remaining) == 0 {
                     json!(Row::state(Selector::Bytes { start:*start, end:*end }, Status::AggregateOmitted))
                 } else {
@@ -126,7 +140,7 @@ pub(super) async fn select(
             FileSelector::Exact(s @ Selector::Tail { .. }) => {
                 let budget = remaining.min(raw);
                 match tail_window_limit(s, budget) {
-                    Err(message) => refused(request, message),
+                    Err(message) => refused(request, &message),
                     Ok(limit) => {
                         let start = size.saturating_sub(limit as u64);
                         let body = reader.body(CanonicalByteRange::new(start, size)).await?;
@@ -151,7 +165,7 @@ pub(super) async fn select(
             }
             _ if !super::supports_live_text(request) => refused(request,
                 "This selector needs a snapshot (at most 8 MiB). Use live bytes, lines, tail or literal search without enclosing; for large record sets use query_structured."),
-            _ if index.refusal.is_some() => refused(request, index.refusal.unwrap_or_default()),
+            _ if index.refusal.is_some() => refused(request, index.refusal.as_deref().unwrap_or_default()),
             FileSelector::Exact(s @ Selector::Lines { start, end }) => {
                 match index.range(*start, *end, size) {
                     None => refused(request, "invalid line range or start past EOF"),
@@ -171,7 +185,7 @@ pub(super) async fn select(
                 Some(Ok(hits)) => json!(search(reader, size, &index, s, hits, &mut remaining).await?),
                 None => {
                     let mut row = Row::state(s.clone(), Status::AggregateOmitted);
-                    row.message = Some("Search not scanned within the 512 MiB aggregate limit. Read this continuation separately with if_file_revision.".into());
+                    row.message = Some(search_not_scanned());
                     json!(row)
                 }
             },
@@ -209,7 +223,7 @@ pub(super) async fn select(
     update_status(&mut output);
     if args.fits(&output) { return Ok(output); }
 
-    output["delivery_note"] = json!("Live selection exceeds delivery capacity. Use read_file with if_file_revision; recover byte extents via range_recovery, other omitted selections individually.");
+    output["delivery_note"] = json!(LIVE_SELECTION_OVER_BUDGET);
     for (i, request) in selectors.iter().enumerate().rev() {
         let row = &mut output["results"][i];
         if Row::row_status(row).is_some_and(Status::is_resumable) {
@@ -244,5 +258,5 @@ pub(super) async fn select(
         update_status(&mut output);
         if args.fits(&output) { return Ok(output); }
     }
-    Err("live selector metadata exceeds delivery capacity; split the batch".into())
+    Err(LIVE_METADATA_OVER_BUDGET.into())
 }

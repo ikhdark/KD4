@@ -36,6 +36,7 @@ use rows::skip_jsonl_rows;
 pub(crate) use rows::unique_column_names;
 
 pub(crate) const MAX_ROWS: usize = 1_000;
+const MAX_FIELDS_OR_FILTERS: usize = 64;
 const SELECTION_CANCELLED: &str = "structured selection cancelled";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -231,22 +232,26 @@ fn result_entry(number: usize, key: &str, value: Value) -> Value {
     ].into_iter().collect())
 }
 
+fn structured_selector_form() -> String {
+    format!("structured requires 1-based start_row <= end_row, max_rows 1..{MAX_ROWS}, at most {MAX_FIELDS_OR_FILTERS} fields/filters, RFC 6901 pointers, and a value for every filter except exists/missing; pointer is JSON-only")
+}
+
 // Validate only the arguments: command logs also use this when no row can
 // be read within the remaining budget.
-pub(crate) fn argument_error(selector: &ToolOutputSelector) -> Option<&'static str> {
+pub(crate) fn argument_error(selector: &ToolOutputSelector) -> Option<String> {
     let ToolOutputSelector::Structured {
         format, fields, filters, start_row, end_row, max_rows, pointer, ..
     } = selector else { unreachable!("structured selector owner"); };
     (*start_row == 0
         || end_row.is_some_and(|end| end < *start_row)
         || !(1..=MAX_ROWS).contains(max_rows)
-        || fields.len() > 64
-        || filters.len() > 64
+        || fields.len() > MAX_FIELDS_OR_FILTERS
+        || filters.len() > MAX_FIELDS_OR_FILTERS
         || !valid_pointer(pointer)
         || fields.iter().any(|field| !valid_pointer(field))
         || filters.iter().any(|filter| !valid_pointer(&filter.pointer) || !filter.has_valid_operand())
         || (*format != Format::Json && !pointer.is_empty()))
-        .then_some("structured requires 1-based start_row <= end_row, max_rows 1..1000, at most 64 fields/filters, RFC 6901 pointers, and a value for every filter except exists/missing; pointer is JSON-only")
+        .then(structured_selector_form)
 }
 
 pub(crate) fn mark_page_too_large(result: &mut ToolOutputSelectorResult, message: impl Into<String>) {
@@ -255,6 +260,10 @@ pub(crate) fn mark_page_too_large(result: &mut ToolOutputSelectorResult, message
     result.value = None;
     result.continuation = None;
     result.message = Some(message.into());
+}
+
+fn projected_row_too_large(number: impl std::fmt::Display) -> String {
+    format!("projected row {number} cannot fit the remaining response budget; select fewer fields, request this selector without siblings, or use exact bytes/lines")
 }
 
 fn select_from<'a, R: BufRead>(
@@ -279,7 +288,7 @@ fn select_from<'a, R: BufRead>(
     };
     let invalid = |message: String| crate::invalid_selector_result(selector.clone(), message);
     if let Some(message) = argument_error(&selector) {
-        return invalid(message.into());
+        return invalid(message);
     }
     let mut source = match make_source(*format, pointer, *start_row) {
         Ok(rows) => rows,
@@ -389,9 +398,7 @@ fn select_from<'a, R: BufRead>(
             // Like a page over max_bytes, it has no page value: nothing was
             // delivered, and rows_exhausted:false would promise a continuation.
             let mut result = page.result(&selector, coverage_complete, Some(number));
-            mark_page_too_large(&mut result, format!(
-                "projected row {number} cannot fit the remaining response budget; select fewer fields, request this selector without siblings, or use exact bytes/lines"
-            ));
+            mark_page_too_large(&mut result, projected_row_too_large(number));
             return result;
         };
         entry_bytes += bytes;

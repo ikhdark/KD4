@@ -22,6 +22,8 @@ pub(super) use eviction_receipts::record_eviction;
 use allocation::Storage;
 use allocation::allocation;
 
+const NOT_A_REGULAR_DIRECTORY: &str = "artifact directory is not a regular directory";
+
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum StorageStatus {
@@ -61,7 +63,7 @@ fn inventory(directory: &Path, artifact_id: &str, family_only: bool) -> std::io:
         Err(error) => return Err(error),
         Ok(_) => {
             return Err(std::io::Error::other(
-                "artifact directory is not a regular directory",
+                NOT_A_REGULAR_DIRECTORY,
             ));
         }
     }
@@ -103,7 +105,7 @@ pub(super) fn before_eviction(base: &Path, members: &[(PathBuf, bool)]) -> Value
             Ok(meta) if meta.is_dir() && !metadata_is_reparse_point(&meta) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
             Err(error) => return Err(error),
-            Ok(_) => return Err(std::io::Error::other("artifact directory is not a regular directory")),
+            Ok(_) => return Err(std::io::Error::other(NOT_A_REGULAR_DIRECTORY)),
         }
         for (path, _) in members {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {

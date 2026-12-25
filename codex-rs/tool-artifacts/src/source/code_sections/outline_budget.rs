@@ -2,6 +2,8 @@
 
 use crate::source::structural_metrics::Limit;
 
+pub(in crate::source) const MAX_OUTLINE_BYTES: usize = 8 * 1024 * 1024;
+
 pub(super) struct OutlineBudget<'a> {
     remaining_outline_bytes: usize,
     /// Where the walk reports that this budget ended it.
@@ -10,7 +12,7 @@ pub(super) struct OutlineBudget<'a> {
 
 impl<'a> OutlineBudget<'a> {
     pub(super) fn new(limit: Option<&'a mut Option<String>>) -> Self {
-        Self { remaining_outline_bytes: 8 * 1024 * 1024, limit }
+        Self { remaining_outline_bytes: MAX_OUTLINE_BYTES, limit }
     }
 
     /// Return None once the budget is spent, which ends the whole walk.

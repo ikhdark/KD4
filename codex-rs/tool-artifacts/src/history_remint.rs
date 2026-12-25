@@ -93,7 +93,7 @@ pub async fn remint_tool_history_artifact_for_thread(
         let residency = artifact_residency_file(&home, &target_thread, false)
             .map_err(|err| format!("failed to acquire target artifact residency: {err}"))?;
         if !logical_artifact_family_exists(&target_path_for_check)
-            .map_err(|err| format!("failed to inspect target artifact namespace: {err}"))?
+            .map_err(crate::canonical::namespace_inspection_failed)?
         {
             return Ok::<_, String>((metadata, None));
         }

@@ -20,6 +20,10 @@ use super::undelivered_rows::omitted;
 use crate::ToolOutputSelector;
 use crate::ToolOutputSelectorStatus;
 
+fn line_exceeds_response(line: impl std::fmt::Display, max_bytes: impl std::fmt::Display) -> String {
+    format!("Line {line} cannot fit this whole-line response ({max_bytes} source bytes). Recover the remaining requested lines with read_tool_output using the returned byte continuation.")
+}
+
 /// Return the line boundaries seen. The caller caches them only for a read
 /// that was not cancelled.
 pub(super) fn deliver_lines(
@@ -132,9 +136,7 @@ pub(super) fn deliver_lines(
                         }
                     }
                     next_bytes = Some((start, byte_end));
-                    error = Some(format!(
-                        "Line {line} cannot fit this whole-line response ({max_bytes} source bytes). Recover the remaining requested lines with read_tool_output using the returned byte continuation."
-                    ));
+                    error = Some(line_exceeds_response(line, max_bytes));
                 } else {
                     next_line = Some(line);
                 }

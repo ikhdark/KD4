@@ -29,6 +29,9 @@ use super::super::search_logical_artifact;
 use super::super::structured;
 use super::super::successful_byte_selector_result;
 
+const SCRIPT_SELECTION_TOO_LARGE: &str =
+    "selector response exceeds the aggregate script delivery budget; use fewer selectors";
+
 /// Script consumers get exact data independently of the cell's display budget.
 /// Bound the serialized payload, including escaping, rather than its token estimate.
 pub fn select_file_snapshot_for_script(
@@ -262,7 +265,7 @@ pub fn select_file_snapshot_for_script(
     }
     if !script_pages::serialized_len(&response).is_ok_and(|bytes| bytes <= selection_limit) {
         return Err(ReadToolOutputError::InvalidRange(
-            "selector response exceeds the aggregate script delivery budget; use fewer selectors".into(),
+            SCRIPT_SELECTION_TOO_LARGE.into(),
         ));
     }
     Ok((response, continuation))

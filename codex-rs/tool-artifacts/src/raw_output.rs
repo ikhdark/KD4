@@ -122,6 +122,19 @@ impl PartialEq for RawOutputArtifact {
 
 impl Eq for RawOutputArtifact {}
 
+const OTHER_LOSS_NOT_QUANTIFIED: &str = "; other producer loss is not quantified";
+const LOSS_NOT_QUANTIFIED: &str =
+    "Producer loss is not quantified; pending capture or retained bytes alone do not establish total output.";
+
+fn capture_ceiling_reason(gap: CommandLogCeilingGap, finalized: bool) -> String {
+    format!(
+        "Capture stopped at the {MAX_COMMAND_LOG_BYTES}-byte per-command log ceiling; {} producer bytes after it were not captured{}{}. {COMMAND_LOG_CEILING_RECOVERY_HINT}",
+        gap.omitted_bytes,
+        if finalized { "" } else { " so far" },
+        if gap.other_loss { OTHER_LOSS_NOT_QUANTIFIED } else { "" },
+    )
+}
+
 impl RawOutputArtifact {
     /// Point-in-time recovery facts, not a retention lease or proof of delivery.
     /// Unknown producer loss must not be reported as zero missing bytes.
@@ -161,13 +174,8 @@ impl RawOutputArtifact {
         });
         if !complete {
             reference["missing_bytes_reason"] = match ceiling {
-                Some((gap, finalized)) => format!(
-                    "Capture stopped at the {MAX_COMMAND_LOG_BYTES}-byte per-command log ceiling; {} producer bytes after it were not captured{}{}. {COMMAND_LOG_CEILING_RECOVERY_HINT}",
-                    gap.omitted_bytes,
-                    if finalized { "" } else { " so far" },
-                    if gap.other_loss { "; other producer loss is not quantified" } else { "" },
-                ).into(),
-                None => "Producer loss is not quantified; pending capture or retained bytes alone do not establish total output.".into(),
+                Some((gap, finalized)) => capture_ceiling_reason(gap, finalized).into(),
+                None => LOSS_NOT_QUANTIFIED.into(),
             };
         }
         if let Some(id) = id {
