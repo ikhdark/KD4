@@ -6,12 +6,12 @@ use std::time::Duration;
 use codex_app_server_protocol_types::DESKTOP_CLIENT_NAME;
 use codex_app_server_protocol_types::DESKTOP_RUNTIME_RECEIPT_RELATIVE_PATH;
 use codex_app_server_protocol_types::DesktopRuntimeReceipt;
+use codex_utils_absolute_path::paths_match_after_normalization;
 use serde::Deserialize;
 
 use super::CheckStatus;
 use super::DoctorCheck;
 use crate::doctor::probe_command::command_output_with_timeout;
-use crate::doctor::local_publish::same_path;
 use crate::doctor::local_publish::target_is_file;
 
 /// Checks backend provenance without starting or stopping Desktop. A matching
@@ -263,14 +263,14 @@ fn validate_desktop_runtime_receipt(
     if !process
         .path
         .as_deref()
-        .is_some_and(|path| same_path(path, target_path))
+        .is_some_and(|path| paths_match_after_normalization(path, target_path))
     {
         return Err("live receipt process is not running the selected binary".to_string());
     }
-    if !same_path(&receipt.executable_path, target_path) {
+    if !paths_match_after_normalization(&receipt.executable_path, target_path) {
         return Err("receipt executable does not match the selected binary".to_string());
     }
-    if !same_path(&receipt.codex_home, expected_codex_home) {
+    if !paths_match_after_normalization(&receipt.codex_home, expected_codex_home) {
         return Err("receipt CODEX_HOME does not match the intended fork home".to_string());
     }
     let target_sha256 =
@@ -383,7 +383,7 @@ fn prioritize_desktop_processes(
         let matches_target = process
             .path
             .as_deref()
-            .is_some_and(|path| same_path(path, target_path));
+            .is_some_and(|path| paths_match_after_normalization(path, target_path));
         std::cmp::Reverse((
             process.is_app_server && matches_target,
             process.is_app_server,
@@ -406,7 +406,7 @@ fn matching_desktop_app_servers<'a>(
                 && process
                     .path
                     .as_deref()
-                    .is_some_and(|path| same_path(path, target_path))
+                    .is_some_and(|path| paths_match_after_normalization(path, target_path))
         })
         .collect()
 }

@@ -4,6 +4,8 @@ use std::env;
 use std::path::Path;
 use std::path::PathBuf;
 
+use codex_utils_absolute_path::paths_match_after_normalization;
+
 use crate::doctor::probe_command::run_command;
 use super::super::CheckStatus;
 use super::super::DoctorCheck;
@@ -108,9 +110,7 @@ pub(in crate::doctor) fn npm_global_root_check() -> NpmRootCheck {
 
 fn compare_npm_package_roots(running_package_root: &Path, npm_root: &Path) -> NpmRootCheck {
     let npm_package_root = npm_root.join("@openai").join("codex");
-    let running = normalize_path_for_compare(running_package_root);
-    let target = normalize_path_for_compare(&npm_package_root);
-    if running == target {
+    if paths_match_after_normalization(running_package_root, &npm_package_root) {
         NpmRootCheck::Match {
             package_root: npm_package_root,
         }
@@ -122,8 +122,3 @@ fn compare_npm_package_roots(running_package_root: &Path, npm_root: &Path) -> Np
     }
 }
 
-fn normalize_path_for_compare(path: &Path) -> String {
-    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let raw = canonical.to_string_lossy().replace('\\', "/");
-    raw.to_ascii_lowercase()
-}

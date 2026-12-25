@@ -5,6 +5,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use codex_utils_absolute_path::paths_match_after_normalization;
 use codex_utils_build_info::BuildInfo;
 use codex_utils_build_info::file_sha256;
 
@@ -69,7 +70,7 @@ pub(in crate::doctor) async fn local_publish_check(
         let current_exe = env::current_exe().ok();
         let current_is_target = current_exe
             .as_deref()
-            .is_some_and(|current| same_path(current, &target));
+            .is_some_and(|current| paths_match_after_normalization(current, &target));
         (current_exe, current_is_target)
     })
     .await
@@ -218,20 +219,6 @@ pub(in crate::doctor) async fn target_is_file(path: &Path) -> bool {
     tokio::fs::metadata(path)
         .await
         .is_ok_and(|metadata| metadata.is_file())
-}
-
-pub(in crate::doctor) fn same_path(left: &Path, right: &Path) -> bool {
-    let left = left.canonicalize().unwrap_or_else(|_| left.to_path_buf());
-    let right = right.canonicalize().unwrap_or_else(|_| right.to_path_buf());
-    #[cfg(windows)]
-    {
-        left.to_string_lossy()
-            .eq_ignore_ascii_case(&right.to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
-        left == right
-    }
 }
 
 fn source_repo_root() -> Option<PathBuf> {
