@@ -1,11 +1,7 @@
-//! Own the paired wait lifecycle and publish durable progress only after retention and cursor CAS.
+//! Own the paired wait lifecycle: open the wait, publish its start, run it and close the published item.
 
 use super::*;
 use crate::agent::control::completion::CompletionReason;
-use crate::agent::control::is_self_or_descendant;
-use codex_agent_task_store::AgentTask;
-use codex_agent_task_store::WakeEvent;
-use codex_agent_task_store::WakeRead;
 use codex_tools::builtin_specs::WaitAgentTimeoutOptions;
 use codex_tools::builtin_specs::create_wait_agent_tool_v2;
 use codex_agent_task_store::WakeEventId;
@@ -15,63 +11,48 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
+mod acceptance;
 mod activity;
 mod arguments;
 mod authority;
+mod backlog;
+mod consumer;
 mod continuation;
+mod cursor;
+mod deltas;
 mod delivery;
+mod dependencies;
+mod folds;
+mod mailbox;
+mod maintenance;
+mod mode;
+mod open_wait;
+mod owner_state;
+mod progress;
+mod progress_metrics;
 mod receipt_batch;
 mod receivers;
+mod report;
 mod result;
+mod selected_targets;
 mod stalled;
 mod wake_pages;
 
 use activity::AgentWaitInput;
-use activity::WaitOutcome;
 use activity::deadline_elapsed;
 use activity::earliest_deadline;
-use activity::read_wake_events;
-use activity::wait_for_activity;
 use activity::wait_until_deadline;
-use authority::COMPLETION_MAIL_GRACE;
-use authority::CompletionMail;
-use authority::HydratedAssignments;
-use authority::authoritative_wait_signal;
-use authority::authoritative_wait_states;
-use authority::hydrate_assignments;
-use authority::hydrate_wait_owner_assignments;
-use authority::is_admission_only;
-use authority::is_completion_only;
-use authority::wait_owner_is_settled;
+use arguments::WaitArgs;
 pub(crate) use authority::inspect_authoritative_wait_snapshot;
+use mode::run_selected_mode;
+use open_wait::EndedWait;
+use open_wait::OpenWait;
 use receivers::WaitReceivers;
 use receivers::annotate_wait_receivers;
-use result::SETTLED_OWNER_MESSAGE;
-use result::DeltaReceiver;
 pub(crate) use result::WaitAgentResult;
-use result::WaitDelta;
-use result::decode_previous_delivery;
-use result::durable_receipt_pointer;
-use result::input_only_result;
-use result::nudge_sentence;
-use result::record_delivered_wait;
 use result::unopened_wait_result;
-use result::wait_cancelled;
-use stalled::nudge_stalled_assignments;
-use wake_pages::BacklogPageRead;
-use wake_pages::WakeEventDrain;
-use wake_pages::WakePageAcceptance;
-use wake_pages::prove_durable_forward_progress;
-use wake_pages::read_next_wake_page;
-use wake_pages::wake_assignment_ids;
-use arguments::WaitArgs;
-use continuation::MAX_WAKE_EVENT_DRAIN_PAGES;
-use continuation::sha256_text;
-use delivery::PendingWakeArtifact;
-use continuation::continuation_receipt;
 
 const WAIT_TRACE_TARGET: &str = module_path!();
-const SELECTED_TARGET_RESOLUTIONS: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct Handler {
@@ -124,42 +105,7 @@ impl Handler {
         let turn = Arc::clone(&step_context.turn);
         let arguments = function_arguments(payload)?;
         let args: WaitArgs = parse_arguments(&arguments)?;
-        let invalid_arguments = |message: &'static str| pre_effect_refusal("wait_agent_arguments", message);
-        if (args.acceptance.is_some() && (args.dependencies_only || args.mailbox_only
-            || args.targets.is_some() || args.cursor.is_some() || args.completion_mode.is_some()
-            || args.dependency_cursor.is_some()))
-            || (args.acceptance_cursor.is_some() && args.acceptance.is_none())
-        {
-            return Err(invalid_arguments(
-                "acceptance selects a separate wait mode; only acceptance_cursor and timeout_ms may accompany it",
-            ));
-        }
-        if (args.dependencies_only && (args.mailbox_only || args.targets.is_some() || args.cursor.is_some() || args.completion_mode.is_some()))
-            || (args.dependency_cursor.is_some() && !args.dependencies_only)
-        {
-            return Err(invalid_arguments(
-                "dependencies_only cannot combine with mailbox_only, targets, completion_mode or cursor; dependency_cursor requires dependencies_only",
-            ));
-        }
-        if (args.targets.is_some() && (args.mailbox_only || args.cursor.is_some()))
-            || (args.completion_mode.is_some() && args.targets.is_none())
-            || args.targets.as_ref().is_some_and(Vec::is_empty)
-        {
-            return Err(invalid_arguments(
-                "agent_team/wait: nonempty targets selects completion waiting; do not combine it with mailbox_only or cursor. completion_mode requires targets",
-            ));
-        }
-        if args.acceptance.as_ref().is_some_and(|targets| {
-            targets.is_empty()
-                || targets.iter().any(|target| {
-                    target.criterion_ids.is_empty()
-                        || target.criterion_ids.iter().any(|id| id.trim().is_empty())
-                })
-        }) {
-            return Err(invalid_arguments(
-                "agent_team/wait: acceptance requires nonempty targets with nonempty criterion selections",
-            ));
-        }
+        args.validate()?;
         let min_timeout_ms = turn.config.multi_agent_v2.min_wait_timeout_ms;
         let max_timeout_ms = turn.config.multi_agent_v2.max_wait_timeout_ms;
         let default_timeout_ms = turn.config.multi_agent_v2.default_wait_timeout_ms;
@@ -214,16 +160,27 @@ impl Handler {
             setup.await
         };
 
-        let mut input = AgentWaitInput {
-            session: &session,
-            turn_state: turn_state.as_deref(),
-            receiver: activity_rx,
-        };
         // Preserve the maintenance clock for a wait with no absolute bound.
         let wait_started = if deadline.is_none() {
             Instant::now()
         } else {
             wait_started
+        };
+        let mut open = OpenWait {
+            session: &session,
+            turn: &turn,
+            cancellation_token: &cancellation_token,
+            deadline,
+            wait_started,
+            input: AgentWaitInput {
+                session: &session,
+                turn_state: turn_state.as_deref(),
+                receiver: activity_rx,
+            },
+            previous_delivery: None,
+            folded_admission_events: 0,
+            folded_completion_events: 0,
+            nudged_assignment_ids: Vec::new(),
         };
         if let Some(result) = interrupted() {
             return result.map(boxed_tool_output);
@@ -253,903 +210,32 @@ impl Handler {
             )
             .await;
 
-        // Nudges sent while an explicit timeout keeps the wait open are reported by
-        // whichever result ends it, including an input-only exit.
-        let mut nudged_assignment_ids: Vec<String> = Vec::new();
         // Close the published item on ordinary validation, store and cancellation errors.
         let mut result: Result<WaitAgentResult, FunctionCallError> = async {
             if let Some(result) = interrupted() {
                 return result;
             }
-            let explicit_cursor = args.cursor.is_some();
             let parsed_cursor = parsed_cursor.map_err(|error| {
                 FunctionCallError::RespondToModel(format!(
                     "wait_agent cursor is invalid or no longer retained: {error}"
                 ))
             })?;
-            if let Some(targets) = &args.targets {
-                let resolve = async {
-                    // Each target resolves on its own; overlap any cold
-                    // recoveries, but keep the caller's order and report the
-                    // first failing target in that order.
-                    use futures::StreamExt as _;
-                    let mut unresolved = targets.iter();
-                    let mut resolving = futures::stream::FuturesOrdered::new();
-                    let mut children = Vec::with_capacity(targets.len());
-                    loop {
-                        while resolving.len() < SELECTED_TARGET_RESOLUTIONS {
-                            let Some(target) = unresolved.next() else { break };
-                            resolving.push_back(resolve_agent_target(&session, &turn, target));
-                        }
-                        let Some(child) = resolving.next().await else { break };
-                        children.push(child?);
-                    }
-                    Ok::<_, FunctionCallError>(children)
-                };
-                let resolved = tokio::select! {
-                    biased;
-                    _ = cancellation_token.cancelled() => Err(CompletionReason::Cancelled),
-                    _ = wait_until_deadline(deadline) => Err(CompletionReason::TimedOut),
-                    result = resolve => {
-                        if deadline_elapsed(deadline) { Err(CompletionReason::TimedOut) } else { Ok(result?) }
-                    }
-
-                };
-                let mut batch = receipt_batch::ReceiptBatch::new();
-                let completion = match resolved {
-                    Ok(children) => session.services.agent_control.wait_for_child_completions(
-                        &turn.session_source.get_agent_path().unwrap_or_else(AgentPath::root),
-                        &children, args.completion_mode.unwrap_or_default(), &cancellation_token, deadline,
-                        |receipt| batch.push(receipt),
-                    ).await.map_err(|error| task_store_context_error("wait_agent", "selected completion wait failed", error))?,
-                    Err(reason) => return unopened_wait_result(&turn, &args, parsed_cursor, wait_started, reason),
-                };
-                let recovery = if completion.reason == CompletionReason::Completed {
-                    receivers::observe_wait_enrichment(
-                        deadline, &cancellation_token, batch.retain(&session, &call_id),
-                    ).await.flatten()
-                } else {
-                    None
-                };
-                // A selected wait can return a sealed receipt before the runtime
-                // publishes its terminal metric. Reconcile those exact attempts
-                // before the parent gets a plan revision, subject to the same
-                // cancellation/deadline as other wait enrichment.
-                let attempts = completion.terminal_attempts();
-                if !attempts.is_empty() {
-                    let _ = receivers::observe_wait_enrichment(
-                        deadline, &cancellation_token, session.settle_spawn_rows(Some(&attempts), Some(&cancellation_token), deadline),
-                    ).await;
-                }
-                return Ok(WaitAgentResult::selected(completion, recovery));
-            }
-            let mut previous_delivery_at_start = None;
-            let mut folded_admission_events = 0_usize;
-            let mut folded_completion_events = 0_usize;
-            macro_rules! input_only {
-                ($outcome:expr, $cursor:expr) => {{
-                    let mut result = input_only_result(&turn, $outcome, $cursor, wait_started);
-                    result.previous_delivery = previous_delivery_at_start.clone();
-                    return Ok(result);
-                }};
-            }
-            macro_rules! timed_out {
-                ($cursor:expr) => {{
-                    let mut result = input_only_result(&turn, WaitOutcome::TimedOut, $cursor, wait_started);
-                    result.previous_delivery = previous_delivery_at_start.clone();
-                    result.append_fold_notes(folded_admission_events, folded_completion_events);
-                    return Ok(result);
-                }};
-            }
-            macro_rules! delivery_checkpoint {
-                ($cursor:expr) => {
-                    if deadline.is_some() {
-                        if cancellation_token.is_cancelled() {
-                            return Err(wait_cancelled());
-                        }
-                        if deadline_elapsed(deadline) {
-                            timed_out!($cursor);
-                        }
-                    }
-                };
-            }
-            macro_rules! before_delivery {
-                ($future:expr, $cursor:expr) => {
-                    tokio::select! {
-                        biased;
-                        _ = cancellation_token.cancelled() => return Err(wait_cancelled()),
-                        outcome = input.next() => {
-                            delivery_checkpoint!($cursor);
-                            input_only!(outcome, $cursor);
-                        },
-                        _ = wait_until_deadline(deadline) => timed_out!($cursor),
-                        result = $future => {
-                            delivery_checkpoint!($cursor);
-                            result
-                        },
-                    }
-                };
-            }
-            macro_rules! pending_input {
-                ($cursor:expr) => {
-                    if deadline.is_some() {
-                        tokio::select! {
-                            biased;
-                            _ = cancellation_token.cancelled() => return Err(wait_cancelled()),
-                            _ = wait_until_deadline(deadline) => timed_out!($cursor),
-                            outcome = input.current() => {
-                                delivery_checkpoint!($cursor);
-                                outcome
-                            },
-                        }
-                    } else {
-                        input.current().await
-                    }
-                };
-            }
-            if cancellation_token.is_cancelled() {
-                return Err(wait_cancelled());
-            }
-            if let Some(outcome) = pending_input!(parsed_cursor) {
-                input_only!(outcome, parsed_cursor);
-            }
-            if args.mailbox_only {
-                // Quiet/slot waits depend on new input, not descendant task
-                // settlement. Reuse the input owner without scanning or advancing
-                // durable task state; cancellation and caller deadlines still apply.
-                let (outcome, _) = tokio::select! {
-                    biased;
-                    _ = cancellation_token.cancelled() => return Err(wait_cancelled()),
-                    result = wait_for_activity(&mut input, deadline, None, None, None, parsed_cursor) => {
-                        result.map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?
-                    }
-                };
-                delivery_checkpoint!(parsed_cursor);
-                input_only!(outcome, parsed_cursor);
-            }
-            let coordinator = session.services.agent_control.task_coordinator();
-            let store = coordinator.store();
-            let current_binding = || coordinator.binding_for_turn(&turn).filter(|binding|
-                binding.thread_id.as_deref() == Some(session.thread_id.to_string().as_str()));
-            if let Some(targets) = &args.acceptance {
-                let root = coordinator.root_session_id().ok_or_else(||
-                    FunctionCallError::RespondToModel("acceptance wait requires durable coordination".into()))?;
-                let caller = turn.session_source.get_agent_path().unwrap_or_else(AgentPath::root);
-                let bindings = coordinator.bindings_for_recovery();
-                let caller_binding = current_binding();
-                if turn.session_source.is_non_root_agent() && caller_binding.is_none() {
-                    return Err(FunctionCallError::RespondToModel("acceptance wait requires the worker's bound attempt".into()));
-                }
-                let dependencies = match caller_binding.as_ref() {
-                    Some(binding) => before_delivery!(coordinator.get_agent_task(
-                        binding.assignment_id, Some(0)), parsed_cursor)
-                        .map_err(|error| task_store_context_error("wait_agent", "caller dependency lookup failed", error))?
-                        .assignment.dependencies,
-                    None => Vec::new(),
-                };
-                for target in targets {
-                    if !bindings.iter().any(|binding| binding.assignment_id == target.assignment_id
-                        && binding.attempt_id == target.attempt_id && binding.root_session_id == root
-                        && (is_self_or_descendant(&binding.agent_path, caller.as_str())
-                            || dependencies.contains(&binding.assignment_id)))
-                    {
-                        return Err(FunctionCallError::RespondToModel(
-                            "acceptance targets must name current caller, descendant or declared dependency attempts".into()));
-                    }
-                }
-                let store = store.as_ref().ok_or_else(||
-                    FunctionCallError::RespondToModel("acceptance store unavailable".into()))?;
-                let mut subscription = before_delivery!(store.subscribe_acceptance(
-                    root, caller_binding.map(|binding| (binding.assignment_id, binding.attempt_id)),
-                    targets.clone()), parsed_cursor)
-                    .map_err(|error| task_store_context_error("wait_agent", "acceptance subscription failed", error))?;
-                let readiness = before_delivery!(subscription.next(args.acceptance_cursor.as_deref()), parsed_cursor)
-                    .map_err(|error| task_store_context_error("wait_agent", "acceptance observation failed", error))?;
-                return Ok(WaitAgentResult {
-                    message: "Selected criteria observed; this neither completes the whole task nor cancels any required work. Revalidate evidence before consumption.".into(),
-                    typed_deltas: vec![WaitDelta::new(json!({"acceptance_readiness": readiness}), None)],
-                    ..Default::default()
-                });
-            }
-            if args.dependencies_only {
-                let binding = current_binding()
-                    .ok_or_else(|| FunctionCallError::RespondToModel("dependency readiness requires the caller's bound task attempt".into()))?;
-                let store = store.as_ref().ok_or_else(|| FunctionCallError::RespondToModel("dependency readiness store unavailable".into()))?;
-                let mut subscription = before_delivery!(store.subscribe_dependency_readiness(
-                    binding.assignment_id, binding.attempt_id), parsed_cursor)
-                    .map_err(|error| task_store_context_error("wait_agent", "dependency subscription failed", error))?;
-                let readiness = before_delivery!(subscription.next(args.dependency_cursor.as_deref()), parsed_cursor)
-                    .map_err(|error| task_store_context_error("wait_agent", "dependency authority observation failed", error))?;
-                return Ok(WaitAgentResult {
-                    message: if readiness.ready {
-                        "Declared prerequisites are authoritatively accepted at this observation; revalidate authority before consuming them."
-                    } else {
-                        "Dependency readiness is invalid: recover the returned blockers before consuming prerequisites."
-                    }.into(),
-                    typed_deltas: vec![WaitDelta::new(json!({"dependency_readiness": readiness}), None)],
-                    ..Default::default()
-                });
-            }
-            let root_session_id = coordinator.root_session_id();
-            let consuming_agent_path = turn
-                .session_source
-                .get_agent_path()
-                .unwrap_or_else(AgentPath::root)
-                .to_string();
-            let cursor = match (explicit_cursor, store.as_ref(), root_session_id.as_deref()) {
-                (false, Some(store), Some(root_session_id)) => {
-                    let acquisition_error = |error| task_store_context_error(
-                        "wait_agent",
-                        "wait_agent could not initialize its automatic cursor",
-                        error,
-                    );
-                    let prepared = before_delivery!(store.prepare_automatic_wake_cursor(
-                        root_session_id.to_string(), consuming_agent_path.clone(),
-                    ), parsed_cursor).map_err(acquisition_error)?;
-                    let (cursor, previous_delivery) = prepared.commit().await.map_err(acquisition_error)?;
-                    previous_delivery_at_start = decode_previous_delivery(previous_delivery)?;
-                    delivery_checkpoint!(cursor);
-                    cursor
-                }
-                _ => parsed_cursor,
-            };
-            let record_progress = |event: &WakeEvent, task: &AgentTask| {
-                coordinator.record_first_meaningful_progress_once(
-                    event.attempt_id, event.reason, &task.assignment.created_at,
-                    &event.created_at, &turn.session_telemetry,
-                );
-            };
-            // Record progress in the original order. Only folded rows with a
-            // matching receipt count as hydrated here; delivery owns the rest.
-            let record_folded = |read: &WakeRead, hydrated: &HydratedAssignments,
-                                 consumed: Option<&std::collections::HashSet<WakeEventId>>| {
-                for event in &read.updated_agents {
-                    if let Some(task) = hydrated.tasks.get(&event.assignment_id) {
-                        record_progress(event, task);
-                        if consumed.is_none_or(|ids| ids.contains(&event.event_id))
-                            && task.receipt.as_ref().is_some_and(|r| r.attempt_id == event.attempt_id)
-                        {
-                            coordinator.record_root_receipt_hydration_once(
-                                event.attempt_id, &turn.session_telemetry,
-                            );
-                        }
-                    }
-                }
-            };
-            // Admission is not progress. Admission-only pages advance this scan
-            // cursor without ending the wait; `cursor` stays the input-only report
-            // and the compare-and-swap expectation until a result is delivered.
-            let mut scan_cursor = cursor;
-            let mut maintenance_deadline = Some(wait_started + maintenance_interval);
-            let mut drained_event_pages = 0_u32;
-            let (outcome, wake_read, hydrated_assignments, settled_revision) = 'wait_owner: loop {
-                if let Some(outcome) = pending_input!(cursor) {
-                    input_only!(outcome, cursor);
-                }
-                let current = before_delivery!(read_wake_events(store.as_ref(), root_session_id.as_deref(), scan_cursor), cursor)
-                        .map_err(|error| {
-                            task_store_context_error(
-                                "wait_agent",
-                                "wait_agent could not inspect durable progress before waiting",
-                                error,
-                            )
-                        })?;
-                if current.updated_agents.is_empty() {
-                        let revision = match (store.as_ref(), root_session_id.as_deref()) {
-                            (Some(store), Some(root)) => before_delivery!(store.task_state_revision_for_root(root), cursor).ok(),
-                            _ => None,
-                        };
-                        let owners = before_delivery!(hydrate_wait_owner_assignments(
-                            coordinator,
-                            store.as_ref(),
-                            root_session_id.as_deref(),
-                            &consuming_agent_path,
-                        ), cursor)
-                        .map_err(FunctionCallError::RespondToModel)?;
-                        if !owners.failures.is_empty() || !coordinator.unavailable_descendants().is_empty() || wait_owner_is_settled(&owners) {
-                            break 'wait_owner (WaitOutcome::MaintenanceActivity, current, owners, revision);
-                        }
-                    }
-                let (mut outcome, mut wake_read) = if current.updated_agents.is_empty() {
-                let wait = wait_for_activity(
-                    &mut input,
-                    deadline,
-                    maintenance_deadline,
-                    store.as_ref(),
-                    root_session_id.as_deref(),
-                    scan_cursor,
-                );
-                tokio::select! {
-                    biased;
-                    _ = cancellation_token.cancelled() => {
-                        turn.turn_timing_state
-                            .record_internally_drained_waits(drained_event_pages);
-                        return Err(wait_cancelled());
-                    }
-                    result = wait => {
-                        delivery_checkpoint!(cursor);
-                        result
-                    },
-                }
-                .map_err(|error| {
-                    turn.turn_timing_state
-                        .record_internally_drained_waits(drained_event_pages);
-                    task_store_context_error(
-                        "wait_agent",
-                        "wait_agent could not read durable typed-task progress",
-                        error,
-                    )
-                })?
-                } else {
-                    delivery_checkpoint!(cursor);
-                    (WaitOutcome::DurableActivity, current)
-                };
-
-                if outcome == WaitOutcome::TimedOut {
-                    timed_out!(cursor);
-                }
-                if outcome == WaitOutcome::BoundaryElapsed {
-                    let now = Instant::now();
-                    let maintenance_due = maintenance_deadline.is_some_and(|value| now >= value);
-                    if maintenance_due {
-                        let maintenance = async {
-                            if turn.session_source.is_non_root_agent() {
-                                false
-                            } else {
-                                nudge_stalled_assignments(
-                                    &session,
-                                    turn.as_ref(),
-                                    store.as_ref(),
-                                    root_session_id.as_deref(),
-                                    turn_state.as_deref(),
-                                    &mut nudged_assignment_ids,
-                                )
-                                .await
-                            }
-                        };
-                        let fresh_nudge = tokio::select! {
-                            biased;
-                            _ = cancellation_token.cancelled() => {
-                                turn.turn_timing_state.record_internally_drained_waits(drained_event_pages);
-                                return Err(wait_cancelled());
-                            }
-                            _ = wait_until_deadline(deadline) => timed_out!(cursor),
-                            completed = maintenance => completed,
-                        };
-                        delivery_checkpoint!(cursor);
-                        let read = tokio::select! {
-                            biased;
-                            _ = cancellation_token.cancelled() => {
-                                turn.turn_timing_state.record_internally_drained_waits(drained_event_pages);
-                                return Err(wait_cancelled());
-                            }
-                            _ = wait_until_deadline(deadline) => timed_out!(cursor),
-                            read = read_wake_events(store.as_ref(), root_session_id.as_deref(), scan_cursor) => {
-                                delivery_checkpoint!(cursor);
-                                read
-                            },
-                        };
-                        maintenance_deadline = if maintenance_interval.is_zero() {
-                            None
-                        } else {
-                            Some(now + maintenance_interval)
-                        };
-                        wake_read = read.map_err(|error| {
-                            turn.turn_timing_state.record_internally_drained_waits(drained_event_pages);
-                            task_store_context_error(
-                                "wait_agent",
-                                "wait_agent could not reread durable typed-task progress after maintenance",
-                                error,
-                            )
-                        })?;
-                        if !wake_read.updated_agents.is_empty() {
-                            outcome = WaitOutcome::DurableActivity;
-                        }
-                        // A nudge is maintenance, not a deliverable update. A caller
-                        // that gave timeout_ms keeps waiting until its deadline and
-                        // receives the accumulated nudges with that result.
-                        if outcome == WaitOutcome::BoundaryElapsed
-                            && fresh_nudge
-                            && explicit_timeout_ms.is_none()
-                        {
-                            outcome = WaitOutcome::MaintenanceActivity;
-                        }
-                    }
-                    if outcome == WaitOutcome::BoundaryElapsed {
-                        continue;
-                    }
-                }
-
-                if let Some(outcome) = pending_input!(cursor) {
-                    input_only!(outcome, cursor);
-                }
-                if matches!(outcome, WaitOutcome::Steered | WaitOutcome::MailboxActivity | WaitOutcome::DeferredCompletion) {
-                    input_only!(outcome, cursor);
-                }
-                if !wake_read.updated_agents.is_empty() {
-                    prove_durable_forward_progress(scan_cursor, &wake_read).map_err(|message| {
-                        turn.turn_timing_state
-                            .record_internally_drained_waits(drained_event_pages);
-                        FunctionCallError::RespondToModel(message)
-                    })?;
-                }
-
-                if wake_read.updated_agents.is_empty() {
-                    break (outcome, wake_read, HydratedAssignments::default(), None);
-                }
-                let (Some(store), Some(root_session_id)) = (store.as_ref(), root_session_id.as_deref())
-                else {
-                    break (outcome, wake_read, HydratedAssignments::default(), None);
-                };
-
-                if cancellation_token.is_cancelled() {
-                    return Err(wait_cancelled());
-                }
-                let first_page = wake_read;
-                let first_assignment_ids = wake_assignment_ids(&first_page);
-                let first_hydration = before_delivery!(hydrate_assignments(coordinator, &first_assignment_ids), cursor)
-                    .map_err(|error| {
-                        FunctionCallError::RespondToModel(format!(
-                            "wait_agent could not hydrate its first durable event page: {error}"
-                        ))
-                    })?;
-                let mut drain = WakeEventDrain::new(scan_cursor, first_page.clone(), first_hydration)
-                    .map_err(FunctionCallError::RespondToModel)?;
-                let mut drain_outcome = outcome;
-                let mut fail_open = false;
-                let cancel_drain = |drain: &WakeEventDrain| {
-                    turn.turn_timing_state.record_internally_drained_waits(
-                        u32::try_from(drain.internally_drained_pages()).unwrap_or(u32::MAX),
-                    );
-                    wait_cancelled()
-                };
-
-                while drain.should_continue() {
-                    let Some(next_cursor) = drain.cursor() else {
-                        fail_open = true;
-                        break;
-                    };
-                    let next_page = match read_next_wake_page(
-                        store,
-                        root_session_id,
-                        next_cursor,
-                        &mut input,
-                        &cancellation_token,
-                        deadline,
-                    )
-                    .await
-                    {
-                        BacklogPageRead::Page(Ok(page)) => {
-                            delivery_checkpoint!(cursor);
-                            page
-                        },
-                        BacklogPageRead::TimedOut => timed_out!(cursor),
-                        BacklogPageRead::Page(Err(error)) => {
-                            delivery_checkpoint!(cursor);
-                            tracing::debug!(
-                                %error,
-                                cursor = %next_cursor,
-                                "wait_agent backlog drain failed open after a durable page read error"
-                            );
-                            fail_open = true;
-                            break;
-                        }
-                        BacklogPageRead::Activity(activity) => {
-                            drain_outcome = activity;
-                            break;
-                        }
-                        BacklogPageRead::Cancelled => return Err(cancel_drain(&drain)),
-                    };
-                    if cancellation_token.is_cancelled() {
-                        return Err(cancel_drain(&drain));
-                    }
-                    if let Some(activity) = pending_input!(cursor)
-                    {
-                        drain_outcome = activity;
-                        break;
-                    }
-
-                    let assignment_ids = wake_assignment_ids(&next_page);
-                    let hydration = match before_delivery!(hydrate_assignments(coordinator, &assignment_ids), cursor) {
-                        Ok(hydration) => hydration,
-                        Err(error) => {
-                            tracing::debug!(
-                                %error,
-                                cursor = %next_cursor,
-                                "wait_agent backlog drain failed open after assignment hydration failed"
-                            );
-                            fail_open = true;
-                            break;
-                        }
-                    };
-                    if cancellation_token.is_cancelled() {
-                        return Err(cancel_drain(&drain));
-                    }
-                    if let Some(activity) = pending_input!(cursor)
-                    {
-                        drain_outcome = activity;
-                        break;
-                    }
-                    match drain.push(next_page, hydration) {
-                        WakePageAcceptance::Accepted => {}
-                        WakePageAcceptance::AggregateBoundReached => break,
-                        WakePageAcceptance::FailOpen(message) => {
-                            tracing::debug!(
-                                reason = message,
-                                cursor = %next_cursor,
-                                "wait_agent backlog drain could not prove a safe continuation"
-                            );
-                            fail_open = true;
-                            break;
-                        }
-                    }
-                }
-
-                if !fail_open && drain_outcome == WaitOutcome::DurableActivity {
-                    if cancellation_token.is_cancelled() {
-                        return Err(cancel_drain(&drain));
-                    }
-                    if let Some(activity) = pending_input!(cursor)
-                    {
-                        drain_outcome = activity;
-                    } else if drain.internally_drained_pages() > 0 {
-                        let assignment_ids = drain.assignment_ids();
-                        match before_delivery!(hydrate_assignments(coordinator, &assignment_ids), cursor) {
-                            Ok(hydration) => {
-                                if let Err(message) = drain.replace_if_same_revisions(hydration) {
-                                    tracing::debug!(
-                                        reason = message,
-                                        "wait_agent backlog drain failed open at its final task revision fence"
-                                    );
-                                    fail_open = true;
-                                }
-                            }
-                            Err(error) => {
-                                tracing::debug!(
-                                    %error,
-                                    "wait_agent backlog drain failed open at its final task hydration fence"
-                                );
-                                fail_open = true;
-                            }
-                        }
-                    }
-                }
-
-                if fail_open {
-                    let hydration = before_delivery!(hydrate_assignments(coordinator, &first_assignment_ids), cursor)
-                        .map_err(|error| {
-                            FunctionCallError::RespondToModel(format!(
-                                "wait_agent could not fail open to its first durable event page: {error}"
-                            ))
-                        })?;
-                    drain = WakeEventDrain::new(scan_cursor, first_page, hydration)
-                        .map_err(FunctionCallError::RespondToModel)?;
-                }
-
-                drain.cursor().ok_or_else(|| {
-                    FunctionCallError::RespondToModel(wake_pages::MISSING_CURSOR.to_string())
-                })?;
-                drained_event_pages = drained_event_pages.saturating_add(
-                    u32::try_from(drain.internally_drained_pages()).unwrap_or(u32::MAX),
-                );
-                let (mut wake_read, hydrated_assignments) = drain.finish();
-                // An ordinary wait is a notification path, not a replay. A
-                // caller can have read an exact report without advancing this
-                // cursor, including in a different process before reconnect.
-                if !explicit_cursor
-                    && drain_outcome == WaitOutcome::DurableActivity
-                    && hydrated_assignments.failures.is_empty()
-                {
-                    let partial_ids = wake_read.updated_agents.iter()
-                        .filter(|event| event.reason == codex_agent_task_store::ObservationKind::PartialResult)
-                        .map(|event| event.event_id)
-                        .collect::<Vec<_>>();
-                    if !partial_ids.is_empty() {
-                        match before_delivery!(store.consumed_partial_result_wakes(&consuming_agent_path, &partial_ids), cursor) {
-                            Ok(consumed) if !consumed.is_empty() => {
-                                // Observe the original event order before filtering consumed
-                                // partials. The coordinator deduplicates retained events.
-                                record_folded(&wake_read, &hydrated_assignments, Some(&consumed));
-                                wake_read.updated_agents.retain(|event| !consumed.contains(&event.event_id));
-                                wake_read.reason = wake_read.updated_agents.last().map(|event| event.reason);
-                                if wake_read.updated_agents.is_empty()
-                                    && wake_read.lost_to_retention_count == 0
-                                {
-                                    // Keep the published cursor and recovery
-                                    // receipt intact until delivering a result.
-                                    scan_cursor = wake_read.latest_event_id;
-                                    continue;
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(error) => tracing::warn!(%error, "partial-result consumption unavailable; delivering unfiltered wakes"),
-                        }
-                    }
-                }
-                if drain_outcome == WaitOutcome::DurableActivity
-                    && hydrated_assignments.failures.is_empty()
-                    && is_admission_only(&wake_read)
-                {
-                    // Acknowledge admission in the scan and keep waiting; the
-                    // count is reported with whichever result ends this wait.
-                    folded_admission_events =
-                        folded_admission_events.saturating_add(wake_read.updated_agents.len());
-                    scan_cursor = wake_read.latest_event_id;
-                    continue;
-                }
-                // Once the child's result mail has won a wake, these durable
-                // completion events would end the next wait at once with nothing
-                // new. Fold them the same way.
-                if drain_outcome == WaitOutcome::DurableActivity
-                    && hydrated_assignments.failures.is_empty()
-                    && before_delivery!(is_completion_only(
-                        store, &wake_read, &hydrated_assignments, &consuming_agent_path,
-                        CompletionMail::Delivered,
-                    ), cursor)
-                {
-                    record_folded(&wake_read, &hydrated_assignments, None);
-                    folded_completion_events =
-                        folded_completion_events.saturating_add(wake_read.updated_agents.len());
-                    scan_cursor = wake_read.latest_event_id;
-                    continue;
-                }
-                // The completion forwarder commits these durable events before it
-                // enqueues the result mail (session/agent_delivery.rs
-                // maybe_notify_parent_of_terminal_turn), so the events can win the
-                // wake while the mail is still in flight. Returning now would wake
-                // the caller into a request without the result and cost another
-                // wait. Give in-flight mail one bounded window; if it arrives, end
-                // as the mailbox wake that the fold above already expects and leave
-                // these events for that fold. Otherwise return them unchanged.
-                if drain_outcome == WaitOutcome::DurableActivity
-                    && hydrated_assignments.failures.is_empty()
-                    && before_delivery!(is_completion_only(
-                        store, &wake_read, &hydrated_assignments, &consuming_agent_path,
-                        CompletionMail::InFlight,
-                    ), cursor)
-                {
-                    tokio::select! {
-                        biased;
-                        _ = cancellation_token.cancelled() => {
-                            turn.turn_timing_state
-                                .record_internally_drained_waits(drained_event_pages);
-                            return Err(wait_cancelled());
-                        }
-                        outcome = input.next() => {
-                            turn.turn_timing_state
-                                .record_internally_drained_waits(drained_event_pages);
-                            input_only!(outcome, cursor);
-                        }
-                        _ = wait_until_deadline(deadline) => timed_out!(cursor),
-                        _ = tokio::time::sleep(COMPLETION_MAIL_GRACE) => {}
-                    }
-                }
-                break (drain_outcome, wake_read, hydrated_assignments, None);
-            };
-            turn.turn_timing_state
-                .record_internally_drained_waits(drained_event_pages);
-            let mut typed_deltas = Vec::with_capacity(wake_read.updated_agents.len());
-            if let Some(outcome) = pending_input!(cursor) {
-                input_only!(outcome, cursor);
-            }
-            // Reuse the settled payload only behind a cross-connection fence.
-            // Active/expiring leases are time-dependent and are never cached.
-            let reusable = hydrated_assignments.tasks.values().all(|task| {
-                !matches!(task.workspace_status.lease_state,
-                    Some(codex_agent_task_store::LeaseState::Active | codex_agent_task_store::LeaseState::Expired))
-            }) && match (settled_revision, store.as_ref(), root_session_id.as_deref()) {
-                (Some(before), Some(store), Some(root)) => before_delivery!(store.task_state_revision_for_root(root), cursor).ok() == Some(before),
-                _ => false,
-            };
-            let refreshed_owner_assignments;
-            let owner_assignments = if reusable {
-                &hydrated_assignments
-            } else {
-                refreshed_owner_assignments = before_delivery!(hydrate_wait_owner_assignments(
-                    coordinator, store.as_ref(), root_session_id.as_deref(), &consuming_agent_path,
-                ), cursor).map_err(FunctionCallError::RespondToModel)?;
-                &refreshed_owner_assignments
-            };
-            let owner_states = authoritative_wait_states(owner_assignments).ok_or_else(|| {
-                FunctionCallError::RespondToModel(
-                    "wait_agent could not bind its authoritative wait to exact task revisions"
-                        .to_string(),
-                )
-            })?;
-            for event in &wake_read.updated_agents {
-                let Some(task) = hydrated_assignments.tasks.get(&event.assignment_id) else {
-                    if hydrated_assignments.failures.contains_key(&event.assignment_id) {
-                        continue;
-                    }
-                    return Err(
-                        FunctionCallError::RespondToModel(format!(
-                            "wait_agent lost hydrated assignment {}",
-                            event.assignment_id
-                        ))
-                    );
-                };
-                record_progress(event, task);
-                let mut delta = json!(event);
-                if task.current_attempt.attempt_id != event.attempt_id {
-                    delta["historical"] = true.into();
-                    delta["receipt"] = json!({
-                        "source": "agent_task/get",
-                        "assignment_id": event.assignment_id,
-                        "attempt_id": event.attempt_id,
-                        "availability": "not_observed",
-                    });
-                } else {
-                    if task.receipt.is_some() {
-                        coordinator.record_root_receipt_hydration_once(event.attempt_id, &turn.session_telemetry);
-                    }
-                    delta["gates"] = json!(task.gates);
-                    delta["receipt"] = durable_receipt_pointer(
-                        event.assignment_id.to_string(),
-                        task.receipt.is_some(),
-                        Some(event.attempt_id),
-                    );
-                    let status = &task.workspace_status;
-                    delta["last_progress_at"] = json!(status.last_progress_at);
-                    delta["lease_state"] = json!(status.lease_state);
-                    delta["stale_reason"] = json!(status.stale_reason);
-                    delta["next_required_action"] = json!(status.next_required_action);
-                    delta["nudge_sent_at"] = json!(status.nudge_sent_at);
-                }
-                typed_deltas.push(WaitDelta::new(delta, Some(DeltaReceiver::Assignment(event.assignment_id))));
-            }
-            let mut failures = hydrated_assignments.failures.clone();
-            failures.extend(owner_assignments.failures.clone());
-            for (assignment_id, error) in failures {
-                typed_deltas.push(WaitDelta::new(json!({
-                    "assignment_id": assignment_id, "health": TaskHealth::Unavailable,
-                    "obligation_resolved": false, "receipt": durable_receipt_pointer(assignment_id.to_string(), false, None),
-                    "error": error,
-                }), Some(DeltaReceiver::Assignment(assignment_id))));
-            }
-            let unresolved_descendants = coordinator.unavailable_descendants();
-            for (thread_id, error) in &unresolved_descendants {
-                typed_deltas.push(WaitDelta::new(json!({
-                    "thread_id": thread_id, "health": TaskHealth::Unavailable,
-                    "obligation_resolved": false, "error": error,
-                }), Some(DeltaReceiver::Thread(*thread_id))));
-            }
-            let mut result = WaitAgentResult::from_outcome(
-                outcome,
-                wake_read
-                    .latest_event_id
-                    .map(|event_id| event_id.to_string()),
-                typed_deltas,
-                wake_read.truncated_count,
-                nudged_assignment_ids.clone(),
-            );
-            if outcome == WaitOutcome::MaintenanceActivity
-                && result.nudged_assignment_ids.is_empty()
-                && result.typed_deltas.is_empty()
-                && wait_owner_is_settled(owner_assignments)
-            {
-                result.message = SETTLED_OWNER_MESSAGE.to_string();
-            }
-            result.append_fold_notes(folded_admission_events, folded_completion_events);
-            result.authoritative_wait_signal = unresolved_descendants.is_empty().then(|| authoritative_wait_signal(
-                root_session_id.as_deref(),
-                &consuming_agent_path,
-                &owner_states,
-                Some(&result.message),
-            )).flatten();
-            continuation_receipt(
-                &root_session_id,
-                &consuming_agent_path,
-                drained_event_pages,
-                &mut result,
-            );
-            delivery_checkpoint!(cursor);
-            if deadline.is_none() {
-                record_delivered_wait(&turn, outcome, wait_started);
-            }
-
-            // Finish every fallible hydration before acknowledgment. Retain the
-            // exact prepared result before atomically publishing its cursor and
-            // recovery receipt. A lost/interrupted response remains addressable
-            // from the next ordinary wait, including after a restart.
-            if !explicit_cursor
-                && let (Some(store), Some(root)) = (store.as_ref(), root_session_id.as_deref())
-            {
-                let previous_delivery = before_delivery!(
-                    store.automatic_wake_delivery(root.to_string(), consuming_agent_path.clone()),
-                    cursor
-                ).map_err(|error| task_store_context_error(
-                    "wait_agent", "wait_agent could not recover its prior delivery", error,
-                ))?;
-                result.previous_delivery = decode_previous_delivery(previous_delivery)?;
-                if let Some(next) = result.cursor.as_deref().map(WakeEventId::parse).transpose()
-                    .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?
-                    && Some(next) != cursor
-                {
-                    // Keep the preceding artifact pointer in this retained result.
-                    // It is a bounded receipt, not an embedded result, and preserves
-                    // recovery across multiple interrupted responses.
-                    let retained = serde_json::to_value(&result).map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
-                    // The cursor outlives tool-response delivery and history pruning.
-                    // Retain its recovery chain under that durable owner before CAS.
-                    let canonical = codex_tools::CanonicalToolResult::json(retained);
-                    let capture = PendingWakeArtifact::capture(&session, &turn.config.codex_home, canonical);
-                    let mut retained_artifact = if deadline.is_some() {
-                        before_delivery!(capture, cursor)
-                    } else {
-                        capture.await
-                    }.map_err(|error| FunctionCallError::RespondToModel(format!(
-                        "wait_agent delivery capture owner failed: {error}"
-                    )))?;
-                    if !retained_artifact.artifact.complete {
-                        return Err(FunctionCallError::RespondToModel("wait_agent could not retain its delivery; cursor unchanged".to_string()));
-                    }
-                    let artifact_id = retained_artifact.artifact.artifact_id().ok_or_else(|| FunctionCallError::RespondToModel("wait_agent retained delivery has no identity".to_string()))?;
-                    let receipt = json!({"cursor": result.cursor, "artifact_id": artifact_id, "thread_id": session.thread_id, "recovery_tool": "read_tool_output"});
-                    let publish_error = |error| task_store_context_error(
-                        "wait_agent", "wait_agent could not publish its retained delivery", error,
-                    );
-                    let prepare = store.prepare_automatic_wake_delivery(
-                        root.to_string(), consuming_agent_path.clone(), cursor, next, receipt.to_string(),
-                    );
-                    let prepared = if deadline.is_some() {
-                        before_delivery!(prepare, cursor)
-                    } else {
-                        prepare.await
-                    }.map_err(publish_error)?;
-                    // No await before handing off the admitted commit. The
-                    // tracked owner settles custody even if the handler is
-                    // aborted: committed or ambiguous results stay protected;
-                    // only a confirmed CAS loser can be released.
-                    let home = turn.config.codex_home.clone();
-                    let thread_id = session.thread_id.to_string();
-                    let published = session.terminal_tasks.spawn(async move {
-                        retained_artifact.retain();
-                        let published = prepared.commit().await.map_err(publish_error)?;
-                        if !published
-                            && let Some(id) = retained_artifact.artifact.id
-                        {
-                            crate::tools::command_output_artifact::release_unpublished_durable_receipt_artifact(
-                                &home, &thread_id, id,
-                            ).await.map_err(|error| {
-                                tracing::warn!(%error, "wait_agent unpublished delivery cleanup failed");
-                                FunctionCallError::RespondToModel(format!(
-                                    "wait_agent unpublished delivery cleanup failed: {error}"
-                                ))
-                            })?;
-                        }
-                        Ok::<_, FunctionCallError>(published)
-                    }).await.map_err(|error| FunctionCallError::RespondToModel(format!(
-                        "wait_agent delivery commit owner failed: {error}"
-                    )))??;
-                    if !published {
-                        return Err(FunctionCallError::RespondToModel("agent_team/wait concurrent consumer advanced the cursor; call agent_team/wait again to recover its retained delivery".to_string()));
-                    }
-                    if deadline.is_some() {
-                        record_delivered_wait(&turn, outcome, wait_started);
-                    }
-                    // The cursor and recovery pointer committed together. Do
-                    // not turn a committed result into a timeout or cancel it.
-                    return Ok(result);
-                }
-            }
-            delivery_checkpoint!(cursor);
-            if deadline.is_some() {
-                record_delivered_wait(&turn, outcome, wait_started);
-            }
-            Ok(result)
+            run_selected_mode(
+                &mut open,
+                &args,
+                parsed_cursor,
+                &call_id,
+                maintenance_interval,
+                explicit_timeout_ms.is_some(),
+            )
+            .await
+            .or_else(EndedWait::into_result)
         }
         .await;
 
         let mut receivers = WaitReceivers::default();
         if let Ok(result) = &mut result {
-            // Input-only exits, including timeout during delivery preparation,
-            // may not yet carry the nudges already sent during maintenance.
-            if !nudged_assignment_ids.is_empty() && result.nudged_assignment_ids.is_empty() {
-                result
-                    .message
-                    .push_str(&nudge_sentence(&nudged_assignment_ids));
-                result.nudged_assignment_ids = std::mem::take(&mut nudged_assignment_ids);
-            }
+            open.report_sent_nudges(result);
             receivers = annotate_wait_receivers(&session, result, deadline, &cancellation_token).await;
         }
 

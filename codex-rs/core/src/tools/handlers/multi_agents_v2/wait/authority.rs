@@ -1,16 +1,14 @@
+//! Owns what the durable store says about the assignments a wait is responsible for.
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashSet;
-use std::time::Duration;
 
-use crate::agent::control::agent_parent;
 use crate::agent::control::is_strict_descendant;
 use crate::session::turn_execution::AuthoritativeWaitDisposition;
 use crate::session::turn_execution::WaitOwnerAdapter;
 use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AttemptState;
-use codex_agent_task_store::WakeRead;
 use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
@@ -18,7 +16,7 @@ use sha2::Sha256;
 use super::AgentPath;
 use super::JsonValue;
 use super::assignment_local_failure;
-use super::sha256_text;
+use super::continuation::sha256_text;
 use super::task_store_error_detail;
 
 #[derive(Clone, Default)]
@@ -110,94 +108,11 @@ pub(super) fn wait_owner_is_settled(assignments: &HydratedAssignments) -> bool {
         })).is_some()
 }
 
-fn has_pending_required_gates(task: &AgentTask) -> bool {
+pub(super) fn has_pending_required_gates(task: &AgentTask) -> bool {
     task.workspace_status
         .pending_gates
         .iter()
         .any(|gate| !gate.is_waivable())
-}
-
-/// Admission is lifecycle bookkeeping rather than progress
-/// (`ObservationKind::is_meaningful_progress`).
-/// A page that lost events to retention still carries a deliverable signal.
-pub(super) fn is_admission_only(wake_read: &WakeRead) -> bool {
-    wake_read.lost_to_retention_count == 0
-        && !wake_read.updated_agents.is_empty()
-        && wake_read
-            .updated_agents
-            .iter()
-            .all(|event| event.reason == codex_agent_task_store::ObservationKind::Accepted)
-}
-
-/// Bounded window for result mail whose completion events already committed.
-pub(super) const COMPLETION_MAIL_GRACE: Duration = Duration::from_millis(1_000);
-
-pub(super) enum CompletionMail {
-    /// Every completion's result mail already reached this consumer.
-    Delivered,
-    /// At least one is in flight; the rest were delivered here.
-    InFlight,
-}
-
-/// Only admission and completion bookkeeping can be folded or given a
-/// mail grace period. Keep separate observations across the caller's input
-/// and deadline checkpoints: delivery can change between the two passes.
-pub(super) async fn is_completion_only(
-    store: &codex_agent_task_store::LocalAgentTaskStore,
-    wake_read: &WakeRead,
-    hydrated: &HydratedAssignments,
-    consuming_agent_path: &str,
-    expected: CompletionMail,
-) -> bool {
-    use codex_agent_task_store::ObservationKind;
-    if wake_read.lost_to_retention_count != 0 || wake_read.updated_agents.is_empty() {
-        return false;
-    }
-    let is_child = |path: &str| agent_parent(path) == Some(consuming_agent_path);
-    let mut checked = HashSet::new();
-    let mut any_in_flight = false;
-    for event in &wake_read.updated_agents {
-        match event.reason {
-            ObservationKind::Accepted => continue,
-            ObservationKind::HostCompletion
-            | ObservationKind::Completed
-            | ObservationKind::ReceiptSealed => {}
-            _ => return false,
-        }
-        let Some(task) = hydrated.tasks.get(&event.assignment_id) else {
-            return false;
-        };
-        if task.current_attempt.attempt_id == event.attempt_id
-            && (!task.current_attempt.state.is_terminal()
-                || has_pending_required_gates(task)
-                || task.workspace_status.next_required_action.is_some())
-        {
-            return false;
-        }
-        if !checked.insert(event.attempt_id) {
-            continue;
-        }
-        if matches!(expected, CompletionMail::InFlight) {
-            match store.undelivered_terminal_outcome_agent_path(event.attempt_id).await {
-                Ok(Some(agent_path)) if is_child(&agent_path) => {
-                    any_in_flight = true;
-                    continue;
-                }
-                Ok(None) => {}
-                _ => return false,
-            }
-        }
-        if !matches!(
-            store.delivered_terminal_outcome_agent_path(event.attempt_id).await,
-            Ok(Some(agent_path)) if is_child(&agent_path)
-        ) {
-            return false;
-        }
-    }
-    match expected {
-        CompletionMail::Delivered => !checked.is_empty(),
-        CompletionMail::InFlight => any_in_flight,
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

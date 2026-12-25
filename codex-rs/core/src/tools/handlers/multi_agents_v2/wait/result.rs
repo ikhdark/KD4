@@ -1,5 +1,5 @@
 //! Shape selected and ordinary wait outcomes, including the no-delivery cursor contract.
-use super::WaitArgs;
+use super::arguments::WaitArgs;
 use super::activity::WaitOutcome;
 use crate::agent::control::completion::ChildCompletionWait;
 use crate::agent::control::completion::CompletionReason;

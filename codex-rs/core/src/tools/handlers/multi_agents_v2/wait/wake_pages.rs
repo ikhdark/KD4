@@ -1,3 +1,5 @@
+//! Owns joining durable wake pages: each must prove it follows the last without a gap or repeat.
+
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 
@@ -8,12 +10,12 @@ use codex_agent_task_store::WakeRead;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::AgentWaitInput;
-use super::HydratedAssignments;
-use super::MAX_WAKE_EVENT_DRAIN_PAGES;
-use super::WaitOutcome;
-use super::deadline_elapsed;
-use super::wait_until_deadline;
+use super::activity::AgentWaitInput;
+use super::activity::WaitOutcome;
+use super::activity::deadline_elapsed;
+use super::activity::wait_until_deadline;
+use super::authority::HydratedAssignments;
+use super::continuation::MAX_WAKE_EVENT_DRAIN_PAGES;
 
 pub(super) const MISSING_CURSOR: &str = "wait_agent durable wake omitted its cursor revision";
 
