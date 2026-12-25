@@ -20,6 +20,11 @@ use crate::request_processors::ThreadStoreError;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::thread_access::parse_thread_id_for_request;
+use codex_state::thread_not_found;
+
+fn deletion_not_fenced(err: &impl std::fmt::Display) -> String {
+    format!("failed to fence subtree deletion: {err}")
+}
 
 impl ThreadRequestProcessor {
     #[expect(
@@ -42,7 +47,7 @@ impl ThreadRequestProcessor {
                         .thread_manager
                         .await_agent_subtree_removal_coverage()
                         .await
-                        .map_err(|err| internal_error(format!("failed to fence subtree deletion: {err}")))?;
+                        .map_err(|err| internal_error(deletion_not_fenced(&err)))?;
                     let delivery = processor
                         .thread_list_state_permit
                         .acquire_mutation_delivery()
@@ -137,7 +142,7 @@ impl ThreadRequestProcessor {
             .thread_manager
             .begin_agent_subtree_removal_levels_if_covered(thread_id)
             .await
-            .map_err(|err| internal_error(format!("failed to fence subtree deletion: {err}")))?;
+            .map_err(|err| internal_error(deletion_not_fenced(&err)))?;
 
         // Preserve the original deepest-first storage and receipt order.
         // Keep depth boundaries only for the runtime quiescence barrier.
@@ -336,7 +341,7 @@ impl ThreadRequestProcessor {
 fn thread_store_delete_error(err: ThreadStoreError) -> JSONRPCErrorError {
     match err {
         ThreadStoreError::ThreadNotFound { thread_id } => {
-            invalid_request(format!("thread not found: {thread_id}"))
+            invalid_request(thread_not_found(&thread_id))
         }
         ThreadStoreError::InvalidRequest { message } => invalid_request(message),
         err => internal_error(format!("failed to delete thread: {err}")),

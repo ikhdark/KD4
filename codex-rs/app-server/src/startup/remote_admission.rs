@@ -3,16 +3,24 @@
 use crate::APP_SERVER_LOG_TARGET;
 use crate::config_manager::ConfigManager;
 use crate::startup::admission_window::AdmissionWindow;
-use crate::startup::admission_window::startup_cancelled;
 use crate::transport::AppServerTransport;
 use crate::transport::RemoteControlPolicy;
 use crate::transport::RemoteControlStartupMode;
+use codex_app_server_transport::REMOTE_CONTROL_DISABLED_BY_REQUIREMENTS;
+use codex_app_server_transport::REMOTE_CONTROL_WITHOUT_STATE_DB;
 use codex_app_server_transport::RemoteControlHandle;
+use codex_app_server_transport::startup_cancelled;
 use codex_core::config::Config;
 use std::io::ErrorKind;
 use std::io::Result as IoResult;
 use tracing::error;
 use tracing::warn;
+
+const NO_TRANSPORT_AND_DISABLED: &str =
+    "no transport configured; remote control disabled by managed requirements";
+const NO_TRANSPORT_CONFIGURED: &str =
+    "no transport configured; use --listen or enable remote control";
+const PREFERENCE_TIMED_OUT: &str = "app-server remote control preference admission timed out";
 
 pub(crate) struct RemoteControlAdmission {
     pub(crate) policy: RemoteControlPolicy,
@@ -49,7 +57,7 @@ impl RemoteControlAdmission {
                 if remote_control_policy == RemoteControlPolicy::Unresolved {
                     "remote-control policy could not be resolved from the startup configuration"
                 } else {
-                    "remote control is disabled by managed requirements"
+                    REMOTE_CONTROL_DISABLED_BY_REQUIREMENTS
                 },
             ));
         }
@@ -70,7 +78,7 @@ impl RemoteControlAdmission {
             && self.explicitly_requested
             && state_db_available;
         if self.explicitly_requested && !state_db_available {
-            error!(target: APP_SERVER_LOG_TARGET, "remote control disabled because sqlite state db is unavailable");
+            error!(target: APP_SERVER_LOG_TARGET, "{REMOTE_CONTROL_WITHOUT_STATE_DB}");
         }
         if no_local_transport
             && self.startup_mode != RemoteControlStartupMode::ResolvePersisted
@@ -79,11 +87,11 @@ impl RemoteControlAdmission {
             return Err(std::io::Error::new(
                 ErrorKind::InvalidInput,
                 if self.policy == RemoteControlPolicy::DisabledByRequirements {
-                    "no transport configured; remote control disabled by managed requirements"
+                    NO_TRANSPORT_AND_DISABLED
                 } else if self.explicitly_requested && !state_db_available {
                     "no transport configured; remote control disabled because sqlite state db is unavailable"
                 } else {
-                    "no transport configured; use --listen or enable remote control"
+                    NO_TRANSPORT_CONFIGURED
                 },
             ));
         }
@@ -102,13 +110,13 @@ impl RemoteControlAdmission {
             _ = &mut startup.signal => Err(startup_cancelled()),
             _ = tokio::time::sleep_until(startup.deadline) => Err(std::io::Error::new(
                 ErrorKind::TimedOut,
-                "app-server remote control preference admission timed out",
+                PREFERENCE_TIMED_OUT,
             )),
             result = remote_control_handle.resolve_persisted_preference(/*app_server_client_name*/ None) => {
                 if tokio::time::Instant::now() >= startup.deadline {
                     Err(std::io::Error::new(
                         ErrorKind::TimedOut,
-                        "app-server remote control preference admission timed out",
+                        PREFERENCE_TIMED_OUT,
                     ))
                 } else {
                     match result {
@@ -120,9 +128,9 @@ impl RemoteControlAdmission {
                             Err(std::io::Error::new(
                                 ErrorKind::InvalidInput,
                                 if self.policy == RemoteControlPolicy::DisabledByRequirements {
-                                    "no transport configured; remote control disabled by managed requirements"
+                                    NO_TRANSPORT_AND_DISABLED
                                 } else {
-                                    "no transport configured; use --listen or enable remote control"
+                                    NO_TRANSPORT_CONFIGURED
                                 },
                             ))
                         }

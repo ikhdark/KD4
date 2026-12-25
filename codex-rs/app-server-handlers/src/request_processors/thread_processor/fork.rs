@@ -35,6 +35,8 @@ use crate::request_processors::thread_response_active_permission_profile;
 use crate::request_processors::thread_started_notification;
 use crate::request_processors::truncate_rollout_after_turn_id;
 use crate::request_processors::warn;
+use codex_state::project_not_found;
+use codex_core::missing_persisted_history;
 
 impl ThreadRequestProcessor {
     pub(crate) async fn thread_fork(
@@ -82,9 +84,7 @@ impl ThreadRequestProcessor {
             .history
             .take()
             .ok_or_else(|| {
-                internal_error(format!(
-                    "thread {source_thread_id} did not include persisted history"
-                ))
+                internal_error(missing_persisted_history(&source_thread_id))
             })?;
         if let Some(last_turn_id) = last_turn_id.as_deref() {
             source_history.items = truncate_rollout_after_turn_id(&source_history.items, last_turn_id)
@@ -171,7 +171,7 @@ impl ThreadRequestProcessor {
                 .map_err(|error| internal_error(error.to_string()))?
                 .is_none()
             {
-                return Err(invalid_request(format!("project not found: {id}")));
+                return Err(invalid_request(project_not_found(&id)));
             }
             Some(permit)
         } else {

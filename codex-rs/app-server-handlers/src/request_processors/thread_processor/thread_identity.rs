@@ -15,6 +15,10 @@ pub(super) enum ParsedThreadId {
     Invalid(String),
 }
 
+pub(super) fn invalid_session_id(error: &impl std::fmt::Display) -> String {
+    format!("invalid session id: {error}")
+}
+
 impl ParsedThreadId {
     pub(super) fn parse(thread_id: &str) -> Self {
         match ThreadId::from_string(thread_id) {
@@ -33,7 +37,7 @@ impl ParsedThreadId {
     pub(super) fn required(&self) -> Result<ThreadId, JSONRPCErrorError> {
         match self {
             Self::Valid(thread_id) => Ok(*thread_id),
-            Self::Invalid(error) => Err(invalid_request(format!("invalid session id: {error}"))),
+            Self::Invalid(error) => Err(invalid_request(invalid_session_id(&error))),
         }
     }
 }

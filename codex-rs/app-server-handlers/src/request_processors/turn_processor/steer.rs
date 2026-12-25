@@ -25,23 +25,22 @@ use super::super::internal_error;
 use super::super::invalid_request;
 
 fn steer_input_error(err: SteerInputError) -> (JSONRPCErrorError, Option<AnalyticsJsonRpcError>) {
-    let (message, data, error_type) = match err {
+    let message = err.to_error_event().message;
+    let (data, error_type) = match err {
         SteerInputError::ReceiptUnavailable { message } => return (internal_error(message), None),
         SteerInputError::IdempotencyConflict => return (
-            invalid_request("clientUserMessageId was already used with different steering contents"), None,
+            invalid_request(message), None,
         ),
         SteerInputError::AdditionalContextUnavailable { message } => {
             return (internal_error(message), None);
         }
         SteerInputError::NoActiveTurn(_) => (
-            "no active turn to steer".to_string(),
             Some(serde_json::json!({"reason": "noActiveTurn"})),
             Some(AnalyticsJsonRpcError::TurnSteer(
                 TurnSteerRequestError::NoActiveTurn,
             )),
         ),
         SteerInputError::ExpectedTurnMismatch { expected, actual } => (
-            format!("expected active turn id `{expected}` but found `{actual}`"),
             Some(serde_json::json!({
                 "reason": "expectedTurnMismatch",
                 "expectedTurnId": expected,
@@ -52,15 +51,13 @@ fn steer_input_error(err: SteerInputError) -> (JSONRPCErrorError, Option<Analyti
             )),
         ),
         SteerInputError::ActiveTurnNotSteerable { turn_kind } => {
-            let (message, turn_steer_error) = match turn_kind {
-                codex_protocol::protocol::NonSteerableTurnKind::Review => (
-                    "cannot steer a review turn".to_string(),
-                    TurnSteerRequestError::NonSteerableReview,
-                ),
-                codex_protocol::protocol::NonSteerableTurnKind::Compact => (
-                    "cannot steer a compact turn".to_string(),
-                    TurnSteerRequestError::NonSteerableCompact,
-                ),
+            let turn_steer_error = match turn_kind {
+                codex_protocol::protocol::NonSteerableTurnKind::Review => {
+                    TurnSteerRequestError::NonSteerableReview
+                }
+                codex_protocol::protocol::NonSteerableTurnKind::Compact => {
+                    TurnSteerRequestError::NonSteerableCompact
+                }
             };
             let error = TurnError {
                 message: message.clone(),
@@ -80,13 +77,11 @@ fn steer_input_error(err: SteerInputError) -> (JSONRPCErrorError, Option<Analyti
                 }
             };
             (
-                message,
                 data,
                 Some(AnalyticsJsonRpcError::TurnSteer(turn_steer_error)),
             )
         }
         SteerInputError::EmptyInput => (
-            "input must not be empty".to_string(),
             Some(serde_json::json!({"reason": "emptyInput"})),
             Some(AnalyticsJsonRpcError::Input(InputError::Empty)),
         ),
@@ -94,9 +89,6 @@ fn steer_input_error(err: SteerInputError) -> (JSONRPCErrorError, Option<Analyti
             max_items,
             max_bytes,
         } => (
-            format!(
-                "pending input limit exceeded (maximum {max_items} items or {max_bytes} bytes)"
-            ),
             Some(serde_json::json!({
                 "reason": "pendingInputLimitExceeded",
                 "maxItems": max_items,

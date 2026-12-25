@@ -8,6 +8,7 @@ use codex_app_server_protocol_types::PluginInstallPolicy;
 use codex_core_plugins::remote::is_valid_remote_plugin_id;
 use codex_core_plugins::remote::validate_remote_plugin_id;
 use codex_core_plugins::remote_bundle::RemotePluginBundleInstallError;
+use codex_core_plugins::remote_bundle::remote_cache_mutation_failed;
 use codex_plugin::PluginId;
 use codex_plugin::PluginTelemetryMetadata;
 use codex_protocol::timing::observations;
@@ -32,6 +33,18 @@ use crate::request_processors::connectors;
 use crate::request_processors::load_latest_config;
 use crate::request_processors::warn;
 use crate::request_processors::workspace_codex_plugins_enabled;
+
+const PLUGINS_DISABLED: &str = "Codex plugins are disabled for this workspace";
+const PLUGIN_AUTH_CHANGED: &str = "authentication changed; retry the plugin request";
+pub(super) const INVALID_REMOTE_PLUGIN_ID: &str = "invalid remote plugin id";
+
+fn plugin_install_failed(err: &impl std::fmt::Display) -> String {
+    format!("failed to install plugin: {err}")
+}
+
+fn plugin_uninstall_failed(err: &impl std::fmt::Display) -> String {
+    format!("failed to uninstall plugin: {err}")
+}
 
 impl PluginRequestProcessor {
     pub(crate) async fn plugin_install(
@@ -93,7 +106,7 @@ impl PluginRequestProcessor {
         .await
         {
             return Err(invalid_request(
-                "Codex plugins are disabled for this workspace",
+                PLUGINS_DISABLED,
             ));
         }
 
@@ -114,7 +127,7 @@ impl PluginRequestProcessor {
                 warn!(target: "codex_app_server_handlers::request_processors::plugins",
                     marketplace = %marketplace_display,
                     plugin_name = %plugin_name_for_log,
-                    "failed to install plugin: {err}"
+                    "{}", plugin_install_failed(&err)
                 );
                 return Err(Self::plugin_install_error(err));
             }
@@ -143,7 +156,7 @@ impl PluginRequestProcessor {
                 .map(Some)
                 .map_err(|error| {
                     if error.kind() == std::io::ErrorKind::Interrupted {
-                        invalid_request("authentication changed; retry the plugin request")
+                        invalid_request(PLUGIN_AUTH_CHANGED)
                     } else {
                         internal_error(error.to_string())
                     }
@@ -151,7 +164,7 @@ impl PluginRequestProcessor {
         } else {
             self.auth_manager
                 .with_policy_auth_epoch(auth_epoch, || None)
-                .map_err(|_| invalid_request("authentication changed; retry the plugin request"))
+                .map_err(|_| invalid_request(PLUGIN_AUTH_CHANGED))
         }
     }
 
@@ -172,7 +185,7 @@ impl PluginRequestProcessor {
             auth.as_ref(),
             &self.workspace_settings_cache,
         ).await {
-            return Err(invalid_request("Codex plugins are disabled for this workspace"));
+            return Err(invalid_request(PLUGINS_DISABLED));
         }
         let remote_plugin_service_config = plugin_service_config(&config);
         let remote_detail =
@@ -226,9 +239,7 @@ impl PluginRequestProcessor {
             )
             .await
             .map_err(|error| {
-                internal_error(format!(
-                    "failed to acquire remote plugin cache mutation: {error}"
-                ))
+                internal_error(remote_cache_mutation_failed(&error))
             })?;
         let bundle_error = |err: RemotePluginBundleInstallError| {
             let error_type = remote_plugin_bundle_install_error_type(&err);
@@ -395,7 +406,7 @@ impl PluginRequestProcessor {
         if codex_plugin::PluginId::parse(&plugin_id).is_err()
             && !is_valid_remote_plugin_id(&plugin_id)
         {
-            return Err(invalid_request("invalid remote plugin id"));
+            return Err(invalid_request(INVALID_REMOTE_PLUGIN_ID));
         }
         if is_valid_remote_plugin_id(&plugin_id) {
             return self.remote_plugin_uninstall_response(plugin_id).await;
@@ -423,10 +434,10 @@ impl PluginRequestProcessor {
                 internal_error(format!("failed to persist installed plugin config: {err}"))
             }
             CorePluginInstallError::Join(err) => {
-                internal_error(format!("failed to install plugin: {err}"))
+                internal_error(plugin_install_failed(&err))
             }
             CorePluginInstallError::Store(err) => {
-                internal_error(format!("failed to install plugin: {err}"))
+                internal_error(plugin_install_failed(&err))
             }
         }
     }
@@ -441,10 +452,10 @@ impl PluginRequestProcessor {
                 internal_error(format!("failed to clear plugin config: {err}"))
             }
             CorePluginUninstallError::Join(err) => {
-                internal_error(format!("failed to uninstall plugin: {err}"))
+                internal_error(plugin_uninstall_failed(&err))
             }
             CorePluginUninstallError::Store(err) => {
-                internal_error(format!("failed to uninstall plugin: {err}"))
+                internal_error(plugin_uninstall_failed(&err))
             }
             CorePluginUninstallError::InvalidPluginId(_) => {
                 unreachable!("invalid plugin ids are handled above");

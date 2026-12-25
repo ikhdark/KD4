@@ -19,6 +19,7 @@ use crate::request_processors::invalid_request;
 use crate::request_processors::shutdown_idle_thread_for_resume;
 use crate::request_processors::thread_access::set_app_server_client_info;
 use crate::request_processors::warn;
+use codex_core::missing_persisted_history;
 
 fn collect_resume_override_mismatches(
     request: &ThreadResumeParams,
@@ -350,9 +351,7 @@ impl ThreadRequestProcessor {
                         .history
                         .map(|history| history.items)
                         .ok_or_else(|| {
-                            internal_error(format!(
-                                "thread {existing_thread_id} did not include persisted history"
-                            ))
+                            internal_error(missing_persisted_history(&existing_thread_id))
                         })?,
                 )
             } else {

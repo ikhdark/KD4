@@ -2,6 +2,7 @@ use super::InitializedClientMetadata;
 use super::MAX_CONTROL_REQUEST_BYTES;
 use super::MAX_ORDINARY_REQUEST_BYTES;
 use super::MessageProcessor;
+use super::admission::REQUEST_TOO_LARGE;
 use codex_app_server_protocol_types::ClientRequest;
 use codex_app_server_protocol_types::ClientRequestSerializationScope;
 use codex_app_server_protocol_types::ExperimentalApi;
@@ -20,6 +21,7 @@ use crate::request_serialization::QueuedInitializedRequest;
 use crate::request_serialization::RequestAdmission;
 use crate::request_serialization::RequestSerializationAccess;
 use crate::request_serialization::RequestSerializationQueueKey;
+use crate::request_serialization::THREAD_PATH_PREPARATION_TIMED_OUT;
 use crate::request_serialization::ThreadPreparationIdentity;
 use futures::FutureExt;
 use std::future::Future;
@@ -68,6 +70,10 @@ async fn observe_request_until_disconnect<T>(
         _ = cancellation.cancelled(), if !retain_settlement => None,
         result = future => Some(result),
     }
+}
+
+fn thread_preparation_failed(error: &impl std::fmt::Display) -> String {
+    format!("thread request preparation failed before dispatch: {error}")
 }
 
 impl MessageProcessor {
@@ -200,7 +206,7 @@ impl MessageProcessor {
                 return Err(invalid_request(if control {
                     "control request exceeds the 64 KiB limit"
                 } else {
-                    "request exceeds the 16 MiB limit"
+                    REQUEST_TOO_LARGE
                 }));
             }
             return Err(overloaded_error(
@@ -352,9 +358,7 @@ impl MessageProcessor {
             {
                 let (key, access) = RequestSerializationQueueKey::try_from_scope(connection_id, scope)
                     .await
-                    .map_err(|error| invalid_request(format!(
-                        "thread request preparation failed before dispatch: {error}"
-                    )))?;
+                    .map_err(|error| invalid_request(thread_preparation_failed(&error)))?;
                 let processor = Arc::clone(self);
                 let deferred_key = key.clone();
                 let deferred_error_id = admission_error_request_id.clone();
@@ -419,7 +423,7 @@ impl MessageProcessor {
                         let resolution = match resolution {
                             Ok(result) if tokio::time::Instant::now() < deadline => result,
                             _ => Err(invalid_request(
-                                "thread path preparation timed out; request not dispatched",
+                                THREAD_PATH_PREPARATION_TIMED_OUT,
                             )),
                         };
                         identity.settle(resolution.as_ref().ok().map(ToString::to_string));
@@ -440,9 +444,7 @@ impl MessageProcessor {
                     RequestSerializationQueueKey::try_from_scope(connection_id, scope)
                         .await
                         .map(|(key, access)| (key, access, None))
-                        .map_err(|error| invalid_request(format!(
-                            "thread request preparation failed before dispatch: {error}"
-                        )))
+                        .map_err(|error| invalid_request(thread_preparation_failed(&error)))
                 }),
             };
             let prepare = async move {

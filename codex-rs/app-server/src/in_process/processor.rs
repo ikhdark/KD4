@@ -6,6 +6,7 @@ use super::IN_PROCESS_CONNECTION_ID;
 use super::TRACE_TARGET;
 use super::negotiated_output::NegotiatedOutput;
 use crate::outgoing_message::ConnectionId;
+use crate::thread_attachment::ATTACHMENT_WORKER_FAILED;
 use crate::thread_attachment::ThreadAttachmentEvent;
 use crate::thread_attachment::ThreadAttachments;
 use codex_app_server_handlers::MessageProcessor;
@@ -87,7 +88,7 @@ pub(super) async fn run_processor(
                     thread_attachments.attach(&processor, created, connection_ids);
                 }
                 ThreadAttachmentEvent::WorkerFailed(error) => {
-                    warn!(target: TRACE_TARGET, %error, "thread listener attachment worker failed");
+                    warn!(target: TRACE_TARGET, %error, "{ATTACHMENT_WORKER_FAILED}");
                 }
             }
         }

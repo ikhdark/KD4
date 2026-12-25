@@ -16,8 +16,10 @@ use crate::request_processors::ConnectionRequestId;
 use crate::request_processors::TurnStartParams;
 use crate::request_processors::internal_error;
 use super::QueuedTurnStartError;
+use super::TURN_START_CANCELLED;
 use super::TURN_START_FINALIZATION_WAIT_TIMEOUT;
 use super::super::TurnRequestProcessor;
+use codex_core::TURN_START_ID_REUSED;
 
 fn active_turn_in_progress_error(turn_id: Option<&str>) -> JSONRPCErrorError {
     let mut error = invalid_request(
@@ -110,7 +112,7 @@ where
         crate::thread_state::TurnStartClaim::Cancelled => return Err(direct_turn_start_cancelled_error()),
         crate::thread_state::TurnStartClaim::Replay(original) => return Ok(TurnStartAdmission::Replay(original)),
         crate::thread_state::TurnStartClaim::SubmissionConflict => {
-            return Err(invalid_request("clientUserMessageId was already used with different turn/start contents"));
+            return Err(invalid_request(TURN_START_ID_REUSED));
         }
         crate::thread_state::TurnStartClaim::IdenticalTask(existing) => {
             tracing::info!(target: "codex_task_observation", %thread_id, existing_thread_id = %existing.thread_id,
@@ -163,7 +165,7 @@ impl TurnRequestProcessor {
         let finalized_turn_id = tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
-                return Err(invalid_request("turn start was cancelled by startup interrupt").into());
+                return Err(invalid_request(TURN_START_CANCELLED).into());
             }
             result = thread.wait_for_turn_finalization(TURN_START_FINALIZATION_WAIT_TIMEOUT) => result,
         }

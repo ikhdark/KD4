@@ -93,6 +93,10 @@ pub(crate) async fn with_startup_mcp_elicitation<F: std::future::Future>(
     .await
 }
 
+fn elicitation_not_submitted(err: &impl std::fmt::Display) -> String {
+    format!("failed to submit ResolveElicitation: {err}")
+}
+
 async fn on_mcp_server_elicitation_response(
     server_name: String,
     request_id: codex_protocol::mcp::RequestId,
@@ -126,7 +130,7 @@ async fn on_mcp_server_elicitation_response(
         })
         .await
     {
-        error!(target: "codex_app_server_handlers::bespoke_event_handling", "failed to submit ResolveElicitation: {err}");
+        error!(target: "codex_app_server_handlers::bespoke_event_handling", "{}", elicitation_not_submitted(&err));
     }
 }
 
@@ -282,7 +286,7 @@ pub(in crate::bespoke_event_handling) async fn request_elicitation(
                 })
                 .await
             {
-                error!(target: "codex_app_server_handlers::bespoke_event_handling", "failed to submit ResolveElicitation: {err}");
+                error!(target: "codex_app_server_handlers::bespoke_event_handling", "{}", elicitation_not_submitted(&err));
             }
             return;
         }

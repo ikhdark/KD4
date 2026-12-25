@@ -7,6 +7,7 @@ use codex_app_server_protocol_types::TurnStartCancelResponse;
 use codex_app_server_protocol_types::TurnStartCancelStatus;
 use crate::error_code::internal_error;
 use crate::outgoing_message::ConnectionRequestId;
+use crate::outgoing_message::LOCAL_OPERATION_PREFIX;
 use crate::outgoing_message::RequestContext;
 use crate::request_processors::QueueOrigin;
 use crate::request_processors::git_diff_to_remote_response;
@@ -43,7 +44,7 @@ impl MessageProcessor {
             };
             let observation = mobile_observation_id.as_deref().map(|operation| {
                 codex_protocol::timing::observations::Span::start(
-                    if operation.starts_with("local:") { "local_rpc_handler" } else { "mobile_rpc_handler" }, "", "", operation,
+                    if operation.starts_with(LOCAL_OPERATION_PREFIX) { "local_rpc_handler" } else { "mobile_rpc_handler" }, "", "", operation,
                     serde_json::json!({"method":codex_request.method_name(),
                         "connection_id":connection_id.0, "boundary":"initialized_handler"}),
                 )
@@ -650,7 +651,7 @@ impl MessageProcessor {
             let response_observation = mobile_observation_id.as_deref()
                 .filter(|_| !matches!(&result, Ok(None)))
                 .map(|operation| codex_protocol::timing::observations::Span::start(
-                    if operation.starts_with("local:") { "local_rpc_response" } else { "mobile_rpc_response" }, "", "", operation,
+                    if operation.starts_with(LOCAL_OPERATION_PREFIX) { "local_rpc_response" } else { "mobile_rpc_response" }, "", "", operation,
                     serde_json::json!({"boundary":"response_owner_not_peer_receipt"})));
             match result {
                 Ok(Some(response)) => {

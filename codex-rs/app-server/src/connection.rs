@@ -31,6 +31,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing::warn;
 
+pub(crate) const OPTED_OUT_NOT_UPDATED: &str = "failed to update outbound opted-out notifications";
+
 /// Control-plane messages from the processor/transport side to the outbound router task.
 ///
 /// `run_main` uses two loops/tasks:
@@ -73,6 +75,10 @@ fn apply_outbound_control(
         }
         OutboundControlEvent::DrainOutput => outgoing_rx.close(),
     }
+}
+
+fn stdio_delivery_failed(error: &impl std::fmt::Display) -> String {
+    format!("stdio delivery task failed: {error}")
 }
 
 pub(super) fn spawn_outbound_router(
@@ -119,7 +125,7 @@ pub(super) fn spawn_outbound_router(
                 }
                 result = delivery_tasks.join_next(), if !delivery_tasks.is_empty() => {
                     if let Some(Err(error)) = result {
-                        panic!("stdio delivery task failed: {error}");
+                        panic!("{}", stdio_delivery_failed(&error));
                     }
                 }
             }
@@ -131,7 +137,7 @@ pub(super) fn spawn_outbound_router(
         }
         while let Some(result) = delivery_tasks.join_next().await {
             if let Err(error) = result {
-                panic!("stdio delivery task failed: {error}");
+                panic!("{}", stdio_delivery_failed(&error));
             }
         }
         outbound_connections.clear();
@@ -212,7 +218,7 @@ pub(super) async fn process_connection_request(
             &connection.outbound_experimental_api_enabled,
             &connection.outbound_opted_out_notification_methods,
         ) {
-            warn!(target: APP_SERVER_LOG_TARGET, "failed to update outbound opted-out notifications");
+            warn!(target: APP_SERVER_LOG_TARGET, "{OPTED_OUT_NOT_UPDATED}");
         }
         processor
             .send_initialize_notifications_to_connection(connection_id)

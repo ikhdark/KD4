@@ -18,6 +18,7 @@ use crate::shutdown::ShutdownAction;
 use crate::shutdown::ShutdownSignal;
 use crate::shutdown::ShutdownState;
 use crate::shutdown::shutdown_signal;
+use crate::thread_attachment::ATTACHMENT_WORKER_FAILED;
 use crate::thread_attachment::ThreadAttachmentEvent;
 use crate::thread_attachment::ThreadAttachments;
 use crate::transport::ConnectionState;
@@ -248,7 +249,7 @@ impl ProcessorTask<'_> {
                             thread_attachments.attach(&live.processor, created, initialized_connection_ids);
                         }
                         ThreadAttachmentEvent::WorkerFailed(error) => {
-                            warn!(target: APP_SERVER_LOG_TARGET, %error, "thread listener attachment worker failed");
+                            warn!(target: APP_SERVER_LOG_TARGET, %error, "{ATTACHMENT_WORKER_FAILED}");
                         }
                     }
                 }

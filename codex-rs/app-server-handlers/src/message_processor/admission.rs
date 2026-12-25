@@ -11,11 +11,16 @@ use codex_protocol::protocol::W3cTraceContext;
 use crate::error_code::invalid_request;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::ConnectionRequestId;
+use crate::outgoing_message::LOCAL_OPERATION_PREFIX;
 use crate::outgoing_message::RequestContext;
 use crate::request_processors::FsRequestProcessor;
 use crate::transport::AppServerTransport;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+
+const CONTROL_ENVELOPE_TOO_LARGE: &str =
+    "control envelope exceeds the 64 KiB limit; request not admitted";
+pub(super) const REQUEST_TOO_LARGE: &str = "request exceeds the 16 MiB limit";
 
 // Match the transport's ID bound for rejections. Rejected requests never
 // retain a large caller-supplied method or trace in the reserved error lane.
@@ -78,7 +83,7 @@ fn deserialize_client_request(request: JSONRPCRequest) -> Result<ClientRequest, 
 
 fn start_raw_request_admission(operation: &str) -> codex_protocol::timing::observations::Span {
     codex_protocol::timing::observations::Span::start(
-        if operation.starts_with("local:") {
+        if operation.starts_with(LOCAL_OPERATION_PREFIX) {
             "local_rpc_admission"
         } else {
             "mobile_rpc_admission"
@@ -145,7 +150,7 @@ impl MessageProcessor {
             let operation = if remote_observation {
                 uuid::Uuid::now_v7().to_string()
             } else {
-                format!("local:{}", uuid::Uuid::now_v7())
+                format!("{LOCAL_OPERATION_PREFIX}{}", uuid::Uuid::now_v7())
             };
             let method = ClientRequest::canonical_method_name(request_method).unwrap_or("other");
             let _ = codex_protocol::timing::observations::record(
@@ -189,7 +194,7 @@ impl MessageProcessor {
         if raw_bytes > request_limit {
             if let Some(operation) = mobile_observation_id.as_deref() {
                 let _ = codex_protocol::timing::observations::record(
-                    if operation.starts_with("local:") { "local_rpc_rejected" } else { "mobile_rpc_rejected" }, "", "", operation,
+                    if operation.starts_with(LOCAL_OPERATION_PREFIX) { "local_rpc_rejected" } else { "mobile_rpc_rejected" }, "", "", operation,
                     serde_json::json!({"reason":if control_envelope {
                         "control_envelope_too_large"
                     } else {
@@ -202,9 +207,9 @@ impl MessageProcessor {
             self.reject_raw_envelope(
                 ConnectionRequestId { connection_id, request_id: id },
                 invalid_request(if control_envelope {
-                    "control envelope exceeds the 64 KiB limit; request not admitted"
+                    CONTROL_ENVELOPE_TOO_LARGE
                 } else {
-                    "request exceeds the 16 MiB limit"
+                    REQUEST_TOO_LARGE
                 }),
             ).await;
             return;
@@ -372,7 +377,7 @@ impl MessageProcessor {
                         connection_id,
                         request_id: request.id().clone(),
                     },
-                    invalid_request("control envelope exceeds the 64 KiB limit; request not admitted"),
+                    invalid_request(CONTROL_ENVELOPE_TOO_LARGE),
                 )
                 .await;
             return;

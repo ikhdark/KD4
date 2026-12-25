@@ -24,6 +24,10 @@ use crate::request_processors::thread_processor::finish_indexed_turns_page;
 use crate::request_processors::thread_response_active_permission_profile;
 use crate::request_processors::token_usage_replay::TokenUsageReplaySnapshot;
 
+pub(in crate::request_processors) fn history_task_failed(error: &impl std::fmt::Display) -> String {
+    format!("thread resume history task failed: {error}")
+}
+
 #[allow(clippy::too_many_arguments)]
 #[expect(
     clippy::await_holding_invalid_type,
@@ -68,7 +72,7 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
                 outgoing
                     .send_error(
                         pending.request_id,
-                        internal_error(format!("thread resume history task failed: {error}")),
+                        internal_error(history_task_failed(&error)),
                     )
                     .await;
                 return;
@@ -187,7 +191,7 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
                 outgoing
                     .send_error(
                         request_id,
-                        internal_error(format!("thread resume history task failed: {error}")),
+                        internal_error(history_task_failed(&error)),
                     )
                     .await;
                 return;

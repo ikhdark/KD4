@@ -26,6 +26,7 @@ use super::TurnCompactResponse;
 use super::invalid_request;
 use super::thread_access::load_thread;
 use super::thread_access::parse_thread_id_for_request;
+use super::thread_access::thread_not_loaded;
 use codex_app_server_protocol_types::TurnActivityReadParams;
 use codex_app_server_protocol_types::TurnActivityReadResponse;
 use codex_protocol::ThreadId;
@@ -75,7 +76,7 @@ impl TurnRequestProcessor {
     ) -> Result<CancellationToken, JSONRPCErrorError> {
         let thread_id = parse_thread_id_for_request(thread_id)?;
         self.thread_manager.get_thread(thread_id).await
-            .map_err(|err| invalid_request(format!("thread not loaded: {err}")))?;
+            .map_err(|err| invalid_request(thread_not_loaded(&err)))?;
         Ok(self.thread_state_manager.turn_start_cancellation(thread_id).await)
     }
 

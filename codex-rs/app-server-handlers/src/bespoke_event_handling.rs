@@ -66,6 +66,10 @@ use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use std::sync::Arc;
 
+fn client_error_response(err: &impl std::fmt::Debug) -> String {
+    format!("request failed with client error: {err:?}")
+}
+
 fn mcp_tool_call_progress_notification(
     conversation_id: ThreadId,
     turn_id: String,

@@ -34,6 +34,10 @@ fn refresh_trace_id() -> u64 {
 
 const REFRESH_PLAN_CONCURRENCY: usize = 4;
 
+fn refresh_not_queued(err: &impl std::fmt::Display) -> String {
+    format!("failed to queue MCP refresh batch: {err}")
+}
+
 #[expect(
     clippy::await_holding_invalid_type,
     reason = "The runtime-refresh owner spans capture and publication so an older plan cannot overwrite a newer batch"
@@ -117,7 +121,7 @@ pub(crate) async fn queue_strict_refresh(
         .queue_mcp_server_refreshes_atomically(refreshes)
         .instrument(refresh_trace_span(refresh_id, None))
         .await
-        .map_err(|err| io::Error::other(format!("failed to queue MCP refresh batch: {err}")))?;
+        .map_err(|err| io::Error::other(refresh_not_queued(&err)))?;
     if refresh_trace_enabled() { tracing::info!(target: "codex_plugin_refresh", phase = "queued", refresh_id, config_generation = config_manager.policy_generation(), elapsed_us = started.elapsed().as_micros() as u64); }
     Ok(request_id)
 }
@@ -164,7 +168,7 @@ async fn queue_best_effort_refresh_owned(
         .instrument(refresh_trace_span(refresh_id, None))
         .await
     {
-        warn!("failed to queue MCP refresh batch: {err}");
+        warn!("{}", refresh_not_queued(&err));
         return;
     }
     if refresh_trace_enabled() { tracing::info!(target: "codex_plugin_refresh", phase = "queued", refresh_id, config_generation = config_manager.policy_generation(), elapsed_us = started.elapsed().as_micros() as u64); }

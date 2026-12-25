@@ -4,6 +4,7 @@ use super::PendingSteer;
 use super::QueueContent;
 use super::ThreadQueueRequestProcessor;
 use super::V2UserInput;
+use super::model::SUBMISSION_NOT_FOUND;
 use super::parse_thread_id_for_request;
 use super::queue_error;
 use super::require_queue_revision;
@@ -172,7 +173,7 @@ impl ThreadQueueRequestProcessor {
                 }
                 require_queue_revision(&queue, Some(revision))?;
                 let item = queue.submissions.iter().find(|item| item.id == submission_id)
-                    .ok_or_else(|| invalid_params("queued submission not found"))?;
+                    .ok_or_else(|| invalid_params(SUBMISSION_NOT_FOUND))?;
                 if item.client_user_message_id != params.client_user_message_id {
                     return Err(invalid_params("queued submission clientUserMessageId mismatch"));
                 }

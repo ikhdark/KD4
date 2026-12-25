@@ -5,6 +5,8 @@ use super::projection::apply_live_subagent_model;
 use super::projection::is_spawned_subagent;
 use super::projection::thread_from_stored_thread;
 use super::request_phase_observation;
+use super::super::projects::PROJECT_ID_EMPTY;
+use super::super::projects::project_not_read;
 use super::thread_page_size;
 use super::unsupported_thread_store_operation;
 use crate::request_processors::AbsolutePathBuf;
@@ -37,6 +39,8 @@ use crate::request_processors::internal_error;
 use crate::request_processors::invalid_params;
 use crate::request_processors::invalid_request;
 use crate::request_processors::source_kind_matches;
+use codex_state::project_not_found;
+use codex_protocol::protocol::USER_MESSAGE_BEGIN;
 
 const MAX_STORAGE_PAGES_PER_LIST_RPC: usize = 16;
 
@@ -128,17 +132,15 @@ impl ThreadRequestProcessor {
         if let Some(Some(id)) = project_id.as_ref() {
             if id.is_empty() {
                 return Err(crate::error_code::invalid_params(
-                    "projectId must not be empty",
+                    PROJECT_ID_EMPTY,
                 ));
             }
             match self.thread_store.read_project(id.clone()).await {
                 Ok(Some(_)) => {}
                 Ok(None) => {
-                    return Err(crate::error_code::invalid_params(format!(
-                        "project not found: {id}"
-                    )));
+                    return Err(crate::error_code::invalid_params(project_not_found(&id)));
                 }
-                Err(err) => return Err(internal_error(format!("failed to read project: {err}"))),
+                Err(err) => return Err(internal_error(project_not_read(&err))),
             }
         }
         let cwd_filters = normalize_thread_list_cwd_filters(cwd)?;
@@ -517,7 +519,7 @@ fn bound_thread_page_preview(thread: &mut Thread) {
     } else {
         ("", thread.preview.as_str(), "")
     };
-    let request_start = ["## My request for Codex:", "## My request:"]
+    let request_start = [USER_MESSAGE_BEGIN, "## My request:"]
         .into_iter()
         .filter_map(|marker| message.rfind(marker))
         .max()

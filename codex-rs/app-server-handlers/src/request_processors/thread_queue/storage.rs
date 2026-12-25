@@ -23,6 +23,8 @@ use sha2::Sha256;
 use std::fs::File;
 use std::fs::TryLockError;
 use tokio::sync::OwnedSemaphorePermit;
+use codex_state::THREAD_NOT_FOUND;
+use codex_thread_store::THREAD_INDEX_BUILDING;
 
 const QUEUE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -145,7 +147,7 @@ impl ThreadQueueRequestProcessor {
 
     fn thread_index_still_building() -> QueueAttemptError {
         QueueAttemptError {
-            error: internal_error("thread index is still being built; retry shortly"),
+            error: internal_error(THREAD_INDEX_BUILDING),
             retryable: true,
         }
     }
@@ -208,7 +210,7 @@ impl ThreadQueueRequestProcessor {
         if let Some(metadata) = metadata.as_ref() {
             Self::ensure_indexed_thread_active(metadata)?;
         } else if loaded.is_none() {
-            return Err(invalid_params("thread not found").into());
+            return Err(invalid_params(THREAD_NOT_FOUND).into());
         }
         db.read_thread_queue(id).await.map_err(QueueAttemptError::database)
     }

@@ -17,6 +17,7 @@ use super::RateLimitResetCreditsSummary;
 use super::Result;
 use super::internal_error;
 use super::invalid_request;
+use super::super::projects::IDEMPOTENCY_KEY_EMPTY;
 
 const RATE_LIMIT_RESET_REQUEST_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 10);
 const RATE_LIMIT_RESET_DETAILS_REQUEST_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 5);
@@ -62,7 +63,7 @@ impl AccountRequestProcessor {
         params: ConsumeAccountRateLimitResetCreditParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         if params.idempotency_key.is_empty() {
-            return Err(invalid_request("idempotencyKey must not be empty"));
+            return Err(invalid_request(IDEMPOTENCY_KEY_EMPTY));
         }
         if params.credit_id.as_deref().is_some_and(str::is_empty) {
             return Err(invalid_request("creditId must not be empty"));

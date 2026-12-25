@@ -6,6 +6,7 @@ use super::preview_from_rollout_items;
 use super::projection::apply_live_subagent_model;
 use super::projection::build_thread_from_snapshot;
 use super::projection::thread_from_stored_thread;
+use super::read::thread_not_read;
 use super::thread_invalid_request;
 use codex_app_server_protocol_types::ThreadErrorData;
 use codex_app_server_protocol_types::ThreadErrorReason;
@@ -30,7 +31,11 @@ use crate::request_processors::Turn;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::path_utils;
+use crate::request_processors::thread_lifecycle::history_task_failed;
 use crate::request_processors::token_usage_replay::TokenUsageReplaySnapshot;
+use crate::request_serialization::THREAD_PATH_ADMISSION_TIMED_OUT;
+use crate::request_serialization::THREAD_PATH_PREPARATION_TIMED_OUT;
+use codex_core::missing_persisted_history;
 
 pub(super) enum ResumeResponseHistory {
     Resumed(InitialHistory),
@@ -134,7 +139,7 @@ impl ThreadRequestProcessor {
                 .acquire_owned(),
         )
         .await
-        .map_err(|_| invalid_request("thread path preparation admission timed out"))?
+        .map_err(|_| invalid_request(THREAD_PATH_ADMISSION_TIMED_OUT))?
         .map_err(|_| internal_error("thread path preparation capacity closed"))?;
         let thread_manager = Arc::clone(&self.thread_manager);
         let thread_store = Arc::clone(&self.thread_store);
@@ -154,7 +159,7 @@ impl ThreadRequestProcessor {
         });
         tokio::time::timeout(TIMEOUT, resolution)
             .await
-            .map_err(|_| invalid_request("thread path preparation timed out; request not dispatched"))?
+            .map_err(|_| invalid_request(THREAD_PATH_PREPARATION_TIMED_OUT))?
             .map_err(|error| internal_error(format!("thread path preparation failed: {error}")))?
     }
 
@@ -297,9 +302,7 @@ impl ThreadRequestProcessor {
             .history
             .take()
             .ok_or_else(|| {
-                internal_error(format!(
-                    "thread {thread_id} did not include persisted history"
-                ))
+                internal_error(missing_persisted_history(&thread_id))
             })?;
         Ok(InitialHistory::Resumed(ResumedHistory {
             conversation_id: thread_id,
@@ -467,7 +470,7 @@ impl ThreadRequestProcessor {
                     (thread, snapshot)
                 })
                 .await
-                .map_err(|error| format!("thread resume history task failed: {error}"))?;
+                .map_err(|error| history_task_failed(&error))?;
                 thread = prepared_thread;
                 snapshot
             }
@@ -491,17 +494,21 @@ impl ThreadRequestProcessor {
     }
 }
 
+pub(super) fn rollout_not_found(thread_id: &impl std::fmt::Display) -> String {
+    format!("no rollout found for thread id {thread_id}")
+}
+
 fn thread_store_resume_read_error(err: ThreadStoreError) -> JSONRPCErrorError {
     match err {
         ThreadStoreError::InvalidRequest { message } => invalid_request(message),
         ThreadStoreError::ThreadNotFound { thread_id } => thread_invalid_request(
-            format!("no rollout found for thread id {thread_id}"),
+            rollout_not_found(&thread_id),
             ThreadErrorReason::NotFound,
         ),
         err @ ThreadStoreError::RolloutNotMaterialized { .. } => {
             thread_invalid_request(err.to_string(), ThreadErrorReason::NotMaterialized)
         }
-        err => internal_error(format!("failed to read thread: {err}")),
+        err => internal_error(thread_not_read(&err)),
     }
 }
 
@@ -514,10 +521,14 @@ pub(super) fn resume_parent_dependency(error: &JSONRPCErrorError) -> Option<Thre
     ThreadId::from_string(data.get("parentThreadId")?.as_str()?).ok()
 }
 
+pub(super) fn resume_failed(err: &impl std::fmt::Display) -> String {
+    format!("error resuming thread: {err}")
+}
+
 /// `resume_parent_dependency` reads the parent back from this error.
 pub(super) fn parent_not_loaded_error(err: &CodexErr, parent_id: ThreadId) -> JSONRPCErrorError {
     let mut error = thread_invalid_request(
-        format!("error resuming thread: {err}"),
+        resume_failed(&err),
         ThreadErrorReason::ParentNotLoaded,
     );
     if let Some(serde_json::Value::Object(data)) = error.data.as_mut() {

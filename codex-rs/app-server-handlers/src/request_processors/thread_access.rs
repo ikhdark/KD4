@@ -13,10 +13,15 @@ use super::ThreadId;
 use super::ThreadManager;
 use super::internal_error;
 use super::invalid_request;
+use codex_state::thread_not_found;
 
 pub(super) fn parse_thread_id_for_request(thread_id: &str) -> Result<ThreadId, JSONRPCErrorError> {
     ThreadId::from_string(thread_id)
         .map_err(|err| invalid_request(format!("invalid thread id: {err}")))
+}
+
+pub(super) fn thread_not_loaded(thread: &impl std::fmt::Display) -> String {
+    format!("thread not loaded: {thread}")
 }
 
 pub(super) async fn load_thread(
@@ -27,7 +32,7 @@ pub(super) async fn load_thread(
     let thread = thread_manager
         .get_thread(thread_id)
         .await
-        .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
+        .map_err(|_| invalid_request(thread_not_found(&thread_id)))?;
     Ok((thread_id, thread))
 }
 

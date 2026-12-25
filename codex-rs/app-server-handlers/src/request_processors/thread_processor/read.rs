@@ -1,4 +1,6 @@
 use super::ThreadRequestProcessor;
+use super::history_store::history_not_loaded;
+use super::history_store::history_projection_failed;
 use super::projection::apply_live_subagent_model;
 use super::projection::build_thread_from_loaded_snapshot;
 use super::projection::is_spawned_subagent;
@@ -35,6 +37,11 @@ use crate::request_processors::path_utils;
 use crate::request_processors::set_thread_status_and_interrupt_stale_turns;
 use crate::request_processors::thread_access::parse_thread_id_for_request;
 use crate::request_processors::with_thread_spawn_agent_metadata;
+use codex_state::thread_not_found;
+
+pub(super) fn thread_not_read(err: &impl std::fmt::Display) -> String {
+    format!("failed to read thread: {err}")
+}
 
 impl ThreadRequestProcessor {
     pub(crate) async fn thread_read(
@@ -85,7 +92,7 @@ impl ThreadRequestProcessor {
                 thread
             } else {
                 return Err(ThreadReadViewError::ClassifiedInvalidRequest {
-                    message: format!("thread not found: {thread_id}"),
+                    message: thread_not_found(&thread_id),
                     reason: ThreadErrorReason::NotFound,
                 });
             }
@@ -112,7 +119,7 @@ impl ThreadRequestProcessor {
             .await?
         } else {
             return Err(ThreadReadViewError::ClassifiedInvalidRequest {
-                message: format!("thread not found: {thread_id}"),
+                message: thread_not_found(&thread_id),
                 reason: ThreadErrorReason::NotFound,
             });
         };
@@ -181,9 +188,7 @@ impl ThreadRequestProcessor {
             Err(ThreadStoreError::InvalidRequest { message }) => {
                 Err(ThreadReadViewError::InvalidRequest(message))
             }
-            Err(err) => Err(ThreadReadViewError::Internal(format!(
-                "failed to read thread: {err}"
-            ))),
+            Err(err) => Err(ThreadReadViewError::Internal(thread_not_read(&err))),
         }
     }
 
@@ -256,7 +261,7 @@ impl ThreadRequestProcessor {
                             .map_err(|error| ThreadReadViewError::Internal(error.to_string()))?;
                         Ok(None)
                     }
-                }).await.map_err(|error| ThreadReadViewError::Internal(format!("thread history projection failed: {error}")))??;
+                }).await.map_err(|error| ThreadReadViewError::Internal(history_projection_failed(&error)))??;
                 let changed = || ThreadReadViewError::InvalidRequest(
                     "thread history changed during read; retry the request".to_string(),
                 );
@@ -327,7 +332,7 @@ async fn project_thread_read_turns(items: Vec<RolloutItem>) -> Result<Vec<Turn>,
         Ok(build_legacy_api_turns_from_rollout_items(&items))
     })
     .await
-    .map_err(|error| ThreadReadViewError::Internal(format!("thread history projection failed: {error}")))?
+    .map_err(|error| ThreadReadViewError::Internal(history_projection_failed(&error)))?
 }
 
 pub(super) fn thread_read_view_error(err: ThreadReadViewError) -> JSONRPCErrorError {
@@ -340,6 +345,10 @@ pub(super) fn thread_read_view_error(err: ThreadReadViewError) -> JSONRPCErrorEr
     }
 }
 
+fn turns_not_materialized(thread_id: &impl std::fmt::Display) -> String {
+    format!("thread {thread_id} is not materialized yet; includeTurns is unavailable before first user message")
+}
+
 fn thread_read_history_load_error(
     thread_id: ThreadId,
     err: ThreadStoreError,
@@ -347,26 +356,20 @@ fn thread_read_history_load_error(
     match err {
         ThreadStoreError::RolloutNotMaterialized { .. } => {
             ThreadReadViewError::ClassifiedInvalidRequest {
-                message: format!(
-                    "thread {thread_id} is not materialized yet; includeTurns is unavailable before first user message"
-                ),
+                message: turns_not_materialized(&thread_id),
                 reason: ThreadErrorReason::NotMaterialized,
             }
         }
         ThreadStoreError::ThreadNotFound {
             thread_id: missing_thread_id,
         } if missing_thread_id == thread_id => ThreadReadViewError::ClassifiedInvalidRequest {
-            message: format!(
-                "thread {thread_id} is not materialized yet; includeTurns is unavailable before first user message"
-            ),
+            message: turns_not_materialized(&thread_id),
             reason: ThreadErrorReason::NotMaterialized,
         },
         ThreadStoreError::InvalidRequest { message } => {
             ThreadReadViewError::InvalidRequest(message)
         }
-        err => ThreadReadViewError::Internal(format!(
-            "failed to load thread history for thread {thread_id}: {err}"
-        )),
+        err => ThreadReadViewError::Internal(history_not_loaded(&thread_id, &err)),
     }
 }
 

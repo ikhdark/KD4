@@ -20,6 +20,9 @@ use crate::request_processors::thread_access::submit_core_op;
 use super::super::Personality;
 use super::super::ReasoningEffort;
 use super::super::ReasoningSummary;
+use codex_core::ThreadSettingsUpdateError;
+
+const SETTINGS_LISTENER_UNAVAILABLE: &str = "thread settings listener is unavailable";
 
 // The phone groups recent threads by cwd. Resolve a new chat's folder before
 // settings validation, never by running a shell or sending the command to a model.
@@ -55,6 +58,10 @@ pub(super) async fn remote_project_folder(argument: &str) -> Result<AbsolutePath
         )));
     }
     Ok(folder)
+}
+
+fn settings_not_updated(err: &impl std::fmt::Display) -> String {
+    format!("failed to update thread settings: {err}")
 }
 
 impl TurnRequestProcessor {
@@ -131,7 +138,7 @@ impl TurnRequestProcessor {
                 .preview_thread_settings_overrides(overrides.clone())
                 .await
                 .map_err(|err| {
-                    invalid_request(format!("invalid thread settings override: {err}"))
+                    invalid_request(ThreadSettingsUpdateError::Invalid(err).to_string())
                 })?;
         }
 
@@ -183,13 +190,13 @@ impl TurnRequestProcessor {
                 .thread_state_manager
                 .existing_thread_state(thread_id)
                 .await
-                .ok_or_else(|| invalid_request("thread settings listener is unavailable"))?;
+                .ok_or_else(|| invalid_request(SETTINGS_LISTENER_UNAVAILABLE))?;
             let trace = self.outgoing.request_trace_context(request_id).await;
             let submission_id = thread.reserve_turn_id();
             {
                 let mut state = state.lock().await;
                 if !state.listener_matches(&thread) {
-                    return Err(invalid_request("thread settings listener is unavailable"));
+                    return Err(invalid_request(SETTINGS_LISTENER_UNAVAILABLE));
                 }
                 state
                     .reserve_thread_settings_update(
@@ -213,9 +220,7 @@ impl TurnRequestProcessor {
                     .lock()
                     .await
                     .take_thread_settings_update(&submission_id);
-                return Err(internal_error(format!(
-                    "failed to update thread settings: {err}"
-                )));
+                return Err(internal_error(settings_not_updated(&err)));
             }
         } else if has_settings {
             submit_core_op(
@@ -225,7 +230,7 @@ impl TurnRequestProcessor {
                 Op::ThreadSettings { thread_settings },
             )
             .await
-            .map_err(|err| internal_error(format!("failed to update thread settings: {err}")))?;
+            .map_err(|err| internal_error(settings_not_updated(&err)))?;
         }
 
         Ok(ThreadSettingsUpdateResponse {})

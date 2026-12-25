@@ -7,6 +7,7 @@ use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::ConnectionRequestId;
 use codex_app_server_protocol_types::JSONRPCMessage;
 use codex_app_server_protocol_types::OverloadReason;
+use codex_app_server_protocol_types::SERVER_OVERLOADED_RETRY;
 use codex_app_server_protocol_types::overloaded_error;
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -42,7 +43,7 @@ impl LiveConnections {
                             },
                             overloaded_error(
                                 OverloadReason::TransportIngress,
-                                "Server overloaded; retry later.",
+                                SERVER_OVERLOADED_RETRY,
                             ),
                         ).await;
                     }

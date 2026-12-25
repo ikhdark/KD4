@@ -16,6 +16,8 @@ use super::super::internal_error;
 use super::super::invalid_request;
 use super::super::load_latest_config;
 
+const MODEL_CURSOR_PREFIX: &str = "v1:";
+
 pub(super) struct CurrentCatalog {
     codex_home: AbsolutePathBuf,
     http_clients: codex_http_client::HttpClientFactory,
@@ -77,7 +79,7 @@ impl ModelPaginationState {
 
     pub(super) fn cursor(&self, hidden: bool, index: usize) -> String {
         format!(
-            "v1:{}:{}:{}:{index}",
+            "{MODEL_CURSOR_PREFIX}{}:{}:{}:{index}",
             self.nonce,
             self.generation,
             u8::from(hidden)
@@ -97,13 +99,13 @@ impl ModelPaginationState {
             return Ok(0);
         } // Legacy restart, never a continuation.
         let prefix = format!(
-            "v1:{}:{}:{}:",
+            "{MODEL_CURSOR_PREFIX}{}:{}:{}:",
             self.nonce,
             self.generation,
             u8::from(hidden)
         );
         let Some(index) = cursor.strip_prefix(&prefix) else {
-            if cursor.starts_with("v1:") || cursor.parse::<usize>().is_ok() {
+            if cursor.starts_with(MODEL_CURSOR_PREFIX) || cursor.parse::<usize>().is_ok() {
                 return Err(invalid_request(
                     "stale model cursor; restart model/list without a cursor",
                 ));

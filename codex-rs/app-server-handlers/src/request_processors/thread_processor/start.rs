@@ -3,6 +3,8 @@ mod project_trust;
 use super::ThreadRequestProcessor;
 use super::core_thread_write_error;
 use super::projection::build_thread_from_snapshot;
+use super::super::projects::PROJECT_ID_EMPTY;
+use super::super::projects::project_not_read;
 use super::unsupported_thread_store_operation;
 use codex_app_server_protocol_types::SelectedCapabilityRoot;
 use codex_extension_api::ExtensionDataInit;
@@ -44,6 +46,7 @@ use crate::request_processors::thread_started_notification;
 use crate::request_processors::warn;
 use tracing::Instrument;
 use project_trust::trust_requested_project;
+use codex_state::project_not_found;
 
 const MAX_THREAD_START_CONFIG_ATTEMPTS: usize = 3;
 
@@ -78,7 +81,7 @@ impl ThreadRequestProcessor {
         } = params;
         if let Some(id) = project_id.as_ref() {
             if id.is_empty() {
-                return Err(invalid_request("projectId must not be empty"));
+                return Err(invalid_request(PROJECT_ID_EMPTY));
             }
             let project =
                 self.thread_store
@@ -88,10 +91,10 @@ impl ThreadRequestProcessor {
                         ThreadStoreError::Unsupported { operation } => {
                             unsupported_thread_store_operation(operation)
                         }
-                        err => internal_error(format!("failed to read project: {err}")),
+                        err => internal_error(project_not_read(&err)),
                     })?;
             if project.is_none() {
-                return Err(invalid_request(format!("project not found: {id}")));
+                return Err(invalid_request(project_not_found(&id)));
             }
         }
         let runtime_workspace_roots = runtime_workspace_roots.map(resolve_runtime_workspace_roots);
@@ -258,7 +261,7 @@ impl ThreadRequestProcessor {
                 .map_err(|error| internal_error(error.to_string()))?
                 .is_none()
             {
-                return Err(invalid_request(format!("project not found: {id}")));
+                return Err(invalid_request(project_not_found(&id)));
             }
             Some(permit)
         } else {

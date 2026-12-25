@@ -1,6 +1,7 @@
 use super::ThreadRequestProcessor;
 use super::core_thread_write_error;
 use super::projection::thread_from_stored_thread;
+use super::super::projects::project_not_read;
 use super::unsupported_thread_store_operation;
 use crate::request_processors::ClientResponsePayload;
 use crate::request_processors::CodexErr;
@@ -26,6 +27,8 @@ use crate::request_processors::invalid_request;
 use crate::request_processors::resolve_thread_status;
 use crate::request_processors::thread_access::parse_thread_id_for_request;
 use tracing::Instrument;
+use codex_state::project_not_found;
+use codex_state::thread_not_found;
 
 impl ThreadRequestProcessor {
     pub(crate) async fn thread_set_name(
@@ -118,10 +121,10 @@ impl ThreadRequestProcessor {
                     ThreadStoreError::Unsupported { operation } => {
                         unsupported_thread_store_operation(operation)
                     }
-                    err => internal_error(format!("failed to read project: {err}")),
+                    err => internal_error(project_not_read(&err)),
                 })?;
             if project.is_none() {
-                return Err(invalid_request(format!("project not found: {project_id}")));
+                return Err(invalid_request(project_not_found(&project_id)));
             }
         }
 
@@ -191,7 +194,7 @@ impl ThreadRequestProcessor {
                                 if processor.thread_manager.get_thread(thread_uuid).await
                                     .is_ok_and(|thread| thread.is_running()) => None,
                             Err(ThreadStoreError::ThreadNotFound { .. }) => {
-                                return Err(invalid_request(format!("thread not found: {thread_id}")));
+                                return Err(invalid_request(thread_not_found(&thread_id)));
                             }
                             Err(err) => return Err(internal_error(format!("failed to read thread metadata: {err}"))),
                         })

@@ -10,6 +10,8 @@ use tokio::task::JoinSet;
 
 use crate::outgoing_message::ConnectionId;
 
+pub(crate) const ATTACHMENT_WORKER_FAILED: &str = "thread listener attachment worker failed";
+
 /// One ordered lifecycle worker; the bounded broadcast coalesces overflow into
 /// the existing lag/resync path instead of blocking ingress.
 pub(crate) struct ThreadAttachments {

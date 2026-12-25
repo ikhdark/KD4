@@ -31,6 +31,7 @@ use crate::thread_state::ThreadState;
 use crate::thread_status::ThreadWatchActiveGuard;
 use crate::thread_status::ThreadWatchManager;
 use codex_utils_path_uri::PathUri;
+use super::client_error_response;
 
 fn map_file_change_approval_decision(decision: FileChangeApprovalDecision) -> ReviewDecision {
     match decision {
@@ -66,7 +67,7 @@ async fn on_file_change_request_approval_response(
         }
         Ok(Err(err)) if is_turn_transition_server_request_error(&err) => return,
         Ok(Err(err)) => {
-            error!(target: "codex_app_server_handlers::bespoke_event_handling", "request failed with client error: {err:?}");
+            error!(target: "codex_app_server_handlers::bespoke_event_handling", "{}", client_error_response(&err));
             ReviewDecision::Denied
         }
         Err(err) => {
@@ -139,7 +140,7 @@ async fn on_command_execution_request_approval_response(
         }
         Ok(Err(err)) if is_turn_transition_server_request_error(&err) => return,
         Ok(Err(err)) => {
-            error!(target: "codex_app_server_handlers::bespoke_event_handling", "request failed with client error: {err:?}");
+            error!(target: "codex_app_server_handlers::bespoke_event_handling", "{}", client_error_response(&err));
             ReviewDecision::Denied
         }
         Err(err) => {

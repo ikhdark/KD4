@@ -29,6 +29,7 @@ use crate::server_request_error::is_turn_transition_server_request_error;
 use crate::thread_state::ThreadState;
 use crate::thread_status::ThreadWatchActiveGuard;
 use crate::thread_status::ThreadWatchManager;
+use super::client_error_response;
 
 fn recommended_user_input_response(
     questions: &[RequestUserInputQuestion],
@@ -135,7 +136,7 @@ fn request_user_input_response_from_client_result(
         }
         Ok(Err(err)) if is_turn_transition_server_request_error(&err) => None,
         Ok(Err(err)) => {
-            error!(target: "codex_app_server_handlers::bespoke_event_handling", "request failed with client error: {err:?}");
+            error!(target: "codex_app_server_handlers::bespoke_event_handling", "{}", client_error_response(&err));
             Some(interrupted_request_user_input_response())
         }
         Err(err) => {

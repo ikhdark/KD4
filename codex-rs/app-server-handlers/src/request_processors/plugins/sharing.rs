@@ -1,5 +1,6 @@
 use super::PluginRequestProcessor;
 use super::hydrate_remote_plugin_local_versions;
+use super::install::INVALID_REMOTE_PLUGIN_ID;
 use super::plugin_share_principal_from_remote;
 use super::plugin_service_config;
 use super::remote_plugin_catalog_error_to_jsonrpc;
@@ -7,6 +8,7 @@ use super::remote_plugin_share_discoverability_to_info;
 use super::remote_plugin_summary_to_info;
 use codex_app_server_protocol_types::PluginShareTargetRole;
 use codex_core_plugins::remote::is_valid_remote_plugin_id;
+use codex_core_plugins::remote::share_path_mapping_failed;
 use crate::error_code::invalid_request;
 use crate::request_processors::ClientResponsePayload;
 use crate::request_processors::CodexAuth;
@@ -38,7 +40,7 @@ use super::super::PluginShareContext;
 
 fn validate_share_plugin_id(plugin_id: &str) -> Result<(), JSONRPCErrorError> {
     if !is_valid_remote_plugin_id(plugin_id) {
-        return Err(invalid_request("invalid remote plugin id"));
+        return Err(invalid_request(INVALID_REMOTE_PLUGIN_ID));
     }
     Ok(())
 }
@@ -376,9 +378,7 @@ pub(super) async fn load_shared_plugin_ids_by_local_path(
     .await
     .map_err(|err| internal_error(format!("plugin share mapping worker failed: {err}")))?
     .map_err(|err| {
-        internal_error(format!(
-            "failed to load plugin share local path mapping: {err}"
-        ))
+        internal_error(share_path_mapping_failed(&err))
     })
 }
 

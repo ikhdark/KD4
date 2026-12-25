@@ -1,6 +1,8 @@
 use super::ThreadRequestProcessor;
 use super::read::ThreadReadViewError;
+use super::read::thread_not_read;
 use super::read::thread_read_view_error;
+use super::super::thread_access::thread_not_loaded;
 use codex_app_server_protocol_projection::HistoryPageError;
 use codex_app_server_protocol_types::ThreadErrorReason;
 use crate::request_processors::Arc;
@@ -46,6 +48,10 @@ fn check_page_listener(state: &ThreadState, generation: Option<u64>) -> Result<(
         return Err(history_changed());
     }
     Ok(())
+}
+
+pub(super) fn history_projection_failed(error: &impl std::fmt::Display) -> String {
+    format!("thread history projection failed: {error}")
 }
 
 impl ThreadRequestProcessor {
@@ -102,7 +108,7 @@ impl ThreadRequestProcessor {
         // The state owner handles projection errors alongside generation races.
         tokio::task::spawn_blocking(move || ThreadState::prepare_turn_index(&history))
             .await
-            .map_err(|error| internal_error(format!("thread history projection failed: {error}")))
+            .map_err(|error| internal_error(history_projection_failed(&error)))
     }
 
     async fn load_thread_list_history(
@@ -139,9 +145,7 @@ impl ThreadRequestProcessor {
                 return Err(ThreadReadViewError::InvalidRequest(message));
             }
             Err(err) => {
-                return Err(ThreadReadViewError::Internal(format!(
-                    "failed to read thread: {err}"
-                )));
+                return Err(ThreadReadViewError::Internal(thread_not_read(&err)));
             }
         }
 
@@ -150,7 +154,7 @@ impl ThreadRequestProcessor {
             .get_thread(thread_id)
             .await
             .map_err(|_| ThreadReadViewError::ClassifiedInvalidRequest {
-                message: format!("thread not loaded: {thread_id}"),
+                message: thread_not_loaded(&thread_id),
                 reason: ThreadErrorReason::NotLoaded,
             })?;
         thread
@@ -166,6 +170,10 @@ impl ThreadRequestProcessor {
             })
             .map_err(|err| thread_list_history_load_error(thread_id, kind, err))
     }
+}
+
+pub(super) fn history_not_loaded(thread_id: &impl std::fmt::Display, err: &impl std::fmt::Display) -> String {
+    format!("failed to load thread history for thread {thread_id}: {err}")
 }
 
 pub(super) fn thread_list_history_load_error(
@@ -192,8 +200,6 @@ pub(super) fn thread_list_history_load_error(
         ThreadStoreError::InvalidRequest { message } => {
             ThreadReadViewError::InvalidRequest(message)
         }
-        err => ThreadReadViewError::Internal(format!(
-            "failed to load thread history for thread {thread_id}: {err}"
-        )),
+        err => ThreadReadViewError::Internal(history_not_loaded(&thread_id, &err)),
     }
 }

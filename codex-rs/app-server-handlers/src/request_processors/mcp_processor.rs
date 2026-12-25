@@ -29,6 +29,8 @@ use codex_app_server_protocol_types::MCP_STATUS_MAX_PAGE_SIZE;
 use codex_mcp::McpResourceReadResult;
 use std::future::Future;
 
+const SERVER_CURSOR_PREFIX: &str = "after:";
+
 async fn await_mcp_response<F, T>(
     response: F,
 ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError>
@@ -178,7 +180,7 @@ impl McpRequestProcessor {
         let limit = params.limit.unwrap_or(MCP_STATUS_MAX_PAGE_SIZE).max(1) as usize;
         let start = match params.cursor {
             Some(cursor) => {
-                let last = cursor.strip_prefix("after:")
+                let last = cursor.strip_prefix(SERVER_CURSOR_PREFIX)
                     .ok_or_else(|| invalid_request("invalid MCP cursor; restart pagination"))?;
                 server_names.partition_point(|name| name.as_str() <= last)
             }
@@ -251,7 +253,7 @@ impl McpRequestProcessor {
             .collect();
 
         let next_cursor = if end < total {
-            selected_server_names.last().map(|name| format!("after:{name}"))
+            selected_server_names.last().map(|name| format!("{SERVER_CURSOR_PREFIX}{name}"))
         } else {
             None
         };

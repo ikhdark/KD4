@@ -8,6 +8,7 @@ mod retirement;
 pub(crate) use self::idle::PendingThreadUnloads;
 pub(super) use self::idle::supervise_unsubscribed_thread;
 pub(super) use self::resume::handle_pending_thread_resume_request;
+pub(super) use self::resume::history_task_failed;
 
 use self::idle::ThreadConnectionAdmission;
 use self::idle::UnloadingState;
@@ -56,6 +57,7 @@ pub(super) use retirement::retry_owned_thread_retirement;
 pub(super) use retirement::shutdown_idle_thread_for_resume;
 pub(super) use retirement::unload_thread_without_subscribers;
 pub(super) use retirement::wait_for_thread_shutdown;
+use codex_state::thread_not_found;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
@@ -118,9 +120,7 @@ pub(super) async fn ensure_conversation_listener(
     {
         Ok(conv) => conv,
         Err(_) => {
-            return Err(invalid_request(format!(
-                "thread not found: {conversation_id}"
-            )));
+            return Err(invalid_request(thread_not_found(&conversation_id)));
         }
     };
     ensure_conversation_listener_for_instance(

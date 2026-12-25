@@ -11,6 +11,8 @@ use crate::error_code::internal_error;
 use tokio::sync::oneshot;
 use tracing::warn;
 
+pub(super) const IN_PROCESS_SHUTTING_DOWN: &str = "in-process app-server runtime is shutting down";
+
 /// Waits for the shutdown result, when the client asked for the shutdown.
 pub(super) type ShutdownAck = Option<oneshot::Sender<IoResult<()>>>;
 
@@ -56,7 +58,7 @@ impl EmbeddedRuntime {
         drop(processor_tx);
         outgoing_message_sender
             .cancel_all_requests(Some(internal_error(
-                "in-process app-server runtime is shutting down",
+                IN_PROCESS_SHUTTING_DOWN,
             )))
             .await;
         // Drop the runtime's last sender before awaiting the router task so

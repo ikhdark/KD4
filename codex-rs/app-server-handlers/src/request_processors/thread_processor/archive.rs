@@ -1,6 +1,8 @@
 use super::SUBTREE_PREFLIGHT_CONCURRENCY;
 use super::ThreadRequestProcessor;
 use super::projection::thread_from_stored_thread;
+use super::resume_source::rollout_not_found;
+use super::thread_identity::invalid_session_id;
 use super::thread_invalid_request;
 use codex_app_server_protocol_types::ThreadErrorReason;
 use crate::request_processors::ClientResponsePayload;
@@ -25,6 +27,10 @@ use crate::request_processors::warn;
 use futures::StreamExt as _;
 use tracing::Instrument;
 
+fn archive_not_fenced(err: &impl std::fmt::Display) -> String {
+    format!("failed to fence subtree archive: {err}")
+}
+
 impl ThreadRequestProcessor {
     pub(crate) async fn thread_archive(
         &self,
@@ -38,12 +44,12 @@ impl ThreadRequestProcessor {
             .spawn(
                 async move {
                     let thread_id = ThreadId::from_string(&params.thread_id)
-                        .map_err(|err| invalid_request(format!("invalid session id: {err}")))?;
+                        .map_err(|err| invalid_request(invalid_session_id(&err)))?;
                     processor
                         .thread_manager
                         .await_agent_subtree_removal_coverage()
                         .await
-                        .map_err(|err| internal_error(format!("failed to fence subtree archive: {err}")))?;
+                        .map_err(|err| internal_error(archive_not_fenced(&err)))?;
                     let delivery = processor
                         .thread_list_state_permit
                         .acquire_mutation_delivery()
@@ -97,7 +103,7 @@ impl ThreadRequestProcessor {
         params: ThreadUnarchiveParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let thread_id = ThreadId::from_string(&params.thread_id)
-            .map_err(|err| invalid_request(format!("invalid session id: {err}")))?;
+            .map_err(|err| invalid_request(invalid_session_id(&err)))?;
         let delivery = self
             .thread_list_state_permit
             .acquire_thread_mutation_delivery(thread_id)
@@ -170,7 +176,7 @@ impl ThreadRequestProcessor {
             .thread_manager
             .begin_agent_subtree_removal_if_covered(thread_id)
             .await
-            .map_err(|err| internal_error(format!("failed to fence subtree archive: {err}")))?;
+            .map_err(|err| internal_error(archive_not_fenced(&err)))?;
         // Keep one sentinel member over the bound so the delivery owner
         // can distinguish an oversized subtree from a smaller complete set.
         related_thread_ids.extend(
@@ -300,7 +306,7 @@ impl ThreadRequestProcessor {
 fn thread_store_archive_error(operation: &str, err: ThreadStoreError) -> JSONRPCErrorError {
     match err {
         ThreadStoreError::ThreadNotFound { thread_id } => thread_invalid_request(
-            format!("no rollout found for thread id {thread_id}"),
+            rollout_not_found(&thread_id),
             ThreadErrorReason::NotFound,
         ),
         ThreadStoreError::InvalidRequest { message } => invalid_request(message),

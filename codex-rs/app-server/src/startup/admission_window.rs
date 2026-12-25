@@ -5,6 +5,7 @@ use futures::future::BoxFuture;
 use std::io::ErrorKind;
 use std::io::Result as IoResult;
 use tokio_util::sync::CancellationToken;
+use codex_app_server_transport::startup_cancelled;
 
 pub(crate) struct AdmissionWindow {
     pub(crate) deadline: tokio::time::Instant,
@@ -46,8 +47,4 @@ impl AdmissionWindow {
             _ = &mut self.signal => Err(startup_cancelled()),
         }
     }
-}
-
-pub(crate) fn startup_cancelled() -> std::io::Error {
-    std::io::Error::new(ErrorKind::Interrupted, "app-server startup cancelled")
 }

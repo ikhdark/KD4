@@ -47,6 +47,8 @@ use crate::request_processors::config_errors::ConfigLoadResultExt;
 use crate::request_processors::warn;
 use crate::request_processors::workspace_codex_plugins_enabled;
 
+const LIST_REMOTE_CATALOG: &str = "list remote plugin catalog";
+
 async fn join_plugin_listing_reads<L, R, E>(
     local: impl std::future::Future<Output = Result<L, E>>,
     remote: impl std::future::Future<Output = Result<R, E>>,
@@ -342,14 +344,14 @@ impl PluginRequestProcessor {
                         successful_sources += outcome.successful_sources;
                         data.extend(outcome.marketplaces.into_iter().map(remote_marketplace_to_info));
                         failures.extend(
-                            outcome.failures.into_iter().map(|failure| ("list remote plugin catalog", failure)),
+                            outcome.failures.into_iter().map(|failure| (LIST_REMOTE_CATALOG, failure)),
                         );
                     }
                     Err(err) if explicit_marketplace_kinds => {
-                        return Err(remote_plugin_catalog_error_to_jsonrpc(err, "list remote plugin catalog"));
+                        return Err(remote_plugin_catalog_error_to_jsonrpc(err, LIST_REMOTE_CATALOG));
                     }
                     Err(RemotePluginCatalogError::AuthRequired) => {}
-                    Err(err) => return Err(remote_plugin_catalog_error_to_jsonrpc(err, "list remote plugin catalog")),
+                    Err(err) => return Err(remote_plugin_catalog_error_to_jsonrpc(err, LIST_REMOTE_CATALOG)),
                 }
             }
             if explicit_marketplace_kinds && !include_local && successful_sources == 0

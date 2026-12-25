@@ -26,6 +26,11 @@ use std::sync::OnceLock;
 use super::super::Arc;
 use super::super::PathBuf;
 
+pub(super) const QUEUE_FULL: &str = "thread queue is full";
+pub(super) const SUBMISSION_NOT_FOUND: &str = "queued submission not found";
+pub(super) const SUBMISSION_IDS_INVALID: &str =
+    "queuedSubmissionIds contains duplicate or unknown ids";
+
 impl Default for Queue {
     fn default() -> Self {
         Self {
@@ -397,7 +402,7 @@ impl Queue {
         validate_queue_text_spans(&params.input)?;
         validate_queue_submission_content(&params.input)?;
         if self.submissions.len() >= MAX_QUEUE_ENTRIES {
-            return Err(invalid_params("thread queue is full"));
+            return Err(invalid_params(QUEUE_FULL));
         }
         let submission = QueuedSubmission {
             id: uuid::Uuid::new_v4().to_string(),
@@ -421,7 +426,7 @@ impl Queue {
         for id in ids {
             if !self.submissions.iter().any(|item| &item.id == id) {
                 return Err(invalid_params(
-                    "queuedSubmissionIds contains duplicate or unknown ids",
+                    SUBMISSION_IDS_INVALID,
                 ));
             }
         }

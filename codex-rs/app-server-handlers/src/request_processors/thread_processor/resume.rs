@@ -7,6 +7,7 @@ use super::request_phase_observation;
 use super::resume_live::RunningThreadResumeResult;
 use super::resume_publication::ResumedThread;
 use super::resume_source::parent_not_loaded_error;
+use super::resume_source::resume_failed;
 use super::resume_source::resume_parent_dependency;
 use super::resume_view::ResumeView;
 use super::verify_prepared_thread_identity;
@@ -403,7 +404,7 @@ impl ThreadRequestProcessor {
                 return Err(parent_not_loaded_error(&err, parent_id));
             }
             Err(err) => {
-                let error = internal_error(format!("error resuming thread: {err}"));
+                let error = internal_error(resume_failed(&err));
                 self.outgoing.send_error(request_id, error).await;
             }
         }

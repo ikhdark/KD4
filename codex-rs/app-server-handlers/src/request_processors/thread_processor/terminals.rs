@@ -30,6 +30,7 @@ use crate::request_processors::invalid_request;
 use crate::request_processors::thread_access::load_thread;
 use crate::request_processors::thread_access::parse_thread_id_for_request;
 use crate::request_processors::thread_access::submit_core_op;
+use codex_app_server_exec::COMMAND_EMPTY;
 
 fn thread_background_terminal_from_core(
     terminal: codex_core::BackgroundTerminalInfo,
@@ -112,7 +113,7 @@ impl ThreadRequestProcessor {
         let ThreadShellCommandParams { thread_id, command } = params;
         let command = command.trim().to_string();
         if command.is_empty() {
-            return Err(invalid_request("command must not be empty"));
+            return Err(invalid_request(COMMAND_EMPTY));
         }
         let (_, thread) = load_thread(&self.thread_manager, &thread_id).await?;
         match thread.primary_environment_has_shell().await {

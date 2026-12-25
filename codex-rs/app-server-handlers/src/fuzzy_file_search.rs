@@ -25,6 +25,8 @@ use tokio_util::sync::CancellationToken;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::OutgoingMessageSender;
 
+const MATCH_LIMIT_NONZERO: &str = "MATCH_LIMIT should be a valid non-zero usize";
+
 const MATCH_LIMIT: usize = 50;
 const MAX_THREADS: usize = 12;
 
@@ -76,7 +78,7 @@ pub(crate) async fn run_fuzzy_file_search(
     }
 
     #[expect(clippy::expect_used)]
-    let limit = NonZero::new(MATCH_LIMIT).expect("MATCH_LIMIT should be a valid non-zero usize");
+    let limit = NonZero::new(MATCH_LIMIT).expect(MATCH_LIMIT_NONZERO);
 
     let (thread_share, threads) = SearchThreadShare::acquire(replaces_live_search);
     let search_dirs: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
@@ -156,7 +158,7 @@ pub(crate) fn start_fuzzy_file_search_session(
     replaces_live_session: bool,
 ) -> anyhow::Result<FuzzyFileSearchSession> {
     #[expect(clippy::expect_used)]
-    let limit = NonZero::new(MATCH_LIMIT).expect("MATCH_LIMIT should be a valid non-zero usize");
+    let limit = NonZero::new(MATCH_LIMIT).expect(MATCH_LIMIT_NONZERO);
     let (thread_share, threads) = SearchThreadShare::acquire(replaces_live_session);
     let search_dirs: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
     let canceled = Arc::new(AtomicBool::new(false));

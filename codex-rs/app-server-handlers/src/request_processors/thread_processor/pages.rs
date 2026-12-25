@@ -62,12 +62,16 @@ pub(in crate::request_processors) fn finish_indexed_turns_page(
     finish_turns_page(page.turns, page.more_turns_available)
 }
 
+pub(super) fn cursor_not_serialized(err: &impl std::fmt::Display) -> String {
+    format!("failed to serialize cursor: {err}")
+}
+
 fn finish_turns_page(
     turns: Vec<Turn>,
     has_more: bool,
 ) -> Result<ThreadTurnsListResponse, JSONRPCErrorError> {
     let cursors = HistoryPageCursors::turns(&turns, has_more, |turn| &turn.id)
-        .map_err(|err| internal_error(format!("failed to serialize cursor: {err}")))?;
+        .map_err(|err| internal_error(cursor_not_serialized(&err)))?;
     Ok(ThreadTurnsListResponse {
         data: turns,
         next_cursor: cursors.next_cursor,

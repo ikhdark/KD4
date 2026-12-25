@@ -28,6 +28,7 @@ use crate::server_request_error::is_turn_transition_server_request_error;
 use crate::thread_state::ThreadState;
 use crate::thread_status::ThreadWatchActiveGuard;
 use crate::thread_status::ThreadWatchManager;
+use super::client_error_response;
 
 async fn on_request_permissions_response(
     pending_response: PendingRequestPermissionsResponse,
@@ -92,7 +93,7 @@ fn request_permissions_response_from_client_result(
         Ok(Ok(value)) => value,
         Ok(Err(err)) if is_turn_transition_server_request_error(&err) => return None,
         Ok(Err(err)) => {
-            error!(target: "codex_app_server_handlers::bespoke_event_handling", "request failed with client error: {err:?}");
+            error!(target: "codex_app_server_handlers::bespoke_event_handling", "{}", client_error_response(&err));
             return Some(CoreRequestPermissionsResponse {
                 permissions: Default::default(),
                 scope: CorePermissionGrantScope::Turn,

@@ -1,6 +1,7 @@
 use super::TurnRequestProcessor;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
+use codex_protocol::models::LOCAL_PATH_CONTEXT_EXCEEDED;
 use codex_protocol::protocol::AdditionalContextEntry as CoreAdditionalContextEntry;
 use codex_protocol::protocol::AdditionalContextKind as CoreAdditionalContextKind;
 use codex_protocol::models::image_url_error;
@@ -199,7 +200,7 @@ impl TurnRequestProcessor {
                 V2UserInput::LocalPath { path, content } => Some((path.as_path(), content.len())),
                 _ => None,
             })) {
-                return Err(invalid_params("Attachment locators exceed context budget; split the document set"));
+                return Err(invalid_params(LOCAL_PATH_CONTEXT_EXCEEDED));
             }
         }
         Ok(())

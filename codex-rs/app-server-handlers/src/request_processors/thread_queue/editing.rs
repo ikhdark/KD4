@@ -5,6 +5,9 @@ use super::QueueContent;
 use super::QueueOrigin;
 use super::ReplacementOperation;
 use super::ThreadQueueRequestProcessor;
+use super::model::QUEUE_FULL;
+use super::model::SUBMISSION_IDS_INVALID;
+use super::model::SUBMISSION_NOT_FOUND;
 use super::parse_thread_id_for_request;
 use super::queue_error;
 use super::queue_input_sha256;
@@ -40,6 +43,10 @@ use crate::request_processors::invalid_params;
 use crate::request_processors::invalid_request;
 use std::fs::File;
 
+const SUBMISSION_STARTING: &str =
+    "queued submission is starting; input is still owned by the queue";
+const IMAGE_NOT_REGULAR_FILE: &str = "queued image must be a regular file";
+
 impl ThreadQueueRequestProcessor {
     pub(crate) async fn add(
         &self,
@@ -68,7 +75,7 @@ impl ThreadQueueRequestProcessor {
             if queue.existing_submission(&params)?.is_none() {
                 validate_queue_text_spans(&params.input)?;
                 if queue.submissions.len() >= MAX_QUEUE_ENTRIES {
-                    return Err(invalid_params("thread queue is full"));
+                    return Err(invalid_params(QUEUE_FULL));
                 }
                 drop(admission);
                 drop(queue);
@@ -328,7 +335,7 @@ impl ThreadQueueRequestProcessor {
             .as_ref()
             .is_some_and(|pending| pending.submission_id == params.queued_submission_id)
         {
-            let message = "queued submission is starting; input is still owned by the queue";
+            let message = SUBMISSION_STARTING;
             return Err(match expected_revision {
                 Some(_) => replace_error("submissionDispatchInProgress", message),
                 None => invalid_request(message),
@@ -344,7 +351,7 @@ impl ThreadQueueRequestProcessor {
                     "submissionNotPending",
                     "queued submission is no longer pending",
                 ),
-                None => invalid_params("queued submission not found"),
+                None => invalid_params(SUBMISSION_NOT_FOUND),
             })?;
         if let Some(expected_revision) = expected_revision {
             if item.client_user_message_id.is_some() {
@@ -432,7 +439,7 @@ impl ThreadQueueRequestProcessor {
                     .is_some_and(|pending| pending.submission_id == params.queued_submission_id)
                 {
                     return Err(invalid_request(
-                        "queued submission is starting; input is still owned by the queue",
+                        SUBMISSION_STARTING,
                     ));
                 }
                 let before = queue.submissions.len();
@@ -489,7 +496,7 @@ fn validate_queue_reorder_ids(ids: &[String]) -> Result<(), JSONRPCErrorError> {
         validate_queue_submission_id(id)?;
         if !seen.insert(id) {
             return Err(invalid_params(
-                "queuedSubmissionIds contains duplicate or unknown ids",
+                SUBMISSION_IDS_INVALID,
             ));
         }
     }
@@ -514,11 +521,11 @@ async fn seal_queue_input(input: Vec<V2UserInput>) -> Result<Vec<V2UserInput>, J
                     return Err(invalid_params("queued image path must not be empty"));
                 }
                 if !std::fs::metadata(&path).map_err(queue_error)?.is_file() {
-                    return Err(invalid_params("queued image must be a regular file"));
+                    return Err(invalid_params(IMAGE_NOT_REGULAR_FILE));
                 }
                 let file = File::open(&path).map_err(queue_error)?;
                 if !file.metadata().map_err(queue_error)?.is_file() {
-                    return Err(invalid_params("queued image must be a regular file"));
+                    return Err(invalid_params(IMAGE_NOT_REGULAR_FILE));
                 }
                 let mut bytes = Vec::new();
                 file.take(remaining as u64 + 1)

@@ -41,6 +41,7 @@ use crate::request_processors::prepare_device_code_login;
 use crate::request_processors::request_device_code;
 use crate::request_processors::run_login_server_async;
 use crate::request_processors::warn;
+use codex_login::LOGIN_INCOMPLETE;
 
 // Duration before a browser ChatGPT login attempt is abandoned.
 const LOGIN_CHATGPT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -50,6 +51,14 @@ const LOGIN_CHATGPT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const LOGIN_ISSUER_OVERRIDE_ENV_VAR: &str = "CODEX_APP_SERVER_LOGIN_ISSUER";
 #[cfg(debug_assertions)]
 const LOGIN_OPEN_APP_URL_OVERRIDE_ENV_VAR: &str = "CODEX_APP_SERVER_DEV_OPEN_APP_URL";
+
+fn invalid_open_app_url(err: &impl std::fmt::Display) -> String {
+    format!("invalid Codex open app URL: {err}")
+}
+
+fn login_server_error(err: &impl std::fmt::Display) -> String {
+    format!("Login server error: {err}")
+}
 
 impl AccountRequestProcessor {
     pub(crate) async fn login_account(
@@ -160,7 +169,7 @@ impl AccountRequestProcessor {
                     };
                     LoginSuccessPage::Hosted {
                         url: CODEX_OPEN_APP_URL.parse().map_err(|err| {
-                            internal_error(format!("invalid Codex open app URL: {err}"))
+                            internal_error(invalid_open_app_url(&err))
                         })?,
                         app_brand,
                     }
@@ -220,7 +229,7 @@ impl AccountRequestProcessor {
             {
                 *url = open_app_url
                     .parse()
-                    .map_err(|err| internal_error(format!("invalid Codex open app URL: {err}")))?;
+                    .map_err(|err| internal_error(invalid_open_app_url(&err)))?;
             }
             opts
         };
@@ -298,14 +307,14 @@ impl AccountRequestProcessor {
             let (success, error_msg) =
                 match tokio::time::timeout(LOGIN_CHATGPT_TIMEOUT, &mut completion).await {
                     Ok(Ok(_)) => (true, None),
-                    Ok(Err(err)) => (false, Some(format!("Login server error: {err}"))),
+                    Ok(Err(err)) => (false, Some(login_server_error(&err))),
                     Err(_elapsed) => {
                         if shutdown_handle.try_cancel() {
                             (false, Some("Login timed out".to_string()))
                         } else {
                             match completion.await {
                                 Ok(_) => (true, None),
-                                Err(err) => (false, Some(format!("Login server error: {err}"))),
+                                Err(err) => (false, Some(login_server_error(&err))),
                             }
                         }
                     }
@@ -399,7 +408,7 @@ impl AccountRequestProcessor {
             let result = async {
                 let pending = tokio::select! {
                     _ = cancel.cancelled() => {
-                        return Err(IoError::new(std::io::ErrorKind::Interrupted, "Login was not completed"));
+                        return Err(IoError::new(std::io::ErrorKind::Interrupted, LOGIN_INCOMPLETE));
                     }
                     result = prepare_device_code_login(opts, device_code) => result?,
                 };
@@ -407,7 +416,7 @@ impl AccountRequestProcessor {
                 // settles. Logout/replacement must join it before mutating auth.
                 let mut guard = active_login.transition().await;
                 if guard.active.as_ref().map(ActiveLogin::login_id) != Some(login_id) {
-                    return Err(IoError::new(std::io::ErrorKind::Interrupted, "Login was not completed"));
+                    return Err(IoError::new(std::io::ErrorKind::Interrupted, LOGIN_INCOMPLETE));
                 }
                 if let Some(ActiveLogin::DeviceCode { commit_admitted, .. }) = guard.active.as_mut() {
                     *commit_admitted = true;

@@ -15,6 +15,8 @@ use super::super::outcome::PhaseOutcome;
 use super::super::outcome::finish_phase;
 use super::super::thread_access::load_thread;
 
+const NO_TURN_TO_INTERRUPT: &str = "no active turn to interrupt";
+
 fn validate_turn_interrupt_target(
     latest_turn: Option<(&str, &TurnStatus)>,
     is_running: bool,
@@ -22,7 +24,7 @@ fn validate_turn_interrupt_target(
 ) -> Result<(), JSONRPCErrorError> {
     if let Some((latest_turn_id, status)) = latest_turn {
         if *status != TurnStatus::InProgress {
-            return Err(invalid_request("no active turn to interrupt"));
+            return Err(invalid_request(NO_TURN_TO_INTERRUPT));
         }
         if latest_turn_id != requested_turn_id {
             return Err(invalid_request(format!(
@@ -30,7 +32,7 @@ fn validate_turn_interrupt_target(
             )));
         }
     } else if !is_running {
-        return Err(invalid_request("no active turn to interrupt"));
+        return Err(invalid_request(NO_TURN_TO_INTERRUPT));
     }
     Ok(())
 }

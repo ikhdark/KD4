@@ -2,6 +2,7 @@ use super::ThreadRequestProcessor;
 use super::history_store::HistoryPageKind;
 use super::history_store::HistoryProjection;
 use super::history_store::thread_list_history_load_error;
+use super::pages::cursor_not_serialized;
 use super::pages::normalize_thread_turns_status;
 use super::pages::finish_indexed_turns_page;
 use super::read::thread_read_view_error;
@@ -199,7 +200,7 @@ impl ThreadRequestProcessor {
             let cursors = HistoryPageCursors::items(&page.items, page.more_items_available, |entry| {
                 (&entry.turn_id, entry.item.id())
             })
-            .map_err(|err| internal_error(format!("failed to serialize cursor: {err}")))?;
+            .map_err(|err| internal_error(cursor_not_serialized(&err)))?;
             return Ok(ThreadItemsListResponse {
                 data: page.items.into_iter().map(|entry| entry.item).collect(),
                 next_cursor: cursors.next_cursor,

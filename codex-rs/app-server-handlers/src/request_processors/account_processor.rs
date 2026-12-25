@@ -37,6 +37,8 @@ use login_registry::ActiveLogin;
 use login_registry::CancelLoginError;
 use login_registry::LoginRegistry;
 
+const ACCOUNT_AUTH_CHANGED: &str = "authentication changed; retry the account request";
+
 const ACCOUNT_BACKEND_REQUEST_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 10);
 
 enum RefreshTokenRequestOutcome {
@@ -131,14 +133,14 @@ impl AccountRequestProcessor {
     fn account_read_epoch(&self, auth: Option<&CodexAuth>) -> Result<u64, JSONRPCErrorError> {
         let (epoch, current) = self.auth_manager.policy_auth_snapshot().map_err(|error| internal_error(error.to_string()))?;
         if auth.map_or(current.is_some(), |auth| self.auth_manager.auth_revision_for_snapshot(auth).is_none()) {
-            return Err(invalid_request("authentication changed; retry the account request"));
+            return Err(invalid_request(ACCOUNT_AUTH_CHANGED));
         }
         Ok(epoch)
     }
 
     fn finish_account_read<T>(&self, epoch: u64, response: T) -> Result<T, JSONRPCErrorError> {
         self.auth_manager.with_policy_auth_epoch(epoch, || response)
-            .map_err(|_| invalid_request("authentication changed; retry the account request"))
+            .map_err(|_| invalid_request(ACCOUNT_AUTH_CHANGED))
     }
 
     pub(crate) async fn get_account(

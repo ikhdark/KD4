@@ -3,6 +3,7 @@
 use std::io;
 
 use super::FsRequestProcessor;
+use crate::outgoing_message::LOCAL_OPERATION_PREFIX;
 
 impl FsRequestProcessor {
     // Fingerprint the exact input without recording private paths or other names.
@@ -61,7 +62,7 @@ impl FsRequestProcessor {
 // file contents or io::Error messages (which may contain all of those).
 pub(super) fn fs_observation(operation: Option<&str>, method: &str) -> Option<codex_protocol::timing::observations::Span> {
     operation.map(|operation| codex_protocol::timing::observations::Span::start(
-        if operation.starts_with("local:") { "local_file_read" } else { "mobile_file_read" },
+        if operation.starts_with(LOCAL_OPERATION_PREFIX) { "local_file_read" } else { "mobile_file_read" },
         "", "", operation, serde_json::json!({"method":method})))
 }
 

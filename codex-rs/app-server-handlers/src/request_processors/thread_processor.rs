@@ -68,6 +68,7 @@ use super::ThreadManager;
 use super::ThreadQueueRequestProcessor;
 use super::ThreadStateManager;
 use codex_thread_store::LocalThreadStore;
+use codex_thread_store::unsupported_operation;
 use super::ThreadWatchManager;
 use super::Uuid;
 use super::internal_error;
@@ -77,11 +78,13 @@ use super::thread_access::parse_thread_id_for_request;
 use super::thread_access::submit_core_op;
 use super::warn;
 use crate::error_code::method_not_found;
+use crate::outgoing_message::LOCAL_OPERATION_PREFIX;
 use crate::thread_state::OutOfBandElicitationLeaseKey;
 use codex_app_server_protocol_types::ThreadErrorData;
 use codex_app_server_protocol_types::ThreadErrorReason;
 use thread_identity::ParsedThreadId;
 use thread_identity::verify_prepared_thread_identity;
+use codex_state::thread_not_found;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
@@ -336,7 +339,7 @@ impl ThreadRequestProcessor {
 
 fn request_phase_observation(operation: Option<&str>, phase: &str) -> Option<codex_protocol::timing::observations::Span> {
     operation.map(|operation| {
-        if phase.starts_with("thread_resume_") && !operation.starts_with("local:") {
+        if phase.starts_with("thread_resume_") && !operation.starts_with(LOCAL_OPERATION_PREFIX) {
             // Use the bounded mobile lane; a busy runtime lane must not hide remote resume phases.
             codex_protocol::timing::observations::Span::start(
                 &format!("mobile_{phase}"), "", "", operation, serde_json::Value::Null,
@@ -360,13 +363,13 @@ fn thread_invalid_request(
 }
 
 fn unsupported_thread_store_operation(operation: &'static str) -> JSONRPCErrorError {
-    method_not_found(format!("{operation} is not supported yet"))
+    method_not_found(unsupported_operation(operation))
 }
 
 pub(super) fn core_thread_write_error(operation: &str, err: CodexErr) -> JSONRPCErrorError {
     match err {
         CodexErr::ThreadNotFound(thread_id) => thread_invalid_request(
-            format!("thread not found: {thread_id}"),
+            thread_not_found(&thread_id),
             ThreadErrorReason::NotFound,
         ),
         CodexErr::InvalidRequest(message) => invalid_request(message),

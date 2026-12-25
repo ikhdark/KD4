@@ -12,6 +12,10 @@ use std::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 
+const RECEIVER_REMOVED_ONLY_ON_DROP: &str =
+    "thread status subscription receiver is only removed on drop";
+const WATCH_STATE_POISONED: &str = "thread watch state poisoned";
+
 #[derive(Clone)]
 pub(crate) struct ThreadWatchManager {
     state: Arc<Mutex<ThreadWatchState>>,
@@ -49,14 +53,14 @@ impl ThreadStatusSubscription {
     pub(crate) fn borrow(&self) -> watch::Ref<'_, ThreadStatus> {
         match self.receiver.as_ref() {
             Some(receiver) => receiver.borrow(),
-            None => unreachable!("thread status subscription receiver is only removed on drop"),
+            None => unreachable!("{RECEIVER_REMOVED_ONLY_ON_DROP}"),
         }
     }
 
     pub(crate) async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
         match self.receiver.as_mut() {
             Some(receiver) => receiver.changed().await,
-            None => unreachable!("thread status subscription receiver is only removed on drop"),
+            None => unreachable!("{RECEIVER_REMOVED_ONLY_ON_DROP}"),
         }
     }
 }
@@ -70,7 +74,7 @@ impl Drop for ThreadStatusSubscription {
         drop(self.receiver.take());
         self.state
             .lock()
-            .expect("thread watch state poisoned")
+            .expect(WATCH_STATE_POISONED)
             .remove_status_watcher_if_unused(&self.thread_id);
     }
 }
@@ -168,7 +172,7 @@ impl ThreadWatchManager {
     pub(crate) async fn loaded_status_for_thread(&self, thread_id: &str) -> ThreadStatus {
         self.state
             .lock()
-            .expect("thread watch state poisoned")
+            .expect(WATCH_STATE_POISONED)
             .loaded_status_for_thread(thread_id)
     }
 
@@ -180,7 +184,7 @@ impl ThreadWatchManager {
         &self,
         thread_ids: Vec<String>,
     ) -> HashMap<String, ThreadStatus> {
-        let state = self.state.lock().expect("thread watch state poisoned");
+        let state = self.state.lock().expect(WATCH_STATE_POISONED);
         thread_ids
             .into_iter()
             .map(|thread_id| {
@@ -304,7 +308,7 @@ impl ThreadWatchManager {
     where
         F: FnOnce(&mut ThreadWatchState) -> Option<ThreadStatusChangedNotification>,
     {
-        let mut state = self.state.lock().expect("thread watch state poisoned");
+        let mut state = self.state.lock().expect(WATCH_STATE_POISONED);
         let notification = mutate(&mut state);
         // Retain the count for late subscribers and publish under the state
         // lock so an older mutation cannot overwrite a newer count.
@@ -340,7 +344,7 @@ impl ThreadWatchManager {
         let receiver = self
             .state
             .lock()
-            .expect("thread watch state poisoned")
+            .expect(WATCH_STATE_POISONED)
             .subscribe(thread_id.clone());
         Some(ThreadStatusSubscription::new(
             receiver,

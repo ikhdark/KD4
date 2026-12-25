@@ -29,6 +29,9 @@ use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+const WATCH_REGISTRATION_CANCELED: &str = "watch registration was canceled";
+const WATCHING_UNAVAILABLE: &str = "filesystem watching is unavailable";
+
 const FS_CHANGED_NOTIFICATION_DEBOUNCE: Duration = Duration::from_millis(200);
 const FS_WATCH_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 const FS_WATCH_INITIALIZATION_COOLDOWN: Duration = Duration::from_secs(1);
@@ -249,7 +252,7 @@ impl FsWatchManager {
         let setup_guard = cancellation.clone().drop_guard();
         let setup_permit = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => return Err(invalid_request("watch registration was canceled")),
+            _ = cancellation.cancelled() => return Err(invalid_request(WATCH_REGISTRATION_CANCELED)),
             permit = self.setup_slots.clone().acquire_owned() => permit
                 .map_err(|_| internal_error("filesystem watch setup is unavailable"))?,
         };
@@ -261,11 +264,11 @@ impl FsWatchManager {
         let setup = tokio::task::spawn_blocking(move || {
             let _setup_permit = setup_permit;
             if cancellation.is_cancelled() {
-                return Err(invalid_request("watch registration was canceled"));
+                return Err(invalid_request(WATCH_REGISTRATION_CANCELED));
             }
             let file_watcher = setup_manager.file_watcher()?;
             if cancellation.is_cancelled() {
-                return Err(invalid_request("watch registration was canceled"));
+                return Err(invalid_request(WATCH_REGISTRATION_CANCELED));
             }
             let outgoing = setup_manager.outgoing.clone();
             let (subscriber, rx) = file_watcher.add_subscriber();
@@ -366,7 +369,7 @@ impl FsWatchManager {
         let setup_result = tokio::select! {
             biased;
             _ = setup_cancellation.cancelled() => {
-                return Err(invalid_request("watch registration was canceled"));
+                return Err(invalid_request(WATCH_REGISTRATION_CANCELED));
             }
             result = setup => result
                 .map_err(|err| internal_error(format!("filesystem watch setup worker failed: {err}")))?,
@@ -385,7 +388,7 @@ impl FsWatchManager {
             let mut state = self.state.lock().await;
             rpc_gate.try_commit(|| {
                 let Some(entry) = state.entries.get_mut(&watch_key) else {
-                    return Err(invalid_request("watch registration was canceled"));
+                    return Err(invalid_request(WATCH_REGISTRATION_CANCELED));
                 };
                 if !matches!(
                     entry,
@@ -434,7 +437,7 @@ impl FsWatchManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.file_watcher.get().is_none() {
             if failure.is_some_and(|when| when.elapsed() < FS_WATCH_INITIALIZATION_COOLDOWN) {
-                return Err(internal_error("filesystem watching is unavailable"));
+                return Err(internal_error(WATCHING_UNAVAILABLE));
             }
             match FileWatcher::new() {
                 Ok(watcher) => {
@@ -444,7 +447,7 @@ impl FsWatchManager {
                 Err(err) => {
                     *failure = Some(Instant::now());
                     warn!("filesystem watch manager unavailable: {err}");
-                    return Err(internal_error("filesystem watching is unavailable"));
+                    return Err(internal_error(WATCHING_UNAVAILABLE));
                 }
             }
         }

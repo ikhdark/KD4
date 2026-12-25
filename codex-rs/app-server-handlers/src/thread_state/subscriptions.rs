@@ -3,6 +3,7 @@ use super::ThreadStateManager;
 use super::ThreadStateManagerInner;
 use codex_app_server_rpc::connection_session::ConnectionSessionState;
 use codex_core::CodexThread;
+use codex_core::OUT_OF_BAND_LEASE_EXISTS;
 use codex_core::OutOfBandElicitationLeaseId;
 use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
@@ -15,6 +16,8 @@ use std::sync::Weak;
 use std::sync::atomic::Ordering;
 use tokio::sync::Mutex;
 use tokio::sync::watch;
+
+const LEASE_RELEASED_EARLY: &str = "elicitation lease was released before dispatch quiesced";
 
 pub(super) struct ThreadEntry {
     state: Arc<Mutex<ThreadState>>,
@@ -194,7 +197,7 @@ impl ThreadStateManager {
                 .or_default();
             if leases.contains_key(&lease) {
                 return Err(CodexErr::InvalidRequest(
-                    "out-of-band elicitation lease already exists".to_string(),
+                    OUT_OF_BAND_LEASE_EXISTS.to_string(),
                 ));
             }
 
@@ -204,14 +207,14 @@ impl ThreadStateManager {
         };
         if hold_dispatch {
             if !thread.wait_for_pending_dispatches(&core_lease_id(&lease)).await {
-                return Err(CodexErr::InvalidRequest("elicitation lease was released before dispatch quiesced".to_string()));
+                return Err(CodexErr::InvalidRequest(LEASE_RELEASED_EARLY.to_string()));
             }
             let state = self.state.lock().await;
             if !state.live_connections.contains_key(&lease.connection_id)
                 || !state.out_of_band_elicitation_leases.get(&thread_id).is_some_and(|leases| leases.contains_key(&lease))
                 || !thread.has_out_of_band_elicitation_lease(&core_lease_id(&lease))
             {
-                return Err(CodexErr::InvalidRequest("elicitation lease was released before dispatch quiesced".to_string()));
+                return Err(CodexErr::InvalidRequest(LEASE_RELEASED_EARLY.to_string()));
             }
         }
         Ok(count)

@@ -8,6 +8,7 @@ use super::QueueOrigin;
 use super::QueuePauseSnapshot;
 use super::RefusedQueueStart;
 use super::ThreadQueueRequestProcessor;
+use super::model::SUBMISSION_NOT_FOUND;
 use super::parse_thread_id_for_request;
 use super::queue_error;
 use super::require_queue_revision;
@@ -58,7 +59,7 @@ impl ThreadQueueRequestProcessor {
                         None,
                     )
                     .await?
-                    .ok_or_else(|| invalid_params("queued submission not found"))
+                    .ok_or_else(|| invalid_params(SUBMISSION_NOT_FOUND))
             })
             .await
             .map_err(|error| uncertain_submission(queue_error(error), None))?

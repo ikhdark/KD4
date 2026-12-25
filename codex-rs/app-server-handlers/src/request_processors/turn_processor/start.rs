@@ -40,6 +40,10 @@ use tracing::Instrument;
 use admission::TurnStartAdmission;
 use admission::claim_turn_start_before_connection_updates;
 use admission::direct_turn_start_cancelled_error;
+use codex_core::TURN_START_ID_NEEDS_INPUT;
+use codex_core::TURN_START_ID_REUSED;
+
+const TURN_START_CANCELLED: &str = "turn start was cancelled by startup interrupt";
 
 // Bound only the start request's observation, never the original terminal owner.
 const TURN_START_FINALIZATION_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -194,7 +198,7 @@ impl TurnRequestProcessor {
             None => self.turn_start_cancellation(&params.thread_id).await?,
         };
         if cancellation.is_cancelled() {
-            return Err(invalid_request("turn start was cancelled by startup interrupt").into());
+            return Err(invalid_request(TURN_START_CANCELLED).into());
         }
         let (app_server_client_name, app_server_client_version) = app_server_client_info;
         let received_at = std::time::Instant::now();
@@ -227,7 +231,7 @@ impl TurnRequestProcessor {
         }
         if let (Some(client_id), Some(fingerprint)) = (&params.client_user_message_id, &submission_fingerprint)
             && let Some(original) = self.thread_state_manager.pending_client_submission(thread_id, client_id, fingerprint).await
-                .map_err(|()| invalid_request("clientUserMessageId was already used with different turn/start contents"))?
+                .map_err(|()| invalid_request(TURN_START_ID_REUSED))?
         {
             if pending_direct.as_ref().is_some_and(|pending| !pending.try_claim()) {
                 return Err(direct_turn_start_cancelled_error().into());
@@ -239,7 +243,7 @@ impl TurnRequestProcessor {
         // Reconcile existing keys first. A fresh keyed submission needs a
         // user item to complete its durable receipt; context alone has none.
         if params.client_user_message_id.is_some() && params.input.is_empty() {
-            return Err(invalid_request("turn/start input must not be empty with clientUserMessageId").into());
+            return Err(invalid_request(TURN_START_ID_NEEDS_INPUT).into());
         }
         let queued = reserved_turn_id.is_some();
         // A client that stopped waiting for a slow start sends the same request
@@ -377,7 +381,7 @@ impl TurnRequestProcessor {
                     let turn_id = submission_turn_id;
                     let request_id = submission_request_id;
                     if cancellation.is_cancelled() {
-                        return Err(invalid_request("turn start was cancelled by startup interrupt").into());
+                        return Err(invalid_request(TURN_START_CANCELLED).into());
                     }
                     // Admission must precede connection capability mutations. Duplicate or overloaded turns
                     // are rejected without changing shared thread or MCP state, and a failed capability update

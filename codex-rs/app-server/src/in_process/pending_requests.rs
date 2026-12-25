@@ -6,6 +6,7 @@ use std::collections::hash_map::Entry;
 
 use super::CONTROL_REQUEST_CAPACITY;
 use super::PendingClientRequestResponse;
+use super::shutdown::IN_PROCESS_SHUTTING_DOWN;
 use crate::error_code::internal_error;
 use crate::error_code::invalid_request;
 use codex_app_server_protocol_types::OverloadReason;
@@ -69,7 +70,7 @@ impl PendingRequests {
     pub(super) fn fail_all_for_shutdown(self) {
         for (_, response_tx) in self.responses {
             let _ = response_tx.send(Err(internal_error(
-                "in-process app-server runtime is shutting down",
+                IN_PROCESS_SHUTTING_DOWN,
             )));
         }
     }

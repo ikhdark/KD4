@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::TRACE_TARGET;
+use crate::connection::OPTED_OUT_NOT_UPDATED;
 use crate::outgoing_message::QueuedOutgoingMessage;
 use crate::transport::OutboundConnectionState;
 use crate::transport::OutboundNotificationOptOuts;
@@ -54,7 +55,7 @@ impl NegotiatedOutput {
             &self.experimental_api_enabled,
             &self.opted_out_notification_methods,
         ) {
-            warn!(target: TRACE_TARGET, "failed to update outbound opted-out notifications");
+            warn!(target: TRACE_TARGET, "{OPTED_OUT_NOT_UPDATED}");
         }
     }
 }

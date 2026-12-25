@@ -47,6 +47,12 @@ use crate::error_code::internal_error;
 use crate::error_code::invalid_params;
 use crate::error_code::method_not_found;
 use crate::outgoing_message::OutgoingMessageSender;
+use codex_state::PROJECT_NOT_FOUND;
+use codex_state::THREAD_NOT_FOUND;
+use codex_state::project_not_found;
+
+pub(super) const IDEMPOTENCY_KEY_EMPTY: &str = "idempotencyKey must not be empty";
+pub(super) const PROJECT_ID_EMPTY: &str = "projectId must not be empty";
 
 #[derive(Clone)]
 pub(crate) struct ProjectRequestProcessor {
@@ -125,7 +131,7 @@ impl ProjectRequestProcessor {
             .read_project(params.project_id.clone())
             .await
             .map_err(|error| project_store_error("project/read", error))?
-            .ok_or_else(|| invalid_params(format!("project not found: {}", params.project_id)))?;
+            .ok_or_else(|| invalid_params(project_not_found(&params.project_id)))?;
         Ok(Some(
             ProjectReadResponse {
                 project: api_project(project)?,
@@ -232,7 +238,7 @@ impl ProjectRequestProcessor {
             .update_project(params)
             .await
             .map_err(|error| project_store_error("project/update", error))?
-            .ok_or_else(|| invalid_params(format!("project not found: {project_id}")))?;
+            .ok_or_else(|| invalid_params(project_not_found(&project_id)))?;
         let project = api_project(updated.project)?;
         drop(permit);
         if updated.changed {
@@ -266,7 +272,7 @@ impl ProjectRequestProcessor {
             })
             .await
             .map_err(|error| project_store_error("project/move", error))?
-            .ok_or_else(|| invalid_params(format!("project not found: {project_id}")))?;
+            .ok_or_else(|| invalid_params(project_not_found(&project_id)))?;
         drop(permit);
         if outcome == ProjectMoveOutcome::Moved {
             self.notify_project_changed(&project_id, ProjectChangeType::Updated)
@@ -295,7 +301,7 @@ impl ProjectRequestProcessor {
             .delete_project(params.project_id.clone())
             .await
             .map_err(|error| project_store_error("project/delete", error))?
-            .ok_or_else(|| invalid_params(format!("project not found: {}", params.project_id)))?;
+            .ok_or_else(|| invalid_params(project_not_found(&params.project_id)))?;
         deleted.affected_active_thread_ids.sort();
         deleted.affected_active_thread_ids.dedup();
         drop(permit);
@@ -404,7 +410,7 @@ fn validate_name(name: String) -> Result<String, JSONRPCErrorError> {
 
 fn validate_idempotency_key(key: String) -> Result<String, JSONRPCErrorError> {
     if key.trim().is_empty() {
-        return Err(invalid_params("idempotencyKey must not be empty"));
+        return Err(invalid_params(IDEMPOTENCY_KEY_EMPTY));
     }
     if key.len() > 512 {
         return Err(invalid_params("idempotencyKey must be at most 512 bytes"));
@@ -491,6 +497,10 @@ fn api_project(project: StoredProject) -> Result<Project, JSONRPCErrorError> {
     })
 }
 
+pub(super) fn project_not_read(err: &impl std::fmt::Display) -> String {
+    format!("failed to read project: {err}")
+}
+
 fn project_store_error(operation: &'static str, error: ThreadStoreError) -> JSONRPCErrorError {
     match error {
         ThreadStoreError::Unsupported { .. } => {
@@ -498,7 +508,7 @@ fn project_store_error(operation: &'static str, error: ThreadStoreError) -> JSON
         }
         ThreadStoreError::InvalidRequest { message } => invalid_params(message),
         ThreadStoreError::Internal { message }
-            if message.contains("thread not found") || message.contains("project not found") =>
+            if message.contains(THREAD_NOT_FOUND) || message.contains(PROJECT_NOT_FOUND) =>
         {
             invalid_params(message)
         }
