@@ -1,6 +1,28 @@
-//! Owns removal of experimental fields from replies to clients that did not opt in.
+//! Owns which experimental fields clients that did not opt in never receive.
 
 use crate::ClientResponsePayload;
+use crate::ServerNotification;
+use crate::ServerRequest;
+
+// TODO: Avoid hardcoding individual experimental fields here.
+// We need a generic outbound compatibility design for stripping or
+// otherwise handling experimental server->client payloads.
+
+impl ServerNotification {
+    pub fn strip_experimental_output_fields(&mut self) {
+        if let Self::ThreadStarted(notification) = self {
+            notification.thread.extra = None;
+        }
+    }
+}
+
+impl ServerRequest {
+    pub fn strip_experimental_output_fields(&mut self) {
+        if let Self::CommandExecutionRequestApproval { params, .. } = self {
+            params.additional_permissions = None;
+        }
+    }
+}
 
 impl ClientResponsePayload {
     pub(super) fn strip_experimental_output_fields(&self, result: &mut serde_json::Value) {

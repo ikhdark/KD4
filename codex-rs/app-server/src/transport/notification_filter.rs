@@ -6,8 +6,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use codex_app_server_protocol_types::ExperimentalApi;
-use codex_app_server_protocol_types::ServerNotification;
-use codex_app_server_protocol_types::ServerRequest;
 use codex_app_server_rpc::connection_session::ConnectionSessionState;
 use codex_app_server_transport::OutgoingMessage;
 use tracing::warn;
@@ -106,30 +104,20 @@ pub(super) fn should_skip_notification(
 
 pub(super) fn filter_outgoing_message_for_connection(
     connection_state: &OutboundConnectionState,
-    message: OutgoingMessage,
+    mut message: OutgoingMessage,
 ) -> OutgoingMessage {
-    let experimental_api_enabled = connection_state
+    if !connection_state
         .experimental_api_enabled
-        .load(Ordering::Acquire);
-    match message {
-        OutgoingMessage::AppServerNotification(ServerNotification::ThreadStarted(mut notification))
-            if !experimental_api_enabled =>
-        {
-            notification.thread.extra = None;
-            OutgoingMessage::AppServerNotification(ServerNotification::ThreadStarted(notification))
-        }
-        OutgoingMessage::Request(ServerRequest::CommandExecutionRequestApproval {
-            request_id,
-            mut params,
-        }) => {
-            if !experimental_api_enabled {
-                params.strip_experimental_fields();
+        .load(Ordering::Acquire)
+    {
+        match &mut message {
+            OutgoingMessage::AppServerNotification(notification) => {
+                notification.strip_experimental_output_fields();
             }
-            OutgoingMessage::Request(ServerRequest::CommandExecutionRequestApproval {
-                request_id,
-                params,
-            })
+            OutgoingMessage::Request(request) => request.strip_experimental_output_fields(),
+            // Replies were stripped before they were serialized.
+            OutgoingMessage::Response(_) | OutgoingMessage::Error(_) => {}
         }
-        _ => message,
     }
+    message
 }
