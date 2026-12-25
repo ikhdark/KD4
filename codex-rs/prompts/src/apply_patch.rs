@@ -1,23 +1,7 @@
-macro_rules! combined_patch_example {
-    () => {
-        r#"```text
-*** Begin Patch
-*** Add File: hello.txt
-+Hello world
-*** Update File: src/app.py
-*** Move to: src/main.py
-@@ def greet():
--    print("Hi")
-+    print("Hello, world!")
-*** Delete File: obsolete.txt
-*** End Patch
-```"#
-    };
-}
+//! Owns what the model reads about the patch grammar.
 
 /// Authoring instructions included in the model-visible `apply_patch` tool description.
-pub const APPLY_PATCH_TOOL_INSTRUCTIONS: &str = concat!(
-    r#"Operation headers:
+pub const APPLY_PATCH_TOOL_INSTRUCTIONS: &str = r#"Operation headers:
 
 - `*** Add File: <path>`: create a file; prefix every content line with `+`. For exact UTF-8 text, use a single body line `@@ codex-text <JSON string>` instead. It preserves CRLF, BOM and final-newline state; the same create-only rule applies.
 - `*** Delete File: <path>`: delete a file; no body follows.
@@ -28,9 +12,18 @@ In a hunk, prefix unchanged context with a space, removals with `-`, and additio
 
 Example combining operations:
 
-"#,
-    combined_patch_example!(),
-    r#"
+```text
+*** Begin Patch
+*** Add File: hello.txt
++Hello world
+*** Update File: src/app.py
+*** Move to: src/main.py
+@@ def greet():
+-    print("Hi")
++    print("Hello, world!")
+*** Delete File: obsolete.txt
+*** End Patch
+```
 
 Textual update hunks can follow a moved anchor when the adjacent preimage
 identifies a single site. A diagnostic may report that the exact replacement
@@ -83,23 +76,13 @@ For an in-place replacement that depends only on an exact bounded site, use one 
 - Dedicated native KD4 patch calls coordinate across processes sharing the same checkout and host temporary-directory namespace. Arbitrary editors, shell writes, older binaries, and remote providers do not participate; atomic replacement is not conditional publication against those writers.
 
 Pass the complete patch as the tool's single multiline argument, preserving actual line breaks.
-"#,
-);
+"#;
 
-/// The common forms, repeated in every request's eager `exec` description. The complete
-/// contract stays one `resolve_tool("apply_patch")` away.
+/// Repeated in every request's eager `exec` description. Edits normally go through
+/// apply_patch_plan, which writes this grammar; the complete contract is one lookup away.
 pub const APPLY_PATCH_EAGER_INSTRUCTIONS: &str = concat!(
-    r#"Edit one or many files for one coherent change: `await tools.apply_patch(patchText)`, with the complete patch as the single multiline argument, not JSON.
-
-"#,
-    combined_patch_example!(),
-    r#"
-
-- Add File is create-only; prefix every line with `+`, or use one `@@ codex-text <JSON string>` line for exact UTF-8 including line endings. Update File takes `@@` hunks: unchanged context with a space, removals `-`, additions `+`. Include just enough context to identify the change, often one line each side; old/context lines normally immediately follow a textual `@@` anchor line. An exact anchor with no other match at any whitespace-matching tier can skip up to eight blank source lines if the preimage starts with a nonblank line and matches exactly. Otherwise include intervening lines as context. Derive removed lines from the actual current read, never a remembered or inferred preimage. A hunk with only additions appends at EOF unless its `@@` names a context line.
-- Prefer one hunk per file, chunks in file order. Only non-literal, non-anchor in-place updates may chain against earlier results. Use only this grammar, no unified-diff headers. Publication is per file, not atomic: on failure inspect the receipt and submit only the remaining changes.
-- For HASH below, use `source_sha256` from a read or `write_receipt.sha256` from a patch (bytes written, not current freshness): prints show their first 12 characters, and the full digest also works. Replace lines already read without retyping them: `@@ codex-range START:END sha256:HASH` then `+` lines (a whole-file replacement too; deletions use `-` hunks). Insert only: `@@ codex-range after:N sha256:HASH` then `+` lines after N original lines (0 for start). Literal replace: `@@ codex-replace COUNT sha256:HASH` then `-"old"` and `+"new"` as JSON strings, COUNT being the exact occurrence count. Multiple literal chunks may share one file hunk; all use the original snapshot and must not overlap or mix with other hunk forms. At most 1,024 chunks and bounded aggregate search work are allowed per snapshot. JSON edit: `@@ codex-json sha256:HASH` then `+[{"op":"replace","path":"/a","value":1}]`. A stale hash is rejected before any write.
-- For an explicitly site-guarded in-place replacement, `@@ codex-anchor-exact` takes one `+` JSON object with `before`, `expected`, `after`, and `replacement` strings: two unique exact anchors and a nonempty exact old interior. Use only when the whole-file revision is not a dependency. Include all relevant same-file context and use unchanged `Guard File` hash preconditions for separate dependencies. A changed or ambiguous site refuses; do not retry a refusal.
-- Result: {success, operation_id, outcome, text, changes, changes_exact, environment_id, diagnostics, tool_failure?, retry?}; outcome is committed/unchanged/failed/unknown, independently of success. A rejected patch returns success:false instead of throwing, so check success before steps that need the edit; if changes_exact is false, recover through the operation owner and reconcile affected files before any further write. Correct a rejected patch from the current-source excerpt in its error, and never bypass the check.
-- Guard files for read-only dependencies (hunk context already protects the lines you edit), anchored section replacement, retries and Operation IDs, move rules and full result semantics: `resolve_tool("apply_patch").description` and the sections it lists.
-"#,
+    "The raw patch grammar behind apply_patch_plan, for forms that helper does not cover. ",
+    "Read `resolve_tool(\"apply_patch\").description` and the sections you need before a direct call. ",
+    "A rejected patch returns success:false instead of throwing: check success before steps that need the edit, correct the patch from the current-source excerpt in its error, and never bypass the check. ",
+    "If changes_exact is false, reconcile the affected files before any further write.",
 );

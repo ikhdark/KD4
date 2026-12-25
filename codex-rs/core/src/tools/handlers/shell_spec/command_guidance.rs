@@ -6,8 +6,16 @@ pub(super) const COMMAND_LAUNCH: &str = "Runs an executable through `program`/`a
 
 pub(super) const DO_NOT_RESTART: &str = "do not restart the command while it is live or its effects are uncertain.";
 
+pub(super) const CARGO_LAUNCH: &str = "Launch Cargo directly with `program:\"cargo\"`, literal `args` and its environment overrides (such as TEMP or CARGO_TARGET_DIR) in `env`, not through a shell.";
+
 pub(super) const FILESYSTEM_SAFETY: &str = "Filesystem safety: keep destructive operations in one shell, resolve recursive delete or move targets inside the intended directory first, and avoid unresolved variables or globs.";
 
+// One wording per Windows rule, for the registered and the eager description.
+const WINDOWS_RG_WILDCARDS: &str = "PowerShell does not expand wildcard paths for native `rg`: search a literal parent directory with `--glob`.";
+const WINDOWS_FAILED_STEPS: &str = "In a multi-step PowerShell script, a failed native command or non-terminating cmdlet error does not stop later steps, and a final zero exit does not prove earlier ones succeeded: use `-ErrorAction Stop` on required cmdlets and check `$LASTEXITCODE` before dependent steps.";
+const WINDOWS_INTERPRETER_CODE: &str = "Pass multiline Python or other interpreter code as one literal argument: `program` with `args:[\"-c\", code]`.";
+const WINDOWS_DELETE_AND_MOVE: &str = "For deletes and moves use `Remove-Item` / `Move-Item` with `-LiteralPath`; do not hand PowerShell-enumerated paths to `cmd /c` or another shell.";
+const WINDOWS_BACKGROUND_HELPER: &str = "Launch background helpers and services with `Start-Process -WindowStyle Hidden` unless the user explicitly asked for a visible window.";
 const WINDOWS_EXIT_STATUS: &str = "For a direct program launch, exit_code reports that executable's status; PowerShell reports the script's status.";
 
 pub(super) const DEPENDENT_LAUNCH_GUIDANCE: &str = "For dependent launches, require successful prerequisite receipts (Code Mode: declare run_graph deps or check receipts before calling). A failed required patch, build or configuration change blocks its workload. Verify the selected entrypoint or executable contains the safeguard. Resolve explicit config path/home overrides and the selected process's effective environment before probing default homes. Model access, offline operation and disposable homes do not authorize provisioning or account, firewall, ACL, proxy or trust changes. If setup is prohibited, stop the dependent launch; do not change routes.";
@@ -18,12 +26,12 @@ pub(super) fn windows_shell_guidance() -> &'static str {
             r#"
 
 Windows safety rules (apply when executing in a Windows environment, regardless of the host OS):
-- PowerShell does not expand wildcard paths for native `rg`. Search a literal parent directory with `--glob` instead, for example `rg -n "version" src --glob "*.rs"`.
+- {WINDOWS_RG_WILDCARDS} For example `rg -n "version" src --glob "*.rs"`.
 - PowerShell `foreach` statements cannot feed a pipeline directly. Collect first: `$rows = foreach ($item in $items) {{ $item }}; $rows | Out-String`.
-- In a multi-step PowerShell script, a failed native command or non-terminating cmdlet error does not stop later steps, and a final zero exit does not prove earlier ones succeeded: use `-ErrorAction Stop` on required cmdlets and check `$LASTEXITCODE` before dependent steps. Guard genuinely optional paths explicitly rather than ignoring required failures. {WINDOWS_EXIT_STATUS}
-- For multiline Python or other interpreter code, pass it as one literal argument (`program` with `args:["-c", code]`), which needs no shell quoting. In shell source, prefer a literal PowerShell here-string piped to the selected interpreter's stdin over nested `-c` quoting. Keep diagnostic projections in named steps rather than deeply nested expressions.
-- For deletes and moves prefer `Remove-Item` / `Move-Item` with `-LiteralPath`; do not hand PowerShell-enumerated paths to `cmd /c` or another shell.
-- When using `Start-Process` to launch a background helper or service, pass `-WindowStyle Hidden` unless the user explicitly asked for a visible interactive window."#
+- {WINDOWS_FAILED_STEPS} Guard genuinely optional paths explicitly rather than ignoring required failures. {WINDOWS_EXIT_STATUS}
+- {WINDOWS_INTERPRETER_CODE} It needs no shell quoting. In shell source, prefer a literal PowerShell here-string piped to the selected interpreter's stdin over nested `-c` quoting. Keep diagnostic projections in named steps rather than deeply nested expressions.
+- {WINDOWS_DELETE_AND_MOVE}
+- {WINDOWS_BACKGROUND_HELPER}"#
         )
     });
     RULES.as_str()
@@ -37,6 +45,11 @@ pub(crate) fn omit_windows_shell_guidance(spec: &mut ToolSpec) {
     }
 }
 
+/// Whether a registered description still carries the Windows rules.
+pub(crate) fn has_windows_shell_guidance(description: &str) -> bool {
+    description.contains(windows_shell_guidance())
+}
+
 /// Eager prompt projection of the exec_command contract. Every request repeats this text; the
 /// registered description keeps the complete search, Windows and launch guidance, which
 /// resolve_tool serves as sections.
@@ -44,37 +57,24 @@ pub(crate) fn eager_exec_command_description(windows_environment: bool) -> Strin
     let windows = if windows_environment {
         format!(
             "\n\
-             Windows: Launch Cargo directly with `program:\"cargo\", args:[...], env:{{...}}` (including TEMP or CARGO_TARGET_DIR overrides), not shell setup followed by Cargo. \
-             PowerShell does not expand wildcards for native `rg`, so use --glob. \
-             Use `-LiteralPath` for deletes and moves, and `Start-Process -WindowStyle Hidden` for background helpers. \
-             Pass multiline interpreter code as one literal argument: `program` with `args:[\"-c\", code]`. \
-             In a multi-step PowerShell script a failed native command does not stop later steps: check `$LASTEXITCODE` before dependent steps. \
-             {WINDOWS_EXIT_STATUS}"
+             Windows: {CARGO_LAUNCH} {WINDOWS_RG_WILDCARDS} {WINDOWS_DELETE_AND_MOVE} {WINDOWS_BACKGROUND_HELPER} \
+             {WINDOWS_INTERPRETER_CODE} {WINDOWS_FAILED_STEPS} {WINDOWS_EXIT_STATUS}"
         )
     } else {
         String::new()
     };
     format!(
-        "{COMMAND_LAUNCH}, and returns when it finishes; one that outlives its wait returns a live session_id, which can remain after process exit while output is unread. \
-         A silence observation can return earlier: ordinary commands default to {stall} ms without stdout/stderr; recognized validation commands disable that default. \
-         This observation does not terminate the process. \
-         Do not restart a command while it is live or its effects are uncertain.\n\
-         With a live session_id: `await await_command(r)` collects it to completion. \
-         To interact with the same live handle, use `await tools.manage_process({{operation:\"interact\", arguments:{{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, ...}}}})`: chars sends input, empty chars with yield_time_ms polls, terminate:true requests owned cancellation (shutdown_confirmed is the owner disposition, not proof of descendant cleanup; see the `interact` shutdown contract), and event_filter:{{contains:[\"READY\"],timeout_ms:5000}} waits for a literal. \
-         In event_filter mode omit input, yield and output-budget options; inspect subscription_end, exit_status, events, history_complete and output_cursor, not output/exit_code. \
-         A subscription timeout does not settle the command. \
-         Collect final output with ordinary process interaction. \
-         Stop ordinary polling when a result has no session_id.\n\
-         Search: read a known path directly. \
-         Find unknown filenames with `rg --files <literal-root> --glob '<pattern>'`, then use the returned paths; `rg -l` lists matching files and scoped `rg -n` shows matches. rg skips hidden and ignored files unless told otherwise; raw rg exits 1 for no matches and 2 for errors. \
-         For wrapped searches use the owner's terminal search_no_match classification, not a shell exit code alone. \
-         Prefer read_file selectors over shell paging.\n\
+        "{COMMAND_LAUNCH}, and returns when it finishes. \
+         One that outlives its wait, or an ordinary command that is silent for {stall} ms, returns a live session_id instead; {DO_NOT_RESTART} \
+         Collect it with `await await_command(r)`, or interact through `await tools.manage_process({{operation:\"interact\", arguments:{{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, ...}}}})`: \
+         chars sends input, empty chars polls, terminate:true requests cancellation.\n\
+         Search: prefer search_files when available, and read a known path directly. \
+         Find unknown filenames with `rg --files <literal-root> --glob '<pattern>'`. \
+         rg skips hidden and ignored files unless told otherwise; it exits 1 for no matches and 2 for errors.\n\
          {FILESYSTEM_SAFETY}{windows}\n\
          {DEPENDENT_LAUNCH_GUIDANCE}\n\
-         This covers launches, polling, readiness, cancellation and resume with no contract lookup; for piped input launch with pipe_stdin:true and a short yield, send chars with stdin capability (use acknowledge_only:true if output requires EOF), then close separately with close_stdin:true and empty chars on the same close-capable handle (details: exec_command `piped_input`; `manage_process` operation `interact`). \
-         For exact stdout/stderr and completeness fields, ask either tool for `separate_streams`. \
-         For observation-only waits or status, see the `manage_process` `interact` contract; retained-output identity, capture and delivery: `resolve_tool(\"exec_command\").section(\"output_custody\")`. \
-         For tty, login and stall_timeout_ms use `section(\"arguments\")`.",
+         More, by section: `resolve_tool(\"exec_command\")` has piped_input, separate_streams, output_custody and arguments (tty, login, stall_timeout_ms); \
+         `resolve_tool(\"manage_process\")` has pipe_eof, event_filter (wait for a ready line), status_only and shutdown.",
         stall = crate::exec::DEFAULT_COMMAND_STALL_TIMEOUT_MS,
     )
 }

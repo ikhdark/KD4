@@ -23,6 +23,7 @@ pub use description::canonical_code_mode_identifier;
 pub use description::contract_core;
 pub use description::contract_section;
 pub use description::contract_section_names;
+pub use description::RAW_BYTE_RANGES_OPENING;
 pub use description::first_sentence;
 pub use description::EXEC_REFERENCE_LOCATOR;
 pub use description::build_exec_tool_description;

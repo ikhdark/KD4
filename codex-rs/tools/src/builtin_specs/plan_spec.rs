@@ -21,6 +21,27 @@ const UPDATE_PLAN_DESCRIPTION: &str = concat!(
     "After exact recovery, use an empty delivery retry only for an eligible retained answer.",
 );
 
+const EXPECTED_REVISION: &str = concat!(
+    "Use the full returned revision for resolve, worker proof, scope retirement and blocker reporting. ",
+    "Take it from the latest update receipt or retained plan context; a blocker receipt gives blocked_prerequisite.plan_revision, not the full checklist. ",
+    "For ordinary changes after sampling supply the current revision or, for set by stable IDs, matching expected_step_revisions. ",
+    "Stale writes are rejected without mutation. ",
+    "An exact closure already durably satisfied in this turn may return already_satisfied; do not retry a stale write.",
+);
+
+const DISPOSITIONS: &str = concat!(
+    "Record at most one disposition per registered ID. Use at least one required entry or disposition per call. ",
+    r#"For an ordinary inventory:<id> obligation without a bound proof send {dispositions: [{id: "inventory:<id>", status: "verified", evidence: "<reference or concrete rationale>"}]} with the current expected_revision; no_defect also closes it. "#,
+    "The native owner settles typed follow-up coverage; a queue acknowledgment or another attempt's receipt cannot close it.",
+);
+
+const RESOLVE: &str = concat!(
+    "Explicitly complete original or pinned requirement IDs; every mapped descendant must be completed. ",
+    "Resolve against stored rows without retransmitting them by supplying a nonempty resolve array and the exact current expected_revision; ",
+    "the Code Mode helper set_plan_status(prior, [], verifiedIds) sends exactly that. ",
+    "Not validation receipts; summary/checklist rewrites alone never complete pins.",
+);
+
 /// The same authenticated reference is returned by request_user_input.
 pub(super) fn input_reference_schema() -> JsonSchema {
     JsonSchema::object(BTreeMap::from([
@@ -239,7 +260,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
                         ..worker_proof
                     }.allow_null()),
                 ]), Some(vec!["id".into(), "status".into(), "evidence".into()]), Some(false.into()))
-            }, Some("Record at most one disposition per registered ID. Use at least one required entry or disposition per call. The native owner settles typed follow-up coverage; a queue acknowledgment or another attempt's receipt cannot close it.".into()))),
+            }, Some(DISPOSITIONS.into()))),
         ]), None, Some(false.into()))
     };
     let finding = JsonSchema::object(BTreeMap::from([
@@ -277,8 +298,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
         ("inventory".into(), inventory.allow_null()),
         ("explanation".into(), JsonSchema::string(Some(
             "Checklist explanation; omit for resolve-only updates.".into())).allow_null()),
-        ("expected_revision".into(), JsonSchema::string(Some(
-            "Use the full returned revision for resolve, worker proof, scope retirement and blocker reporting. For ordinary changes after sampling supply the current revision or, for set by stable IDs, matching expected_step_revisions. Stale writes are rejected without mutation. An exact closure already durably satisfied in this turn may return already_satisfied; do not retry a stale write.".into())).allow_null()),
+        ("expected_revision".into(), JsonSchema::string(Some(EXPECTED_REVISION.into())).allow_null()),
         ("expected_step_revisions".into(), JsonSchema {
             description: Some("With set and stable step IDs, map each updated step ID to its observed revision from a full_v1 receipt to reject stale changes without replacing the checklist.".into()),
             ..JsonSchema::object(BTreeMap::new(), None, Some(JsonSchema {
@@ -302,8 +322,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
         }),
         ("scope_change_reviewed_revision".into(), JsonSchema::string(Some(
             "For a pin citing earlier accepted input, reconcile later user instructions and supply the input revision returned on reconciliation. This cannot refresh stale scope-reduction approval.".into())).allow_null()),
-        ("resolve".into(), JsonSchema::array(JsonSchema::string(None), Some(
-            "Explicitly complete original or pinned requirement IDs; every mapped descendant must be completed. Resolve against stored rows without retransmitting them by supplying a nonempty resolve array and the exact current expected_revision. Not validation receipts; summary/checklist rewrites alone never complete pins.".into()))),
+        ("resolve".into(), JsonSchema::array(JsonSchema::string(None), Some(RESOLVE.into()))),
     ]);
     // report_blocked is dispatched before the checklist decoder and admits no
     // checklist fields, even null ones. The checklist decoder counts populated

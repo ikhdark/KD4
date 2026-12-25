@@ -387,9 +387,8 @@ pub(crate) fn unified_exec_eager_output_schema() -> Value {
         "incarnation", "output_reference", "success", "session_capabilities",
         "output", "exit_code", "stdout", "stderr", "streams_complete", "session_id",
         "continuation", "recovery", "execution_state", "process_exited", "error", "output_drained",
-        "search_no_match", "outcome", "shutdown", "completion_recovered", "mixed_search", "pending_deferred_completions",
-        "delivered_view_bytes", "produced_stdout_bytes", "process_resources", "validation_receipt_id",
-        "compilation_evidence_reused", "original_evidence",
+        "search_no_match", "outcome", "shutdown", "completion_recovered", "pending_deferred_completions",
+        "compilation_evidence_reused",
     ] {
         fields.insert(name.into(), source[name].clone());
     }

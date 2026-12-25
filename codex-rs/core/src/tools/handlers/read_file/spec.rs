@@ -1,5 +1,8 @@
+//! Owns the advertised contract of read_file.
+
 use std::collections::BTreeMap;
 
+use codex_code_mode::RAW_BYTE_RANGES_OPENING;
 use codex_tool_artifacts::source::ranges::ByteEncoding;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiTool;
@@ -68,42 +71,21 @@ pub(crate) fn eager_read_file_description() -> String {
     format!(
         concat!(
             file_help!(intro),
+            "read_files is the batch form. ",
             file_help!(preview),
-            file_help!(known_code),
-            ", and do not print a data file that a command will process: sample it with a structured selector if its shape is unknown (`resolve_tool(\"read_file\").section(\"structured\")`; ",
-            "use `section(\"json_pointer\")` for an exact JSON value). ",
-            file_help!(structure),
-            "; ",
-            "section outline/item IDs also support Markdown and TOML tables (≤256 KiB); ",
-            "for other languages use fixed-string search or line ranges. ",
-            file_help!(script_selection),
-            ". ",
-            file_help!(recovery),
-            ". ",
-            file_help!(inline),
-            "Text snapshots are limited to {MAX_FILE_MIB} MiB; ",
-            "larger filesystem files take bytes, tail, lines and literal search without enclosing via revision-guarded live ranges. ",
-            "Use read_file with if_file_revision for live continuations and missing_context, not read_tool_output. ",
-            "For original bytes pass encoding:\"hex\" or \"base64\" beside path, not inside the bytes selector. ",
-            "For raw filesystem bytes use `resolve_tool(\"read_file\").section(\"raw_byte_ranges\")`; ",
-            "for paging, UTF-16, HTML and unsupported text see `section(\"details\")`.\n\n",
-            "Live byte results preserve selector_index, including duplicates. ",
-            "Snapshot results[] is normalized, not request-ordered: match rows by their echoed selector, and sort resolved ranges before multi-range patches. ",
-            "A print keeps the full source_sha256 and omits what only restates success, so no complete or status means a complete selection, and file_complete distinguishes whole-file from bounded reads; ",
-            "follow continuation only when provided. ",
-            "Script values keep every field: path, total_lines, source_sha256, canonical_bytes, complete, file_complete, retained_artifact_complete, results[]{{selector,status,complete,canonical_range,exact_bytes,text|value|data_hex|data_base64}} and, when partial, artifact_id, continuation and page_selectors. ",
-            search_hydration_help!(),
-            "A UTF-8 byte selection without an explicit encoding returns text and its byte length in exact_bytes. ",
-            "Explicit hex/base64 uses read_mode:byte_ranges: file_revision guards later raw pages; ",
-            "it is not source_sha256 and cannot bind a raw prefix to a text or structured snapshot. ",
-            "Only a single complete original-byte selection returns readback_sha256. ",
-            "{READ_FILE_NOT_FOUND_HELP} ",
-            "{MODULE_BROWSE_HELP}",
+            "Select lines, a symbol, a search or the tail instead of whole files. ",
+            "Sample unknown data with a structured or json_pointer selector (the sections of those names) before a command processes it. ",
+            "Match results[] by their echoed selector: they are not in request order. ",
+            "A print without complete or status is a complete selection; file_complete tells a whole file from a part. ",
+            "Follow continuation only when provided: read_tool_output for a snapshot artifact_id, read_file with if_file_revision for a live file. ",
+            "Text snapshots end at {MAX_FILE_MIB} MiB; larger files take bytes, lines, tail and literal search. ",
+            "A missing file can return read_mode:not_found instead of throwing. ",
+            "If requested_path differs from path, another file was read in its place: never edit or verify from it. ",
+            "Languages for symbols, paging, UTF-16 and HTML: `resolve_tool(\"read_file\").section(\"details\")`; ",
+            "original bytes: `section(\"raw_byte_ranges\")`; every argument: `section(\"arguments\")`.",
         ),
         DEFAULT_FILE_READ_TOKEN_CEILING = DEFAULT_FILE_READ_TOKEN_CEILING,
         MAX_FILE_MIB = MAX_FILE_MIB,
-        READ_FILE_NOT_FOUND_HELP = READ_FILE_NOT_FOUND_HELP,
-        MODULE_BROWSE_HELP = MODULE_BROWSE_HELP,
     )
 }
 
@@ -186,8 +168,9 @@ pub(super) fn create_read_file_tool() -> ToolSpec {
                 file_help!(script_selection),
                 ", not the entire recovered result. ",
                 "Omit revision for current contents; ",
-                "revision reads resolve immutable Git objects and reuse the same selectors and snapshots. ",
-                "For raw binary inspection of any current file size, set top-level encoding:hex or encoding:base64 with explicit zero-based half-open bytes selectors (each selector has kind, start and end). ",
+                "revision reads resolve immutable Git objects and reuse the same selectors and snapshots.",
+                "\n\n",
+                "{RAW_BYTE_RANGES_OPENING}of any current file size, set top-level encoding:hex or encoding:base64 with explicit zero-based half-open bytes selectors (each selector has kind, start and end). ",
                 "This uses read_mode:byte_ranges, returning data_hex or data_base64 and exact canonical_range offsets, never decoded text. ",
                 "Use file_revision as if_file_revision for later raw pages; ",
                 "it is not a content digest or a way to bind a prefix to a text or structured snapshot. ",
@@ -203,9 +186,10 @@ pub(super) fn create_read_file_tool() -> ToolSpec {
                 "merging grants no extra coverage or revision guarantee. ",
                 "No execution, decompression, format detection or implicit decoding. ",
                 "range_recovery preserves encoding; ",
-                "use it with read_file, not read_tool_output. ",
+                "use it with read_file, not read_tool_output.\n\n",
                 "For normalized snapshot results, follow the results output schema rather than request position.",
             ),
+            RAW_BYTE_RANGES_OPENING = RAW_BYTE_RANGES_OPENING,
             READ_FILE_NOT_FOUND_HELP = READ_FILE_NOT_FOUND_HELP,
             MODULE_BROWSE_HELP = MODULE_BROWSE_HELP,
             MAX_FILE_MIB = MAX_FILE_MIB,

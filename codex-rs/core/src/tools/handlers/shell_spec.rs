@@ -18,6 +18,8 @@ pub(crate) use output::unified_exec_eager_output_schema;
 use crate::tools::context::ExecOutputEncoding;
 pub(crate) use command_guidance::eager_exec_command_description;
 pub(crate) use command_guidance::omit_windows_shell_guidance;
+pub(crate) use command_guidance::has_windows_shell_guidance;
+use command_guidance::CARGO_LAUNCH;
 use command_guidance::COMMAND_LAUNCH;
 use command_guidance::DEPENDENT_LAUNCH_GUIDANCE;
 use command_guidance::DO_NOT_RESTART;
@@ -192,7 +194,7 @@ pub(crate) fn create_exec_command_tool_for_policy(
         name: "exec_command".to_string(),
         description: format!(
             "{COMMAND_LAUNCH}, returning output or a session ID for ongoing interaction. \
-             Pass Cargo as a standalone program with literal args and environment overrides in env, not a compound shell command. \
+             {CARGO_LAUNCH} \
              Resume a returned session_id with manage_process/interact; {DO_NOT_RESTART}\n\n\
              {search}\n\n\
              {FILESYSTEM_SAFETY}{windows}\n\n\

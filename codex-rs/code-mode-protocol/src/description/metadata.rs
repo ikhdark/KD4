@@ -24,6 +24,9 @@ use focused_contracts::focused_root_notice;
 use focused_contracts::group_operation;
 use focused_contracts::unique_output_variant;
 
+/// First words of the read_file paragraph served as its `raw_byte_ranges` section.
+pub const RAW_BYTE_RANGES_OPENING: &str = "For raw binary inspection ";
+
 const MCP_RESULT_ENVELOPE: &str = "type CallToolResult<T = unknown> = { content: Array<Record<string, unknown>>; structuredContent?: T; isError?: boolean; _meta?: Record<string, unknown>; };\n";
 pub(super) const DECLARATION_HEADER: &str = "\n\nexec tool declaration:\n```ts\n";
 pub(super) const TOOL_SEARCH_RESULT: &str = "CodeModeToolSearchResult";
@@ -182,7 +185,7 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
     if definition.tool_name.namespace.is_none()
         && definition.tool_name.name == "read_file"
         && let Some(raw_bytes) = prose.split("\n\n")
-            .find(|paragraph| paragraph.starts_with("For raw binary inspection "))
+            .find(|paragraph| paragraph.starts_with(RAW_BYTE_RANGES_OPENING))
     {
         schemas.push(("raw_byte_ranges", raw_bytes.to_owned()));
         // Keep the reference at the end of the overview paragraph so it
