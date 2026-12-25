@@ -4,7 +4,6 @@ use super::core_thread_write_error;
 use super::persisted_settings::ReconstructedConfig;
 use super::persisted_settings::persisted_settings_fallback;
 use super::projection::set_thread_name_from_title;
-use super::should_finalize_failed_thread_setup;
 use super::verify_prepared_thread_identity;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_protocol::persisted_thread_settings::reduce_persisted_thread_settings;
@@ -293,14 +292,11 @@ impl ThreadRequestProcessor {
                         .thread_manager
                         .rollback_thread_spawn(thread_id, &forked_thread)
                         .await;
-                    let thread_id_still_loaded = !rollback_succeeded
-                        && self.thread_manager.get_thread(thread_id).await.is_ok();
-                    if should_finalize_failed_thread_setup(
-                        rollback_succeeded,
-                        thread_id_still_loaded,
-                    ) {
-                        self.finalize_thread_teardown(thread_id).await;
-                    } else {
+                    if self
+                        .finalize_failed_thread_setup(thread_id, rollback_succeeded)
+                        .await
+                        .is_some()
+                    {
                         warn!(target: "codex_app_server_handlers::request_processors::thread_processor",
                             "skipping app-server cleanup for failed fork {thread_id}: \
                          a different thread instance is loaded under that id"
@@ -334,11 +330,7 @@ impl ThreadRequestProcessor {
                     .thread_manager
                     .rollback_thread_spawn(thread_id, &forked_thread)
                     .await;
-                let still_loaded =
-                    !rolled_back && self.thread_manager.get_thread(thread_id).await.is_ok();
-                if should_finalize_failed_thread_setup(rolled_back, still_loaded) {
-                    self.finalize_thread_teardown(thread_id).await;
-                }
+                self.finalize_failed_thread_setup(thread_id, rolled_back).await;
                 return Err(error);
             }
         }

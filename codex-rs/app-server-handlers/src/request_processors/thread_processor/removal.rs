@@ -13,14 +13,25 @@ use super::super::retry_owned_thread_retirement;
 use super::super::wait_for_thread_shutdown;
 use super::super::warn;
 
-pub(super) fn should_finalize_failed_thread_setup(
-    rollback_succeeded: bool,
-    thread_id_still_loaded: bool,
-) -> bool {
-    rollback_succeeded || !thread_id_still_loaded
-}
-
 impl ThreadRequestProcessor {
+    /// Clears app-server state after a failed setup was rolled back, unless a
+    /// thread is still loaded under that ID. Returns that thread.
+    pub(super) async fn finalize_failed_thread_setup(
+        &self,
+        thread_id: ThreadId,
+        rollback_succeeded: bool,
+    ) -> Option<Arc<CodexThread>> {
+        let still_loaded = if rollback_succeeded {
+            None
+        } else {
+            self.thread_manager.get_thread(thread_id).await.ok()
+        };
+        if still_loaded.is_none() {
+            self.finalize_thread_teardown(thread_id).await;
+        }
+        still_loaded
+    }
+
     pub(super) async fn finalize_thread_teardown(&self, thread_id: ThreadId) {
         self.finalize_thread_teardown_with_disposition(thread_id, /*deleted*/ false)
             .await;

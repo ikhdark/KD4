@@ -9,7 +9,6 @@ use super::resume_publication::ResumedThread;
 use super::resume_source::parent_not_loaded_error;
 use super::resume_source::resume_parent_dependency;
 use super::resume_view::ResumeView;
-use super::should_finalize_failed_thread_setup;
 use super::verify_prepared_thread_identity;
 use codex_protocol::persisted_thread_settings::reduce_persisted_thread_settings;
 use crate::request_processors::AbsolutePathBuf;
@@ -49,22 +48,19 @@ impl ThreadRequestProcessor {
             .thread_manager
             .rollback_resumed_thread_spawn(thread_id, thread)
             .await;
-        let still_loaded = if rollback_succeeded {
-            None
-        } else {
-            self.thread_manager.get_thread(thread_id).await.ok()
-        };
-        if should_finalize_failed_thread_setup(rollback_succeeded, still_loaded.is_some()) {
-            self.finalize_thread_teardown(thread_id).await;
-        } else if still_loaded
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, thread))
+        match self
+            .finalize_failed_thread_setup(thread_id, rollback_succeeded)
+            .await
         {
-            warn!(target: "codex_app_server_handlers::request_processors::thread_processor", "skipping app-server cleanup for failed resume {thread_id}: retirement is unconfirmed");
-        } else {
-            warn!(target: "codex_app_server_handlers::request_processors::thread_processor",
-                "skipping app-server cleanup for failed resume {thread_id}: a different thread instance is loaded under that id"
-            );
+            None => {}
+            Some(current) if Arc::ptr_eq(&current, thread) => {
+                warn!(target: "codex_app_server_handlers::request_processors::thread_processor", "skipping app-server cleanup for failed resume {thread_id}: retirement is unconfirmed");
+            }
+            Some(_) => {
+                warn!(target: "codex_app_server_handlers::request_processors::thread_processor",
+                    "skipping app-server cleanup for failed resume {thread_id}: a different thread instance is loaded under that id"
+                );
+            }
         }
         rollback_succeeded
     }

@@ -84,7 +84,6 @@ use crate::thread_state::OutOfBandElicitationLeaseKey;
 use codex_app_server_protocol_types::ThreadErrorData;
 use codex_app_server_protocol_types::ThreadErrorReason;
 use std::collections::VecDeque;
-use removal::should_finalize_failed_thread_setup;
 use thread_identity::ParsedThreadId;
 use thread_identity::verify_prepared_thread_identity;
 
