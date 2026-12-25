@@ -40,9 +40,6 @@ const STDIN_CLOSE_UNREPORTED: &str = "stdin writer stopped before reporting orde
 const TERMINATOR_LOCK_POISONED: &str = "failed to lock process terminator";
 pub(crate) const TREE_ACCOUNTING_UNAVAILABLE: &str = "tree accounting unavailable";
 
-// Child modules log under this module's path, so existing log filters keep matching.
-const LOG_TARGET: &str = module_path!();
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessSignal {
     Interrupt,

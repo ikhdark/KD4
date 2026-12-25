@@ -17,11 +17,6 @@ use crate::ProjectSortKey;
 use crate::ProjectsPage;
 use crate::SortDirection;
 
-/// Starts the error for a thread that has no index row; callers match on it.
-pub const THREAD_NOT_FOUND: &str = "thread not found";
-/// Starts the error for a project that does not exist; callers match on it.
-pub const PROJECT_NOT_FOUND: &str = "project not found";
-const BEFORE_PROJECT_NOT_FOUND: &str = "before project not found";
 const CANNOT_BE_MOVED: &str = "cannot be moved";
 const DELETED_PROJECT_KEY: &str = "idempotency key refers to deleted project";
 const INVALID_PROJECT_CURSOR: &str = "invalid project cursor";
@@ -38,7 +33,7 @@ pub fn is_project_cursor_error(message: &str) -> bool {
 
 /// Whether `move_project` refused the requested position.
 pub fn is_project_move_error(message: &str) -> bool {
-    message.starts_with(BEFORE_PROJECT_NOT_FOUND)
+    message.strip_prefix("before ").is_some_and(|rest| rest.starts_with(PROJECT_NOT_FOUND))
         || message.starts_with("project ") && message.contains(CANNOT_BE_MOVED)
 }
 
@@ -49,6 +44,10 @@ const PROJECT_SELECT: &str = "SELECT projects.*,
     (SELECT MAX(recency_at_ms) FROM threads
      WHERE project_id = projects.id AND archived = 0) AS recency_at_ms
     FROM projects";
+
+/// Callers recognize these two refusals by their text.
+pub const THREAD_NOT_FOUND: &str = "thread not found";
+pub const PROJECT_NOT_FOUND: &str = "project not found";
 
 pub fn thread_not_found(thread_id: &impl std::fmt::Display) -> String {
     format!("{THREAD_NOT_FOUND}: {thread_id}")

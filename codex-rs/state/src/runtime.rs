@@ -32,8 +32,6 @@ mod logs;
 pub use logs::LogReader;
 pub(crate) use logs::LogRetentionScope;
 mod projects;
-pub use projects::PROJECT_NOT_FOUND;
-pub use projects::THREAD_NOT_FOUND;
 pub use projects::is_deleted_project_key_error;
 pub use projects::is_project_cursor_error;
 pub use projects::is_project_move_error;
