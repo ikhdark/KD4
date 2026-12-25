@@ -389,12 +389,7 @@ impl Session {
                     session_configuration.cwd().as_path(),
                     Arc::clone(&git_workspace),
                 );
-            let hooks = hooks.with_mcp_executor(Arc::new(
-                crate::hook_mcp_executor::CoreHookMcpExecutor {
-                    runtime: Arc::clone(&mcp_runtime),
-                    thread_id,
-                },
-            ));
+            let hooks = hooks.bind_mcp_runtime(Arc::clone(&mcp_runtime), thread_id);
             let services = SessionServices {
                 // Initialize the MCP connection manager with an uninitialized
                 // instance. It will be replaced with one created via

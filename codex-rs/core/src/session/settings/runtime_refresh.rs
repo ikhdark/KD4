@@ -194,13 +194,9 @@ impl Session {
                 .filter(|warning| !previous_hooks.startup_warnings().contains(warning))
                 .cloned()
                 .collect::<Vec<_>>();
-            let hooks = hooks.with_run_history_from(&previous_hooks);
-            let hooks = hooks.with_mcp_executor(Arc::new(
-                crate::hook_mcp_executor::CoreHookMcpExecutor {
-                    runtime: Arc::clone(&self.services.mcp_runtime),
-                    thread_id: self.thread_id,
-                },
-            ));
+            let hooks = hooks
+                .bind_mcp_runtime(Arc::clone(&self.services.mcp_runtime), self.thread_id)
+                .with_run_history_from(&previous_hooks);
             self.services.hooks.store(Arc::new(hooks));
             let new_config = notify_config_contributors
                 .then(|| Self::build_effective_session_config(&state.session_configuration));
