@@ -3,6 +3,10 @@
 use crate::command_safety::is_dangerous_command::executable_name_lookup_key;
 use super::is_bare_executable;
 
+/// Names that every reader of a command line takes for ripgrep. A reader that
+/// also accepts another name adds it where it asks.
+pub const RIPGREP_PROGRAMS: [&str; 2] = ["rg", "rga"];
+
 /// Inspect native options with their case-sensitive spelling and short-option values.
 pub(crate) fn is_safe_ripgrep(words: &[String]) -> bool {
     words

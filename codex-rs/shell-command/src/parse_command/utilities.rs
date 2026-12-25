@@ -67,11 +67,15 @@ fn read_command(main_cmd: &[String], path: Option<&str>) -> ParsedCommand {
     }
 }
 
+fn is_ripgrep(head: &str) -> bool {
+    crate::command_safety::is_safe_command::RIPGREP_PROGRAMS.contains(&head) || head == "ripgrep-all"
+}
+
 pub(super) fn summarize_main_tokens(main_cmd: &[String]) -> ParsedCommand {
     if let Some(head) = main_cmd.first()
         && ((head == "find"
             && !crate::command_safety::is_safe_command::is_known_safe_direct_argv(main_cmd))
-            || (matches!(head.as_str(), "rg" | "rga" | "ripgrep-all")
+            || (is_ripgrep(head)
                 && !crate::command_safety::is_safe_command::is_safe_ripgrep(main_cmd)))
     {
         return unknown_command(main_cmd);
@@ -134,7 +138,7 @@ pub(super) fn summarize_main_tokens(main_cmd: &[String]) -> ParsedCommand {
                 ],
             )
         }
-        Some((head, tail)) if matches!(head.as_str(), "rg" | "rga" | "ripgrep-all") => {
+        Some((head, tail)) if is_ripgrep(head) => {
             parse_grep_like(main_cmd, tail, GrepTool::Ripgrep)
         }
         Some((head, tail)) if head == "git" => match tail.split_first() {

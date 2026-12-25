@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 
+use codex_shell_command::is_safe_command::RIPGREP_PROGRAMS;
+
 pub(super) fn extract_cmd_command(command: &[String]) -> Option<Cow<'_, str>> {
     for (index, arg) in command.iter().skip(1).enumerate() {
         let trimmed = arg.trim();
@@ -256,7 +258,13 @@ fn split_cmd_commands(script: &str, require_plain: bool) -> Option<Vec<Vec<Strin
 }
 
 pub(super) fn is_rg_program(program: &str) -> bool {
-    matches_ignore_ascii_case(program_name(program), &["rg", "rga", "ripgrep"])
+    let name = program_name(program);
+    matches_ignore_ascii_case(name, &RIPGREP_PROGRAMS) || name.eq_ignore_ascii_case("ripgrep")
+}
+
+/// Programs whose option lints and repairs share ripgrep's option arity.
+pub(super) fn is_rg_or_grep(program: &str) -> bool {
+    matches_ignore_ascii_case(program, &RIPGREP_PROGRAMS) || program.eq_ignore_ascii_case("grep")
 }
 
 pub(super) use codex_shell_command::is_safe_command::rg_option_consumes_next;

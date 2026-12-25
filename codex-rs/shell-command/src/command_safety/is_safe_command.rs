@@ -11,6 +11,7 @@ use crate::command_safety::is_dangerous_command::executable_name_lookup_key;
 use crate::command_safety::windows_safe_commands::is_safe_command_windows;
 
 use crate::command_safety::windows_safe_commands::is_safe_powershell_words as is_safe_powershell_words_windows;
+pub use ripgrep::RIPGREP_PROGRAMS;
 pub use ripgrep::plain_rg_status_candidate;
 pub use ripgrep::rg_option_consumes_next;
 pub(crate) use git::is_safe_git_command;

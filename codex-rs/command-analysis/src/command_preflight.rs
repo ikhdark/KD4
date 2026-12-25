@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::command_shape::CommandInvocation;
 pub use crate::command_syntax::CommandSyntax;
 pub use crate::command_syntax::direct_shell_syntax;
+use crate::command_syntax::is_rg_or_grep;
 use crate::command_syntax::is_rg_program;
 use crate::command_syntax::matches_ignore_ascii_case;
 use crate::command_syntax::program_name;
@@ -290,7 +291,7 @@ fn preflight_invocation_with_equivalent_repair_detailed(
     let program_name = program_name(program);
     let read_only_equivalent = match issue.code {
         CommandPreflightIssueCode::KnownFlagTypo => {
-            matches_ignore_ascii_case(program_name, &["rg", "rga", "grep"])
+            is_rg_or_grep(program_name)
         }
         // The only glob-path retry reorders options the command already has.
         CommandPreflightIssueCode::RgLiteralGlobPath => is_rg_program(program),

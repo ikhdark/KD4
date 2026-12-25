@@ -9,6 +9,7 @@ use crate::command_search::rg_search_paths_after_separator;
 use crate::command_syntax::CommandSyntax;
 use crate::command_syntax::argv_commands;
 use crate::command_syntax::direct_shell_syntax;
+use crate::command_syntax::is_rg_or_grep;
 use crate::command_syntax::is_rg_program;
 use crate::command_syntax::matches_ignore_ascii_case;
 use crate::command_syntax::program_name;
@@ -90,7 +91,7 @@ fn lint_known_flag_typos(argv: &[String]) -> Result<(), CommandPreflightIssue> {
         }
         // Only continue through options whose arity is established. In
         // particular, a dash-prefixed regexp is data after -e/--regexp.
-        if matches_ignore_ascii_case(program, &["rg", "rga", "grep"]) {
+        if is_rg_or_grep(program) {
             if rg_option_consumes_next(arg) {
                 index += 2;
                 continue;

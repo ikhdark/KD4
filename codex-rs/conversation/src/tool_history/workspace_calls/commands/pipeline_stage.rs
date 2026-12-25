@@ -3,6 +3,8 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use codex_shell_command::is_safe_command::RIPGREP_PROGRAMS;
+
 use super::command_basename;
 use super::dependencies_for_command;
 use super::file_dependencies;
@@ -30,7 +32,7 @@ pub(in crate::tool_history::workspace_calls) fn plain_command_source_dependencie
         return PlainCommandDependencies::Unknown;
     };
     let arguments = &command[1..];
-    if matches!(program.as_str(), "rg" | "rga" | "ripgrep") {
+    if RIPGREP_PROGRAMS.contains(&program.as_str()) || program == "ripgrep" {
         return match codex_command_analysis::command_search::rg_search_dependency_paths(
             command, cwd,
         ) {
