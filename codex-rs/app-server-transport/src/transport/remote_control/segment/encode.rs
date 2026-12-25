@@ -30,7 +30,7 @@ pub fn remote_control_response_size_error(
         REMOTE_CONTROL_REASSEMBLED_MAX_BYTES,
     ) > REMOTE_CONTROL_REASSEMBLED_MAX_BYTES)
         .then(|| codex_app_server_protocol_types::JSONRPCErrorError {
-            code: -32603,
+            code: codex_app_server_protocol_types::INTERNAL_ERROR_CODE,
             message: "Response exceeds the Remote message size limit; request paginated history with thread/turns/list or thread/items/list, or resume with excludeTurns=true.".to_string(),
             data: Some(serde_json::json!({
                 "reason": "responseTooLarge",

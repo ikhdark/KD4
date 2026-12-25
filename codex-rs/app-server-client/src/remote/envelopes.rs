@@ -6,16 +6,14 @@ use std::io::Result as IoResult;
 
 use codex_app_server_protocol_types::ClientNotification;
 use codex_app_server_protocol_types::ClientRequest;
+use codex_app_server_protocol_types::INVALID_PARAMS_ERROR_CODE;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::JSONRPCNotification;
 use codex_app_server_protocol_types::JSONRPCRequest;
+use codex_app_server_protocol_types::METHOD_NOT_FOUND_ERROR_CODE;
 use codex_app_server_protocol_types::ServerRequest;
 use codex_app_server_protocol_types::ServerNotification;
 use crate::AppServerEvent;
-
-const METHOD_NOT_FOUND_ERROR_CODE: i64 = -32601;
-
-const INVALID_PARAMS_ERROR_CODE: i64 = -32602;
 
 pub(super) fn invalid_server_request(method: &str, error: &serde_json::Error) -> JSONRPCErrorError {
     let (code, message) = if ServerRequest::is_known_method(method) {

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use codex_app_server_protocol_types::INVALID_REQUEST_ERROR_CODE;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::JSONRPCMessage;
 use codex_app_server_protocol_types::OverloadReason;
@@ -137,7 +138,7 @@ pub(super) fn reject_malformed_rpc(
         connection_id,
         request_id,
         JSONRPCErrorError {
-            code: -32600,
+            code: INVALID_REQUEST_ERROR_CODE,
             message: "Invalid request envelope".to_string(),
             data: None,
         },

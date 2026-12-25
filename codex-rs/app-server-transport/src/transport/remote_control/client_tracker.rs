@@ -451,7 +451,7 @@ impl ClientTracker {
                                 client.connection_id,
                                 request.id,
                                 codex_app_server_protocol_types::JSONRPCErrorError {
-                                    code: -32603,
+                                    code: codex_app_server_protocol_types::INTERNAL_ERROR_CODE,
                                     message: "Remote initialize history is full; use a new stream".to_string(),
                                     data: None,
                                 },

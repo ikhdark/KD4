@@ -1,6 +1,7 @@
 //! We do not do true JSON-RPC 2.0, as we neither send nor expect the
 //! "jsonrpc": "2.0" field.
 
+mod error_codes;
 mod overload;
 mod request_id;
 
@@ -10,6 +11,10 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::fmt;
 use ts_rs::TS;
+pub use error_codes::INTERNAL_ERROR_CODE;
+pub use error_codes::INVALID_PARAMS_ERROR_CODE;
+pub use error_codes::INVALID_REQUEST_ERROR_CODE;
+pub use error_codes::METHOD_NOT_FOUND_ERROR_CODE;
 pub use overload::OVERLOADED_ERROR_CODE;
 pub use overload::OverloadErrorData;
 pub use overload::OverloadReason;

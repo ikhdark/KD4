@@ -98,7 +98,7 @@ fn finish_raw_request_admission(
     if let Some(observation) = observation {
         let error_code = result.as_ref().err().map(|error| error.code);
         let mut facts = serde_json::json!({"error_code":error_code});
-        if error_code == Some(-32601) {
+        if error_code == Some(codex_app_server_protocol_types::METHOD_NOT_FOUND_ERROR_CODE) {
             facts["unimplemented_method"] = serde_json::json!(unimplemented_method);
         }
         observation.finish(

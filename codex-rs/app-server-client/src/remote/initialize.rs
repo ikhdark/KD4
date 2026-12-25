@@ -14,6 +14,7 @@ use std::time::Duration;
 use crate::AppServerInitializeResponse;
 use codex_app_server_protocol_types::ClientNotification;
 use codex_app_server_protocol_types::ClientRequest;
+use codex_app_server_protocol_types::INVALID_REQUEST_ERROR_CODE;
 use codex_app_server_protocol_types::InitializeParams;
 use codex_app_server_protocol_types::JSONRPCError;
 use codex_app_server_protocol_types::JSONRPCErrorError;
@@ -32,8 +33,6 @@ use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::warn;
-
-const INVALID_REQUEST_ERROR_CODE: i64 = -32600;
 
 // Runtime provenance describes the server filesystem, which may not use
 // native path syntax. Validate its wire shape without resolving those paths.

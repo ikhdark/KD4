@@ -7,12 +7,15 @@ use codex_app_server_protocol_types::DynamicToolCallResponse;
 use codex_app_server_protocol_types::FileChangeApprovalDecision;
 use codex_app_server_protocol_types::FileChangeRequestApprovalParams;
 use codex_app_server_protocol_types::FileChangeRequestApprovalResponse;
+use codex_app_server_protocol_types::INVALID_PARAMS_ERROR_CODE;
+use codex_app_server_protocol_types::INVALID_REQUEST_ERROR_CODE;
 use codex_app_server_protocol_types::JSONRPCError;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::JSONRPCMessage;
 use codex_app_server_protocol_types::JSONRPCNotification;
 use codex_app_server_protocol_types::JSONRPCRequest;
 use codex_app_server_protocol_types::JSONRPCResponse;
+use codex_app_server_protocol_types::METHOD_NOT_FOUND_ERROR_CODE;
 use codex_app_server_protocol_types::McpServerElicitationAction;
 use codex_app_server_protocol_types::McpServerElicitationRequestResponse;
 use codex_app_server_protocol_types::RequestId;
@@ -42,10 +45,10 @@ impl CodexClient {
         let server_request = match ServerRequest::try_from(request) {
             Ok(request) => request,
             Err(_) if ServerRequest::is_known_method(&method) => {
-                return self.reject_server_request(request_id, -32602, "invalid server request parameters");
+                return self.reject_server_request(request_id, INVALID_PARAMS_ERROR_CODE, "invalid server request parameters");
             }
             Err(_) => {
-                return self.reject_server_request(request_id, -32601, "unsupported server request method");
+                return self.reject_server_request(request_id, METHOD_NOT_FOUND_ERROR_CODE, "unsupported server request method");
             }
         };
 
@@ -59,7 +62,7 @@ impl CodexClient {
             ServerRequest::ToolRequestUserInput { request_id, params } => {
                 if self.noninteractive {
                     return self.reject_server_request(
-                        request_id, -32600, "finite commands do not accept terminal user input",
+                        request_id, INVALID_REQUEST_ERROR_CODE, "finite commands do not accept terminal user input",
                     );
                 }
                 if self.active_prompt.as_ref().is_some_and(|active| active.request_id == request_id)
@@ -99,7 +102,7 @@ impl CodexClient {
                     },
                 )
             }
-            _ => self.reject_server_request(request_id, -32601, "unsupported server request method"),
+            _ => self.reject_server_request(request_id, METHOD_NOT_FOUND_ERROR_CODE, "unsupported server request method"),
         }
     }
 
@@ -129,7 +132,7 @@ impl CodexClient {
                     {
                         return Err(error);
                     }
-                    Err(error) => self.reject_server_request(active.request_id, -32600, &error.to_string())?,
+                    Err(error) => self.reject_server_request(active.request_id, INVALID_REQUEST_ERROR_CODE, &error.to_string())?,
                 }
             }
         }
@@ -145,7 +148,7 @@ impl CodexClient {
                 }
                 Err(error) => {
                     self.pending_prompt_wire_bytes -= wire_bytes;
-                    self.reject_server_request(request_id, -32600, &error.to_string())?;
+                    self.reject_server_request(request_id, INVALID_REQUEST_ERROR_CODE, &error.to_string())?;
                 }
             }
         }
