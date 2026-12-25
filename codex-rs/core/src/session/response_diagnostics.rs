@@ -2,6 +2,7 @@
 
 use codex_protocol::protocol::ModelVerification;
 use codex_protocol::protocol::ModelVerificationEvent;
+use codex_protocol::protocol::SafetyBufferingEvent;
 use codex_protocol::protocol::StreamErrorEvent;
 use codex_protocol::protocol::TurnModerationMetadataEvent;
 
@@ -9,6 +10,7 @@ use crate::session::*;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tracing::info;
 
 impl Session {
@@ -121,4 +123,60 @@ pub(super) async fn publish_provider_notices(
     snapshot: codex_protocol::protocol::RateLimitSnapshot,
 ) {
     sess.update_rate_limits(turn_context, snapshot).await;
+}
+
+/// Warns at most once per turn about a server model that differs from the requested one.
+pub(super) async fn warn_on_server_model_once(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    server_model: String,
+    attempt_identity: Option<&crate::client_common::ResponseAttemptIdentity>,
+) {
+    if !turn_context
+        .server_model_warning_emitted
+        .load(Ordering::Relaxed)
+        && sess
+            .maybe_warn_on_server_model_mismatch(
+                turn_context, server_model, attempt_identity,
+            )
+            .await
+    {
+        turn_context
+            .server_model_warning_emitted
+            .store(true, Ordering::Relaxed);
+    }
+}
+
+/// Publishes the provider's model verification at most once per turn.
+pub(super) async fn publish_model_verification_once(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    verifications: Vec<ModelVerification>,
+    attempt_identity: Option<&crate::client_common::ResponseAttemptIdentity>,
+) {
+    if !turn_context
+        .model_verification_emitted
+        .swap(true, Ordering::Relaxed)
+    {
+        sess.emit_model_verification(turn_context, verifications, attempt_identity)
+            .await;
+    }
+}
+
+/// Publishes a safety buffering state unless this response already reported it.
+pub(super) async fn publish_safety_buffering(
+    sess: &Session,
+    turn_context: &TurnContext,
+    update: SafetyBufferingEvent,
+    last_safety_buffering: &mut Option<SafetyBufferingEvent>,
+    attempt_identity: Option<&crate::client_common::ResponseAttemptIdentity>,
+) {
+    // Scope suppression to this response, not across retries or turns.
+    if last_safety_buffering.as_ref() != Some(&update) {
+        *last_safety_buffering = Some(update.clone());
+        sess.send_response_diagnostic(
+            turn_context, EventMsg::SafetyBuffering(update), attempt_identity,
+        )
+            .await;
+    }
 }

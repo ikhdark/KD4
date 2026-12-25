@@ -1,70 +1,67 @@
 //! One physical sampling attempt, from admission through ordered stream settlement.
 
+mod consumed_history;
+mod context_baseline;
+mod interruption_recovery;
+mod restored_image_notice;
+mod usage_accounting;
+
+use consumed_history::acknowledge_consumed_history;
+use context_baseline::commit_accepted_context_baseline;
+use interruption_recovery::interruption_can_be_reconciled;
+use interruption_recovery::save_tool_checkpoint;
+use restored_image_notice::warn_restored_images_omitted;
+use usage_accounting::CompletedUsage;
+use usage_accounting::SampledHistory;
+use usage_accounting::account_completed_response;
+use usage_accounting::account_failed_response;
+
 use super::answer_delivery::final_message_candidate_from_output;
 use super::answer_delivery::update_final_message_candidate;
 
-use super::assistant_stream::append_partial_reasoning_text;
-use super::assistant_stream::apply_partial_agent_message_delta;
-use super::assistant_stream::emit_streamed_assistant_text_delta;
-
-use super::prepared_prompt::ProviderReadOffers;
+use super::assistant_stream::StreamedItem;
 
 use super::ordered_tool_delivery::drain_in_flight_with_buffer;
 use crate::session::turn::sample_readiness::hold_sampling_readiness_for_ordered_prefix;
 use crate::session::turn::sample_readiness::reconcile_turn_progress;
 use super::ordered_tool_delivery::start_eager_tool_future;
-use super::prepared_prompt::admit_prepared_prompt;
-use super::prepared_prompt::choose_provider_read_prompt;
-use super::prepared_prompt::prepared_prompt_admission;
+use super::prepared_prompt::select_admitted_prompt;
+use super::turn_diff::publish_turn_diff;
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::Ordering;
 
 use codex_async_utils::OrCancelExt;
 use codex_protocol::ResponseItemId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::items::TurnItem;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::protocol::AgentMessageContentDeltaEvent;
-use codex_protocol::protocol::AgentReasoningSectionBreakEvent;
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::ReasoningContentDeltaEvent;
-use codex_protocol::protocol::ReasoningRawContentDeltaEvent;
 use codex_protocol::protocol::SafetyBufferingEvent;
-use codex_protocol::protocol::TurnDiffEvent;
-use codex_protocol::protocol::WarningEvent;
 use futures::future::BoxFuture;
 use futures::prelude::*;
 use futures::stream::FuturesOrdered;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use tracing::field;
-use tracing::info;
 use tracing::trace;
 use tracing::trace_span;
 
 use crate::client::ModelClientSession;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
-use crate::invariants::error_or_panic;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::SamplingRequestSettledState;
-use crate::session_startup_prewarm::SessionStartupPrewarmResolution;
+use crate::session_startup_prewarm::claim_startup_prewarm;
 use crate::state::SamplingAdmission;
 use crate::output_item_completion::FinalizedAssistantOutput;
 use crate::output_item_completion::HandleOutputCtx;
 use crate::output_item_completion::InFlightToolResult;
 use crate::output_item_completion::OrderedResponseItemRecorder;
-use crate::output_item_completion::TurnItemContributorPolicy;
-use crate::output_item_completion::handle_non_tool_response_item;
 use crate::output_item_completion::handle_output_item_done;
-use crate::output_item_completion::raw_assistant_output_text_from_item;
 use crate::tool_history::ModelGenerationId;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::parallel::ToolCallRuntime;
@@ -73,11 +70,13 @@ use crate::turn_timing::record_turn_ttft_metric;
 
 use super::sampling_admission;
 use crate::session::service_tier::service_tier_for_sampling;
-use super::terminal_read_delivery;
 use crate::tools::parallel::required_terminal::RequiredToolTerminal;
 use futures::FutureExt;
 use crate::session::turn::background_completions::BackgroundCommandCompletion;
+use crate::session::response_diagnostics::publish_model_verification_once;
 use crate::session::response_diagnostics::publish_provider_notices;
+use crate::session::response_diagnostics::publish_safety_buffering;
+use crate::session::response_diagnostics::warn_on_server_model_once;
 
 #[derive(Default)]
 pub(super) struct SamplingAttemptProgress {
@@ -119,21 +118,6 @@ impl UnsettledSamplingRequestResult {
     }
 }
 
-fn assign_missing_streamed_response_item_id(
-    item: &mut ResponseItem,
-    active_item: Option<&TurnItem>,
-) {
-    if item.id().is_some_and(|id| !id.is_empty()) {
-        return;
-    }
-
-    let active_item_id = active_item
-        .map(|item| ResponseItemId::from_server(item.id()))
-        .filter(|item_id| !item_id.is_empty());
-    item.set_id(active_item_id);
-    Session::assign_missing_response_item_id(item);
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_run_sampling_request<'a>(
     tool_runtime: ToolCallRuntime,
@@ -156,10 +140,7 @@ pub(super) fn try_run_sampling_request<'a>(
     attempt_progress: &'a mut SamplingAttemptProgress,
 ) -> impl std::future::Future<Output = CodexResult<SamplingRequestResult>> + 'a {
     Box::pin(async move {
-        // A physical retry can reuse a request prepared before a partial
-        // response appended history. Do not attach usage to that newer prefix.
-        let generation_history_start = sess.state.lock().await.history.sampling_history_extent();
-        let sent_history = (generation_history_start == prepared_history).then_some(prepared_history);
+        let sampled_history = SampledHistory::capture(&sess, prepared_history).await;
         let mut active_without_pending_passes = 0_u8;
         let next_sample_reason =
             hold_sampling_readiness_for_ordered_prefix(reconcile_turn_progress(
@@ -182,85 +163,18 @@ pub(super) fn try_run_sampling_request<'a>(
             &mut active_without_pending_passes,
         )
         .await?;
-        let (read_prompt, computed_admission, terminal_read_projection) = if prompt.tool_calls_disabled {
-            let projection = tokio::select! {
-                biased;
-                () = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
-                result = terminal_read_delivery::project(&sess, &turn_context, prompt) => result,
-            };
-            match projection {
-                Ok(Some(mut projected)) => {
-                    let mut admission = prepared_prompt_admission(&sess, &turn_context, &projected).await;
-                    if !admission.fits {
-                        // Preserve the normal cached schema prefix when it fits. On
-                        // this recovery-only fallback the catalog is inert: make
-                        // room for the required data, then admit the actual prompt.
-                        projected.tools = Arc::new(crate::client_common::ToolSchemaArtifact::default());
-                        projected.digests.tools = None;
-                        admission = prepared_prompt_admission(&sess, &turn_context, &projected).await;
-                    }
-                    (Some(projected), Some(admission), true)
-                }
-                Ok(None) => (None, None, false),
-                Err(error) => {
-                    // A snapshot/selector limit is not a verdict on the model's
-                    // window. Only a complete projection can reach its admission.
-                    info!(target: "codex_core::session::turn",
-                        cause = error.code(),
-                        prompt_budget_verdict = "not_evaluated",
-                        recovery_route = "stop_before_dispatch",
-                        "terminal read recovery refused",
-                    );
-                    return Err(CodexErr::RequestBuild(error.message));
-                }
-            }
-        } else {
-            let (projected, admission) = choose_provider_read_prompt(&sess, &turn_context, prompt).await;
-            (projected, admission, false)
-        };
+        let read_prompt =
+            select_admitted_prompt(&sess, &turn_context, prompt, &cancellation_token).await?;
         let prompt = read_prompt.as_ref().unwrap_or(prompt);
-        admit_prepared_prompt(
-            &sess, &turn_context, prompt, computed_admission, terminal_read_projection,
-        ).await?;
         if omitted_restored_user_images {
-            #[derive(Default)]
-            struct RestoredImageNoticeSent(std::sync::atomic::AtomicBool);
-
-            let notice = turn_context.extension_data.get_or_init(RestoredImageNoticeSent::default);
-            if !notice.0.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                sess.send_event(&turn_context, EventMsg::Warning(WarningEvent {
-                    message: "Restored images were omitted from this request because the selected model only accepts text. The images remain in the conversation. Switch to an image-capable model to use them.".to_string(),
-                })).await;
-            }
+            warn_restored_images_omitted(&sess, &turn_context).await;
         }
         let request_effort = sess.request_reasoning_effort(&turn_context).await;
         let service_tier = service_tier_for_sampling(&sess, &turn_context).await;
         let sampling_timing_guard = turn_context.turn_timing_state.begin_sampling();
         client_session.set_turn_timing(Arc::clone(&turn_context.turn_timing_state));
         client_session.set_startup_timing(Arc::clone(&sess.startup_timing));
-        if let Some(startup_prewarm) = sess.take_session_startup_prewarm().await {
-            let claim_started_at = std::time::Instant::now();
-            let startup_wait = turn_context
-                .turn_timing_state
-                .begin_startup_prewarm_wait_outside_preparation(preparation_timing_guard);
-            let resolution = startup_prewarm
-                .resolve(
-                    &turn_context.session_telemetry,
-                    &sess.startup_timing,
-                    &cancellation_token,
-                )
-                .await;
-            drop(startup_wait);
-            let timing_status = match resolution {
-                SessionStartupPrewarmResolution::Cancelled => return Err(CodexErr::TurnAborted),
-                SessionStartupPrewarmResolution::Settled { status, .. } => status,
-            };
-            turn_context.session_telemetry.record_startup_phase(
-                "startup_prewarm_claim",
-                claim_started_at.elapsed(),
-                Some(timing_status.claim_label()),
-            );
-        }
+        claim_startup_prewarm(&sess, &turn_context, preparation_timing_guard, &cancellation_token).await?;
         let model_request_timing_guard = turn_context.turn_timing_state.begin_model_request_wait();
         drop(preparation_timing_guard.take());
         let (attempt_prepared, bound_context_attempts) = sampling_admission::prepare_callback(
@@ -330,7 +244,6 @@ pub(super) fn try_run_sampling_request<'a>(
         let mut last_agent_message: Option<String> = None;
         let mut assistant_output = None;
         let mut final_message_candidate = None;
-        let mut active_item: Option<TurnItem> = None;
         let mut context_baseline_committed = false;
         let mut should_emit_turn_diff = false;
         let mut should_emit_token_count = false;
@@ -340,16 +253,7 @@ pub(super) fn try_run_sampling_request<'a>(
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_else(|| "default".to_string());
-        // S1: only a contributor that may rewrite assistant text forces buffering. Contributors
-        // that just annotate non-text fields keep true streaming, and buffered items still replay
-        // their finalized text as a delta before completion.
-        let defer_streamed_turn_items_for_contributors = sess
-            .services
-            .extensions
-            .turn_item_contributors()
-            .iter()
-            .any(|contributor| contributor.mutates_assistant_text());
-        let mut active_item_is_streaming_to_client = false;
+        let mut streamed = StreamedItem::new(&sess);
         let waiting_tool_cancellation_token = cancellation_token.child_token();
         let receiving_span = trace_span!(target: "codex_core::session::turn", "receiving_stream");
         let mut model_stream_processing_handoff: Option<TurnTimingGuard> = None;
@@ -409,25 +313,20 @@ pub(super) fn try_run_sampling_request<'a>(
                 Some(Ok(event)) => event,
                 Some(Err(err)) => {
                     drop(model_stream_wait_timing_guard);
-                    if let Some(token_usage) = err.terminal_usage() {
-                        turn_context
-                            .turn_timing_state
-                            .record_generation_token_usage(token_usage.as_ref());
-                        if let Err(accounting_error) = sess
-                            .record_failed_attempt_usage(&turn_context, token_usage.as_ref(), attempt_identity.as_ref())
-                            .await
-                        {
-                            break Err(accounting_error);
-                        }
+                    if let Err(accounting_error) =
+                        account_failed_response(&sess, &turn_context, &err, attempt_identity.as_ref()).await
+                    {
+                        break Err(accounting_error);
                     }
                     // Decide from the original transport outcome, before losing the
                     // distinction between a provider terminal and a connection loss.
-                    reconcile_interruption = allow_interruption_continuation
-                        && interruption_tool_identities_known
-                        && !attempt_progress.provider_action_possible
-                        && client_session.request_may_have_been_dispatched()
-                        && err.is_response_connection_interrupted()
-                        && client_session.client_executed_tools_only();
+                    reconcile_interruption = interruption_can_be_reconciled(
+                        allow_interruption_continuation,
+                        interruption_tool_identities_known,
+                        attempt_progress,
+                        client_session,
+                        &err,
+                    );
                     stream_failure_source = stream_retry_source.take();
                     // A failed provider terminal is not an unknown transport outcome.
                     // Retain the non-replayable envelope even if its underlying error
@@ -463,49 +362,16 @@ pub(super) fn try_run_sampling_request<'a>(
                 .record_responses(&handle_responses, &event);
             record_turn_ttft_metric(&turn_context, &event);
 
-            if !context_baseline_committed && let Some(identity) = attempt_identity.as_ref() {
-                let context_baseline_was_bound = bound_context_attempts
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .iter()
-                    .any(|(sampling_request_id, physical_attempt_id)| {
-                        sampling_request_id == &identity.sampling_request_id
-                            && physical_attempt_id == &identity.physical_attempt_id
-                    });
-                if !context_baseline_was_bound {
-                    // Unchanged world state does not stage a context candidate. Avoid taking the
-                    // session-state lock on the first response event when there is nothing to commit.
-                    context_baseline_committed = true;
-                } else {
-                    match sess
-                        .commit_context_baseline_candidate(
-                            &identity.sampling_request_id,
-                            &identity.physical_attempt_id,
-                        )
-                        .await
-                    {
-                        Ok(true) => context_baseline_committed = true,
-                        Ok(false) => {
-                            sess.mark_context_baseline_unknown().await;
-                            client_session.invalidate_provider_history_inheritance(
-                                "prepared context did not match the provider-accepted attempt",
-                            );
-                            break Err(CodexErr::Fatal(
-                                "provider accepted a sampling attempt without a matching prepared context"
-                                    .to_string(),
-                            ));
-                        }
-                        Err(err) => {
-                            sess.mark_context_baseline_unknown().await;
-                            client_session.invalidate_provider_history_inheritance(
-                                "authoritative context persistence failed after provider acceptance",
-                            );
-                            break Err(CodexErr::Fatal(format!(
-                                "provider accepted sampling attempt but authoritative context persistence failed: {err}"
-                            )));
-                        }
-                    }
-                }
+            if let Err(err) = commit_accepted_context_baseline(
+                &mut context_baseline_committed,
+                attempt_identity.as_ref(),
+                &bound_context_attempts,
+                &sess,
+                client_session,
+            )
+            .await
+            {
+                break Err(err);
             }
 
             // A done item need not be preceded by an added item. Neither a
@@ -536,14 +402,7 @@ pub(super) fn try_run_sampling_request<'a>(
                     let accepted_tool_candidate = provider_item_id
                         .filter(|_| item.is_client_tool_call())
                         .map(|id| (id.clone(), item.clone()));
-                    assign_missing_streamed_response_item_id(&mut item, active_item.as_ref());
-                    let previously_active_item = active_item.take();
-                    let previously_streamed_item = if active_item_is_streaming_to_client {
-                        previously_active_item
-                    } else {
-                        None
-                    };
-                    active_item_is_streaming_to_client = false;
+                    let previously_streamed_item = streamed.finish(&mut item);
                     let mut ctx = HandleOutputCtx {
                         sess: sess.clone(),
                         turn_context: turn_context.clone(),
@@ -596,61 +455,22 @@ pub(super) fn try_run_sampling_request<'a>(
                     needs_follow_up |= output_result.needs_follow_up;
                     tool_result_continuation |= output_result.needs_follow_up;
                 }
-                ResponseEvent::OutputItemAdded(mut item) => {
+                ResponseEvent::OutputItemAdded(item) => {
                     // A replay still has to finalize and match before it can be ignored.
                     if item.id().is_some_and(|id| accepted_tool_items.contains_key(id)) {
                         continue;
                     }
-                    assign_missing_streamed_response_item_id(&mut item, /*active_item*/ None);
-                    if let Some(turn_item) = handle_non_tool_response_item(
-                        sess.as_ref(),
-                        TurnItemContributorPolicy::Skip,
-                        &item,
-                    )
-                    .await
-                    {
-                        let mut turn_item = turn_item;
-                        let stream_item_to_client = !defer_streamed_turn_items_for_contributors
-                            && crate::output_item_completion::deferred_final_output(
-                                &turn_context, &turn_item,
-                            ).is_none();
-                        if stream_item_to_client
-                            && let TurnItem::AgentMessage(agent_message) = &mut turn_item
-                            && let Some(text) = raw_assistant_output_text_from_item(&item)
-                        {
-                            agent_message.content =
-                                vec![codex_protocol::items::AgentMessageContent::Text { text }];
-                        }
-                        if stream_item_to_client {
-                            sess.emit_turn_item_started(&turn_context, &turn_item).await;
-                        }
-                        active_item = Some(turn_item);
-                        active_item_is_streaming_to_client = stream_item_to_client;
-                    }
+                    streamed.start(&sess, &turn_context, item).await;
                 }
                 ResponseEvent::ServerModel(server_model) => {
-                    if !turn_context
-                        .server_model_warning_emitted
-                        .load(Ordering::Relaxed)
-                        && sess
-                            .maybe_warn_on_server_model_mismatch(
-                                &turn_context, server_model, attempt_identity.as_ref(),
-                            )
-                            .await
-                    {
-                        turn_context
-                            .server_model_warning_emitted
-                            .store(true, Ordering::Relaxed);
-                    }
+                    warn_on_server_model_once(&sess, &turn_context, server_model, attempt_identity.as_ref())
+                        .await;
                 }
                 ResponseEvent::ModelVerifications(verifications) => {
-                    if !turn_context
-                        .model_verification_emitted
-                        .swap(true, Ordering::Relaxed)
-                    {
-                        sess.emit_model_verification(&turn_context, verifications, attempt_identity.as_ref())
-                            .await;
-                    }
+                    publish_model_verification_once(
+                        &sess, &turn_context, verifications, attempt_identity.as_ref(),
+                    )
+                    .await;
                 }
                 ResponseEvent::TurnModerationMetadata(metadata) => {
                     sess.emit_turn_moderation_metadata(&turn_context, metadata)
@@ -664,14 +484,10 @@ pub(super) fn try_run_sampling_request<'a>(
                         show_buffering_ui: buffering.show_buffering_ui,
                         faster_model: buffering.faster_model,
                     };
-                    // Scope suppression to this response, not across retries or turns.
-                    if last_safety_buffering.as_ref() != Some(&update) {
-                        last_safety_buffering = Some(update.clone());
-                        sess.send_response_diagnostic(
-                            &turn_context, EventMsg::SafetyBuffering(update), attempt_identity.as_ref(),
-                        )
-                            .await;
-                    }
+                    publish_safety_buffering(
+                        &sess, &turn_context, update, &mut last_safety_buffering, attempt_identity.as_ref(),
+                    )
+                    .await;
                 }
                 ResponseEvent::ServerReasoningIncluded(_) => {}
                 ResponseEvent::RateLimits(snapshot) => {
@@ -691,62 +507,24 @@ pub(super) fn try_run_sampling_request<'a>(
                             .turn_timing_state
                             .record_model_response_id(&identity.physical_attempt_id, &response_id);
                     }
-                    if let Some(input) = client_session.effective_consumption_input() {
-                        let offers = turn_context.extension_data.get::<ProviderReadOffers>();
-                        let consumed = offers.as_ref().map_or(std::borrow::Cow::Borrowed(input), |offers| {
-                            offers.observe_completion(
-                                input,
-                                client_session.effective_history().map(Arc::as_ref),
-                                &turn_context.turn_timing_state,
-                            )
-                        });
-                        sess.mark_tool_history_consumed(
-                            &turn_context,
-                            &consumed,
-                            client_session.effective_history().map_or(input, Arc::as_ref),
-                            generation_id.clone(),
-                        )
-                        .await;
-                    }
-                    turn_context
-                        .turn_timing_state
-                        .record_generation_token_usage(token_usage.as_ref());
-                    // Anchor usage only after the response prefix is
-                    // published. Tool execution and auxiliary work still overlap.
-                    let (acknowledged_history, publication_error) =
-                        match response_item_recorder.flush_required().await {
-                            Ok(()) => (sent_history, None),
-                            Err(error) if token_usage.is_some() => (None, Some(error)),
-                            Err(error) => {
-                                cancellation_token.cancel();
-                                break Err(error);
-                            }
-                        };
-                    if publication_error.is_none() {
-                        sess.record_completed_reasoning_generation(generation_id, generation_history_start).await;
-                    }
-                    // Train using the prepared content recipe; timing diagnostics
-                    // continue to reject ambiguous attempts and missing metadata.
-                    let effective_history = client_session
-                        .effective_history()
-                        .unwrap_or(&prompt.input)
-                        .clone();
-                    turn_context
-                        .extension_data
-                        .insert(prompt.calibration_basis_for_provider(effective_history, 0));
-                    let budget_result = sess
-                        .record_token_usage_info(
-                            &turn_context,
-                            token_usage.as_ref(),
-                            attempt_identity.as_ref(),
-                            acknowledged_history,
-                        )
-                        .await;
-                    // Consumption is still billable if history publication failed.
-                    if let Some(error) = publication_error {
-                        cancellation_token.cancel();
-                        break Err(error);
-                    }
+                    acknowledge_consumed_history(&sess, &turn_context, client_session, generation_id).await;
+                    let budget_result = match account_completed_response(
+                        &sess,
+                        &turn_context,
+                        client_session,
+                        prompt,
+                        generation_id,
+                        sampled_history,
+                        token_usage.as_ref(),
+                        attempt_identity.as_ref(),
+                        &response_item_recorder,
+                        &cancellation_token,
+                    )
+                    .await
+                    {
+                        CompletedUsage::Recorded { budget_result } => budget_result,
+                        CompletedUsage::HistoryUnpublished(error) => break Err(error),
+                    };
                     should_emit_token_count = true;
                     completed_sampling_usage = token_usage;
                     should_emit_turn_diff = true;
@@ -773,115 +551,24 @@ pub(super) fn try_run_sampling_request<'a>(
                     });
                 }
                 ResponseEvent::OutputTextDelta(delta) => {
-                    if let Some(active) = active_item.as_mut() {
-                        if !active_item_is_streaming_to_client {
-                            continue;
-                        }
-                        if let TurnItem::AgentMessage(message) = active {
-                            let item_id = message.id.as_str();
-                            if let Some(event) =
-                                emit_streamed_assistant_text_delta(&sess, &turn_context, item_id, delta)
-                            .await
-                            {
-                                apply_partial_agent_message_delta(active, &event);
-                            }
-                        } else {
-                            let event = AgentMessageContentDeltaEvent {
-                                thread_id: sess.thread_id.to_string(),
-                                turn_id: turn_context.sub_id.clone(),
-                                item_id: active.id(),
-                                delta,
-                            };
-                            sess.send_event(
-                                &turn_context,
-                                EventMsg::AgentMessageContentDelta(event),
-                            )
-                            .await;
-                        }
-                    } else {
-                        error_or_panic("OutputTextDelta without active item".to_string());
-                    }
+                    streamed.stream_text(&sess, &turn_context, delta).await;
                 }
                 ResponseEvent::ToolCallInputDelta { .. } => {}
                 ResponseEvent::ReasoningSummaryDelta {
                     delta,
                     summary_index,
                 } => {
-                    if let Some(active) = active_item.as_mut() {
-                        if !active_item_is_streaming_to_client {
-                            continue;
-                        }
-                        if let TurnItem::Reasoning(reasoning) = active {
-                            append_partial_reasoning_text(
-                                &mut reasoning.summary_text,
-                                summary_index,
-                                &delta,
-                            );
-                        }
-                        let event = ReasoningContentDeltaEvent {
-                            thread_id: sess.thread_id.to_string(),
-                            turn_id: turn_context.sub_id.clone(),
-                            item_id: active.id(),
-                            delta,
-                            summary_index,
-                        };
-                        sess.send_event(&turn_context, EventMsg::ReasoningContentDelta(event))
-                            .await;
-                    } else {
-                        error_or_panic("ReasoningSummaryDelta without active item".to_string());
-                    }
+                    streamed.stream_reasoning_summary(&sess, &turn_context, delta, summary_index).await;
                 }
                 ResponseEvent::ReasoningSummaryPartAdded { summary_index } => {
-                    if let Some(active) = active_item.as_mut() {
-                        if !active_item_is_streaming_to_client {
-                            continue;
-                        }
-                        // Empty sections still occupy a slot in an interrupted snapshot.
-                        if let TurnItem::Reasoning(reasoning) = active {
-                            append_partial_reasoning_text(
-                                &mut reasoning.summary_text,
-                                summary_index,
-                                "",
-                            );
-                        }
-                        let event =
-                            EventMsg::AgentReasoningSectionBreak(AgentReasoningSectionBreakEvent {
-                                item_id: active.id(),
-                                summary_index,
-                            });
-                        sess.send_event(&turn_context, event).await;
-                    } else {
-                        error_or_panic("ReasoningSummaryPartAdded without active item".to_string());
-                    }
+                    streamed.start_reasoning_summary_part(&sess, &turn_context, summary_index).await;
                 }
                 ResponseEvent::ReasoningSummaryDone { .. } => {}
                 ResponseEvent::ReasoningContentDelta {
                     delta,
                     content_index,
                 } => {
-                    if let Some(active) = active_item.as_mut() {
-                        if !active_item_is_streaming_to_client {
-                            continue;
-                        }
-                        if let TurnItem::Reasoning(reasoning) = active {
-                            append_partial_reasoning_text(
-                                &mut reasoning.raw_content,
-                                content_index,
-                                &delta,
-                            );
-                        }
-                        let event = ReasoningRawContentDeltaEvent {
-                            thread_id: sess.thread_id.to_string(),
-                            turn_id: turn_context.sub_id.clone(),
-                            item_id: active.id(),
-                            delta,
-                            content_index,
-                        };
-                        sess.send_event(&turn_context, EventMsg::ReasoningRawContentDelta(event))
-                            .await;
-                    } else {
-                        error_or_panic("ReasoningRawContentDelta without active item".to_string());
-                    }
+                    streamed.stream_raw_reasoning(&sess, &turn_context, delta, content_index).await;
                 }
             }
         };
@@ -902,23 +589,7 @@ pub(super) fn try_run_sampling_request<'a>(
         drop(model_stream_processing_handoff);
         drop(sampling_timing_guard);
 
-        // Close only items that were actually streamed. These partial snapshots close
-        // the item stream; the unchanged turn result still reports failure or interruption.
-        if active_item_is_streaming_to_client
-            && let Some(mut item) = active_item.take()
-        {
-            if let TurnItem::AgentMessage(message) = &mut item {
-                message.phase = None;
-                message.interruption = Some(if was_steered {
-                    "Stream interrupted by new user input before provider item finalization".to_string()
-                } else {
-                    format!("Provider did not finalize this streamed prefix: {}",
-                        outcome.as_ref().err().map(ToString::to_string)
-                            .unwrap_or_else(|| "response ended without output_item.done".to_string()))
-                });
-            }
-            sess.emit_turn_item_completed(&turn_context, item).await;
-        }
+        streamed.close_unfinished(&sess, &turn_context, was_steered, outcome.as_ref().err()).await;
         // Join ordered response recording before publishing tool outputs. Execution
         // already overlaps the stream and does not wait for this response-wide flush.
         if let Err(error) = response_item_recorder.flush().await {
@@ -990,38 +661,13 @@ pub(super) fn try_run_sampling_request<'a>(
             && required_tool_terminal.is_none()
             && turn_context.post_tool_stop_reason.get().is_none()
         {
-            // The old consumer is gone; no more calls from that response can
-            // be admitted. Only continue after its complete tool prefix is saved.
-            let checkpoint = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                sess.flush_rollout_after_ordered_commits(turn_context.as_ref()),
-            )
-            .or_cancel(&cancellation_token)
-            .await
-            .map_err(|_| CodexErr::TurnAborted)?;
-            match checkpoint {
-                Ok(Ok(())) => {
-                    client_session.replace_websocket_for_recovery();
-                    tracing::info!(target: "codex_core::session::turn", {
-                        event.name = "codex.responses_interruption_continuation",
-                        turn_id = %turn_context.sub_id,
-                    }, "continuing from settled tool results without replaying the interrupted request"
-                    );
-                    attempt_progress.continued_after_interruption = true;
-                    // The provider did not complete this response. Don't treat its
-                    // streamed draft as a turn result or acknowledge consumption.
-                    final_message_candidate = None;
-                    should_emit_turn_diff = true;
-                    outcome = Ok(UnsettledSamplingRequestResult::continuation(true));
-                }
-                Ok(Err(error)) => tracing::warn!(target: "codex_core::session::turn",
-                    turn_id = %turn_context.sub_id, %error,
-                    "interruption recovery could not persist the tool checkpoint"
-                ),
-                Err(_) => tracing::warn!(target: "codex_core::session::turn",
-                    turn_id = %turn_context.sub_id,
-                    "interruption recovery timed out persisting the tool checkpoint"
-                ),
+            if save_tool_checkpoint(&sess, &turn_context, client_session, &cancellation_token).await? {
+                attempt_progress.continued_after_interruption = true;
+                // The provider did not complete this response. Don't treat its
+                // streamed draft as a turn result or acknowledge consumption.
+                final_message_candidate = None;
+                should_emit_turn_diff = true;
+                outcome = Ok(UnsettledSamplingRequestResult::continuation(true));
             }
         }
 
@@ -1054,27 +700,7 @@ pub(super) fn try_run_sampling_request<'a>(
         });
 
         if should_emit_turn_diff {
-            let (unified_diff, invalidation_warning) = {
-                let mut tracker = turn_diff_tracker.lock().await;
-                (
-                    tracker.take_unified_diff_if_changed(),
-                    tracker.take_invalidation_warning(),
-                )
-            };
-            if let Some(message) = invalidation_warning {
-                sess.send_event(
-                    &turn_context,
-                    EventMsg::Warning(codex_protocol::protocol::WarningEvent {
-                        message: message.to_string(),
-                    }),
-                )
-                .await;
-                sess.note_steering(&turn_context, "warning", "turn_diff_notice").await;
-            }
-            if let Some(unified_diff) = unified_diff {
-                let msg = EventMsg::TurnDiff(TurnDiffEvent { unified_diff });
-                sess.clone().send_event(&turn_context, msg).await;
-            }
+            publish_turn_diff(&sess, &turn_context, &turn_diff_tracker).await;
         }
 
         // A later local failure returned above must not inherit this stream's source.

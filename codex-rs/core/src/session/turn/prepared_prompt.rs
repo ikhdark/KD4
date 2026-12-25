@@ -1,5 +1,6 @@
 //! Estimating a prepared prompt and deciding whether it may be dispatched.
 
+mod prompt_form;
 mod read_offers;
 
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
@@ -14,9 +15,9 @@ use crate::session::turn_context::TurnContext;
 
 use super::context_maintenance::ProjectedPromptPressure;
 use super::context_maintenance::can_defer_compaction_once;
+pub(super) use prompt_form::select_admitted_prompt;
 pub(crate) use read_offers::ProviderReadOffers;
 pub(super) use read_offers::FinishReadOfferMeasurements;
-pub(super) use read_offers::choose_provider_read_prompt;
 pub(super) use read_offers::project_provider_read_outputs;
 pub(super) use read_offers::provider_read_indexes;
 

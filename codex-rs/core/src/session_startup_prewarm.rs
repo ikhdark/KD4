@@ -1,6 +1,7 @@
 //! Running and resolving the speculative router build of a new session.
 
 mod code_mode;
+mod first_turn_claim;
 mod router_handoff;
 mod transport_preconnect;
 
@@ -25,6 +26,7 @@ use codex_otel::STARTUP_PREWARM_AGE_AT_FIRST_TURN_METRIC;
 use codex_otel::STARTUP_PREWARM_DURATION_METRIC;
 use codex_otel::SessionTelemetry;
 use codex_protocol::error::Result as CodexResult;
+pub(crate) use first_turn_claim::claim_startup_prewarm;
 pub(crate) use router_handoff::PreparedStartupRouter;
 pub(crate) use router_handoff::StartupPreparedRouterCache;
 pub(crate) use transport_preconnect::SessionStartupTransportHandle;
