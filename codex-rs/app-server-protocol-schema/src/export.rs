@@ -5,7 +5,6 @@ mod experimental_methods;
 mod formatter;
 mod json_schema;
 mod json_tree;
-mod legacy_permissions;
 mod schema_bundle;
 mod typescript;
 mod typescript_stage;
@@ -27,7 +26,6 @@ use std::path::PathBuf;
 pub use json_tree::generate_json_schema_tree;
 pub(crate) use json_schema::GeneratedSchema;
 use experimental_methods::experimental_method_types;
-use legacy_permissions::legacy_permission_fields;
 use typescript_stage::finish_ts_export;
 use typescript_stage::generate_ts_files;
 

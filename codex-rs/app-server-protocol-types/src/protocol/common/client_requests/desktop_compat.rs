@@ -1,79 +1,195 @@
-//! Owns how request fields that KD4 cannot honor are dropped, translated or rejected before decoding.
+//! Owns which request fields KD4 does not support, which of their values are harmless, and how they are dropped, translated or rejected before decoding.
+
+use serde_json::Value;
 
 use crate::protocol::v2;
+
+/// The wire method and the name of its params type in the exported schemas.
+type RequestType = (&'static str, &'static str);
+
+const THREAD_START: RequestType = ("thread/start", "ThreadStartParams");
+const THREAD_RESUME: RequestType = ("thread/resume", "ThreadResumeParams");
+const THREAD_FORK: RequestType = ("thread/fork", "ThreadForkParams");
+const THREAD_SETTINGS_UPDATE: RequestType = ("thread/settings/update", "ThreadSettingsUpdateParams");
+const THREAD_METADATA_UPDATE: RequestType = ("thread/metadata/update", "ThreadMetadataUpdateParams");
+const TURN_START: RequestType = ("turn/start", "TurnStartParams");
+const TURN_STEER: RequestType = ("turn/steer", "TurnSteerParams");
+const MCP_RESOURCE_READ: RequestType = ("mcpServer/resource/read", "McpResourceReadParams");
+
+const PERMISSION_REQUESTS: &[RequestType] =
+    &[THREAD_START, THREAD_RESUME, THREAD_FORK, THREAD_SETTINGS_UPDATE, TURN_START];
+
+/// The values of an unsupported field that a client may send.
+pub enum HarmlessValues {
+    Null,
+    NullOrFalse,
+    NullOrEmptyArray,
+    /// A legacy permission field. The exports name `value`, the only one that
+    /// describes KD4. Unless `enforced`, every other value is dropped as well.
+    LegacyPermission { value: fn() -> Value, enforced: bool },
+    /// The default collaboration mode; its settings are translated.
+    DefaultCollaborationMode,
+}
+
+impl HarmlessValues {
+    fn admits(&self, value: &Value) -> bool {
+        value.is_null()
+            || match self {
+                Self::Null => false,
+                Self::NullOrFalse => value == &Value::Bool(false),
+                Self::NullOrEmptyArray => value.as_array().is_some_and(Vec::is_empty),
+                Self::LegacyPermission { value: harmless, enforced } => !enforced || *value == harmless(),
+                Self::DefaultCollaborationMode => {
+                    value["mode"] == serde_json::json!(v2::ModeKind::Default)
+                        && value["settings"].is_object()
+                }
+            }
+    }
+}
+
+pub struct UnsupportedField {
+    pub name: &'static str,
+    requests: &'static [RequestType],
+    pub harmless: HarmlessValues,
+    refusal: &'static str,
+}
+
+/// The decoder and both schema exporters follow this table. A request with
+/// several refused fields reports the first one here.
+static UNSUPPORTED_FIELDS: &[UnsupportedField] = &[
+    // KD4 has no sandbox, so legacy sandbox values are meaningless here.
+    // Discard them. Do not turn them into a named profile override: that
+    // can change project trust or replace a managed selection.
+    UnsupportedField {
+        name: "sandbox",
+        requests: PERMISSION_REQUESTS,
+        harmless: HarmlessValues::LegacyPermission {
+            value: || serde_json::json!(v2::SandboxMode::DangerFullAccess),
+            enforced: false,
+        },
+        refusal: "",
+    },
+    UnsupportedField {
+        name: "sandboxPolicy",
+        requests: PERMISSION_REQUESTS,
+        harmless: HarmlessValues::LegacyPermission {
+            value: || serde_json::json!(v2::LegacySandboxPolicy::DangerFullAccess),
+            enforced: false,
+        },
+        refusal: "",
+    },
+    UnsupportedField {
+        name: "approvalsReviewer",
+        requests: PERMISSION_REQUESTS,
+        harmless: HarmlessValues::LegacyPermission {
+            value: || serde_json::json!(v2::ApprovalsReviewer::User),
+            enforced: true,
+        },
+        refusal: "KD4 supports user approval review only",
+    },
+    UnsupportedField {
+        name: "disabledPluginIds",
+        requests: &[THREAD_START, THREAD_SETTINGS_UPDATE, TURN_START],
+        harmless: HarmlessValues::NullOrEmptyArray,
+        refusal: "KD4 cannot enforce per-thread plugin exclusions",
+    },
+    UnsupportedField {
+        name: "originCallId",
+        requests: &[MCP_RESOURCE_READ],
+        harmless: HarmlessValues::Null,
+        refusal: SCOPED_MCP_REFUSAL,
+    },
+    UnsupportedField {
+        name: "target",
+        requests: &[MCP_RESOURCE_READ],
+        harmless: HarmlessValues::Null,
+        refusal: SCOPED_MCP_REFUSAL,
+    },
+    UnsupportedField {
+        name: "connectorId",
+        requests: &[MCP_RESOURCE_READ],
+        harmless: HarmlessValues::Null,
+        refusal: SCOPED_MCP_REFUSAL,
+    },
+    UnsupportedField {
+        name: "daybreakEnabled",
+        requests: &[THREAD_METADATA_UPDATE],
+        harmless: HarmlessValues::Null,
+        refusal: "KD4 does not support daybreak metadata",
+    },
+    UnsupportedField {
+        name: "collaborationMode",
+        requests: &[THREAD_SETTINGS_UPDATE, TURN_START],
+        harmless: HarmlessValues::DefaultCollaborationMode,
+        refusal: "KD4 requires default collaboration mode with settings",
+    },
+    UnsupportedField {
+        name: "ephemeral",
+        requests: &[THREAD_START, THREAD_FORK],
+        harmless: HarmlessValues::NullOrFalse,
+        refusal: "KD4 cannot create a temporary thread; no persisted thread was created",
+    },
+    UnsupportedField {
+        name: "toolOutput",
+        requests: &[TURN_START, TURN_STEER],
+        harmless: HarmlessValues::Null,
+        refusal: "KD4 requires tool output to be sent as text input",
+    },
+];
+
+const SCOPED_MCP_REFUSAL: &str = "KD4 cannot authenticate scoped MCP resource references";
+
+/// The unsupported fields of an exported params type.
+pub fn unsupported_fields(params_type: &str) -> impl Iterator<Item = &'static UnsupportedField> {
+    UNSUPPORTED_FIELDS
+        .iter()
+        .filter(move |field| field.requests.iter().any(|(_, name)| *name == params_type))
+}
+
+/// Every exported params type that has an unsupported field, possibly repeated.
+pub fn params_types_with_unsupported_fields() -> impl Iterator<Item = &'static str> {
+    UNSUPPORTED_FIELDS
+        .iter()
+        .flat_map(|field| field.requests.iter().map(|(_, params_type)| *params_type))
+}
 
 // Match the desktop's KD4 wire contract even for requests that don't pass
 // through Electron. Serde otherwise ignores these fields on start/steer,
 // potentially persisting a temporary thread or silently discarding input.
 pub(super) fn normalize_desktop_params(
     method: &str,
-    params: &mut Option<serde_json::Value>,
+    params: &mut Option<Value>,
 ) -> serde_json::Result<()> {
     use serde::de::Error as _;
-    use serde_json::Value;
 
     let Some(Value::Object(fields)) = params else {
         return Ok(());
     };
-    if matches!(
-        method,
-        "thread/start" | "thread/resume" | "thread/fork" | "thread/settings/update" | "turn/start"
-    ) {
-        // KD4 has no sandbox, so legacy sandbox values are meaningless here.
-        // Discard them. Do not turn them into a named profile override: that
-        // can change project trust or replace a managed selection.
-        fields.remove("sandbox");
-        fields.remove("sandboxPolicy");
-        if fields.remove("approvalsReviewer").is_some_and(|reviewer| {
-            !reviewer.is_null() && reviewer != serde_json::json!(v2::ApprovalsReviewer::User)
-        }) {
-            return Err(serde_json::Error::custom("KD4 supports user approval review only"));
+    let mut collaboration_mode = None;
+    for field in UNSUPPORTED_FIELDS
+        .iter()
+        .filter(|field| field.requests.iter().any(|(name, _)| *name == method))
+    {
+        let Some(value) = fields.remove(field.name) else { continue };
+        if !field.harmless.admits(&value) {
+            return Err(serde_json::Error::custom(match field.harmless {
+                HarmlessValues::NullOrFalse if !value.is_boolean() => {
+                    format!("{} must be a boolean", field.name)
+                }
+                _ => field.refusal.to_string(),
+            }));
+        }
+        if matches!(field.harmless, HarmlessValues::DefaultCollaborationMode) && !value.is_null() {
+            collaboration_mode = Some(value);
         }
     }
-    if matches!(method, "thread/start" | "thread/settings/update" | "turn/start")
-        && let Some(value) = fields.remove("disabledPluginIds")
-        && !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
-    {
-        return Err(serde_json::Error::custom("KD4 cannot enforce per-thread plugin exclusions"));
-    }
-    if method == "mcpServer/resource/read"
-        && ["originCallId", "target", "connectorId"].iter()
-            .any(|key| fields.get(*key).is_some_and(|value| !value.is_null()))
-    {
-        return Err(serde_json::Error::custom("KD4 cannot authenticate scoped MCP resource references"));
-    }
-    if method == "thread/metadata/update" && fields.get("daybreakEnabled").is_some_and(|value| !value.is_null()) {
-        return Err(serde_json::Error::custom("KD4 does not support daybreak metadata"));
-    }
-    if matches!(method, "turn/start" | "thread/settings/update")
-        && let Some(mode) = fields.remove("collaborationMode").filter(|value| !value.is_null())
-    {
-        if mode["mode"] != serde_json::json!(v2::ModeKind::Default) || !mode["settings"].is_object() {
-            return Err(serde_json::Error::custom("KD4 requires default collaboration mode with settings"));
-        }
+    if let Some(mode) = collaboration_mode {
         let settings = &mode["settings"];
         for (flat, nested) in [("model", "model"), ("effort", "reasoning_effort")] {
             if fields.get(flat).is_none_or(Value::is_null) && !settings[nested].is_null() {
                 fields.insert(flat.to_owned(), settings[nested].clone());
             }
         }
-    }
-    match method {
-        "thread/start" | "thread/fork" => match fields.remove("ephemeral") {
-            None | Some(Value::Null | Value::Bool(false)) => {}
-            Some(Value::Bool(true)) => {
-                return Err(serde_json::Error::custom(
-                    "KD4 cannot create a temporary thread; no persisted thread was created",
-                ));
-            }
-            Some(_) => return Err(serde_json::Error::custom("ephemeral must be a boolean")),
-        },
-        "turn/start" | "turn/steer" if fields.get("toolOutput").is_some_and(|v| !v.is_null()) => {
-            return Err(serde_json::Error::custom(
-                "KD4 requires tool output to be sent as text input",
-            ));
-        }
-        _ => {}
     }
     Ok(())
 }

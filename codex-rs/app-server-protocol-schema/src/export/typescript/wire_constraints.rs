@@ -6,10 +6,42 @@ use std::path::Path;
 use anyhow::Context;
 use anyhow::Result;
 use codex_app_server_protocol_types as types;
+use types::schema_support::HarmlessValues;
+use types::schema_support::UnsupportedField;
+use types::schema_support::params_types_with_unsupported_fields;
 use types::schema_support::rpc_envelope_forbidden_fields;
+use types::schema_support::unsupported_fields;
 use serde_json::json;
 
 use super::declaration_scanner::split_type_alias;
+
+fn unsupported_member(field: &UnsupportedField) -> String {
+    let harmless = match &field.harmless {
+        HarmlessValues::Null => "null".to_string(),
+        HarmlessValues::NullOrFalse => "false | null".to_string(),
+        HarmlessValues::NullOrEmptyArray => "[] | null".to_string(),
+        HarmlessValues::LegacyPermission { value, .. } => format!("{} | null", value()),
+        HarmlessValues::DefaultCollaborationMode => format!(
+            "{{ mode: {}, settings: {{ model?: string | null, reasoning_effort?: ReasoningEffort | null }} }} | null",
+            json!(types::ModeKind::Default),
+        ),
+    };
+    format!("{}?: {harmless}", field.name)
+}
+
+/// The members for unsupported fields of a params type, in the order given.
+fn unsupported(params_type: &str, names: &[&str]) -> Result<String> {
+    let members = names
+        .iter()
+        .map(|name| {
+            unsupported_fields(params_type)
+                .find(|field| field.name == *name)
+                .map(unsupported_member)
+                .with_context(|| format!("{params_type}.{name} is not an unsupported field"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(members.join(", "))
+}
 
 // ts-rs emits the shared payload shapes. Narrow only the messages whose wire
 // contracts constrain those shapes, keeping the generated fields and imports.
@@ -59,34 +91,48 @@ pub(in crate::export) fn apply_wire_constraints(v2: &Path, experimental_api: boo
     let elicitation = format!(
         "({{ action: {accept} }} | {{ action: Exclude<McpServerElicitationAction, {accept}>, content?: null }})"
     );
-    let settings = format!(
-        "disabledPluginIds?: [] | null, collaborationMode?: {{ mode: {}, settings: {{ model?: string | null, reasoning_effort?: ReasoningEffort | null }} }} | null",
-        json!(types::ModeKind::Default),
+    // Preserve the existing internal desktop/cloud binding, without making
+    // an omitted serde-default bool mandatory for ordinary clients.
+    let thread_start = format!(
+        "{{ {}, /** @internal */ experimentalRawEvents?: boolean }}",
+        unsupported("ThreadStartParams", &["ephemeral", "disabledPluginIds"])?,
     );
-    let turn_start = format!("{{ toolOutput?: null, {settings} }}");
-    let thread_settings = format!("{{ {settings} }}");
+    let thread_fork = format!("{{ {} }}", unsupported("ThreadForkParams", &["ephemeral"])?);
+    let turn_start = format!(
+        "{{ {} }}",
+        unsupported("TurnStartParams", &["toolOutput", "disabledPluginIds", "collaborationMode"])?,
+    );
+    let turn_steer = format!(
+        concat!(
+            "{{ input: [SubmittedUserInput, ...SubmittedUserInput[]], {} }}",
+            " & ({{ queuedSubmissionId?: null, expectedRevision?: null }}",
+            " | {{ queuedSubmissionId: string, expectedRevision: number }})",
+        ),
+        unsupported("TurnSteerParams", &["toolOutput"])?,
+    );
+    let thread_settings = format!(
+        "{{ {} }}",
+        unsupported("ThreadSettingsUpdateParams", &["disabledPluginIds", "collaborationMode"])?,
+    );
+    let thread_metadata =
+        format!("{{ {} }}", unsupported("ThreadMetadataUpdateParams", &["daybreakEnabled"])?);
+    let mcp_resource = format!(
+        "{{ {} }}",
+        unsupported("McpResourceReadParams", &["originCallId", "target", "connectorId"])?,
+    );
     let nonempty_input = "{ input: [SubmittedUserInput, ...SubmittedUserInput[]] }";
     let stable = [
         ("ThreadCommandOutputReadResponse", output_read.as_str()),
-        // Preserve the existing internal desktop/cloud binding, without making
-        // an omitted serde-default bool mandatory for ordinary clients.
-        ("ThreadStartParams", "{ ephemeral?: false | null, disabledPluginIds?: [] | null, /** @internal */ experimentalRawEvents?: boolean }"),
-        ("ThreadForkParams", "{ ephemeral?: false | null }"),
+        ("ThreadStartParams", thread_start.as_str()),
+        ("ThreadForkParams", thread_fork.as_str()),
         ("ThreadResumeParams", r#"{ history?: Array<Exclude<ResponseItem, { type: "other" }>> | null }"#),
         ("TurnStartParams", turn_start.as_str()),
-        ("ThreadMetadataUpdateParams", "{ daybreakEnabled?: null }"),
-        ("McpResourceReadParams", "{ originCallId?: null, target?: null, connectorId?: null }"),
+        ("ThreadMetadataUpdateParams", thread_metadata.as_str()),
+        ("McpResourceReadParams", mcp_resource.as_str()),
         ("ThreadQueueAddParams", nonempty_input),
         ("ThreadQueueReplaceParams", nonempty_input),
         ("ThreadQueueUpdateParams", nonempty_input),
-        (
-            "TurnSteerParams",
-            concat!(
-                "{ input: [SubmittedUserInput, ...SubmittedUserInput[]], toolOutput?: null }",
-                " & ({ queuedSubmissionId?: null, expectedRevision?: null }",
-                " | { queuedSubmissionId: string, expectedRevision: number })",
-            ),
-        ),
+        ("TurnSteerParams", turn_steer.as_str()),
         (
             "ThreadInjectItemsParams",
             r#"{ items: [Exclude<InjectedResponseItem, { type: "other" | "compaction_trigger" }>, ...Exclude<InjectedResponseItem, { type: "other" | "compaction_trigger" }>[]] }"#,
@@ -133,19 +179,36 @@ pub(in crate::export) fn apply_wire_constraints(v2: &Path, experimental_api: boo
             "{ command: [string, ...string[]] } & ({ tty: true } | { size?: null })",
         ),
     ];
+    for params_type in params_types_with_unsupported_fields() {
+        anyhow::ensure!(
+            stable.iter().chain(&experimental).any(|(name, _)| *name == params_type),
+            "{params_type} has unsupported fields but no TypeScript constraint",
+        );
+    }
     let constraints = stable.iter().chain(experimental.iter().filter(|_| experimental_api));
     for &(name, constraint) in constraints {
         let path = v2.join(format!("{name}.ts"));
         let content = fs::read_to_string(&path)?;
         let (prefix, body, suffix) = split_type_alias(&content)
             .with_context(|| format!("Expected a generated type alias for {name}"))?;
-        let legacy = super::super::legacy_permission_fields(name)
-            .map(|fields| {
-                let fields = fields.map(|(key, value)| format!("{key}?: {value} | null")).join(", ");
-                format!(" & {{ {fields} }}")
-            })
-            .unwrap_or_default();
-        fs::write(path, format!("{prefix}{body} & {constraint}{legacy}{suffix}"))?;
+        let legacy = unsupported_fields(name)
+            .filter(|field| matches!(field.harmless, HarmlessValues::LegacyPermission { .. }))
+            .map(unsupported_member)
+            .collect::<Vec<_>>();
+        let legacy = if legacy.is_empty() {
+            String::new()
+        } else {
+            format!(" & {{ {} }}", legacy.join(", "))
+        };
+        let constraint = format!("{constraint}{legacy}");
+        for field in unsupported_fields(name) {
+            anyhow::ensure!(
+                constraint.contains(&unsupported_member(field)),
+                "the TypeScript constraint of {name} omits the unsupported field {}",
+                field.name,
+            );
+        }
+        fs::write(path, format!("{prefix}{body} & {constraint}{suffix}"))?;
     }
     Ok(())
 }

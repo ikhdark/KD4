@@ -21,6 +21,14 @@ use serde::Serialize;
 use ts_rs::TS;
 pub use request_lanes::ClientRequestSerializationScope;
 pub use request_lanes::client_request_is_control;
+#[doc(hidden)]
+pub use desktop_compat::HarmlessValues;
+#[doc(hidden)]
+pub use desktop_compat::UnsupportedField;
+#[doc(hidden)]
+pub use desktop_compat::params_types_with_unsupported_fields;
+#[doc(hidden)]
+pub use desktop_compat::unsupported_fields;
 use desktop_compat::normalize_desktop_params;
 
 mod desktop_compat;

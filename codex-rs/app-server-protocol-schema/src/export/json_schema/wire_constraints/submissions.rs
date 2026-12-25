@@ -3,39 +3,32 @@
 use codex_app_server_protocol_types as types;
 use serde_json::Map;
 use serde_json::Value;
+use types::schema_support::HarmlessValues;
+use types::schema_support::unsupported_fields;
 
 use super::wrap_property;
 
 // Constraints on submitted values must not narrow provider output or history.
 pub(super) fn constrain_submission(name: &str, object: &mut Map<String, Value>) {
     use serde_json::json;
-    if let Some(fields) = crate::export::legacy_permission_fields(name) {
-        for (field, value) in fields {
-            object["properties"][field] = json!({"enum": [value, null]});
-        }
-    }
-    if matches!(name, "ThreadStartParams" | "ThreadSettingsUpdateParams" | "TurnStartParams") {
-        object["properties"]["disabledPluginIds"] = json!({"type": ["null", "array"], "maxItems": 0});
-    }
-    if matches!(name, "TurnStartParams" | "ThreadSettingsUpdateParams") {
-        object["properties"]["collaborationMode"] = json!({
-            "type": ["null", "object"], "required": ["mode", "settings"],
-            "properties": {
-                "mode": {"const": types::ModeKind::Default},
-                "settings": {"type": "object", "properties": {
-                    "model": {"type": ["string","null"]},
-                    "reasoning_effort": object["properties"]["effort"].clone()
-                }}
-            }
-        });
-    }
-    if name == "ThreadMetadataUpdateParams" {
-        object["properties"]["daybreakEnabled"] = json!({"type":"null"});
-    }
-    if name == "McpResourceReadParams" {
-        for key in ["originCallId", "target", "connectorId"] {
-            object["properties"][key] = json!({"type":"null"});
-        }
+    for field in unsupported_fields(name) {
+        let harmless = match &field.harmless {
+            HarmlessValues::Null => json!({"type": "null"}),
+            HarmlessValues::NullOrFalse => json!({"enum": [false, null]}),
+            HarmlessValues::NullOrEmptyArray => json!({"type": ["null", "array"], "maxItems": 0}),
+            HarmlessValues::LegacyPermission { value, .. } => json!({"enum": [value(), null]}),
+            HarmlessValues::DefaultCollaborationMode => json!({
+                "type": ["null", "object"], "required": ["mode", "settings"],
+                "properties": {
+                    "mode": {"const": types::ModeKind::Default},
+                    "settings": {"type": "object", "properties": {
+                        "model": {"type": ["string","null"]},
+                        "reasoning_effort": object["properties"]["effort"].clone()
+                    }}
+                }
+            }),
+        };
+        object["properties"][field.name] = harmless;
     }
     if matches!(name, "TurnStartParams" | "TurnSteerParams" | "ThreadQueueAddParams"
         | "ThreadQueueUpdateParams" | "ThreadQueueReplaceParams")
@@ -51,9 +44,7 @@ pub(super) fn constrain_submission(name: &str, object: &mut Map<String, Value>) 
             "maxProperties": 64, "propertyNames": {"maxLength": 256}
         }));
     }
-    if matches!(name, "TurnStartParams" | "TurnSteerParams") {
-        object["properties"]["toolOutput"] = json!({"type": "null"});
-    }
+
     match name {
         "TurnSteerParams" => {
             // Null and omission both select direct steering. A queued transfer needs both guards.
@@ -66,9 +57,7 @@ pub(super) fn constrain_submission(name: &str, object: &mut Map<String, Value>) 
             ]));
         }
         "ThreadRollbackParams" => wrap_property(object, "expectedTurnId", json!({"minLength": 1})),
-        "ThreadStartParams" | "ThreadForkParams" => {
-            object["properties"]["ephemeral"] = json!({"enum": [false, null]});
-        }
+
         "ThreadResumeParams" => wrap_property(object, "history", json!({
             "items": {"not": {"properties": {"type": {"const": "other"}}}}
         })),
