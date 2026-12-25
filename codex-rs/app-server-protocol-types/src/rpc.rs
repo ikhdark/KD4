@@ -84,9 +84,10 @@ pub struct RpcErrorShape {
     pub extensions: std::collections::HashMap<String, serde_json::Value>,
 }
 
-/// The same reserved-field rule is used by the union and standalone exports.
-pub fn rpc_envelope_exclusion(name: &str) -> Option<serde_json::Value> {
-    let forbidden: &[&str] = match name {
+/// The reserved top-level fields that an envelope must not carry. The JSON
+/// exports and the typed TypeScript unions both follow this list.
+pub fn rpc_envelope_forbidden_fields(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
         "JSONRPCRequest" | "ClientRequest" | "ServerRequest" => &["result", "error"],
         "JSONRPCNotification" | "ClientNotification" | "ServerNotification" => {
             &["id", "result", "error"]
@@ -94,8 +95,12 @@ pub fn rpc_envelope_exclusion(name: &str) -> Option<serde_json::Value> {
         "JSONRPCResponse" => &["method", "error"],
         "JSONRPCError" => &["method", "result"],
         _ => return None,
-    };
-    let conflicting_fields = forbidden
+    })
+}
+
+/// The same reserved-field rule is used by the union and standalone exports.
+pub fn rpc_envelope_exclusion(name: &str) -> Option<serde_json::Value> {
+    let conflicting_fields = rpc_envelope_forbidden_fields(name)?
         .iter()
         .map(|field| serde_json::json!({"required": [field]}))
         .collect::<Vec<_>>();

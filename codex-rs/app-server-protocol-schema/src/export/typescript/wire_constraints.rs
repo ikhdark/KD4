@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::Context;
 use anyhow::Result;
 use codex_app_server_protocol_types as types;
+use types::schema_support::rpc_envelope_forbidden_fields;
 use serde_json::json;
 
 use super::declaration_scanner::split_type_alias;
@@ -19,12 +20,15 @@ pub(in crate::export) fn apply_wire_constraints(v2: &Path, experimental_api: boo
         let content = fs::read_to_string(&path)?;
         let (prefix, body, suffix) = split_type_alias(&content)
             .with_context(|| format!("Expected a generated type alias for {name}"))?;
-        let fields = if name.ends_with("Request") {
-            r#"trace?: import("./W3cTraceContext").W3cTraceContext | null"#
-        } else {
-            "id?: never"
-        };
-        fs::write(path, format!("{prefix}({body}) & {{ {fields}, result?: never, error?: never }}{suffix}"))?;
+        let trace = name.ends_with("Request")
+            .then(|| r#"trace?: import("./W3cTraceContext").W3cTraceContext | null"#.to_string());
+        let forbidden = rpc_envelope_forbidden_fields(name)
+            .with_context(|| format!("Expected an RPC envelope for {name}"))?;
+        let fields = trace.into_iter()
+            .chain(forbidden.iter().map(|field| format!("{field}?: never")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        fs::write(path, format!("{prefix}({body}) & {{ {fields} }}{suffix}"))?;
     }
     let stdin = "({ deltaBase64: string } | { closeStdin: true })";
     let marketplace = "({ marketplacePath: string, remoteMarketplaceName?: null } | { marketplacePath?: null, remoteMarketplaceName: string })";

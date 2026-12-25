@@ -17,6 +17,7 @@ pub use crate::protocol::common::export_server_response_schemas;
 pub use crate::protocol::common::export_selected_client_param_schemas;
 pub use crate::protocol::common::export_selected_client_response_schemas;
 pub use crate::rpc::rpc_envelope_exclusion;
+pub use crate::rpc::rpc_envelope_forbidden_fields;
 
 pub struct RawSchemaEntry {
     pub name: &'static str,
