@@ -420,7 +420,6 @@ pub(crate) fn run_turn<'a>(
                 &mut state,
                 prebuilt_step_context,
                 &recorded_input,
-                &turn_execution,
                 &request_baselines,
                 authored_receipt_sealed,
             );

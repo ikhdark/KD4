@@ -8,6 +8,7 @@ use crate::session::turn_execution::SamplingRequestSettledState;
 use crate::session::turn_execution::SamplingRequestSignalCollector;
 use crate::session::turn_execution::SamplingToolOutcome;
 use crate::session::turn_execution::StructuredActionClass;
+use crate::turn_timing::ContinuationCause;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ContinuationDisposition {
@@ -25,7 +26,40 @@ pub(crate) struct GenerationRequestDisposition {
     pub(crate) terminal_completion_only: bool,
 }
 
+/// What a request is for when no settled outcome chose it.
+fn purpose_of_cause(cause: Option<ContinuationCause>) -> TurnTimingGenerationPurpose {
+    match cause {
+        Some(ContinuationCause::Compaction) => TurnTimingGenerationPurpose::CompactionRecovery,
+        Some(ContinuationCause::StopHook) => TurnTimingGenerationPurpose::Repair,
+        Some(ContinuationCause::PendingInput) => TurnTimingGenerationPurpose::InitialReasoning,
+        Some(ContinuationCause::ToolResult) => TurnTimingGenerationPurpose::ArtifactContinuation,
+        Some(ContinuationCause::ServerEndTurnFalse) | None => {
+            TurnTimingGenerationPurpose::TerminalCompletionReasoning
+        }
+    }
+}
+
 impl GenerationRequestDisposition {
+    pub(in crate::session) fn initial(baselines: &SamplingRequestBaselines) -> Self {
+        Self::unsettled(TurnTimingGenerationPurpose::InitialReasoning, baselines)
+    }
+
+    pub(in crate::session) fn from_cause(
+        cause: Option<ContinuationCause>,
+        baselines: &SamplingRequestBaselines,
+    ) -> Self {
+        Self::unsettled(purpose_of_cause(cause), baselines)
+    }
+
+    fn unsettled(purpose: TurnTimingGenerationPurpose, baselines: &SamplingRequestBaselines) -> Self {
+        Self {
+            purpose: Some(purpose),
+            relevant_state_fingerprint: baselines.relevant_state_fingerprint(),
+            failure_fingerprint: None,
+            terminal_completion_only: false,
+        }
+    }
+
     pub(in crate::session) fn repair(
         execution: &TurnExecutionControl,
         mutation_revision: u64,
@@ -47,6 +81,24 @@ impl GenerationRequestDisposition {
         self
     }
 
+    /// New input or effects turn a delivery-only repair into an ordinary one.
+    pub(in crate::session) fn reopen_repair(&mut self) {
+        self.terminal_completion_only = false;
+        self.purpose = Some(TurnTimingGenerationPurpose::Repair);
+    }
+
+    pub(in crate::session) fn rebase_after_compaction(
+        mut self,
+        relevant_state_fingerprint: String,
+    ) -> Self {
+        self.purpose = Some(if self.terminal_completion_only {
+            TurnTimingGenerationPurpose::TerminalCompletionReasoning
+        } else {
+            TurnTimingGenerationPurpose::CompactionRecovery
+        });
+        self.relevant_state_fingerprint = relevant_state_fingerprint;
+        self
+    }
 }
 
 impl SamplingRequestSignalCollector {

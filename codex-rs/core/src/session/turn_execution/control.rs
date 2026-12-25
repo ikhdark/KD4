@@ -11,7 +11,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use codex_protocol::protocol::TurnTimingGenerationPurpose;
 use codex_tools::ToolName;
 use codex_tools::ToolPayload;
 use sha2::Digest;
@@ -137,19 +136,6 @@ impl TurnExecutionControl {
             request_ordinal: self.next_validation_request.fetch_add(1, Ordering::Relaxed),
         }
     }
-
-    pub(crate) fn initial_generation_request(
-        &self,
-        baselines: &SamplingRequestBaselines,
-    ) -> GenerationRequestDisposition {
-        GenerationRequestDisposition {
-            purpose: Some(TurnTimingGenerationPurpose::InitialReasoning),
-            relevant_state_fingerprint: baselines.relevant_state_fingerprint(),
-            failure_fingerprint: None,
-            terminal_completion_only: false,
-        }
-    }
-
 
     pub(crate) fn continuation_generation_request_with_analysis(
         &self,

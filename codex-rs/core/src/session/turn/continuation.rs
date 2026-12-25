@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use codex_protocol::protocol::SurfacedToolResult;
-use codex_protocol::protocol::TurnTimingGenerationPurpose;
 use codex_protocol::protocol::TurnTimingProgressKind;
 
 use crate::session::session::Session;
@@ -41,19 +40,6 @@ pub(super) fn ordinary_continuation_cause(
     } else {
         None
     }
-}
-
-fn rebase_generation_request_after_compaction(
-    mut request: GenerationRequestDisposition,
-    relevant_state_fingerprint: String,
-) -> GenerationRequestDisposition {
-    request.purpose = Some(if request.terminal_completion_only {
-        TurnTimingGenerationPurpose::TerminalCompletionReasoning
-    } else {
-        TurnTimingGenerationPurpose::CompactionRecovery
-    });
-    request.relevant_state_fingerprint = relevant_state_fingerprint;
-    request
 }
 
 fn generation_needs_follow_up(
@@ -256,36 +242,14 @@ pub(super) fn choose_generation_request(
     state: &mut TurnLoopState,
     prebuilt_step_context: bool,
     recorded_input: &RecordedInputOutcome,
-    turn_execution: &TurnExecutionControl,
     request_baselines: &SamplingRequestBaselines,
     authored_receipt_sealed: impl Fn() -> bool,
 ) -> (GenerationRequestDisposition, Option<String>) {
     let mut generation_request = state.pending_generation_request.take().unwrap_or_else(|| {
         if prebuilt_step_context || recorded_input.instructions_changed {
-            turn_execution.initial_generation_request(request_baselines)
+            GenerationRequestDisposition::initial(request_baselines)
         } else {
-            GenerationRequestDisposition {
-                purpose: match state.pending_continuation_cause {
-                    Some(ContinuationCause::Compaction) => {
-                        Some(TurnTimingGenerationPurpose::CompactionRecovery)
-                    }
-                    Some(ContinuationCause::StopHook) => {
-                        Some(TurnTimingGenerationPurpose::Repair)
-                    }
-                    Some(ContinuationCause::PendingInput) => {
-                        Some(TurnTimingGenerationPurpose::InitialReasoning)
-                    }
-                    Some(ContinuationCause::ToolResult) => {
-                        Some(TurnTimingGenerationPurpose::ArtifactContinuation)
-                    }
-                    Some(ContinuationCause::ServerEndTurnFalse) | None => {
-                        Some(TurnTimingGenerationPurpose::TerminalCompletionReasoning)
-                    }
-                },
-                relevant_state_fingerprint: request_baselines.relevant_state_fingerprint(),
-                failure_fingerprint: None,
-                terminal_completion_only: false,
-            }
+            GenerationRequestDisposition::from_cause(state.pending_continuation_cause, request_baselines)
         }
     });
     let repair_revision = state.missing_answer_terminal_repair_revision.take();
@@ -294,17 +258,14 @@ pub(super) fn choose_generation_request(
     {
         // New input/effects reopen ordinary work, rather than carrying a
         // delivery-only fence into a different task state.
-        generation_request.terminal_completion_only = false;
-        generation_request.purpose = Some(TurnTimingGenerationPurpose::Repair);
+        generation_request.reopen_repair();
     }
     if matches!(
         state.pending_continuation_cause,
         Some(ContinuationCause::Compaction)
     ) {
-        generation_request = rebase_generation_request_after_compaction(
-            generation_request,
-            request_baselines.relevant_state_fingerprint(),
-        );
+        generation_request = generation_request
+            .rebase_after_compaction(request_baselines.relevant_state_fingerprint());
     }
     // Sealing a typed receipt revokes tool authority. Use the remaining
     // generation to hand off the result, not to advertise another tool call.
