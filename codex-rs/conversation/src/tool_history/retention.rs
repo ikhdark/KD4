@@ -193,43 +193,61 @@ impl ToolHistoryState {
                 .map(|(_, result)| result.output.as_str());
             self.internal_artifact_references(nested_outputs)
         };
-        self.internal_artifact_origins
+        // No `..`: a new ledger field must say here how long it lives.
+        let Self {
+            operation_attempts: _, // An attempt outlives the history of its call.
+            candidates,
+            observation_order,
+            untracked_consumption,
+            consumption_turns,
+            exposed_representations,
+            retired_failure_pins,
+            recovered_call_ids,
+            recovered_ranges,
+            recovered_artifacts: _, // Pruned below.
+            workspace_evidence,
+            code_mode_nested_evidence,
+            internal_artifact_origins,
+            artifact_directory_members,
+            interrupted_steer_artifacts: _, // Roots outside the history.
+            artifact_call_ids: _, // Rebuilt below.
+        } = self;
+        internal_artifact_origins
             .retain(|id, ArtifactOrigin(call_id, _, _, _)| {
                 artifacts.contains(id)
                     || nested_references.contains(id)
                     || (!call_id.starts_with("context:") && live.contains(call_id))
             });
-        self.artifact_directory_members
-            .retain(|id, _| self.internal_artifact_origins.contains_key(id));
-        self.candidates.retain(|call_id, _| live.contains(call_id));
-        self.retired_failure_pins.retain(|call_id, _| self.candidates.contains_key(call_id));
-        self.observation_order
+        artifact_directory_members
+            .retain(|id, _| internal_artifact_origins.contains_key(id));
+        candidates.retain(|call_id, _| live.contains(call_id));
+        retired_failure_pins.retain(|call_id, _| candidates.contains_key(call_id));
+        observation_order
             .retain(|call_id| live.contains(call_id));
-        self.untracked_consumption
+        untracked_consumption
             .retain(|call_id, _| live.contains(call_id));
-        let live_turns = self
-            .candidates
+        let live_turns = candidates
             .values()
             .filter_map(|candidate| candidate.consumed_by_generation.as_ref())
-            .chain(self.untracked_consumption.values())
+            .chain(untracked_consumption.values())
             .map(|generation| generation.turn_id.as_str())
             .collect::<BTreeSet<_>>();
-        self.consumption_turns
+        consumption_turns
             .retain(|turn_id| live_turns.contains(turn_id.as_str()));
-        self.exposed_representations
+        exposed_representations
             .retain(|call_id, _| live.contains(call_id));
-        self.recovered_call_ids
+        recovered_call_ids
             .retain(|call_id| live.contains(call_id));
-        self.recovered_ranges
+        recovered_ranges
             .retain(|call_id, _| live.contains(call_id));
-        self.workspace_evidence
+        workspace_evidence
             .retain(|call_id, _| live.contains(call_id));
-        self.code_mode_nested_evidence.retain(|parent, results| {
+        code_mode_nested_evidence.retain(|parent, results| {
             if !live.contains(parent) {
                 let count = results.len();
                 results.retain(|call, _| live.contains(call));
                 if results.len() != count
-                    && let Some(candidate) = self.candidates.get_mut(parent)
+                    && let Some(candidate) = candidates.get_mut(parent)
                 {
                     candidate.derived.checkpoint_pin.take();
                 }

@@ -342,17 +342,36 @@ impl ToolHistoryState {
     }
 
     fn is_persisted_empty(&self) -> bool {
-        self.operation_attempts.is_empty()
-            && self.candidates.is_empty()
-            && self.untracked_consumption.is_empty()
-            && self.internal_artifact_origins.is_empty()
-            && self.workspace_evidence.is_empty()
-            && self.code_mode_nested_evidence.is_empty()
-            && self.exposed_representations.is_empty()
-            && self.retired_failure_pins.is_empty()
-            && self.recovered_call_ids.is_empty()
-            && self.recovered_ranges.is_empty()
-            && self.recovered_artifacts.is_empty()
+        // No `..`: a new ledger field must say here whether it alone is worth a file.
+        let Self {
+            operation_attempts,
+            candidates,
+            observation_order: _,
+            untracked_consumption,
+            consumption_turns: _,
+            exposed_representations,
+            retired_failure_pins,
+            recovered_call_ids,
+            recovered_ranges,
+            recovered_artifacts,
+            workspace_evidence,
+            code_mode_nested_evidence,
+            internal_artifact_origins,
+            artifact_directory_members: _,
+            interrupted_steer_artifacts: _,
+            artifact_call_ids: _,
+        } = self;
+        operation_attempts.is_empty()
+            && candidates.is_empty()
+            && untracked_consumption.is_empty()
+            && internal_artifact_origins.is_empty()
+            && workspace_evidence.is_empty()
+            && code_mode_nested_evidence.is_empty()
+            && exposed_representations.is_empty()
+            && retired_failure_pins.is_empty()
+            && recovered_call_ids.is_empty()
+            && recovered_ranges.is_empty()
+            && recovered_artifacts.is_empty()
     }
 
     pub fn register(&mut self, candidate: ToolHistoryCandidate) {
