@@ -13,6 +13,7 @@ use super::{MAX_REASONS, Operations, Span, length, merged, ratio, reasons, span,
 use super::MetricStatus;
 use codex_protocol::timing::ModelAttemptOutcome;
 use crate::turn_timing::ToolDispatchOutcome;
+use crate::turn_timing::clock::evidence_nanos;
 
 const MAX_PATH_ROWS: usize = 8;
 
@@ -282,8 +283,7 @@ pub(super) fn regression_components(timing: &TurnTiming, path: &Result<PathAnaly
 }
 
 pub(super) fn recovery_amplification(ops: &Operations<'_>, timing: &TurnTiming, path: &Result<PathAnalysis<'_>, Value>, duration: u64) -> Value {
-    let seconds = |value: &Value| value.as_f64().filter(|value| value.is_finite() && *value >= 0.0)
-        .map(|value| (value * 1e9).round() as u64);
+    let seconds = |value: &Value| value.as_f64().and_then(evidence_nanos);
     let mut gaps = ops.gaps.clone();
     let mut failures = Vec::new();
     let mut recovery = Vec::new();

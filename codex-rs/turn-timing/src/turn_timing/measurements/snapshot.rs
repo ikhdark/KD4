@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{Capture, text};
 use super::{ModelAttemptOutcome, RecoveryOutcome};
+use crate::turn_timing::clock::evidence_seconds;
 use crate::turn_timing::labels::RetryPhase;
 
 fn digest(value: &impl serde::Serialize) -> Option<String> {
@@ -133,7 +134,7 @@ impl Capture {
         // truncate the enclosing scope before projecting their exact offsets.
         let mut recovery = json!({
             "schema_version":1, "scope_id":scope, "clock_id":clock,
-            "start_time":0, "end_time":duration_ns as f64 / 1e9,
+            "start_time":0, "end_time":evidence_seconds(duration_ns),
             "scope_complete":self.dropped_attempts == 0,
             "actual_request_count":self.actual_attempts,
             "counter_basis":"independent_physical_attempt_counter",

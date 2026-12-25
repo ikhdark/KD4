@@ -7,6 +7,7 @@ use serde_json::json;
 use super::Capture;
 use super::LIMIT;
 use super::super::*;
+use super::super::clock::evidence_seconds;
 use super::super::labels::AttemptRetention;
 
 impl Capture {
@@ -27,7 +28,7 @@ impl Capture {
         }
         self.attempts.insert(attempt.to_owned(), json!({
             "request_id":request, "attempt_id":attempt, "parent_request_id":null,
-            "start_time":elapsed_ns as f64 / 1e9, "first_token_time":null,
+            "start_time":evidence_seconds(elapsed_ns), "first_token_time":null,
             "end_time":null, "outcome":null, "retention_status":AttemptRetention::Incomplete.as_str(),
             "recovery_reason":if retry { Some("native_model_retry") } else { None },
             "recovery_induced":retry,
@@ -47,7 +48,7 @@ impl Capture {
         if let Some(row) = self.attempts.get_mut(attempt)
             && row["outcome"].is_null()
         {
-            row["end_time"] = json!(elapsed_ns as f64 / 1e9);
+            row["end_time"] = json!(evidence_seconds(elapsed_ns));
             row["outcome"] = json!(outcome.as_str());
             row["native_actionable_output_observed"] = json!(progress);
             row["retention_status"] = json!(AttemptRetention::Complete.as_str());
@@ -86,7 +87,7 @@ impl Capture {
         if let Some(row) = self.attempts.get_mut(attempt)
             && row["request_id"].as_str() == Some(request)
         {
-            let seconds = elapsed_ns as f64 / 1e9;
+            let seconds = evidence_seconds(elapsed_ns);
             if row["no_output"] != true
                 && row["start_time"].as_f64().is_some_and(|start| start <= seconds)
                 && row["first_token_time"].as_f64().is_none_or(|first| seconds < first)

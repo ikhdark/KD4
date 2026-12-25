@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::{NS_PER_MS, Span, ns};
 use crate::turn_timing::{NestedParentGap, ToolDispatchOutcome, labels::AttemptRetention};
+use crate::turn_timing::clock::evidence_nanos;
 use codex_protocol::timing::ModelAttemptOutcome;
 
 type Unique<'a, K, V> = HashMap<K, Option<&'a V>>;
@@ -297,15 +298,11 @@ impl<'a> Inputs<'a> {
 }
 
 fn attempt_endpoint(value: &Value) -> Option<u64> {
-    // MeasurementCapture serializes integer nanoseconds as seconds. Recover
-    // that precision before truncating, as public_ms does for the same clock
-    // sample. Rounding to milliseconds can put an attempt past its owner.
-    let seconds = value.as_f64().filter(|seconds| *seconds >= 0.0)?;
-    let nanos = (seconds * 1e9).round();
-    if nanos >= u64::MAX as f64 {
-        return None;
-    }
-    Some(nanos as u64 / NS_PER_MS * NS_PER_MS)
+    // Recover nanosecond precision before truncating, as public_ms does for
+    // the same clock sample. Rounding to milliseconds can put an attempt past
+    // its owner. A saturated offset names no instant.
+    let nanos = evidence_nanos(value.as_f64()?).filter(|nanos| *nanos != u64::MAX)?;
+    Some(nanos / NS_PER_MS * NS_PER_MS)
 }
 
 pub(in crate::turn_timing) struct Attempt<'a> {

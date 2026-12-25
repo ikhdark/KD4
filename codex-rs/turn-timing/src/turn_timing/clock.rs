@@ -45,6 +45,16 @@ pub(super) fn duration_from_nanos(nanos: u128) -> Duration {
     Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
 }
 
+/// Encode a turn-clock offset for measurement evidence.
+pub(super) fn evidence_seconds(nanos: u128) -> f64 {
+    nanos as f64 / 1e9
+}
+
+/// Recover the offset [`evidence_seconds`] encoded, saturating at `u64::MAX`.
+pub(super) fn evidence_nanos(seconds: f64) -> Option<u64> {
+    (seconds.is_finite() && seconds >= 0.0).then(|| (seconds * 1e9).round() as u64)
+}
+
 pub(super) fn u128_to_u64_ms(nanos: u128) -> u64 {
     u64::try_from(nanos / NANOS_PER_MILLISECOND).unwrap_or(u64::MAX)
 }

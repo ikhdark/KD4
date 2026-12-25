@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use codex_protocol::protocol::TurnTimingAttemptKind;
 
+use super::clock::evidence_seconds;
 use super::labels::RetryPhase;
 use super::{TurnTimingState, TurnTimingStateInner};
 
@@ -264,7 +265,7 @@ impl RetryDecisionLedger {
                 let mut row = serde_json::to_value(decision).ok()?;
                 // Startup prewarm can plan a retry before the turn that executes it.
                 // Keep its original bounds; clip only the turn-local projection.
-                let turn_time = |ns: u128| ns.saturating_sub(origin) as f64 / 1e9;
+                let turn_time = |ns: u128| evidence_seconds(ns.saturating_sub(origin));
                 row["starts_before_turn"] = serde_json::json!(decision.started_ns < origin);
                 row["start_time"] = serde_json::json!(turn_time(decision.started_ns));
                 row["end_time"] = serde_json::json!(decision.ended_ns.map(turn_time));
