@@ -204,7 +204,7 @@ pub(super) async fn select(
         results[i]["selector_index"] = json!(i);
     }
     if reader.cancellation_token.is_cancelled() {
-        return Err("read_file cancelled".into());
+        return Err(super::READ_FILE_CANCELLED.into());
     }
     let update_status = |output: &mut Value| {
         let rows = output["results"].as_array().map(Vec::as_slice).unwrap_or_default();

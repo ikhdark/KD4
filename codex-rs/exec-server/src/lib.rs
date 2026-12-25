@@ -41,6 +41,7 @@ pub use executable_lookup::MAX_LOOKUP_NAMES;
 pub use executable_lookup::MAX_LOOKUP_PROBES;
 pub use executable_lookup::executable_lookup_name_error;
 pub use executable_lookup::is_ambiguous_executable_path;
+pub use local_file_system::FILE_CHANGED_DURING_RANGE_READ;
 pub use local_file_system::LOCAL_FS;
 pub use local_file_system::LocalFileSystem;
 pub use codex_file_system::is_guarded_path_mismatch;

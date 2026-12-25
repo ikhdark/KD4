@@ -9,6 +9,8 @@ use crate::FILE_READ_CHUNK_SIZE;
 use crate::regular_file;
 
 const REVISION_CHANGED_BETWEEN_PAGES: &str = "file revision changed between byte-range pages; discard the old continuation and start a new read";
+/// Waiting tools match this text to tell a busy file from a failed read.
+pub const FILE_CHANGED_DURING_RANGE_READ: &str = "file changed during byte-range acquisition";
 
 /// No persistent handles or retained file bytes: each page reopens under its
 /// caller's policy, compares the revision, and reads only the bounded range.
@@ -47,9 +49,7 @@ pub(super) fn read_file_range_sync(
         read == read_len && read_full_at(&file, start, &mut check)? == read_len && bytes == check;
     check_file_system_cancelled(cancel)?;
     if !agreed || revision != file_range_revision(&file, &file.metadata()?)? {
-        return Err(io::Error::other(
-            "file changed during byte-range acquisition",
-        ));
+        return Err(io::Error::other(FILE_CHANGED_DURING_RANGE_READ));
     }
     Ok(codex_file_system::FileRangeRead {
         bytes,

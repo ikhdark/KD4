@@ -30,7 +30,7 @@ impl Reader<'_> {
     pub async fn read(&mut self, start: u64, len: usize) -> Result<Vec<u8>, String> {
         let read = tokio::select! {
             biased;
-            _ = self.cancellation_token.cancelled() => return Err("read_file cancelled".into()),
+            _ = self.cancellation_token.cancelled() => return Err(super::READ_FILE_CANCELLED.into()),
             read = self.fs.read_file_range(self.path, start, len, self.revision.as_deref()) =>
                 read.map_err(|err| format!("unable to read byte range: {err}"))?,
         };

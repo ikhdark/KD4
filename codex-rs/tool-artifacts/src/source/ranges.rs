@@ -18,6 +18,8 @@ mod coverage;
 mod live;
 mod scan;
 
+pub const READ_FILE_CANCELLED: &str = "read_file cancelled";
+
 pub fn supports_live_text(selector: &FileSelector) -> bool {
     matches!(selector, FileSelector::Exact(
         ToolOutputSelector::Lines { .. } | ToolOutputSelector::Tail { .. }
@@ -132,7 +134,7 @@ pub async fn read_ranges(
             codex_protocol::tool_failure::ToolFailureCode::Failed, message,
         ).with_completed_execution(),
     );
-    let cancelled = || error("read_file cancelled".into());
+    let cancelled = || error(READ_FILE_CANCELLED.into());
     let missing_size = || error("missing byte-range file size".into());
     let missing_rows = || error("missing byte-range rows".into());
     let selectors = args.selectors.filter(|selectors| !selectors.is_empty())

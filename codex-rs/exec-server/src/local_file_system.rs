@@ -8,6 +8,8 @@ mod patch_parents_lease;
 mod snapshot;
 mod walk;
 
+pub use snapshot::FILE_CHANGED_DURING_RANGE_READ;
+
 use codex_file_system::FileSystemDiscoveryIdentity;
 use codex_file_system::NativeFileIdentity;
 use codex_file_system::native_file_identity;
