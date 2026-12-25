@@ -7,6 +7,7 @@ use super::ReadFileArgs;
 use crate::FunctionCallError;
 use crate::tools::command_output_artifact::ToolOutputSelector;
 use crate::tools::context::ToolInvocation;
+use crate::tools::handlers::wait_for_tool_environment;
 
 pub(super) fn context_snapshot(path: &str, contents: String) -> (String, String, String, String) {
     (contents, path.to_owned(), "host-context".to_owned(), path.to_owned())
@@ -112,4 +113,23 @@ pub(super) async fn read_host_locator(
         return Ok(None);
     };
     Ok(Some(snapshot))
+}
+
+/// The patch history this turn's tools produced in the selected environment.
+pub(super) async fn read_turn_diff(
+    invocation: &ToolInvocation,
+    args: &ReadFileArgs,
+) -> Result<(String, String, String, String), FunctionCallError> {
+    let environment = wait_for_tool_environment(
+        &invocation.step_context.environments,
+        &invocation.cancellation_token,
+    ).await?.ok_or_else(|| FunctionCallError::RespondToModel(
+        "Tracked patch history requires a selected environment.".into(),
+    ))?;
+    let contents = {
+        let tracker = invocation.tracker.lock().await;
+        tracker.review_snapshot(&environment.environment_id, MAX_FILE_BYTES)
+            .map_err(FunctionCallError::RespondToModel)?
+    };
+    Ok(context_snapshot(&args.path, contents))
 }

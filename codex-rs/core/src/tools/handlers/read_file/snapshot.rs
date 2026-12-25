@@ -45,3 +45,73 @@ pub(super) fn without_snapshot(result: &mut codex_tool_artifacts::ReadToolOutput
         }
     }
 }
+
+/// The immutable snapshot later selections of one read recover from, if any.
+#[derive(Default)]
+pub(super) struct RetainedSnapshot {
+    pub(super) artifact: Option<CanonicalOutputArtifact>,
+    /// Present only when the complete snapshot is recoverable.
+    pub(super) artifact_id: Option<String>,
+    pub(super) error: Option<String>,
+}
+
+pub(super) async fn retain_snapshot(
+    invocation: &ToolInvocation,
+    canonical: &Arc<codex_tools::CanonicalToolResult>,
+) -> RetainedSnapshot {
+    let mut artifact_created = false;
+    let reused = if let Some(id) = invocation
+        .session
+        .reusable_tool_artifact(
+            &invocation.call_id,
+            canonical.exact_bytes,
+            &canonical.sha256,
+        )
+        .await
+    {
+        let artifact =
+            codex_tool_artifacts::attach_canonical_output_artifact(
+                &invocation.step_context.turn.config.codex_home,
+                &invocation.session.thread_id.to_string(),
+                &id,
+                canonical,
+            )
+            .await;
+        artifact.complete.then_some(artifact)
+    } else {
+        None
+    };
+    let artifact = Some(match reused {
+        Some(artifact) => artifact,
+        None => {
+            artifact_created = true;
+            create_backed_snapshot(invocation, canonical).await
+        }
+    });
+    let mut artifact_id = artifact
+        .as_ref()
+        .filter(|artifact| artifact.complete)
+        .and_then(CanonicalOutputArtifact::artifact_id);
+    let registration_error = if !artifact_created && let Some(id) = &artifact_id {
+        invocation
+            .session
+            .try_register_tool_artifact_origin(
+                id.clone(),
+                invocation.call_id.clone(),
+                canonical.exact_bytes,
+                canonical.sha256.clone(),
+            )
+            .await.err().map(|error| error.to_string())
+    } else {
+        None
+    };
+    if registration_error.is_some() {
+        artifact_id = None;
+    }
+    let error = registration_error.or_else(||
+        artifact
+            .as_ref()
+            .filter(|_| artifact_id.is_none())
+            .map(snapshot_failure));
+    RetainedSnapshot { artifact, artifact_id, error }
+}

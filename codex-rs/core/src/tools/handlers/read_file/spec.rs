@@ -11,7 +11,7 @@ use crate::tools::handlers::read_tool_output_spec::file_selector_schema;
 use crate::tools::handlers::read_tool_output_spec::search_hydration_help;
 use crate::tools::handlers::read_tool_output_spec::selection_batch;
 
-use super::DEFAULT_FILE_READ_TOKEN_CEILING;
+use super::budget::DEFAULT_FILE_READ_TOKEN_CEILING;
 use super::MAX_FILE_MIB;
 
 use super::arguments::ReadIntent;

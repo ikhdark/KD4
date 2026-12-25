@@ -4,10 +4,13 @@ use codex_tool_artifacts::ToolOutputSelectorResult;
 use codex_tool_artifacts::ToolOutputSelectorStatus;
 use serde_json::json;
 
+use crate::tool_history::SourceInspectionOrigin;
 use crate::tools::context::ToolInvocation;
 use crate::tools::handlers::read_file::current_file_fingerprint;
 use crate::tools::handlers::read_file::native_read::canonical_range;
+use crate::tools::handlers::read_file::packet::ReadPacket;
 use crate::tools::handlers::read_file::projection::file_projection_fits;
+use crate::tools::handlers::read_file::selection::SourceRead;
 
 /// Only exact source selections acquire inspection coverage. Search hydration,
 /// parsed JSON, outline listings and failed batches retain their ordinary read
@@ -113,5 +116,38 @@ fn add_file_projection_metadata(
         } else if let Some(fields) = projected.as_object_mut() {
             fields.remove(field);
         }
+    }
+}
+
+/// Binds the retained snapshot to the assignment it was read for and reports
+/// the receipt, or why there is none, in the packet.
+pub(in crate::tools::handlers::read_file) async fn record_source_inspection(
+    packet: &mut ReadPacket,
+    source: &SourceRead,
+    source_inspection: Option<SourceInspectionOrigin>,
+    invocation: &ToolInvocation,
+) {
+    let ReadPacket { output, projected, retained, .. } = packet;
+    let canonical = &source.canonical;
+    if let (Some(origin), Some(id)) = (source_inspection, retained.artifact_id.as_ref())
+        && !invocation.cancellation_token.is_cancelled()
+        && let Some(acquired) = source_inspection_selectors(
+            if source.budget.script_consumer { output } else { projected },
+        )
+    {
+        let proof = async {
+            invocation.session.bind_source_inspection_origin(
+                id.clone(), invocation.call_id.clone(), canonical.exact_bytes,
+                canonical.sha256.clone(), origin,
+            ).await.map_err(|error| error.to_string())?;
+            if acquired.is_empty() {
+                return Ok(None);
+            }
+            invocation.session.record_tool_history_recovery(
+                id.clone(), invocation.call_id.clone(), acquired,
+            ).await;
+            completed_source_inspection_evidence(invocation, id, canonical.exact_bytes, &canonical.sha256).await
+        }.await;
+        attach_source_inspection_evidence(output, projected, proof, invocation);
     }
 }

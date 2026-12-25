@@ -37,7 +37,7 @@ pub(super) async fn read_ranges(
             .clamp(1, 8_192)
     };
 
-    let fits = |value: &serde_json::Value| super::file_projection_fits(value, invocation);
+    let fits = |value: &serde_json::Value| super::projection::file_projection_fits(value, invocation);
     let output = codex_tool_artifacts::source::ranges::read_ranges(
         RangeReadOptions {
             selectors: args.selectors.as_deref(),

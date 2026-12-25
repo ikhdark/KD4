@@ -14,13 +14,24 @@ pub(super) const DEFAULT_FILE_READ_TOKEN_CEILING: usize = 8_000;
 // The former fixed preview: small cell budgets never shrink a script preview.
 pub(super) const MIN_FILE_READ_PREVIEW_TOKENS: usize = 2_000;
 
+/// Who one read is for and how many tokens it may select.
+#[derive(Clone, Copy)]
+pub(super) struct ReadBudget {
+    pub(super) script_consumer: bool,
+    pub(super) explicit_selection: bool,
+    pub(super) token_ceiling: usize,
+    /// A path-only read: a preview, not a request for the whole file.
+    pub(super) default_preview: bool,
+    pub(super) selection_ceiling: usize,
+}
+
 pub(super) async fn choose_budget(
     invocation: &ToolInvocation,
     script_consumer: bool,
     turn: &Arc<crate::TurnContext>,
     environment_id: &str,
     explicit_selection: bool,
-) -> (usize, bool, usize) {
+) -> ReadBudget {
     let output_budget = match &invocation.source {
         ToolCallSource::CodeMode { cell_id, .. } => invocation
             .session
@@ -57,5 +68,5 @@ pub(super) async fn choose_budget(
     } else {
         token_ceiling
     };
-    (token_ceiling, default_preview, selection_ceiling)
+    ReadBudget { script_consumer, explicit_selection, token_ceiling, default_preview, selection_ceiling }
 }

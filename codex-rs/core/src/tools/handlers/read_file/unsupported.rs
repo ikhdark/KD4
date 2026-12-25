@@ -11,10 +11,10 @@ use crate::tools::context::ToolInvocation;
 use codex_tool_artifacts::source::encoding;
 use codex_tool_artifacts::source::structure::FileSelector;
 
-use super::EnvironmentFileRead;
+use super::acquisition::EnvironmentFileRead;
 use super::MAX_FILE_BYTES;
 use super::ReadFileArgs;
-use super::file_projection_fits;
+use super::projection::file_projection_fits;
 use super::ranges;
 
 /// The decoder consumes its input and drops large rejected buffers. Keep a
@@ -186,7 +186,7 @@ pub(super) async fn unsupported_text_output(
         && !invocation.cancellation_token.is_cancelled()
     {
         let canonical = std::sync::Arc::new(codex_tools::CanonicalToolResult::bytes(bytes));
-        let artifact = super::create_backed_snapshot(invocation, &canonical).await;
+        let artifact = super::snapshot::create_backed_snapshot(invocation, &canonical).await;
         if artifact.complete && let Some(id) = artifact.artifact_id() {
             output["artifact_id"] = json!(id);
             output["source_sha256"] = json!(canonical.sha256);
@@ -195,7 +195,7 @@ pub(super) async fn unsupported_text_output(
             output["retained_artifact_complete"] = json!(true);
             output["delivery_note"] = json!("Binary bytes withheld. Use read_tool_output with this artifact_id and a bytes selector to recover the immutable original.");
         } else {
-            output["snapshot_error"] = json!(super::snapshot_failure(&artifact));
+            output["snapshot_error"] = json!(super::snapshot::snapshot_failure(&artifact));
         }
     }
     let model = if output["retained_artifact_complete"] == true {

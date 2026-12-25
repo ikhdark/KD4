@@ -13,7 +13,7 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::handlers::wait_for_tool_environment;
 use codex_tool_artifacts::source::encoding;
 
-use super::EnvironmentFileRead;
+use super::acquisition::EnvironmentFileRead;
 use super::MAX_FILE_BYTES;
 use super::MAX_FILE_MIB;
 use super::ReadFileArgs;
