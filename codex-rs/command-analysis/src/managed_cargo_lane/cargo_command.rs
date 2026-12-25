@@ -1,5 +1,6 @@
 //! Owns the meaning of a Cargo subcommand.
 
+use codex_shell_command::validation::cargo_global_option_takes_value;
 use codex_shell_command::validation::cargo_option;
 use codex_shell_command::validation::cargo_option_args;
 
@@ -85,10 +86,11 @@ pub(super) fn cargo_subcommand(args: &[String]) -> Option<(usize, &str)> {
             return None;
         }
         let (key, inline) = cargo_option(arg);
-        if inline.is_none() && matches!(
-            key,
-            "--config" | "--color" | "-C" | "-Z" | "--manifest-path" | "--target-dir"
-        ) {
+        // Subcommand options may precede an alias's subcommand here: admission
+        // must still find the build that follows them.
+        if inline.is_none() && (cargo_global_option_takes_value(key)
+            || matches!(key, "--manifest-path" | "--target-dir"))
+        {
             index += 2;
         } else if arg.starts_with(['-', '+']) {
             index += 1;

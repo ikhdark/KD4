@@ -51,6 +51,11 @@ pub(in crate::validation) fn cargo_subcommand_index(args: &[String]) -> Result<O
     Ok(subcommand)
 }
 
+/// Cargo's own options that take a value and may stand before the subcommand.
+pub fn cargo_global_option_takes_value(flag: &str) -> bool {
+    matches!(flag, "--color" | "--config" | "-Z" | "-C")
+}
+
 fn cargo_global_arguments(args: &[String]) -> Result<(Option<usize>, bool), ()> {
     let mut index = 0;
     let mut changes_directory = false;
@@ -72,7 +77,7 @@ fn cargo_global_arguments(args: &[String]) -> Result<(Option<usize>, bool), ()> 
         // Global -v/-q can precede an option that consumes the rest of
         // the cluster. Never mistake that option's value for a subcommand.
         let (flag, inline) = cargo_option(argument);
-        if matches!(flag, "--color" | "--config" | "-Z" | "-C") {
+        if cargo_global_option_takes_value(flag) {
             if inline.is_none() && args.get(index + 1).is_none() {
                 return Err(());
             }

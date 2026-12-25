@@ -12,6 +12,7 @@ mod static_checks;
 mod typescript;
 
 use arguments::NodeExecChild;
+pub use arguments::cargo_global_option_takes_value;
 pub use arguments::cargo_option;
 pub use arguments::cargo_option_args;
 use arguments::cargo_subcommand_index;

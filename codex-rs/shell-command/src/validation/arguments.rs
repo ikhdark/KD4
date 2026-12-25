@@ -4,6 +4,7 @@ mod cargo;
 mod node;
 mod python;
 
+pub use cargo::cargo_global_option_takes_value;
 pub use cargo::cargo_option;
 pub use cargo::cargo_option_args;
 pub use python::is_python_launcher;
