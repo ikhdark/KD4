@@ -1,5 +1,4 @@
-//! Bounded synchronous Git subprocesses. Asynchronous metadata probes share the
-//! file-backed output limits and final byte checks, but supervise their own children.
+//! Owns the limits, the deadline and the error texts of bounded synchronous Git commands.
 
 use std::process::Command;
 use std::sync::Arc;
@@ -7,6 +6,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
+
+use codex_utils_pty::captured_command::BlockingRun;
+use codex_utils_pty::captured_command::CaptureFailure;
+use codex_utils_pty::captured_command::CapturePolicy;
+use codex_utils_pty::captured_command::HelperAdmission;
+use codex_utils_pty::captured_command::HelperConsole;
+use codex_utils_pty::captured_command::HelperDescendants;
+use codex_utils_pty::captured_command::run_blocking;
 
 pub(crate) const DEFAULT_GIT_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 const GIT_STDERR_LIMIT: usize = 1024 * 1024;
@@ -37,19 +44,27 @@ impl GitCommandControl {
 
     pub(crate) fn check(&self) -> std::io::Result<()> {
         if self.cancelled.load(Ordering::Acquire) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "Git operation cancelled; working files may be partially changed; inspect before retrying",
-            ));
+            return Err(git_cancelled_error());
         }
         if Instant::now() >= self.deadline {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "Git operation exceeded 30 seconds; working files may be partially changed; inspect before retrying",
-            ));
+            return Err(git_timeout_error());
         }
         Ok(())
     }
+}
+
+fn git_cancelled_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "Git operation cancelled; working files may be partially changed; inspect before retrying",
+    )
+}
+
+fn git_timeout_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "Git operation exceeded 30 seconds; working files may be partially changed; inspect before retrying",
+    )
 }
 
 pub(crate) fn git_output_limit_error() -> std::io::Error {
@@ -95,8 +110,7 @@ pub(crate) fn read_git_output(
     Ok(std::process::Output { status, stdout: stdout_bytes, stderr: stderr_bytes })
 }
 
-/// Use temporary files, not pipe-reader threads which can outlive cancellation.
-/// The existing Windows Job owner contains filters/helpers before they can run.
+/// Run a Git command that reads no input.
 pub(crate) fn run_git_output(
     command: Command,
     stdout_limit: usize,
@@ -105,91 +119,32 @@ pub(crate) fn run_git_output(
     run_git_output_with_input(command, stdout_limit, control, None)
 }
 
-/// File-backed stdin preserves the same bounded process lifetime without a
-/// pipe writer that could block or outlive cancellation.
+/// Filters and helpers that Git starts end with the command.
 pub(crate) fn run_git_output_with_input(
     mut command: Command,
     stdout_limit: usize,
     control: &GitCommandControl,
     input: Option<&[u8]>,
 ) -> std::io::Result<std::process::Output> {
-    control.check()?;
-    let stdin = if let Some(input) = input {
-        use std::io::Seek;
-        use std::io::Write;
-        let mut file = tempfile::tempfile()?;
-        file.write_all(input)?;
-        file.rewind()?;
-        std::process::Stdio::from(file)
-    } else {
-        std::process::Stdio::null()
+    let policy = CapturePolicy {
+        stdout_limit: stdout_limit as u64,
+        stderr_limit: Some(GIT_STDERR_LIMIT as u64),
+        admission: HelperAdmission::Counted,
+        console: HelperConsole::Shared,
+        descendants: HelperDescendants::End,
     };
-    let stdout = tempfile::tempfile()?;
-    let stderr = tempfile::tempfile()?;
-    command
-        .stdin(stdin)
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?);
-    #[cfg(windows)]
-    let managed = {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(codex_utils_pty::WINDOWS_CREATE_SUSPENDED);
-        codex_utils_pty::ManagedRootProcess::reserve()?
+    let run = BlockingRun {
+        input,
+        deadline: Some(control.deadline),
+        timeout: None,
+        cancelled: Some(&control.cancelled),
     };
-    control.check()?;
-    let mut child = SyncGitChild {
-        child: command.spawn()?,
-        #[cfg(windows)]
-        managed,
-    };
-    #[cfg(windows)]
-    {
-        control.check()?;
-        child.managed.attach_and_resume(child.child.id())?;
-    }
-    let status = loop {
-        control.check()?;
-        check_git_output_limits(&stdout, &stderr, stdout_limit)?;
-        if let Some(status) = child.child.try_wait()? {
-            control.check()?;
-            break status;
-        }
-        let remaining = control.deadline.saturating_duration_since(Instant::now());
-        let interval = Duration::from_millis(5).min(remaining);
-        if !interval.is_zero() {
-            #[cfg(windows)]
-            codex_utils_pty::process_group::wait_for_child_exit_timeout(
-                &child.child,
-                interval.as_millis() as u32,
-            )?;
-        }
-    };
-    let output = read_git_output(stdout, stderr, status, stdout_limit)?;
+    let output = run_blocking(&mut command, &policy, run).map_err(|failure| match failure {
+        CaptureFailure::Cancelled => git_cancelled_error(),
+        CaptureFailure::TimedOut { .. } => git_timeout_error(),
+        CaptureFailure::LimitExceeded { .. } => git_output_limit_error(),
+        failure => failure.into(),
+    })?;
     control.check()?;
     Ok(output)
-}
-
-struct SyncGitChild {
-    child: std::process::Child,
-    #[cfg(windows)]
-    managed: codex_utils_pty::ManagedRootProcess,
-}
-
-impl Drop for SyncGitChild {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        let _ = self.managed.terminate();
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            // Bound the cleanup observer too; the Job retains kill-on-close.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline && self.child.try_wait().ok().flatten().is_none() {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                std::thread::sleep(remaining.min(Duration::from_millis(5)));
-            }
-        }
-    }
 }

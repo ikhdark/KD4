@@ -3,6 +3,8 @@
 #[cfg(not(windows))]
 compile_error!("KD4 process execution requires Windows");
 
+#[cfg(windows)]
+pub mod captured_command;
 mod launch;
 mod managed_process;
 pub mod environment_receipt;

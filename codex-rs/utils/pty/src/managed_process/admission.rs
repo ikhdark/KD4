@@ -181,9 +181,15 @@ fn check_reservation_deadline(deadline: Option<Instant>) -> io::Result<()> {
 /// identity on both setup failure and normal/cancelled cleanup.
 pub(super) struct AdmissionReservation {
     id: u64,
+    charged: bool,
 }
 
 impl AdmissionReservation {
+    /// An identity without a charge, for a root outside the process-wide limit.
+    fn uncharged() -> Self {
+        Self { id: NEXT_MANAGED_ROOT_ID.fetch_add(1, Ordering::Relaxed), charged: false }
+    }
+
     fn acquire(reclaim_id: Option<u64>, deadline: Option<Instant>) -> io::Result<Self> {
         // When observing, serialize the count mutation and census bookkeeping
         // together. The unobserved hot path keeps the existing atomic gate.
@@ -240,10 +246,13 @@ impl AdmissionReservation {
                 "managed root process count reached warning threshold ({count}/{MANAGED_ROOT_LIMIT})"
             );
         }
-        Ok(Self { id })
+        Ok(Self { id, charged: true })
     }
 
     pub(super) fn observe(&self, stage: RootCustody) {
+        if !self.charged {
+            return;
+        }
         if let Some(observer) = admission_observer() {
             let mut observer = observer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if observer.roots.insert(self.id, stage) != Some(stage) {
@@ -258,6 +267,9 @@ impl AdmissionReservation {
 
 impl Drop for AdmissionReservation {
     fn drop(&mut self) {
+        if !self.charged {
+            return;
+        }
         let mut observer = admission_observer()
             .map(|observer| observer.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let remaining = MANAGED_ROOT_COUNT.fetch_sub(1, Ordering::AcqRel) - 1;
@@ -373,6 +385,15 @@ impl ManagedRootProcess {
     /// Reserve one of the process-wide managed-root slots before spawning.
     pub fn reserve() -> io::Result<Self> {
         Self::reserve_inner(None, None)
+    }
+
+    /// Contain a short probe that must also run while every slot is taken.
+    #[cfg(windows)]
+    pub(crate) fn contain_uncharged() -> io::Result<Self> {
+        Ok(Self {
+            admission: AdmissionReservation::uncharged(),
+            job: Arc::new(crate::win::JobObject::create_contained()?),
+        })
     }
 
     fn reserve_inner(reclaim_id: Option<u64>, deadline: Option<Instant>) -> io::Result<Self> {

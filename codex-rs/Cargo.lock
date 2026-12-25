@@ -2521,6 +2521,7 @@ dependencies = [
  "portable-pty",
  "serde",
  "sha2",
+ "tempfile",
  "tokio",
  "winapi",
 ]
