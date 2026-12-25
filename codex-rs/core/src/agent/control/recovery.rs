@@ -1,5 +1,10 @@
 use super::*;
 
+/// The parent that both the recorded id and the session source name.
+fn agreed_parent(recorded: Option<ThreadId>, source: &SessionSource) -> Option<ThreadId> {
+    recorded.filter(|parent| source.parent_thread_id() == Some(*parent))
+}
+
 impl AgentControl {
     /// Rebuild the open graph's identities without opening any descendant runtime.
     pub(crate) async fn restore_cold_descendants(
@@ -142,8 +147,7 @@ impl AgentControl {
                     && let Some(path) = registered.and_then(|metadata| metadata.agent_path)
                 {
                     let snapshot = thread.config_snapshot().await;
-                    if snapshot.parent_thread_id != Some(parent)
-                        || snapshot.session_source.parent_thread_id() != Some(parent)
+                    if agreed_parent(snapshot.parent_thread_id, &snapshot.session_source) != Some(parent)
                         || agent_parent(path.as_str()) != Some(parent_path.as_str())
                     {
                         return Err(CodexErr::InvalidRequest(format!(
@@ -229,8 +233,7 @@ impl AgentControl {
                     )?;
                     continue;
                 };
-                if stored.parent_thread_id != Some(parent)
-                    || stored.source.parent_thread_id() != Some(parent)
+                if agreed_parent(stored.parent_thread_id, &stored.source) != Some(parent)
                     || agent_parent(path.as_str()) != Some(parent_path.as_str())
                 {
                     self.keep_foreign_loaded_unavailable(
@@ -406,8 +409,9 @@ impl AgentControl {
             return Ok(());
         }
         if let Some(stored) = validated_stored.as_ref() {
-            let parent = stored.parent_thread_id.ok_or(CodexErr::ThreadNotFound(thread_id))?;
-            if stored.thread_id != thread_id || stored.source.parent_thread_id() != Some(parent) {
+            let parent = agreed_parent(stored.parent_thread_id, &stored.source)
+                .ok_or(CodexErr::ThreadNotFound(thread_id))?;
+            if stored.thread_id != thread_id {
                 return Err(CodexErr::ThreadNotFound(thread_id));
             }
             self.ensure_agent_in_tree(parent).await?;
@@ -448,14 +452,13 @@ impl AgentControl {
                 })
                 .await?,
         };
-        let parent = stored
-            .parent_thread_id
+        let parent = agreed_parent(stored.parent_thread_id, &stored.source)
             .ok_or(CodexErr::ThreadNotFound(thread_id))?;
         let path = stored
             .source
             .get_agent_path()
             .ok_or(CodexErr::ThreadNotFound(thread_id))?;
-        if path.as_str() != binding.agent_path || stored.source.parent_thread_id() != Some(parent) {
+        if path.as_str() != binding.agent_path {
             return Err(CodexErr::ThreadNotFound(thread_id));
         }
         // Like cold-tree restore, binding recovery requires a durable open edge.
