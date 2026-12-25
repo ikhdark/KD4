@@ -6,16 +6,21 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-pub(super) const MISSING_PATH_SUGGESTION_TIMEOUT: Duration = Duration::from_millis(50);
+const MISSING_PATH_SUGGESTION_TIMEOUT: Duration = Duration::from_millis(50);
 
 pub(in crate::tools::handlers) const SUGGESTION_LABEL: &str = "Possible existing paths (not verified replacements):";
 
-/// Existing paths that resemble the missing one, best first.
+/// Existing paths that resemble the missing one, best first, or none when the
+/// search takes longer than a failure should wait for it.
 pub(in crate::tools::handlers) async fn nearest_existing_paths(missing: PathBuf, cwd: PathBuf) -> Vec<PathBuf> {
-    crate::tools::run_blocking_command_analysis(move || {
-        codex_command_analysis::command_search::nearest_existing_paths(&missing, &cwd)
-    })
+    tokio::time::timeout(
+        MISSING_PATH_SUGGESTION_TIMEOUT,
+        crate::tools::run_blocking_command_analysis(move || {
+            codex_command_analysis::command_search::nearest_existing_paths(&missing, &cwd)
+        }),
+    )
     .await
+    .map(Result::unwrap_or_default)
     .unwrap_or_default()
 }
 

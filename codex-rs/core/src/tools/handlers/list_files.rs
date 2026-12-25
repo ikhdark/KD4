@@ -26,7 +26,6 @@ mod response_bound;
 mod spec;
 
 use fixture::FixtureListing;
-use crate::tools::handlers::missing_path::MISSING_PATH_SUGGESTION_TIMEOUT;
 use crate::tools::handlers::missing_path::absence_is_settled;
 use crate::tools::handlers::missing_path::nearest_existing_paths;
 use crate::tools::handlers::missing_path::suggestion_note;
@@ -213,10 +212,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                         let suggestions = tokio::select! {
                             biased;
                             _ = invocation.cancellation_token.cancelled() => Vec::new(),
-                            result = tokio::time::timeout(
-                                MISSING_PATH_SUGGESTION_TIMEOUT,
-                                nearest_existing_paths(missing.into(), cwd.into()),
-                            ) => result.unwrap_or_default(),
+                            suggestions = nearest_existing_paths(missing.into(), cwd.into()) => suggestions,
                         };
                         if let Some(note) = suggestion_note(&suggestions) {
                             message.push_str(&note);
