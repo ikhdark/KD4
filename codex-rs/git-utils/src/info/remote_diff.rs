@@ -24,6 +24,8 @@ use super::get_git_repo_root;
 use super::parse_git_path_record;
 use crate::DISABLED_HOOKS_PATH;
 use crate::GitSha;
+use crate::filter_config::FILTER_KEY_PATTERN;
+use crate::filter_config::disabling_filter_value;
 use crate::git_path::os_string_from_git_bytes;
 
 const UNTRACKED_DIFF_CONCURRENCY: usize = 8;
@@ -227,7 +229,7 @@ async fn remote_diff_filter_config(git: &Path, cwd: &Path) -> Option<Vec<(OsStri
         "--null",
         "--includes",
         "--get-regexp",
-        r"^filter\..*\.(clean|process|required)$",
+        FILTER_KEY_PATTERN,
     ]
     .map(OsString::from);
     // A raw config query can otherwise silently omit a dubious repository's
@@ -256,13 +258,7 @@ async fn remote_diff_filter_config(git: &Path, cwd: &Path) -> Option<Vec<(OsStri
     let mut overrides = BTreeMap::new();
     for entry in config.split(|byte| *byte == 0) {
         let key = entry.split(|byte| *byte == b'\n').next()?;
-        let value = if key.ends_with(b".required") {
-            "false"
-        } else if key.ends_with(b".clean") || key.ends_with(b".process") {
-            ""
-        } else {
-            return None;
-        };
+        let value = disabling_filter_value(key)?;
         overrides.insert(os_string_from_git_bytes(key).ok()?, value);
     }
     Some(overrides.into_iter().collect())

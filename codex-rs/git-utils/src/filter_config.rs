@@ -4,6 +4,20 @@ use crate::operations::GitCommandControl;
 use crate::operations::read::git_diagnostic;
 use crate::operations::read::read_git_command;
 
+/// Selects the keys that can make Git run a clean or process filter.
+pub(crate) const FILTER_KEY_PATTERN: &str = r"^filter\..*\.(clean|process|required)$";
+
+/// The value that disables a key selected by [`FILTER_KEY_PATTERN`].
+pub(crate) fn disabling_filter_value(key: &[u8]) -> Option<&'static str> {
+    if key.ends_with(b".required") {
+        Some("false")
+    } else if key.ends_with(b".clean") || key.ends_with(b".process") {
+        Some("")
+    } else {
+        None
+    }
+}
+
 /// Verbatim config entries that disable every configured clean/process filter
 /// driver without running it, for `read_git_command_with`.
 pub(crate) fn disabled_filter_config(
@@ -12,7 +26,7 @@ pub(crate) fn disabled_filter_config(
 ) -> Result<Vec<(String, &'static str)>, String> {
     let output = read_git_command(
         root,
-        &["config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process|required)$"],
+        &["config", "--null", "--name-only", "--get-regexp", FILTER_KEY_PATTERN],
         1024 * 1024,
         control,
     )?;
@@ -30,13 +44,7 @@ pub(crate) fn disabled_filter_config(
         .split_terminator('\0')
         .filter_map(|key| {
             let lower = key.to_ascii_lowercase();
-            let value = if lower.ends_with(".required") {
-                "false"
-            } else if lower.ends_with(".clean") || lower.ends_with(".process") {
-                ""
-            } else {
-                return None;
-            };
+            let value = disabling_filter_value(lower.as_bytes())?;
             lower.starts_with("filter.").then(|| (key.to_string(), value))
         })
         .collect())
