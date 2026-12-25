@@ -208,7 +208,7 @@ ON CONFLICT(id) DO UPDATE SET
     sandbox_policy = excluded.sandbox_policy,
     approval_mode = excluded.approval_mode,
     tokens_used = excluded.tokens_used,
-    first_user_message = excluded.first_user_message,
+    first_user_message = COALESCE(NULLIF(excluded.first_user_message, ''), threads.first_user_message),
     archived = excluded.archived,
     archived_at = excluded.archived_at,
     git_sha = CASE WHEN (threads.git_explicit_clear_mask & 1) != 0 AND (?34 & 1) = 0 THEN NULL

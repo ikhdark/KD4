@@ -147,9 +147,11 @@ impl StateRuntime {
                 } else {
                     Some(preview.to_owned())
                 };
-                if metadata.first_user_message.as_deref() == Some("") {
-                    metadata.first_user_message = None;
-                }
+                metadata.first_user_message = metadata
+                    .first_user_message
+                    .take()
+                    .filter(|message| !message.is_empty())
+                    .or_else(|| before.first_user_message.clone());
             }
             row_changed = metadata != *before || new_clear_mask != *previous_clear_mask;
         }
