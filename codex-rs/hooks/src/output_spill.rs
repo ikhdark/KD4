@@ -20,6 +20,8 @@ use spool_directory::ensure_spool_directory;
 use spool_directory::prepare_spool;
 use spool_directory::retry_if_missing;
 
+const SPILL_FAILED: &str = "hook spill failed";
+
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
@@ -54,7 +56,7 @@ async fn write_output(
         .map_err(io::Error::other)
         .and_then(|result| result)
         .inspect_err(|error| {
-            warn!(operation = "write", path = %thread_dir.display(), %thread_id, %error, "hook spill failed");
+            warn!(operation = "write", path = %thread_dir.display(), %thread_id, %error, "{SPILL_FAILED}");
         })
 }
 

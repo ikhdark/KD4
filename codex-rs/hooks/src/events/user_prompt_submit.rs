@@ -22,6 +22,8 @@ use crate::schema::NullableString;
 use crate::schema::SubagentCommandInputFields;
 use crate::schema::UserPromptSubmitCommandInput;
 
+const OUTPUT_UNUSABLE: &str = "UserPromptSubmit hook blocked the prompt because its output could not be used";
+
 #[derive(Debug, Clone)]
 pub struct UserPromptSubmitRequest {
     pub session_id: ThreadId,
@@ -107,7 +109,7 @@ fn parse_completed(
             status = HookRunStatus::Blocked;
             should_stop = true;
             stop_reason = Some(format!(
-                "UserPromptSubmit hook blocked the prompt because its output could not be used: {message}"
+                "{OUTPUT_UNUSABLE}: {message}"
             ));
             entries.push(entry);
         }
@@ -153,7 +155,7 @@ fn parse_completed(
                 &mut entries,
                 handler.event_name,
                 reason,
-                "a blocking reason",
+                super::run_entries::BLOCKING_REASON,
                 None,
             ));
         }

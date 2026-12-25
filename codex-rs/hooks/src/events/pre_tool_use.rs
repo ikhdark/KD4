@@ -22,6 +22,9 @@ use crate::engine::output_parser::OutputParseError;
 use crate::schema::PreToolUseCommandInput;
 use crate::schema::SubagentCommandInputFields;
 
+const OUTPUT_UNUSABLE: &str = "PreToolUse hook blocked execution because its output could not be used";
+const NO_REASON: &str = "PreToolUse hook blocked execution without providing a reason";
+
 #[derive(Debug, Clone)]
 pub struct PreToolUseRequest {
     pub session_id: ThreadId,
@@ -239,7 +242,7 @@ fn parse_completed(
             status = HookRunStatus::Blocked;
             should_block = true;
             block_reason = Some(format!(
-                "PreToolUse hook blocked execution because its output could not be used: {message}"
+                "{OUTPUT_UNUSABLE}: {message}"
             ));
             entries.push(entry);
         }
@@ -294,8 +297,8 @@ fn parse_completed(
                 &mut entries,
                 handler.event_name,
                 reason,
-                "a blocking reason",
-                Some("PreToolUse hook blocked execution without providing a reason"),
+                super::run_entries::BLOCKING_REASON,
+                Some(NO_REASON),
             ));
         }
     }

@@ -11,6 +11,9 @@ use crate::engine::command_runner::CommandRunResult;
 use crate::engine::output_parser::BlockDecision;
 use crate::engine::output_parser::OutputParseError;
 
+/// What a hook that blocks with exit code 2 must write to stderr.
+pub(in crate::events) const BLOCKING_REASON: &str = "a blocking reason";
+
 pub(crate) fn trimmed_non_empty(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {

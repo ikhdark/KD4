@@ -15,6 +15,8 @@ use crate::engine::HookExecution;
 use crate::engine::command_runner::CommandOutputFailure;
 use crate::engine::command_runner::CommandRunResult;
 
+const TRUST_CHECK_TIMED_OUT: &str = "hook trust verification timed out";
+
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const EXPANDED_JSON_LIMIT_MESSAGE: &str = "MCP hook input exceeds the 1 MiB expanded JSON limit";
 // Bound inspected substitutions, not unrelated event fields. JSON may
@@ -109,9 +111,9 @@ pub(crate) async fn run_mcp_tool(
         if let Some(trust) = &handler.plugin_trust {
             tokio::time::timeout_at(wall_deadline, trust.verify())
                 .await
-                .context("hook trust verification timed out")??;
+                .context(TRUST_CHECK_TIMED_OUT)??;
             if TokioInstant::now() >= wall_deadline {
-                bail!("hook trust verification timed out");
+                bail!(TRUST_CHECK_TIMED_OUT);
             }
         }
         let call = HookMcpCall {
@@ -126,7 +128,7 @@ pub(crate) async fn run_mcp_tool(
             TokioInstant::now() < wall_deadline,
             "MCP hook timed out before dispatch"
         );
-        ensure!(handler.admitted(), "workspace policy disabled this plugin hook");
+        ensure!(handler.admitted(), crate::engine::PLUGIN_HOOK_DISABLED);
         // This shares the existing effects ledger; timing out is not rollback.
         if handler.can_change_workspace() {
             execution.mark_effects_possible();

@@ -40,6 +40,8 @@ use examples::parse_examples;
 use examples::validate_match_examples;
 use examples::validate_not_match_examples;
 
+const EMPTY_PATTERN: &str = "pattern cannot be empty";
+
 pub(crate) const MAX_POLICY_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_POLICY_EVAL_TICKS: u64 = 10_000_000;
 
@@ -255,7 +257,7 @@ fn parse_pattern<'v>(pattern: UnpackList<Value<'v>>) -> Result<Vec<PatternToken>
         .map(parse_pattern_token)
         .collect::<Result<_>>()?;
     if tokens.is_empty() {
-        Err(Error::InvalidPattern("pattern cannot be empty".to_string()))
+        Err(Error::InvalidPattern(EMPTY_PATTERN.to_string()))
     } else {
         tokens[0].validate_program()?;
         Ok(tokens)
@@ -391,7 +393,7 @@ fn policy_builtins(builder: &mut GlobalsBuilder) {
 
         let (first_token, remaining_tokens) = pattern_tokens
             .split_first()
-            .ok_or_else(|| Error::InvalidPattern("pattern cannot be empty".to_string()))?;
+            .ok_or_else(|| Error::InvalidPattern(EMPTY_PATTERN.to_string()))?;
 
         let rest: Arc<[PatternToken]> = remaining_tokens.to_vec().into();
 

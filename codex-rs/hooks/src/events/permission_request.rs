@@ -28,6 +28,9 @@ use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::HookRunSummary;
 use serde_json::Value;
 
+const OUTPUT_UNUSABLE: &str = "PermissionRequest hook denied execution because its output could not be used";
+const NO_REASON: &str = "PermissionRequest hook denied execution without providing a reason";
+
 #[derive(Debug, Clone)]
 pub struct PermissionRequestRequest {
     pub session_id: ThreadId,
@@ -190,7 +193,7 @@ fn parse_completed(
             status = HookRunStatus::Blocked;
             decision = Some(PermissionRequestDecision::Deny {
                 message: format!(
-                    "PermissionRequest hook denied execution because its output could not be used: {message}"
+                    "{OUTPUT_UNUSABLE}: {message}"
                 ),
             });
             entries.push(entry);
@@ -220,7 +223,7 @@ fn parse_completed(
                 handler.event_name,
                 message,
                 "a denial reason",
-                Some("PermissionRequest hook denied execution without providing a reason"),
+                Some(NO_REASON),
             );
             decision = Some(PermissionRequestDecision::Deny { message });
         }

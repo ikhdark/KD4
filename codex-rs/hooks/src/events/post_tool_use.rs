@@ -27,6 +27,8 @@ use crate::engine::output_parser::OutputParseError;
 use crate::schema::PostToolUseCommandInput;
 use crate::schema::SubagentCommandInputFields;
 
+const OUTPUT_UNUSABLE: &str = "PostToolUse hook output could not be used";
+
 #[derive(Debug, Clone)]
 pub struct PostToolUseRequest {
     pub session_id: ThreadId,
@@ -216,7 +218,7 @@ fn parse_completed(
             status = HookRunStatus::Blocked;
             should_block = true;
             feedback_messages_for_model.push(format!(
-                "PostToolUse hook output could not be used: {message}"
+                "{OUTPUT_UNUSABLE}: {message}"
             ));
             entries.push(entry);
         }

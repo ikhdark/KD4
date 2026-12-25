@@ -47,6 +47,9 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
+/// Workspace policy no longer admits the plugin that owns the hook.
+pub(crate) const PLUGIN_HOOK_DISABLED: &str = "workspace policy disabled this plugin hook";
+
 /// The host's shell. A session starts before it has located PowerShell 7, so a
 /// command hook asks for its command line when it runs.
 pub trait HookShell: Send + Sync {

@@ -7,6 +7,8 @@ use crate::decision::Decision;
 use crate::error::Error;
 use crate::error::Result;
 
+const EMPTY_HOST: &str = "network_rule host cannot be empty";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NetworkRuleProtocol {
     Http,
@@ -41,7 +43,7 @@ pub(crate) fn normalize_network_rule_host(raw: &str) -> Result<String> {
     let mut host = raw.trim();
     if host.is_empty() {
         return Err(Error::InvalidRule(
-            "network_rule host cannot be empty".to_string(),
+            EMPTY_HOST.to_string(),
         ));
     }
     if host.contains("://") || host.contains('/') || host.contains('?') || host.contains('#') {
@@ -88,7 +90,7 @@ pub(crate) fn normalize_network_rule_host(raw: &str) -> Result<String> {
     };
     if normalized.is_empty() {
         return Err(Error::InvalidRule(
-            "network_rule host cannot be empty".to_string(),
+            EMPTY_HOST.to_string(),
         ));
     }
     if normalized.contains('*') {

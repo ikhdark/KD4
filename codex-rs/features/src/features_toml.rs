@@ -12,6 +12,8 @@ use super::feature_configs::MultiAgentV2ConfigToml;
 use super::feature_requirement_for_key;
 use super::user_settable_features;
 
+pub(super) const UNKNOWN_FEATURE_KEY: &str = "unknown feature key in config";
+
 /// Configuration key for operational multi-agent settings, not a feature toggle.
 pub const MULTI_AGENT_V2_CONFIG_KEY: &str = "multi_agent_v2";
 
@@ -83,7 +85,7 @@ where
             FeatureEntry::UnknownTable => {
                 // Newer clients can send structured settings for features this
                 // runtime does not implement. Ignore them like unknown toggles.
-                tracing::warn!(target: super::LOG_TARGET, "unknown feature key in config: {key}");
+                tracing::warn!(target: super::LOG_TARGET, "{UNKNOWN_FEATURE_KEY}: {key}");
             }
             FeatureEntry::InvalidRemovedNetworkProxy => {
                 return Err(serde::de::Error::custom(REMOVED_NETWORK_PROXY_MESSAGE));

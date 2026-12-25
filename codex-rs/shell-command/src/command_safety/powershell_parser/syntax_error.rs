@@ -21,6 +21,8 @@ pub fn powershell_command_syntax_error(command: &[String]) -> Option<String> {
     }
 }
 
+const BRACE_EXPANSION_HINT: &str = "Hint: PowerShell does not expand Bash-style braces such as `a/{b,c}`; pass each path separately, for example `a/b a/c`.";
+
 /// PowerShell has no brace expansion: an unquoted `a/{b,c}` word is not a path
 /// list. When the first parser error falls inside such a word, name that cause;
 /// every other diagnostic is returned unchanged.
@@ -32,9 +34,7 @@ fn with_brace_expansion_hint(script: &str, diagnostic: String) -> String {
             !matches!(chars[start], '\'' | '"') && contains_brace_list(&chars[start..end])
         });
     if in_brace_list {
-        format!(
-            "{diagnostic}\nHint: PowerShell does not expand Bash-style braces such as `a/{{b,c}}`; pass each path separately, for example `a/b a/c`."
-        )
+        format!("{diagnostic}\n{BRACE_EXPANSION_HINT}")
     } else {
         diagnostic
     }

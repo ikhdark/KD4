@@ -17,7 +17,7 @@ pub(super) async fn prepare_spool(thread_id: ThreadId) -> io::Result<(PathBuf, P
         .map_err(io::Error::other)
         .and_then(|result| result)
         .inspect_err(|error| {
-            warn!(target: super::LOG_TARGET, operation = "prepare", %thread_id, %error, "hook spill failed");
+            warn!(target: super::LOG_TARGET, operation = "prepare", %thread_id, %error, "{}", super::SPILL_FAILED);
         })
 }
 

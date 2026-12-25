@@ -69,16 +69,16 @@ pub(crate) enum CommandOutputFailure {
     UnavailableBlockingInstruction,
 }
 
+const OUTPUT_LIMIT_EXCEEDED: &str = "hook output exceeded the 1 MiB per-stream limit; its decision is unavailable";
+const BLOCKING_INSTRUCTION_UNUSABLE: &str = "hook exited with a blocking status, but its stderr instruction was incomplete or not valid UTF-8; do not automatically replay the hook";
+const MUTABLE_INSTALL_PATH: &str = "trusted plugin command refers to its mutable install path; use PLUGIN_ROOT or CLAUDE_PLUGIN_ROOT";
+
 impl CommandOutputFailure {
     pub(crate) fn message(self) -> &'static str {
         match self {
-            Self::OutputLimit => {
-                "hook output exceeded the 1 MiB per-stream limit; its decision is unavailable"
-            }
+            Self::OutputLimit => OUTPUT_LIMIT_EXCEEDED,
             Self::InvalidStdoutUtf8 => "hook stdout is not valid UTF-8",
-            Self::UnavailableBlockingInstruction => {
-                "hook exited with a blocking status, but its stderr instruction was incomplete or not valid UTF-8; do not automatically replay the hook"
-            }
+            Self::UnavailableBlockingInstruction => BLOCKING_INSTRUCTION_UNUSABLE,
         }
     }
 }
@@ -158,7 +158,7 @@ async fn run_owned_command(
         if command.as_std().get_args().any(|arg| normalized(arg).contains(&installed)) {
             return finish_command_error(
                 started_at, started,
-                "trusted plugin command refers to its mutable install path; use PLUGIN_ROOT or CLAUDE_PLUGIN_ROOT".to_string(),
+                MUTABLE_INSTALL_PATH.to_string(),
                 "trust_error",
             );
         }
@@ -256,7 +256,7 @@ async fn run_owned_command(
                 let policy = access.as_ref().map(|access| access.borrow());
                 if policy.as_ref().is_some_and(|state| !state.enabled) {
                     return Err(HookLaunchError::Containment(
-                        io::Error::new(io::ErrorKind::PermissionDenied, "workspace policy disabled this plugin hook"),
+                        io::Error::new(io::ErrorKind::PermissionDenied, super::PLUGIN_HOOK_DISABLED),
                         Box::new(process),
                     ));
                 }

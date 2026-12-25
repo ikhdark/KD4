@@ -71,7 +71,7 @@ impl Features {
                     features.set_enabled(feature, enabled);
                 }
                 None => {
-                    tracing::warn!(target: super::LOG_TARGET, "unknown feature key in config: {key}");
+                    tracing::warn!(target: super::LOG_TARGET, "{}: {key}", super::features_toml::UNKNOWN_FEATURE_KEY);
                 }
             }
         }

@@ -21,6 +21,8 @@ use crate::schema::NullableString;
 use crate::schema::StopCommandInput;
 use crate::schema::SubagentStopCommandInput;
 
+const REASON_UNUSABLE: &str = "hook blocked completion, but its reason could not be used";
+
 #[derive(Debug, Clone)]
 pub struct StopRequest {
     pub session_id: ThreadId,
@@ -227,7 +229,7 @@ fn parse_completed(
                 status = HookRunStatus::Blocked;
                 should_block = true;
                 block_reason = Some(format!(
-                    "{hook_event_name:?} hook blocked completion, but its reason could not be used: {message}"
+                    "{hook_event_name:?} {REASON_UNUSABLE}: {message}"
                 ));
             } else {
                 // No decision was read. That is a failed hook, not a block.

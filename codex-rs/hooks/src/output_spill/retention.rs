@@ -19,6 +19,9 @@ use uuid::Uuid;
 use super::spool_directory::is_direct;
 use super::spool_directory::validate_spool_directory;
 
+const MAINTENANCE_FAILED: &str = "hook spool maintenance failed";
+const ENTRY_MAINTENANCE_FAILED: &str = "hook spool maintenance entry failed";
+
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 static LAST_PRUNE: LazyLock<Arc<Mutex<Option<Instant>>>> = LazyLock::new(Arc::default);
@@ -62,11 +65,11 @@ pub(super) fn schedule_prune(root: PathBuf) {
             // longer than the scheduling interval.
             *last_prune = Some(Instant::now());
             if let Err(error) = prune_crash_leftovers(&root) {
-                warn!(target: super::LOG_TARGET, operation = "prune", path = %root.display(), %error, "hook spool maintenance failed");
+                warn!(target: super::LOG_TARGET, operation = "prune", path = %root.display(), %error, "{MAINTENANCE_FAILED}");
             }
         })
     {
-        warn!(target: super::LOG_TARGET, operation = "start prune", %error, "hook spool maintenance failed");
+        warn!(target: super::LOG_TARGET, operation = "start prune", %error, "{MAINTENANCE_FAILED}");
     }
 }
 
@@ -205,7 +208,7 @@ fn reclaim_empty_directory(directory: &Path) {
                 io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
             ) => {}
         Err(error) => {
-            warn!(target: super::LOG_TARGET, operation = "remove directory", path = %directory.display(), %error, "hook spool maintenance entry failed");
+            warn!(target: super::LOG_TARGET, operation = "remove directory", path = %directory.display(), %error, "{ENTRY_MAINTENANCE_FAILED}");
         }
     }
 }
@@ -215,7 +218,7 @@ fn spool_entry<T>(operation: &'static str, path: &Path, result: io::Result<T>) -
         Ok(value) => Some(value),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
-            warn!(target: super::LOG_TARGET, operation = operation, path = %path.display(), %error, "hook spool maintenance entry failed");
+            warn!(target: super::LOG_TARGET, operation = operation, path = %path.display(), %error, "{ENTRY_MAINTENANCE_FAILED}");
             None
         }
     }
