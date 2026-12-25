@@ -70,7 +70,18 @@ impl ProcessStore {
         self.reserved_process_slots.remove(&id);
     }
 
-    pub(super) fn remember_finished(
+    /// Removes a finished process and keeps `response` for later polls. The caller
+    /// decides that it may retire and adds any proof to the response first.
+    pub(super) fn retire(
+        &mut self,
+        id: u32,
+        response: &crate::tools::context::ExecCommandToolOutput,
+    ) {
+        self.remove(id);
+        self.remember_finished(id, response);
+    }
+
+    fn remember_finished(
         &mut self,
         id: u32,
         response: &crate::tools::context::ExecCommandToolOutput,

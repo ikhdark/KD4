@@ -188,12 +188,11 @@ impl UnifiedExecProcessManager {
             && terminal_output.is_some()
             && Self::process_can_retire(process, &buffer)
         {
-            store.remove(id);
             response.process_id = None;
             response.session_capabilities = process.shutdown_status().map(|_| process.session_capabilities(tty));
             response.process_output = terminal_output;
             process.attach_native_validation_proof(response);
-            store.remember_finished(id, response);
+            store.retire(id, response);
         }
     }
 
@@ -269,9 +268,8 @@ impl UnifiedExecProcessManager {
             pending_deferred_completions: Vec::new(),
         };
         buffer.acknowledge_pending_output();
-        store.remove(process_id);
         process.attach_native_validation_proof(&mut response);
-        store.remember_finished(process_id, &response);
+        store.retire(process_id, &response);
         Some(response)
     }
 

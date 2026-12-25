@@ -157,7 +157,7 @@ impl UnifiedExecProcessManager {
         // consumed bytes. Neither the worker nor a timed-out poll acknowledges
         // bytes. No suspension follows a successful commit.
         let commit = async {
-            let (mut buffer, mut store) = loop {
+            let (mut buffer, store) = loop {
                 {
                     let buffer = handles.output_buffer.lock().await;
                     if let Ok(store) = self.process_store.try_lock() {
@@ -183,7 +183,6 @@ impl UnifiedExecProcessManager {
                 && output.process_output.as_ref().is_some_and(|snapshot| snapshot.output_closed)
                 && Self::process_can_retire(process, &buffer)
             {
-                store.remove(process_id);
                 output.process_id = None;
                 return Some(store);
             }
@@ -216,7 +215,7 @@ impl UnifiedExecProcessManager {
         output.raw_output.extend_from_slice(message.as_bytes());
         output.error = Some(message.clone());
         if let Some(mut store) = retired {
-            store.remember_finished(process_id, &output);
+            store.retire(process_id, &output);
         }
         if let Some(error) = terminal_error {
             return UnifiedExecError::ToolHistoryPersistence {
