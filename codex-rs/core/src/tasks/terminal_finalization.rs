@@ -138,15 +138,14 @@ impl Session {
             );
         }
 
-        let (last_agent_message, surfaced_result, required_tool_terminal, defer_pending_input) =
+        let (last_agent_message, surfaced_result, required_tool_terminal) =
             match &finalization.outcome {
                 TurnTerminalOutcome::Completed { result } => (
                     result.last_agent_message.clone(),
                     result.surfaced_result.clone(),
                     result.required_tool_terminal.clone(),
-                    result.defer_pending_input,
                 ),
-                _ => (None, None, None, false),
+                _ => (None, None, None),
             };
         let error = match &finalization.outcome {
             TurnTerminalOutcome::ReturnedError(CodexErr::TurnAborted) => None,
@@ -310,8 +309,7 @@ impl Session {
                 token_usage: turn_token_usage.clone(),
             });
         let restart_for_terminal_outcome = abort_reason == Some(TurnAbortReason::Interrupted)
-            || required_tool_terminal.is_some()
-            || defer_pending_input;
+            || finalization.outcome.left_input_for_next_turn();
         let cleared_active_turn = self
             .publish_terminal_outcome(
                 finalization,
@@ -421,13 +419,9 @@ impl Session {
         self.input_queue
             .clear_pending_for_turn_state(finalization.turn_state.as_ref())
             .await;
-        let restart_for_terminal_outcome = match &finalization.outcome {
-            TurnTerminalOutcome::Aborted(TurnAbortReason::Interrupted) => true,
-            TurnTerminalOutcome::Completed { result } => {
-                result.required_tool_terminal.is_some() || result.defer_pending_input
-            }
-            _ => false,
-        };
+        let restart_for_terminal_outcome =
+            matches!(finalization.outcome, TurnTerminalOutcome::Aborted(TurnAbortReason::Interrupted))
+                || finalization.outcome.left_input_for_next_turn();
         self.publish_terminal_outcome(
             finalization,
             event,

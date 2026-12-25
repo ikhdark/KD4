@@ -46,6 +46,12 @@ impl TurnTerminalOutcome {
         )
     }
 
+    /// Whether the task ended at a boundary that leaves pending input to the next turn.
+    pub(super) fn left_input_for_next_turn(&self) -> bool {
+        matches!(self, Self::Completed { result }
+            if result.required_tool_terminal.is_some() || result.defer_pending_input)
+    }
+
     pub(super) fn abort_reason(&self) -> Option<TurnAbortReason> {
         match self {
             Self::Aborted(reason) => Some(reason.clone()),
