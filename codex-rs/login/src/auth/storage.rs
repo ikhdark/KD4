@@ -19,6 +19,10 @@ pub use credential_record::OAuthContext;
 use credential_record::credential_json_error;
 use credential_record::decode_auth_json;
 
+const TARGET_WITHOUT_NAME: &str = "auth file target has no name";
+const TARGET_WITHOUT_PARENT: &str = "auth file target has no parent";
+const SNAPSHOT_LOCK_POISONED: &str = "auth snapshot lock poisoned";
+
 pub(super) fn get_auth_file(codex_home: &Path) -> PathBuf {
     codex_home.join("auth.json")
 }
@@ -215,10 +219,10 @@ fn resolve_auth_file(local: &Path) -> std::io::Result<PathBuf> {
     loop {
         let name = current
             .file_name()
-            .ok_or_else(|| std::io::Error::other("auth file target has no name"))?;
+            .ok_or_else(|| std::io::Error::other(TARGET_WITHOUT_NAME))?;
         let parent = current
             .parent()
-            .ok_or_else(|| std::io::Error::other("auth file target has no parent"))?;
+            .ok_or_else(|| std::io::Error::other(TARGET_WITHOUT_PARENT))?;
         let parent = canonicalize_with_missing_ancestors(parent)?;
         current = parent.join(name);
         match std::fs::symlink_metadata(&current) {
@@ -241,10 +245,10 @@ fn resolve_auth_file(local: &Path) -> std::io::Result<PathBuf> {
 fn auth_file_lifecycle(target: &Path) -> std::io::Result<PathBuf> {
     let name = target
         .file_name()
-        .ok_or_else(|| std::io::Error::other("auth file target has no name"))?;
+        .ok_or_else(|| std::io::Error::other(TARGET_WITHOUT_NAME))?;
     let parent = target
         .parent()
-        .ok_or_else(|| std::io::Error::other("auth file target has no parent"))?;
+        .ok_or_else(|| std::io::Error::other(TARGET_WITHOUT_PARENT))?;
     if name == "auth.json" || (cfg!(windows) && name.eq_ignore_ascii_case("auth.json")) {
         // A regular CODEX_HOME/auth.json is fenced by the home's own
         // lifecycle even when reached from another home.
@@ -488,7 +492,7 @@ impl AuthStorage {
         *self
             .observed
             .lock()
-            .map_err(|_| std::io::Error::other("auth snapshot lock poisoned"))? =
+            .map_err(|_| std::io::Error::other(SNAPSHOT_LOCK_POISONED))? =
             Some(transaction.observation());
         Ok(())
     }
@@ -497,7 +501,7 @@ impl AuthStorage {
         let observed = self
             .observed
             .lock()
-            .map_err(|_| std::io::Error::other("auth snapshot lock poisoned"))?
+            .map_err(|_| std::io::Error::other(SNAPSHOT_LOCK_POISONED))?
             .clone()
             .ok_or_else(auth_changed)?;
         transaction.require(&observed)

@@ -131,7 +131,7 @@ impl AuthManager {
         // The explicit transition already replaced or retired the store's old
         // identity. Fence reloads that read that predecessor before this point.
         let mut cached = self.state.inner.write()
-            .map_err(|_| std::io::Error::other("auth lock is poisoned"))?;
+            .map_err(|_| super::auth_lock_poisoned())?;
         Self::advance_load_retirement(&mut cached);
         cached.load_error = Some(AuthLoadFailure {
             attempted_at: Instant::now(),
@@ -158,7 +158,7 @@ impl AuthManager {
         started: u64,
     ) -> std::io::Result<(bool, bool)> {
         let mut cached = self.state.inner.write()
-            .map_err(|_| std::io::Error::other("auth lock is poisoned"))?;
+            .map_err(|_| super::auth_lock_poisoned())?;
         Self::check_load_publication(&cached, started)?;
         if cached.load_publications != started {
             return Err(std::io::Error::new(

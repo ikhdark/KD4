@@ -23,6 +23,8 @@ pub use path_normalization::normalize_windows_device_path;
 pub use path_normalization::ordinary_windows_component_is_safe;
 pub use path_normalization::paths_match_after_normalization;
 
+const BASE_NOT_ABSOLUTE: &str = "path base must be absolute";
+
 /// A path that is guaranteed to be absolute and normalized (though it is not
 /// guaranteed to be canonicalized or exist on the filesystem).
 ///
@@ -68,7 +70,7 @@ impl AbsolutePathBuf {
         let expanded = normalize_path_for_platform(&expanded);
         let base_path = normalize_path_for_platform(base_path.as_ref());
         let resolved = absolutize::absolutize_from(expanded.as_ref(), base_path.as_ref());
-        assert!(resolved.is_absolute(), "path base must be absolute");
+        assert!(resolved.is_absolute(), "{BASE_NOT_ABSOLUTE}");
         Self(resolved)
     }
 
@@ -108,7 +110,7 @@ impl AbsolutePathBuf {
         let path = normalize_path_for_platform(path.as_ref());
         let base_path = normalize_path_for_platform(base_path.as_ref());
         let resolved = absolutize::absolutize_from(path.as_ref(), base_path.as_ref());
-        assert!(resolved.is_absolute(), "path base must be absolute");
+        assert!(resolved.is_absolute(), "{BASE_NOT_ABSOLUTE}");
         Self(resolved)
     }
 

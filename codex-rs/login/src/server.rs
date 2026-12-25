@@ -81,7 +81,7 @@ impl LoginServer {
         // App-server callers keep the commit-only callback-metadata API below.
         (&mut self._server_handle)
             .await
-            .map_err(|err| io::Error::other(format!("login server thread panicked: {err:?}")))?
+            .map_err(server_thread_panicked)?
             .map(|_| ())
     }
 
@@ -89,7 +89,7 @@ impl LoginServer {
     pub async fn block_until_done_with_callback_result(mut self) -> io::Result<LoginCallbackResult> {
         (&mut self.completion)
             .await
-            .map_err(|err| io::Error::other(format!("login server thread panicked: {err:?}")))?
+            .map_err(server_thread_panicked)?
     }
 
     /// Requests shutdown of the callback server.
@@ -479,4 +479,8 @@ fn bind_server(port: u16) -> io::Result<TcpListener> {
         thread::sleep(RETRY_DELAY);
     }
     unreachable!("bind loop returns on its final attempt")
+}
+
+fn server_thread_panicked(err: impl std::fmt::Debug) -> io::Error {
+    io::Error::other(format!("login server thread panicked: {err:?}"))
 }

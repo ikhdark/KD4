@@ -152,7 +152,7 @@ impl UnifiedExecProcess {
         if !process_handle.termination_is_confirmed() {
             self.finish_termination();
             return Err(UnifiedExecError::process_failed(
-                "shutdown uncertain: native cancellation did not confirm tree shutdown".to_string(),
+                codex_utils_pty::TREE_SHUTDOWN_UNCONFIRMED.to_string(),
             ));
         }
         let native_exit_code = process_handle.exit_code();

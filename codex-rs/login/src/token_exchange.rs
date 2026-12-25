@@ -127,7 +127,7 @@ async fn exchange_code_for_tokens_unbounded(
         let mut truncated = false;
         while let Some(chunk) = resp.chunk().await.map_err(|err| {
             let err = redact_sensitive_error_url(err);
-            io::Error::other(format!("token endpoint returned status {status}: {err}"))
+            token_endpoint_refused(status, err)
         })? {
             let remaining = OAUTH_ERROR_BODY_LIMIT - body.len();
             body.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
@@ -147,9 +147,7 @@ async fn exchange_code_for_tokens_unbounded(
             truncated,
             "oauth token exchange returned non-success status"
         );
-        return Err(io::Error::other(format!(
-            "token endpoint returned status {status}: {detail}"
-        )));
+        return Err(token_endpoint_refused(status, detail));
     }
 
     let resp = bounded_auth_response(resp, "OAuth token exchange", OAUTH_TOKEN_BODY_LIMIT)
@@ -159,4 +157,8 @@ async fn exchange_code_for_tokens_unbounded(
     crate::token_data::validate_chatgpt_tokens(&tokens.access_token, &tokens.refresh_token)?;
     info!(target: LOG_TARGET, %status, "oauth token exchange succeeded");
     Ok(tokens)
+}
+
+fn token_endpoint_refused(status: impl std::fmt::Display, detail: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("token endpoint returned status {status}: {detail}"))
 }

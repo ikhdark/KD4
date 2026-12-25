@@ -140,7 +140,7 @@ impl ClientHandler for LoggingClientHandler {
         tokio::select! {
             biased;
             () = ct.cancelled() => {
-                Err(rmcp::ErrorData::internal_error("MCP elicitation was cancelled", None))
+                Err(elicitation_cancelled())
             }
             result = (self.send_elicitation)(id, Elicitation::Mcp(request)) => {
                 result.map(Into::into)
@@ -223,35 +223,27 @@ impl ClientHandler for LoggingClientHandler {
             ..
         } = params;
         let logger = logger.as_deref();
+        let message = format!("MCP server log message (level: {level:?}, logger: {logger:?}, data: {data})");
         match level {
             LoggingLevel::Emergency
             | LoggingLevel::Alert
             | LoggingLevel::Critical
             | LoggingLevel::Error => {
-                error!(
-                    "MCP server log message (level: {:?}, logger: {:?}, data: {})",
-                    level, logger, data
-                );
+                error!("{message}");
             }
             LoggingLevel::Warning => {
-                warn!(
-                    "MCP server log message (level: {:?}, logger: {:?}, data: {})",
-                    level, logger, data
-                );
+                warn!("{message}");
             }
             LoggingLevel::Notice | LoggingLevel::Info => {
-                info!(
-                    "MCP server log message (level: {:?}, logger: {:?}, data: {})",
-                    level, logger, data
-                );
+                info!("{message}");
             }
             LoggingLevel::Debug => {
-                debug!(
-                    "MCP server log message (level: {:?}, logger: {:?}, data: {})",
-                    level, logger, data
-                );
+                debug!("{message}");
             }
         }
     }
 }
 
+pub(crate) fn elicitation_cancelled() -> rmcp::ErrorData {
+    rmcp::ErrorData::internal_error("MCP elicitation was cancelled", None)
+}

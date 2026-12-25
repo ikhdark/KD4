@@ -31,6 +31,8 @@ use crate::auth::storage::same_managed_oauth_predecessor;
 use crate::token_data::TokenData;
 use crate::token_data::validate_chatgpt_tokens;
 
+const CREDENTIALS_CHANGED: &str = "managed credentials changed during refresh";
+
 const CHATGPT_TOKEN_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 const MANAGED_REFRESH_RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -96,7 +98,7 @@ impl ManagedRefreshKey {
         Ok(Self {
             lifecycle: auth.lifecycle_id(),
             tokens: snapshot.tokens.clone()
-                .ok_or_else(|| std::io::Error::other("Token data is not available."))?,
+                .ok_or_else(|| super::credentials::token_data_unavailable())?,
             authority: OAuthRefreshAuthority::from_context(snapshot.oauth_context.as_ref())?,
         })
     }
@@ -421,7 +423,7 @@ impl AuthManager {
             response,
         });
         *self.state.pending_rotation.lock()
-            .map_err(|_| std::io::Error::other("pending rotation lock poisoned"))? = Some(pending);
+            .map_err(|_| pending_rotation_poisoned())? = Some(pending);
         self.commit_pending_rotation(refresh_permit).await?;
         Ok(())
     }
@@ -442,12 +444,12 @@ impl AuthManager {
             return Ok(false);
         }
         let (Some(tokens), Some(predecessor)) = (&current.tokens, &expected.tokens) else {
-            return Err(std::io::Error::other("managed credentials changed during refresh"));
+            return Err(std::io::Error::other(CREDENTIALS_CHANGED));
         };
         if current.oauth_context != expected.oauth_context
             || tokens.account_id != predecessor.account_id
         {
-            return Err(std::io::Error::other("managed credentials changed during refresh"));
+            return Err(std::io::Error::other(CREDENTIALS_CHANGED));
         }
         validate_chatgpt_tokens(&tokens.access_token, &tokens.refresh_token)?;
         let replaced_access = tokens.access_token != predecessor.access_token
@@ -461,7 +463,7 @@ impl AuthManager {
             std::io::ErrorKind::PermissionDenied, AuthPolicyDenied(message),
         ))?;
         let mut cached = self.state.inner.write()
-            .map_err(|_| std::io::Error::other("auth lock is poisoned"))?;
+            .map_err(|_| super::auth_lock_poisoned())?;
         Self::check_load_publication(&cached, started)?;
         let predecessor_is_current = cached.auth.as_ref().is_some_and(|cached| {
             cached.storage.lifecycle_id() == auth.storage.lifecycle_id()
@@ -491,7 +493,7 @@ impl AuthManager {
         let pending = self.state
             .pending_rotation
             .lock()
-            .map_err(|_| std::io::Error::other("pending rotation lock poisoned"))?
+            .map_err(|_| pending_rotation_poisoned())?
             .as_ref()
             .map(Arc::clone);
         let Some(pending) = pending else {
@@ -524,7 +526,7 @@ impl AuthManager {
                     .state
                     .pending_rotation
                     .lock()
-                    .map_err(|_| std::io::Error::other("pending rotation lock poisoned"))?
+                    .map_err(|_| pending_rotation_poisoned())?
                     .take();
                 drop(completed);
             }
@@ -560,4 +562,8 @@ impl AuthManager {
         .await
         .map_err(std::io::Error::other)?
     }
+}
+
+fn pending_rotation_poisoned() -> std::io::Error {
+    std::io::Error::other("pending rotation lock poisoned")
 }

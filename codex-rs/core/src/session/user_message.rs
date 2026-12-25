@@ -52,7 +52,7 @@ impl Session {
                             .ok_or_else(|| {
                                 std::io::Error::new(
                                     std::io::ErrorKind::InvalidData,
-                                    "image source changed or exceeded its size limit",
+                                    codex_utils_image::IMAGE_SOURCE_CHANGED,
                                 )
                             })?;
                         Ok((bytes, charge))

@@ -6,19 +6,19 @@ use std::time::Duration;
 use super::InitializeTimeoutError;
 use crate::stdio_process_error::StdioProcessError;
 
+const EXECUTION_UNKNOWN: &str = "; execution may have completed; check its state before retrying";
+
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ClientOperationError {
     #[error(transparent)]
     Service(#[from] rmcp::service::ServiceError),
-    #[error(
-        "MCP tools/call response unavailable; completion unknown; execution may have completed; check its state before retrying: {source}"
-    )]
+    #[error("MCP tools/call response unavailable; completion unknown{}: {source}", EXECUTION_UNKNOWN)]
     CompletionUnknown {
         #[source]
         source: anyhow::Error,
     },
     #[error("timed out awaiting {label} after {duration:.0?}{}", if *completion_unknown {
-        "; execution may have completed; check its state before retrying"
+        EXECUTION_UNKNOWN
     } else {
         ""
     })]

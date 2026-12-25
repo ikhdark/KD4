@@ -121,12 +121,7 @@ pub fn validate_tracestate_entries(
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str())),
     )
-    .map_err(|err| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid configured tracestate: {err}"),
-        )
-    })?;
+    .map_err(tracestate_refused)?;
     Ok(())
 }
 
@@ -136,12 +131,7 @@ pub fn validate_tracestate_member(
     fields: &BTreeMap<String, String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (key, value) = encode_tracestate_member_fields(member_key, fields)?;
-    TraceState::from_key_value([(key.as_str(), value.as_str())]).map_err(|err| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid configured tracestate: {err}"),
-        )
-    })?;
+    TraceState::from_key_value([(key.as_str(), value.as_str())]).map_err(tracestate_refused)?;
     Ok(())
 }
 
@@ -269,4 +259,11 @@ fn merge_tracestate_member_fields(
         fields[last_safe..].rotate_left(1);
     }
     fields.join(";")
+}
+
+fn tracestate_refused(err: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("invalid configured tracestate: {err}"),
+    )
 }

@@ -31,10 +31,13 @@ use std::fs;
 use std::future::Future;
 use std::io;
 use std::io::ErrorKind;
+use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 pub(crate) use grpc_channel::build_grpc_channel;
+
+const INCOMPLETE_CLIENT_IDENTITY: &str = "client_certificate and client_private_key must both be provided for mTLS";
 
 pub(crate) fn build_header_map(
     headers: &std::collections::HashMap<String, String>,
@@ -96,12 +99,7 @@ fn build_http_client_inner(
     } = load_http_tls_material(tls)?;
 
     if let Some(PemMaterial { bytes, location }) = ca_certificate {
-        builder = builder.tls_certs_only_pem(&bytes).map_err(|error| {
-            config_error(format!(
-                "failed to parse certificate {}: {error}",
-                location.display()
-            ))
-        })?;
+        builder = builder.tls_certs_only_pem(&bytes).map_err(|error| certificate_invalid(&location, error))?;
     }
     if let Some(ClientIdentityPem {
         bytes,
@@ -109,13 +107,7 @@ fn build_http_client_inner(
         key_location,
     }) = client_identity
     {
-        builder = builder.identity_pem(&bytes).map_err(|error| {
-            config_error(format!(
-                "failed to parse client identity using {} and {}: {error}",
-                certificate_location.display(),
-                key_location.display()
-            ))
-        })?;
+        builder = builder.identity_pem(&bytes).map_err(|error| client_identity_invalid(&certificate_location, &key_location, error))?;
         builder = builder.https_only(true);
     }
 
@@ -137,12 +129,7 @@ pub(crate) fn build_async_http_client(
             client_identity,
         } = load_http_tls_material(tls)?;
         if let Some(PemMaterial { bytes, location }) = ca_certificate {
-            builder = builder.tls_certs_only_pem(&bytes).map_err(|error| {
-                config_error(format!(
-                    "failed to parse certificate {}: {error}",
-                    location.display()
-                ))
-            })?;
+            builder = builder.tls_certs_only_pem(&bytes).map_err(|error| certificate_invalid(&location, error))?;
         }
         if let Some(ClientIdentityPem {
             bytes,
@@ -150,13 +137,7 @@ pub(crate) fn build_async_http_client(
             key_location,
         }) = client_identity
         {
-            builder = builder.identity_pem(&bytes).map_err(|error| {
-                config_error(format!(
-                    "failed to parse client identity using {} and {}: {error}",
-                    certificate_location.display(),
-                    key_location.display()
-                ))
-            })?;
+            builder = builder.identity_pem(&bytes).map_err(|error| client_identity_invalid(&certificate_location, &key_location, error))?;
             builder = builder.https_only(true);
         }
     }
@@ -363,7 +344,7 @@ fn load_http_tls_material(tls: &OtelTlsConfig) -> Result<HttpTlsMaterial, Box<dy
         }
         (Some(_), None) | (None, Some(_)) => {
             return Err(config_error(
-                "client_certificate and client_private_key must both be provided for mTLS",
+                INCOMPLETE_CLIENT_IDENTITY,
             ));
         }
         (None, None) => None,
@@ -406,4 +387,16 @@ fn read_bytes(path: &AbsolutePathBuf) -> Result<(Vec<u8>, PathBuf), Box<dyn Erro
 
 fn config_error(message: impl Into<String>) -> Box<dyn Error> {
     Box::new(io::Error::new(ErrorKind::InvalidData, message.into()))
+}
+
+fn certificate_invalid(location: &Path, error: impl std::fmt::Display) -> Box<dyn Error> {
+    config_error(format!("failed to parse certificate {}: {error}", location.display()))
+}
+
+fn client_identity_invalid(certificate: &Path, key: &Path, error: impl std::fmt::Display) -> Box<dyn Error> {
+    config_error(format!(
+        "failed to parse client identity using {} and {}: {error}",
+        certificate.display(),
+        key.display()
+    ))
 }

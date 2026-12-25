@@ -45,6 +45,9 @@ pub use operation_error::is_transport_failure;
 use operation_error::ClientOperationError;
 use operation_error::operation_service_error;
 
+const CLIENT_SHUT_DOWN: &str = "MCP client is shut down";
+const SERVER_INFO_MISSING: &str = "handshake succeeded but server info was missing";
+
 enum ClientState {
     Connecting { transport: Box<StdioProcessTransport> },
     Initializing(Arc<AtomicBool>),
@@ -198,7 +201,7 @@ impl RmcpClient {
                     ));
                 }
                 ClientState::Ready { .. } => return Err(anyhow!("client already initialized")),
-                ClientState::Closed => return Err(anyhow!("MCP client is shut down")),
+                ClientState::Closed => return Err(anyhow!(CLIENT_SHUT_DOWN)),
             }
             let active = Arc::new(AtomicBool::new(true));
             let ClientState::Connecting { transport } = std::mem::replace(
@@ -215,12 +218,12 @@ impl RmcpClient {
         let peer_info = service
             .peer()
             .peer_info()
-            .ok_or_else(|| anyhow!("handshake succeeded but server info was missing"))?;
+            .ok_or_else(|| anyhow!(SERVER_INFO_MISSING))?;
         // The `initialize` handshake always reports the server implementation.
         let server_info = peer_info
             .server_info
             .clone()
-            .ok_or_else(|| anyhow!("handshake succeeded but server info was missing"))?;
+            .ok_or_else(|| anyhow!(SERVER_INFO_MISSING))?;
         let mut initialize_result = InitializeResult::new(peer_info.capabilities.clone())
             .with_protocol_version(peer_info.protocol_version.clone())
             .with_server_info(server_info);
@@ -230,7 +233,7 @@ impl RmcpClient {
         {
             let mut guard = InitializeBudget::observe(budget, self.state.lock()).await?;
             if matches!(*guard, ClientState::Closed) {
-                return Err(anyhow!("MCP client is shut down"));
+                return Err(anyhow!(CLIENT_SHUT_DOWN));
             }
             *guard = ClientState::Ready { service };
         }
@@ -245,7 +248,7 @@ impl RmcpClient {
             ClientState::Connecting { .. } | ClientState::Initializing(_) => {
                 Err(anyhow!("MCP client not initialized"))
             }
-            ClientState::Closed => Err(anyhow!("MCP client is shut down")),
+            ClientState::Closed => Err(anyhow!(CLIENT_SHUT_DOWN)),
         }
     }
 

@@ -165,8 +165,7 @@ impl StdioServerProcessHandleInner {
                 })?;
             if !self.process.termination_is_confirmed() {
                 return Err(StdioProcessError::internal(
-                    "shutdown uncertain: native cancellation did not confirm tree shutdown"
-                        .to_string(),
+                    codex_utils_pty::TREE_SHUTDOWN_UNCONFIRMED.to_string(),
                 ));
             }
             // Finishing before the exit is published would cut off the last output.

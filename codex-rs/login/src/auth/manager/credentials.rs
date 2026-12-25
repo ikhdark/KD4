@@ -85,7 +85,7 @@ impl CodexAuth {
     /// Returns `Err` if the stored token data is unavailable.
     pub fn get_token_data(&self) -> Result<TokenData, std::io::Error> {
         self.get_current_token_data()
-            .ok_or_else(|| std::io::Error::other("Token data is not available."))
+            .ok_or_else(token_data_unavailable)
     }
 
     /// Returns the token string used for bearer authentication.
@@ -256,4 +256,8 @@ impl AuthManager {
         };
         last_refresh < Utc::now() - chrono::Duration::days(TOKEN_REFRESH_INTERVAL)
     }
+}
+
+pub(super) fn token_data_unavailable() -> std::io::Error {
+    std::io::Error::other("Token data is not available.")
 }

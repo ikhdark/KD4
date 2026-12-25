@@ -238,7 +238,7 @@ impl AuthManager {
         self.state
             .inner
             .read()
-            .map_err(|_| std::io::Error::other("auth lock is poisoned"))
+            .map_err(|_| auth_lock_poisoned())
     }
 
     /// Identity/eligibility generation, independent of same-identity token rotation.
@@ -525,4 +525,8 @@ impl AuthManager {
     pub fn has_auth(&self) -> bool {
         self.auth_cached().is_some()
     }
+}
+
+fn auth_lock_poisoned() -> std::io::Error {
+    std::io::Error::other("auth lock is poisoned")
 }

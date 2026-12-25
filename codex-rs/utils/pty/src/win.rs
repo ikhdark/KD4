@@ -54,6 +54,8 @@ use winapi::um::winnt::PVOID;
 use winapi::um::winnt::TP_WAIT;
 use winapi::um::winnt::TP_WAIT_RESULT;
 
+const PROCESS_HANDLE_POISONED: &str = "process handle lock poisoned";
+
 const WAIT_OBJECT_0_RESULT: DWORD = 0;
 const WAIT_FAILED_RESULT: DWORD = u32::MAX;
 
@@ -121,7 +123,7 @@ impl RegisteredProcessWait {
     fn new(process: Arc<Mutex<OwnedHandle>>) -> IoResult<Self> {
         let handle = process
             .lock()
-            .map_err(|_| IoError::other("process handle lock poisoned"))?
+            .map_err(|_| IoError::other(PROCESS_HANDLE_POISONED))?
             .as_raw_handle();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let context = NonNull::from(Box::leak(Box::new(Some(sender))));
@@ -209,7 +211,7 @@ impl WinChild {
         let proc = self
             .proc
             .lock()
-            .map_err(|_| IoError::other("process handle lock poisoned"))?;
+            .map_err(|_| IoError::other(PROCESS_HANDLE_POISONED))?;
         // A terminating process can publish its exit code before its handle is
         // signaled. Only the native wait proves that the process has exited.
         // SAFETY: the mutex guard keeps the process handle live throughout this zero-duration wait.
@@ -218,9 +220,7 @@ impl WinChild {
             WAIT_FAILED_RESULT => return Err(IoError::last_os_error()),
             WAIT_OBJECT_0_RESULT => {}
             result => {
-                return Err(IoError::other(format!(
-                    "unexpected process wait result: 0x{result:08x}"
-                )));
+                return Err(IoError::other(crate::process_group::unexpected_wait_result(result)));
             }
         }
         // SAFETY: proc owns a live process handle and status is writable DWORD storage for the
@@ -312,7 +312,7 @@ fn terminate_job_or_process(job: &JobObject, process: &Mutex<OwnedHandle>) -> Io
             );
             let fallback = process
                 .lock()
-                .map_err(|_| IoError::other("process handle lock poisoned"))
+                .map_err(|_| IoError::other(PROCESS_HANDLE_POISONED))
                 .and_then(|handle| terminate_process(&*handle));
             Err(root_fallback_error("ConPTY", job_err, fallback))
         }
@@ -331,7 +331,7 @@ impl Child for WinChild {
         let process = self
             .proc
             .lock()
-            .map_err(|_| IoError::other("process handle lock poisoned"))?
+            .map_err(|_| IoError::other(PROCESS_HANDLE_POISONED))?
             .as_raw_handle();
         // SAFETY: self owns the process for this call; other owners can
         // terminate it but cannot replace or close its handle. Do not hold
@@ -341,9 +341,7 @@ impl Child for WinChild {
             return Err(IoError::last_os_error());
         }
         if wait_result != WAIT_OBJECT_0_RESULT {
-            return Err(IoError::other(format!(
-                "unexpected process wait result: 0x{wait_result:08x}"
-            )));
+            return Err(IoError::other(crate::process_group::unexpected_wait_result(wait_result)));
         }
         let mut status: DWORD = 0;
         // SAFETY: self keeps process live, and status is writable DWORD storage.
@@ -399,7 +397,7 @@ impl std::future::Future for WinChild {
                         let result = result?;
                         if result != WAIT_OBJECT_0_RESULT {
                             return Poll::Ready(Err(anyhow::anyhow!(
-                                "unexpected process wait result: 0x{result:08x}"
+                                crate::process_group::unexpected_wait_result(result)
                             )));
                         }
                         Poll::Ready(self.is_complete()?.ok_or_else(|| {

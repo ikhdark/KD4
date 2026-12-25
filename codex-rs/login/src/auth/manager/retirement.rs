@@ -13,6 +13,8 @@ use crate::auth::storage::AuthStorage;
 use crate::auth::storage::create_auth_storage;
 use crate::outbound_proxy::AuthRouteConfig;
 
+const REVOKE_FAILED: &str = "failed to revoke auth tokens during logout";
+
 /// Delete the auth.json file inside `codex_home` if it exists. Returns `Ok(true)`
 /// if a file was removed, `Ok(false)` if no auth file was present.
 pub fn logout(codex_home: &Path) -> std::io::Result<bool> {
@@ -25,7 +27,7 @@ pub async fn logout_with_revoke(
 ) -> std::io::Result<bool> {
     let snapshot = PreparedAuthLogout::capture_async(codex_home).await?;
     if let Err(err) = revoke_auth_tokens(snapshot.auth(), auth_route_config).await {
-        tracing::warn!(target: "codex_login::auth::manager", "failed to revoke auth tokens during logout: {err}");
+        tracing::warn!(target: "codex_login::auth::manager", "{REVOKE_FAILED}: {err}");
     }
     let (removed, changed) = tokio::task::spawn_blocking(move || snapshot.retire())
         .await
@@ -114,7 +116,7 @@ impl AuthManager {
         let snapshot = PreparedAuthLogout::capture_async(&self.state.codex_home).await?;
         let retiring_lifecycle = snapshot.lifecycle();
         if let Err(err) = revoke_auth_tokens(snapshot.auth(), &self.state.auth_route_config).await {
-            tracing::warn!(target: "codex_login::auth::manager", "failed to revoke auth tokens during logout: {err}");
+            tracing::warn!(target: "codex_login::auth::manager", "{REVOKE_FAILED}: {err}");
         }
         let manager = Self { state: Arc::clone(&self.state) };
         // Keep both the storage commit and its cache publication owned if the

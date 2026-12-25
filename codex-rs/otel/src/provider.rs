@@ -54,6 +54,8 @@ use resource_identity::ResourceKind;
 use resource_identity::make_resource;
 use span_attributes::SpanAttributesProcessor;
 
+const STATSIG_UNRESOLVED: &str = "statsig exporter should be resolved";
+
 pub struct OtelProvider {
     pub logger: Option<SdkLoggerProvider>,
     pub tracer_provider: Option<SdkTracerProvider>,
@@ -214,7 +216,7 @@ fn build_logger(
 
     let exporter = match crate::config::resolve_exporter(exporter) {
         OtelExporter::None => return Ok(builder.build()),
-        OtelExporter::Statsig => unreachable!("statsig exporter should be resolved"),
+        OtelExporter::Statsig => unreachable!("{STATSIG_UNRESOLVED}"),
         OtelExporter::OtlpGrpc {
             endpoint,
             headers,
@@ -283,7 +285,7 @@ fn build_tracer_provider(
                 .with_resource(resource.clone())
                 .build());
         }
-        OtelExporter::Statsig => unreachable!("statsig exporter should be resolved"),
+        OtelExporter::Statsig => unreachable!("{STATSIG_UNRESOLVED}"),
         OtelExporter::OtlpGrpc {
             endpoint,
             headers,

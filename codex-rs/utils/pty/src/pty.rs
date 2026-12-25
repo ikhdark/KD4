@@ -62,7 +62,7 @@ impl ChildTerminator for PtyChildTerminator {
     fn tree_is_empty(&self) -> std::io::Result<bool> {
         match &self.job {
             Some(job) => job.active_process_count().map(|count| count == 0),
-            None => Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "tree accounting unavailable")),
+            None => Err(std::io::Error::new(std::io::ErrorKind::Unsupported, crate::process::TREE_ACCOUNTING_UNAVAILABLE)),
         }
     }
 

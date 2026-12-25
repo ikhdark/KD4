@@ -19,6 +19,11 @@ pub fn wait_for_child_exit_timeout(
     match unsafe { WaitForSingleObject(child.as_raw_handle().cast(), timeout_ms) } {
         WAIT_OBJECT_0_RESULT | WAIT_TIMEOUT => Ok(()),
         WAIT_FAILED_RESULT => Err(io::Error::last_os_error()),
-        result => Err(io::Error::other(format!("unexpected process wait result: 0x{result:08x}"))),
+        result => Err(io::Error::other(unexpected_wait_result(result))),
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn unexpected_wait_result(result: u32) -> String {
+    format!("unexpected process wait result: 0x{result:08x}")
 }

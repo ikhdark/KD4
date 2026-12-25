@@ -7,6 +7,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use image::ImageDecoder;
 use image::ImageReader;
 
+pub const IMAGE_SOURCE_CHANGED: &str = "image source changed or exceeded its size limit";
+
 const DATA_URL_PREFIX: &str = "data:";
 pub const PROMPT_IMAGE_PATCH_SIZE: u32 = 32;
 /// Maximum width or height used when resizing images before uploading.
@@ -66,7 +68,7 @@ fn read_opened_image_source(file: &mut std::fs::File) -> std::io::Result<Vec<u8>
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "image source changed or exceeded its size limit",
+            IMAGE_SOURCE_CHANGED,
         ));
     }
     Ok(bytes)

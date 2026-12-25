@@ -147,7 +147,7 @@ fn grpc_tls_config(uri: &Uri, tls: Option<&OtelTlsConfig>) -> Result<ClientTlsCo
         }
         (Some(_), None) | (None, Some(_)) => {
             return Err(config_error(
-                "client_certificate and client_private_key must both be provided for mTLS",
+                super::INCOMPLETE_CLIENT_IDENTITY,
             ));
         }
         (None, None) => {}

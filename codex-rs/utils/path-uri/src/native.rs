@@ -15,6 +15,8 @@ use super::is_windows_separator_byte;
 use super::is_windows_separator_char;
 use super::windows_drive_uri_letter;
 
+const CONVENTION_CHECKED: &str = "host convention was checked";
+
 impl PathUri {
     /// Converts an absolute path on the current host to a `file:` URI.
     ///
@@ -159,7 +161,7 @@ impl PathUri {
                     use std::os::unix::ffi::OsStringExt;
                     PathBuf::from(std::ffi::OsString::from_vec(bytes))
                 }
-                _ => unreachable!("host convention was checked"),
+                _ => unreachable!("{CONVENTION_CHECKED}"),
             };
             #[cfg(windows)]
             let decoded_path = match opaque {
@@ -167,7 +169,7 @@ impl PathUri {
                     use std::os::windows::ffi::OsStringExt;
                     PathBuf::from(std::ffi::OsString::from_wide(&wide))
                 }
-                _ => unreachable!("host convention was checked"),
+                _ => unreachable!("{CONVENTION_CHECKED}"),
             };
             if let Ok(path) = AbsolutePathBuf::from_absolute_path_checked(&decoded_path)
                 && (Self::from_abs_path(&path).eq(self)

@@ -34,6 +34,11 @@ use released_output::drain_released_pty_reader;
 
 pub const TERMINAL_HALF_CLOSE_REFUSED: &str =
     "terminal input cannot be half-closed; pipe EOF is not Ctrl-D";
+/// The native stop returned without proof that every process of the tree ended.
+pub const TREE_SHUTDOWN_UNCONFIRMED: &str = "shutdown uncertain: native cancellation did not confirm tree shutdown";
+const STDIN_CLOSE_UNREPORTED: &str = "stdin writer stopped before reporting ordered input close";
+const TERMINATOR_LOCK_POISONED: &str = "failed to lock process terminator";
+pub(crate) const TREE_ACCOUNTING_UNAVAILABLE: &str = "tree accounting unavailable";
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
@@ -81,7 +86,7 @@ pub(crate) trait ChildTerminator: Send + Sync {
     }
 
     fn tree_is_empty(&self) -> io::Result<bool> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "tree accounting unavailable"))
+        Err(io::Error::new(io::ErrorKind::Unsupported, TREE_ACCOUNTING_UNAVAILABLE))
     }
 
     fn replay_control(&self) -> Option<Box<dyn ChildTerminator>> {
@@ -395,14 +400,14 @@ impl ProcessHandle {
             ));
         };
         let result = receipt.wait_for(Option::is_some).await.map_err(|_| {
-            io::Error::other("stdin writer stopped before reporting ordered input close")
+            io::Error::other(STDIN_CLOSE_UNREPORTED)
         })?;
         match result.as_ref() {
             Some(Ok(())) => Ok(()),
             Some(Err((kind, message))) => Err(io::Error::new(*kind, message.clone())),
             // `wait_for(Option::is_some)` never yields an empty result.
             None => Err(io::Error::other(
-                "stdin writer stopped before reporting ordered input close",
+                STDIN_CLOSE_UNREPORTED,
             )),
         }
     }
@@ -445,7 +450,7 @@ impl ProcessHandle {
         let mut killer_opt = self
             .killer
             .lock()
-            .map_err(|_| io::Error::other("failed to lock process terminator"))?;
+            .map_err(|_| io::Error::other(TERMINATOR_LOCK_POISONED))?;
         self.request_terminate_locked(&mut killer_opt, /*finite*/ false).map(|_| ())
     }
 
@@ -650,7 +655,7 @@ impl ProcessHandle {
                             return Err(io::ErrorKind::WouldBlock.into());
                         }
                         Err(std::sync::TryLockError::Poisoned(_)) => {
-                            return Err(io::Error::other("failed to lock process terminator"));
+                            return Err(io::Error::other(TERMINATOR_LOCK_POISONED));
                         }
                     };
                     session.request_terminate_locked(&mut slot, /*finite*/ true)

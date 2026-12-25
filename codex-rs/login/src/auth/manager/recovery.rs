@@ -9,6 +9,8 @@ use super::REFRESH_TOKEN_ACCOUNT_MISMATCH_MESSAGE;
 use super::RefreshTokenError;
 use super::ReloadOutcome;
 
+const RECOVERY_EXHAUSTED: &str = "No more recovery steps available.";
+
 enum RecoveryAvailability {
     MissingAuth,
     Exhausted,
@@ -127,7 +129,7 @@ impl UnauthorizedRecovery {
         rejected_revision: Option<u64>,
     ) -> Result<UnauthorizedRecoveryStepResult, RefreshTokenError> {
         if !self.has_next() {
-            return Err(RefreshTokenError::permanent("No more recovery steps available."));
+            return Err(RefreshTokenError::permanent(RECOVERY_EXHAUSTED));
         }
         let (revision, _) = self.checked_snapshot()?;
         if rejected_revision != Some(revision) {
@@ -154,7 +156,7 @@ impl UnauthorizedRecovery {
             }
             UnauthorizedRecoveryStep::RefreshToken => self.refresh_rejected(revision).await,
             UnauthorizedRecoveryStep::Done => {
-                Err(RefreshTokenError::permanent("No more recovery steps available."))
+                Err(RefreshTokenError::permanent(RECOVERY_EXHAUSTED))
             }
         }
     }

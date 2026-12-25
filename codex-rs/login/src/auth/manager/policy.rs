@@ -8,6 +8,8 @@ use super::CodexAuth;
 use super::credentials::load_auth;
 use crate::outbound_proxy::AuthRouteConfig;
 
+const CHATGPT_LOGIN_FORBIDDEN: &str = "authentication requirements do not permit ChatGPT login";
+
 /// Configuration view required to construct a shared [`AuthManager`].
 ///
 /// Implementations should return the auth-related config values for the
@@ -77,7 +79,7 @@ impl AuthConfig {
         } else {
             Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "authentication requirements do not permit ChatGPT login",
+                CHATGPT_LOGIN_FORBIDDEN,
             ))
         }
     }
@@ -120,7 +122,7 @@ pub(super) fn validate_auth_restrictions(
     auth: &CodexAuth,
 ) -> Result<(), String> {
     if !allow_chatgpt_login {
-        return Err("authentication requirements do not permit ChatGPT login".to_string());
+        return Err(CHATGPT_LOGIN_FORBIDDEN.to_string());
     }
 
     let Some(expected_workspaces) = expected_workspaces else {
@@ -210,7 +212,7 @@ impl AuthManager {
             return Ok(false);
         }
         let mut cached = self.state.inner.write()
-            .map_err(|_| std::io::Error::other("auth lock is poisoned"))?;
+            .map_err(|_| super::auth_lock_poisoned())?;
         restrictions.workspaces = workspaces;
         restrictions.managed = managed;
         Self::advance_load_retirement(&mut cached);
