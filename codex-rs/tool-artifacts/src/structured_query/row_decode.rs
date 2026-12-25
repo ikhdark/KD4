@@ -1,7 +1,6 @@
 //! Owns decoding one framed record into a row holding only the requested pointers.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 
 use serde_json::Value;
 use serde_json::json;
@@ -10,6 +9,7 @@ use serde_json::value::RawValue;
 use super::Result;
 use super::err;
 use crate::structured::Format;
+use crate::structured::unique_column_names;
 
 // Descend only through requested object keys. Leave unselected string payloads
 // escaped and borrowed; indexes retain ordinary RFC6901 array semantics.
@@ -95,7 +95,7 @@ impl<'q> RowDecoder<'q> {
                     })
                 } else {
                     let h = row?;
-                    if h.iter().collect::<BTreeSet<_>>().len() != h.len() {
+                    if !unique_column_names(&h) {
                         return Err("duplicate CSV headers".into());
                     }
                     self.headers = Some(h);

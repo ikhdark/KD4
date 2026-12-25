@@ -127,6 +127,12 @@ pub(super) fn json_rows<'a, R>(
     Ok(Rows::Document(rows))
 }
 
+/// One unnamed column is usable, for example an exported index.
+pub(crate) fn unique_column_names(headers: &csv::StringRecord) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    headers.iter().all(|header| seen.insert(header))
+}
+
 pub(super) fn delimited_reader<R: Read>(
     input: R,
     format: Format,
@@ -138,13 +144,8 @@ pub(super) fn delimited_reader<R: Read>(
         .headers()
         .map_err(|error| format!("invalid header: {error}"))?
         .clone();
-    let mut seen = std::collections::BTreeSet::new();
-    if headers.is_empty()
-        || headers
-            .iter()
-            .any(|header| header.is_empty() || !seen.insert(header))
-    {
-        return Err("CSV/TSV requires nonempty, unique column names".into());
+    if headers.is_empty() || !unique_column_names(&headers) {
+        return Err("CSV/TSV requires a header row with unique column names".into());
     }
     Ok((csv, headers))
 }

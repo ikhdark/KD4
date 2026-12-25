@@ -33,6 +33,7 @@ use rows::delimited_row;
 use rows::json_rows;
 use rows::rows;
 use rows::skip_jsonl_rows;
+pub(crate) use rows::unique_column_names;
 
 pub(crate) const MAX_ROWS: usize = 1_000;
 const SELECTION_CANCELLED: &str = "structured selection cancelled";
