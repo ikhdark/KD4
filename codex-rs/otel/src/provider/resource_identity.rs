@@ -7,7 +7,7 @@ use opentelemetry_semantic_conventions as semconv;
 
 use crate::config::OtelSettings;
 
-const ENV_ATTRIBUTE: &str = "env";
+pub(crate) const ENV_ATTRIBUTE: &str = "env";
 
 const HOST_NAME_ATTRIBUTE: &str = "host.name";
 

@@ -11,6 +11,7 @@ use crate::metrics::timer::Timer;
 use crate::metrics::validation::validate_metric_name;
 use crate::metrics::validation::validate_tag;
 use crate::metrics::validation::validate_tags;
+use crate::provider::resource_identity::ENV_ATTRIBUTE;
 use opentelemetry::InstrumentationScope;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Counter;
@@ -41,7 +42,6 @@ use histogram_buckets::millisecond_duration_boundaries;
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
-const ENV_ATTRIBUTE: &str = "env";
 const MILLISECOND_DURATION_UNIT: &str = "ms";
 const MILLISECOND_DURATION_DESCRIPTION: &str = "Duration in milliseconds.";
 const SECOND_DURATION_UNIT: &str = "s";

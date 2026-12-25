@@ -2,7 +2,7 @@
 
 mod export_failure;
 mod global_publication;
-mod resource_identity;
+pub(crate) mod resource_identity;
 mod shutdown;
 mod span_attributes;
 
