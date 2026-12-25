@@ -46,45 +46,56 @@ impl PersistedThreadSettings {
     /// Remove reconstructed values for fields supplied explicitly by a caller.
     /// The caller's already-loaded config therefore has final precedence.
     pub fn remove_explicit_overrides(&mut self, mask: &PersistedThreadSettingsOverrideMask) {
-        if mask.model {
-            self.model = None;
+        fn clear<T>(field: &mut Option<T>, overridden: bool) {
+            if overridden {
+                *field = None;
+            }
         }
-        if mask.service_tier {
-            self.service_tier = None;
-        }
-        if mask.developer_instructions {
-            self.developer_instructions = None;
-        }
-        if mask.approval_policy {
-            self.approval_policy = None;
-        }
-        if mask.permission_profile {
-            self.permission_profile = None;
-        }
-        if mask.active_permission_profile {
-            self.active_permission_profile = None;
-        }
-        if mask.cwd {
-            self.cwd = None;
-        }
-        if mask.workspace_roots {
-            self.workspace_roots = None;
-        }
-        if mask.profile_workspace_roots {
-            self.profile_workspace_roots = None;
-        }
-        if mask.windows_sandbox_level {
-            self.windows_sandbox_level = None;
-        }
-        if mask.reasoning_effort {
-            self.reasoning_effort = None;
-        }
-        if mask.reasoning_summary {
-            self.reasoning_summary = None;
-        }
-        if mask.personality {
-            self.personality = None;
-        }
+        // Name every field of both structs, so a new setting without an
+        // override decision does not compile.
+        let Self {
+            model,
+            service_tier,
+            developer_instructions,
+            approval_policy,
+            permission_profile,
+            active_permission_profile,
+            cwd,
+            workspace_roots,
+            profile_workspace_roots,
+            windows_sandbox_level,
+            reasoning_effort,
+            reasoning_summary,
+            personality,
+        } = self;
+        let PersistedThreadSettingsOverrideMask {
+            model: model_overridden,
+            service_tier: service_tier_overridden,
+            developer_instructions: developer_instructions_overridden,
+            approval_policy: approval_policy_overridden,
+            permission_profile: permission_profile_overridden,
+            active_permission_profile: active_permission_profile_overridden,
+            cwd: cwd_overridden,
+            workspace_roots: workspace_roots_overridden,
+            profile_workspace_roots: profile_workspace_roots_overridden,
+            windows_sandbox_level: windows_sandbox_level_overridden,
+            reasoning_effort: reasoning_effort_overridden,
+            reasoning_summary: reasoning_summary_overridden,
+            personality: personality_overridden,
+        } = *mask;
+        clear(model, model_overridden);
+        clear(service_tier, service_tier_overridden);
+        clear(developer_instructions, developer_instructions_overridden);
+        clear(approval_policy, approval_policy_overridden);
+        clear(permission_profile, permission_profile_overridden);
+        clear(active_permission_profile, active_permission_profile_overridden);
+        clear(cwd, cwd_overridden);
+        clear(workspace_roots, workspace_roots_overridden);
+        clear(profile_workspace_roots, profile_workspace_roots_overridden);
+        clear(windows_sandbox_level, windows_sandbox_level_overridden);
+        clear(reasoning_effort, reasoning_effort_overridden);
+        clear(reasoning_summary, reasoning_summary_overridden);
+        clear(personality, personality_overridden);
     }
 }
 
@@ -218,36 +229,54 @@ impl PersistedThreadSettingsReducer {
     }
 
     fn apply_snapshot(&mut self, snapshot: &ThreadSettingsSnapshot) {
-        self.settings.model = Some(snapshot.model.clone());
-        if let Some(service_tier) = snapshot.service_tier.as_ref() {
+        // Name every persisted field, so a new one cannot be dropped on resume unnoticed.
+        let ThreadSettingsSnapshot {
+            model,
+            // Historical attribution, not a resumable setting; see codex-state.
+            model_provider_id: _,
+            service_tier,
+            developer_instructions,
+            approval_policy,
+            permission_profile,
+            active_permission_profile,
+            workspace_roots,
+            profile_workspace_roots,
+            windows_sandbox_level,
+            cwd,
+            reasoning_effort,
+            reasoning_summary,
+            personality,
+        } = snapshot;
+        self.settings.model = Some(model.clone());
+        if let Some(service_tier) = service_tier.as_ref() {
             self.settings.service_tier = Some(service_tier.clone());
         }
-        if let Some(developer_instructions) = snapshot.developer_instructions.as_ref() {
+        if let Some(developer_instructions) = developer_instructions.as_ref() {
             self.settings.developer_instructions = Some(developer_instructions.clone());
         }
-        self.settings.approval_policy = Some(snapshot.approval_policy);
-        self.settings.permission_profile = Some(snapshot.permission_profile.clone());
-        if let Some(active_permission_profile) = snapshot.active_permission_profile.as_ref() {
+        self.settings.approval_policy = Some(*approval_policy);
+        self.settings.permission_profile = Some(permission_profile.clone());
+        if let Some(active_permission_profile) = active_permission_profile.as_ref() {
             self.settings.active_permission_profile = Some(active_permission_profile.clone());
         }
-        self.settings.cwd = Some(snapshot.cwd.clone());
+        self.settings.cwd = Some(cwd.clone());
         self.saw_authoritative_cwd = true;
-        if let Some(workspace_roots) = snapshot.workspace_roots.clone() {
+        if let Some(workspace_roots) = workspace_roots.clone() {
             self.settings.workspace_roots = Some(workspace_roots);
         }
-        if let Some(profile_workspace_roots) = snapshot.profile_workspace_roots.clone() {
+        if let Some(profile_workspace_roots) = profile_workspace_roots.clone() {
             self.settings.profile_workspace_roots = Some(profile_workspace_roots);
         }
-        if let Some(windows_sandbox_level) = snapshot.windows_sandbox_level {
+        if let Some(windows_sandbox_level) = *windows_sandbox_level {
             self.settings.windows_sandbox_level = Some(windows_sandbox_level);
         }
-        if let Some(reasoning_effort) = snapshot.reasoning_effort.as_ref() {
+        if let Some(reasoning_effort) = reasoning_effort.as_ref() {
             self.settings.reasoning_effort = Some(reasoning_effort.clone());
         }
-        if let Some(reasoning_summary) = snapshot.reasoning_summary {
+        if let Some(reasoning_summary) = *reasoning_summary {
             self.settings.reasoning_summary = Some(reasoning_summary);
         }
-        if let Some(personality) = snapshot.personality {
+        if let Some(personality) = *personality {
             self.settings.personality = Some(personality);
         }
     }
