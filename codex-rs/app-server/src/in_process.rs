@@ -67,7 +67,6 @@ use codex_app_server_protocol_types::Result;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
 use codex_app_server_transport::ControlReserveSender;
-use codex_app_server_transport::MAX_CONTROL_REQUEST_BYTES;
 use codex_arg0::Arg0DispatchPaths;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::LoaderOverrides;
@@ -93,9 +92,10 @@ pub const DEFAULT_IN_PROCESS_CHANNEL_CAPACITY: usize = CHANNEL_CAPACITY;
 type PendingClientRequestResponse = std::result::Result<Result, JSONRPCErrorError>;
 
 fn in_process_request_is_control(request: &ClientRequest) -> bool {
-    request.is_control()
-        && codex_app_server_transport::serialized_request_bytes_up_to(request, MAX_CONTROL_REQUEST_BYTES)
-            <= MAX_CONTROL_REQUEST_BYTES
+    codex_app_server_transport::control_request_bytes(request.is_control(), |limit| {
+        codex_app_server_transport::serialized_request_bytes_up_to(request, limit)
+    })
+    .is_some()
 }
 
 /// Input needed to start an in-process app-server runtime.

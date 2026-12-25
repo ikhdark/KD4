@@ -48,29 +48,24 @@ impl ConnectionRequestIngress {
             Err(mpsc::error::TrySendError::Closed(())) =>
                 return Err(mpsc::error::TrySendError::Closed(request)),
         };
-        let control_bytes = codex_app_server_protocol_types::client_request_is_control(&request.method)
-            .then(|| codex_app_server_transport::serialized_request_bytes_up_to(
-                &request, MAX_CONTROL_REQUEST_BYTES,
-            ));
-        let control = control_bytes.is_some_and(|bytes| bytes <= MAX_CONTROL_REQUEST_BYTES);
-        if !control && self.sender.capacity() < CONNECTION_CONTROL_CAPACITY {
-            return Err(mpsc::error::TrySendError::Full(request));
-        }
-        let (bytes, budget) = if control {
-            (control_bytes.unwrap_or(MAX_CONTROL_REQUEST_BYTES), &self.control_bytes)
+        let control_bytes = codex_app_server_transport::control_request_bytes(
+            codex_app_server_protocol_types::client_request_is_control(&request.method),
+            |limit| codex_app_server_transport::serialized_request_bytes_up_to(&request, limit),
+        );
+        let (bytes, budget) = if let Some(bytes) = control_bytes {
+            (bytes, &self.control_bytes)
         } else {
-            (codex_app_server_transport::serialized_request_bytes_up_to(
+            if self.sender.capacity() < CONNECTION_CONTROL_CAPACITY {
+                return Err(mpsc::error::TrySendError::Full(request));
+            }
+            let bytes = codex_app_server_transport::serialized_request_bytes_up_to(
                 &request, CONNECTION_REQUEST_BYTES,
-            ), &self.bytes)
+            );
+            if bytes > CONNECTION_REQUEST_BYTES {
+                return Err(mpsc::error::TrySendError::Full(request));
+            }
+            (bytes, &self.bytes)
         };
-        let limit = if control {
-            MAX_CONTROL_REQUEST_BYTES
-        } else {
-            CONNECTION_REQUEST_BYTES
-        };
-        if bytes > limit {
-            return Err(mpsc::error::TrySendError::Full(request));
-        }
         let Ok(credit) = Arc::clone(budget).try_acquire_many_owned(bytes.max(1) as u32) else {
             return Err(mpsc::error::TrySendError::Full(request));
         };

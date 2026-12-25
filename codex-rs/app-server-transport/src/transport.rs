@@ -60,6 +60,7 @@ pub use control_reserve::ControlReserveSender;
 pub use ingress::CONTROL_INGRESS_RESERVE;
 pub use ingress::INGRESS_CAPACITY;
 pub use ingress::MAX_CONTROL_REQUEST_BYTES;
+pub use ingress::control_request_bytes;
 pub use ingress::serialized_request_bytes_up_to;
 pub use listen_url::AppServerTransport;
 pub use listen_url::AppServerTransportParseError;

@@ -305,6 +305,18 @@ pub fn serialized_request_bytes_up_to<T: serde::Serialize + ?Sized>(request: &T,
         .unwrap_or(usize::MAX)
 }
 
+/// Which requests may use the reserve of a queue: the method must be a control
+/// method and the request must fit `MAX_CONTROL_REQUEST_BYTES`. Returns the size
+/// of a request that may. `size_up_to` receives the limit it may stop counting at.
+pub fn control_request_bytes(
+    method_is_control: bool,
+    size_up_to: impl FnOnce(usize) -> usize,
+) -> Option<usize> {
+    method_is_control
+        .then(|| size_up_to(MAX_CONTROL_REQUEST_BYTES))
+        .filter(|bytes| *bytes <= MAX_CONTROL_REQUEST_BYTES)
+}
+
 pub(super) fn ingress_message_is_control(message: &JSONRPCMessage, bytes: Option<usize>) -> bool {
     match message {
         JSONRPCMessage::Response(_) | JSONRPCMessage::Error(_) => true,
@@ -312,10 +324,11 @@ pub(super) fn ingress_message_is_control(message: &JSONRPCMessage, bytes: Option
         // JSONRPCMessage is untagged: for a request, the admission count is
         // also the serialized size of the inner request envelope.
         JSONRPCMessage::Request(request) => {
-            codex_app_server_protocol_types::client_request_is_control(&request.method)
-                && bytes.unwrap_or_else(|| {
-                    serialized_request_bytes_up_to(request, MAX_CONTROL_REQUEST_BYTES)
-                }) <= MAX_CONTROL_REQUEST_BYTES
+            control_request_bytes(
+                codex_app_server_protocol_types::client_request_is_control(&request.method),
+                |limit| bytes.unwrap_or_else(|| serialized_request_bytes_up_to(request, limit)),
+            )
+            .is_some()
         }
     }
 }

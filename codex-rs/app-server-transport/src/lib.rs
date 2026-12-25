@@ -32,6 +32,7 @@ pub use transport::acquire_app_server_startup_lock;
 pub use transport::app_server_control_socket_path;
 pub use transport::app_server_startup_lock_path;
 pub use transport::auth;
+pub use transport::control_request_bytes;
 pub use transport::note_stdio_output_retirement;
 pub use transport::preview_remote_notification;
 pub use transport::prepare_control_socket_path;
