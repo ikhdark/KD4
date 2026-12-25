@@ -139,7 +139,7 @@ mod startup_history;
 mod startup_warnings;
 mod submission_admission;
 mod terminal_dispatch;
-mod tool_artifacts;
+pub(crate) mod tool_artifacts;
 mod tool_history_evidence;
 mod input_artifacts;
 mod user_input;

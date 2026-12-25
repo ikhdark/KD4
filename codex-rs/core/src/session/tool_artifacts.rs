@@ -2,6 +2,16 @@
 
 use super::*;
 use codex_tool_artifacts::ArtifactAccess;
+use codex_tools::CanonicalToolResult;
+use crate::tools::command_output_artifact::CanonicalOutputArtifact;
+
+/// Why `Session::retain_exact_source` kept nothing. Callers own the error text.
+pub(crate) enum ExactSourceError {
+    /// The bytes are not durable in full.
+    Incomplete(CanonicalOutputArtifact),
+    /// The artifact exists, but its origin could not be recorded.
+    Registration(CodexErr),
+}
 
 /// Missing owners or incomplete log metadata do not establish a conflict.
 /// A match compares the recorded fields only, not historical authenticity.
@@ -214,6 +224,42 @@ impl Session {
 
     pub(crate) async fn source_snapshot_backing(&self, bytes: u64, sha256: &str) -> Option<String> {
         self.state.lock().await.tool_history_state_ref().source_snapshot_backing(bytes, sha256)
+    }
+
+    /// Keep one exact text as a protected artifact of this thread and return its
+    /// ID. An equal text under the same `origin` keeps the artifact it has.
+    pub(crate) async fn retain_exact_source(
+        &self,
+        origin: &str,
+        canonical: &CanonicalToolResult,
+    ) -> Result<String, ExactSourceError> {
+        if let Some(id) = self
+            .reusable_protected_tool_artifact(origin, canonical.exact_bytes, &canonical.sha256)
+            .await
+        {
+            return Ok(id);
+        }
+        let artifact = crate::tools::command_output_artifact::create_canonical_output_artifact(
+            self.codex_home().await.as_path(),
+            &self.thread_id.to_string(),
+            canonical,
+        )
+        .await;
+        let retained_in_full = artifact.complete
+            && artifact.retained_bytes == canonical.exact_bytes
+            && artifact.unavailable_ranges.is_empty();
+        let Some(id) = artifact.artifact_id().filter(|_| retained_in_full) else {
+            return Err(ExactSourceError::Incomplete(artifact));
+        };
+        self.try_register_tool_artifact_origin(
+            id.clone(),
+            origin.to_string(),
+            canonical.exact_bytes,
+            canonical.sha256.clone(),
+        )
+        .await
+        .map_err(ExactSourceError::Registration)?;
+        Ok(id)
     }
 
     /// Reuse only a still-authenticated, protected artifact. A stale ledger

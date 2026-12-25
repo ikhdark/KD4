@@ -1,5 +1,6 @@
 //! Keep submitted document bytes, not a later observation of a mutable path.
 use super::*;
+use crate::session::tool_artifacts::ExactSourceError;
 use codex_protocol::user_input::{MAX_USER_ATTACHMENT_BYTES, MAX_USER_INPUT_TEXT_CHARS};
 
 impl Session {
@@ -62,24 +63,11 @@ impl Session {
         // a path-only omission marker. The original submission was fingerprinted
         // before this projection, so replay is independent of allocated IDs.
         for (index, canonical) in &originals {
-            let source = "context:user_attachment";
-            let id = if let Some(id) = self.reusable_protected_tool_artifact(
-                source, canonical.exact_bytes, &canonical.sha256,
-            ).await {
-                id
-            } else {
-                let artifact = crate::tools::command_output_artifact::create_canonical_output_artifact(
-                    self.codex_home().await.as_path(), &self.thread_id().to_string(), canonical,
-                ).await;
-                let id = artifact.artifact_id().filter(|_| artifact.complete
-                    && artifact.retained_bytes == canonical.exact_bytes
-                    && artifact.unavailable_ranges.is_empty())
-                    .ok_or_else(|| CodexErr::Fatal("Attachment not retained in full; input not admitted".into()))?;
-                self.try_register_tool_artifact_origin(
-                    id.clone(), source.into(), canonical.exact_bytes, canonical.sha256.clone(),
-                ).await?;
-                id
-            };
+            let id = self.retain_exact_source("context:user_attachment", canonical).await
+                .map_err(|error| match error {
+                    ExactSourceError::Incomplete(_) => CodexErr::Fatal("Attachment not retained in full; input not admitted".into()),
+                    ExactSourceError::Registration(error) => error,
+                })?;
             let UserInput::LocalPath { content, .. } = &mut input[*index] else { unreachable!() };
             *content = codex_protocol::models::attachment_locator(&id, canonical.exact_bytes, &canonical.sha256);
         }

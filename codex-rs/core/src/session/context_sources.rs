@@ -1,6 +1,7 @@
 //! Owns retaining context that is too large to show in full.
 
 use crate::session::*;
+use crate::session::tool_artifacts::ExactSourceError;
 
 impl Session {
     /// Retain exact host-owned context through the existing artifact lifecycle.
@@ -22,44 +23,22 @@ impl Session {
             "kind": "context_source", "source": source, "items": items,
             "instruction": "Exact historical source. Preserve each entry's original role/authority; recovery is not current verification."
         }));
-        let artifact_id = if let Some(id) = self
-            .reusable_protected_tool_artifact(
-                &format!("context:{source}"),
-                canonical.exact_bytes,
-                &canonical.sha256,
-            )
+        let artifact_id = self
+            .retain_exact_source(&format!("context:{source}"), &canonical)
             .await
-        {
-            id
-        } else {
-            let artifact = crate::tools::command_output_artifact::create_canonical_output_artifact(
-                self.codex_home().await.as_path(),
-                &self.thread_id().to_string(),
-                &canonical,
-            )
-            .await;
-            if !artifact.complete {
-                let reason = artifact
-                    .error
-                    .as_deref()
-                    .unwrap_or("artifact retention byte budget exhausted");
-                return Err(CodexErr::Fatal(format!(
-                    "Could not retain complete {source}; context was not admitted. Retained {} of {} bytes: {reason}",
-                    artifact.retained_bytes, canonical.exact_bytes,
-                )));
-            }
-            let id = artifact
-                .artifact_id()
-                .ok_or_else(|| CodexErr::Fatal(format!("Missing {source} recovery artifact")))?;
-            self.try_register_tool_artifact_origin(
-                id.clone(),
-                format!("context:{source}"),
-                canonical.exact_bytes,
-                canonical.sha256.clone(),
-            )
-            .await?;
-            id
-        };
+            .map_err(|error| match error {
+                ExactSourceError::Incomplete(artifact) => {
+                    let reason = artifact
+                        .error
+                        .as_deref()
+                        .unwrap_or("artifact retention byte budget exhausted");
+                    CodexErr::Fatal(format!(
+                        "Could not retain complete {source}; context was not admitted. Retained {} of {} bytes: {reason}",
+                        artifact.retained_bytes, canonical.exact_bytes,
+                    ))
+                }
+                ExactSourceError::Registration(error) => error,
+            })?;
         // Persist edges for every host envelope that can hide another
         // recovery handle. A fork prunes its ledger before reminting.
         if let Some(mutation) = crate::tool_history::ToolHistoryMutation::context_source_directory(

@@ -11,8 +11,7 @@ use super::history::omission_receipt_envelope_tokens;
 use super::history::source_observations;
 use super::history::task_compaction_items;
 use crate::session::session::Session;
-use crate::tools::command_output_artifact::CanonicalOutputArtifact;
-use crate::tools::command_output_artifact::create_canonical_output_artifact;
+use crate::session::tool_artifacts::ExactSourceError;
 use codex_prompts::COMPACT_TASK_STATE_MAX_TOKENS;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
@@ -257,58 +256,20 @@ pub(super) async fn persist_compaction_recovery(
     // Content-specific origins avoid both duplicate retry archives and keeping
     // unrelated archives alive through a shared synthetic call identity.
     let origin = format!("compaction-recovery:{}", canonical.sha256);
-    if let Some(id) = sess
-        .reusable_protected_tool_artifact(&origin, canonical.exact_bytes, &canonical.sha256)
+    let artifact_id = sess
+        .retain_exact_source(&origin, &canonical)
         .await
-    {
-        let artifact = CanonicalOutputArtifact {
-            id: Some(id.parse().map_err(|error| {
-                CodexErr::Fatal(format!("invalid compaction recovery artifact identity: {error}"))
-            })?),
-            retained_bytes: canonical.exact_bytes,
-            complete: true,
-            unavailable_ranges: Vec::new(),
-            error: None,
-        };
-        // A prior attempt can have registered this origin before its checkpoint.
-        sess.flush_tool_history_persistence().await?;
-        return compaction_text_recovery_sidecar(&canonical, &artifact).ok_or_else(|| {
-            CodexErr::Fatal("Compaction recovery artifact has no identity".to_string())
-        });
-    }
-    let codex_home = sess.codex_home().await;
-    let artifact = create_canonical_output_artifact(
-        codex_home.as_path(),
-        &sess.thread_id().to_string(),
-        &canonical,
-    )
-    .await;
-    if !artifact.complete {
-        return Err(CodexErr::Fatal(
-            "Compaction could not preserve exact unresolved text; original history was retained."
-                .to_string(),
-        ));
-    }
-    let sidecar = compaction_text_recovery_sidecar(&canonical, &artifact).ok_or_else(|| {
-        CodexErr::Fatal(
-            "Compaction recovery artifact is unavailable; original history was retained."
-                .to_string(),
-        )
-    })?;
-    let artifact_id = artifact.artifact_id().ok_or_else(|| {
-        CodexErr::Fatal("Compaction recovery artifact has no identity".to_string())
-    })?;
-    sess.try_register_tool_artifact_origin(
-        artifact_id.clone(),
-        origin,
-        canonical.exact_bytes,
-        canonical.sha256.clone(),
-    )
-    .await?;
+        .map_err(|error| match error {
+            ExactSourceError::Incomplete(_) => CodexErr::Fatal(
+                "Compaction could not preserve exact unresolved text; original history was retained."
+                    .to_string(),
+            ),
+            ExactSourceError::Registration(error) => error,
+        })?;
     // The sidecar may become the only surviving reference. Persist its owner
     // before replacement history can retire the exact source text.
     sess.flush_tool_history_persistence().await?;
-    Ok(sidecar)
+    Ok(compaction_text_recovery_sidecar(&canonical, &artifact_id))
 }
 
 fn compaction_text_recovery_with_source(
@@ -386,25 +347,21 @@ pub(super) fn compaction_text_recovery_sidecar_token_reserve() -> usize {
 
 fn compaction_text_recovery_sidecar(
     canonical: &CanonicalToolResult,
-    artifact: &CanonicalOutputArtifact,
-) -> Option<String> {
-    if !artifact.complete || !artifact.unavailable_ranges.is_empty() {
-        return None;
-    }
-    let artifact_id = artifact.artifact_id()?;
+    artifact_id: &str,
+) -> String {
     let has_field = |name: &str| {
         canonical
             .value
             .as_ref()
             .is_some_and(|value| value.get(name).is_some())
     };
-    Some(compaction_text_recovery_sidecar_text(
-        &artifact_id,
+    compaction_text_recovery_sidecar_text(
+        artifact_id,
         &canonical.sha256,
         canonical.exact_bytes,
         has_field("summarized_items"),
         has_field("omissions"),
-    ))
+    )
 }
 
 fn compaction_text_recovery_sidecar_text(
