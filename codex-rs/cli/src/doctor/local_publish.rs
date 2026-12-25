@@ -1,15 +1,12 @@
 //! Owns checking the locally published binary against the running process.
 
 use std::env;
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use codex_utils_build_info::BuildInfo;
-use sha2::Digest;
-use sha2::Sha256;
+use codex_utils_build_info::file_sha256;
 
 use crate::doctor::CheckStatus;
 use crate::doctor::DoctorCheck;
@@ -57,7 +54,7 @@ pub(in crate::doctor) async fn target_sha256(target_path: &Path) -> Result<Strin
     tokio::task::spawn_blocking(move || file_sha256(&target_path))
         .await
         .map_err(|err| err.to_string())
-        .and_then(|result| result)
+        .and_then(|result| result.map_err(|err| err.to_string()))
 }
 
 /// Reports the local payload managed by the configured local publish path.
@@ -235,20 +232,6 @@ pub(in crate::doctor) fn same_path(left: &Path, right: &Path) -> bool {
     {
         left == right
     }
-}
-
-fn file_sha256(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|err| err.to_string())?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 16 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(|err| err.to_string())?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hex::encode(hasher.finalize()))
 }
 
 fn source_repo_root() -> Option<PathBuf> {
