@@ -455,19 +455,18 @@ pub(crate) fn select_tool_output_snapshot_indexed(
         };
         if selected.status == ToolOutputSelectorStatus::Ok {
             let previous = &*selected;
-            let mut omitted = aggregate_omitted_result(
+            let fits_alone = SelectorResponseCost::new(metadata, &[])
+                .with_next(selector_serialized_cost(previous), previous.is_complete())
+                .tokens()
+                <= retry_ceiling;
+            let omitted = aggregate_omitted_result(
                 previous.selector.clone(),
                 previous,
                 previous.child_selectors.clone(),
                 metadata,
                 snapshot,
                 token_ceiling.min(RECOVERY_FRAGMENT_TOKEN_CEILING),
-            );
-            // This page was omitted, so its next-page cursor is not deliverable.
-            omitted.continuation = Some(previous.selector.clone());
-            omitted.message = Some(
-                "exact value cannot fit this final transaction; retry only with the advertised continuation or deterministic child selectors"
-                    .to_string(),
+                fits_alone,
             );
             *selected = omitted;
             cost.replace(cost.parts.len() - 1, selector_serialized_cost(selected));
@@ -489,7 +488,10 @@ pub(crate) fn select_tool_output_snapshot_indexed(
                 );
                 omitted.exact_bytes = previous.exact_bytes;
                 omitted.canonical_range = previous.canonical_range;
-                omitted.continuation = Some(previous.selector.clone());
+                // Only an accepted result has shown that it fits on its own.
+                if previous.status != ToolOutputSelectorStatus::Ok {
+                    omitted.continuation = previous.continuation.clone();
+                }
                 response.results[index] = omitted;
                 cost.replace(index, selector_serialized_cost(&response.results[index]));
                 if cost.size(false).tokens() <= token_ceiling {

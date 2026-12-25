@@ -22,8 +22,12 @@ const MAX_AUTOMATIC_SUBDIVISIONS: u64 = 64;
 
 const MAX_AUTOMATIC_SUBDIVISION_BYTES: u64 = 64 * 1_024;
 
+const OMITTED_FITS_ALONE: &str = "selection does not fit beside the other results of this response, but fits a response of its own; request the continuation, which repeats the original selector, alone, or use child_selectors";
+
+const OMITTED_TOO_LARGE_ALONE: &str = "selection does not fit even a response of its own; retry only with continuation or child_selectors, never the original selector";
+
 /// The descriptor that stands in for a selected result which the aggregate
-/// budget cannot carry. The caller owns the advice: continuation and message.
+/// budget cannot carry. The caller knows whether a response of its own could.
 pub(crate) fn aggregate_omitted_result(
     selector: ToolOutputSelector,
     selected: &ToolOutputSelectorResult,
@@ -31,15 +35,25 @@ pub(crate) fn aggregate_omitted_result(
     metadata: &LogicalArtifactMetadata,
     snapshot: &[u8],
     token_ceiling: usize,
+    fits_alone: bool,
 ) -> ToolOutputSelectorResult {
+    let original = selector.clone();
     let mut omitted = if let Some(range) = selected.canonical_range {
         too_large_result(selector, range, child_selectors, metadata, snapshot, token_ceiling)
     } else {
         let mut omitted =
             ToolOutputSelectorResult::state(selector, ToolOutputSelectorStatus::AggregateOmitted);
+        omitted.continuation = child_selectors.first().cloned();
         omitted.child_selectors = child_selectors;
         omitted
     };
+    if fits_alone {
+        // A next-page cursor of the omitted page is not deliverable either.
+        omitted.continuation = Some(original);
+    }
+    omitted.message = Some(
+        if fits_alone { OMITTED_FITS_ALONE } else { OMITTED_TOO_LARGE_ALONE }.to_string(),
+    );
     omitted.status = ToolOutputSelectorStatus::AggregateOmitted;
     omitted.exact_bytes = selected.exact_bytes;
     omitted.canonical_range = selected.canonical_range;

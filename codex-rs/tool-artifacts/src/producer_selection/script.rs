@@ -205,6 +205,14 @@ pub fn select_file_snapshot_for_script(
                 semantic_overflow = false;
                 continue;
             }
+            let alone = content_limit.saturating_sub(envelope_bytes);
+            let fits_alone = if semantic_overflow {
+                oversized_json_selection(&source, &selector, alone, None).is_none()
+                    && exact_script_fragment_price(&source, &selector, alone)
+                        .is_none_or(|(_, fits)| fits)
+            } else {
+                serialized <= alone
+            };
             let mut omitted = aggregate_omitted_result(
                 selector.clone(),
                 &selected,
@@ -212,6 +220,7 @@ pub fn select_file_snapshot_for_script(
                 &metadata,
                 &canonical.bytes,
                 RECOVERY_AGGREGATE_TOKEN_CEILING,
+                fits_alone,
             );
             // The bounded prefix alone is not a complete recovery recipe when
             // the range is too large for an automatic subdivision plan.
@@ -224,7 +233,6 @@ pub fn select_file_snapshot_for_script(
                     end: range.end,
                 });
             }
-            omitted.message = Some("Selection exceeds the aggregate script delivery budget; recover the exact range through continuation or child_selectors, not the original selector.".into());
             let serialized = script_pages::serialized_len(&omitted)
                 .map_err(|error| ReadToolOutputError::InvalidRange(error.to_string()))?;
             result_bytes = result_bytes
