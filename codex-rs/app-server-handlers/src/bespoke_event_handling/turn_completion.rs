@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use codex_app_server_protocol_projection::turn_completion_outcome;
 use codex_app_server_protocol_projection::turn_error_from_event;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::ServerNotification;
@@ -85,12 +86,10 @@ async fn handle_turn_complete(
 ) {
     let turn_summary = find_and_remove_turn_summary(&event_turn_id, thread_state).await;
 
-    let embedded_error = turn_complete_event.error.map(turn_error_from_event);
-
-    let (status, error) = match embedded_error.or(turn_summary.last_error) {
-        Some(error) => (TurnStatus::Failed, Some(error)),
-        None => (TurnStatus::Completed, None),
-    };
+    let (status, error) = turn_completion_outcome(
+        turn_complete_event.error.map(turn_error_from_event),
+        turn_summary.last_error,
+    );
 
     emit_turn_completed_with_status(
         conversation_id,

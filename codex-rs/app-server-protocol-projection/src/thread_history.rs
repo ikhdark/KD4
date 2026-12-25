@@ -26,6 +26,7 @@ pub use rollout::build_turns_from_rollout_items_with_items_view;
 pub use rollout::build_turns_from_rollout_items_with_observer;
 pub use rollback::ImplicitRollbackBoundaries;
 pub use turn_lifecycle::turn_abort_status;
+pub use turn_lifecycle::turn_completion_outcome;
 pub use turn_lifecycle::turn_error_from_event;
 pub use turn_lifecycle::turn_start_acknowledgment;
 pub use turn_summary::clone_turn_with_items_view;

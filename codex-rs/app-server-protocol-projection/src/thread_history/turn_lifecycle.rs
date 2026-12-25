@@ -27,6 +27,18 @@ pub fn turn_abort_status(reason: &TurnAbortReason) -> TurnStatus {
     }
 }
 
+/// A turn that reported an error ends as failed even when its completion carries none.
+/// Returns the error to show, the completion's own first.
+pub fn turn_completion_outcome<E>(
+    completion_error: Option<E>,
+    earlier_error: Option<E>,
+) -> (TurnStatus, Option<E>) {
+    match completion_error.or(earlier_error) {
+        Some(error) => (TurnStatus::Failed, Some(error)),
+        None => (TurnStatus::Completed, None),
+    }
+}
+
 /// Acknowledges an accepted start without claiming observed timestamps or loaded items.
 pub fn turn_start_acknowledgment(turn_id: String) -> Turn {
     Turn {
@@ -146,15 +158,16 @@ impl ThreadHistoryBuilder {
     pub(super) fn handle_turn_complete(&mut self, payload: &TurnCompleteEvent) {
         let Some(index) = self.close_turn(&payload.turn_id) else { return };
         let turn = &mut self.turns[index];
-        if let Some(error) = &payload.error {
-            turn.status = TurnStatus::Failed;
-            turn.error = (!self.omit_page_payloads).then(|| turn_error_from_event(error.clone()));
-        } else {
-            match turn.status {
-                TurnStatus::InProgress | TurnStatus::Completed => turn.status = TurnStatus::Completed,
-                TurnStatus::Interrupted | TurnStatus::Failed => {}
-            }
+        // A page replay keeps that a turn failed but not the error itself.
+        let completion_error = payload.error.as_ref().map(|error| {
+            (!self.omit_page_payloads).then(|| turn_error_from_event(error.clone()))
+        });
+        let earlier_error = (turn.status == TurnStatus::Failed).then(|| turn.error.take());
+        let (status, error) = turn_completion_outcome(completion_error, earlier_error);
+        if status == TurnStatus::Failed || turn.status != TurnStatus::Interrupted {
+            turn.status = status;
         }
+        turn.error = error.flatten();
         turn.completed_at = payload.completed_at;
         turn.duration_ms = payload.duration_ms;
         turn.timing = (!self.omit_page_payloads)

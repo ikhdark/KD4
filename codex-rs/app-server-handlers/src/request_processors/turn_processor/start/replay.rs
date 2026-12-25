@@ -1,8 +1,11 @@
 //! Owns answering a repeated turn/start with the turn it repeats.
 
+use codex_app_server_protocol_projection::turn_completion_outcome;
 use codex_app_server_protocol_projection::turn_error_from_event;
 use codex_app_server_protocol_projection::turn_start_acknowledgment;
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::RolloutItem;
 
 use crate::request_processors::CodexErr;
 use crate::request_processors::CodexThread;
@@ -10,6 +13,7 @@ use crate::request_processors::ConnectionRequestId;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::Result;
 use crate::request_processors::Turn;
+use crate::request_processors::TurnError;
 use crate::request_processors::TurnItemsView;
 use crate::request_processors::TurnStartResponse;
 use crate::request_processors::TurnStatus;
@@ -78,8 +82,18 @@ impl TurnRequestProcessor {
         }
         match terminal {
             Some(codex_protocol::protocol::EventMsg::TurnComplete(event)) => {
-                turn.status = if event.error.is_some() { TurnStatus::Failed } else { TurnStatus::Completed };
-                turn.error = event.error.map(turn_error_from_event);
+                let earlier_error = match (&event.error, active.as_ref()) {
+                    (Some(_), _) => None,
+                    (None, Some(snapshot)) if snapshot.status == TurnStatus::Completed => None,
+                    // A loaded turn seeded from saved history may carry the error of another
+                    // submission. The record itself says whose error it is.
+                    (None, snapshot) => match recorded_turn_error(thread, turn_id).await {
+                        Some(recorded) => recorded,
+                        None => snapshot.and_then(|snapshot| snapshot.error.clone()),
+                    },
+                };
+                (turn.status, turn.error) =
+                    turn_completion_outcome(event.error.map(turn_error_from_event), earlier_error);
                 turn.completed_at = event.completed_at;
                 turn.duration_ms = event.duration_ms;
                 turn.timing = event.timing.map(|timing| *timing);
@@ -89,18 +103,8 @@ impl TurnRequestProcessor {
                 turn.status = codex_app_server_protocol_projection::turn_abort_status(&event.reason);
                 if turn.status == TurnStatus::Failed {
                     turn.error = active.as_ref().and_then(|snapshot| snapshot.error.clone());
-                    if turn.error.is_none() && thread.rollout_path().is_some() {
-                        // A cold retry may not have a listener projection. The
-                        // terminal event itself does not carry the earlier Error.
-                        match thread.load_history(/*include_archived*/ false).await {
-                            Ok(history) => {
-                                turn.error = codex_app_server_protocol_projection::build_turns_from_rollout_items_with_items_view(
-                                    &history.items, TurnItemsView::NotLoaded,
-                                ).into_iter().find(|snapshot| snapshot.id == turn_id)
-                                    .and_then(|snapshot| snapshot.error);
-                            }
-                            Err(error) => tracing::debug!(target: "codex_app_server_handlers::request_processors::turn_processor", %error, %turn_id, "could not recover aborted turn error detail"),
-                        }
+                    if turn.error.is_none() {
+                        turn.error = recorded_turn_error(thread, turn_id).await.flatten();
                     }
                 }
                 turn.completed_at = event.completed_at;
@@ -112,4 +116,32 @@ impl TurnRequestProcessor {
         }
         Ok(turn)
     }
+}
+
+/// The error that saved history holds for a turn whose terminal event carries none. A cold
+/// retry may not have a listener projection. `None` when history could not be read.
+async fn recorded_turn_error(thread: &CodexThread, turn_id: &str) -> Option<Option<TurnError>> {
+    thread.rollout_path()?;
+    let history = match thread.load_history(/*include_archived*/ false).await {
+        Ok(history) => history,
+        Err(error) => {
+            tracing::debug!(target: "codex_app_server_handlers::request_processors::turn_processor", %error, %turn_id, "could not recover the earlier error of a turn");
+            return None;
+        }
+    };
+    // Replay assigns an error to the turn that is open at its position, but another submission
+    // can be refused meanwhile. Records of older builds do not name an owner.
+    let items = history.items.iter().enumerate().filter(|(index, item)| {
+        !matches!(item, RolloutItem::EventMsg(EventMsg::Error(_)))
+            || history
+                .diagnostic_origins
+                .get(index)
+                .and_then(|origin| origin.turn_id.as_deref().or(origin.event_id.as_deref()))
+                .is_none_or(|owner| owner == turn_id)
+    });
+    let turns = codex_app_server_protocol_projection::build_turns_from_rollout_items_with_items_view(
+        items.map(|(_, item)| item),
+        TurnItemsView::NotLoaded,
+    );
+    Some(turns.into_iter().find(|turn| turn.id == turn_id).and_then(|turn| turn.error))
 }
