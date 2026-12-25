@@ -56,7 +56,7 @@ fn canonical_parent(parent: &Path) -> io::Result<PathBuf> {
 fn patch_capture_lock_path(path: &Path) -> io::Result<PathBuf> {
     let parent = canonical_parent(
         path.parent()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent"))?,
+            .ok_or_else(crate::conditional_mutation::missing_parent)?,
     )?;
     Ok(patch_capture_lock_path_for(&parent))
 }

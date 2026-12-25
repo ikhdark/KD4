@@ -19,6 +19,8 @@ pub(super) const REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 102
 const TEST_ALLOW_LOOPBACK_HTTP_REMOTE_PLUGIN_BUNDLES_ENV: &str =
     "CODEX_TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS";
 
+pub(super) const INVALID_URL: &str = "[invalid URL]";
+
 // Never retain URL userinfo, path, query or fragment in diagnostics.
 pub(crate) fn safe_bundle_url(url: &str) -> String {
     match Url::parse(url) {
@@ -26,7 +28,7 @@ pub(crate) fn safe_bundle_url(url: &str) -> String {
             Some(host) => format!("{}://{}", url.scheme(), host),
             None => format!("{}:", url.scheme()),
         },
-        Err(_) => "[invalid URL]".to_string(),
+        Err(_) => INVALID_URL.to_string(),
     }
 }
 

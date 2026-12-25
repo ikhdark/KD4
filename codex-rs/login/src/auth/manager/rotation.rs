@@ -98,7 +98,7 @@ impl ManagedRefreshKey {
         Ok(Self {
             lifecycle: auth.lifecycle_id(),
             tokens: snapshot.tokens.clone()
-                .ok_or_else(|| super::credentials::token_data_unavailable())?,
+                .ok_or_else(super::credentials::token_data_unavailable)?,
             authority: OAuthRefreshAuthority::from_context(snapshot.oauth_context.as_ref())?,
         })
     }

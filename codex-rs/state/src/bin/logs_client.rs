@@ -320,8 +320,11 @@ fn heuristic_formatting(message: &str) -> String {
 }
 
 mod matcher {
+    /// Frozen: older builds logged this text for a patch call; no current build writes it.
+    const OLD_APPLY_PATCH_CALL: &str = "ToolCall: apply_patch";
+
     pub(super) fn apply_patch(message: &str) -> bool {
-        message.contains("ToolCall: apply_patch")
+        message.contains(OLD_APPLY_PATCH_CALL)
     }
 }
 

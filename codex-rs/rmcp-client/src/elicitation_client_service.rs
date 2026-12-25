@@ -194,7 +194,7 @@ impl Service<RoleClient> for ElicitationClientService {
 fn custom_mcp_elicitation(request: CustomRequest) -> Result<Elicitation, rmcp::ErrorData> {
     let raw_params = request
         .params
-        .ok_or_else(|| missing_params())?;
+        .ok_or_else(missing_params)?;
     if raw_params.get("mode").and_then(serde_json::Value::as_str) != Some("url")
         && let Some(schema) = raw_params.get("requestedSchema")
     {
@@ -212,7 +212,7 @@ fn openai_form_elicitation(request: CustomRequest) -> Result<Elicitation, rmcp::
     let params = request
         .params_as::<OpenAiFormRequestParams>()
         .map_err(|err| rmcp::ErrorData::invalid_params(err.to_string(), None))?
-        .ok_or_else(|| missing_params())?;
+        .ok_or_else(missing_params)?;
     check_input_schema(&params.requested_schema)
         .map_err(|error| rmcp::ErrorData::invalid_params(error.to_string(), None))?;
     Ok(Elicitation::OpenAiForm {

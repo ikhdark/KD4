@@ -14,6 +14,8 @@ use crate::RouteAwareRequestError;
 use crate::route_aware_client_pool::before_deadline;
 use crate::route_aware_client_pool::check_deadline;
 
+const REQUEST_FAILED: &str = "Request failed";
+
 pub type HttpError = reqwest::Error;
 pub type HttpResponse = reqwest::Response;
 
@@ -71,7 +73,7 @@ impl ResolvedHttpClient {
                 url = %url,
                 status = error.status().map(|status| status.as_u16()),
                 error = %diagnostic_error(error),
-                "Request failed"
+                "{REQUEST_FAILED}"
             );
         }
     }
@@ -84,7 +86,7 @@ impl ResolvedHttpClient {
                 status = error.status().map(|status| status.as_u16()),
                 is_timeout = error.is_timeout(),
                 is_connect = error.is_connect(),
-                "Request failed"
+                "{REQUEST_FAILED}"
             );
         }
     }

@@ -17,6 +17,8 @@ use super::McpConfig;
 use super::plugin_provenance::ToolPluginProvenance;
 use super::selected_mcp_servers;
 
+const RESOURCE_NOT_CONVERTED: &str = "Failed to convert MCP resource";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum McpSnapshotDetail {
     #[default]
@@ -189,10 +191,10 @@ fn convert_mcp_resources(
                     match crate::resource_client::resource_from_rmcp(resource) {
                         Ok(resource) => Some(resource),
                         Err(err) => {
-                            tracing::warn!(target: super::LOG_TARGET, server = %name, uri = %uri, "Failed to convert MCP resource: {err}");
+                            tracing::warn!(target: super::LOG_TARGET, server = %name, uri = %uri, "{RESOURCE_NOT_CONVERTED}: {err}");
                             errors.push(McpServerCollectionError::new(
                                 name.clone(),
-                                format!("Failed to convert MCP resource {uri:?}"),
+                                format!("{RESOURCE_NOT_CONVERTED} {uri:?}"),
                             ));
                             None
                         }

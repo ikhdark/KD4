@@ -337,7 +337,7 @@ impl AsyncManagedClient {
     }
 }
 
-const STARTUP_FAILED: &str = "MCP startup failed";
+pub(crate) const STARTUP_FAILED: &str = "MCP startup failed";
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub(crate) enum StartupOutcomeError {

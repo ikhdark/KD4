@@ -92,14 +92,13 @@ pub(crate) async fn record_mcp_diagnostic(
 /// Persist only explicit MCP diagnostic fields. Transport-generated errors
 /// and progress notes may contain URLs, credentials, or server output.
 pub fn redacted_mcp_diagnostic(event: &EventMsg) -> Option<EventMsg> {
-    const REDACTED_FAILURE: &str = "MCP startup failed";
     match event {
         EventMsg::McpStartupUpdate(update) => {
             let status = match &update.status {
                 McpStartupStatus::Starting => McpStartupStatus::Starting,
                 McpStartupStatus::Ready => McpStartupStatus::Ready,
                 McpStartupStatus::Failed { .. } => McpStartupStatus::Failed {
-                    error: REDACTED_FAILURE.to_owned(),
+                    error: crate::rmcp_client::STARTUP_FAILED.to_owned(),
                 },
                 McpStartupStatus::Cancelled => McpStartupStatus::Cancelled,
             };
@@ -121,7 +120,7 @@ pub fn redacted_mcp_diagnostic(event: &EventMsg) -> Option<EventMsg> {
                     .iter()
                     .map(|failure| McpStartupFailure {
                         server: failure.server.clone(),
-                        error: REDACTED_FAILURE.to_owned(),
+                        error: crate::rmcp_client::STARTUP_FAILED.to_owned(),
                     })
                     .collect(),
             }))

@@ -31,10 +31,14 @@ pub(crate) fn oauth_callback_error_message(
     if let Some(description) = error_description
         && !description.trim().is_empty()
     {
-        return format!("Sign-in failed: {description}");
+        return sign_in_failed(description);
     }
 
-    format!("Sign-in failed: {error_code}")
+    sign_in_failed(error_code)
+}
+
+fn sign_in_failed(detail: &str) -> String {
+    format!("Sign-in failed: {detail}")
 }
 
 /// Renders the branded error page used by callback failures.

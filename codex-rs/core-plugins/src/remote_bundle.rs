@@ -214,7 +214,7 @@ pub fn validate_remote_plugin_bundle(
     let parsed_bundle_url = Url::parse(&bundle_download_url).map_err(|source| {
         RemotePluginBundleInstallError::InvalidBundleDownloadUrl {
             remote_plugin_id: remote_plugin_id.to_string(),
-            url: "[invalid URL]".to_string(),
+            url: download::INVALID_URL.to_string(),
             source,
         }
     })?;
