@@ -27,6 +27,21 @@ pub(crate) fn nested_poll_bound(nested_deadline: Option<std::time::Instant>) -> 
     )
 }
 
+/// When a wait of its own length must end, and which limit ended it.
+pub(crate) struct BoundedWait {
+    pub(crate) deadline: Instant,
+    /// The nested caller's bound comes before the requested timeout.
+    pub(crate) cut_by_caller: bool,
+}
+
+pub(crate) fn bounded_wait(
+    requested: Instant,
+    nested_deadline: Option<std::time::Instant>,
+) -> BoundedWait {
+    let deadline = nested_poll_bound(nested_deadline).map_or(requested, |bound| bound.min(requested));
+    BoundedWait { deadline, cut_by_caller: deadline < requested }
+}
+
 pub(super) fn output_observation_bound(finalization_bound: Option<Instant>) -> Option<Instant> {
     finalization_bound.map(|bound| {
         let now = Instant::now();

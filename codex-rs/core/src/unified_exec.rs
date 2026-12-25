@@ -67,6 +67,8 @@ pub(crate) use process::ProcessOutputSnapshot;
 pub(crate) use process::UnifiedExecProcess;
 pub(crate) use process::events::ProcessEventFilter;
 pub(crate) use process_manager::NESTED_POLL_MARGIN;
+pub(crate) use process_manager::BoundedWait;
+pub(crate) use process_manager::bounded_wait;
 pub(crate) use process_manager::nested_poll_bound;
 
 // Minimum configurable ceiling for background `write_stdin` waits.

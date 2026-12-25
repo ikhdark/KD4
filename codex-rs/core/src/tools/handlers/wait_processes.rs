@@ -203,11 +203,11 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                     "wait_processes requires distinct session_id values; no subscriptions created".into(),
                 ));
             }
-            let requested = started + Duration::from_millis(timeout_ms);
-            let deadline =
-                crate::unified_exec::nested_poll_bound(invocation.source.nested_deadline())
-                    .map_or(requested, |bound| bound.min(requested));
-            let timeout_status = if deadline < requested {
+            let crate::unified_exec::BoundedWait { deadline, cut_by_caller } = crate::unified_exec::bounded_wait(
+                started + Duration::from_millis(timeout_ms),
+                invocation.source.nested_deadline(),
+            );
+            let timeout_status = if cut_by_caller {
                 WaitStatus::DeadlineExceeded
             } else {
                 WaitStatus::TimedOut

@@ -214,10 +214,10 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
                 ));
             }
             let started = Instant::now();
-            let requested_deadline = started + Duration::from_millis(timeout_ms);
-            let deadline =
-                crate::unified_exec::nested_poll_bound(invocation.source.nested_deadline())
-                    .map_or(requested_deadline, |bound| bound.min(requested_deadline));
+            let crate::unified_exec::BoundedWait { deadline, cut_by_caller } = crate::unified_exec::bounded_wait(
+                started + Duration::from_millis(timeout_ms),
+                invocation.source.nested_deadline(),
+            );
             let last_busy = Mutex::new(None);
             let operation = async {
                 let environment = wait_for_tool_environment(
@@ -307,7 +307,7 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
             let status = match outcome {
                 WaitOutcome::Satisfied => WaitStatus::Matched,
                 WaitOutcome::Cancelled => WaitStatus::Cancelled,
-                WaitOutcome::TimedOut if deadline < requested_deadline => WaitStatus::DeadlineExceeded,
+                WaitOutcome::TimedOut if cut_by_caller => WaitStatus::DeadlineExceeded,
                 WaitOutcome::TimedOut => WaitStatus::TimedOut,
             };
             let mut value = json!({

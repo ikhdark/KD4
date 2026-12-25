@@ -55,6 +55,8 @@ use crate::unified_exec::process_manager::startup_cleanup::enqueue_pending_proce
 use crate::unified_exec::process_manager::startup_cleanup::run_pending_process_cleanup;
 use completion::finish_exited_process_result;
 use completion::process_response;
+pub(crate) use deadlines::BoundedWait;
+pub(crate) use deadlines::bounded_wait;
 pub(crate) use deadlines::nested_poll_bound;
 pub(super) use cleanup::PendingProcessCleanupOwners;
 pub(super) use cleanup::PendingProcessOwner;
