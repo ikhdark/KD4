@@ -29,7 +29,7 @@ impl ConfigToml {
         if let Some(repo_root) = repo_root {
             lookup_keys.extend(normalized_project_lookup_keys(repo_root));
         }
-        find_project_for_lookup_keys(projects, &lookup_keys).cloned()
+        find_project_for_lookup_keys(projects, &lookup_keys)
     }
 
     /// Resolves an active project from path keys already normalized by config loading.
@@ -37,7 +37,7 @@ impl ConfigToml {
         &self,
         lookup_keys: &[String],
     ) -> Option<ProjectConfig> {
-        find_project_for_lookup_keys(self.active_project_map()?, lookup_keys).cloned()
+        find_project_for_lookup_keys(self.active_project_map()?, lookup_keys)
     }
 
     fn active_project_map(&self) -> Option<&HashMap<String, ProjectConfig>> {
@@ -45,44 +45,16 @@ impl ConfigToml {
     }
 }
 
-fn find_project_for_lookup_keys<'a>(
-    projects: &'a HashMap<String, ProjectConfig>,
+fn find_project_for_lookup_keys(
+    projects: &HashMap<String, ProjectConfig>,
     lookup_keys: &[String],
-) -> Option<&'a ProjectConfig> {
-    let (fallback_keys, exact) = lookup_keys
+) -> Option<ProjectConfig> {
+    // Built per call: stored paths are canonicalized live rather than retaining
+    // either positive or negative filesystem results across calls.
+    let lookup = ProjectLookup::borrowed(projects);
+    lookup_keys
         .iter()
-        .enumerate()
-        .find_map(|(index, key)| projects.get(key).map(|project| (&lookup_keys[..index], project)))
-        .map_or((lookup_keys, None), |(keys, project)| (keys, Some(project)));
-    if fallback_keys.is_empty() {
-        return exact;
-    }
-
-    // Only index the requested aliases. Canonicalize stored paths live rather
-    // than retaining either positive or negative filesystem results across calls.
-    let mut priority = HashMap::with_capacity(fallback_keys.len());
-    for (index, key) in fallback_keys.iter().enumerate() {
-        priority.entry(key.as_str()).or_insert(index);
-    }
-    let mut best = None::<(usize, &str, &ProjectConfig)>;
-    for (key, project) in projects {
-        let canonical = normalize_for_path_comparison(Path::new(key)).ok();
-        let canonical_index = canonical.as_ref().and_then(|path| {
-            priority
-                .get(normalize_project_lookup_key(&path.to_string_lossy()).as_str())
-                .copied()
-        });
-        let raw_index = priority
-            .get(normalize_project_lookup_key(key).as_str())
-            .copied();
-        if let Some(index) = canonical_index.into_iter().chain(raw_index).min()
-            && best.is_none_or(|(best_index, best_key, _)| (index, key.as_str()) < (best_index, best_key))
-        {
-            // Preserve per-query exact priority and the sorted stored-key tie break.
-            best = Some((index, key.as_str(), project));
-        }
-    }
-    best.map(|(_, _, project)| project).or(exact)
+        .find_map(|key| lookup.get(key).map(|(_, project)| project.clone()))
 }
 
 /// Canonicalize the path and convert it to a string to be used as a key in the
@@ -126,6 +98,13 @@ impl<T: Clone> ProjectLookup<'static, T> {
 }
 
 impl<'a, T: Clone> ProjectLookup<'a, T> {
+    fn borrowed(exact: &'a HashMap<String, T>) -> Self {
+        Self {
+            exact: Cow::Borrowed(exact),
+            normalized: OnceLock::new(),
+        }
+    }
+
     pub(crate) fn get(&self, lookup_key: &str) -> Option<(&str, &T)> {
         if let Some((key, value)) = self.exact.get_key_value(lookup_key) {
             return Some((key.as_str(), value));
