@@ -77,9 +77,7 @@ impl PlanStore {
             let index = match (update.index, update.step_id.as_deref()) {
                 (Some(index), None) => index,
                 (None, Some(id)) => {
-                    let matches_id = |current_id: &str| {
-                        current_id == id || (id.len() >= 8 && current_id.starts_with(id))
-                    };
+                    let matches_id = |current_id: &str| step_id_matches(current_id, id);
                     let matches = if let Some(steps) = &step_index {
                         let start = steps.partition_point(|(current_id, _)| current_id.as_str() < id);
                         steps[start..].iter()
@@ -148,6 +146,11 @@ impl PlanStore {
         }
         Ok(next)
     }
+}
+
+/// Whether a requested step ID, possibly abbreviated, can address this step.
+pub(super) fn step_id_matches(current: &str, requested: &str) -> bool {
+    current == requested || (requested.len() >= 8 && current.starts_with(requested))
 }
 
 /// Explains a status update that would leave several steps `in_progress`.

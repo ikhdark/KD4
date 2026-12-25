@@ -13,6 +13,7 @@ use crate::plan_store::PlanStatusUpdate;
 use crate::plan_store::PlanStepArg;
 use crate::plan_store::PlanStore;
 use crate::plan_store::SupersededStep;
+use crate::plan_store::checklist::step_id_matches;
 use crate::plan_store::checklist_completion_authority;
 use crate::plan_store::repair_rows::PlanRepairRows;
 use crate::plan_store::repair_rows::quoted_step;
@@ -35,7 +36,7 @@ impl PlanStore {
         let statuses = statuses.unwrap_or_default();
         let requested_indices = statuses.iter().filter_map(|row| row.index).collect::<HashSet<_>>();
         let requested_ids = statuses.iter().filter_map(|row| row.step_id.as_deref())
-            .collect::<HashSet<_>>();
+            .collect::<Vec<_>>();
         let activates = statuses.iter().any(|row| row.status == StepStatus::InProgress);
         let mut steps = PlanRepairRows::default();
         let mut other_steps = PlanRepairRows::default();
@@ -46,9 +47,7 @@ impl PlanStore {
             let id = state.lineage.step_id(&row.step);
             let is_requested = requested_steps.contains(id.as_str())
                 || requested_indices.contains(&index)
-                || requested_ids.contains(id.as_str())
-                || id.char_indices().map(|(len, _)| len).filter(|len| *len >= 8)
-                    .any(|len| requested_ids.contains(&id[..len]))
+                || requested_ids.iter().any(|requested| step_id_matches(&id, requested))
                 || (!resolved.is_empty() && state.lineage.step_requirements.get(&id).is_some_and(
                     |ids| ids.iter().any(|id| resolved.contains(id.as_str())),
                 ))
