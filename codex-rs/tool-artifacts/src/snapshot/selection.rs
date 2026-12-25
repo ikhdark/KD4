@@ -12,7 +12,7 @@ use crate::{
 use crate::json_pointers::ValidatedJsonPointers;
 use crate::selector::line_index::SelectorSource;
 use crate::selector::exact::{
-    exact_selector_result, internally_drain_exact_subdivisions, json_overflow_children,
+    aggregate_omitted_result, exact_selector_result, internally_drain_exact_subdivisions, json_overflow_children,
     oversized_json_selection, snapshot_tail_result, successful_exact_selector_result, too_large_result,
 };
 use crate::selector::pricing::{
@@ -455,29 +455,14 @@ pub(crate) fn select_tool_output_snapshot_indexed(
         };
         if selected.status == ToolOutputSelectorStatus::Ok {
             let previous = &*selected;
-            let mut omitted = previous
-                .canonical_range
-                .map(|range| {
-                    too_large_result(
-                        previous.selector.clone(),
-                        range,
-                        previous.child_selectors.clone(),
-                        metadata,
-                        snapshot,
-                        token_ceiling.min(RECOVERY_FRAGMENT_TOKEN_CEILING),
-                    )
-                })
-                .unwrap_or_else(|| {
-                    let mut omitted = ToolOutputSelectorResult::state(
-                        previous.selector.clone(),
-                        ToolOutputSelectorStatus::AggregateOmitted,
-                    );
-                    omitted.child_selectors = previous.child_selectors.clone();
-                    omitted
-                });
-            omitted.status = ToolOutputSelectorStatus::AggregateOmitted;
-            omitted.exact_bytes = previous.exact_bytes;
-            omitted.canonical_range = previous.canonical_range;
+            let mut omitted = aggregate_omitted_result(
+                previous.selector.clone(),
+                previous,
+                previous.child_selectors.clone(),
+                metadata,
+                snapshot,
+                token_ceiling.min(RECOVERY_FRAGMENT_TOKEN_CEILING),
+            );
             // This page was omitted, so its next-page cursor is not deliverable.
             omitted.continuation = Some(previous.selector.clone());
             omitted.message = Some(

@@ -7,6 +7,7 @@ use codex_tools::CanonicalByteRange;
 use codex_tools::CanonicalToolResult;
 use codex_utils_string::TokenCountEstimate;
 
+use crate::selector::exact::aggregate_omitted_result;
 use crate::selector::exact::snapshot_tail_result;
 use crate::selector::line_index::SelectorSource;
 use super::producer_snapshot_metadata;
@@ -27,7 +28,6 @@ use super::super::oversized_json_selection;
 use super::super::search_logical_artifact;
 use super::super::structured;
 use super::super::successful_byte_selector_result;
-use super::super::too_large_result;
 
 /// Script consumers get exact data independently of the cell's display budget.
 /// Bound the serialized payload, including escaping, rather than its token estimate.
@@ -205,27 +205,14 @@ pub fn select_file_snapshot_for_script(
                 semantic_overflow = false;
                 continue;
             }
-            let mut omitted = selected
-                .canonical_range
-                .map(|range| {
-                    too_large_result(
-                        selector.clone(),
-                        range,
-                        Vec::new(),
-                        &metadata,
-                        &canonical.bytes,
-                        RECOVERY_AGGREGATE_TOKEN_CEILING,
-                    )
-                })
-                .unwrap_or_else(|| {
-                    ToolOutputSelectorResult::state(
-                        selector.clone(),
-                        ToolOutputSelectorStatus::AggregateOmitted,
-                    )
-                });
-            omitted.status = ToolOutputSelectorStatus::AggregateOmitted;
-            omitted.exact_bytes = selected.exact_bytes;
-            omitted.canonical_range = selected.canonical_range;
+            let mut omitted = aggregate_omitted_result(
+                selector.clone(),
+                &selected,
+                Vec::new(),
+                &metadata,
+                &canonical.bytes,
+                RECOVERY_AGGREGATE_TOKEN_CEILING,
+            );
             // The bounded prefix alone is not a complete recovery recipe when
             // the range is too large for an automatic subdivision plan.
             if let (Some(range), Some(ToolOutputSelector::Bytes { end, .. })) =

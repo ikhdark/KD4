@@ -107,7 +107,6 @@ use retention::locks::{
 use rollout_durability::{defer_artifact_sync, retire_pending_artifact_sync};
 use selector::exact::{
     exact_script_fragment_price, exact_selector_result, oversized_json_selection,
-    too_large_result,
 };
 use selector::pricing::{
     SelectorPartCost, SelectorResponseCost, largest_fitting_byte_prefix,

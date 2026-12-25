@@ -18,6 +18,7 @@ use crate::selector::pricing::successful_byte_selector_result;
 use crate::selector::line_index::SelectorSource;
 use crate::selector::ranges::{invalid_selector_result, selector_range, selector_range_and_children};
 use crate::snapshot::authentication::validated_snapshot_range;
+pub(crate) use subdivision::aggregate_omitted_result;
 pub(crate) use subdivision::internally_drain_exact_subdivisions;
 pub(crate) use subdivision::too_large_result;
 pub(crate) use tail::snapshot_tail_result;

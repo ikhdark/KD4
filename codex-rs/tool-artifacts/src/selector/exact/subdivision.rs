@@ -22,6 +22,30 @@ const MAX_AUTOMATIC_SUBDIVISIONS: u64 = 64;
 
 const MAX_AUTOMATIC_SUBDIVISION_BYTES: u64 = 64 * 1_024;
 
+/// The descriptor that stands in for a selected result which the aggregate
+/// budget cannot carry. The caller owns the advice: continuation and message.
+pub(crate) fn aggregate_omitted_result(
+    selector: ToolOutputSelector,
+    selected: &ToolOutputSelectorResult,
+    child_selectors: Vec<ToolOutputSelector>,
+    metadata: &LogicalArtifactMetadata,
+    snapshot: &[u8],
+    token_ceiling: usize,
+) -> ToolOutputSelectorResult {
+    let mut omitted = if let Some(range) = selected.canonical_range {
+        too_large_result(selector, range, child_selectors, metadata, snapshot, token_ceiling)
+    } else {
+        let mut omitted =
+            ToolOutputSelectorResult::state(selector, ToolOutputSelectorStatus::AggregateOmitted);
+        omitted.child_selectors = child_selectors;
+        omitted
+    };
+    omitted.status = ToolOutputSelectorStatus::AggregateOmitted;
+    omitted.exact_bytes = selected.exact_bytes;
+    omitted.canonical_range = selected.canonical_range;
+    omitted
+}
+
 pub(crate) fn too_large_result(
     selector: ToolOutputSelector,
     range: CanonicalByteRange,
