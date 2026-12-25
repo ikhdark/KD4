@@ -8,12 +8,7 @@ pub(super) const READS: &str = r#"- `await read_files(paths,{full?,line_ranges?,
 - List a folder, if admitted: `await tools.inspect_files({operation:"list", arguments:{path:"src", max_entries:20}})`."#;
 
 pub(super) const GUIDANCE: &str = concat!(
-    "- Once edit targets are known, batch guidance discovery with independent source reads before editing. ",
-    "Below an already covered root use `await nested_guidance(root, fileTargets, fallbackFilenames)` when available. ",
-    "Targets batch automatically; split by subtree above 256 candidate paths or 32 selected files. ",
-    "Check complete and probes, read selected rows with full_read_text and follow each target's entry in chains. ",
-    "Otherwise list only relevant ancestors with include_hidden:true, include_ignored:true; check errors, completeness and truncation. ",
-    "At each level prefer AGENTS.override.md, then AGENTS.md, then configured fallbacks. ",
+    "- Nested AGENTS.md instructions are given to you when a file read or a patch first touches their directory; shell commands and searches do not trigger this. ",
     "Optional recipes for grouped source edits, review, creation, command and plan workflows are in `",
     exec_reference_locator!(),
     "` under /workflows.",
