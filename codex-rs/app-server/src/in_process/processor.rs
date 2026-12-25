@@ -100,9 +100,7 @@ pub(super) async fn run_processor(
         .connection_closed(IN_PROCESS_CONNECTION_ID, &session)
         .await;
     processor.clear_all_listeners().await;
-    processor.drain_background_tasks().await;
-    let result = processor.shutdown_threads_with_result().await;
-    processor.wait_for_background_tasks().await;
+    let result = processor.drain_tasks_and_threads().await;
     processor.finish_shutdown_delivery().await;
     result
 }

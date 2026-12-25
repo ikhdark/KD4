@@ -195,10 +195,6 @@ impl ThreadRequestProcessor {
         self.background_tasks.close();
     }
 
-    pub(crate) async fn shutdown_threads(&self) {
-        // Other transports already receive the per-thread diagnostics below.
-        let _ = self.shutdown_threads_with_result().await;
-    }
 
     pub(crate) async fn shutdown_threads_with_result(&self) -> std::io::Result<()> {
         // The manager's retained per-instance owners include accepted terminal

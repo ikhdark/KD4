@@ -211,17 +211,6 @@ impl MessageProcessor {
             .await;
     }
 
-    pub async fn shutdown_threads(&self) {
-        self.thread_processor.shutdown_threads().await;
-    }
-
-    pub async fn shutdown_threads_with_result(&self) -> std::io::Result<()> {
-        self.thread_processor.shutdown_threads_with_result().await
-    }
-
-    pub async fn wait_for_background_tasks(&self) {
-        self.thread_processor.wait_for_background_tasks().await;
-    }
 
     /// Create a new `MessageProcessor`, retaining a handle to the outgoing
     /// `Sender` so handlers can enqueue messages to be written to stdout.
@@ -522,9 +511,15 @@ impl MessageProcessor {
         request_fut.instrument(request_context.span()).await;
     }
 
-    pub async fn drain_background_tasks(&self) {
+    /// Call only after no request can start a thread or background task any
+    /// more. Follow with `finish_shutdown_delivery`. An error means that a
+    /// thread's persistence is unconfirmed; every step still ran.
+    pub async fn drain_tasks_and_threads(&self) -> std::io::Result<()> {
         self.models_refresh_worker.shutdown_and_wait().await;
         self.thread_processor.drain_background_tasks().await;
+        let result = self.thread_processor.shutdown_threads_with_result().await;
+        self.thread_processor.wait_for_background_tasks().await;
+        result
     }
 
     /// Call only after ingress and terminal producers have stopped. Writers

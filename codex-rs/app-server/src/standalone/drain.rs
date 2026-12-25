@@ -92,14 +92,9 @@ impl ProcessorDrain<'_> {
                         )
                         .await;
                         connection_cleanup_tasks.drain().await;
-                        processor.drain_background_tasks().await;
-                        let threads_drained = if single_client_mode {
-                            processor.shutdown_threads_with_result().await.is_ok()
-                        } else {
-                            processor.shutdown_threads().await;
-                            false
-                        };
-                        processor.wait_for_background_tasks().await;
+                        // With many clients the per-thread warnings are the whole report.
+                        let threads_drained =
+                            processor.drain_tasks_and_threads().await.is_ok() && single_client_mode;
                         // Hand back an active rollout-index claim so the next process resumes
                         // from its checkpoint instead of waiting out the lease, as exec does.
                         if let Some(state_db) = backfill_state_db {
