@@ -1,30 +1,23 @@
 //! Execute one in-process session, from client startup through interruptible shutdown.
 
 mod interrupts;
+mod settlement;
+mod thread_open;
+mod turn_events;
 
 use codex_app_server_client::DEFAULT_IN_PROCESS_CHANNEL_CAPACITY;
 use codex_app_server_client::EnvironmentManager;
 use codex_app_server_client::ExecServerRuntimePaths;
 use codex_app_server_client::InProcessAppServerClient;
 use codex_app_server_client::InProcessClientStartArgs;
-use codex_app_server_client::InProcessServerEvent;
 use codex_app_server_protocol::ClientRequest;
-use codex_app_server_protocol::ServerNotification;
-use codex_app_server_protocol::ThreadResumeResponse;
-use codex_app_server_protocol::ThreadStartResponse;
-use codex_app_server_protocol::TurnInterruptParams;
-use codex_app_server_protocol::TurnInterruptResponse;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
-use codex_app_server_protocol::TurnStatus;
 use codex_git_utils::get_git_repo_root;
 use codex_protocol::protocol::SessionSource;
-use tokio::sync::mpsc;
-use tracing::Instrument;
 use tracing::info;
 use tracing::warn;
 
-use crate::CodexStatus;
 use crate::EventProcessorWithJsonOutput;
 use crate::ExecRunArgs;
 use crate::cli::Command as ExecCommand;
@@ -32,26 +25,13 @@ use crate::event_processor::EventProcessor;
 use crate::event_processor::human::EventProcessorWithHumanOutput;
 use crate::input::InitialOperation;
 use crate::output::ExecOutput;
-use crate::recovery;
-use crate::recovery::recover_completed_turn_items;
-use crate::recovery::should_backfill_turn_completed_items;
-use crate::resume::resolve_resume_thread_id;
 use crate::server::RequestIdSequencer;
-use crate::server::handle_server_request;
-use crate::server::lagged_event_warning_message;
-use crate::server::prepare_server_notification;
-use crate::server::request_shutdown;
-use crate::server::send_bootstrap_request_with_response;
 use crate::server::send_request_with_response;
-use crate::server::should_process_notification;
 use crate::strict_output_schema;
-use crate::thread_lifecycle::session_configured_from_thread_resume_response;
-use crate::thread_lifecycle::session_configured_from_thread_start_response;
-use crate::thread_lifecycle::thread_resume_params_from_config;
-use crate::thread_lifecycle::thread_start_params_from_config;
 pub(super) use interrupts::ExecForcedShutdown;
 use interrupts::ExecInterrupts;
-use interrupts::PendingInterrupt;
+use settlement::Settlement;
+use thread_open::open_thread;
 
 /// Desktop publish/restart prompt (`publishLocalCodex`) from the app-server's
 /// runtime provenance; exec has no Desktop build to publish.
@@ -72,6 +52,29 @@ fn json_stream_opt_out_methods(json_mode: bool, json_progress: bool) -> Vec<Stri
     ]
     .map(str::to_string)
     .to_vec()
+}
+
+/// Everything the steps of a session report to its exit status.
+#[derive(Default)]
+struct ExecOutcome {
+    // Track whether a fatal turn error was reported for automation-friendly
+    // exit status. A human stderr delivery error does not revoke an
+    // independent accepted stdout or last-message destination.
+    error_seen: bool,
+    terminal_notification_seen: bool,
+    stream_error: Option<String>,
+    unsubscribe: bool,
+    output_errors: Vec<std::io::Error>,
+}
+
+/// A session whose thread is open, from turn submission to settlement.
+struct ExecSession {
+    output: ExecOutput,
+    interrupts: ExecInterrupts,
+    request_ids: RequestIdSequencer,
+    thread_id: String,
+    json_mode: bool,
+    outcome: ExecOutcome,
 }
 
 /// Returns whether the turn failed after its failure was reported, so the caller
@@ -193,74 +196,32 @@ pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> 
     }
     let default_effort = config.model_reasoning_effort.clone();
 
-    // Handle resume subcommand through existing `thread/list` + `thread/resume`
-    // APIs so exec no longer reaches into rollout storage directly.
     let mut bootstrap_events = std::collections::VecDeque::new();
-    let (primary_thread_id, fallback_session_configured) =
-        if let Some(ExecCommand::Resume(args)) = command.as_ref() {
-            let thread_id =
-                resolve_resume_thread_id(&client, &config, state_db.as_ref(), args).await?;
-            let response: ThreadResumeResponse = send_bootstrap_request_with_response(
-                &mut client,
-                &mut bootstrap_events,
-                ClientRequest::ThreadResume {
-                    request_id: request_ids.next(),
-                    params: thread_resume_params_from_config(&config, thread_id),
-                },
-                "thread/resume",
-            )
-            .await
-            .map_err(anyhow::Error::msg)?;
-            let session_configured =
-                session_configured_from_thread_resume_response(&response).map_err(anyhow::Error::msg)?;
-            (session_configured.thread_id, session_configured)
-        } else {
-            let response: ThreadStartResponse = send_bootstrap_request_with_response(
-                &mut client,
-                &mut bootstrap_events,
-                ClientRequest::ThreadStart {
-                    request_id: request_ids.next(),
-                    params: thread_start_params_from_config(&config),
-                },
-                "thread/start",
-            )
-            .await
-            .map_err(anyhow::Error::msg)?;
-            let session_configured =
-                session_configured_from_thread_start_response(&response).map_err(anyhow::Error::msg)?;
-            (session_configured.thread_id, session_configured)
-        };
-
-    let primary_thread_id_for_span = primary_thread_id.to_string();
     // Use the start/resume response as the authoritative bootstrap payload.
     // Waiting for a later streamed `SessionConfigured` event adds up to 10s of
     // avoidable startup latency on the in-process path.
-    let session_configured = fallback_session_configured;
+    let session_configured = open_thread(
+        &mut client,
+        &mut bootstrap_events,
+        &mut request_ids,
+        &config,
+        command.as_ref(),
+        state_db.as_ref(),
+    )
+    .await?;
+    let thread_id = session_configured.thread_id.to_string();
 
-    exec_span.record("thread.id", primary_thread_id_for_span.as_str());
+    exec_span.record("thread.id", thread_id.as_str());
 
-    // Only the first and second pending signals change shutdown behavior.
-    let (interrupt_tx, mut interrupt_rx) = mpsc::channel::<()>(2);
-    tokio::spawn(
-        async move {
-            while tokio::signal::ctrl_c().await.is_ok() {
-                tracing::debug!(target: crate::EXEC_LOG_TARGET, "Keyboard interrupt");
-                match interrupt_tx.try_send(()) {
-                    Ok(()) | Err(mpsc::error::TrySendError::Full(())) => {}
-                    Err(mpsc::error::TrySendError::Closed(())) => break,
-                }
-            }
-        }
-        .in_current_span(),
-    );
-
-    let output = ExecOutput::start(event_processor);
-    let mut interrupts = ExecInterrupts::default();
-    macro_rules! wait_for {
-        ($operation:expr, $interrupt:expr) => {
-            interrupts.wait_for($operation, &mut interrupt_rx, $interrupt).await
-        };
-    }
+    let interrupts = ExecInterrupts::listen();
+    let mut session = ExecSession {
+        output: ExecOutput::start(event_processor),
+        interrupts,
+        request_ids,
+        thread_id,
+        json_mode,
+        outcome: ExecOutcome::default(),
+    };
 
     let InitialOperation {
         items,
@@ -272,30 +233,29 @@ pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> 
     }
     let turn_cwd = session_configured.cwd.to_path_buf();
     info!(target: crate::EXEC_LOG_TARGET, "Codex initialized with event: {session_configured:?}");
-    let mut output_errors = Vec::new();
-    let start_ready = wait_for!(
-        output.run(move |processor| {
+    let start_ready = session.interrupts.wait_for(
+        session.output.run(move |processor| {
             processor.print_config_summary(&config, &prompt_summary, &session_configured);
             processor.record_turn_submission();
         }),
         || None
-    ).and_then(std::convert::identity);
+    ).await.and_then(std::convert::identity);
     let task_id = match start_ready {
         Ok(((), error)) => {
             let output_failed = error.is_some();
-            output_errors.extend(error);
+            session.outcome.output_errors.extend(error);
             if output_failed && json_mode {
                 Err("failed to deliver the exec stream header".to_owned())
-            } else if interrupts.requested {
+            } else if session.interrupts.requested {
                 Err("interrupted before submitting the turn".to_owned())
             } else {
-                wait_for!(
+                session.interrupts.wait_for(
                     send_request_with_response::<TurnStartResponse>(
                         &client,
                         ClientRequest::TurnStart {
-                            request_id: request_ids.next(),
+                            request_id: session.request_ids.next(),
                             params: TurnStartParams {
-                                thread_id: primary_thread_id_for_span.clone(),
+                                thread_id: session.thread_id.clone(),
                                 client_user_message_id: None,
                                 input: items.into_iter().map(Into::into).collect(),
                                 responsesapi_client_metadata: None,
@@ -317,7 +277,7 @@ pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> 
                         "turn/start",
                     ),
                     || None
-                )
+                ).await
                 .and_then(std::convert::identity)
                 .map(|response| response.turn.id)
             }
@@ -325,236 +285,16 @@ pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> 
         Err(message) => Err(message),
     };
 
-    // Track whether a fatal turn error was reported for automation-friendly
-    // exit status. A human stderr delivery error does not revoke an
-    // independent accepted stdout or last-message destination.
-    let mut error_seen = false;
-    let mut terminal_notification_seen = false;
-    let mut recovery_state = recovery::ExecRecoveryState::default();
-    let mut stream_error = None;
-    let mut unsubscribe = false;
     match task_id {
         Ok(task_id) => {
-            info!(target: crate::EXEC_LOG_TARGET, "Sent prompt with event ID: {task_id}");
-            exec_span.record("turn.id", task_id.as_str());
-            let mut streamed_final_message_seen = false;
-            let interrupt_handle = client.request_handle();
-            let interrupt_id = request_ids.next();
-            let request_interrupt = || {
-                let handle = interrupt_handle.clone();
-                let request = ClientRequest::TurnInterrupt {
-                    request_id: interrupt_id.clone(),
-                    params: TurnInterruptParams {
-                        thread_id: primary_thread_id_for_span.clone(),
-                        turn_id: task_id.clone(),
-                    },
-                };
-                Some(Box::pin(async move {
-                    handle
-                        .request_typed::<TurnInterruptResponse>(request)
-                        .await
-                        .map_err(|error| error.to_string())
-                }) as PendingInterrupt)
-            };
-            loop {
-                let server_event = match wait_for!(
-                    async {
-                        match bootstrap_events.pop_front() {
-                            Some(event) => Some(event),
-                            None => client.next_event().await,
-                        }
-                    },
-                    &request_interrupt
-                ) {
-                    Ok(Some(event)) => event,
-                    Ok(None) => break,
-                    Err(message) => {
-                        stream_error = Some(message);
-                        break;
-                    }
-                };
-                let render_result = match server_event {
-                    InProcessServerEvent::ServerRequest(request) => {
-                        if let Err(message) = wait_for!(
-                            handle_server_request(&client, request, &mut error_seen),
-                            &request_interrupt
-                        ) {
-                            stream_error = Some(message);
-                            break;
-                        }
-                        continue;
-                    }
-                    InProcessServerEvent::ServerNotification(mut notification) => {
-                        if !should_process_notification(
-                            &notification,
-                            &primary_thread_id_for_span,
-                            &task_id,
-                        ) {
-                            continue;
-                        }
-                        let received_at = u64::try_from(codex_protocol::timing::process_monotonic_ns()).ok();
-                        recovery_state.backfill_complete_stream(&mut notification);
-                        if should_backfill_turn_completed_items(&notification) {
-                            let read_handle = client.request_handle();
-                            let preparation = prepare_server_notification(
-                                &primary_thread_id_for_span,
-                                &task_id,
-                                streamed_final_message_seen,
-                                &mut notification,
-                                async |completion| {
-                                    recover_completed_turn_items(&read_handle, &mut request_ids, completion).await
-                                },
-                            );
-                            match wait_for!(preparation, &request_interrupt).and_then(std::convert::identity) {
-                                Ok(false) => continue,
-                                Ok(true) => {}
-                                Err(message) => {
-                                    stream_error = Some(message);
-                                    break;
-                                }
-                            }
-                        }
-                        recovery_state.observe(&notification);
-                        let terminal = match &notification {
-                            ServerNotification::Error(payload) if !payload.will_retry => {
-                                error_seen = true;
-                                None
-                            }
-                            ServerNotification::TurnCompleted(payload) =>
-                                Some(payload.turn.status.clone()).filter(|status| *status != TurnStatus::InProgress),
-                            _ => None,
-                        };
-                        error_seen |= matches!(&terminal, Some(TurnStatus::Failed | TurnStatus::Interrupted));
-                        // Once terminal is known, the local deadline/second signal
-                        // still bounds delivery, but no new turn/interrupt is needed.
-                        let request_if_active = || {
-                            if terminal.is_none() { request_interrupt() } else { None }
-                        };
-                        let rendered = wait_for!(
-                            output.run(move |processor| {
-                                processor.record_server_notification_received(received_at);
-                                let status = processor.process_server_notification(notification);
-                                (status, processor.has_streamed_final_message())
-                            }),
-                            request_if_active
-                        ).and_then(std::convert::identity);
-                        terminal_notification_seen |= terminal.is_some() && rendered.is_ok();
-                        rendered
-                    }
-                    InProcessServerEvent::Lagged { skipped } => {
-                        recovery_state.mark_gap();
-                        let message = lagged_event_warning_message(skipped);
-                        warn!(target: crate::EXEC_LOG_TARGET, "{message}");
-                        wait_for!(
-                            output.run(move |processor| {
-                                let status = processor.process_warning(message);
-                                (status, processor.has_streamed_final_message())
-                            }),
-                            &request_interrupt
-                        ).and_then(std::convert::identity)
-                    }
-                };
-                match render_result {
-                    Ok(((status, has_final), error)) => {
-                        streamed_final_message_seen = has_final;
-                        let output_failed = error.is_some();
-                        output_errors.extend(error);
-                        unsubscribe = status == CodexStatus::InitiateShutdown;
-                        if unsubscribe || (json_mode && output_failed) {
-                            break;
-                        }
-                    }
-                    Err(message) => {
-                        stream_error = Some(message);
-                        break;
-                    }
-                }
-            }
+            session.follow_turn(&mut client, &mut bootstrap_events, &exec_span, task_id).await;
         }
-        Err(message) => stream_error = Some(message),
+        Err(message) => session.outcome.stream_error = Some(message),
     }
 
-    if !terminal_notification_seen && stream_error.is_none() {
-        stream_error = Some(
-            "in-process app-server event stream closed before the turn reached a terminal state"
-                .to_owned(),
-        );
-    }
-    if let Some(message) = stream_error.clone()
-        && let Ok(((), error)) = wait_for!(
-            output.run(move |processor| processor.process_event_stream_error(message)),
-            || None
-        ).and_then(std::convert::identity)
-    {
-        output_errors.extend(error);
-    }
-
-    // Canonical stdout does not depend on unsubscribe or persistence cleanup.
-    // Keep the bound artifact behind client shutdown so surviving tool work
-    // does not get an earlier opportunity to overwrite the published file.
-    match wait_for!(output.run(|processor| processor.print_final_stdout()), || None)
-        .and_then(std::convert::identity)
-    {
-        Ok((result, error)) => {
-            output_errors.extend(result.err());
-            output_errors.extend(error);
-        }
-        Err(message) => {
-            stream_error.get_or_insert(message);
-        }
-    }
-    if unsubscribe && let Err(error) = wait_for!(
-        request_shutdown(&client, &mut request_ids, &primary_thread_id_for_span),
-        || None
-    ).and_then(std::convert::identity) {
-        warn!(target: crate::EXEC_LOG_TARGET, "thread/unsubscribe failed during shutdown: {error}");
-    }
-
-    // Submit cleanup exactly once and retain its owner even if observation
-    // expires. Dropping the observer never claims server or DB settlement.
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    let cleanup = tokio::spawn(async move {
-        let result = client.shutdown_until_complete().await;
-        let _ = shutdown_tx.send(result);
-        if let Some(state_db) = state_db {
-            state_db.stop_backfill_worker().await;
-        }
-    });
-    let shutdown_error = match wait_for!(shutdown_rx, || None) {
-        Ok(Ok(result)) => result.err().map(|error| error.to_string()),
-        Ok(Err(error)) => Some(format!("session cleanup owner stopped early: {error}")),
-        Err(_) => None,
-    };
-    match wait_for!(
-        output.run(move |processor| processor.print_final_output(last_message_output)),
-        || None
-    ).and_then(std::convert::identity) {
-        Ok((result, error)) => {
-            output_errors.extend(result.err());
-            output_errors.extend(error);
-        }
-        Err(message) => {
-            stream_error.get_or_insert(message);
-        }
-    }
-    let (shutdown_error, cleanup_finished) = match wait_for!(cleanup, || None) {
-        Ok(Ok(())) => (shutdown_error, true),
-        Ok(Err(error)) => (shutdown_error.or_else(|| Some(format!("session cleanup failed: {error}"))), false),
-        Err(_) => (shutdown_error, false),
-    };
-    if let Some(error) = shutdown_error.clone() {
-        error_seen = true;
-        match wait_for!(
-            output.run(move |processor| processor.process_invocation_error(error)),
-            || None
-        ).and_then(std::convert::identity) {
-            Ok(((), error)) => output_errors.extend(error),
-            Err(message) => {
-                stream_error.get_or_insert(message);
-            }
-        }
-    }
-    if let Some(reason) = interrupts.forced {
+    let Settlement { shutdown_error, cleanup_finished } =
+        session.settle(client, state_db, last_message_output).await;
+    if let Some(reason) = session.interrupts.forced {
         return Err(ExecForcedShutdown(reason).into());
     }
     if cleanup_finished && shutdown_error.is_none()
@@ -567,6 +307,7 @@ pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> 
     {
         warn!(target: crate::EXEC_LOG_TARGET, "runtime observation journal drain was not confirmed");
     }
+    let ExecOutcome { error_seen, stream_error, output_errors, .. } = session.outcome;
     if !output_errors.is_empty() {
         let mut errors = output_errors.into_iter().map(|error| error.to_string()).collect::<Vec<_>>();
         errors.extend(shutdown_error);

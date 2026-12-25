@@ -2,6 +2,7 @@
 
 use codex_app_server_protocol::TurnInterruptResponse;
 use tokio::sync::mpsc;
+use tracing::Instrument;
 use tracing::warn;
 
 pub(super) type PendingInterrupt = std::pin::Pin<
@@ -19,8 +20,8 @@ impl std::fmt::Display for ExecForcedShutdown {
 
 impl std::error::Error for ExecForcedShutdown {}
 
-#[derive(Default)]
 pub(super) struct ExecInterrupts {
+    interrupt_rx: mpsc::Receiver<()>,
     pub(super) requested: bool,
     channel_closed: bool,
     interrupt_dispatched: bool,
@@ -30,13 +31,39 @@ pub(super) struct ExecInterrupts {
 }
 
 impl ExecInterrupts {
+    /// Watch for interrupts until this owner is dropped.
+    pub(super) fn listen() -> Self {
+        // Only the first and second pending signals change shutdown behavior.
+        let (interrupt_tx, interrupt_rx) = mpsc::channel::<()>(2);
+        tokio::spawn(
+            async move {
+                while tokio::signal::ctrl_c().await.is_ok() {
+                    tracing::debug!(target: crate::EXEC_LOG_TARGET, "Keyboard interrupt");
+                    match interrupt_tx.try_send(()) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(())) => {}
+                        Err(mpsc::error::TrySendError::Closed(())) => break,
+                    }
+                }
+            }
+            .in_current_span(),
+        );
+        Self {
+            interrupt_rx,
+            requested: false,
+            channel_closed: false,
+            interrupt_dispatched: false,
+            pending: None,
+            deadline: None,
+            forced: None,
+        }
+    }
+
     /// All post-listener waits share the same deadline. If the first signal
     /// arrives during turn/start, arm the deadline immediately; dispatch
     /// turn/interrupt once the newly reserved ID is known.
     pub(super) async fn wait_for<T>(
         &mut self,
         operation: impl std::future::Future<Output = T>,
-        interrupt_rx: &mut mpsc::Receiver<()>,
         mut request_interrupt: impl FnMut() -> Option<PendingInterrupt>,
     ) -> Result<T, String> {
         if let Some(reason) = &self.forced {
@@ -58,7 +85,7 @@ impl ExecInterrupts {
                         None => std::future::pending().await,
                     }
                 } => break "interruption deadline expired; turn or shutdown settlement remains unconfirmed",
-                signal = interrupt_rx.recv(), if !self.channel_closed => {
+                signal = self.interrupt_rx.recv(), if !self.channel_closed => {
                     if signal.is_none() {
                         self.channel_closed = true;
                     } else if self.requested {
