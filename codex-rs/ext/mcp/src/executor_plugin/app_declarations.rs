@@ -1,4 +1,4 @@
-//! Executor-backed connector declaration loading.
+//! Owns reading the app declarations of a plugin in an execution environment.
 
 use codex_connectors::parse_plugin_app_config;
 use codex_core_plugins::ResolvedExecutorPlugin;
@@ -17,7 +17,7 @@ const APP_CONFIG_READ_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Failure to load connector declarations from an executor plugin.
 #[derive(Debug, Error)]
-pub enum LoadExecutorPluginConnectorsError {
+pub(super) enum LoadExecutorPluginConnectorsError {
     #[error("failed to read app config for selected plugin `{plugin_id}` at `{path}`: {source}")]
     ReadConfig {
         plugin_id: String,
@@ -35,7 +35,7 @@ pub enum LoadExecutorPluginConnectorsError {
 }
 
 /// Returns the connector declarations contributed by `plugin`.
-pub async fn load_executor_plugin_connectors(
+pub(super) async fn load_executor_plugin_connectors(
     plugin: &ResolvedExecutorPlugin,
 ) -> Result<Vec<AppDeclaration>, LoadExecutorPluginConnectorsError> {
     let resolved_plugin = plugin.plugin();

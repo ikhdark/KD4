@@ -1,5 +1,3 @@
-use codex_connectors_extension::LoadExecutorPluginConnectorsError;
-use codex_connectors_extension::load_executor_plugin_connectors;
 use codex_core_plugins::ExecutorPluginProvider;
 use codex_core_plugins::ExecutorPluginProviderError;
 use codex_exec_server::Environment;
@@ -23,8 +21,11 @@ use std::sync::Weak;
 use std::time::Duration;
 use std::time::Instant;
 
+use self::app_declarations::LoadExecutorPluginConnectorsError;
+use self::app_declarations::load_executor_plugin_connectors;
 use self::provider::load_executor_plugin_mcp_servers;
 
+mod app_declarations;
 mod provider;
 
 /// Frozen MCP and connector declarations for one selected package.

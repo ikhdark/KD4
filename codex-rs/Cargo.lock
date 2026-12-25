@@ -1469,19 +1469,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "codex-connectors-extension"
-version = "0.0.0"
-dependencies = [
- "codex-connectors",
- "codex-core-plugins",
- "codex-plugin",
- "codex-utils-path-uri",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
 name = "codex-context-fragments"
 version = "0.0.0"
 dependencies = [
@@ -2032,7 +2019,7 @@ name = "codex-mcp-extension"
 version = "0.0.0"
 dependencies = [
  "codex-config",
- "codex-connectors-extension",
+ "codex-connectors",
  "codex-core-plugins",
  "codex-exec-server",
  "codex-extension-api",
@@ -2044,6 +2031,7 @@ dependencies = [
  "futures",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 

@@ -16,7 +16,7 @@ workspace = true
 codex-runtime-config = { workspace = true }
 codex-core-plugins = { workspace = true }
 codex-config = { workspace = true }
-codex-connectors-extension = { workspace = true }
+codex-connectors = { workspace = true }
 codex-exec-server = { workspace = true }
 codex-extension-api = { workspace = true }
 codex-mcp = { workspace = true }
@@ -26,4 +26,5 @@ codex-utils-path-uri = { workspace = true }
 futures = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
 tracing = { workspace = true }
