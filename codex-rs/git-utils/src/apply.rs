@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 use crate::DISABLED_HOOKS_PATH;
 use crate::git_path::git_path_line;
+use crate::git_path::os_string_from_git_bytes;
 use crate::operations::read::git_diagnostic;
 use crate::operations::DEFAULT_GIT_OUTPUT_LIMIT;
 use crate::operations::GitCommandControl;
@@ -256,9 +257,9 @@ fn git_output_error(action: &str, output: &std::process::Output) -> io::Error {
 }
 
 fn git_path_from_line(bytes: &[u8]) -> io::Result<PathBuf> {
-    git_path_line(bytes)
-        .map(|path| PathBuf::from(os_string_from_git_path_bytes(path.to_vec())))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expected a Git pathname line"))
+    let path = git_path_line(bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "expected a Git pathname line"))?;
+    decode_git_path(path).map(PathBuf::from)
 }
 
 fn quote_shell(s: &str) -> String {
@@ -288,13 +289,12 @@ fn render_command_for_log(cwd: &Path, git_cfg: &[String], args: &[OsString]) -> 
     )
 }
 
-#[cfg(unix)]
-fn os_string_from_git_path_bytes(bytes: Vec<u8>) -> OsString {
-    use std::os::unix::ffi::OsStringExt;
-    OsString::from_vec(bytes)
-}
-
-#[cfg(not(unix))]
-fn os_string_from_git_path_bytes(bytes: Vec<u8>) -> OsString {
-    OsString::from(String::from_utf8_lossy(&bytes).into_owned())
+/// Refuse a path that cannot be named exactly: a substitute could be another file.
+fn decode_git_path(bytes: &[u8]) -> io::Result<OsString> {
+    os_string_from_git_bytes(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Git path is not valid UTF-8: {}", bytes.escape_ascii()),
+        )
+    })
 }

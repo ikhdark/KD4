@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use super::apply_git_command;
 use super::git_output_error;
 use super::git_path_from_line;
-use super::os_string_from_git_path_bytes;
 use super::run_git_output_os;
+use crate::git_path::os_string_from_git_bytes;
 use crate::operations::DEFAULT_GIT_OUTPUT_LIMIT;
 use crate::operations::GitCommandControl;
 
@@ -215,7 +215,10 @@ fn exact_index_paths(
             let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
                 continue;
             };
-            let path = os_string_from_git_path_bytes(entry[tab + 1..].to_vec());
+            // An entry without an exact name is not one of the selected paths.
+            let Ok(path) = os_string_from_git_bytes(&entry[tab + 1..]) else {
+                continue;
+            };
             if selected.contains(&path) {
                 if entry[..tab].starts_with(b"160000 ") {
                     gitlinks.insert(path);

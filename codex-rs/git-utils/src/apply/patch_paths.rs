@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 
-use super::os_string_from_git_path_bytes;
+use super::decode_git_path;
 use super::run_git_output_os;
 use crate::operations::GitCommandControl;
 
@@ -47,9 +47,9 @@ pub(super) fn collect_patch_paths(
     }
     args.push(patch_path.as_os_str().to_os_string());
     let output = run_git_output_os(git_root, git_cfg, &args, &[], None, control)?;
-    let sections = patch_git_sections(diff);
+    let sections = patch_git_sections(diff)?;
     if output.status.success()
-        && let Some(mut changed) = parse_numstat_paths(&output.stdout)
+        && let Some(mut changed) = parse_numstat_paths(&output.stdout)?
     {
         let mut prepare = changed.clone();
         let mut rename_sources = BTreeSet::new();
@@ -83,20 +83,29 @@ pub(super) fn collect_patch_paths(
     })
 }
 
-fn parse_numstat_paths(output: &[u8]) -> Option<BTreeSet<OsString>> {
-    let mut cursor = 0;
+fn parse_numstat_paths(output: &[u8]) -> io::Result<Option<BTreeSet<OsString>>> {
+    let Some(raw_paths) = numstat_path_bytes(output) else {
+        return Ok(None);
+    };
     let mut paths = BTreeSet::new();
+    for raw_path in raw_paths {
+        paths.extend(safe_git_path(raw_path)?);
+    }
+    Ok(Some(paths))
+}
+
+fn numstat_path_bytes(output: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut cursor = 0;
+    let mut paths = Vec::new();
     while cursor < output.len() {
         let _added = take_delimited(output, &mut cursor, b'\t')?;
         let _deleted = take_delimited(output, &mut cursor, b'\t')?;
         let first_path = take_delimited(output, &mut cursor, 0)?;
         if first_path.is_empty() {
-            let old_path = take_delimited(output, &mut cursor, 0)?;
-            let new_path = take_delimited(output, &mut cursor, 0)?;
-            insert_safe_git_path(&mut paths, old_path);
-            insert_safe_git_path(&mut paths, new_path);
+            paths.push(take_delimited(output, &mut cursor, 0)?);
+            paths.push(take_delimited(output, &mut cursor, 0)?);
         } else {
-            insert_safe_git_path(&mut paths, first_path);
+            paths.push(first_path);
         }
     }
     Some(paths)
@@ -113,28 +122,22 @@ fn take_delimited<'a>(input: &'a [u8], cursor: &mut usize, delimiter: u8) -> Opt
     Some(&input[start..end])
 }
 
-fn insert_safe_git_path(paths: &mut BTreeSet<OsString>, raw_path: &[u8]) {
-    if let Some(path) = safe_git_path(raw_path) {
-        paths.insert(path);
-    }
-}
-
-fn safe_git_path(raw_path: &[u8]) -> Option<OsString> {
+fn safe_git_path(raw_path: &[u8]) -> io::Result<Option<OsString>> {
     if raw_path.is_empty()
         || raw_path.contains(&0)
         || raw_path.split(|byte| *byte == b'/').any(|part| part == b"." || part == b"..")
     {
-        return None;
+        return Ok(None);
     }
     #[cfg(windows)]
-    if raw_path.contains(&b'\\') || std::str::from_utf8(raw_path).is_err() {
-        return None;
+    if raw_path.contains(&b'\\') {
+        return Ok(None);
     }
-    let path = os_string_from_git_path_bytes(raw_path.to_vec());
-    Path::new(&path)
+    let path = decode_git_path(raw_path)?;
+    Ok(Path::new(&path)
         .components()
         .all(|component| matches!(component, std::path::Component::Normal(_)))
-        .then_some(path)
+        .then_some(path))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,7 +163,7 @@ fn paths_from_sections(sections: Vec<PatchSection>) -> BTreeSet<OsString> {
     paths
 }
 
-fn patch_git_sections(diff: &str) -> Vec<PatchSection> {
+fn patch_git_sections(diff: &str) -> io::Result<Vec<PatchSection>> {
     let mut sections = Vec::new();
     let mut lines = diff.lines().peekable();
     while let Some(line) = lines.next() {
@@ -177,7 +180,9 @@ fn patch_git_sections(diff: &str) -> Vec<PatchSection> {
                 .or_else(|| next.strip_prefix("copy from ").map(|path| (TransferKind::Copy, path)))
             {
                 old_transfer = whole_git_path(path)
-                    .and_then(|path| safe_git_path(&path))
+                    .map(|path| safe_git_path(&path))
+                    .transpose()?
+                    .flatten()
                     .map(|path| (kind, path));
             } else if let Some((kind, path)) = next
                 .strip_prefix("rename to ")
@@ -185,12 +190,14 @@ fn patch_git_sections(diff: &str) -> Vec<PatchSection> {
                 .or_else(|| next.strip_prefix("copy to ").map(|path| (TransferKind::Copy, path)))
             {
                 new_transfer = whole_git_path(path)
-                    .and_then(|path| safe_git_path(&path))
+                    .map(|path| safe_git_path(&path))
+                    .transpose()?
+                    .flatten()
                     .map(|path| (kind, path));
             } else if let Some(old) = next.strip_prefix("--- ") {
                 lines.next();
                 if let Some(new) = lines.peek().and_then(|next| next.strip_prefix("+++ ")) {
-                    unified_paths = Some((unified_git_path(old, b"a/"), unified_git_path(new, b"b/")));
+                    unified_paths = Some((unified_git_path(old, b"a/")?, unified_git_path(new, b"b/")?));
                     lines.next();
                 }
                 break;
@@ -212,16 +219,16 @@ fn patch_git_sections(diff: &str) -> Vec<PatchSection> {
             .map(|((kind, old), (_, new))| (kind, old, new));
         let paths = if transition.is_some() {
             (None, None)
+        } else if let Some(paths) = unified_paths {
+            paths
+        } else if let Some((old, new)) = parse_diff_git_paths(header) {
+            (header_git_path(&old, b"a/")?, header_git_path(&new, b"b/")?)
         } else {
-            unified_paths.unwrap_or_else(|| {
-                parse_diff_git_paths(header)
-                    .map(|(old, new)| (header_git_path(&old, b"a/"), header_git_path(&new, b"b/")))
-                    .unwrap_or_default()
-            })
+            (None, None)
         };
         sections.push(PatchSection { paths, transition });
     }
-    sections
+    Ok(sections)
 }
 
 pub(crate) fn parse_diff_git_paths(line: &str) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -291,20 +298,22 @@ fn whole_git_path(path: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn unified_git_path(path: &str, prefix: &[u8]) -> Option<OsString> {
+fn unified_git_path(path: &str, prefix: &[u8]) -> io::Result<Option<OsString>> {
     if path.starts_with('"') {
-        let (path, _) = c_quoted_git_path(path)?;
-        header_git_path(&path, prefix)
+        match c_quoted_git_path(path) {
+            Some((path, _)) => header_git_path(&path, prefix),
+            None => Ok(None),
+        }
     } else {
         // Git terminates an unquoted path containing spaces with a tab.
-        let path = path.split('\t').next()?;
+        let path = path.split_once('\t').map_or(path, |(path, _)| path);
         header_git_path(path.as_bytes(), prefix)
     }
 }
 
-fn header_git_path(path: &[u8], prefix: &[u8]) -> Option<OsString> {
+fn header_git_path(path: &[u8], prefix: &[u8]) -> io::Result<Option<OsString>> {
     if path == b"/dev/null" {
-        return None;
+        return Ok(None);
     }
     safe_git_path(path.strip_prefix(prefix).unwrap_or(path))
 }
