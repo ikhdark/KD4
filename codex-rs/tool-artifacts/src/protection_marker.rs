@@ -100,12 +100,34 @@ fn retention_protection_marker_status(marker: &Path, expected: &[u8]) -> std::io
     }
     match std::fs::symlink_metadata(marker) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("invalid retention protection marker `{}`", marker.display()),
-        )),
+        Ok(_) => Err(invalid_protection_marker(marker)),
         Err(err) => Err(err),
     }
+}
+
+/// The listing's weaker check of a marker: kind and length without the bytes,
+/// so that a scan opens no file per artifact. Eviction verifies the bytes with
+/// `artifact_is_protected_blocking` before it removes anything.
+pub(crate) fn check_listed_protection_marker(
+    marker: &Path,
+    metadata: &std::fs::Metadata,
+) -> std::io::Result<()> {
+    if metadata.is_file()
+        && !metadata_is_reparse_point(metadata)
+        && ArtifactProtection::from_extension(marker.extension().and_then(|extension| extension.to_str()))
+            .is_some_and(|protection| metadata.len() == protection.marker_bytes().len() as u64)
+    {
+        Ok(())
+    } else {
+        Err(invalid_protection_marker(marker))
+    }
+}
+
+fn invalid_protection_marker(marker: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("invalid retention protection marker `{}`", marker.display()),
+    )
 }
 
 pub(crate) fn active_tool_history_protection_path(artifact_path: &Path) -> PathBuf {

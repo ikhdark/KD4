@@ -11,6 +11,7 @@ use crate::artifact_family::{
     artifact_is_protected_blocking, logical_artifact_disk_bytes, logical_artifact_stem,
 };
 use crate::canonical::staging::recover_abandoned_stages;
+use crate::protection_marker::check_listed_protection_marker;
 use crate::retention::index::{ArtifactRetentionRecord, RetentionIndex, normalized_retention_path};
 
 #[derive(Debug)]
@@ -108,23 +109,9 @@ fn listed_retention_record(
     }
     let protected = match marker {
         None => false,
-        Some((marker_path, marker))
-            if marker.is_file()
-                && !metadata_is_reparse_point(marker)
-                && ArtifactProtection::from_extension(
-                    marker_path.extension().and_then(|extension| extension.to_str()),
-                ).is_some_and(|protection| marker.len() == protection.marker_bytes().len() as u64) =>
-        {
+        Some((marker_path, marker)) => {
+            check_listed_protection_marker(marker_path, marker)?;
             true
-        }
-        Some((marker_path, _)) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "invalid retention protection marker `{}`",
-                    marker_path.display()
-                ),
-            ));
         }
     };
     // The scan root is normalized and listing names are exact, so the joined
