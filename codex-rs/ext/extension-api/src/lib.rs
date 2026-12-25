@@ -1,11 +1,10 @@
-mod capabilities;
+//! Owns the contract between the host and its builtin extensions.
+
 mod contributors;
 mod registry;
 mod state;
 mod user_instructions;
 
-pub use capabilities::AgentSpawnFuture;
-pub use capabilities::AgentSpawner;
 pub use codex_protocol::models::ResponseItem;
 pub use codex_tools::ConversationHistory;
 pub use codex_tools::ConversationHistoryRequirement;
