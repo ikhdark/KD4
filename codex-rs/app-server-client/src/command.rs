@@ -1,4 +1,4 @@
-//! Bounded facade commands shared by the embedded and remote workers.
+//! Owns the bounded commands a caller sends to the client worker.
 
 use std::io::Error as IoError;
 use std::io::ErrorKind;

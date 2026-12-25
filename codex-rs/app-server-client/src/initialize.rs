@@ -1,5 +1,4 @@
-//! Shared client capabilities and initialize metadata. `remote::initialize` owns
-//! the wire handshake and validates remote fields before this common projection.
+//! Owns the client capabilities sent and the server metadata kept at initialize.
 
 use codex_app_server_protocol_types::ClientInfo;
 use codex_app_server_protocol_types::InitializeCapabilities;
@@ -10,11 +9,7 @@ use codex_app_server_protocol_types::ServerCapabilities;
 use codex_app_server_protocol_types::ServerLocalWatermark;
 use codex_app_server_protocol_types::ServerRuntimeWarning;
 
-/// Initialize metadata retained uniformly by embedded and remote transports.
-///
-/// The raw result remains available because remote paths may use a different
-/// platform's absolute-path syntax, which cannot be safely deserialized into
-/// this process's platform-specific path type.
+/// Initialize metadata of the embedded server.
 #[derive(Debug, Clone)]
 pub struct AppServerInitializeResponse {
     raw: JsonRpcResult,

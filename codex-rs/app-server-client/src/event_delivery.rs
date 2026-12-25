@@ -1,5 +1,4 @@
-//! Nonblocking channel admission shared by both client transports.
-//! Retention limits, credit, skipped counts and rejection remain transport-owned.
+//! Owns nonblocking admission of one event to the bounded event queue.
 
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::server_notification_requires_delivery;
@@ -42,7 +41,6 @@ pub(super) fn try_deliver<T>(
         return Delivery::Closed(event);
     }
     // Required events cannot overtake a retained event or outstanding marker.
-    // In-process workers pause reads while retaining; remote RPCs must still drain.
     if !pending_empty {
         return match policy {
             DeliveryPolicy::Required => Delivery::Retain(event),

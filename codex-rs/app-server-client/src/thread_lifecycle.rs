@@ -8,7 +8,7 @@ use codex_core::config::Config;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use serde_json::Value;
 
-/// Caller-owned values that vary between embedded and remote app-server transports.
+/// Values the caller sets beside its resolved configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThreadLifecycleOverrides {
     pub cwd: Option<String>,
