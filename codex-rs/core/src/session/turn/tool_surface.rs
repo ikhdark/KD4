@@ -31,7 +31,20 @@ use tracing::instrument;
 use tracing::trace;
 use tracing::trace_span;
 
-pub(super) async fn finalized_router_matches_current_exposure(
+/// Whether a request may keep the router its predecessor finalized.
+pub(super) async fn router_stays_valid(
+    sess: &Session,
+    step_context: &StepContext,
+    router: &ToolRouter,
+    terminal_completion_only: bool,
+) -> bool {
+    // Preserve the last schema surface for the terminal answer.
+    // Dispatch still rejects any invalid model-emitted tool call.
+    terminal_completion_only
+        || finalized_router_matches_current_exposure(sess, step_context, router).await
+}
+
+async fn finalized_router_matches_current_exposure(
     sess: &Session,
     step_context: &StepContext,
     router: &ToolRouter,
@@ -200,17 +213,12 @@ pub(super) async fn choose_request_router(
 ) -> CodexResult<Arc<ToolRouter>> {
     let turn_context = step_context.turn.as_ref();
     let router = match cached_router {
-        Some(router) if terminal_completion_only => {
-            // Preserve the last schema surface for the terminal answer.
-            // Dispatch still rejects any invalid model-emitted tool call.
-            turn_context.turn_timing_state.record_tool_router_reuse();
-            router
-        }
         Some(router)
-            if finalized_router_matches_current_exposure(
+            if router_stays_valid(
                 sess,
                 step_context,
                 router.as_ref(),
+                terminal_completion_only,
             )
             .await =>
         {

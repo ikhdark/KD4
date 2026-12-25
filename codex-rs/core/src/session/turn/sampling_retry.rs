@@ -47,7 +47,7 @@ use super::sampling_attempt::SamplingAttemptProgress;
 use super::sampling_attempt::try_run_sampling_request;
 use super::tool_surface::built_tools;
 use super::tool_surface::choose_request_router;
-use super::tool_surface::finalized_router_matches_current_exposure;
+use super::tool_surface::router_stays_valid;
 
 fn enforce_terminal_prompt_contract(
     prompt: &mut Prompt,
@@ -401,13 +401,13 @@ pub(super) fn run_sampling_request<'a>(
                     .or_cancel(&cancellation_token)
                     .await??;
                 Arc::make_mut(&mut step_context).user_intent_epoch = authoring_epoch;
-                if !terminal_completion_only
-                    && !finalized_router_matches_current_exposure(
-                        sess.as_ref(),
-                        step_context.as_ref(),
-                        router.as_ref(),
-                    )
-                    .await
+                if !router_stays_valid(
+                    sess.as_ref(),
+                    step_context.as_ref(),
+                    router.as_ref(),
+                    terminal_completion_only,
+                )
+                .await
                 {
                     router = built_tools(
                         sess.as_ref(),
