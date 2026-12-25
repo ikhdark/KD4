@@ -27,8 +27,10 @@ mod response_bound;
 mod spec;
 
 use fixture::FixtureListing;
-pub(super) use crate::tools::handlers::missing_path::confirmed_missing;
 use crate::tools::handlers::missing_path::MISSING_PATH_SUGGESTION_TIMEOUT;
+use crate::tools::handlers::missing_path::absence_is_settled;
+use crate::tools::handlers::missing_path::nearest_existing_paths;
+use crate::tools::handlers::missing_path::suggestion_note;
 use response_bound::bounded_listing_json;
 use response_bound::walk_recovery;
 
@@ -201,9 +203,8 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                         && invocation.step_context.turn.file_system_sandbox_policy().has_full_disk_read_access()
                         && let (Ok(missing), Ok(cwd)) = (path.to_abs_path(), cwd_uri.to_abs_path())
                     {
-                        if filesystem.uses_host_native_paths() && missing.as_path().starts_with(cwd.as_path())
-                            && confirmed_missing(missing.as_path().to_owned()).await
-                            && !invocation.cancellation_token.is_cancelled()
+                        if filesystem.uses_host_native_paths()
+                            && absence_is_settled(missing.as_path(), cwd.as_path(), &invocation.cancellation_token).await
                         {
                             return Ok(boxed_tool_output(JsonToolOutput::new(json!({
                                 "path":path.inferred_native_path_string(), "environment_id":environment_id,
@@ -216,14 +217,11 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                             _ = invocation.cancellation_token.cancelled() => Vec::new(),
                             result = tokio::time::timeout(
                                 MISSING_PATH_SUGGESTION_TIMEOUT,
-                                crate::tools::run_blocking_command_analysis(move || {
-                                    codex_command_analysis::command_search::nearest_existing_paths(missing.as_path(), cwd.as_path())
-                                }),
-                            ) => result.ok().and_then(Result::ok).unwrap_or_default(),
+                                nearest_existing_paths(missing.into(), cwd.into()),
+                            ) => result.unwrap_or_default(),
                         };
-                        if !suggestions.is_empty() {
-                            message.push_str("\nPossible existing paths (not verified replacements): ");
-                            message.push_str(&suggestions.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", "));
+                        if let Some(note) = suggestion_note(&suggestions) {
+                            message.push_str(&note);
                         }
                     }
                     return Err(FunctionCallError::RespondToModel(message));

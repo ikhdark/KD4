@@ -10,6 +10,10 @@ use serde_json::json;
 use crate::FunctionCallError;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
+use crate::tools::handlers::missing_path::SUGGESTION_LABEL;
+use crate::tools::handlers::missing_path::absence_is_settled;
+use crate::tools::handlers::missing_path::nearest_existing_paths;
+use crate::tools::handlers::missing_path::suggestion_note;
 use crate::tools::handlers::wait_for_tool_environment;
 use codex_tool_artifacts::source::encoding;
 
@@ -194,25 +198,7 @@ pub(super) async fn read_environment_file(
                 else {
                     return Vec::new();
                 };
-                crate::tools::run_blocking_command_analysis(move || {
-                    codex_command_analysis::command_search::nearest_existing_paths(missing.as_path(), cwd.as_path())
-                })
-                .await
-                .unwrap_or_default()
-            };
-            const SUGGESTION_LABEL: &str = "Possible existing paths (not verified replacements):";
-            let suggestion_note = async |kind: std::io::ErrorKind| -> Option<String> {
-                let suggestions = existing_suggestions(kind).await;
-                (!suggestions.is_empty()).then(|| {
-                    format!(
-                        "\n{SUGGESTION_LABEL} {}",
-                        suggestions
-                            .iter()
-                            .map(|path| path.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                })
+                nearest_existing_paths(missing.into(), cwd.into()).await
             };
             // A read that failed because the path does not exist is answered
             // here: metadata would only repeat the same NotFound.
@@ -233,9 +219,9 @@ pub(super) async fn read_environment_file(
                     && fs.uses_host_native_paths()
                     && turn.file_system_sandbox_policy().has_full_disk_read_access()
                     && let Ok(local) = path.to_abs_path()
-                    && local.as_path().starts_with(environment.native_cwd().as_path())
-                    && super::super::list_files::confirmed_missing(local.as_path().to_owned()).await
-                    && !invocation.cancellation_token.is_cancelled()
+                    && absence_is_settled(
+                        local.as_path(), environment.native_cwd().as_path(), &invocation.cancellation_token,
+                    ).await
                 {
                     observed = true;
                 }
@@ -285,7 +271,7 @@ pub(super) async fn read_environment_file(
                     crate::tools::context::ensure_exact_model_delivery(&output, invocation)?;
                     return Ok(EnvironmentFileRead::Ranges(output));
                 }
-                let note = suggestion_note(err.kind()).await.unwrap_or_default();
+                let note = suggestion_note(&existing_suggestions(err.kind()).await).unwrap_or_default();
                 let mut error = codex_protocol::tool_failure::ToolFailure::no_effects(
                     codex_protocol::tool_failure::ToolFailureCode::Failed,
                     format!("{}{note}", primary_error.unwrap_or_else(|| format!("unable to read {native_path}"))),
@@ -308,7 +294,7 @@ pub(super) async fn read_environment_file(
                         "unable to locate {}: {err}",
                         path.inferred_native_path_string()
                     );
-                    if let Some(note) = suggestion_note(err.kind()).await {
+                    if let Some(note) = suggestion_note(&existing_suggestions(err.kind()).await) {
                         message.push_str(&note);
                     }
                     return Err(diagnostic_error(message));
