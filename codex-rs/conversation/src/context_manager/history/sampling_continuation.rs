@@ -10,7 +10,7 @@ use crate::context_manager::history::PreparedHistoryProjection;
 use crate::context_manager::history::PreparedPromptInput;
 use crate::context_manager::history::is_user_turn_boundary;
 use crate::context_manager::history::prepared_cache::PreparedHistoryFingerprint;
-use crate::context_manager::history::prepared_cache::PreparedPromptItems;
+use crate::context_manager::history::prepared_cache::PreparedItemSet;
 use crate::stable_context::StableContextManifest;
 use crate::tool_history::SamplingProjectionAnchor;
 use crate::tool_history::ToolHistoryProjection;
@@ -67,83 +67,29 @@ pub(super) fn apply_tool_history_projection(
     continuation: Option<&SamplingProjectionCacheEntry>,
 ) -> PreparedPromptInput {
     let prepared = &mut input.projection;
-    let prepared_items = prepared.items.shared();
-    let prepared_unreplaced_items = if prepared
-        .unreplaced_items
-        .shares_storage_with(&prepared.items)
-    {
-        Arc::clone(&prepared_items)
-    } else {
-        prepared.unreplaced_items.shared()
-    };
-    let prepared_fallback_items = prepared.fallback_items.shared();
-    let prepared_unreplaced_fallback_items = if prepared
-        .unreplaced_fallback_items
-        .shares_storage_with(&prepared.fallback_items)
-    {
-        Arc::clone(&prepared_fallback_items)
-    } else {
-        prepared.unreplaced_fallback_items.shared()
-    };
-    if Arc::ptr_eq(&projection.items, &prepared_items)
-        && Arc::ptr_eq(&projection.unreplaced_items, &prepared_unreplaced_items)
+    let projected = [
+        projection.items,
+        fallback_projection.items,
+        projection.unreplaced_items,
+        fallback_projection.unreplaced_items,
+    ];
+    if projected.iter().zip(&prepared.item_set.shared_projections())
+        .all(|(projected, prepared)| Arc::ptr_eq(projected, prepared))
         && projection.substitutions.as_ref() == prepared.tool_history_substitutions.as_ref()
-        && Arc::ptr_eq(&fallback_projection.items, &prepared_fallback_items)
-        && Arc::ptr_eq(
-            &fallback_projection.unreplaced_items,
-            &prepared_unreplaced_fallback_items,
-        )
         && fallback_projection.substitutions.as_ref()
             == prepared.fallback_tool_history_substitutions.as_ref()
     {
         return input;
     }
 
-    let projected_items = projection.items;
-    let projected_unreplaced_items = projection.unreplaced_items;
-    let fallback_projected_items = fallback_projection.items;
-    let fallback_projected_unreplaced_items = fallback_projection.unreplaced_items;
-
-    let items = PreparedPromptItems::from_shared(Arc::clone(&projected_items));
-    let unreplaced_items = if Arc::ptr_eq(&projected_unreplaced_items, &projected_items) {
-        items.clone()
-    } else {
-        PreparedPromptItems::from_shared(Arc::clone(&projected_unreplaced_items))
-    };
-    let fallback_items = if Arc::ptr_eq(&fallback_projected_items, &projected_items) {
-        items.clone()
-    } else if Arc::ptr_eq(&fallback_projected_items, &projected_unreplaced_items) {
-        unreplaced_items.clone()
-    } else {
-        PreparedPromptItems::from_shared(Arc::clone(&fallback_projected_items))
-    };
-    let unreplaced_fallback_items =
-        if Arc::ptr_eq(&fallback_projected_unreplaced_items, &projected_items) {
-            items.clone()
-        } else if Arc::ptr_eq(
-            &fallback_projected_unreplaced_items,
-            &projected_unreplaced_items,
-        ) {
-            unreplaced_items.clone()
-        } else if Arc::ptr_eq(
-            &fallback_projected_unreplaced_items,
-            &fallback_projected_items,
-        ) {
-            fallback_items.clone()
-        } else {
-            PreparedPromptItems::from_shared(Arc::clone(&fallback_projected_unreplaced_items))
-        };
-
-    prepared.items = items;
-    prepared.unreplaced_items = unreplaced_items;
+    prepared.item_set = PreparedItemSet::from_shared(&projected);
     prepared.tool_history_substitutions = projection.substitutions;
-    prepared.fallback_items = fallback_items;
-    prepared.unreplaced_fallback_items = unreplaced_fallback_items;
     prepared.fallback_tool_history_substitutions = fallback_projection.substitutions;
     let metadata = continuation
         .filter(|entry| entry.metadata_matches(prepared))
         .and_then(|entry| {
             let tail = prepared
+                .item_set
                 .items
                 .as_slice()
                 .get(entry.anchor.projection.items.len()..)?;
@@ -171,11 +117,11 @@ pub(super) fn apply_tool_history_projection(
         prepared.fingerprint = Some(fingerprint);
     } else {
         prompt_provenance = PromptProvenanceSidecar::from_assembled_items(
-            prepared.items.as_slice(),
+            prepared.item_set.items.as_slice(),
             &prepared.stable_context_manifest,
         );
         prepared.fingerprint = PreparedHistoryFingerprint::new(
-            prepared.items.as_slice(),
+            prepared.item_set.items.as_slice(),
             &prepared.stable_context_manifest,
             prepared.policy,
         )

@@ -81,7 +81,7 @@ impl ContextManager {
         }
         // Estimates need only the projected items. Do not pin a second
         // reference to the scratch history and force normalization to copy it.
-        let items = source.prepare_history_projection(policy).items.shared();
+        let items = source.prepare_history_projection(policy).item_set.items.shared();
         if hypothetical {
             *self.hypothetical_sampling_estimate
                 .lock()

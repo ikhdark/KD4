@@ -1,4 +1,5 @@
 use super::ContextManager;
+use super::prepared_prompt::SharedPromptProjections;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
@@ -38,7 +39,7 @@ struct PreparedPromptItemsInner {
 pub(super) struct PreparedPromptItems(Arc<PreparedPromptItemsInner>);
 
 impl PreparedPromptItems {
-    pub(super) fn from_shared(items: Arc<[ResponseItem]>) -> Self {
+    fn from_shared(items: Arc<[ResponseItem]>) -> Self {
         Self(Arc::new(PreparedPromptItemsInner {
             len: items.len(),
             source: StdMutex::new(None),
@@ -117,10 +118,82 @@ impl PreparedPromptItems {
         self.flattened().as_ref()
     }
 
-    pub(super) fn shares_storage_with(&self, other: &Self) -> bool {
+    fn shares_storage_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+}
+
+/// The four projections of one prepared history. Those that share storage keep
+/// sharing it through every change, so that each array is flattened and sent once.
+#[derive(Clone, Debug)]
+pub(super) struct PreparedItemSet {
+    pub(super) items: PreparedPromptItems,
+    pub(super) fallback_items: PreparedPromptItems,
+    unreplaced_items: PreparedPromptItems,
+    unreplaced_fallback_items: PreparedPromptItems,
+}
+
+impl PreparedItemSet {
+    pub(super) fn from_shared(projections: &SharedPromptProjections) -> Self {
+        let [items, fallback_items, unreplaced_items, unreplaced_fallback_items] = projections;
+        Self::map_distinct(
+            [items, fallback_items, unreplaced_items, unreplaced_fallback_items],
+            Arc::ptr_eq,
+            |items| PreparedPromptItems::from_shared(Arc::clone(items)),
+        )
+    }
+
+    fn appended(&self, suffix: &Arc<[ResponseItem]>) -> Self {
+        let Self { items, fallback_items, unreplaced_items, unreplaced_fallback_items } = self;
+        Self::map_distinct(
+            [items, fallback_items, unreplaced_items, unreplaced_fallback_items],
+            PreparedPromptItems::shares_storage_with,
+            |items| items.appended(Arc::clone(suffix)),
+        )
+    }
+
+    /// The projections in `Prompt` input order. Equal storage gives equal pointers.
+    pub(super) fn shared_projections(&self) -> SharedPromptProjections {
+        let Self { items, fallback_items, unreplaced_items, unreplaced_fallback_items } = self;
+        [items, fallback_items, unreplaced_items, unreplaced_fallback_items]
+            .map(PreparedPromptItems::shared)
+    }
+
+    fn map_distinct<T>(
+        [items, fallback, unreplaced, unreplaced_fallback]: [&T; 4],
+        same: impl Fn(&T, &T) -> bool,
+        build: impl Fn(&T) -> PreparedPromptItems,
+    ) -> Self {
+        let new_items = build(items);
+        let new_fallback = if same(fallback, items) {
+            new_items.clone()
+        } else {
+            build(fallback)
+        };
+        let new_unreplaced = if same(unreplaced, items) {
+            new_items.clone()
+        } else if same(unreplaced, fallback) {
+            new_fallback.clone()
+        } else {
+            build(unreplaced)
+        };
+        let new_unreplaced_fallback = if same(unreplaced_fallback, items) {
+            new_items.clone()
+        } else if same(unreplaced_fallback, fallback) {
+            new_fallback.clone()
+        } else if same(unreplaced_fallback, unreplaced) {
+            new_unreplaced.clone()
+        } else {
+            build(unreplaced_fallback)
+        };
+        Self {
+            items: new_items,
+            fallback_items: new_fallback,
+            unreplaced_items: new_unreplaced,
+            unreplaced_fallback_items: new_unreplaced_fallback,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -294,58 +367,7 @@ impl ContextManager {
             return Some(preserved_policy);
         }
         let append = Arc::<[ResponseItem]>::from(&self.items[pending.start..]);
-        let items = entry.prepared.items.appended(Arc::clone(&append));
-        let fallback_items = if entry
-            .prepared
-            .fallback_items
-            .shares_storage_with(&entry.prepared.items)
-        {
-            items.clone()
-        } else {
-            entry.prepared.fallback_items.appended(Arc::clone(&append))
-        };
-        let unreplaced_items = if entry
-            .prepared
-            .unreplaced_items
-            .shares_storage_with(&entry.prepared.items)
-        {
-            items.clone()
-        } else if entry
-            .prepared
-            .unreplaced_items
-            .shares_storage_with(&entry.prepared.fallback_items)
-        {
-            fallback_items.clone()
-        } else {
-            entry
-                .prepared
-                .unreplaced_items
-                .appended(Arc::clone(&append))
-        };
-        let unreplaced_fallback_items = if entry
-            .prepared
-            .unreplaced_fallback_items
-            .shares_storage_with(&entry.prepared.items)
-        {
-            items.clone()
-        } else if entry
-            .prepared
-            .unreplaced_fallback_items
-            .shares_storage_with(&entry.prepared.fallback_items)
-        {
-            fallback_items.clone()
-        } else if entry
-            .prepared
-            .unreplaced_fallback_items
-            .shares_storage_with(&entry.prepared.unreplaced_items)
-        {
-            unreplaced_items.clone()
-        } else {
-            entry
-                .prepared
-                .unreplaced_fallback_items
-                .appended(Arc::clone(&append))
-        };
+        let item_set = entry.prepared.item_set.appended(&append);
         let fingerprint = entry.prepared.fingerprint.as_ref()?.append(&append).ok()?;
         let preserved_policy = entry.prepared.policy;
         let mut prompt_provenance = entry
@@ -362,10 +384,7 @@ impl ContextManager {
             source_items: Arc::downgrade(&self.items),
             projection_revision: self.projection_revision,
             prepared: PreparedHistoryProjection {
-                items,
-                fallback_items,
-                unreplaced_items,
-                unreplaced_fallback_items,
+                item_set,
                 tool_history_substitutions: entry.prepared.tool_history_substitutions,
                 fallback_tool_history_substitutions: entry
                     .prepared
@@ -396,10 +415,7 @@ pub struct PreparedHistoryPolicy {
 // Cache the prepared projection without pinning the canonical transcript or ledger.
 #[derive(Clone, Debug)]
 pub(super) struct PreparedHistoryProjection {
-    pub(super) items: PreparedPromptItems,
-    pub(super) fallback_items: PreparedPromptItems,
-    pub(super) unreplaced_items: PreparedPromptItems,
-    pub(super) unreplaced_fallback_items: PreparedPromptItems,
+    pub(super) item_set: PreparedItemSet,
     pub(super) tool_history_substitutions: Arc<[ToolHistorySubstitution]>,
     pub(super) fallback_tool_history_substitutions: Arc<[ToolHistorySubstitution]>,
     pub(super) stable_context_manifest: StableContextManifest,

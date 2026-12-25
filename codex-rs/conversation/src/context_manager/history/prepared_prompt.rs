@@ -34,15 +34,15 @@ impl PreparedPromptInput {
     }
 
     pub fn items(&self) -> &[ResponseItem] {
-        self.projection.items.as_slice()
+        self.projection.item_set.items.as_slice()
     }
 
     pub fn shared_items(&self) -> Arc<[ResponseItem]> {
-        self.projection.items.shared()
+        self.projection.item_set.items.shared()
     }
 
     pub fn shared_fallback_items(&self) -> Arc<[ResponseItem]> {
-        self.projection.fallback_items.shared()
+        self.projection.item_set.fallback_items.shared()
     }
 
 
@@ -76,11 +76,6 @@ impl PreparedPromptInput {
     /// prefix. Projections sharing storage share one flattened copy, which is
     /// also the one retry bookkeeping holds.
     pub fn shared_prompt_projections(&self) -> SharedPromptProjections {
-        [
-            self.projection.items.shared(),
-            self.projection.fallback_items.shared(),
-            self.projection.unreplaced_items.shared(),
-            self.projection.unreplaced_fallback_items.shared(),
-        ]
+        self.projection.item_set.shared_projections()
     }
 }

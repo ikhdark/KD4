@@ -3,7 +3,7 @@
 use super::ContextManager;
 use super::is_user_turn_boundary;
 use super::prepared_cache::PreparedHistoryFingerprint;
-use super::prepared_cache::PreparedPromptItems;
+use super::prepared_cache::PreparedItemSet;
 use super::PreparedHistoryCacheEntry;
 use super::PreparedHistoryPolicy;
 use super::PreparedHistoryProjection;
@@ -175,14 +175,8 @@ impl ContextManager {
         );
         let fingerprint =
             PreparedHistoryFingerprint::new(&items, &projection.manifest, policy).ok();
-        let projected_items = items;
-        let items = PreparedPromptItems::from_shared(Arc::clone(&projected_items));
-        let fallback_items = items.clone();
         let prepared = PreparedHistoryProjection {
-            unreplaced_items: items.clone(),
-            unreplaced_fallback_items: fallback_items.clone(),
-            items,
-            fallback_items,
+            item_set: PreparedItemSet::from_shared(&std::array::from_fn(|_| Arc::clone(&items))),
             tool_history_substitutions: Arc::from([]),
             fallback_tool_history_substitutions: Arc::from([]),
             stable_context_manifest: projection.manifest,
