@@ -1,4 +1,4 @@
-//! Owns pricing a history rewrite caused by retirement.
+//! Owns pricing a history rewrite caused by retirement, and proposing cheaper later cuts.
 
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::models::ResponseItem;

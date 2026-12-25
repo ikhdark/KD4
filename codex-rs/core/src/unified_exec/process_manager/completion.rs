@@ -1,4 +1,4 @@
-//! Finishing an exited process: waiting for terminal completion, acknowledging output, retiring the entry.
+//! Owns the response of one process: its process facts, terminal completion, output acknowledgement and retirement.
 
 use codex_utils_output_truncation::approx_token_count;
 use crate::tools::context::ExecCommandToolOutput;
