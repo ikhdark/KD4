@@ -18,6 +18,11 @@ use codex_protocol::permissions::FileSystemSandboxEntry;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::FileSystemSpecialPath;
 
+use super::filesystem_rules::MINIMAL_PATH_NAME;
+use super::filesystem_rules::ROOT_PATH_NAME;
+use super::filesystem_rules::TMPDIR_PATH_NAME;
+use super::filesystem_rules::WORKSPACE_ROOTS_PATH_NAME;
+
 pub(crate) const BUILT_IN_READ_ONLY_PROFILE: &str = BUILT_IN_PERMISSION_PROFILE_READ_ONLY;
 
 pub(crate) const BUILT_IN_WORKSPACE_PROFILE: &str = BUILT_IN_PERMISSION_PROFILE_WORKSPACE;
@@ -190,27 +195,27 @@ fn insert_special_filesystem_permission_toml(
     match value {
         FileSystemSpecialPath::Root => {
             entries.insert(
-                ":root".to_string(),
+                ROOT_PATH_NAME.to_string(),
                 FilesystemPermissionToml::Access(access),
             );
         }
         FileSystemSpecialPath::Minimal => {
             entries.insert(
-                ":minimal".to_string(),
+                MINIMAL_PATH_NAME.to_string(),
                 FilesystemPermissionToml::Access(access),
             );
         }
         FileSystemSpecialPath::ProjectRoots { subpath } => {
             insert_scoped_filesystem_permission_toml(
                 entries,
-                ":workspace_roots".to_string(),
+                WORKSPACE_ROOTS_PATH_NAME.to_string(),
                 subpath.unwrap_or_else(|| PathBuf::from(".")),
                 access,
             );
         }
         FileSystemSpecialPath::Tmpdir => {
             entries.insert(
-                ":tmpdir".to_string(),
+                TMPDIR_PATH_NAME.to_string(),
                 FilesystemPermissionToml::Access(access),
             );
         }

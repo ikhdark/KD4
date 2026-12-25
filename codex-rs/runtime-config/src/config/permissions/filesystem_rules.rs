@@ -283,6 +283,13 @@ fn remove_trailing_glob_suffix(path: &str) -> &str {
     }
 }
 
+// The names of the special paths, for this parser and for writing a built-in
+// profile back as configuration.
+pub(super) const ROOT_PATH_NAME: &str = ":root";
+pub(super) const MINIMAL_PATH_NAME: &str = ":minimal";
+pub(super) const WORKSPACE_ROOTS_PATH_NAME: &str = ":workspace_roots";
+pub(super) const TMPDIR_PATH_NAME: &str = ":tmpdir";
+
 // WARNING: keep this parser forward-compatible.
 // Adding a new `:special_path` must not make older Codex versions reject the
 // config. Unknown values intentionally round-trip through
@@ -290,10 +297,10 @@ fn remove_trailing_glob_suffix(path: &str) -> &str {
 // ignored, rather than aborting config load.
 fn parse_special_path(path: &str) -> Option<FileSystemSpecialPath> {
     match path {
-        ":root" => Some(FileSystemSpecialPath::Root),
-        ":minimal" => Some(FileSystemSpecialPath::Minimal),
-        ":workspace_roots" => Some(FileSystemSpecialPath::project_roots(/*subpath*/ None)),
-        ":tmpdir" => Some(FileSystemSpecialPath::Tmpdir),
+        ROOT_PATH_NAME => Some(FileSystemSpecialPath::Root),
+        MINIMAL_PATH_NAME => Some(FileSystemSpecialPath::Minimal),
+        WORKSPACE_ROOTS_PATH_NAME => Some(FileSystemSpecialPath::project_roots(/*subpath*/ None)),
+        TMPDIR_PATH_NAME => Some(FileSystemSpecialPath::Tmpdir),
         _ if path.starts_with(':') => {
             Some(FileSystemSpecialPath::unknown(path, /*subpath*/ None))
         }
