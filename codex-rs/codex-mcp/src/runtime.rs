@@ -78,10 +78,6 @@ impl McpRuntimeContext {
     pub(crate) fn is_compatible_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.environment, &other.environment)
     }
-
-    pub(crate) fn local_stdio_environment(&self) -> &Environment {
-        &self.environment
-    }
 }
 
 pub(crate) fn emit_duration(metric: &str, duration: Duration, tags: &[(&str, &str)]) {

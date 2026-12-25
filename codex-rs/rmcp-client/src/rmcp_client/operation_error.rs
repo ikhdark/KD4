@@ -3,9 +3,8 @@
 use std::io;
 use std::time::Duration;
 
-use codex_exec_server::ExecServerError;
-
 use super::InitializeTimeoutError;
+use crate::stdio_process_error::StdioProcessError;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ClientOperationError {
@@ -72,8 +71,8 @@ pub fn is_timeout_error(error: &anyhow::Error) -> bool {
                 error.kind() == io::ErrorKind::TimedOut
             })
             || matches!(
-                source.downcast_ref::<ExecServerError>(),
-                Some(ExecServerError::ProcessStartTimedOut)
+                source.downcast_ref::<StdioProcessError>(),
+                Some(StdioProcessError::StartTimedOut)
             )
     })
 }

@@ -419,7 +419,6 @@ async fn make_rmcp_client(
     startup_deadline: TokioInstant,
 ) -> Result<RmcpClient, StartupOutcomeError> {
     RmcpClient::new_stdio_client(
-        runtime_context.local_stdio_environment(),
         runtime_context.local_fallback_cwd(),
         config.command,
         config.args,

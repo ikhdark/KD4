@@ -1,8 +1,8 @@
 //! Windows program lookup for MCP server execution.
 //!
 //! Resolve against the child's cwd, PATH and PATHEXT without modifying the
-//! orchestrator's environment. The executor decides whether the resolved
-//! program can be launched directly.
+//! environment of this process. The launcher decides whether the resolved
+//! program can be started directly.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;

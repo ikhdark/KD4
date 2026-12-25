@@ -11,7 +11,6 @@ use std::time::Duration;
 use anyhow::Result;
 use anyhow::anyhow;
 use codex_config::types::McpServerEnvVar;
-use codex_exec_server::Environment;
 use codex_utils_path_uri::LegacyAppPathString;
 use futures::future::BoxFuture;
 use rmcp::model::InitializeRequestParams;
@@ -30,9 +29,9 @@ use tracing::warn;
 
 use crate::elicitation_client_service::ElicitationClientService;
 use crate::elicitation_timing::ElicitationPauseRegistry;
-use crate::executor_process_transport::ExecutorProcessTransport;
-use crate::executor_process_transport::StdioServerProcessHandle;
-use crate::stdio_server_launcher::ExecutorStdioServerLauncher;
+use crate::stdio_process_transport::StdioProcessTransport;
+use crate::stdio_process_transport::StdioServerProcessHandle;
+use crate::stdio_server_launcher::StdioServerLauncher;
 
 mod elicitation_types;
 mod operation_error;
@@ -47,7 +46,7 @@ use operation_error::ClientOperationError;
 use operation_error::operation_service_error;
 
 enum ClientState {
-    Connecting { transport: Box<ExecutorProcessTransport> },
+    Connecting { transport: Box<StdioProcessTransport> },
     Initializing(Arc<AtomicBool>),
     Ready { service: Arc<RunningClientService> },
     Closed,
@@ -145,7 +144,6 @@ pub struct RmcpClient {
 impl RmcpClient {
     #[allow(clippy::too_many_arguments)]
     pub async fn new_stdio_client(
-        environment: &Environment,
         fallback_cwd: PathBuf,
         program: String,
         args: Vec<String>,
@@ -154,10 +152,7 @@ impl RmcpClient {
         cwd: Option<LegacyAppPathString>,
         startup_deadline: Instant,
     ) -> Result<Self> {
-        let transport = ExecutorStdioServerLauncher {
-            environment,
-            fallback_cwd,
-        }
+        let transport = StdioServerLauncher { fallback_cwd }
         .launch(program, args, env, env_vars, cwd, startup_deadline)
         .await?;
         let stdio_process = transport.process_handle();
@@ -296,7 +291,7 @@ impl RmcpClient {
     }
 
     async fn connect_pending_transport(
-        transport: ExecutorProcessTransport,
+        transport: StdioProcessTransport,
         client_service: ElicitationClientService,
         budget: InitializeBudget,
     ) -> Result<Arc<RunningClientService>> {

@@ -1,9 +1,10 @@
 mod elicitation_client_service;
 mod elicitation_timing;
-mod executor_process_transport;
 mod logging_client_handler;
 mod program_resolver;
 mod rmcp_client;
+mod stdio_process_error;
+mod stdio_process_transport;
 mod stdio_server_launcher;
 mod server_environment;
 

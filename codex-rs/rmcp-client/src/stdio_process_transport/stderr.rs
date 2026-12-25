@@ -1,9 +1,10 @@
-//! Bounded diagnostic framing and delivery, separate from the JSON-RPC stream.
+//! Owns draining, bounded framing and logging of server stderr, separate from the JSON-RPC stream.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use codex_utils_pty::OutputCapture;
 use memchr::memchr;
 use tokio::sync::mpsc;
 use tracing::info;
@@ -18,7 +19,25 @@ enum StderrDiagnostic {
     Oversized,
 }
 
-pub(super) struct StderrDiagnostics {
+/// Read stderr to its end. This never waits for stdout or for logging, so a
+/// server that writes much stderr cannot block itself.
+pub(super) async fn drain(
+    program_name: Arc<str>,
+    mut stderr_rx: mpsc::Receiver<Vec<u8>>,
+    capture: OutputCapture,
+) {
+    let mut diagnostics = StderrDiagnostics::new(Arc::clone(&program_name));
+    while let Some(bytes) = stderr_rx.recv().await {
+        diagnostics.push(&bytes);
+    }
+    if capture.stderr_complete() {
+        diagnostics.finish();
+    } else {
+        warn!(target: super::LOG_TARGET, "MCP stderr capture failed ({program_name})");
+    }
+}
+
+struct StderrDiagnostics {
     line: Vec<u8>,
     discarding: bool,
     sender: mpsc::Sender<StderrDiagnostic>,
@@ -26,7 +45,7 @@ pub(super) struct StderrDiagnostics {
 }
 
 impl StderrDiagnostics {
-    pub(super) fn new(program_name: Arc<str>) -> Self {
+    fn new(program_name: Arc<str>) -> Self {
         let (sender, receiver) = mpsc::channel(MCP_STDERR_LOG_QUEUE_CAPACITY);
         let dropped = Arc::new(AtomicUsize::new(0));
         tokio::spawn(Self::log(receiver, program_name, Arc::clone(&dropped)));
@@ -38,7 +57,7 @@ impl StderrDiagnostics {
         }
     }
 
-    pub(super) fn push(&mut self, mut bytes: &[u8]) {
+    fn push(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             let newline = memchr(b'\n', bytes);
             let len = newline.unwrap_or(bytes.len());
@@ -64,7 +83,7 @@ impl StderrDiagnostics {
         }
     }
 
-    pub(super) fn finish(mut self) {
+    fn finish(mut self) {
         if !self.line.is_empty() {
             self.enqueue();
         }
@@ -108,19 +127,19 @@ impl StderrDiagnostics {
                 for diagnostic in batch.drain(..) {
                     match diagnostic {
                         StderrDiagnostic::Line(line) => info!(
-                            target: "codex_rmcp_client::executor_process_transport",
+                            target: super::LOG_TARGET,
                             "MCP server stderr ({program_name}): {}",
                             String::from_utf8_lossy(&line)
                         ),
                         StderrDiagnostic::Oversized => warn!(
-                            target: "codex_rmcp_client::executor_process_transport",
+                            target: super::LOG_TARGET,
                             "MCP server stderr line exceeded the {MCP_STDERR_MAX_LINE_BYTES}-byte limit ({program_name}); discarding diagnostic"
                         ),
                     }
                 }
                 if dropped_count != 0 {
                     warn!(
-                        target: "codex_rmcp_client::executor_process_transport",
+                        target: super::LOG_TARGET,
                         "Dropped {dropped_count} MCP server stderr diagnostics ({program_name}); logging queue was full"
                     );
                 }
