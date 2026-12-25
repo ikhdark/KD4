@@ -7,13 +7,19 @@ use std::io;
 use std::process::ExitStatus;
 use std::time::Duration;
 
+use winapi::um::winbase::CREATE_NO_WINDOW;
+
+use crate::WINDOWS_CREATE_SUSPENDED;
+
 mod blocking;
 mod output;
+mod supervised;
 
 pub use blocking::BlockingRun;
 pub use blocking::run_blocking;
 pub use output::CapturedOutput;
 pub use output::CapturedStream;
+pub use supervised::run_supervised;
 
 /// What one caller allows its helper commands.
 #[derive(Clone, Copy)]
@@ -30,7 +36,8 @@ pub struct CapturePolicy {
 /// How a helper counts against the process-wide limit of managed roots.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HelperAdmission {
-    /// Take a slot. At the limit a blocking run is refused.
+    /// Take a slot. At the limit a blocking run is refused; a supervised run
+    /// asks other owners to release one and waits.
     Counted,
     /// Run without a slot: a short probe that must work at the limit too.
     Uncounted,
@@ -51,6 +58,17 @@ pub enum HelperDescendants {
     End,
     /// They may live on when the predicate accepts the exit status.
     OutliveExit(fn(ExitStatus) -> bool),
+}
+
+impl HelperConsole {
+    /// Every helper starts suspended, so that it is in its Job before it runs.
+    fn creation_flags(self) -> u32 {
+        WINDOWS_CREATE_SUSPENDED
+            | match self {
+                Self::Shared => 0,
+                Self::Hidden => CREATE_NO_WINDOW,
+            }
+    }
 }
 
 impl HelperDescendants {
@@ -92,6 +110,8 @@ pub enum CaptureFailure {
         status: Option<ExitStatus>,
         captured: CapturedOutput,
     },
+    /// The caller had no room for the output, although it was within its limit.
+    OutputRefused,
 }
 
 impl std::fmt::Display for CaptureFailure {
@@ -109,6 +129,7 @@ impl std::fmt::Display for CaptureFailure {
             Self::LimitExceeded { stream, extent, limit, .. } => {
                 write!(f, "command {stream} is {extent} bytes, exceeding the {limit}-byte limit")
             }
+            Self::OutputRefused => f.write_str("command output was refused by its caller"),
         }
     }
 }
@@ -127,7 +148,9 @@ impl From<CaptureFailure> for io::Error {
             | CaptureFailure::Release(error) => return error,
             CaptureFailure::Cancelled => io::ErrorKind::Interrupted,
             CaptureFailure::TimedOut { .. } => io::ErrorKind::TimedOut,
-            CaptureFailure::LimitExceeded { .. } => io::ErrorKind::InvalidData,
+            CaptureFailure::LimitExceeded { .. } | CaptureFailure::OutputRefused => {
+                io::ErrorKind::InvalidData
+            }
         };
         Self::new(kind, failure.to_string())
     }

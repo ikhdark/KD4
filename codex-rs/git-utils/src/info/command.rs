@@ -2,18 +2,21 @@
 
 use std::ffi::OsString;
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use tokio::process::Command;
-use tokio::time::Duration as TokioDuration;
-use tokio::time::timeout;
+use codex_utils_pty::captured_command::CaptureFailure;
+use codex_utils_pty::captured_command::CapturePolicy;
+use codex_utils_pty::captured_command::HelperAdmission;
+use codex_utils_pty::captured_command::HelperConsole;
+use codex_utils_pty::captured_command::HelperDescendants;
+use codex_utils_pty::captured_command::run_supervised;
 
 use super::GIT_COMMAND_TIMEOUT;
 use super::get_git_repo_root;
 use crate::DISABLED_HOOKS_PATH;
-use crate::operations::git_output_limit_error;
 
 /// Run a git command with a timeout to prevent blocking on large repositories
 pub(super) async fn run_git_command_with_timeout(args: &[&str], cwd: &Path) -> Option<std::process::Output> {
@@ -144,19 +147,21 @@ impl<'a> GitOutputReservation<'a> {
         }
     }
 
-    fn cover_size(&mut self, total: usize) -> std::io::Result<()> {
+    /// False when the shared budget has no room for `total` bytes.
+    fn cover_size(&mut self, total: usize) -> bool {
         let extra = total.saturating_sub(self.covered);
         if extra != 0 {
             if let Some(remaining) = self.remaining {
-                remaining
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                        left.checked_sub(extra)
-                    })
-                    .map_err(|_| git_output_limit_error())?;
+                let reserved = remaining.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(extra)
+                });
+                if reserved.is_err() {
+                    return false;
+                }
             }
             self.covered = total;
         }
-        Ok(())
+        true
     }
 
     fn release(&mut self) {
@@ -285,154 +290,37 @@ async fn run_git_command_attempt_with_options(
     reservation: &mut GitOutputReservation<'_>,
 ) -> Option<std::process::Output> {
     let mut command = Command::new(git);
-    crate::operations::configure_git_read(command.as_std_mut(), cwd, options.index, options.config);
+    crate::operations::configure_git_read(&mut command, cwd, options.index, options.config);
     if let Some(objects) = options.object_directory {
         command.env("GIT_OBJECT_DIRECTORY", objects);
     }
-    command
-        .args(args)
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let result = timeout(
-        GIT_COMMAND_TIMEOUT,
-        run_git_child(command, fsmonitor, stdout_limit, reservation),
-    )
+    command.args(args);
+    let policy = CapturePolicy {
+        stdout_limit: stdout_limit as u64,
+        stderr_limit: Some(crate::operations::GIT_STDERR_LIMIT as u64),
+        admission: HelperAdmission::Counted,
+        console: HelperConsole::Shared,
+        // Clean filters and remote helpers end with the command. A completed
+        // inspection may intentionally have started Git's built-in fsmonitor daemon.
+        descendants: if fsmonitor == crate::FsmonitorOverride::BuiltIn {
+            HelperDescendants::OutliveExit(|status| matches!(status.code(), Some(0 | 1)))
+        } else {
+            HelperDescendants::End
+        },
+    };
+    let result = run_supervised(command, &policy, GIT_COMMAND_TIMEOUT, |stdout| {
+        reservation.cover_size(stdout as usize)
+    })
     .await;
 
     match result {
-        Ok(Ok(output)) => Some(output),
-        Ok(Err(error)) if error.kind() == std::io::ErrorKind::InvalidData => {
+        Ok(output) => Some(output),
+        Err(CaptureFailure::LimitExceeded { .. } | CaptureFailure::OutputRefused) => {
             if let Some(limit_hit) = options.capture_limit_hit {
                 limit_hit.store(true, Ordering::Relaxed);
             }
             None
         }
-        _ => None, // Timeout or error
+        Err(_) => None, // Timeout or error
     }
-}
-
-#[cfg(windows)]
-struct GitInspectionRoot {
-    owned: Option<(codex_utils_pty::ManagedRootProcess, tokio::process::Child)>,
-    attached: bool,
-    runtime: tokio::runtime::Handle,
-}
-
-#[cfg(windows)]
-impl Drop for GitInspectionRoot {
-    fn drop(&mut self) {
-        let Some((managed, child)) = self.owned.take() else {
-            return;
-        };
-        // A cancelled observer may drop the guard outside the launch runtime.
-        // Both helpers transfer child and admission before returning the wait
-        // future. Dropping that future never aborts retained cleanup.
-        let _runtime = self.runtime.enter();
-        if self.attached {
-            drop(managed.terminate_and_reap(child));
-        } else {
-            drop(managed.cleanup_after_failed_attach(child));
-        }
-    }
-}
-
-/// Runs the prepared Git child inside a Windows Job so descendants such as
-/// clean filters and remote helpers end with the command on timeout or
-/// cancellation.
-#[cfg(windows)]
-async fn run_git_child(
-    mut command: Command,
-    fsmonitor: crate::FsmonitorOverride,
-    stdout_limit: usize,
-    reservation: &mut GitOutputReservation<'_>,
-) -> std::io::Result<std::process::Output> {
-    command.creation_flags(codex_utils_pty::WINDOWS_CREATE_SUSPENDED);
-    let managed = codex_utils_pty::ManagedRootProcess::reserve_with_reclaim().await?;
-    let runtime = tokio::runtime::Handle::current();
-    let (caller_closed, setup_interest) = tokio::sync::oneshot::channel::<()>();
-    // Keep the entire native setup under one blocking owner. A timed-out
-    // caller cannot abandon an already-started root without retained cleanup.
-    let (mut root, stdout, stderr) = tokio::task::spawn_blocking(move || {
-        managed.require_descendant_containment()?;
-        // Windows child-pipe reads use Tokio's non-cancellable blocking pool.
-        // Anonymous temporary files have no pipe writers to await on shutdown.
-        let stdout = tempfile::tempfile()?;
-        let stderr = tempfile::tempfile()?;
-        command
-            .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?);
-        let check_interest = || {
-            if caller_closed.is_closed() {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "Git process setup was cancelled",
-                ))
-            } else {
-                Ok(())
-            }
-        };
-        check_interest()?;
-        let child = command.spawn()?;
-        let pid = child.id();
-        let mut root = GitInspectionRoot {
-            owned: Some((managed, child)),
-            attached: false,
-            runtime,
-        };
-        check_interest()?;
-        let pid = pid.ok_or_else(|| std::io::Error::other("missing Git process id"))?;
-        let (managed, _) = root.owned.as_ref().ok_or_else(|| std::io::Error::other("Git root no longer owned"))?;
-        managed.attach_and_resume(pid)?;
-        root.attached = true;
-        Ok::<_, std::io::Error>((root, stdout, stderr))
-    })
-    .await
-    .map_err(std::io::Error::other)??;
-    drop(setup_interest);
-
-    let (managed, child) = root.owned.as_mut().ok_or_else(|| std::io::Error::other("Git root no longer owned"))?;
-    let status = loop {
-        tokio::select! {
-            status = child.wait() => break status?,
-            _ = tokio::time::sleep(TokioDuration::from_millis(10)) => {
-                crate::operations::check_git_output_limits(&stdout, &stderr, stdout_limit)?;
-                if reservation.remaining.is_some() {
-                    reservation.cover_size(stdout.metadata()?.len() as usize)?;
-                }
-            }
-        }
-    };
-    let stdout_limit = if reservation.remaining.is_some() {
-        crate::operations::check_git_output_limits(&stdout, &stderr, stdout_limit)?;
-        let captured = stdout.metadata()?.len();
-        if captured > stdout_limit as u64 {
-            return Err(git_output_limit_error());
-        }
-        reservation.cover_size(captured as usize)?;
-        reservation.covered
-    } else {
-        stdout_limit
-    };
-    let output = tokio::task::spawn_blocking(move || {
-        crate::operations::read_git_output(stdout, stderr, status, stdout_limit)
-    })
-    .await
-    .map_err(std::io::Error::other)??;
-    if fsmonitor == crate::FsmonitorOverride::BuiltIn
-        && output
-            .status
-            .code()
-            .is_some_and(|code| code == 0 || code == 1)
-    {
-        // A completed inspection may intentionally have started Git's
-        // built-in fsmonitor daemon. Timeout and cancellation never reach
-        // this transfer of ownership.
-        managed.preserve_descendants()?;
-    }
-    // A successful collection already reaped the root. Ordinary Job close
-    // still ends descendants unless the completed inspection preserved them.
-    drop(root.owned.take());
-    Ok(output)
 }

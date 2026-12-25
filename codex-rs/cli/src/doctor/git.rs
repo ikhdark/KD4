@@ -1,16 +1,18 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 use std::process::Output;
 use std::time::Duration;
 
 use codex_git_utils::get_git_repo_root;
-use tokio::process::Command;
-use tokio::time::timeout;
+use codex_utils_pty::captured_command::CaptureFailure;
+use codex_utils_pty::captured_command::run_supervised;
 
 use super::CheckStatus;
 use super::DoctorCheck;
 use super::DoctorIssue;
+use super::probe_command::UNLIMITED_POLICY;
 
 const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 2);
 
@@ -231,19 +233,18 @@ async fn git_output(git_path: &Path, cwd: &Path, args: &[&str]) -> Result<String
     command
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(args)
-        .current_dir(cwd)
-        .kill_on_drop(true);
-    let output = timeout(GIT_COMMAND_TIMEOUT, command.output())
+        .current_dir(cwd);
+    let output = run_supervised(command, &UNLIMITED_POLICY, GIT_COMMAND_TIMEOUT, |_| true)
         .await
-        .map_err(|_| {
-            format!(
+        .map_err(|failure| match failure {
+            CaptureFailure::TimedOut { .. } => format!(
                 "{} {args:?} timed out after {} ms (cwd: {})",
                 git_path.display(),
                 GIT_COMMAND_TIMEOUT.as_millis(),
                 cwd.display()
-            )
-        })?
-        .map_err(|err| err.to_string())?;
+            ),
+            failure => failure.to_string(),
+        })?;
     command_output_text(output)
 }
 

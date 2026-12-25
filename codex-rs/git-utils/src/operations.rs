@@ -1,5 +1,5 @@
 //! Isolate Git command environments from inherited repository routing.
-//! The process module owns the deadline, capture limits and child cleanup.
+//! The process module owns the deadline and the capture limits.
 
 mod process;
 pub(crate) mod read;
@@ -10,10 +10,8 @@ use std::process::Command;
 
 pub(crate) use process::DEFAULT_GIT_OUTPUT_LIMIT;
 pub(crate) use process::GIT_COMMAND_TIMEOUT;
+pub(crate) use process::GIT_STDERR_LIMIT;
 pub(crate) use process::GitCommandControl;
-pub(crate) use process::check_git_output_limits;
-pub(crate) use process::git_output_limit_error;
-pub(crate) use process::read_git_output;
 pub(crate) use process::run_git_output;
 pub(crate) use process::run_git_output_with_input;
 

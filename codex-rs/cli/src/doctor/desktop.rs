@@ -322,7 +322,7 @@ fn desktop_process_filter(target_path: &Path) -> String {
 async fn desktop_process_probe(
     target_path: &Path,
 ) -> Result<(Vec<DesktopProcessEvidence>, usize), String> {
-    let mut command = tokio::process::Command::new("powershell");
+    let mut command = std::process::Command::new("powershell");
     command
         .args([
             "-NoProfile",

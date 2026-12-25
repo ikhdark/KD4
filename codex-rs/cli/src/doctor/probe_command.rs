@@ -3,7 +3,6 @@
 use std::path::Path;
 use std::time::Duration;
 
-use tokio::time::timeout;
 use std::ffi::OsStr;
 use std::process::Command;
 use std::process::Output;
@@ -15,6 +14,7 @@ use codex_utils_pty::captured_command::HelperAdmission;
 use codex_utils_pty::captured_command::HelperConsole;
 use codex_utils_pty::captured_command::HelperDescendants;
 use codex_utils_pty::captured_command::run_blocking;
+use codex_utils_pty::captured_command::run_supervised;
 
 const DIAGNOSTIC_OUTPUT_LIMIT: u64 = 64 * 1024;
 
@@ -26,25 +26,34 @@ const DIAGNOSTIC_POLICY: CapturePolicy = CapturePolicy {
     descendants: HelperDescendants::OutliveExit(|_| true),
 };
 
+/// Version, Git and desktop queries have a deadline but no output limit.
+pub(super) const UNLIMITED_POLICY: CapturePolicy = CapturePolicy {
+    stdout_limit: u64::MAX,
+    stderr_limit: Some(u64::MAX),
+    ..DIAGNOSTIC_POLICY
+};
+
 pub(in crate::doctor) async fn command_output_with_timeout(
-    mut command: tokio::process::Command,
+    command: Command,
     duration: Duration,
-) -> Result<std::process::Output, String> {
-    command.kill_on_drop(true);
-    match timeout(duration, command.output()).await {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(_) => Err(format!(
-            "{:?} {:?} timed out after {} ms",
-            command.as_std().get_program(),
-            command.as_std().get_args().collect::<Vec<_>>(),
-            duration.as_millis()
-        )),
-    }
+) -> Result<Output, String> {
+    let described = format!(
+        "{:?} {:?}",
+        command.get_program(),
+        command.get_args().collect::<Vec<_>>()
+    );
+    run_supervised(command, &UNLIMITED_POLICY, duration, |_| true)
+        .await
+        .map_err(|failure| match failure {
+            CaptureFailure::TimedOut { .. } => {
+                format!("{described} timed out after {} ms", duration.as_millis())
+            }
+            failure => failure.to_string(),
+        })
 }
 
 pub(super) async fn command_version_lines(path: &Path) -> Result<Vec<String>, String> {
-    let mut command = tokio::process::Command::new(path);
+    let mut command = Command::new(path);
     command.arg("--version");
     let output = command_output_with_timeout(command, Duration::from_secs(5)).await?;
     let stdout = String::from_utf8_lossy(&output.stdout);

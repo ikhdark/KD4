@@ -83,7 +83,9 @@ fn describe_failure(failure: CaptureFailure, context: &str) -> Result<Output, Co
         CaptureFailure::Poll(err) => local(format!("poll {context}"), err),
         CaptureFailure::Read(stream, err) => local(format!("read {context} {stream}"), err),
         CaptureFailure::Release(err) => local(format!("release {context}"), err),
-        CaptureFailure::Cancelled => unreachable!("no cancellation supplied"),
+        CaptureFailure::Cancelled | CaptureFailure::OutputRefused => {
+            unreachable!("plugin commands neither cancel nor refuse output")
+        }
         CaptureFailure::TimedOut { captured: None, .. } => CommandError::Deadline,
         CaptureFailure::TimedOut { after, captured: Some(captured) } => {
             let bytes = captured

@@ -249,7 +249,7 @@ fn source_repo_root() -> Option<PathBuf> {
 }
 
 async fn git_output(repo_root: &Path, args: &[&str]) -> String {
-    let mut command = tokio::process::Command::new("git");
+    let mut command = std::process::Command::new("git");
     command
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")

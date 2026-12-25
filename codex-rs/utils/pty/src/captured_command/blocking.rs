@@ -13,17 +13,13 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-use winapi::um::winbase::CREATE_NO_WINDOW;
-
 use crate::ManagedRootProcess;
-use crate::WINDOWS_CREATE_SUSPENDED;
 use crate::process_group::wait_for_child_exit_timeout;
 
 use super::CaptureFailure;
 use super::CapturePolicy;
 use super::CapturedOutput;
 use super::HelperAdmission;
-use super::HelperConsole;
 
 /// Longest wait between two looks at output growth and cancellation. The end of
 /// the process wakes the wait at once.
@@ -63,7 +59,7 @@ pub fn run_blocking(
     command.stdin(input_file(run.input).map_err(CaptureFailure::Prepare)?);
     let mut captured = CapturedOutput::create(policy).map_err(CaptureFailure::Prepare)?;
     captured.redirect(command).map_err(CaptureFailure::Prepare)?;
-    command.creation_flags(creation_flags(policy.console));
+    command.creation_flags(policy.console.creation_flags());
     let managed = match policy.admission {
         HelperAdmission::Counted => ManagedRootProcess::reserve(),
         HelperAdmission::Uncounted => ManagedRootProcess::contain_uncharged(),
@@ -116,14 +112,6 @@ pub fn run_blocking(
         child.released = true;
     }
     Ok(output)
-}
-
-fn creation_flags(console: HelperConsole) -> u32 {
-    WINDOWS_CREATE_SUSPENDED
-        | match console {
-            HelperConsole::Shared => 0,
-            HelperConsole::Hidden => CREATE_NO_WINDOW,
-        }
 }
 
 /// File-backed input needs no pipe writer that could block or outlive the run.
