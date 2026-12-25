@@ -13,7 +13,7 @@ use crate::responses::ResponseEvent;
 use crate::responses::SafetyBufferingTreatment;
 use crate::safety_buffering::treatment_from_headers;
 use super::MODEL_HEADERS;
-use super::REQUEST_ID_HEADER;
+use crate::requests::headers::REQUEST_ID_HEADER;
 use super::ScopedTokenReceiptLimit;
 use super::X_CODEX_TURN_STATE_HEADER;
 use super::X_REASONING_INCLUDED_HEADER;

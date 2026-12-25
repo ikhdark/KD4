@@ -20,7 +20,6 @@ const X_MODEL_ETAG_HEADER: &str = "x-model-etag";
 pub const X_CODEX_TURN_STATE_HEADER: &str = "x-codex-turn-state";
 pub(crate) const OPENAI_MODEL_HEADER: &str = "openai-model";
 const MODEL_HEADERS: [&str; 2] = [OPENAI_MODEL_HEADER, "x-openai-model"];
-pub(crate) const REQUEST_ID_HEADER: &str = "x-request-id";
 const TRUSTED_ACCESS_FOR_CYBER_VERIFICATION: &str = "trusted_access_for_cyber";
 
 mod event_decode;

@@ -1,10 +1,9 @@
 use codex_api::ApiError;
+use codex_api::REQUEST_ID_HEADERS;
 use codex_api::TransportError;
 use codex_api::X_OPENAI_AUTHORIZATION_ERROR_HEADER;
 use codex_api::extract_x_error_json_code;
 
-const REQUEST_ID_HEADER: &str = "x-request-id";
-const OAI_REQUEST_ID_HEADER: &str = "x-oai-request-id";
 const CF_RAY_HEADER: &str = "cf-ray";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -30,8 +29,9 @@ pub fn extract_response_debug_context(transport: &TransportError) -> ResponseDeb
     };
 
     let request_id = |name| extract_header(name).filter(|value| !value.trim().is_empty());
-    context.request_id = request_id(REQUEST_ID_HEADER)
-        .or_else(|| request_id(OAI_REQUEST_ID_HEADER))
+    context.request_id = REQUEST_ID_HEADERS
+        .into_iter()
+        .find_map(request_id)
         .map(str::to_string);
     context.cf_ray = extract_header(CF_RAY_HEADER).map(str::to_string);
     context.auth_error = extract_header(X_OPENAI_AUTHORIZATION_ERROR_HEADER).map(str::to_string);

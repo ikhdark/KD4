@@ -5,7 +5,7 @@ use crate::error::ApiError;
 use crate::rate_limits::parse_promo_message;
 use crate::rate_limits::parse_rate_limit_for_limit;
 use crate::rate_limits::parse_rate_limit_reached_type;
-use crate::responses_stream::REQUEST_ID_HEADER;
+use crate::requests::headers::REQUEST_ID_HEADERS;
 use crate::responses_stream::USAGE_NOT_INCLUDED_CODE;
 use base64::Engine;
 use chrono::DateTime;
@@ -286,7 +286,6 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
 }
 
 const ACTIVE_LIMIT_HEADER: &str = "x-codex-active-limit";
-const OAI_REQUEST_ID_HEADER: &str = "x-oai-request-id";
 const CF_RAY_HEADER: &str = "cf-ray";
 const CLOUDFLARE_BLOCKED_MESSAGE: &str = "Access blocked by Cloudflare";
 
@@ -326,8 +325,9 @@ fn is_cloudflare_access_block(status: http::StatusCode, body: &str) -> bool {
 }
 
 fn extract_request_id(headers: Option<&HeaderMap>) -> Option<String> {
-    extract_header(headers, REQUEST_ID_HEADER)
-        .or_else(|| extract_header(headers, OAI_REQUEST_ID_HEADER))
+    REQUEST_ID_HEADERS
+        .into_iter()
+        .find_map(|name| extract_header(headers, name))
 }
 
 fn extract_header(headers: Option<&HeaderMap>, name: &str) -> Option<String> {
