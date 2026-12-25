@@ -11,10 +11,12 @@ mod diagnostics;
 mod display;
 mod tokenizer;
 
+pub use diagnostics::PYTHON_TRACEBACK_HEADER;
 pub use diagnostics::classify_diagnostic;
 pub use diagnostics::looks_like_validation_command;
 pub use display::DisplayedSourceSpans;
 pub use display::LineMarkedTruncation;
+pub use display::OMITTED_LINES_START;
 pub use display::first_omitted_line_range;
 pub use display::formatted_truncate_text_with_line_markers;
 pub use display::formatted_truncate_text_with_output_limit;
@@ -23,6 +25,7 @@ use display::formatted_truncate_text_to_token_ceiling;
 use display::truncate_over_budget_text;
 pub use display::truncate_text_with_line_markers;
 pub use tokenizer::OutputAttribution;
+pub use tokenizer::SOURCE_LABEL_START;
 pub use tokenizer::SearchRecord;
 pub use tokenizer::SourceFrame;
 pub use tokenizer::model_token_count;
@@ -54,6 +57,9 @@ pub enum OutputOutcome {
     TimedOut,
     Skipped,
 }
+
+/// Starts every notice that a producer dropped output it could not keep.
+pub const OUTPUT_TRUNCATED_START: &str = "[output truncated";
 
 /// Classification supplied by the producing tool before model projection.
 ///

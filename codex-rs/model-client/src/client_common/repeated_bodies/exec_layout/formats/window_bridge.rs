@@ -5,6 +5,8 @@
 use super::super::Owner;
 use std::collections::HashMap;
 const OPEN: &str = "⟦renumber ";
+const ROWS: &str = " output rows ";
+const WITH: &str = " with ";
 const REPLACE: &str = " inclusive, replace consecutive [prefix,first,separator] ";
 const CLOSE: &str = " (0=none)⟧\n";
 #[derive(Clone, Copy)]
@@ -83,7 +85,7 @@ fn window(s: &str, owners: &[Owner<'_>], quoted: bool, keep_space: bool) -> Opti
         let (size, n, o, j) = best;
         if size >= 256 && n >= 3 {
             let first = src[o][j];
-            out.push_str(&format!("{OPEN}{} output rows {}..{}{REPLACE}{} with {}{CLOSE}",
+            out.push_str(&format!("{OPEN}{}{ROWS}{}..{}{REPLACE}{}{WITH}{}{CLOSE}",
                 owners[o].0, j + 1, j + n, serde_json::json!([first.prefix, first.n, first.sep]),
                 serde_json::json!([current.prefix, current.n, current.sep])));
             i += n;
@@ -106,11 +108,11 @@ fn expand(s: &str, owners: &[Owner<'_>]) -> Option<String> {
     while let Some((pre, tail)) = rest.split_once(OPEN) {
         out.push_str(pre);
         let (meta, after) = tail.split_once(CLOSE)?;
-        let (id, detail) = meta.split_once(" output rows ")?;
+        let (id, detail) = meta.split_once(ROWS)?;
         let (_, text) = owners.iter().find(|(k, _)| *k == id)?;
         let (range, gutters) = detail.split_once(REPLACE)?;
         let (a, b) = range.split_once("..")?;
-        let (old, new) = gutters.split_once(" with ")?;
+        let (old, new) = gutters.split_once(WITH)?;
         let (before, old, from): (String, usize, String) = serde_json::from_str(old).ok()?;
         let (after_prefix, new, to): (String, usize, String) = serde_json::from_str(new).ok()?;
         let rows: Vec<_> = text.split_inclusive('\n').collect();

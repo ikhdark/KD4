@@ -4,6 +4,7 @@ mod retained_stream;
 
 use crate::unified_exec::UNIFIED_EXEC_OUTPUT_MAX_BYTES;
 use crate::unified_exec::utf8_chunks::complete_utf8_prefix_len;
+use codex_utils_output_truncation::OUTPUT_TRUNCATED_START;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 pub(crate) use retained_stream::StreamLayout;
@@ -19,7 +20,7 @@ pub(crate) struct OutputChunkRanges {
 
 pub(super) fn omitted_output_marker(omitted_bytes: usize) -> Vec<u8> {
     format!(
-        "\n[output truncated: {omitted_bytes} byte(s) omitted from the middle by the output retention limit]\n"
+        "\n{OUTPUT_TRUNCATED_START}: {omitted_bytes} byte(s) omitted from the middle by the output retention limit]\n"
     )
     .into_bytes()
 }

@@ -8,6 +8,7 @@ use std::task::Context;
 use std::task::Poll;
 
 use bytes::Bytes;
+use codex_http_client::DISPATCH_NOT_ADMITTED;
 use codex_websocket_client::WebSocketConnection;
 use futures::Sink;
 use tokio::sync::oneshot;
@@ -157,7 +158,7 @@ impl PendingWsSend {
         };
         if let Some(guard) = guard {
             let mut result = Poll::Ready(Err(WsSendError::Admission(
-                "dispatch guard did not admit the operation".into(),
+                DISPATCH_NOT_ADMITTED.into(),
             )));
             guard
                 .admit(&mut || result = write())

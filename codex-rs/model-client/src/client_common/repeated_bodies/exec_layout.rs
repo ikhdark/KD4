@@ -3,6 +3,8 @@
 //! are cached across requests. No transport mutation, feature switch or canonical edit.
 mod formats;
 mod json_formats;
+use codex_utils_output_truncation::OMITTED_LINES_START;
+use codex_utils_output_truncation::OUTPUT_TRUNCATED_START;
 use codex_utils_output_truncation::model_token_count;
 use formats::{
     directory_stems, hit_sections, line_ranges, literal_backrefs, literal_windows, visible_spans,
@@ -14,6 +16,8 @@ type Owner<'a> = (&'a str, &'a str);
 const MAX_OWNERS: usize = 12;
 const MIN_SAVING: usize = 96;
 const MAX_BYTES: usize = 64 * 1024;
+/// Starts the first line of every packet; the layout number ends that line.
+const LAYOUT_START: &str = "Layout ";
 
 #[derive(Default)]
 pub(super) struct Layouts<'a> {
@@ -33,7 +37,7 @@ impl<'a> Layouts<'a> {
             || !id
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-            || text.starts_with("Layout ")
+            || text.starts_with(LAYOUT_START)
         {
             return None;
         }
@@ -59,7 +63,7 @@ impl<'a> Layouts<'a> {
     pub(super) fn remember_visible(&mut self, id: &'a str, packet: &str) {
         // Layout 1 only strips consecutive gutters. Row coordinates refer to
         // the displayed packet, counting its header, not to the source file.
-        if packet.starts_with("Layout 1\n") && !packet.contains(['⟦', '⟧']) && !protected(packet)
+        if has_layout(packet, &["1"]) && !packet.contains(['⟦', '⟧']) && !protected(packet)
         {
             self.remember(id, packet.to_owned().into());
         }
@@ -73,18 +77,28 @@ impl<'a> Layouts<'a> {
     }
 }
 
+/// Whether the packet starts with the header line of one of these layouts.
+pub(super) fn has_layout(packet: &str, kinds: &[&str]) -> bool {
+    packet.strip_prefix(LAYOUT_START)
+        .and_then(|rest| rest.split_once('\n'))
+        .is_some_and(|(kind, _)| kinds.contains(&kind))
+}
+
 // Preserve existing field/range ownership, recovery instructions, command
 // diagnostics and native receipt structure even inside otherwise mixed output.
 fn incomplete_output(text: &str) -> bool {
-    text.contains("[output truncated") || text.contains("[omitted lines ")
+    text.contains(OUTPUT_TRUNCATED_START) || text.contains(OMITTED_LINES_START)
 }
 
 pub(super) fn preserve_loss_notice(text: &str) -> bool {
     incomplete_output(text) && !source_gutters_only(text)
 }
 
+/// A frame label is a JSON object behind `SOURCE_LABEL_START`.
+const SOURCE_FRAME_START: &str = "[source {";
+
 const PROTECTED: &[&str] = &[
-    "[source {",
+    SOURCE_FRAME_START,
     "already_in_context",
     "included_content",
     "canonical_range",
@@ -159,7 +173,7 @@ fn source_gutters_only(text: &str) -> bool {
                 && n > previous
             {
                 let content = body.trim_start();
-                if content.starts_with("[source {")
+                if content.starts_with(SOURCE_FRAME_START)
                     || (content.starts_with(['{', '['])
                         && protected(content)
                         && serde_json::from_str::<serde_json::Value>(content).is_ok())
@@ -244,7 +258,7 @@ fn select(text: &str, candidates: Candidates<'_>) -> Option<String> {
         if body.len() >= text.len() {
             return;
         }
-        let packet = format!("Layout {kind}\n{body}");
+        let packet = format!("{LAYOUT_START}{kind}\n{body}");
         if packet.len() >= text.len() {
             return;
         }

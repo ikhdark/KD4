@@ -5,6 +5,7 @@
 use super::super::Owner;
 use std::collections::HashMap;
 const OPEN: &str = "⟦exact output ";
+const LINES: &str = " lines ";
 const CLOSE: &str = " inclusive⟧\n";
 pub fn project(s: &str, owners: &[Owner<'_>]) -> Option<String> {
     if owners.is_empty() || s.contains(OPEN) {
@@ -50,7 +51,7 @@ pub fn project(s: &str, owners: &[Owner<'_>]) -> Option<String> {
             continue;
         }
         out.push_str(&format!(
-            "{OPEN}{} lines {}..{}{CLOSE}",
+            "{OPEN}{}{LINES}{}..{}{CLOSE}",
             owners[o].0,
             start + 1,
             start + n
@@ -66,7 +67,7 @@ pub fn restore(s: &str, owners: &[Owner<'_>]) -> Option<String> {
     while let Some((pre, tail)) = rest.split_once(OPEN) {
         out.push_str(pre);
         let (meta, after) = tail.split_once(CLOSE)?;
-        let (id, range) = meta.split_once(" lines ")?;
+        let (id, range) = meta.split_once(LINES)?;
         let (_, text) = owners.iter().find(|(k, _)| *k == id)?;
         let (a, b) = range.split_once("..")?;
         let rows: Vec<_> = text.split_inclusive('\n').collect();

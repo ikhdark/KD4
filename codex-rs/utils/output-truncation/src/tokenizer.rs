@@ -1,6 +1,9 @@
 use super::display::OmittedLineSpan;
 use super::display::count_newlines;
 
+/// Starts the label line of a source frame. The code-mode JavaScript writes the frames.
+pub const SOURCE_LABEL_START: &str = "[source ";
+
 // Maximum decoded length among ordinary ranks in the vendored o200k_base.tiktoken.
 // Keep this bound in sync if the fixed projection vocabulary changes.
 const MAX_ORDINARY_TOKEN_BYTES: usize = 128;
@@ -253,7 +256,7 @@ fn omitted_tail_label<'a>(text: &'a str, head: usize, tail: usize, frames: &[Sou
             return None;
         }
         let label = text.get(frame.label_start..frame.body_start)?;
-        (label.starts_with("[source ") && label.ends_with("]\n")
+        (label.starts_with(SOURCE_LABEL_START) && label.ends_with("]\n")
             && !label[..label.len() - 1].contains('\n')).then_some(label)
     });
     match (matches.next(), matches.next()) {

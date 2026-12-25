@@ -8,6 +8,8 @@ use rustls_pki_types::pem::SectionKind;
 use rustls_pki_types::pem;
 use tracing::info;
 
+const TRUSTED_CERTIFICATE_BEGIN: &str = "-----BEGIN TRUSTED CERTIFICATE-----";
+
 type PemSection = (SectionKind, Vec<u8>);
 
 /// Filter CRLs before either PEM decoder sees their payload.
@@ -78,11 +80,11 @@ impl NormalizedPem {
                 if !contents.is_empty() {
                     blocks.push((trusted, std::mem::take(&mut contents)));
                 }
-                trusted = line.trim_end() == "-----BEGIN TRUSTED CERTIFICATE-----";
+                trusted = line.trim_end() == TRUSTED_CERTIFICATE_BEGIN;
             }
             let line = if trusted {
                 match line.trim_end() {
-                    "-----BEGIN TRUSTED CERTIFICATE-----" => "-----BEGIN CERTIFICATE-----",
+                    TRUSTED_CERTIFICATE_BEGIN => "-----BEGIN CERTIFICATE-----",
                     "-----END TRUSTED CERTIFICATE-----" => "-----END CERTIFICATE-----",
                     _ => line,
                 }

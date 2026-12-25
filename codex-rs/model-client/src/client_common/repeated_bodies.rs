@@ -14,6 +14,7 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseItem;
+use codex_utils_output_truncation::SOURCE_LABEL_START;
 use codex_utils_output_truncation::model_token_count;
 use serde_json::Value;
 use serde_json::json;
@@ -356,7 +357,7 @@ impl<'a> IncludedContent<'a> {
                         let project_frame = |parts| {
                             let mut replacement_label = label.clone();
                             replacement_label["included_content"] = parts;
-                            let replacement = format!("[source {replacement_label}]\n{}", &text[end..next]);
+                            let replacement = format!("{SOURCE_LABEL_START}{replacement_label}]\n{}", &text[end..next]);
                             saves_tokens(&text[cursor..next], &replacement).then_some(replacement)
                         };
                         let projected = if let Some(key) = key.as_deref() {
@@ -435,7 +436,7 @@ impl<'a> IncludedContent<'a> {
             }
             // Reuse the visible, self-contained representation on exact
             // repeats, never the hidden original or an indirect reference.
-            if !matches!(display.lines().next(), Some("Layout 8" | "Layout 9" | "Layout 10"))
+            if !exec_layout::has_layout(&display, &["8", "9", "10"])
                 && let Some(repeated) = self.repeated_display_reference(&display, location)
                 && saves_tokens(&display, &repeated)
             {
@@ -599,7 +600,7 @@ fn retain_lossless_json(text: &str, value: Value) -> Option<Value> {
 }
 
 fn source_label(line: &str) -> Option<Value> {
-    let value = parse_lossless_json(line.strip_prefix("[source ")?.strip_suffix(']')?)?;
+    let value = parse_lossless_json(line.strip_prefix(SOURCE_LABEL_START)?.strip_suffix(']')?)?;
     (value.is_object()
         && value.get("same_as_body").is_none()
         && value.get("already_in_context").is_none()

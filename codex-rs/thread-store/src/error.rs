@@ -1,4 +1,5 @@
 use codex_protocol::ThreadId;
+use codex_protocol::error::git_compatibility_pending_text;
 use std::path::PathBuf;
 
 /// Result type returned by thread-store operations.
@@ -57,7 +58,7 @@ pub enum ThreadStoreError {
 
     /// This update's SQLite metadata patch committed, but its Git compatibility
     /// projection is still pending. Do not retry the metadata mutation.
-    #[error("metadata committed for thread {thread_id}; Git compatibility intent {intent_id} is pending (projection outcome unknown: {outcome_unknown})")]
+    #[error("{}", git_compatibility_pending_text(.thread_id, *.intent_id, *.outcome_unknown))]
     GitCompatibilityPending {
         /// Thread whose metadata was committed.
         thread_id: ThreadId,

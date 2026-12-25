@@ -18,6 +18,8 @@ use super::{
     responses_request_properties_match, websocket_history_items_match,
 };
 
+const INCOMPATIBLE_REQUEST_LENGTH: &str = "incremental request failed, incompatible request length";
+
 impl ModelClientSession {
     /// Invalidates request-prefix reuse without discarding a healthy transport.
     ///
@@ -120,7 +122,7 @@ impl ModelClientSession {
                 .map(|items| (items, None));
             }
             if request.input.len() < expected_prefix.item_count {
-                trace!(target: "codex_core::client", "incremental request failed, incompatible request length");
+                trace!(target: "codex_core::client", "{INCOMPATIBLE_REQUEST_LENGTH}");
                 return None;
             };
             // Exact normalized comparison proves the unchanged prefix without
@@ -165,7 +167,7 @@ impl ModelClientSession {
             .len()
             .checked_add(response_items.len())?;
         if request.input.len() < previous_len {
-            trace!(target: "codex_core::client", "incremental request failed, incompatible request length");
+            trace!(target: "codex_core::client", "{INCOMPATIBLE_REQUEST_LENGTH}");
             return None;
         };
         if !previous_request

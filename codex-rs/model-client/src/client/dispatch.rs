@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use codex_api::ApiError;
 use codex_api::ResponseCreateWsRequest;
 use codex_api::ResponsesWsRequest;
 use codex_api::WebsocketTelemetry;
@@ -242,9 +241,7 @@ impl ModelClientSession {
             drop(request_transformation_guard);
             let websocket_connection =
                 self.websocket_session.connection.as_ref().ok_or_else(|| {
-                    map_api_error(ApiError::Stream(
-                        "websocket connection is unavailable".to_string(),
-                    ))
+                    map_api_error(super::transport::websocket_unavailable())
                 })?;
             let connection_reused = self.websocket_session.connection_reused();
             let accounting = AttemptAccounting {

@@ -2,6 +2,9 @@ use std::borrow::Cow;
 
 use super::OutputDiagnosticClass;
 
+/// First line of a Python traceback, in the lower case that classifiers compare in.
+pub const PYTHON_TRACEBACK_HEADER: &str = "traceback (most recent call last):";
+
 /// Classifies raw producer output for tools that do not have a stronger native
 /// diagnostic signal. Model projection consumes the resulting enum rather than
 /// parsing a rendered response.
@@ -206,7 +209,7 @@ fn is_high_signal_diagnostic(command_text: Option<&str>, output_text: &str) -> b
             || line.eq_ignore_ascii_case("caused by:")
             || [
                 "stack backtrace:",
-                "traceback (most recent call last):",
+                PYTHON_TRACEBACK_HEADER,
                 "error[e",
                 "npm err!",
                 "test result: failed",

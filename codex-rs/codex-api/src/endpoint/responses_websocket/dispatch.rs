@@ -10,6 +10,7 @@ use crate::endpoint::json_jobs::SMALL_JSON_REQUEST_BYTES;
 use crate::endpoint::json_jobs::run_blocking_json;
 use crate::endpoint::json_jobs::run_small_blocking_json;
 use crate::error::ApiError;
+use crate::response_event_channel::consumer_closed;
 use crate::response_event_channel::response_event_channel;
 use crate::responses::ResponseStream;
 use crate::responses::ResponsesWsRequest;
@@ -201,9 +202,7 @@ impl ResponsesWebsocketConnection {
                                 lease.armed = false;
                                 return;
                             }
-                            break 'response Err(ApiError::Stream(
-                                "response event consumer dropped".to_string(),
-                            ));
+                            break 'response Err(consumer_closed());
                         };
                         if send_result.is_ok() {
                             stream_established();
@@ -223,9 +222,7 @@ impl ResponsesWebsocketConnection {
                         };
                         for event in initial_events {
                             if tx_event.send(Ok(event)).await.is_err() {
-                                break 'response Err(ApiError::Stream(
-                                    "response event consumer dropped".to_string(),
-                                ));
+                                break 'response Err(consumer_closed());
                             }
                         }
 
@@ -342,11 +339,13 @@ fn serialize_websocket_request(
     request: &ResponsesWsRequest,
     capture_digest: bool,
 ) -> Result<(Utf8Bytes, Option<String>), ApiError> {
-    let encode_error = |err| ApiError::Stream(format!("failed to encode websocket request: {err}"));
+    fn encode_error(err: impl std::fmt::Display) -> ApiError {
+        ApiError::Stream(format!("failed to encode websocket request: {err}"))
+    }
     if capture_digest {
         let (body, digest) = EncodedJsonBody::encode_with_sha256(request).map_err(encode_error)?;
         let text = Utf8Bytes::try_from(body.shared_bytes())
-            .map_err(|err| ApiError::Stream(format!("failed to encode websocket request: {err}")))?;
+            .map_err(encode_error)?;
         Ok((text, Some(digest)))
     } else {
         serde_json::to_string(request)

@@ -4,6 +4,7 @@ use std::io::Read;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::read::DecoderReader;
+use codex_model_client::image_preparation::ONLY_INLINE_BASE64_IMAGES;
 use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem;
 use codex_protocol::dynamic_tools::DynamicToolResponse;
 use codex_protocol::models::FunctionCallOutputContentItem;
@@ -92,7 +93,7 @@ fn validate_dynamic_image_url(
         return Invalid("inline image data URL is missing its comma separator");
     };
     if !metadata.split(';').any(|part| part.eq_ignore_ascii_case("base64")) {
-        return Invalid("only inline base64 image data URLs are supported");
+        return Invalid(ONLY_INLINE_BASE64_IMAGES);
     }
     if encoded.is_empty() {
         return Invalid("inline image data URL has an empty payload");

@@ -9,6 +9,8 @@ use sha2::Digest;
 use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
 
+const DIAGNOSTICS_CANCELLED: &str = "request diagnostics cancelled";
+
 struct HashWriter(Sha256);
 
 impl Write for HashWriter {
@@ -42,7 +44,7 @@ struct BorrowedItems<'a>(Option<&'a CancellationToken>);
 
 fn ensure_parse_not_cancelled<E: serde::de::Error>(cancellation: Option<&CancellationToken>) -> Result<(), E> {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
-        Err(E::custom("request diagnostics cancelled"))
+        Err(E::custom(DIAGNOSTICS_CANCELLED))
     } else {
         Ok(())
     }
@@ -138,7 +140,7 @@ impl Read for MeasurementRead<'_> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if self.until_checkpoint == 0 {
             if self.cancellation.is_cancelled() {
-                return Err(std::io::Error::other("request diagnostics cancelled"));
+                return Err(std::io::Error::other(DIAGNOSTICS_CANCELLED));
             }
             self.until_checkpoint = MEASUREMENT_CHUNK_BYTES;
         }
@@ -239,7 +241,7 @@ pub(super) fn ensure_measurement_not_cancelled(
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return Err(serde_json::Error::io(std::io::Error::new(
             std::io::ErrorKind::Interrupted,
-            "request diagnostics cancelled",
+            DIAGNOSTICS_CANCELLED,
         )));
     }
     Ok(())
@@ -271,7 +273,7 @@ impl<W: Write> Write for CancellableWriter<'_, W> {
             if self.cancellation.is_some_and(CancellationToken::is_cancelled) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
-                    "request diagnostics cancelled",
+                    DIAGNOSTICS_CANCELLED,
                 ));
             }
             self.inner.write_all(chunk)?;

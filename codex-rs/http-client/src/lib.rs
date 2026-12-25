@@ -29,6 +29,7 @@ pub use crate::client_builder::HttpClientBuilder;
 pub use crate::custom_ca::BuildCustomCaTransportError;
 pub use crate::custom_ca::build_rustls_client_config_with_custom_ca;
 pub use crate::custom_ca::maybe_build_rustls_client_config_with_custom_ca;
+pub use crate::dispatch::DISPATCH_NOT_ADMITTED;
 pub use crate::dispatch::RequestDispatchGuard;
 pub use crate::dispatch::admit_dispatch;
 pub use crate::dispatch::bind_dispatch_guard;

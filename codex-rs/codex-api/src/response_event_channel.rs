@@ -24,6 +24,8 @@ use codex_protocol::timing::ResponseQueueTiming;
 pub use payload_charge::response_item_payload_bytes;
 use payload_charge::payload_bytes;
 
+pub const EVENT_EXCEEDS_PAYLOAD_LIMIT: &str = "decoded response event exceeds the queue payload limit";
+
 pub const RESPONSE_EVENT_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 
 struct QueuedEvent<E> {
@@ -204,7 +206,7 @@ impl<E> ResponseEventSender<E> {
         let size = payload_bytes(&event);
         if size > self.limit {
             return Err(ApiError::invalid_response(
-                "decoded response event exceeds the queue payload limit",
+                EVENT_EXCEEDS_PAYLOAD_LIMIT,
             ));
         }
         let permit = self
@@ -229,7 +231,7 @@ impl<E> ResponseEventSender<E> {
     }
 }
 
-fn consumer_closed() -> ApiError {
+pub(crate) fn consumer_closed() -> ApiError {
     ApiError::Stream("response event consumer dropped".into())
 }
 

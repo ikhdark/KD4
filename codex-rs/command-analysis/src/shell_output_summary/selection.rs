@@ -287,7 +287,7 @@ pub(super) fn select_lines(
             "thread '",
             "failed ",
             "--- fail:",
-            "traceback (most recent call last):",
+            codex_utils_output_truncation::PYTHON_TRACEBACK_HEADER,
         ]
         .into_iter()
         .find(|prefix| starts_with_ascii_case(headline, prefix));

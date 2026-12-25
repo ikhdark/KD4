@@ -11,6 +11,7 @@ use super::ReqwestTransport;
 pub const ERROR_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const DIAGNOSTIC_DEADLINE_REACHED: &str = "diagnostic deadline reached";
 
 /// Collect a bounded diagnostic prefix under one deadline. Failure headers
 /// remain authoritative when body delivery stalls or exceeds the byte limit.
@@ -30,7 +31,7 @@ pub(super) async fn collect_error_body_before(
     let mut body = Vec::new();
     let reason = loop {
         if tokio::time::Instant::now() >= deadline {
-            break "diagnostic deadline reached";
+            break DIAGNOSTIC_DEADLINE_REACHED;
         }
         match tokio::time::timeout_at(deadline, stream.next()).await {
             Ok(Some(Ok(chunk))) => {
@@ -49,7 +50,7 @@ pub(super) async fn collect_error_body_before(
                     "body read failed"
                 };
             }
-            Err(_) => break "diagnostic deadline reached",
+            Err(_) => break DIAGNOSTIC_DEADLINE_REACHED,
         }
     };
     Some(format!(

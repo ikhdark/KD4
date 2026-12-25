@@ -8,13 +8,17 @@ use super::pump::WsStream;
 use super::silence::ConnectionEnd;
 use super::silence::SilenceMonitor;
 use crate::error::ApiError;
+use crate::error::MODEL_PROGRESS_TIMEOUT;
+use crate::error::websocket_idle_timeout;
 use crate::response_event_channel::ResponseEventSender;
+use crate::response_event_channel::consumer_closed;
 use crate::responses::ResponseEvent;
 use crate::responses_stream::FrameKind;
 use crate::responses_stream::ResponsesEventError;
 use crate::responses_stream::ResponsesEventInterpreter;
 use crate::responses_stream::ResponsesStreamMetadata;
 use crate::telemetry::WebsocketTelemetry;
+use codex_protocol::error::STREAM_CLOSED_BEFORE_COMPLETION;
 use codex_protocol::openai_models::ModelCatalogHint;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -53,7 +57,7 @@ pub(super) async fn run_websocket_response_stream(
         if tokio::time::Instant::now() >= progress_deadline {
             report_silence(silence.as_ref().map(SilenceMonitor::timed_out));
             return Err(ApiError::WebsocketStreamInterrupted(
-                "model progress timeout waiting for websocket".into(),
+                MODEL_PROGRESS_TIMEOUT.into(),
             ));
         }
         let poll_start = Instant::now();
@@ -66,9 +70,7 @@ pub(super) async fn run_websocket_response_stream(
                 biased;
                 _ = tx_event.closed() => {
                     report_silence(silence.as_ref().and_then(|silence| silence.response_ended(None)));
-                    return Err(ApiError::Stream(
-                        "response event consumer dropped".to_string(),
-                    ));
+                    return Err(consumer_closed());
                 }
                 polled = tokio::time::timeout_at(wake_at, ws_stream.next()) => polled,
             };
@@ -86,7 +88,7 @@ pub(super) async fn run_websocket_response_stream(
                         biased;
                         _ = tx_event.closed() => {
                             report_silence(silence.response_ended(/*end*/ None));
-                            return Err(ApiError::Stream("response event consumer dropped".into()));
+                            return Err(consumer_closed());
                         }
                         response = tokio::time::timeout_at(progress_deadline, ws_stream.next()) => {
                             if let Ok(message) = response {
@@ -103,10 +105,7 @@ pub(super) async fn run_websocket_response_stream(
                 }
                 report_silence(Some(silence.timed_out()));
             }
-            break Err(ApiError::WebsocketStreamInterrupted(format!(
-                "idle timeout waiting for websocket after {}ms",
-                idle_timeout.as_millis()
-            )));
+            break Err(ApiError::WebsocketStreamInterrupted(websocket_idle_timeout(idle_timeout)));
         };
         // The pump keeps reading between leases and while compressing the
         // next request. Earlier ingress cannot settle or reject this write.
@@ -172,12 +171,12 @@ pub(super) async fn run_websocket_response_stream(
             Ok(Some(Err(err))) => return Err(websocket_read_error(err, socket_ended)),
             Ok(None) if socket_ended => {
                 return Err(ApiError::WebsocketStreamInterrupted(
-                    "stream closed before response.completed".into(),
+                    STREAM_CLOSED_BEFORE_COMPLETION.into(),
                 ));
             }
             Ok(None) => {
                 return Err(ApiError::Stream(
-                    "stream closed before response.completed".into(),
+                    STREAM_CLOSED_BEFORE_COMPLETION.into(),
                 ));
             }
             Err(err) => {

@@ -1,6 +1,8 @@
 use crate::rate_limits::RateLimitError;
 use codex_http_client::TransportError;
 use codex_http_client::RetryAfter;
+use codex_protocol::error::provider_failure_text;
+use codex_protocol::error::websocket_rejected_text;
 use http::StatusCode;
 use thiserror::Error;
 
@@ -29,7 +31,7 @@ pub enum ApiError {
         response_id: Option<String>,
         token_usage: Option<codex_protocol::protocol::TokenUsage>,
     },
-    #[error("provider error {code:?}: {message}")]
+    #[error("{}", provider_failure_text(.code, .message))]
     ProviderFailure {
         code: Option<String>,
         message: String,
@@ -45,7 +47,7 @@ pub enum ApiError {
         message: String,
         delay: Option<RetryAfter>,
     },
-    #[error("websocket request rejected: {message}")]
+    #[error("{}", websocket_rejected_text(.message))]
     WebsocketRejected {
         reason: codex_protocol::error::WebsocketRecoveryReason,
         message: String,
@@ -70,6 +72,18 @@ pub enum ApiError {
 /// marker is attached at the close site so the retry owner can rebuild the
 /// WebSocket connection when it has evidence that retry is safe.
 const RECONNECTABLE_CLOSE_MARKER: &str = " (reconnectable close)";
+
+/// The provider kept the socket open without progress until the deadline.
+pub(crate) const MODEL_PROGRESS_TIMEOUT: &str = "model progress timeout waiting for websocket";
+const WEBSOCKET_IDLE_TIMEOUT_PREFIX: &str = "idle timeout waiting for websocket after ";
+const WEBSOCKET_IDLE_TIMEOUT_UNIT: &str = "ms";
+
+pub(crate) fn websocket_idle_timeout(idle: std::time::Duration) -> String {
+    format!(
+        "{WEBSOCKET_IDLE_TIMEOUT_PREFIX}{}{WEBSOCKET_IDLE_TIMEOUT_UNIT}",
+        idle.as_millis()
+    )
+}
 
 impl ApiError {
     pub const DISPATCH_OUTCOME_UNKNOWN_CODE: &str = "dispatch_outcome_unknown";
@@ -106,10 +120,10 @@ impl ApiError {
 pub fn is_stream_idle_timeout_message(message: &str) -> bool {
     // Match the producer's complete envelope, never quoted provider text such
     // as a policy-close reason that happens to mention a timeout.
-    message == "model progress timeout waiting for websocket"
+    message == MODEL_PROGRESS_TIMEOUT
         || message
-            .strip_prefix("idle timeout waiting for websocket after ")
-            .and_then(|duration| duration.strip_suffix("ms"))
+            .strip_prefix(WEBSOCKET_IDLE_TIMEOUT_PREFIX)
+            .and_then(|duration| duration.strip_suffix(WEBSOCKET_IDLE_TIMEOUT_UNIT))
             .is_some_and(|duration| {
                 !duration.is_empty() && duration.bytes().all(|byte| byte.is_ascii_digit())
             })

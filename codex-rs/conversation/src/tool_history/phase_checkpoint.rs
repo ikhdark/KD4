@@ -5,8 +5,12 @@ use codex_protocol::models::ResponseItem;
 const CHECKPOINT_START: &str = "<completed_phase_checkpoint>\n";
 const CHECKPOINT_END: &str = "\n</completed_phase_checkpoint>";
 
-pub(super) fn phase_checkpoint_body(text: &str) -> Option<&str> {
+pub fn phase_checkpoint_body(text: &str) -> Option<&str> {
     text.strip_prefix(CHECKPOINT_START)?.strip_suffix(CHECKPOINT_END)
+}
+
+pub fn phase_checkpoint_text(payload: &serde_json::Value) -> String {
+    format!("{CHECKPOINT_START}{payload}{CHECKPOINT_END}")
 }
 
 pub fn phase_checkpoint_ids(item: &ResponseItem) -> Option<Vec<String>> {
@@ -69,7 +73,7 @@ pub fn pressure_retirement_checkpoint(
         id: None,
         role: "developer".to_string(),
         content: vec![codex_protocol::models::ContentItem::InputText {
-            text: format!("{CHECKPOINT_START}{payload}{CHECKPOINT_END}"),
+            text: phase_checkpoint_text(&payload),
         }],
         phase: None,
         internal_chat_message_metadata_passthrough: None,

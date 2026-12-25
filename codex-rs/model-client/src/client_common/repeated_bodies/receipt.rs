@@ -15,6 +15,12 @@ use super::{
     saves_tokens,
 };
 
+const PACKED_RANGES: &str = "Packed JSON array: expand each inclusive [first,last] in order; do not fill gaps between ranges.";
+const PACKED_ROWS: &str = "Packed JSON array: each row maps its cells to columns by position; preserve row order and JSON value types.";
+const PACKED_PATHS: &str = "Packed JSON path array: prefix each suffix with path_prefix in order.";
+const PACKED_PATH_COLUMNS: &str = "Packed JSON tuple array: prepend the exact prefix to cells in the named zero-based columns. Other cells and row order are unchanged.";
+const PLAN_LABEL_ORDER: &str = "same step_ids; copy only step text";
+
 fn packed_evidence_display(text: &str) -> Option<(String, usize)> {
     // Only one losslessly parseable JSON array qualifies. Never recognize a
     // preformatted packet, substring, diagnostic, or incomplete output.
@@ -27,14 +33,14 @@ fn packed_evidence_display(text: &str) -> Option<(String, usize)> {
         codex_code_mode_protocol::pack_evidence_sequence(rows)
     {
         let instruction = if packet.get("ranges").is_some() {
-            "Packed JSON array: expand each inclusive [first,last] in order; do not fill gaps between ranges."
+            PACKED_RANGES
         } else {
             // Different key orders would recover equal maps but not the original text.
             let first = rows.first()?.as_object()?;
             if !rows.iter().all(|row| row.as_object().is_some_and(|row| row.keys().eq(first.keys()))) {
                 return None;
             }
-            "Packed JSON array: each row maps its cells to columns by position; preserve row order and JSON value types."
+            PACKED_ROWS
         };
         (packet, instruction)
     } else {
@@ -60,7 +66,7 @@ fn pack_path_array(rows: &[Value]) -> Option<(Value, &'static str)> {
         let suffixes: Vec<_> = paths.iter().map(|path| &path[prefix.len()..]).collect();
         return Some((
             json!({"path_prefix": prefix, "suffixes": suffixes}),
-            "Packed JSON path array: prefix each suffix with path_prefix in order.",
+            PACKED_PATHS,
         ));
     }
     let tuples = rows.iter().map(Value::as_array).collect::<Option<Vec<_>>>()?;
@@ -87,7 +93,7 @@ fn pack_path_array(rows: &[Value]) -> Option<(Value, &'static str)> {
     }
     Some((
         json!({"path_prefixes_by_column": prefixes, "rows": compact}),
-        "Packed JSON tuple array: prepend the exact prefix to cells in the named zero-based columns. Other cells and row order are unchanged.",
+        PACKED_PATH_COLUMNS,
     ))
 }
 
@@ -149,7 +155,7 @@ impl<'a> IncludedContent<'a> {
         };
         let reference = json!({
             "call_id": owner["call_id"], "content_index": owner["content_index"],
-            "order": "same step_ids; copy only step text"
+            "order": PLAN_LABEL_ORDER
         });
         if reference.to_string().len() + 64 >= bytes {
             return false;

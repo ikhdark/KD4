@@ -400,9 +400,7 @@ impl ModelClientSession {
         self.websocket_session
             .connection
             .as_ref()
-            .ok_or(ApiError::Stream(
-                "websocket connection is unavailable".to_string(),
-            ))
+            .ok_or_else(websocket_unavailable)
     }
 }
 
@@ -459,4 +457,9 @@ pub(super) fn build_routing_hint_header(
         hint.push_str(service_tier);
     }
     HeaderValue::from_str(&hint).ok()
+}
+
+/// The session holds no socket to send this request on.
+pub(super) fn websocket_unavailable() -> ApiError {
+    ApiError::Stream("websocket connection is unavailable".to_string())
 }

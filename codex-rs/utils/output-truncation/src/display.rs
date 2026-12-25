@@ -111,13 +111,15 @@ impl OmittedLineSpan {
         let Self { first, last, partial } = self;
         let (separator, id) = artifact_id.map_or(("", ""), |id| ("; artifact_id=", id));
         format!(
-            "\n[omitted lines {first}-{last} of {total}{}{separator}{id}]\n",
+            "\n{OMITTED_LINES_START}{first}-{last} of {total}{}{separator}{id}]\n",
             if *partial { "; boundary lines partially retained" } else { "" },
         )
     }
 }
 
 const OMITTED_RANGE_MAX_LINES: usize = 200;
+/// Starts the marker that stands for lines left out of a display.
+pub const OMITTED_LINES_START: &str = "[omitted lines ";
 
 /// First bounded run of undisplayed source lines from a summary producer's
 /// ordered, one-based source line numbers. Rendered text is not a line map:

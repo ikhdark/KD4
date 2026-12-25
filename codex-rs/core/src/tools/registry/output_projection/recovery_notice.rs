@@ -1,6 +1,7 @@
 //! Owns the recovery notice that fits the remaining room.
 
 use codex_protocol::models::ResponseItem;
+use codex_utils_output_truncation::OUTPUT_TRUNCATED_START;
 use codex_utils_output_truncation::approx_token_count;
 use serde_json::Value;
 
@@ -57,8 +58,8 @@ impl<'a> ProducerPacket<'a> {
 
     /// The truncated packet when nothing was retained to recover it from.
     pub(super) fn without_artifact(&self) -> String {
-        self.append_control("[output truncated; saved output unavailable]")
-            .or_else(|| self.append_control("[output truncated]"))
+        self.append_control(&format!("{OUTPUT_TRUNCATED_START}; saved output unavailable]"))
+            .or_else(|| self.append_control(&format!("{OUTPUT_TRUNCATED_START}]")))
             .unwrap_or_else(|| self.original_output_text.to_owned())
     }
 
@@ -112,7 +113,7 @@ impl<'a> ProducerPacket<'a> {
                 {
                     return defer(text);
                 }
-                return defer(self.append_control("[output truncated]").unwrap_or_else(|| qualified.to_owned()));
+                return defer(self.append_control(&format!("{OUTPUT_TRUNCATED_START}]")).unwrap_or_else(|| qualified.to_owned()));
             };
             if live_code_mode_output || !fits(&joined) {
                 return defer(joined);

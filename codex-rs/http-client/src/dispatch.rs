@@ -8,6 +8,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 
+/// The guard returned without running the dispatch or refusing it.
+pub const DISPATCH_NOT_ADMITTED: &str = "dispatch guard did not admit the operation";
+
 /// Orders the first poll of a network operation against an authority transition.
 pub trait RequestDispatchGuard: Send + Sync {
     /// Invoke `dispatch` exactly once under the authority's synchronization, or
@@ -99,7 +102,7 @@ pub async fn admit_dispatch<F: Future>(future: F) -> Result<F::Output, String> {
         admitted = true;
         match result {
             Some(result) => result.map(Ok),
-            None => Poll::Ready(Err("dispatch guard did not admit the operation".into())),
+            None => Poll::Ready(Err(DISPATCH_NOT_ADMITTED.into())),
         }
     })
     .await

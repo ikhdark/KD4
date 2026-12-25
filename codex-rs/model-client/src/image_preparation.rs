@@ -11,6 +11,7 @@ use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ResponseItem;
 use tracing::warn;
 
+pub use inline_image::ONLY_INLINE_BASE64_IMAGES;
 use inline_image::prepare_image;
 
 // Separate bounded logical-byte budgets for complete immutable projections and
@@ -27,6 +28,9 @@ static PROJECTIONS: OnceLock<Mutex<VecDeque<ProjectionEntry>>> = OnceLock::new()
 
 pub(crate) const IMAGE_PROCESSING_ERROR_PLACEHOLDER: &str =
     "image content omitted because it could not be processed";
+const NOTICE_START: &str = "<image_preparation_notice>";
+const NOTICE_END: &str = "</image_preparation_notice>";
+const ORIGINAL_DETAIL_UNAVAILABLE: &str = "Original image detail is unavailable for this model; high-detail resolution limits apply.";
 
 #[derive(Clone, Copy)]
 enum MessageImagePolicy {
@@ -545,13 +549,13 @@ fn detail_notice(notice: Option<String>, downgraded: bool) -> Option<String> {
         notice
     } else {
         Some(format!(
-            "Original image detail is unavailable for this model; high-detail resolution limits apply.{}",
+            "{ORIGINAL_DETAIL_UNAVAILABLE}{}",
             notice.map_or_else(String::new, |notice| format!(" {notice}")),
         ))
     };
-    notice.map(|notice| format!("<image_preparation_notice>{notice}</image_preparation_notice>"))
+    notice.map(|notice| format!("{NOTICE_START}{notice}{NOTICE_END}"))
 }
 
 pub fn is_image_preparation_notice(text: &str) -> bool {
-    text.starts_with("<image_preparation_notice>") && text.ends_with("</image_preparation_notice>")
+    text.starts_with(NOTICE_START) && text.ends_with(NOTICE_END)
 }

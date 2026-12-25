@@ -6,10 +6,12 @@ use std::time::Instant;
 
 use codex_api::ApiError;
 use codex_api::map_api_error;
+use codex_api::response_event_channel::EVENT_EXCEEDS_PAYLOAD_LIMIT;
 use codex_otel::ModelAttemptOutcome;
 use codex_otel::SessionTelemetry;
 use codex_protocol::ResponseItemId;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::STREAM_CLOSED_BEFORE_COMPLETION;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::TokenUsage;
 use codex_turn_timing::ResponseQueueStage;
@@ -182,7 +184,7 @@ where
                     > codex_api::response_event_channel::RESPONSE_EVENT_QUEUE_BYTES
                 {
                     event = Err(ApiError::invalid_response(
-                        "decoded response event exceeds the queue payload limit",
+                        EVENT_EXCEEDS_PAYLOAD_LIMIT,
                     )).into();
                 }
                 if let Some(timing) = &producer_text_delivery
@@ -330,7 +332,7 @@ where
             attempt_clock.mark_completed();
             delivery.publish(false);
             let mapped = map_api_error(ApiError::Stream(
-                "stream closed before response.completed".to_string(),
+                STREAM_CLOSED_BEFORE_COMPLETION.to_string(),
             ));
             let _ = tx_event.send(Err(mapped)).await;
             drop(tx_event);

@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use tokio::time::Instant;
 
+const ITEM_IDENTITY_BUDGET_EXCEEDED: &str = "response item identity budget exceeded";
+
 const MAX_ITEMS: usize = 4096;
 const MAX_RETAINED_WIRE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -573,11 +575,11 @@ impl ResponseLifecycle {
                 if self.identities.len().saturating_add(new_count) > MAX_ITEMS * 3
                     || new_bytes > MAX_RETAINED_WIRE_BYTES.saturating_sub(self.retained_wire_bytes)
                 {
-                    return Err(invalid("response item identity budget exceeded"));
+                    return Err(invalid(ITEM_IDENTITY_BUDGET_EXCEEDED));
                 }
                 if let Some(index) = replay {
                     if new_bytes > MAX_RETAINED_WIRE_BYTES.saturating_sub(self.retained_bytes()) {
-                        return Err(invalid("response item identity budget exceeded"));
+                        return Err(invalid(ITEM_IDENTITY_BUDGET_EXCEEDED));
                     }
                     let admitted = &self.admitted[index];
                     if item.id().is_none() {

@@ -20,6 +20,9 @@ pub use response::{
 
 pub type Result<T> = std::result::Result<T, CodexErr>;
 
+/// The provider ended a response stream without a terminal event.
+pub const STREAM_CLOSED_BEFORE_COMPLETION: &str = "stream closed before response.completed";
+
 fn is_retryable_io_kind(kind: io::ErrorKind) -> bool {
     // Do not replay an unchanged request to repair a local path, permission,
     // or data error. Keep unknown kinds retryable: auth recovery can carry a
@@ -47,7 +50,7 @@ pub enum CodexErr {
     /// The error and any server deadline do not establish replay safety.
     #[error("stream disconnected before completion: {0}")]
     Stream(String, Option<RetryAfter>),
-    #[error("websocket request rejected: {message}")]
+    #[error("{}", websocket_rejected_text(.message))]
     WebsocketRejected {
         reason: WebsocketRecoveryReason,
         message: String,
@@ -65,7 +68,7 @@ pub enum CodexErr {
         response_id: Option<String>,
         token_usage: Option<crate::protocol::TokenUsage>,
     },
-    #[error("provider error {code:?}: {message}")]
+    #[error("{}", provider_failure_text(.code, .message))]
     ProviderFailure {
         code: Option<String>,
         message: String,
@@ -85,7 +88,7 @@ pub enum CodexErr {
     #[error("no thread with id: {0}")]
     ThreadNotFound(ThreadId),
     /// This update's SQLite metadata committed; retrying the mutation is not recovery.
-    #[error("metadata committed for thread {thread_id}; Git compatibility intent {intent_id} is pending (projection outcome unknown: {outcome_unknown})")]
+    #[error("{}", git_compatibility_pending_text(.thread_id, *.intent_id, *.outcome_unknown))]
     GitCompatibilityPending {
         thread_id: ThreadId,
         intent_id: i64,
@@ -410,4 +413,23 @@ impl std::fmt::Display for EnvVarError {
         }
         Ok(())
     }
+}
+
+/// Text of a coded failure that the provider reported.
+pub fn provider_failure_text(code: &Option<String>, message: &str) -> String {
+    format!("provider error {code:?}: {message}")
+}
+
+/// Text of a request that the provider refused over the WebSocket.
+pub fn websocket_rejected_text(message: &str) -> String {
+    format!("websocket request rejected: {message}")
+}
+
+/// Text of a metadata update that committed before its Git compatibility projection.
+pub fn git_compatibility_pending_text(
+    thread_id: &ThreadId,
+    intent_id: i64,
+    outcome_unknown: bool,
+) -> String {
+    format!("metadata committed for thread {thread_id}; Git compatibility intent {intent_id} is pending (projection outcome unknown: {outcome_unknown})")
 }

@@ -340,7 +340,7 @@ pub(super) fn try_run_sampling_request<'a>(
                 }
                 None => {
                     break Err(CodexErr::Stream(
-                        "stream closed before response.completed".into(),
+                        codex_protocol::error::STREAM_CLOSED_BEFORE_COMPLETION.into(),
                         None,
                     ));
                 }

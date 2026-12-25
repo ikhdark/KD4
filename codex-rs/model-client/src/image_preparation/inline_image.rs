@@ -46,6 +46,9 @@ const REMOTE_IMAGE_URL_PLACEHOLDER: &str =
     "image content omitted because remote image URLs are not supported";
 const UNSUPPORTED_IMAGE_URL_PLACEHOLDER: &str =
     "image content omitted because only inline base64 data URLs are supported";
+const ANIMATION_NOT_ANALYZED: &str = "This image contains animation. Only a static first/default image is inspected; other animation frames have not been analyzed.";
+/// The refusal of an image that is neither remote nor an inline base64 data URL.
+pub const ONLY_INLINE_BASE64_IMAGES: &str = "only inline base64 image data URLs are supported";
 
 const LOW_DETAIL_LIMITS: PromptImageResizeLimits = PromptImageResizeLimits {
     max_dimension: 512,
@@ -63,7 +66,7 @@ const ORIGINAL_DETAIL_LIMITS: PromptImageResizeLimits = PromptImageResizeLimits 
 pub(super) enum ImagePreparationError {
     #[error("remote image URLs are not supported")]
     RemoteUrlUnsupported,
-    #[error("only inline base64 image data URLs are supported")]
+    #[error("{}", ONLY_INLINE_BASE64_IMAGES)]
     RepresentationUnsupported,
     #[error(transparent)]
     Processing(#[from] ImageProcessingError),
@@ -80,6 +83,13 @@ impl ImagePreparationError {
             ImagePreparationError::Processing(_) => IMAGE_PROCESSING_ERROR_PLACEHOLDER,
         }
     }
+}
+
+fn original_detail_resized(source: (u32, u32), delivered: (u32, u32)) -> String {
+    format!(
+        "Original-detail image resized from {}x{} to {}x{} to satisfy image safety limits; exact source resolution was not delivered.",
+        source.0, source.1, delivered.0, delivered.1,
+    )
 }
 
 fn image_fingerprint(source: &str) -> u64 {
@@ -236,16 +246,13 @@ pub(super) fn prepare_image(
     if detail == Some(ImageDetail::Original)
         && image.source_dimensions != (image.width, image.height)
     {
-        notice = format!(
-            "Original-detail image resized from {}x{} to {}x{} to satisfy image safety limits; exact source resolution was not delivered.",
-            image.source_dimensions.0, image.source_dimensions.1, image.width, image.height,
-        );
+        notice = original_detail_resized(image.source_dimensions, (image.width, image.height));
     }
     if image.animation_present {
         if !notice.is_empty() {
             notice.push(' ');
         }
-        notice.push_str("This image contains animation. Only a static first/default image is inspected; other animation frames have not been analyzed.");
+        notice.push_str(ANIMATION_NOT_ANALYZED);
     }
     let output = image.into_data_url();
     let notice = (!notice.is_empty()).then_some(notice);
