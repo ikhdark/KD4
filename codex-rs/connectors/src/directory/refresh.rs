@@ -10,8 +10,8 @@ use std::sync::Mutex as StdMutex;
 use tokio::sync::watch;
 
 use crate::AppInfo;
+use crate::account_snapshot::ChatgptAccountScope;
 use crate::ConnectorDirectoryCacheContext;
-use crate::ConnectorDirectoryCacheKey;
 use crate::DirectoryListResponse;
 use super::fetch_directory;
 use super::cache::SharedConnectorDirectory;
@@ -53,7 +53,7 @@ type DirectoryRefreshReceiver = watch::Receiver<Option<DirectoryRefreshResult>>;
 type DirectoryRefreshSender = watch::Sender<Option<DirectoryRefreshResult>>;
 
 static DIRECTORY_REFRESHES: LazyLock<
-    StdMutex<HashMap<ConnectorDirectoryCacheKey, DirectoryRefreshReceiver>>,
+    StdMutex<HashMap<ChatgptAccountScope, DirectoryRefreshReceiver>>,
 > = LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 enum DirectoryRefreshAdmission {
@@ -63,12 +63,12 @@ enum DirectoryRefreshAdmission {
 }
 
 struct DirectoryRefresh {
-    cache_key: ConnectorDirectoryCacheKey,
+    cache_key: ChatgptAccountScope,
     sender: Option<DirectoryRefreshSender>,
 }
 
 impl DirectoryRefresh {
-    fn admit(cache_key: &ConnectorDirectoryCacheKey) -> DirectoryRefreshAdmission {
+    fn admit(cache_key: &ChatgptAccountScope) -> DirectoryRefreshAdmission {
         let mut active = DIRECTORY_REFRESHES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

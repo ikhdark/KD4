@@ -1,4 +1,6 @@
+pub mod account_snapshot;
 mod app_info;
+pub mod bounded_json;
 mod directory;
 pub mod merge;
 mod metadata;
@@ -14,7 +16,6 @@ pub use directory::DirectoryApp;
 pub use directory::DirectoryListResponse;
 pub use directory::cache::CONNECTORS_CACHE_TTL;
 pub use directory::cache::ConnectorDirectoryCacheContext;
-pub use directory::cache::ConnectorDirectoryCacheKey;
 pub use directory::cache::cached_directory_connectors_async;
 pub use directory::refresh::DirectoryRefreshError;
 pub use directory::refresh::list_connector_directory;

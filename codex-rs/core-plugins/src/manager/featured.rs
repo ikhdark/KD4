@@ -4,9 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use codex_connectors::account_snapshot::ChatgptAccountScope;
 use codex_login::CodexAuth;
 use tokio::sync::OnceCell;
 
+use crate::chatgpt_account_scope;
 use crate::manager::PluginsConfigInput;
 use crate::manager::PluginsManager;
 use crate::manager::remote_plugin_service_config;
@@ -15,31 +17,11 @@ use crate::remote_legacy::RemotePluginFetchError;
 const FEATURED_PLUGIN_IDS_CACHE_TTL: std::time::Duration =
     std::time::Duration::from_secs(60 * 60 * 3);
 
-#[derive(Clone, Hash, PartialEq, Eq)]
-pub(in crate::manager) struct FeaturedPluginIdsCacheKey {
-    chatgpt_base_url: String,
-    account_id: Option<String>,
-    chatgpt_user_id: Option<String>,
-    is_workspace_account: bool,
-}
-
 #[derive(Clone)]
 pub(in crate::manager) struct CachedFeaturedPluginIds {
-    key: FeaturedPluginIdsCacheKey,
+    key: ChatgptAccountScope,
     expires_at: Instant,
     featured_plugin_ids: Vec<String>,
-}
-
-fn featured_plugin_ids_cache_key(
-    config: &PluginsConfigInput,
-    auth: Option<&CodexAuth>,
-) -> FeaturedPluginIdsCacheKey {
-    FeaturedPluginIdsCacheKey {
-        chatgpt_base_url: config.chatgpt_base_url.clone(),
-        account_id: auth.and_then(CodexAuth::get_account_id),
-        chatgpt_user_id: auth.and_then(CodexAuth::get_chatgpt_user_id),
-        is_workspace_account: auth.is_some_and(CodexAuth::is_workspace_account),
-    }
 }
 
 pub(in crate::manager) type FeaturedPluginIdsRefresh = OnceCell<Result<Vec<String>, Arc<RemotePluginFetchError>>>;
@@ -56,7 +38,7 @@ impl PluginsManager {
 
     fn cached_featured_plugin_ids(
         &self,
-        cache_key: &FeaturedPluginIdsCacheKey,
+        cache_key: &ChatgptAccountScope,
     ) -> Option<Vec<String>> {
         {
             let cache = match self.featured_plugin_ids_cache.read() {
@@ -88,7 +70,7 @@ impl PluginsManager {
 
     fn write_featured_plugin_ids_cache(
         &self,
-        cache_key: FeaturedPluginIdsCacheKey,
+        cache_key: ChatgptAccountScope,
         featured_plugin_ids: &[String],
         generation: u64,
     ) {
@@ -112,7 +94,7 @@ impl PluginsManager {
         auth: Option<&CodexAuth>,
     ) -> Result<Vec<String>, RemotePluginFetchError> {
         let generation = self.featured_plugin_ids_cache_generation.load(Ordering::Acquire);
-        let cache_key = featured_plugin_ids_cache_key(config, auth);
+        let cache_key = chatgpt_account_scope(&config.chatgpt_base_url, auth);
         if let Some(featured_plugin_ids) = self.cached_featured_plugin_ids(&cache_key) {
             return Ok(featured_plugin_ids);
         }

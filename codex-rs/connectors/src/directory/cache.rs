@@ -1,3 +1,5 @@
+//! Owns the connector directory cache over its disk snapshot: joined lookups and ordered writes.
+
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::Path;
@@ -8,7 +10,6 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::Weak;
 
-use codex_utils_string::sha1_hex;
 use indexmap::IndexMap;
 use serde::Deserialize;
 use serde::Serialize;
@@ -16,6 +17,11 @@ use tokio::sync::Notify;
 use tracing::warn;
 
 use crate::AppInfo;
+use crate::account_snapshot::AccountSnapshotKind;
+use crate::account_snapshot::ChatgptAccountScope;
+use crate::account_snapshot::SnapshotContents;
+use crate::account_snapshot::SnapshotFileName;
+use crate::account_snapshot::SnapshotReadError;
 
 mod memory;
 
@@ -25,43 +31,23 @@ pub(crate) use memory::unexpired_directory_connectors_in_memory;
 
 pub use memory::CONNECTORS_CACHE_TTL;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ConnectorDirectoryCacheKey {
-    chatgpt_base_url: String,
-    account_id: Option<String>,
-    chatgpt_user_id: Option<String>,
-    pub(crate) is_workspace_account: bool,
-}
-
-impl ConnectorDirectoryCacheKey {
-    pub fn new(
-        chatgpt_base_url: String,
-        account_id: Option<String>,
-        chatgpt_user_id: Option<String>,
-        is_workspace_account: bool,
-    ) -> Self {
-        Self {
-            chatgpt_base_url,
-            account_id,
-            chatgpt_user_id,
-            is_workspace_account,
-        }
-    }
-}
-
 pub(crate) type SharedConnectorDirectory = Arc<Vec<AppInfo>>;
 
-pub(crate) const CONNECTOR_DIRECTORY_DISK_CACHE_SCHEMA_VERSION: u8 = 1;
-const CONNECTOR_DIRECTORY_DISK_CACHE_DIR: &str = "cache/codex_app_directory";
+const DIRECTORY_SNAPSHOT: AccountSnapshotKind = AccountSnapshotKind {
+    directory: "cache/codex_app_directory",
+    schema_version: 1,
+    file_name: SnapshotFileName::Sha1,
+    label: "connector directory cache",
+};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ConnectorDirectoryCacheContext {
     pub(crate) codex_home: PathBuf,
-    pub(crate) cache_key: ConnectorDirectoryCacheKey,
+    pub(crate) cache_key: ChatgptAccountScope,
 }
 
 impl ConnectorDirectoryCacheContext {
-    pub fn new(codex_home: PathBuf, cache_key: ConnectorDirectoryCacheKey) -> Self {
+    pub fn new(codex_home: PathBuf, cache_key: ChatgptAccountScope) -> Self {
         Self {
             codex_home,
             cache_key,
@@ -69,11 +55,7 @@ impl ConnectorDirectoryCacheContext {
     }
 
     pub(crate) fn cache_path(&self) -> PathBuf {
-        let cache_key_json = serde_json::to_string(&self.cache_key).unwrap_or_default();
-        let cache_key_hash = sha1_hex(cache_key_json.as_bytes());
-        self.codex_home
-            .join(CONNECTOR_DIRECTORY_DISK_CACHE_DIR)
-            .join(format!("{cache_key_hash}.json"))
+        DIRECTORY_SNAPSHOT.path(&self.codex_home, &self.cache_key)
     }
 }
 
@@ -132,12 +114,9 @@ impl DiskLookupTask {
 
     fn run(self, cache_context: &ConnectorDirectoryCacheContext) {
         let connectors = cached_directory_connectors_in_memory(&cache_context.cache_key)
-            .or_else(|| match load_cached_directory_connectors_from_disk(cache_context) {
-                CachedConnectorDirectoryDiskLoad::Hit { connectors } => Some(
-                    promote_disk_directory_connectors(&cache_context.cache_key, connectors),
-                ),
-                CachedConnectorDirectoryDiskLoad::Missing
-                | CachedConnectorDirectoryDiskLoad::Invalid => None,
+            .or_else(|| {
+                let connectors = load_cached_directory_connectors_from_disk(cache_context)?;
+                Some(promote_disk_directory_connectors(&cache_context.cache_key, connectors))
             });
         self.lookup.finish(connectors);
     }
@@ -172,34 +151,22 @@ pub async fn cached_directory_connectors_async(
         .map(|connectors| connectors.as_ref().clone())
 }
 
-enum CachedConnectorDirectoryDiskLoad {
-    Hit { connectors: Vec<AppInfo> },
-    Missing,
-    Invalid,
-}
-
 fn load_cached_directory_connectors_from_disk(
     cache_context: &ConnectorDirectoryCacheContext,
-) -> CachedConnectorDirectoryDiskLoad {
+) -> Option<Vec<AppInfo>> {
     let cache_path = cache_context.cache_path();
-    let bytes = match std::fs::read(&cache_path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return CachedConnectorDirectoryDiskLoad::Missing;
-        }
-        Err(err) => {
+    // Reject the bytes we read without deleting a pathname another writer may have replaced.
+    let cache: ConnectorDirectoryDiskCache = match DIRECTORY_SNAPSHOT.read(&cache_path) {
+        Ok(cache) => cache?,
+        Err(SnapshotReadError::Read(err)) => {
             warn!(
                 target: "codex_connectors::directory_cache",
                 cache_path = %cache_path.display(),
                 "failed to read connector directory disk cache: {err}"
             );
-            return CachedConnectorDirectoryDiskLoad::Invalid;
+            return None;
         }
-    };
-    // Reject the bytes we read without deleting a pathname another writer may have replaced.
-    let cache: ConnectorDirectoryDiskCache = match serde_json::from_slice(&bytes) {
-        Ok(cache) => cache,
-        Err(err) => {
+        Err(SnapshotReadError::Parse(err)) => {
             warn!(
                 target: "codex_connectors::directory_cache",
                 cache_path = %cache_path.display(),
@@ -208,27 +175,18 @@ fn load_cached_directory_connectors_from_disk(
                 column = err.column(),
                 "failed to parse connector directory disk cache"
             );
-            return CachedConnectorDirectoryDiskLoad::Invalid;
+            return None;
         }
     };
-    if cache.schema_version != CONNECTOR_DIRECTORY_DISK_CACHE_SCHEMA_VERSION {
-        return CachedConnectorDirectoryDiskLoad::Invalid;
-    }
-    if cache
+    cache
         .connectors
         .iter()
-        .any(|connector| connector.id.is_empty() || connector.id.trim() != connector.id)
-    {
-        return CachedConnectorDirectoryDiskLoad::Invalid;
-    }
-
-    CachedConnectorDirectoryDiskLoad::Hit {
-        connectors: cache.connectors,
-    }
+        .all(|connector| !connector.id.is_empty() && connector.id.trim() == connector.id)
+        .then_some(cache.connectors)
 }
 
 type PendingDirectoryWrites = IndexMap<PathBuf, SharedConnectorDirectory>;
-type DirectoryDiskWrites = HashMap<ConnectorDirectoryCacheKey, PendingDirectoryWrites>;
+type DirectoryDiskWrites = HashMap<ChatgptAccountScope, PendingDirectoryWrites>;
 
 static DIRECTORY_DISK_WRITES: LazyLock<Mutex<DirectoryDiskWrites>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -281,7 +239,7 @@ fn schedule_directory_write(
 }
 
 struct DirectoryDiskWriter {
-    cache_key: ConnectorDirectoryCacheKey,
+    cache_key: ChatgptAccountScope,
     active: bool,
 }
 
@@ -320,13 +278,13 @@ impl Drop for DirectoryDiskWriter {
 }
 
 fn write_cached_directory_connectors_to_disk(cache_path: &Path, connectors: &[AppInfo]) {
-    let Ok(bytes) = serde_json::to_vec(&ConnectorDirectoryDiskCacheRef {
-        schema_version: CONNECTOR_DIRECTORY_DISK_CACHE_SCHEMA_VERSION,
-        connectors,
-    }) else {
-        return;
-    };
-    let _ = codex_file_system::write_bytes_atomically(cache_path, &bytes);
+    let _ = DIRECTORY_SNAPSHOT.write(
+        cache_path,
+        &ConnectorDirectoryDiskCacheRef {
+            schema_version: DIRECTORY_SNAPSHOT.schema_version,
+            connectors,
+        },
+    );
 }
 
 #[derive(Serialize)]
@@ -339,4 +297,10 @@ struct ConnectorDirectoryDiskCacheRef<'a> {
 struct ConnectorDirectoryDiskCache {
     schema_version: u8,
     connectors: Vec<AppInfo>,
+}
+
+impl SnapshotContents for ConnectorDirectoryDiskCache {
+    fn schema_version(&self) -> u8 {
+        self.schema_version
+    }
 }

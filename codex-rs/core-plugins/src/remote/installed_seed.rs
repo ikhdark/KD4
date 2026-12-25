@@ -6,8 +6,14 @@
 //! startup account's last accepted set stands in for it. The network result
 //! stays authoritative and replaces the seed as soon as it is accepted.
 
+use super::REMOTE_PLUGIN_CACHE_LABEL;
 use super::RemoteInstalledPlugin;
 use super::ensure_chatgpt_auth;
+use crate::chatgpt_account_scope;
+use codex_connectors::account_snapshot::AccountSnapshotKind;
+use codex_connectors::account_snapshot::SnapshotContents;
+use codex_connectors::account_snapshot::SnapshotFileName;
+use codex_connectors::account_snapshot::SnapshotReadError;
 use codex_login::CodexAuth;
 use serde::Deserialize;
 use serde::Serialize;
@@ -15,8 +21,12 @@ use std::path::Path;
 use std::path::PathBuf;
 use tracing::warn;
 
-const REMOTE_INSTALLED_PLUGINS_SEED_SCHEMA_VERSION: u8 = 2;
-const REMOTE_INSTALLED_PLUGINS_SEED_DIR: &str = "cache/remote_installed_plugins";
+const INSTALLED_SEED_SNAPSHOT: AccountSnapshotKind = AccountSnapshotKind {
+    directory: "cache/remote_installed_plugins",
+    schema_version: 2,
+    file_name: SnapshotFileName::Fnv64,
+    label: REMOTE_PLUGIN_CACHE_LABEL,
+};
 
 /// The fields of a remote installed plugin that decide its effective local config.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,14 +35,6 @@ pub(crate) struct RemoteInstalledPluginSeedEntry {
     pub(crate) name: String,
     pub(crate) id: String,
     pub(crate) enabled: bool,
-}
-
-#[derive(Serialize)]
-struct RemoteInstalledPluginsSeedKey<'a> {
-    chatgpt_base_url: &'a str,
-    account_id: String,
-    chatgpt_user_id: Option<String>,
-    is_workspace_account: bool,
 }
 
 #[derive(Serialize)]
@@ -45,6 +47,12 @@ struct RemoteInstalledPluginsSeedFileRef<'a> {
 struct RemoteInstalledPluginsSeedFile {
     schema_version: u8,
     plugins: Vec<RemoteInstalledPluginSeedEntry>,
+}
+
+impl SnapshotContents for RemoteInstalledPluginsSeedFile {
+    fn schema_version(&self) -> u8 {
+        self.schema_version
+    }
 }
 
 pub(crate) fn remote_installed_plugins_seed_entries(
@@ -70,26 +78,9 @@ pub(crate) fn remote_installed_plugins_seed_path(
     auth: Option<&CodexAuth>,
 ) -> Option<PathBuf> {
     let auth = ensure_chatgpt_auth(auth).ok()?;
-    let account_id = auth.get_account_id().filter(|account_id| !account_id.is_empty())?;
-    let key = RemoteInstalledPluginsSeedKey {
-        chatgpt_base_url,
-        account_id,
-        chatgpt_user_id: auth.get_chatgpt_user_id(),
-        is_workspace_account: auth.is_workspace_account(),
-    };
-    let key_json = serde_json::to_vec(&key).ok()?;
-    // Same partition naming as the remote catalog disk cache: no account
-    // identifiers are written to disk.
-    let mut key_hash = 0xcbf29ce484222325_u64;
-    for byte in key_json {
-        key_hash ^= u64::from(byte);
-        key_hash = key_hash.wrapping_mul(0x100000001b3);
-    }
-    Some(
-        codex_home
-            .join(REMOTE_INSTALLED_PLUGINS_SEED_DIR)
-            .join(format!("{key_hash:016x}.json")),
-    )
+    let scope = chatgpt_account_scope(chatgpt_base_url, Some(auth));
+    scope.account_id.as_deref().filter(|account_id| !account_id.is_empty())?;
+    Some(INSTALLED_SEED_SNAPSHOT.path(codex_home, &scope))
 }
 
 /// Reads a seed file. Missing, unreadable, malformed, or other-schema files
@@ -97,40 +88,34 @@ pub(crate) fn remote_installed_plugins_seed_path(
 pub(crate) fn load_remote_installed_plugins_seed(
     path: &Path,
 ) -> Option<Vec<RemoteInstalledPluginSeedEntry>> {
-    let bytes = match super::cache_io::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(err) => {
+    match INSTALLED_SEED_SNAPSHOT.read::<RemoteInstalledPluginsSeedFile>(path) {
+        Ok(seed) => seed.map(|seed| seed.plugins),
+        Err(SnapshotReadError::Read(err)) => {
             warn!(
                 seed_path = %path.display(),
                 "failed to read remote installed plugins seed: {err}"
             );
-            return None;
+            None
         }
-    };
-    let seed: RemoteInstalledPluginsSeedFile = match serde_json::from_slice(&bytes) {
-        Ok(seed) => seed,
-        Err(err) => {
+        Err(SnapshotReadError::Parse(err)) => {
             warn!(
                 seed_path = %path.display(),
                 "failed to parse remote installed plugins seed: {err}"
             );
-            return None;
+            None
         }
-    };
-    (seed.schema_version == REMOTE_INSTALLED_PLUGINS_SEED_SCHEMA_VERSION).then_some(seed.plugins)
+    }
 }
 
 pub(crate) fn write_remote_installed_plugins_seed(
     path: &Path,
     plugins: &[RemoteInstalledPluginSeedEntry],
 ) -> std::io::Result<()> {
-    super::cache_io::write(
+    INSTALLED_SEED_SNAPSHOT.write(
         path,
         &RemoteInstalledPluginsSeedFileRef {
-            schema_version: REMOTE_INSTALLED_PLUGINS_SEED_SCHEMA_VERSION,
+            schema_version: INSTALLED_SEED_SNAPSHOT.schema_version,
             plugins,
         },
-        /*pretty*/ false,
     )
 }

@@ -1165,6 +1165,7 @@ dependencies = [
  "codex-backend-client",
  "codex-connectors",
  "codex-core",
+ "codex-core-plugins",
  "codex-git-utils",
  "codex-http-client",
  "codex-login",

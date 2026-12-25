@@ -7,9 +7,9 @@ use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 use std::time::Instant;
 
-use super::ConnectorDirectoryCacheKey;
 use super::SharedConnectorDirectory;
 use crate::AppInfo;
+use crate::account_snapshot::ChatgptAccountScope;
 
 pub const CONNECTORS_CACHE_TTL: Duration = Duration::from_secs(3600);
 
@@ -21,12 +21,12 @@ struct CachedConnectorDirectory {
 
 const MAX_DIRECTORY_CACHE_SCOPES: usize = 16;
 static CONNECTOR_DIRECTORY_CACHE: LazyLock<
-    StdMutex<HashMap<ConnectorDirectoryCacheKey, CachedConnectorDirectory>>,
+    StdMutex<HashMap<ChatgptAccountScope, CachedConnectorDirectory>>,
 > = LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 fn insert_directory_cache(
-    cache: &mut HashMap<ConnectorDirectoryCacheKey, CachedConnectorDirectory>,
-    key: ConnectorDirectoryCacheKey,
+    cache: &mut HashMap<ChatgptAccountScope, CachedConnectorDirectory>,
+    key: ChatgptAccountScope,
     entry: CachedConnectorDirectory,
 ) -> Option<CachedConnectorDirectory> {
     let evicted = if !cache.contains_key(&key)
@@ -44,7 +44,7 @@ fn insert_directory_cache(
 }
 
 pub(super) fn promote_disk_directory_connectors(
-    cache_key: &ConnectorDirectoryCacheKey,
+    cache_key: &ChatgptAccountScope,
     connectors: Vec<AppInfo>,
 ) -> SharedConnectorDirectory {
     let connectors = Arc::new(connectors);
@@ -65,7 +65,7 @@ pub(super) fn promote_disk_directory_connectors(
 }
 
 pub(super) fn cached_directory_connectors_in_memory(
-    cache_key: &ConnectorDirectoryCacheKey,
+    cache_key: &ChatgptAccountScope,
 ) -> Option<SharedConnectorDirectory> {
     let cache_guard = CONNECTOR_DIRECTORY_CACHE
         .lock()
@@ -76,7 +76,7 @@ pub(super) fn cached_directory_connectors_in_memory(
 }
 
 pub(crate) fn unexpired_directory_connectors_in_memory(
-    cache_key: &ConnectorDirectoryCacheKey,
+    cache_key: &ChatgptAccountScope,
 ) -> Option<SharedConnectorDirectory> {
     let cache_guard = CONNECTOR_DIRECTORY_CACHE
         .lock()
@@ -89,7 +89,7 @@ pub(crate) fn unexpired_directory_connectors_in_memory(
 }
 
 pub(super) fn write_cached_directory_connectors_in_memory(
-    cache_key: ConnectorDirectoryCacheKey,
+    cache_key: ChatgptAccountScope,
     connectors: SharedConnectorDirectory,
     ttl: Duration,
 ) {

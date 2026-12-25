@@ -1,3 +1,4 @@
+use codex_connectors::bounded_json;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Deserialize;
 use serde::Serialize;
@@ -213,7 +214,7 @@ pub(super) fn check_share_path_owner(
 }
 
 fn read_plugin_share_local_paths(path: &Path) -> io::Result<BTreeMap<String, AbsolutePathBuf>> {
-    let contents = match super::super::cache_io::read(path) {
+    let contents = match bounded_json::read(path, REMOTE_PLUGIN_CACHE_LABEL) {
         Ok(contents) => contents,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(err) => return Err(err),
@@ -255,8 +256,9 @@ fn write_plugin_share_local_paths(
         }
     }
 
-    super::super::cache_io::write(
+    bounded_json::write(
         path,
+        REMOTE_PLUGIN_CACHE_LABEL,
         &PluginShareLocalPaths {
             local_plugin_paths_by_remote_plugin_id: mapping,
         },

@@ -19,7 +19,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-mod cache_io;
 mod catalog;
 mod catalog_cache;
 mod catalog_error;
@@ -65,6 +64,9 @@ use transport::remote_plugin_service_url;
 use transport::send_and_decode;
 
 pub use catalog_cache::GlobalRemotePluginCatalogObservation;
+
+/// Names the files of this module in the error for one that is too large.
+const REMOTE_PLUGIN_CACHE_LABEL: &str = "remote plugin cache";
 
 pub(crate) use installed_seed::RemoteInstalledPluginSeedEntry;
 pub(crate) use installed_seed::load_remote_installed_plugins_seed;

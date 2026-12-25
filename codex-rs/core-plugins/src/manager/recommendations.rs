@@ -3,10 +3,12 @@
 use super::PluginsConfigInput;
 use super::PluginsManager;
 use super::remote_plugin_service_config;
+use crate::chatgpt_account_scope;
 use crate::remote::REMOTE_GLOBAL_MARKETPLACE_NAME;
 use crate::remote::RecommendedPluginsMode;
 use crate::remote::RemoteInstalledPlugin;
 use codex_config::types::ToolSuggestDiscoverableType;
+use codex_connectors::account_snapshot::ChatgptAccountScope;
 use codex_login::CodexAuth;
 use codex_tools::DiscoverablePluginInfo;
 use codex_tools::filter_request_plugin_install_discoverable_tools_for_client;
@@ -25,10 +27,7 @@ const RECOMMENDED_PLUGIN_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub(super) struct RecommendedPluginsCacheKey {
-    chatgpt_base_url: String,
-    account_id: Option<String>,
-    chatgpt_user_id: Option<String>,
-    is_workspace_account: bool,
+    scope: ChatgptAccountScope,
     generation: u64,
 }
 
@@ -38,10 +37,7 @@ fn recommended_plugins_cache_key(
     generation: u64,
 ) -> RecommendedPluginsCacheKey {
     RecommendedPluginsCacheKey {
-        chatgpt_base_url: config.chatgpt_base_url.clone(),
-        account_id: auth.and_then(CodexAuth::get_account_id),
-        chatgpt_user_id: auth.and_then(CodexAuth::get_chatgpt_user_id),
-        is_workspace_account: auth.is_some_and(CodexAuth::is_workspace_account),
+        scope: chatgpt_account_scope(&config.chatgpt_base_url, auth),
         generation,
     }
 }

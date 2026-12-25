@@ -3,8 +3,10 @@ use super::RemotePluginCatalogError;
 use super::RemotePluginServiceConfig;
 use super::ensure_chatgpt_auth;
 use super::sort_remote_installed_plugins_by_marketplace;
+use crate::chatgpt_account_scope;
 use crate::store::PLUGINS_CACHE_DIR;
 use crate::store::PluginStoreError;
+use codex_connectors::account_snapshot::ChatgptAccountScope;
 use codex_login::CodexAuth;
 use codex_protocol::auth::AuthMode;
 use std::collections::HashMap;
@@ -54,17 +56,15 @@ struct RemotePluginCacheState {
 
 #[derive(PartialEq, Eq)]
 struct RemoteInstalledPluginBundleSyncAuthority {
-    chatgpt_base_url: String,
+    scope: ChatgptAccountScope,
     auth_mode: AuthMode,
-    account_id: Option<String>,
-    chatgpt_user_id: Option<String>,
     lifecycle_id: Option<String>,
-    is_workspace_account: bool,
 }
 
 impl RemoteInstalledPluginBundleSyncAuthority {
     fn identified(&self) -> bool {
-        self.lifecycle_id.is_some() || (self.account_id.is_some() && self.chatgpt_user_id.is_some())
+        self.lifecycle_id.is_some()
+            || (self.scope.account_id.is_some() && self.scope.chatgpt_user_id.is_some())
     }
 }
 
@@ -279,12 +279,12 @@ fn change_authority(
 fn enqueue_remote_installed_plugin_bundle_sync(mut request: SyncRequest) {
     let root = cache_root_state(&request.inputs.codex_home);
     let authority = RemoteInstalledPluginBundleSyncAuthority {
-        chatgpt_base_url: request.inputs.config.chatgpt_base_url.clone(),
+        scope: chatgpt_account_scope(
+            &request.inputs.config.chatgpt_base_url,
+            Some(&request.inputs.auth),
+        ),
         auth_mode: request.inputs.auth.auth_mode(),
-        account_id: request.inputs.auth.get_account_id(),
-        chatgpt_user_id: request.inputs.auth.get_chatgpt_user_id(),
         lifecycle_id: request.inputs.auth.lifecycle_id(),
-        is_workspace_account: request.inputs.auth.is_workspace_account(),
     };
     let ready = {
         let mut state = root.lock_state();

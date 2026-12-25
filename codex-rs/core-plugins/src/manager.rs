@@ -7,6 +7,7 @@ use crate::store::PluginStore;
 use crate::tool_suggest_metadata::ToolSuggestMetadataCache;
 use codex_analytics::AnalyticsEventsClient;
 use codex_config::ConfigLayerStack;
+use codex_connectors::account_snapshot::ChatgptAccountScope;
 use codex_http_client::HttpClientFactory;
 use codex_login::CodexAuth;
 use codex_protocol::auth::AuthMode;
@@ -45,7 +46,6 @@ use marketplace_refresh::ConfiguredMarketplaceUpgradeState;
 use crate::manager::non_curated_refresh::NonCuratedCacheRefreshState;
 use crate::manager::featured::CachedFeaturedPluginIds;
 use recommendations::CachedRecommendations;
-use crate::manager::featured::FeaturedPluginIdsCacheKey;
 use crate::manager::featured::FeaturedPluginIdsRefresh;
 use recommendations::RecommendedPluginsCacheKey;
 use crate::manager::global_catalog_refresh::GlobalRemoteCatalogCacheRefreshState;
@@ -124,7 +124,7 @@ pub struct PluginsManager {
     store: PluginStore,
     featured_plugin_ids_cache: RwLock<Option<CachedFeaturedPluginIds>>,
     featured_plugin_ids_refreshes:
-        std::sync::Mutex<HashMap<(FeaturedPluginIdsCacheKey, u64), Weak<FeaturedPluginIdsRefresh>>>,
+        std::sync::Mutex<HashMap<(ChatgptAccountScope, u64), Weak<FeaturedPluginIdsRefresh>>>,
     featured_plugin_ids_cache_generation: AtomicU64,
     recommended_plugins_cache: RwLock<HashMap<RecommendedPluginsCacheKey, CachedRecommendations>>,
     recommended_plugins_refreshes:

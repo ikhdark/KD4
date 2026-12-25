@@ -3,9 +3,11 @@
 use super::PluginsConfigInput;
 use super::PluginsManager;
 use super::remote_plugin_service_config;
+use crate::chatgpt_account_scope;
 use crate::remote::RemoteInstalledPlugin;
 use crate::remote::RemotePluginCatalogError;
 use crate::remote::RemotePluginServiceConfig;
+use codex_connectors::account_snapshot::ChatgptAccountScope;
 use codex_login::CodexAuth;
 use codex_protocol::auth::AuthMode;
 use std::sync::Arc;
@@ -49,24 +51,18 @@ struct ActiveInstalledPluginsRefresh {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct RemoteRefreshAuthority {
-    base_url: String,
+    scope: ChatgptAccountScope,
     auth_mode: Option<AuthMode>,
-    account_id: Option<String>,
-    user_id: Option<String>,
     lifecycle_id: Option<String>,
-    is_workspace_account: bool,
     generation: u64,
 }
 
 impl RemoteRefreshAuthority {
     pub(super) fn new(config: &RemotePluginServiceConfig, auth: Option<&CodexAuth>, generation: u64) -> Self {
         Self {
-            base_url: config.chatgpt_base_url.clone(),
+            scope: chatgpt_account_scope(&config.chatgpt_base_url, auth),
             auth_mode: auth.map(CodexAuth::auth_mode),
-            account_id: auth.and_then(CodexAuth::get_account_id),
-            user_id: auth.and_then(CodexAuth::get_chatgpt_user_id),
             lifecycle_id: auth.and_then(CodexAuth::lifecycle_id),
-            is_workspace_account: auth.is_some_and(CodexAuth::is_workspace_account),
             generation,
         }
     }

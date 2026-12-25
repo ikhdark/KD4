@@ -7,10 +7,10 @@ use crate::chatgpt_client::chatgpt_http_clients;
 use codex_backend_client::backend_request_url;
 use codex_connectors::AppInfo;
 use codex_connectors::ConnectorDirectoryCacheContext;
-use codex_connectors::ConnectorDirectoryCacheKey;
 use codex_connectors::DirectoryListResponse;
 use codex_connectors::merge::merge_plugin_connectors;
 use codex_core::config::Config;
+use codex_core_plugins::chatgpt_account_scope;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_plugin::AppConnectorId;
@@ -75,12 +75,7 @@ fn connector_directory_cache_context(
 ) -> ConnectorDirectoryCacheContext {
     ConnectorDirectoryCacheContext::new(
         config.codex_home.to_path_buf(),
-        ConnectorDirectoryCacheKey::new(
-            config.chatgpt_base_url.clone(),
-            auth.get_account_id(),
-            auth.get_chatgpt_user_id(),
-            auth.is_workspace_account(),
-        ),
+        chatgpt_account_scope(&config.chatgpt_base_url, Some(auth)),
     )
 }
 
