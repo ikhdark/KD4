@@ -12,6 +12,7 @@ use tracing::warn;
 
 use super::IN_PROCESS_CONNECTION_ID;
 use super::InProcessServerEvent;
+use super::queued_event::QueuedEvent;
 use super::runtime::EmbeddedRuntime;
 use crate::error_code::internal_error;
 use crate::outgoing_message::OutgoingMessage;
@@ -30,7 +31,7 @@ pub(super) enum NotificationDelivery {
 }
 
 pub(super) async fn forward_server_notification(
-    event_tx: &mpsc::Sender<InProcessServerEvent>,
+    event_tx: &mpsc::Sender<QueuedEvent>,
     skipped_events: &mut usize,
     notification: ServerNotification,
 ) -> NotificationDelivery {
@@ -38,7 +39,7 @@ pub(super) async fn forward_server_notification(
     if requires_delivery {
         if *skipped_events > 0 {
             if event_tx
-                .send(InProcessServerEvent::Lagged { skipped: *skipped_events })
+                .send(QueuedEvent::new(InProcessServerEvent::Lagged { skipped: *skipped_events }))
                 .await
                 .is_err()
             {
@@ -46,14 +47,12 @@ pub(super) async fn forward_server_notification(
             }
             *skipped_events = 0;
         }
-        return if event_tx
-            .send(InProcessServerEvent::ServerNotification(notification))
-            .await
-            .is_ok()
-        {
-            NotificationDelivery::Delivered
-        } else {
-            NotificationDelivery::Closed
+        return match event_tx.reserve().await {
+            Ok(permit) => {
+                permit.send(QueuedEvent::new(InProcessServerEvent::ServerNotification(notification)));
+                NotificationDelivery::Delivered
+            }
+            Err(_) => NotificationDelivery::Closed,
         };
     }
 
@@ -71,18 +70,18 @@ pub(super) async fn forward_server_notification(
         Err(mpsc::error::TrySendError::Closed(_)) => return NotificationDelivery::Closed,
     };
     if *skipped_events > 0 {
-        match event_tx.try_send(InProcessServerEvent::Lagged { skipped: *skipped_events }) {
+        match event_tx.try_send(QueuedEvent::new(InProcessServerEvent::Lagged { skipped: *skipped_events })) {
             Ok(()) => *skipped_events = 0,
             Err(mpsc::error::TrySendError::Full(_)) => {}
             Err(mpsc::error::TrySendError::Closed(_)) => return NotificationDelivery::Closed,
         }
     }
-    permit.send(InProcessServerEvent::ServerNotification(notification));
+    permit.send(QueuedEvent::new(InProcessServerEvent::ServerNotification(notification)));
     NotificationDelivery::Delivered
 }
 
 fn forward_server_request(
-    event_tx: &mpsc::Sender<InProcessServerEvent>,
+    event_tx: &mpsc::Sender<QueuedEvent>,
     skipped_events: &mut usize,
     request: ServerRequest,
 ) -> std::result::Result<(), ServerRequestDeliveryError> {
@@ -100,9 +99,9 @@ fn forward_server_request(
         }
     };
     if *skipped_events > 0 {
-        match event_tx.try_send(InProcessServerEvent::Lagged {
+        match event_tx.try_send(QueuedEvent::new(InProcessServerEvent::Lagged {
             skipped: *skipped_events,
-        }) {
+        })) {
             Ok(()) => *skipped_events = 0,
             Err(mpsc::error::TrySendError::Full(_)) => {}
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -111,7 +110,7 @@ fn forward_server_request(
         }
     }
 
-    permit.send(InProcessServerEvent::ServerRequest(request));
+    permit.send(QueuedEvent::new(InProcessServerEvent::ServerRequest(request)));
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use codex_app_server_client::InProcessAppServerRequestHandle;
+use codex_app_server::in_process::InProcessClientSender;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::SortDirection;
@@ -129,7 +129,7 @@ impl ExecRecoveryState {
 }
 
 pub(super) async fn recover_completed_turn_items(
-    handle: &InProcessAppServerRequestHandle,
+    handle: &InProcessClientSender,
     request_ids: &mut RequestIdSequencer,
     completion: &TurnCompletedNotification,
 ) -> Result<Vec<ThreadItem>, String> {

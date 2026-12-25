@@ -17,12 +17,26 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 impl EmbeddedRuntime {
+    /// Stops admission, then serves what was admitted before, including a shutdown request.
+    pub(super) async fn finish_client_messages(&mut self) -> ShutdownAck {
+        self.client_rx.close();
+        loop {
+            let message = self.client_rx.recv().await;
+            if let ControlFlow::Break(shutdown_ack) = self.accept_client_message(message).await {
+                return shutdown_ack;
+            }
+        }
+    }
+
     /// Breaks when the runtime must stop.
     pub(super) async fn accept_client_message(
         &mut self,
         message: Option<InProcessClientMessage>,
     ) -> ControlFlow<ShutdownAck> {
         match message {
+            // Nobody waits any more and nothing was dispatched. Dropping a
+            // waiter cannot retract a request that was.
+            Some(InProcessClientMessage::Request { response_tx, .. }) if response_tx.is_closed() => {}
             Some(InProcessClientMessage::Request { request, trace, response_tx }) => {
                 let request = *request;
                 let request_id = request.id().clone();

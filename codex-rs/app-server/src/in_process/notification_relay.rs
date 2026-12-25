@@ -3,10 +3,10 @@
 use std::collections::HashMap;
 
 use super::IN_PROCESS_CONNECTION_ID;
-use super::InProcessServerEvent;
 use super::delivery::NotificationDelivery;
 use super::delivery::forward_server_notification;
 use super::negotiated_output::NegotiatedOutput;
+use super::queued_event::QueuedEvent;
 use crate::outgoing_message::OutgoingEnvelope;
 use crate::outgoing_message::OutgoingMessage;
 use crate::transport::route_outgoing_envelope;
@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 // Transcript backpressure belongs to this single ordered owner. Responses,
 // interrupts and client replies continue through the independent runtime loop.
 pub(super) fn spawn_notification_relay(
-    event_tx: mpsc::Sender<InProcessServerEvent>,
+    event_tx: mpsc::Sender<QueuedEvent>,
     mut notification_rx: mpsc::Receiver<OutgoingEnvelope>,
     delivery_failure: CancellationToken,
     outbound: NegotiatedOutput,

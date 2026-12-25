@@ -1,49 +1,99 @@
-use codex_app_server_client::ThreadLifecycleOverrides;
-use codex_app_server_client::thread_resume_params_from_config as build_thread_resume_params;
-use codex_app_server_client::thread_start_params_from_config as build_thread_start_params;
+//! Owns what exec asks for when it starts or resumes a thread, and the session it gets back.
+
+use std::collections::HashMap;
+
 use codex_app_server_protocol::Thread as AppServerThread;
 use codex_app_server_protocol::ThreadResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse;
+use codex_app_server_protocol::ThreadSource;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_core::config::Config;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
+use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use serde_json::Value;
 
 pub(super) fn thread_start_params_from_config(config: &Config) -> ThreadStartParams {
-    build_thread_start_params(
-        config,
-        thread_lifecycle_overrides_from_config(config, /*exclude_turns*/ false),
-        /*session_start_source*/ None,
-    )
+    ThreadStartParams {
+        model: config.model.clone(),
+        service_tier: service_tier_override_from_config(config),
+        cwd: Some(config.cwd.to_string_lossy().to_string()),
+        runtime_workspace_roots: Some(config.workspace_roots.clone()),
+        approval_policy: Some(config.permissions.approval_policy.value().into()),
+        permissions: permissions_selection_from_config(config),
+        config: Some(thread_config_overrides_from_config(config)),
+        thread_source: Some(ThreadSource::User),
+        ..ThreadStartParams::default()
+    }
 }
 
 pub(super) fn thread_resume_params_from_config(
     config: &Config,
     thread_id: String,
 ) -> ThreadResumeParams {
-    build_thread_resume_params(
-        config,
+    ThreadResumeParams {
         thread_id,
-        thread_lifecycle_overrides_from_config(config, /*exclude_turns*/ true),
-    )
+        model: config.model.clone(),
+        service_tier: service_tier_override_from_config(config),
+        cwd: Some(config.cwd.to_string_lossy().to_string()),
+        runtime_workspace_roots: Some(config.workspace_roots.clone()),
+        approval_policy: Some(config.permissions.approval_policy.value().into()),
+        permissions: permissions_selection_from_config(config),
+        config: Some(thread_config_overrides_from_config(config)),
+        exclude_turns: true,
+        ..ThreadResumeParams::default()
+    }
 }
 
-fn thread_lifecycle_overrides_from_config(
-    config: &Config,
-    exclude_turns: bool,
-) -> ThreadLifecycleOverrides {
-    ThreadLifecycleOverrides {
-        cwd: Some(config.cwd.to_string_lossy().to_string()),
-        permissions: permissions_selection_from_config(config),
-        developer_instructions: None,
-        exclude_turns,
+fn thread_config_overrides_from_config(config: &Config) -> HashMap<String, Value> {
+    let mut overrides = HashMap::new();
+    let mut insert = |key: &str, value: Option<String>| {
+        if let Some(value) = value {
+            overrides.insert(key.to_string(), Value::String(value));
+        }
+    };
+    insert(
+        "model_reasoning_effort",
+        config
+            .model_reasoning_effort
+            .as_ref()
+            .map(std::string::ToString::to_string),
+    );
+    insert(
+        "model_reasoning_summary",
+        config
+            .model_reasoning_summary
+            .map(|summary| summary.to_string()),
+    );
+    insert(
+        "model_verbosity",
+        config
+            .model_verbosity
+            .map(|verbosity| verbosity.to_string()),
+    );
+    insert(
+        "personality",
+        config
+            .personality
+            .map(|personality| personality.to_string()),
+    );
+    if config.bypass_hook_trust {
+        overrides.insert("bypass_hook_trust".to_string(), Value::Bool(true));
     }
+    overrides
+}
+
+fn service_tier_override_from_config(config: &Config) -> Option<Option<String>> {
+    config.service_tier.clone().map(Some).or_else(|| {
+        (config.notices.fast_default_opt_out == Some(true))
+            .then(|| Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string()))
+    })
 }
 
 fn permissions_selection_from_config(config: &Config) -> Option<String> {

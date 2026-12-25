@@ -2,8 +2,8 @@
 
 use std::collections::VecDeque;
 
-use codex_app_server_client::InProcessAppServerClient;
-use codex_app_server_client::InProcessServerEvent;
+use codex_app_server::in_process::InProcessClientHandle;
+use codex_app_server::in_process::InProcessServerEvent;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::TurnInterruptParams;
@@ -26,7 +26,7 @@ use crate::server::should_process_notification;
 impl ExecSession {
     pub(super) async fn follow_turn(
         &mut self,
-        client: &mut InProcessAppServerClient,
+        client: &mut InProcessClientHandle,
         bootstrap_events: &mut VecDeque<InProcessServerEvent>,
         exec_span: &tracing::Span,
         task_id: String,
@@ -36,7 +36,7 @@ impl ExecSession {
         info!(target: crate::EXEC_LOG_TARGET, "Sent prompt with event ID: {task_id}");
         exec_span.record("turn.id", task_id.as_str());
         let mut streamed_final_message_seen = false;
-        let interrupt_handle = client.request_handle();
+        let interrupt_handle = client.sender();
         let interrupt_id = request_ids.next();
         let request_interrupt = || {
             let handle = interrupt_handle.clone();
@@ -93,7 +93,7 @@ impl ExecSession {
                     let received_at = u64::try_from(codex_protocol::timing::process_monotonic_ns()).ok();
                     recovery_state.backfill_complete_stream(&mut notification);
                     if should_backfill_turn_completed_items(&notification) {
-                        let read_handle = client.request_handle();
+                        let read_handle = client.sender();
                         let preparation = prepare_server_notification(
                             thread_id,
                             &task_id,

@@ -2,8 +2,8 @@
 
 use std::collections::VecDeque;
 
-use codex_app_server_client::InProcessAppServerClient;
-use codex_app_server_client::InProcessServerEvent;
+use codex_app_server::in_process::InProcessClientHandle;
+use codex_app_server::in_process::InProcessServerEvent;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadStartResponse;
@@ -22,7 +22,7 @@ use crate::thread_lifecycle::thread_start_params_from_config;
 
 /// Notifications that arrive before the response stay in `bootstrap_events`.
 pub(super) async fn open_thread(
-    client: &mut InProcessAppServerClient,
+    client: &mut InProcessClientHandle,
     bootstrap_events: &mut VecDeque<InProcessServerEvent>,
     request_ids: &mut RequestIdSequencer,
     config: &Config,

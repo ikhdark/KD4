@@ -1,6 +1,6 @@
 //! Owns publishing the final output while the client shuts down.
 
-use codex_app_server_client::InProcessAppServerClient;
+use codex_app_server::in_process::InProcessClientHandle;
 use codex_core::StateDbHandle;
 use codex_file_system::BoundOutput;
 use tracing::warn;
@@ -16,7 +16,7 @@ pub(super) struct Settlement {
 impl ExecSession {
     pub(super) async fn settle(
         &mut self,
-        client: InProcessAppServerClient,
+        client: InProcessClientHandle,
         state_db: Option<StateDbHandle>,
         last_message_output: Option<BoundOutput>,
     ) -> Settlement {

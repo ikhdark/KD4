@@ -11,7 +11,6 @@ members = [
     "app-server-handlers",
     "app-server-rpc",
     "app-server-transport",
-    "app-server-client",
     "app-server-protocol",
     "app-server-protocol-types",
     "app-server-protocol-projection",
@@ -122,7 +121,6 @@ codex-app-server-exec = { path = "app-server-exec" }
 codex-app-server-handlers = { path = "app-server-handlers" }
 codex-app-server-rpc = { path = "app-server-rpc" }
 codex-app-server-transport = { path = "app-server-transport" }
-codex-app-server-client = { path = "app-server-client" }
 codex-app-server-protocol = { path = "app-server-protocol" }
 codex-app-server-protocol-types = { path = "app-server-protocol-types" }
 codex-app-server-protocol-projection = { path = "app-server-protocol-projection" }

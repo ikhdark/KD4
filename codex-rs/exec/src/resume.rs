@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use codex_app_server_client::InProcessAppServerClient;
+use codex_app_server::in_process::InProcessClientHandle;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::Thread as AppServerThread;
@@ -65,7 +65,7 @@ fn last_resumable_thread_in_page(
 }
 
 async fn list_resume_candidates(
-    client: &InProcessAppServerClient,
+    client: &InProcessClientHandle,
     cursor: Option<String>,
     search_term: Option<&str>,
 ) -> anyhow::Result<ThreadListResponse> {
@@ -94,7 +94,7 @@ async fn list_resume_candidates(
 }
 
 pub(super) async fn resolve_resume_thread_id(
-    client: &InProcessAppServerClient,
+    client: &InProcessClientHandle,
     config: &Config,
     state_db: Option<&StateDbHandle>,
     args: &crate::cli::ResumeArgs,

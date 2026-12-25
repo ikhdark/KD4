@@ -1,18 +1,19 @@
 //! Execute one in-process session, from client startup through interruptible shutdown.
 
+mod client_start;
 mod interrupts;
 mod settlement;
 mod thread_open;
 mod turn_events;
 
-use codex_app_server_client::DEFAULT_IN_PROCESS_CHANNEL_CAPACITY;
-use codex_app_server_client::EnvironmentManager;
-use codex_app_server_client::ExecServerRuntimePaths;
-use codex_app_server_client::InProcessAppServerClient;
-use codex_app_server_client::InProcessClientStartArgs;
+use codex_app_server::in_process::DEFAULT_IN_PROCESS_CHANNEL_CAPACITY;
+use codex_app_server::in_process::InProcessStartArgs;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
+use codex_config::thread_config_loader_for_endpoint;
+use codex_exec_server::EnvironmentManager;
+use codex_exec_server::ExecServerRuntimePaths;
 use codex_git_utils::get_git_repo_root;
 use codex_protocol::protocol::SessionSource;
 use tracing::info;
@@ -32,27 +33,6 @@ pub(super) use interrupts::ExecForcedShutdown;
 use interrupts::ExecInterrupts;
 use settlement::Settlement;
 use thread_open::open_thread;
-
-/// Desktop publish/restart prompt (`publishLocalCodex`) from the app-server's
-/// runtime provenance; exec has no Desktop build to publish.
-/// Runtime warnings that ask for a Desktop republish or restart, which exec cannot act on.
-const DESKTOP_RUNTIME_WARNING_CODES: [&str; 2] = ["localBuildDirty", "runningBinaryMismatch"];
-
-/// Notifications that only feed streaming `item.progress` records. `--json`
-/// consumers get the complete `item.completed` snapshots without them unless
-/// they pass `--json-progress`; human output renders them and keeps the stream.
-fn json_stream_opt_out_methods(json_mode: bool, json_progress: bool) -> Vec<String> {
-    if !json_mode || json_progress {
-        return Vec::new();
-    }
-    [
-        "item/agentMessage/delta",
-        "item/commandExecution/outputDelta",
-        "item/mcpToolCall/progress",
-    ]
-    .map(str::to_string)
-    .to_vec()
-}
 
 /// Everything the steps of a session report to its exit status.
 #[derive(Default)]
@@ -142,45 +122,33 @@ pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> 
     let environment_manager = EnvironmentManager::local(local_runtime_paths);
     // Unlike shared in-process handles, this command owns one runtime home.
     codex_protocol::timing::observations::configure_process(config.codex_home.as_path());
-    let in_process_start_args = InProcessClientStartArgs {
+    let in_process_start_args = InProcessStartArgs {
         arg0_paths,
         config: std::sync::Arc::new(config.clone()),
         cli_overrides,
         loader_overrides,
         strict_config,
         cloud_config_bundle,
+        thread_config_loader: thread_config_loader_for_endpoint(
+            config.experimental_thread_config_endpoint.as_deref(),
+        ),
         log_db: None,
         state_db: state_db.clone(),
         environment_manager: std::sync::Arc::new(environment_manager),
-        config_warnings: Vec::new(),
+        config_warnings: client_start::config_warnings(&config),
         session_source: SessionSource::Exec,
-        client_name: "codex_exec".to_string(),
-        client_version: env!("CARGO_PKG_VERSION").to_string(),
-        experimental_api: true,
-        mcp_server_openai_form_elicitation: false,
-        opt_out_notification_methods: json_stream_opt_out_methods(json_mode, json_progress),
-        // Only the JSON stream publishes settled file bodies to its consumer.
-        file_change_effects: json_mode,
-        channel_capacity: DEFAULT_IN_PROCESS_CHANNEL_CAPACITY,
+        initialize: client_start::initialize_params(json_mode, json_progress),
+        // Rendering can fall this far behind before best-effort events are dropped.
+        channel_capacity: 2 * DEFAULT_IN_PROCESS_CHANNEL_CAPACITY,
     };
 
     let mut request_ids = RequestIdSequencer::new();
-    let mut client = InProcessAppServerClient::start(in_process_start_args)
+    let mut client = codex_app_server::in_process::start(in_process_start_args)
         .await
         .map_err(|err| {
             anyhow::anyhow!("failed to initialize in-process app-server client: {err}")
         })?;
-    for warning in client
-        .initialize_response()
-        .runtime_warnings()
-        .iter()
-        .filter(|warning| !DESKTOP_RUNTIME_WARNING_CODES.contains(&warning.code.as_str()))
-    {
-        eprintln!(
-            "{}",
-            codex_app_server_client::format_runtime_warning(warning)
-        );
-    }
+    client_start::print_runtime_warnings(client.initialize_response());
 
     // The embedded server reloads saved defaults and checks them against the
     // selected model. Don't promote an inherited effort to an explicit override

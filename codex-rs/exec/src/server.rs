@@ -3,8 +3,8 @@
 mod notifications;
 mod server_requests;
 
-use codex_app_server_client::InProcessAppServerClient;
-use codex_app_server_client::InProcessServerEvent;
+use codex_app_server::in_process::InProcessClientHandle;
+use codex_app_server::in_process::InProcessServerEvent;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ThreadUnsubscribeParams;
@@ -34,13 +34,13 @@ impl RequestIdSequencer {
 /// Start/resume can require client input before returning. Service requests with
 /// exec's existing noninteractive policy; retain all notifications for the normal loop.
 pub(super) async fn send_bootstrap_request_with_response<T: serde::de::DeserializeOwned>(
-    client: &mut InProcessAppServerClient,
+    client: &mut InProcessClientHandle,
     events: &mut std::collections::VecDeque<InProcessServerEvent>,
     request: ClientRequest,
     method: &str,
 ) -> Result<T, String> {
-    let handle = client.request_handle();
-    let pending = handle.request_typed::<T>(request);
+    let sender = client.sender();
+    let pending = sender.request_typed::<T>(request);
     tokio::pin!(pending);
     loop {
         tokio::select! {
@@ -59,14 +59,14 @@ pub(super) async fn send_bootstrap_request_with_response<T: serde::de::Deseriali
 }
 
 pub(super) async fn send_request_with_response<T>(
-    client: &InProcessAppServerClient,
+    client: &InProcessClientHandle,
     request: ClientRequest,
     method: &str,
 ) -> Result<T, String>
 where
     T: serde::de::DeserializeOwned,
 {
-    client.request_typed(request).await.map_err(|err| {
+    client.sender().request_typed(request).await.map_err(|err| {
         if method.is_empty() {
             err.to_string()
         } else {
@@ -76,7 +76,7 @@ where
 }
 
 pub(super) async fn request_shutdown(
-    client: &InProcessAppServerClient,
+    client: &InProcessClientHandle,
     request_ids: &mut RequestIdSequencer,
     thread_id: &str,
 ) -> Result<(), String> {

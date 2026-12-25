@@ -1,4 +1,4 @@
-//! In-process app-server runtime host for local embedders.
+//! Owns the in-process app-server and the typed client through which `codex exec` drives it.
 //!
 //! This module runs the existing [`MessageProcessor`](codex_app_server_handlers::MessageProcessor)
 //! and outbound routing logic on Tokio tasks, but replaces socket/stdio transports
@@ -13,7 +13,8 @@
 //! 3. Obtain an [`InProcessClientSender`] from [`InProcessClientHandle::sender`]
 //!    for requests and notifications, and consume events via
 //!    [`InProcessClientHandle::next_event`].
-//! 4. Terminate with [`InProcessClientHandle::shutdown`].
+//! 4. Terminate with [`InProcessClientHandle::shutdown_until_complete`]. Dropping the
+//!    handle also stops the runtime, even while a sender is retained.
 //!
 //! # Transport model
 //!
@@ -25,19 +26,13 @@
 //!
 //! # Backpressure
 //!
-//! Command submission uses `try_send` and can return `WouldBlock`. Transcript
-//! and terminal notifications wait for event-channel capacity, while explicitly
-//! best-effort notifications may be dropped under saturation. Server requests
+//! Command submission uses `try_send` and can return `WouldBlock`; replies to
+//! server requests wait for a slot instead. Transcript and terminal
+//! notifications wait for event-channel capacity, while explicitly best-effort
+//! notifications may be dropped under saturation. Server requests
 //! are never silently abandoned: if they cannot be queued they are failed back
 //! into `MessageProcessor` with overload or internal errors so approval flows do
 //! not hang indefinitely.
-//!
-//! # Relationship to `codex-app-server-client`
-//!
-//! This module provides the low-level runtime handle ([`InProcessClientHandle`]).
-//! Higher-level callers such as exec should go through `codex-app-server-client`,
-//! which wraps this module behind a worker task with async request/response
-//! helpers, surface-specific startup policy, and bounded shutdown.
 
 mod client_ingress;
 mod delivery;
@@ -45,9 +40,11 @@ mod negotiated_output;
 mod notification_relay;
 mod pending_requests;
 mod processor;
+mod queued_event;
 mod response_lane;
 mod runtime;
 mod shutdown;
+mod typed_request;
 
 use std::io::Error as IoError;
 use std::io::ErrorKind;
@@ -80,7 +77,9 @@ pub use codex_state::log_db::LogDbLayer;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use toml::Value as TomlValue;
+use queued_event::QueuedEvent;
 use shutdown::finish_in_process_task;
+pub use typed_request::TypedRequestError;
 
 const TRACE_TARGET: &str = module_path!();
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -155,8 +154,7 @@ pub enum InProcessServerEvent {
 /// Internal message sent from [`InProcessClientHandle`] methods to the runtime task.
 ///
 /// Requests carry a oneshot sender for the response; notifications and server-request
-/// replies are fire-and-forget from the caller's perspective (transport errors are
-/// caught by `try_send` on the outer channel).
+/// replies only learn whether the runtime admitted them.
 enum InProcessClientMessage {
     Request {
         request: Box<ClientRequest>,
@@ -193,20 +191,10 @@ impl InProcessClientSender {
     /// produces an `INVALID_REQUEST` response and can make request routing
     /// ambiguous in the caller.
     pub async fn request(&self, request: ClientRequest) -> IoResult<PendingClientRequestResponse> {
-        self.request_with_trace(request, codex_otel::current_span_w3c_trace_context())
-            .await
-    }
-
-    /// Preserve an explicitly captured caller carrier across facade worker hops.
-    pub async fn request_with_trace(
-        &self,
-        request: ClientRequest,
-        trace: Option<codex_protocol::protocol::W3cTraceContext>,
-    ) -> IoResult<PendingClientRequestResponse> {
         let (response_tx, response_rx) = oneshot::channel();
         self.try_send_client_message(InProcessClientMessage::Request {
             request: Box::new(request),
-            trace,
+            trace: codex_otel::current_span_w3c_trace_context(),
             response_tx,
         })?;
         response_rx.await.map_err(|err| {
@@ -221,7 +209,7 @@ impl InProcessClientSender {
     ///
     /// Notifications do not have an application-level response. Transport
     /// errors indicate queue saturation or closed runtime.
-    pub fn notify(&self, notification: ClientNotification) -> IoResult<()> {
+    fn notify(&self, notification: ClientNotification) -> IoResult<()> {
         self.try_send_client_message(InProcessClientMessage::Notification { notification })
     }
 
@@ -230,26 +218,40 @@ impl InProcessClientSender {
     /// This should be used only with request IDs received from the current
     /// runtime event stream; sending arbitrary IDs has no effect on app-server
     /// state and can mask a stuck approval flow in the caller.
-    pub fn respond_to_server_request(&self, request_id: RequestId, result: Result) -> IoResult<()> {
-        self.try_send_client_message(InProcessClientMessage::ServerRequestResponse {
+    pub async fn respond_to_server_request(
+        &self,
+        request_id: RequestId,
+        result: Result,
+    ) -> IoResult<()> {
+        self.send_reply(InProcessClientMessage::ServerRequestResponse {
             request_id,
             result,
         })
+        .await
     }
 
     /// Rejects a pending [`ServerRequest`](InProcessServerEvent::ServerRequest).
     ///
     /// Use this when the embedder cannot satisfy a server request; leaving
     /// requests unanswered can stall turn progress.
-    pub fn fail_server_request(
+    pub async fn fail_server_request(
         &self,
         request_id: RequestId,
         error: JSONRPCErrorError,
     ) -> IoResult<()> {
-        self.try_send_client_message(InProcessClientMessage::ServerRequestError {
+        self.send_reply(InProcessClientMessage::ServerRequestError {
             request_id,
             error,
         })
+        .await
+    }
+
+    /// Waits for a slot: the server stalls on its request until the reply arrives.
+    async fn send_reply(&self, reply: InProcessClientMessage) -> IoResult<()> {
+        self.client_tx
+            .send_unreserved(reply)
+            .await
+            .map_err(|_| runtime_closed())
     }
 
     fn try_send_client_message(&self, message: InProcessClientMessage) -> IoResult<()> {
@@ -257,7 +259,7 @@ impl InProcessClientSender {
             InProcessClientMessage::Request { request, .. } => {
                 in_process_request_is_control(request)
             }
-            // Client replies and lifecycle messages also need ingress progress.
+            // Lifecycle messages also need ingress progress.
             _ => true,
         };
         match self
@@ -269,23 +271,23 @@ impl InProcessClientSender {
                 ErrorKind::WouldBlock,
                 "in-process app-server client queue is full",
             )),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(IoError::new(
-                ErrorKind::BrokenPipe,
-                "in-process app-server runtime is closed",
-            )),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(runtime_closed()),
         }
     }
 }
 
+fn runtime_closed() -> IoError {
+    IoError::new(
+        ErrorKind::BrokenPipe,
+        "in-process app-server runtime is closed",
+    )
+}
+
 /// Handle used by an in-process client to call app-server and consume events.
-///
-/// This is the low-level runtime handle. Higher-level callers should usually go
-/// through `codex-app-server-client`, which adds worker-task buffering,
-/// request/response helpers, and surface-specific startup policy.
 pub struct InProcessClientHandle {
     observation_id: u64,
     client: InProcessClientSender,
-    event_rx: mpsc::Receiver<InProcessServerEvent>,
+    event_rx: mpsc::Receiver<QueuedEvent>,
     runtime_handle: tokio::task::JoinHandle<IoResult<()>>,
     initialize_response: Option<codex_app_server_protocol_types::Result>,
 }
@@ -294,16 +296,17 @@ impl InProcessClientHandle {
     /// Receives the next server event from the in-process runtime.
     ///
     /// Returns `None` when the runtime task exits and no more events are
-    /// available.
+    /// available. Drain this stream promptly: behind it, best-effort events
+    /// become [`InProcessServerEvent::Lagged`] markers and server requests are rejected.
     pub async fn next_event(&mut self) -> Option<InProcessServerEvent> {
-        self.event_rx.recv().await
+        self.event_rx.recv().await.map(QueuedEvent::dequeue)
     }
 
     /// Requests runtime shutdown and waits for worker termination.
     ///
     /// The deadline bounds observation. Committed cleanup retains its runtime
     /// owner even if this caller is cancelled or times out.
-    pub async fn shutdown(self) -> IoResult<()> {
+    async fn shutdown(self) -> IoResult<()> {
         let owner = tokio::spawn(self.shutdown_owned());
         tokio::time::timeout(SHUTDOWN_TIMEOUT, owner)
             .await
@@ -316,6 +319,8 @@ impl InProcessClientHandle {
             .map_err(|error| IoError::other(format!("in-process shutdown owner failed: {error}")))?
     }
 
+    /// Waits for the actual cleanup owner without an observer timeout.
+    /// Executable adapters must keep their runtime alive through this barrier.
     pub async fn shutdown_until_complete(self) -> IoResult<()> {
         self.shutdown_owned().await
     }
@@ -361,6 +366,7 @@ impl InProcessClientHandle {
         result
     }
 
+    /// A cloneable sender. It does not keep the runtime alive after this handle is gone.
     pub fn sender(&self) -> InProcessClientSender {
         self.client.clone()
     }

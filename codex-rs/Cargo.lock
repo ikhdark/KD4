@@ -825,31 +825,13 @@ dependencies = [
  "codex-utils-build-info",
  "codex-utils-cli",
  "futures",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-util",
  "toml",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "codex-app-server-client"
-version = "0.0.0"
-dependencies = [
- "codex-app-server",
- "codex-app-server-protocol-types",
- "codex-arg0",
- "codex-config",
- "codex-core",
- "codex-exec-server",
- "codex-otel",
- "codex-protocol",
- "serde",
- "serde_json",
- "tokio",
- "toml",
- "tracing",
 ]
 
 [[package]]
@@ -1663,12 +1645,13 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
- "codex-app-server-client",
+ "codex-app-server",
  "codex-app-server-protocol",
  "codex-arg0",
  "codex-cloud-config",
  "codex-config",
  "codex-core",
+ "codex-exec-server",
  "codex-file-system",
  "codex-git-utils",
  "codex-login",

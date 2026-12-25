@@ -9,13 +9,13 @@ use super::IN_PROCESS_CONNECTION_ID;
 use super::InProcessClientHandle;
 use super::InProcessClientMessage;
 use super::InProcessClientSender;
-use super::InProcessServerEvent;
 use super::InProcessStartArgs;
 use super::negotiated_output::NegotiatedOutput;
 use super::notification_relay::spawn_notification_relay;
 use super::pending_requests::PendingRequests;
 use super::processor::ProcessorCommand;
 use super::processor::run_processor;
+use super::queued_event::QueuedEvent;
 use super::response_lane::spawn_response_lane;
 use super::shutdown::ShutdownAck;
 use crate::analytics::analytics_events_client_from_config;
@@ -48,7 +48,7 @@ pub(super) struct RuntimeTasks {
 pub(super) struct EmbeddedRuntime {
     pub(super) client_rx: mpsc::Receiver<InProcessClientMessage>,
     pub(super) writer_rx: mpsc::Receiver<QueuedOutgoingMessage>,
-    pub(super) event_tx: mpsc::Sender<InProcessServerEvent>,
+    pub(super) event_tx: mpsc::Sender<QueuedEvent>,
     pub(super) skipped_events: usize,
     pub(super) processor_tx: ControlReserveSender<ProcessorCommand>,
     pub(super) processor_shutdown: CancellationToken,
@@ -68,6 +68,9 @@ impl EmbeddedRuntime {
             }
             tokio::select! {
                 _ = self.delivery_failure.cancelled() => return None,
+                // A retained sender cannot keep an input-capable runtime alive
+                // after its only event consumer has gone away.
+                _ = self.event_tx.closed() => return self.finish_client_messages().await,
                 result = &mut self.tasks.notification => { self.tasks.notification_result = Some(result); return None; }
                 result = &mut self.tasks.outbound => { self.tasks.outbound_result = Some(result); return None; }
                 result = &mut self.tasks.processor => { self.tasks.processor_result = Some(result); return None; }
@@ -101,7 +104,7 @@ pub(super) async fn start_uninitialized(
     let (client_tx, client_rx) = ControlReserveSender::<InProcessClientMessage>::channel(
         reserved_capacity,
     );
-    let (event_tx, event_rx) = mpsc::channel::<InProcessServerEvent>(channel_capacity);
+    let (event_tx, event_rx) = mpsc::channel::<QueuedEvent>(channel_capacity);
 
     let runtime_handle = tokio::spawn(async move {
         let (outgoing_tx, outgoing_rx) = mpsc::channel::<OutgoingEnvelope>(channel_capacity);

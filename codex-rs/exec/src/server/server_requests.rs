@@ -1,6 +1,6 @@
 //! Owns how exec answers requests from the server when no user is present.
 
-use codex_app_server_client::InProcessAppServerClient;
+use codex_app_server::in_process::InProcessClientHandle;
 use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::McpServerElicitationAction;
 use codex_app_server_protocol::McpServerElicitationRequestResponse;
@@ -19,25 +19,27 @@ fn canceled_mcp_server_elicitation_response() -> Result<Value, String> {
 }
 
 async fn resolve_server_request(
-    client: &InProcessAppServerClient,
+    client: &InProcessClientHandle,
     request_id: RequestId,
     value: serde_json::Value,
     method: &str,
 ) -> Result<(), String> {
     client
-        .resolve_server_request(request_id, value)
+        .sender()
+        .respond_to_server_request(request_id, value)
         .await
         .map_err(|err| format!("failed to resolve `{method}` server request: {err}"))
 }
 
 async fn reject_server_request(
-    client: &InProcessAppServerClient,
+    client: &InProcessClientHandle,
     request_id: RequestId,
     method: &str,
     reason: String,
 ) -> Result<(), String> {
     client
-        .reject_server_request(
+        .sender()
+        .fail_server_request(
             request_id,
             JSONRPCErrorError {
                 code: -32000,
@@ -50,7 +52,7 @@ async fn reject_server_request(
 }
 
 pub(crate) async fn handle_server_request(
-    client: &InProcessAppServerClient,
+    client: &InProcessClientHandle,
     request: ServerRequest,
     error_seen: &mut bool,
 ) {
