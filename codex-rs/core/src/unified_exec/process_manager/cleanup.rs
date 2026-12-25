@@ -32,6 +32,19 @@ impl ProcessEntry {
     }
 }
 
+/// A confirmed termination also releases the exit watcher that waits for it.
+/// The caller chooses how to confirm.
+pub(super) async fn settle_termination(
+    owners: &PendingProcessCleanupOwners,
+    process_id: u32,
+    process: &UnifiedExecProcess,
+    confirmation: impl Future<Output = Result<(), UnifiedExecError>>,
+) -> Result<(), UnifiedExecError> {
+    confirmation.await?;
+    note_background_termination(owners, process_id, process);
+    Ok(())
+}
+
 impl UnifiedExecProcessManager {
     pub(crate) async fn terminate_all_processes(&self) -> Result<(), String> {
         let processes: Vec<(u32, Arc<UnifiedExecProcess>)> = {
@@ -109,9 +122,10 @@ impl UnifiedExecProcessManager {
         process_id: u32,
         process: &UnifiedExecProcess,
     ) -> Result<(), UnifiedExecError> {
-        process.confirm_cleanup().await?;
-        note_background_termination(&self.pending_cleanup_owners, process_id, process);
-        Ok(())
+        settle_termination(
+            &self.pending_cleanup_owners, process_id, process, process.confirm_cleanup(),
+        )
+        .await
     }
 
     /// Terminates retained processes whose originating tool calls never published a durable

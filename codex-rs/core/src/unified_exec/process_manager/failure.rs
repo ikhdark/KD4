@@ -13,7 +13,7 @@ use crate::unified_exec::UnifiedExecProcessManager;
 use crate::unified_exec::process::UnifiedExecProcess;
 use crate::unified_exec::process_manager::OUTPUT_FINALIZATION_RESERVE;
 use crate::unified_exec::process_manager::completion::process_response;
-use crate::unified_exec::process_manager::terminal_append::note_background_termination;
+use crate::unified_exec::process_manager::cleanup::settle_termination;
 use crate::unified_exec::process_manager::interaction::PreparedProcessHandles;
 use crate::unified_exec::process_manager::interaction::WriteStdinRequest;
 
@@ -71,11 +71,12 @@ impl UnifiedExecProcessManager {
                     let process = Arc::clone(process);
                     let owners = Arc::clone(&self.pending_cleanup_owners);
                     Some(tasks.spawn(async move {
-                        let result = process.terminate_confirmed().await;
-                        if result.is_ok() {
-                            note_background_termination(&owners, process_id, &process);
-                        }
-                        result
+                        // Cancellation was requested above, so a passive
+                        // retirement must not count as confirmation here.
+                        settle_termination(
+                            &owners, process_id, &process, process.terminate_confirmed(),
+                        )
+                        .await
                     }))
                 }
             };
