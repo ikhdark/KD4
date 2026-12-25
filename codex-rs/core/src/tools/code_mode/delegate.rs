@@ -12,6 +12,8 @@ use codex_code_mode::NotificationFuture;
 use codex_code_mode::ToolInvocationFuture;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
+use codex_verification::ledger::CellBinding;
+use codex_verification::ledger::Ledger;
 use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
@@ -45,6 +47,7 @@ struct CellDispatchState {
     /// Plan fence of the authoring step; unset until the cell is bound.
     plan_sampling: Option<crate::plan_store::PlanSamplingRevision>,
     parent_timing: Option<Weak<TurnTimingState>>,
+    verification: CellBinding,
     environment_scope: Option<(u64, Option<codex_utils_absolute_path::AbsolutePathBuf>)>,
     terminal: bool,
     pending_continuations: Vec<PendingOwnerDrainedContinuation>,
@@ -58,6 +61,16 @@ pub(super) struct CodeModeDispatchBroker {
     cells: CellDispatchStates,
     closed_cells: Mutex<Vec<CellId>>,
     dequeue_owner: Arc<Mutex<Option<Arc<()>>>>,
+}
+
+impl super::CodeModeService {
+    pub(crate) fn bind_cell_verification(&self, cell_id: &str, ledger: &Arc<Ledger>) {
+        let mut cells = self.dispatch_broker.cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let binding = cells.get_mut(&CellId::new(cell_id.to_owned()))
+            .filter(|cell| !cell.terminal)
+            .map(|cell| &mut cell.verification);
+        CellBinding::register(binding, cell_id, ledger);
+    }
 }
 
 impl CodeModeDispatchBroker {
@@ -215,6 +228,7 @@ fn dispatch_state<'a>(
             user_intent_epoch: 0,
             plan_sampling: None,
             parent_timing: None,
+            verification: CellBinding::default(),
             environment_scope: None,
             terminal: false,
             pending_continuations: Vec::new(),
@@ -229,6 +243,7 @@ fn close_cell(cells: &Mutex<HashMap<CellId, CellDispatchState>>, cell_id: &CellI
     let remove = cells.get_mut(cell_id).is_some_and(|cell| {
         cell.terminal = true;
         cell.parent_timing = None;
+        cell.verification.close(cell_id.as_str());
         cell.ready.send_replace(false);
         cell.pending_continuations.is_empty()
     });

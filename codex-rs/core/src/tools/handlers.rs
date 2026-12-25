@@ -9,6 +9,7 @@ pub(crate) mod workspace;
 mod checksum_file;
 mod structured_query;
 pub(crate) use structured_query::StructuredQueryHandler;
+pub(crate) mod verification;
 mod classify_paths;
 mod compare_artifacts;
 mod dynamic;

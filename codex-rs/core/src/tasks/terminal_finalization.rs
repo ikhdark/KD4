@@ -114,8 +114,7 @@ impl Session {
         if usage_changed {
             self.send_token_count_event(turn_context.as_ref()).await;
         }
-        self.persist_unpublished_sampling_receipts(&turn_context).await;
-        self.record_unreported_model_usage(turn_context.as_ref()).await;
+        self.record_settled_task_usage(&turn_context).await;
 
         // Accepted tool completions can still own context extraction and identity
         // preparation after the sampling worker stops. Let their ordered commits
@@ -325,12 +324,6 @@ impl Session {
                 if last_agent_message.is_none()
                     && surfaced_result.is_none()
                     && abort_reason.is_none()
-                    // A stopping-gate failure deliberately withheld the draft. Do not
-                    // reconstruct it as a previously displayed assistant message.
-                    && !matches!(&finalization.outcome, TurnTerminalOutcome::Completed { result }
-                        if result.completion_assessment.as_ref()
-                            .and_then(|assessment| assessment.task_disposition.as_ref())
-                            .is_some_and(|disposition| crate::task_disposition::TaskSettlement::UnresolvedObligations.matches_action(disposition)))
                     && turn_context.final_output_json_schema.is_none() =>
             {
                 let history = self.clone_history().await;
@@ -479,13 +472,20 @@ impl Session {
     }
 
     async fn settle_terminal_task_usage(&self, turn_context: &TurnContext) -> bool {
-        let recovered = self.settle_observed_model_usage(turn_context).await;
-        let unaccounted = turn_context.turn_timing_state.unaccounted_model_request_count();
-        if unaccounted != 0 {
-            let replace_last = !turn_context.turn_timing_state.latest_dispatched_model_usage_observed();
-            self.record_missing_model_usage(turn_context, unaccounted, replace_last).await;
+        let timings = turn_context.request_timings();
+        // A request beside the turn may have settled after the last publication.
+        let mut unpublished = timings.len() > 1;
+        for timing in timings {
+            unpublished |= self.settle_request_usage(turn_context, &timing).await;
         }
-        unaccounted != 0 || recovered != 0
+        unpublished
+    }
+
+    async fn record_settled_task_usage(&self, turn_context: &TurnContext) {
+        for timing in turn_context.request_timings() {
+            self.persist_unpublished_sampling_receipts(&timing).await;
+            self.record_unreported_model_usage(turn_context, &timing).await;
+        }
     }
 
     async fn settle_paired_lifecycle(&self, finalization: &mut TerminalFinalization) {
@@ -517,8 +517,7 @@ impl Session {
         abort_worker_and_wait(&finalization.task).await;
         self.settle_paired_lifecycle(finalization).await;
         self.settle_terminal_task_usage(&turn_context).await;
-        self.persist_unpublished_sampling_receipts(&turn_context).await;
-        self.record_unreported_model_usage(&turn_context).await;
+        self.record_settled_task_usage(&turn_context).await;
         self.services
             .command_execution
             .finish_turn_before_terminal(&turn_context.sub_id)

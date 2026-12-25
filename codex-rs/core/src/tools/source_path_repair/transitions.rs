@@ -49,6 +49,7 @@ fn large_js_sources(root: &Path, action: &ApplyPatchAction) -> Option<BTreeSet<S
     (!sources.is_empty()).then_some(sources)
 }
 
+#[derive(Default)]
 pub(super) struct Impact {
     pub transitions: Vec<Transition>,
     pub scope: super::inventory::SourceScope,
@@ -56,6 +57,7 @@ pub(super) struct Impact {
     pub projected: BTreeMap<String, Option<String>>,
     pub diagnostics: Vec<String>,
     pub rust_consumers: BTreeSet<String>,
+    pub omitted_names: bool,
 }
 
 pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> Result<Impact, &'static str> {
@@ -82,14 +84,7 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
             }
         }
     }
-    let mut impact = Impact {
-        scope: super::inventory::SourceScope::default(),
-        gap: None,
-        transitions: Vec::new(),
-        projected: BTreeMap::new(),
-        diagnostics: Vec::new(),
-        rust_consumers: BTreeSet::new(),
-    };
+    let mut impact = Impact::default();
     let mut added = BTreeMap::<&str, Vec<String>>::new();
     let mut deleted = BTreeMap::<&str, Vec<String>>::new();
     if managed {
@@ -178,12 +173,12 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
             && let (Some(old), Some(new)) = (old, new)
             && old != new
         {
-            // Only an in-place patch can replace lexical checks with the
-            // bounded Cargo closure. A move/add can alter the unit topology.
-            let cargo_candidate = managed && matches!(change,
+            // Only an in-place edit can later prove net restoration. Include
+            // changed names in the reference inventory regardless of project type.
+            let in_place = managed && matches!(change,
                 ApplyPatchFileChange::Update { move_path: None, .. });
             declaration_changes(
-                root, &path, old, new, declaration_deadline, cargo_candidate, &mut impact,
+                &path, old, new, declaration_deadline, in_place, &mut impact,
             );
         }
     }
@@ -201,7 +196,7 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
             if !super::inventory::is_historical(&path) {
                 if unique.is_none() {
                     // A dangling reference can be proven, but its new destination cannot.
-                    declaration_changes(root, &path, content, "", declaration_deadline, false, &mut impact);
+                    declaration_changes(&path, content, "", declaration_deadline, false, &mut impact);
                 }
                 impact.transitions.push(Transition {
                     old: path,
@@ -210,6 +205,19 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
                     default_key: None,
                 });
             }
+        }
+    }
+    // A large declaration change can exhaust the advisory spelling census.
+    // Keep the original bounds and withhold generated edits, but still bind
+    // the native endpoints, actionable references and diagnostic contracts.
+    let declared = impact.transitions.len();
+    if declared > super::inventory::TRANSITION_LIMIT {
+        impact.transitions.retain(|change| !change.name_only());
+        if impact.transitions.len() != declared {
+            impact.omitted_names = true;
+            let reason = "affected names exceed the reference inventory bound; lexical consumer coverage is incomplete";
+            impact.gap.get_or_insert_with(|| super::CoverageGap::new(reason));
+            impact.diagnostics.push(reason.into());
         }
     }
     if impact.transitions.len() > MAX_TRANSITIONS {
@@ -234,7 +242,6 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
 /// default declarations. Strict binding comparison is required for files
 /// that originally incurred a native Rust interface obligation.
 pub(super) fn no_net_declaration_change(
-    root: &Path,
     path: &str,
     before: &str,
     current: &str,
@@ -247,47 +254,33 @@ pub(super) fn no_net_declaration_change(
     if rust_consumer && !super::rust_interfaces::restored(before, current, deadline) {
         return false;
     }
-    let mut impact = Impact {
-        scope: super::inventory::SourceScope::default(),
-        gap: None,
-        transitions: Vec::new(),
-        projected: BTreeMap::new(),
-        diagnostics: Vec::new(),
-        rust_consumers: BTreeSet::new(),
-    };
-    declaration_changes(root, path, before, current, deadline, false, &mut impact);
+    let mut impact = Impact::default();
+    declaration_changes(path, before, current, deadline, false, &mut impact);
     impact.diagnostics.is_empty() && impact.transitions.is_empty()
 }
 
 fn declaration_changes(
-    root: &Path,
     path: &str,
     old: &str,
     new: &str,
     declaration_deadline: Instant,
-    managed: bool,
+    in_place: bool,
     impact: &mut Impact,
 ) {
-    let mut surviving_names = BTreeSet::new();
+    let mut affected_names = BTreeSet::new();
     if Path::new(path)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
     {
         match super::rust_interfaces::changed(old, new, declaration_deadline) {
             Ok(changes) => {
-                let cargo_owned = managed && !changes.is_empty() && !new.is_empty()
-                    && super::rust_cargo_proof::project_root(root, path).is_some();
-                if cargo_owned {
+                if in_place && !changes.is_empty() && !new.is_empty() {
                     impact.rust_consumers.insert(path.to_owned());
-                    for change in &changes {
-                        if !change.removed && let Some(name) = &change.name
-                            && !changes.iter().any(|other| other.removed && other.name.as_ref() == Some(name))
-                        {
-                            surviving_names.insert(name.clone());
-                        }
-                    }
                 }
                 for change in changes {
+                    if let Some(name) = change.name {
+                        affected_names.insert(name);
+                    }
                     let action = if change.removed { "removed" } else { "changed" };
                     impact.diagnostics.push(format!(
                         "{path}: Rust interface {} {action}; affected consumers are not validated{}",
@@ -339,16 +332,13 @@ fn declaration_changes(
     let before = declarations(old);
     let after = declarations(new);
     for (key, values) in &before {
-        if after.get(key) != Some(values) && !surviving_names.contains(key) {
-            impact.transitions.push(Transition {
-                old: key.clone(),
-                new: None,
-                kind: Kind::Symbol,
-                default_key: None,
-            });
+        if after.get(key) != Some(values) && affected_names.insert(key.clone()) {
             impact.diagnostics.push(format!("{path}: declaration/interface {key} changed or disappeared; lexical matches do not prove semantic compatibility"));
         }
     }
+    impact.transitions.extend(affected_names.into_iter().map(|old| Transition {
+        old, new: None, kind: Kind::Symbol, default_key: None,
+    }));
     let defaults = |source: &str| -> BTreeMap<String, BTreeSet<String>> {
         let mut map = BTreeMap::<String, BTreeSet<String>>::new();
         for capture in DEFAULT.captures_iter(source) {

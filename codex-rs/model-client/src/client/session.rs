@@ -228,6 +228,15 @@ impl Drop for ModelClientSession {
 }
 
 impl ModelClientSession {
+    /// A session for a request that overlaps this one's. It keeps the sticky
+    /// route, so the provider can reuse the cached prompt prefix, but opens its
+    /// own connection and never publishes it.
+    pub fn new_session_beside(&self) -> ModelClientSession {
+        let mut session = self.client.new_speculative_session();
+        session.turn_state = self.turn_state.detached();
+        session
+    }
+
     /// Replays and missing receipts cannot qualify a warm or cold decision.
     pub fn cache_warmth(&mut self) -> Option<bool> {
         match self.current_cache_forecast() {

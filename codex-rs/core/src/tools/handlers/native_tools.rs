@@ -45,6 +45,7 @@ const GROUPS: &[Group] = &[
             ("paths", "canonical_paths"),
             ("checksum", "checksum_file"),
             ("query_structured", "query_structured"),
+            ("verification", "observe_verification"),
             ("line_endings", "line_ending_diagnostics"),
             ("freshness", "check_snapshot_freshness"),
             ("read_history", "read_status"),
@@ -108,7 +109,7 @@ const GROUPS: &[Group] = &[
     ),
     (
         "agent_task",
-        "Read task/evidence state, publish results, submit receipts, set gates and declare edit intentions.",
+        "Read task/evidence state, publish results, submit receipts and set gates.",
         TypedToolClass::OwnTask,
         &[
             ("get", "get_agent_task"),
@@ -133,6 +134,14 @@ const GROUPS: &[Group] = &[
         ],
     ),
 ];
+
+/// Runtimes that a thread from an older build may still call through its group.
+/// The group accepts them without offering them.
+const ACCEPTED_ONLY: &[&str] = &["declare_edit_intents"];
+
+fn is_offered(tool: &ToolName) -> bool {
+    !ACCEPTED_ONLY.contains(&tool.name.as_str())
+}
 
 pub(crate) fn consolidate_native_tools(
     runtimes: &mut Vec<RegisteredTool>,
@@ -222,6 +231,7 @@ impl NativeToolGroup {
         let mut outputs = Vec::new();
         let mut operations = BTreeMap::new();
         let mut parallel = true;
+        let mut offered = 0;
         let mut namespace_description: &str = "";
         for &(operation, tool) in members {
             let function = match tool.spec() {
@@ -245,6 +255,16 @@ impl NativeToolGroup {
                 }
                 _ => return None,
             };
+            if operations.insert(operation.to_string(), (
+                tool.tool_name().clone(), Arc::clone(tool.runtime()),
+            )).is_some() {
+                return None;
+            }
+            parallel &= tool.runtime().supports_parallel_tool_calls();
+            if !is_offered(tool.tool_name()) {
+                continue;
+            }
+            offered += 1;
             direct.push((
                 operation,
                 function.description.as_str(),
@@ -258,12 +278,6 @@ impl NativeToolGroup {
             if let Some(schema) = &function.output_schema {
                 outputs.push(schema.to_value());
             }
-            if operations.insert(operation.to_string(), (
-                tool.tool_name().clone(), Arc::clone(tool.runtime()),
-            )).is_some() {
-                return None;
-            }
-            parallel &= tool.runtime().supports_parallel_tool_calls();
         }
         let function = ResponsesApiTool {
             name: name.name.clone(),
@@ -276,7 +290,7 @@ impl NativeToolGroup {
             // No new result envelope: retain the union of declared original
             // shapes, or unknown when any operation has no output contract.
             // Use anyOf, not oneOf: valid operation outputs may overlap.
-            output_schema: if outputs.len() == members.len() {
+            output_schema: if outputs.len() == offered {
                 Some(merge_output_schemas(outputs)?.into())
             } else {
                 None
@@ -465,8 +479,9 @@ impl CoreToolRuntime for NativeToolGroup {
                 args.operation,
                 self.name,
                 self.operations
-                    .keys()
-                    .cloned()
+                    .iter()
+                    .filter(|(_, (name, _))| is_offered(name))
+                    .map(|(operation, _)| operation.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
             ), "group_operation")

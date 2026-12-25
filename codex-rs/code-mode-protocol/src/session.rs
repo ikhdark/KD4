@@ -185,6 +185,10 @@ pub const SESSION_SHUTTING_DOWN: &str = "code mode session is shutting down";
 /// the empty replacement runtime would present them as never stored.
 pub const RUNTIME_REPLACED_NOTICE: &str = "The Code Mode host process exited, so its runtime was replaced and this cell did not run. In-memory values were lost. If durability was enabled, request `// @exec: {\"persist\":true}` in the first replacement cell before storing anything. Check notices and listKeys() for restored committed values. Reconcile earlier in-flight effects before resuming; recover only missing state and retry this unstarted cell only if still needed.";
 
+/// Starts the first output item of a cell whose doubled regex escapes the
+/// runtime corrected. The cell did run; the item names each literal.
+pub const REGEX_ESCAPES_CORRECTED_NOTICE: &str = "Regex escapes corrected before running: ";
+
 /// Creates code-mode sessions for Codex threads.
 ///
 /// Implementations may share a remote host process across all sessions created

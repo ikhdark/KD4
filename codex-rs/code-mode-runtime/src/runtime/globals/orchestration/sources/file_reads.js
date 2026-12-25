@@ -100,8 +100,8 @@ function installFileReads({
       // are not canonicalized across aliases.
       if (!nativeIsArray(paths)) throw new TypeError("read_files requires an array of paths");
       const count = paths.length;
-      if (count > 32)
-        throw new TypeError(`read_files received ${count} paths; split into batches of at most 32`);
+      if (count > readFilePathLimit)
+        throw new TypeError(`read_files received ${count} paths; split into batches of at most ${readFilePathLimit}`);
       const requested = [];
       for (let i = 0; i < count; ++i) {
         const path = paths[i];
@@ -220,6 +220,7 @@ function installFileReads({
       // per-call payload cap. Oversize results retain their initial receipt.
       const fullReadBudget = 8 * 1024 * 1024;
       let remainingBytes = fullReadBudget;
+      let remainingLivePages = 64;
       // Reserve a worst-case script first page before dispatch. When native
       // custody reports a smaller source, return its unused content credit
       // before admitting the next call. Wide batches of small files need not
@@ -369,13 +370,21 @@ function installFileReads({
           const defaultFullyDelivered =
             full && selectors === undefined && evidence.file_complete &&
             initial.delivered_selection_complete === true;
-          if (
-            initial.complete !== true ||
-            (!defaultFullyDelivered &&
-              (!Array.isArray(initial.results) ||
-                initial.results.some(r => !selectorComplete(r))))
-          ) {
-            fail(fileReadFailure(initial, "incomplete file read"), evidence);
+          let parts = initial.results;
+          if (initial.complete !== true || (!defaultFullyDelivered &&
+              (!Array.isArray(parts) || parts.some(r => !selectorComplete(r))))) {
+            if (line_ranges === undefined || intent === "confined" || revision !== undefined ||
+                prior !== undefined || expected.size || !liveFileRevision(initial) || !initial.range_recovery)
+              fail(fileReadFailure(initial, "incomplete file read"), evidence);
+            parts = await completeLiveLines(evidence, selectors, selector => {
+              if (!remainingLivePages) fail("live line recovery call limit reached", evidence);
+              --remainingLivePages;
+              return schedule(() => read({path, if_file_revision:initial.file_revision, selectors:[selector]}), branch);
+            }, size => {
+              if (size > remainingBytes)
+                fail(fileReadFailure(initial, "live line windows exceed the batch recovery budget"), evidence);
+              remainingBytes -= size;
+            }, fail);
           }
           if (line_ranges !== undefined) {
             const reject = message => fail("incomplete file selection: " + message, evidence);
@@ -384,7 +393,7 @@ function installFileReads({
               reject("missing source identity");
             // Match the native EOF contract but never label an overhanging
             // window as complete at the originally requested coordinates.
-            evidence.line_windows = restoreLineWindows(selectors, initial.results, reject, totalLines);
+            evidence.line_windows = restoreLineWindows(selectors, parts, reject, totalLines);
             evidence.selection_complete = evidence.line_windows.every(window => window.requested_end === undefined);
             return evidence;
           }

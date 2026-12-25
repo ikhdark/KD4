@@ -36,7 +36,6 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::HookCompletedEvent;
 use codex_protocol::protocol::HookEventName;
-use codex_protocol::protocol::HookOutputEntryKind;
 use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::HookRunSummary;
 use codex_protocol::protocol::HookStartedEvent;
@@ -62,7 +61,27 @@ pub(crate) struct HookRuntimeOutcome {
 #[derive(Default)]
 pub(crate) struct TurnStopHookOutcome {
     pub(crate) stop: StopOutcome,
-    pub(crate) failed: bool,
+    /// Names the hooks that reached no decision. It labels the answer, never blocks it.
+    pub(crate) failure: Option<String>,
+}
+
+/// The hook result already carries the reason. Its text can come from outside
+/// the host, so the label only says which configuration to look at.
+fn failed_stop_hooks(events: &[HookCompletedEvent]) -> Option<String> {
+    let failed = || {
+        events
+            .iter()
+            .map(|event| &event.run)
+            .filter(|run| run.status == HookRunStatus::Failed)
+    };
+    let event = failed().next()?.event_name.as_pascal_case_label();
+    let sources = failed()
+        .map(|run| run.source_path.display().to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    Some(format!(
+        "A {event} hook failed and was ignored ({}). See its hook result for the reason.",
+        sources.into_iter().collect::<Vec<_>>().join(", ")
+    ))
 }
 
 #[instrument(level = "trace", skip_all)]
@@ -221,17 +240,9 @@ pub(crate) async fn run_turn_stop_hooks(
     let events = HookEvents::start(sess, turn_context, preview_runs, None).await;
 
     let mut outcome = hooks.run_stop(request, dispatched_mcp_servers).await;
-    // Failed execution or unusable output cannot authorize replay, even if a
-    // sibling hook supplied an explicit blocking decision requesting repair.
-    let failed = outcome.hook_events.iter().any(|event| match event.run.status {
-        HookRunStatus::Failed => true,
-        HookRunStatus::Blocked => event
-            .run
-            .entries
-            .iter()
-            .any(|entry| entry.kind == HookOutputEntryKind::Error),
-        HookRunStatus::Running | HookRunStatus::Completed | HookRunStatus::Stopped => false,
-    });
+    // A sibling's explicit block still stands. A new completion attempt runs
+    // every Stop hook again, whether or not this one succeeded.
+    let failure = failed_stop_hooks(&outcome.hook_events);
     events.complete(std::mem::take(&mut outcome.hook_events)).await;
     match admit_stop_hook_fragments(
         sess,
@@ -250,7 +261,7 @@ pub(crate) async fn run_turn_stop_hooks(
             );
         }
     }
-    TurnStopHookOutcome { stop: outcome, failed }
+    TurnStopHookOutcome { stop: outcome, failure }
 }
 
 #[instrument(level = "trace", skip_all)]

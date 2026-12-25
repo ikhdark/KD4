@@ -1,8 +1,12 @@
+use codex_code_mode_protocol::FunctionCallOutputContentItem;
+use codex_code_mode_protocol::REGEX_ESCAPES_CORRECTED_NOTICE;
 use serde_json::Value as JsonValue;
 
 use super::RuntimeState;
 use super::value::json_to_v8;
 use super::value::value_to_error_text;
+
+const INVALID_REGEX: &str = "SyntaxError: Invalid regular expression: ";
 
 pub(super) fn evaluate_main_module(
     scope: &mut v8::PinScope<'_, '_>,
@@ -14,7 +18,15 @@ pub(super) fn evaluate_main_module(
         .ok_or_else(|| "failed to allocate exec source".to_string())?;
     let origin = script_origin(&mut tc, "exec_main.mjs")?;
     let mut source = v8::script_compiler::Source::new(source, Some(&origin));
-    let module = v8::script_compiler::compile_module(&tc, &mut source).ok_or_else(|| {
+    let mut module = v8::script_compiler::compile_module(&tc, &mut source);
+    if module.is_none() {
+        module = compile_with_single_escapes(&mut tc, source_text);
+        if module.is_some() {
+            // The rejected text is no longer this cell's program or its error.
+            tc.reset();
+        }
+    }
+    let module = module.ok_or_else(|| {
         // A compile error has no stack frame (audit 2026-10-28 #5); name where
         // the parser stopped, as a runtime frame would.
         let offset = tc.message().and_then(|message| usize::try_from(message.get_start_position()).ok());
@@ -70,6 +82,56 @@ pub(super) fn evaluate_main_module(
     Ok(None)
 }
 
+/// Compile a rejected cell whose regex literals carry the doubled escapes of a
+/// quoted string. Nothing has run, the text was not a program, and only that
+/// one reading is tried, so this never chooses between valid edits. The cell
+/// output names every literal that was read this way.
+fn compile_with_single_escapes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source_text: &str,
+) -> Option<v8::Local<'s, v8::Module>> {
+    const MAX_LITERALS: usize = 16;
+    // Most rejected cells have no doubled escape; keep their failure path as is.
+    if source_text.len() > 128 * 1024 || !source_text.contains(r"\\") {
+        return None;
+    }
+    let mut source = source_text.encode_utf16().collect::<Vec<_>>();
+    let mut readings = Vec::new();
+    while readings.len() <= MAX_LITERALS {
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let mut tc = tc.init();
+        let candidate = v8::String::new_from_two_byte(&tc, &source, v8::NewStringType::Normal)?;
+        let origin = script_origin(&mut tc, "exec_main.mjs").ok()?;
+        let mut candidate = v8::script_compiler::Source::new(candidate, Some(&origin));
+        if let Some(module) = v8::script_compiler::compile_module(&tc, &mut candidate) {
+            let state = tc.get_slot_mut::<RuntimeState>()?;
+            // A later failure must keep the text that ran as its draft.
+            state.edit_source = String::from_utf16(&source).ok();
+            state.emit_output(FunctionCallOutputContentItem::InputText {
+                text: format!(
+                    "{REGEX_ESCAPES_CORRECTED_NOTICE}{}. A regex literal takes one backslash.",
+                    readings.join("; ")
+                ),
+            });
+            return Some(module);
+        }
+        // Each literal may carry the same slip. Any other error means the cell
+        // needs its author, who should see the original source's diagnostic.
+        let exception = tc.exception()?;
+        if !value_to_error_text(&mut tc, exception).starts_with(INVALID_REGEX) {
+            return None;
+        }
+        let message = tc.message()?;
+        let offset = usize::try_from(message.get_start_position()).ok()?;
+        let line = message.get_line_number(&tc)?;
+        let column = message.get_start_column() + 1;
+        let repaired = super::regex_escapes::repair_literal(&source, offset)?;
+        readings.push(format!("exec_main.mjs:{line}:{column} {}", repaired.description));
+        source = repaired.source;
+    }
+    None
+}
+
 /// Verify a local diagnostic with the same parser, not a bracket counter
 /// (strings, regex literals and template expressions have different rules).
 /// Never instantiate a candidate or silently choose between valid edits.
@@ -117,8 +179,9 @@ fn compile_error_hint(message: &str) -> Option<&'static str> {
     if message == "SyntaxError: Illegal return statement" {
         return Some("This cell is an ES module. Use if/else to guard the remaining work, or return inside an awaited async function.");
     }
-    // Explain the syntax from V8's diagnostic without rewriting or re-evaluating the cell.
-    let regex = message.strip_prefix("SyntaxError: Invalid regular expression: ")?;
+    // Literals with one possible reading have already compiled. Explain the rest
+    // from V8's diagnostic without rewriting or re-evaluating the cell.
+    let regex = message.strip_prefix(INVALID_REGEX)?;
     match regex {
         _ if regex == "missing /" || regex.contains(r"\\[") => Some(
             r"Check the closing / and any open character class. In a regex literal, \[ matches [; \\[ can open a class that hides the closing /.",

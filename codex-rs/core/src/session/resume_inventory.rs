@@ -348,6 +348,11 @@ impl WorkGraph {
                 json!({
                     "obligation_id": id, "artifact_id": receipt.artifact_id(),
                     "worker_proof": receipt.worker_target(),
+                    "evidence_scope": match (receipt.artifact_id(),receipt.worker_target()) {
+                        (Some(_), None)=>Some(codex_verification::assurance::EvidenceScope::CheckOnly),
+                        (None, Some(_))=>Some(codex_verification::assurance::EvidenceScope::SourceAcquisition),
+                        _=>None,
+                    },
                     "stale": plan.stale_validation_ids.contains(id),
                     "reason": plan.stale_validation_reasons.get(id),
                 })

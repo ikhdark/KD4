@@ -89,11 +89,12 @@ pub(crate) async fn compact_at_boundary(
         &world,
         CompactionReason::UserRequested,
         CompactionPhase::MidTurn,
+        super::remote::CheckpointSource::Provider,
         cancel,
     )
     .await;
     match result {
-        Ok(()) => Ok(true),
+        Ok(_) => Ok(true),
         // Stop, hook vetoes and uncertain checkpoint commits are not retryable.
         Err(err @ (CodexErr::TurnAborted | CodexErr::Interrupted | CodexErr::Fatal(_))) => Err(err),
         Err(err) => {

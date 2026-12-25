@@ -81,6 +81,12 @@ impl LocalAgentTaskStore {
             assignment_id,
             kind,
             status,
+            // Bind by transaction order, not timestamps. A permission granted
+            // while the worker is active cannot attest to the eventual receipt.
+            sealed_receipt_attempt_id: (status == GateStatus::Passed
+                && GateKind::ATTEMPT_SCOPED.contains(&kind)
+                && attempt.state == AttemptState::Completed
+                && attempt.sealed_at.is_some()).then_some(attempt.attempt_id),
             reason: reason.to_owned(),
             waiver_reason: None,
             evidence_epoch,
@@ -151,6 +157,7 @@ impl LocalAgentTaskStore {
             assignment_id,
             kind,
             status: GateStatus::Waived,
+            sealed_receipt_attempt_id: None,
             reason: "root waived soft gate".to_string(),
             waiver_reason: Some(reason),
             evidence_epoch,

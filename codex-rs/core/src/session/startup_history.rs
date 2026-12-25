@@ -366,6 +366,7 @@ impl Session {
             first_window_id,
             previous_window_id,
             window_id,
+            window_input_tokens,
         } = self
             .reconstruct_history_from_rollout(turn_context, rollout_items, recovery_marker)
             .await;
@@ -480,11 +481,14 @@ impl Session {
                     window_id,
                 },
             );
+            if let Some(tokens) = window_input_tokens {
+                state.restore_auto_compact_window_prefill(tokens);
+            }
             state.set_previous_turn_settings(previous_turn_settings.clone());
         }
         // Price the installed sampling view, including restored retirement pins
         // and reasoning boundaries, just like subsequent local usage updates.
-        if matches!(
+        if window_input_tokens.is_none() && matches!(
             turn_context.config.model_auto_compact_token_limit_scope,
             AutoCompactTokenLimitScope::BodyAfterPrefix
         ) && let Some(prefix_tokens) = self.clone_history().await

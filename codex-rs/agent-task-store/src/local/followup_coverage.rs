@@ -68,7 +68,7 @@ pub struct FollowupSettlement {
 enum FollowupSeal {
     Ineligible,
     Deferred,
-    Accepted(AssignmentKind, usize),
+    Eligible(AssignmentKind, codex_verification::delegation::ReceiptScope),
 }
 
 async fn followup_seal_tx(
@@ -103,10 +103,13 @@ async fn followup_seal_tx(
     if !invalid.is_empty() {
         return Ok(FollowupSeal::Ineligible);
     }
-    if !rechecks.deferred.is_empty() || assessed.iter().any(|criterion| !criterion.satisfied) {
+    if !rechecks.deferred.is_empty() {
         return Ok(FollowupSeal::Deferred);
     }
-    Ok(FollowupSeal::Accepted(assignment.assignment_kind, receipt.criterion_results.len()))
+    // The sender query already requires cleared gates for this exact seal.
+    // Consumption can settle custody only, never an assessment of the work.
+    Ok(crate::model::delegation::applicable_scope(&assignment, &attempt, &assessed)
+        .map_or(FollowupSeal::Deferred, |scope| FollowupSeal::Eligible(assignment.assignment_kind, scope)))
 }
 
 impl LocalAgentTaskStore {
@@ -304,8 +307,8 @@ impl LocalAgentTaskStore {
                     // retire a restorable observation as an immutable failure.
                     FollowupSeal::Deferred => continue,
                     FollowupSeal::Ineligible => None,
-                    FollowupSeal::Accepted(assignment_kind, criterion_count) => Some(format!(
-                            "{assignment_kind:?} assignment {assignment_id} attempt {attempt_id} durably consumed follow-up {message_id} in receiver turn {consumed_turn_id} before sealing a completed receipt with all {criterion_count} criteria passed.",
+                    FollowupSeal::Eligible(assignment_kind, scope) => Some(format!(
+                        "{assignment_kind:?} assignment {assignment_id} attempt {attempt_id} durably consumed follow-up {message_id} in receiver turn {consumed_turn_id} before sealing a completed receipt. {scope}",
                     )),
                 };
                 results.push(FollowupSettlement {

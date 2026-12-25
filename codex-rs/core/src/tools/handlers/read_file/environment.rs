@@ -27,6 +27,26 @@ pub(crate) async fn obligation_source_fingerprint(
     expected_environment: &str,
     expected_uri: &str,
 ) -> std::io::Result<Option<String>> {
+    let observation = obligation_source_bytes(
+        environment, requested, expected_environment, expected_uri, false, MAX_FILE_BYTES,
+    ).await?;
+    if let Some((bytes, _)) = observation {
+        return tokio::task::spawn_blocking(move || Some(crate::tool_history::sha256(&bytes)))
+            .await.map_err(std::io::Error::other);
+    }
+    Ok(None)
+}
+
+/// Recheck the same environment and URI before reading. An absent opened
+/// identity cannot certify the underlying object for disclosure.
+pub(crate) async fn obligation_source_bytes(
+    environment: Option<&crate::session::turn_context::TurnEnvironment>,
+    requested: &str,
+    expected_environment: &str,
+    expected_uri: &str,
+    bind_opened: bool,
+    max_bytes: usize,
+) -> std::io::Result<Option<(Vec<u8>, Option<std::path::PathBuf>)>> {
     if codex_sandboxing::retrieval_fixture().is_some() {
         return Ok(None);
     }
@@ -37,13 +57,14 @@ pub(crate) async fn obligation_source_fingerprint(
         return Err(std::io::Error::other("source path changed"));
     }
     let sandbox = codex_file_system::FileSystemSandboxContext::default();
-    let bytes = environment.environment.get_filesystem()
-        .read_file_bounded(&path, MAX_FILE_BYTES, Some(&sandbox)).await?;
-    if let Some(bytes) = bytes {
-        return tokio::task::spawn_blocking(move || Some(crate::tool_history::sha256(&bytes)))
-            .await.map_err(std::io::Error::other);
+    let fs = environment.environment.get_filesystem();
+    let limit = max_bytes.min(MAX_FILE_BYTES);
+    if bind_opened {
+        fs.read_file_bounded_with_source(&path, limit, Some(&sandbox)).await
+    } else {
+        Ok(fs.read_file_bounded(&path, limit, Some(&sandbox)).await?
+            .map(|bytes| (bytes, None)))
     }
-    Ok(None)
 }
 
 /// Reacquire a bounded named identity through the same authorized file owner.
@@ -461,6 +482,19 @@ pub(super) async fn read_environment_file(
                     if args.selectors.is_none() {
                         let prefix = fs.read_file_range(&path, 0, 256, None, Some(&sandbox))
                             .await.map_err(|err| diagnostic_error(format!("unable to inspect file prefix: {err}")))?;
+                        if invocation.cancellation_token.is_cancelled() {
+                            return Err(super::read_cancelled());
+                        }
+                        // The diagnostic already owns a revision-checked prefix. A
+                        // displayable page is useful, but never a hash/freshness reply.
+                        if args.if_source_hash.is_none() && prefix.file_bytes > MAX_FILE_BYTES as u64
+                            && let Some(page) = codex_tool_artifacts::source::ranges::text_preview(
+                                &path, &environment.environment_id, &prefix,
+                            )
+                        {
+                            return ranges::deliver(invocation, args, &environment.environment_id, page)
+                                .await.map(EnvironmentFileRead::Ranges);
+                        }
                         let classification = encoding::classify_page(&prefix.bytes, true)
                             .unwrap_or_else(|| encoding::Classification::unsupported(
                                 "file exceeds the 8 MiB text snapshot limit; readable prefix does not establish whole-file encoding or format".into(), None,

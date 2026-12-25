@@ -110,14 +110,15 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
             exposure,
             TypedToolClass::AgentCommunication,
         );
+        if agent_surface_stage != AgentSurfaceStage::TypedAdministration {
+            return;
+        }
+        // Accepted from older threads, not offered (`native_tools::ACCEPTED_ONLY`).
         planned_tools.add_arc_with_exposure_and_authorization_class(
             multi_agent_v2_handler(DeclareEditIntentsHandler, tool_namespace),
             exposure,
             TypedToolClass::OwnTask,
         );
-        if agent_surface_stage != AgentSurfaceStage::TypedAdministration {
-            return;
-        }
         planned_tools.add_arc_with_exposure_and_authorization_class(
             multi_agent_v2_handler(GetAgentTaskHandler, tool_namespace),
             exposure,

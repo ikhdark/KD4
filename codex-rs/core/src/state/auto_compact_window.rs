@@ -92,6 +92,13 @@ impl AutoCompactWindow {
         ));
     }
 
+    /// Reinstates the window's own first usage sample after its history was
+    /// rebuilt from the rollout. A later request must not replace it.
+    pub(super) fn restore_server_observed_prefill(&mut self, tokens: i64) {
+        self.prefill_input_tokens =
+            Some(AutoCompactWindowPrefill::ServerObserved(tokens.max(0)));
+    }
+
     pub(super) fn set_estimated_prefill(&mut self, tokens: i64) {
         if self.prefill_input_tokens.is_some() {
             return;

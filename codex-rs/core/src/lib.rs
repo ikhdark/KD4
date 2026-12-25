@@ -15,7 +15,7 @@
 //! | Tool admission, dispatch and cancellation | `tools/parallel.rs`, `tools/parallel/`, `tools/router.rs`, `tools/registry.rs`, `tools/registry/` |
 //! | Code Mode and nested results | `tools/code_mode.rs`, `tools/code_mode/nested_dispatch.rs`, `tools/code_mode/nested_results.rs` |
 //! | Process lifecycle and command handlers | `unified_exec.rs`, `tools/handlers/unified_exec.rs`, `tools/handlers/unified_exec/` |
-//! | Managed patch reconciliation and Cargo proof | `tools/source_path_repair.rs`, `tools/source_path_repair/` |
+//! | Managed patch readback and registered consumers | `tools/source_path_repair.rs`, `tools/source_path_repair/` |
 //! | Agent completion delivery | `agent_communication/completion.rs` |
 //! | Rollout truncation and user-turn boundaries | `rollout/truncation.rs` |
 //!

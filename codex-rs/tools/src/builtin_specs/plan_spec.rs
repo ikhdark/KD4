@@ -3,6 +3,7 @@ use crate::ResponsesApiTool;
 use crate::ToolSpec;
 use codex_protocol::plan_tool::InventoryStatus;
 use codex_protocol::plan_tool::StepStatus;
+use codex_protocol::validation::ValidationTerminalStatus;
 use codex_protocol::validation::nonblank_text_schema_pattern;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -132,7 +133,13 @@ pub fn create_update_plan_tool() -> ToolSpec {
     ]), Some(vec!["samplingRequestId".into()]), Some(false.into()));
     let validation_argv = JsonSchema {
         min_items: Some(1),
-        ..JsonSchema::array(JsonSchema::string(None), Some(format!("Exact argv; only verified with a matching native input-bound receipt closes this criterion. {} Use absolute source paths for other working directories.", codex_protocol::validation::NATIVE_VALIDATION_HELP)))
+        ..JsonSchema::array(JsonSchema::string(None), Some(format!(
+            "Exact argv for a separately required compilation or syntax check only. \
+             Use status succeeded with a matching native input-bound receipt. \
+             This closes only the named check, never a behavioral requirement. \
+             {} Use absolute source paths for other working directories.",
+            codex_protocol::validation::NATIVE_VALIDATION_HELP
+        )))
     };
     let inventory_id = || JsonSchema {
         min_length: Some(1),
@@ -154,8 +161,14 @@ pub fn create_update_plan_tool() -> ToolSpec {
         ("attempt_id".into(), JsonSchema::string(None)),
         ("criterion_id".into(), JsonSchema::string(None)),
     ]), Some(vec!["assignment_id".into(), "attempt_id".into(), "criterion_id".into()]), Some(false.into()));
+    let claims = || InventoryStatus::ALL.iter().map(|status| json!(status));
+    let succeeded = json!(ValidationTerminalStatus::Succeeded);
     let inventory = JsonSchema {
-        description: Some("Register exact required IDs from an established inventory (new external IDs cannot start with inventory: or host-delegation-), or record evidence-backed dispositions for individual IDs. Blocked, unverified and not_applicable remain unresolved; neither checklist completion nor a reclassification can remove an inventory obligation. Ordinary rows use the evidence or rationale from the completed work without a native receipt; a no_defect result requires actual completed examination of that in-scope item. Rows explicitly bound to validation_argv or worker_evidence close only as verified with the matching proof.".into()),
+        description: Some("Register exact required IDs from an established inventory (new external IDs cannot start with inventory: or host-delegation-), or record evidence-backed dispositions for individual IDs. \
+            Blocked, unverified and not_applicable remain unresolved; neither checklist completion nor a reclassification can remove an inventory obligation. \
+            Ordinary rows report completed work with evidence or rationale; no_defect requires actual examination of that item. \
+            Compilation, syntax and Git checks are not behavioral verification. \
+            Keep behavioral obligations separate from validation_argv checks and worker_evidence source acquisition; each bound row requires its own matching proof.".into()),
         any_of: Some(vec![
             required_value("required", nonempty_array()),
             required_value("dispositions", nonempty_array()),
@@ -175,10 +188,11 @@ pub fn create_update_plan_tool() -> ToolSpec {
                 ]), Some(vec!["id".into(), "requirement".into()]), Some(false.into()))
             }, Some("Add required IDs without dropping earlier ones. Re-registering identical entries is allowed.".into()))),
             ("dispositions".into(), JsonSchema::array(JsonSchema {
-                // Proof-backed dispositions must be verified and cite exactly
-                // one kind of proof. The store checks which proof a row requires.
+                // Retain the original verified spelling for existing clients.
+                // A command success can never substitute for a worker proof.
                 any_of: Some(vec![
                     JsonSchema::object(BTreeMap::from([
+                        ("status".into(), JsonSchema::string_enum(claims().collect(), None)),
                         ("validation_receipt_id".into(), JsonSchema::null(None)),
                         ("worker_proof".into(), JsonSchema::null(None)),
                     ]), None, None),
@@ -186,6 +200,11 @@ pub fn create_update_plan_tool() -> ToolSpec {
                         any_of: Some(vec![optional_null("validation_receipt_id"), optional_null("worker_proof")]),
                         ..required_value("status", JsonSchema::string_enum(vec![json!(InventoryStatus::Verified)], None))
                     },
+                    JsonSchema::object(BTreeMap::from([
+                        ("status".into(), JsonSchema::string_enum(vec![succeeded.clone()], None)),
+                        ("validation_receipt_id".into(), JsonSchema::string(None)),
+                        ("worker_proof".into(), JsonSchema::null(None)),
+                    ]), Some(vec!["status".into(), "validation_receipt_id".into()]), None),
                 ]),
                 ..JsonSchema::object(BTreeMap::from([
                     ("id".into(), JsonSchema {
@@ -193,11 +212,19 @@ pub fn create_update_plan_tool() -> ToolSpec {
                         description: Some("External inventory ID (1–128 UTF-8 bytes) or its inventory:-qualified key.".into()),
                         ..inventory_id()
                     }),
-                    ("status".into(), JsonSchema::string_enum(InventoryStatus::ALL.iter().map(|status| json!(status)).collect(), None)),
+                    ("status".into(), JsonSchema::string_enum(claims().chain([succeeded]).collect(), None)),
                     ("evidence".into(), bounded_text("Evidence reference or concrete rationale (nonblank, up to 2048 bytes).", 2048)),
-                    ("validation_receipt_id".into(), JsonSchema::string(Some("For a verified validation_argv criterion, cite this thread's validation_receipt_id from an eligible successful exec, returned with exact drained output at launch or on ordinary final collection of the original handle. Live, status-only, event-filter, control and reuse results do not prove completion. Cite at most eight receipts per inventory update. The harness rechecks the source, binary and workload; copied text cannot substitute.".into())).allow_null()),
+                    ("validation_receipt_id".into(), JsonSchema::string(Some(
+                        "For validation_argv use status succeeded and cite this thread's validation_receipt_id from an eligible successful exec, returned with exact drained output at launch or on ordinary final collection of the original handle. \
+                         Live, status-only, event-filter, control and reuse results do not prove completion. \
+                         Cite at most eight receipts per inventory update. \
+                         The harness rechecks the source, binary and workload; copied text cannot substitute.".into()
+                    )).allow_null()),
                     ("worker_proof".into(), JsonSchema {
-                        description: Some("For a predeclared worker_evidence row marked verified, identify the current completed attempt and criterion. Requires a successful sealed receipt citing that inspection, current dependencies, no negative verdict, and the exact current expected_revision. Cite at most eight worker proofs per inventory update. The harness rechecks the attempt, receipt and source at settlement.".into()),
+                        description: Some("For a predeclared worker_evidence row marked verified, identify the current completed attempt and criterion. \
+                            Requires a successful sealed receipt citing that inspection, current dependencies, no negative verdict, and the exact current expected_revision. \
+                            Cite at most eight worker proofs per inventory update. \
+                            The harness rechecks the attempt, receipt and source at settlement; acquisition alone does not prove examination or correctness.".into()),
                         ..worker_proof
                     }.allow_null()),
                 ]), Some(vec!["id".into(), "status".into(), "evidence".into()]), Some(false.into()))
@@ -214,7 +241,9 @@ pub fn create_update_plan_tool() -> ToolSpec {
             ("verdict".into(), JsonSchema::string_enum(codex_protocol::plan_tool::ReviewVerdict::ALL.iter().map(|v| json!(v)).collect(),
                 Some("Root only. Record the integrated candidate assessment with a plan update. Not independent acceptance. Clean requires no open findings.".into()))),
             ("findings".into(), bounded_array(finding, Some("Current open findings; changes_needed requires at least one.".into()), 64)),
-            ("evidence".into(), bounded_text("Identify the affected consumer, original failure, regression risk checked, outcome and disposition of prior findings. Use insufficient_evidence for material gaps.", 2048)),
+            ("evidence".into(), bounded_text("Identify the affected consumer, original failure, regression risk checked, outcome and disposition of prior findings. \
+                Compilation, syntax and Git checks do not establish behavior. \
+                Use insufficient_evidence for material gaps.", 2048)),
         ]), Some(vec!["verdict".into(), "evidence".into()]), Some(false.into()))),
         ("receipt".into(), JsonSchema::string_enum(vec![json!("status_v1"), json!("full_v1"), json!("checked_status_v1")], Some("checked_status_v1 is a final checked delivery attestation from set_plan_status; it requests reconciliation of a sole exact current-input anchor when closing a simple checklist. Otherwise equivalent to status_v1. For routine status updates where only changed statuses and unresolved IDs are needed, request status_v1. Effects other than status-only, no-op, and already-satisfied return the standard view. Use full_v1 for tagged full display state, including per-step CAS revisions. Omission preserves the standard Code Mode view; omitted receipt on direct set and inventory calls may omit unrelated inventory rows.".into()))),
         ("measurements".into(), JsonSchema::object(BTreeMap::from([

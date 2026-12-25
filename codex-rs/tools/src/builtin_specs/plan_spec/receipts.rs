@@ -1,6 +1,7 @@
 use codex_protocol::plan_tool::InventoryStatus;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::pending::{Kind, NextOperation, Owner};
+use codex_protocol::validation::ValidationTerminalStatus;
 use serde_json::Value;
 use serde_json::json;
 
@@ -56,6 +57,8 @@ pub(super) fn update_plan_output_schema() -> Value {
         },"required":["receipt","changed","unresolved","obligations","pinned_requirements","effect","revision","completion_authority"],
         "additionalProperties":false
     });
+    let mut disposition_statuses = with_superseded(InventoryStatus::ALL);
+    disposition_statuses.extend([json!(ValidationTerminalStatus::Succeeded), json!(StepStatus::Completed)]);
     let display_output = json!({
             "type":"object",
             "oneOf":[
@@ -90,14 +93,18 @@ pub(super) fn update_plan_output_schema() -> Value {
                         },"required":["input_id","sha256"],"additionalProperties":false}
                     },"required":["text","state","source"],"additionalProperties":false
                 }},
-                "inventory":{"type":"object","description":"Registered rows keyed by exact inventory ID. A summary_v1 result includes only requested rows here, but unresolved entries still appear in obligations as inventory:<id>. Ordinary evidence is reported; explicit native validation evidence is checked at disposition.","additionalProperties":{
+                "inventory":{"type":"object","description":"Registered rows keyed by exact inventory ID. \
+                    A summary_v1 result includes only requested rows here, but unresolved entries still appear in obligations as inventory:<id>. \
+                    Ordinary evidence is reported; a successful command covers only the exact check and delegation settlement covers dispatch only. \
+                    Neither establishes behavioral verification or acceptance.","additionalProperties":{
                     "type":"object","properties":{
                         "requirement":{"type":"string"},
                         "native_followup":{"const":true,"description":"Only the original native follow-up can settle this row. Do not submit a closing disposition."},
                         "validation_argv":{"type":"array","items":{"type":"string"}},
                         "worker_evidence":{"type":"object"},
                         "disposition":{"type":"object","properties":{
-                            "status":{"enum":with_superseded(InventoryStatus::ALL)},
+                            "status":{"enum":disposition_statuses},
+                            "evidence_scope":{"type":"string","description":"Upper bound on this historical claim: check_only, source_acquisition, delivery_only, not_launched or report_only. Not a guarantee of current freshness."},
                             "evidence":{"type":"string"},
                             "validation_receipt_id":{"type":"string"},
                             "worker_proof":{"type":"object","description":"Native receipt identity and source fingerprint as independently observed when this disposition was published. Not a guarantee of future freshness."},

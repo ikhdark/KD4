@@ -1,8 +1,11 @@
 //! Session-side model usage accounting, prompt calibration and quota notifications.
 
+mod beside_turn;
+
 use super::Session;
 use super::turn_context::TurnContext;
 use crate::state::SessionState;
+use crate::turn_timing::TurnTimingState;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::EventMsg;
@@ -153,16 +156,40 @@ impl Session {
             );
     }
 
-    pub(crate) async fn settle_observed_model_usage(&self, turn_context: &TurnContext) -> u64 {
+    /// Settle what the requests behind one timing still owe: every observed
+    /// receipt, and an explicit gap for a dispatch without one. The timing
+    /// remembers what was settled, so repeating this counts nothing twice.
+    pub(crate) async fn settle_request_usage(
+        &self,
+        turn_context: &TurnContext,
+        timing: &TurnTimingState,
+    ) -> bool {
+        // A request that ran beside the turn is never its latest dispatch.
+        let own = std::ptr::eq(timing, turn_context.turn_timing_state.as_ref());
+        let recovered = self.settle_observed_model_usage(turn_context, timing, own).await;
+        let unaccounted = timing.unaccounted_model_request_count();
+        if unaccounted != 0 {
+            let replace_last = own && !timing.latest_dispatched_model_usage_observed();
+            self.record_missing_model_usage(turn_context, timing, unaccounted, replace_last).await;
+        }
+        unaccounted != 0 || recovered != 0
+    }
+
+    async fn settle_observed_model_usage(
+        &self,
+        turn_context: &TurnContext,
+        timing: &TurnTimingState,
+        own: bool,
+    ) -> u64 {
         let mut state = self.state.lock().await;
-        let receipts = turn_context.turn_timing_state.claim_unsettled_model_usage();
+        let receipts = timing.claim_unsettled_model_usage();
         let count = receipts.len() as u64;
         if count == 0 { return 0; }
         let mut info = state.token_info()
             .unwrap_or_else(|| empty_usage_info(turn_context.model_context_window()));
         let mut latest = None;
         for (usage, is_latest) in &receipts {
-            if *is_latest {
+            if own && *is_latest {
                 latest = Some(usage);
             }
             turn_context.record_current_turn_usage(usage);
@@ -171,11 +198,17 @@ impl Session {
         }
         // There is no await between claiming receipts and committing totals.
         commit_non_context_usage(&mut state, info, latest);
-        turn_context.turn_timing_state.mark_model_responses_accounted(count);
+        timing.mark_model_responses_accounted(count);
         count
     }
 
-    pub(crate) async fn record_missing_model_usage(&self, turn_context: &TurnContext, count: u64, replace_last: bool) {
+    async fn record_missing_model_usage(
+        &self,
+        turn_context: &TurnContext,
+        timing: &TurnTimingState,
+        count: u64,
+        replace_last: bool,
+    ) {
         if count == 0 {
             return;
         }
@@ -196,15 +229,12 @@ impl Session {
             commit_non_context_usage(&mut state, info, replace_last.then_some(&missing));
         }
         self.record_task_model_usage(turn_context, &missing, count);
-        turn_context
-            .turn_timing_state
-            .mark_model_responses_accounted(count);
+        timing.mark_model_responses_accounted(count);
     }
 
     /// Persist observed receipts left behind by interrupted delivery, without
     /// repeating live notifications or replaying session accounting.
-    pub(crate) async fn persist_unpublished_sampling_receipts(&self, turn_context: &TurnContext) {
-        let timing = &turn_context.turn_timing_state;
+    pub(crate) async fn persist_unpublished_sampling_receipts(&self, timing: &TurnTimingState) {
         for receipt in timing.unpublished_sampling_receipts() {
             let event = TokenCountEvent {
                 usage_source: Some(UsageSource::ProviderMetered.as_str().to_owned()),
@@ -224,9 +254,13 @@ impl Session {
     /// Names every dispatched attempt that ended without a provider usage
     /// receipt, with the local estimate of the prompt it sent. The provider
     /// reports usage only when a response completes, so these are estimates.
-    pub(crate) async fn record_unreported_model_usage(&self, turn_context: &TurnContext) {
+    pub(crate) async fn record_unreported_model_usage(
+        &self,
+        turn_context: &TurnContext,
+        timing: &TurnTimingState,
+    ) {
         for (sampling_request_id, physical_attempt_id, local, response_created) in
-            turn_context.turn_timing_state.take_unreported_model_attempts()
+            timing.take_unreported_model_attempts()
         {
             let calibrated = match local {
                 Some(local) => Some(self.calibrated_prompt_tokens(turn_context, local as i64).await),
@@ -341,7 +375,7 @@ impl Session {
                 }
             }
         } else {
-            self.record_missing_model_usage(turn_context, 1, true).await;
+            self.record_missing_model_usage(turn_context, &turn_context.turn_timing_state, 1, true).await;
             if update_context {
                 // Successful generation can lack usable provider accounting. Keep
                 // budget protection using the existing prepared-history estimate.
@@ -501,6 +535,13 @@ impl Session {
             rate_limits: None,
             sampling_attempt: None,
         })
+    }
+
+    /// The account that the turn's latest request was sent with.
+    pub(crate) async fn latest_dispatched_account(
+        &self,
+    ) -> Option<crate::responses_retry::AccountChangeIdentity> {
+        self.state.lock().await.rate_limit_account().cloned()
     }
 
     pub(crate) async fn bind_rate_limit_account(

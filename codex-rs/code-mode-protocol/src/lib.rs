@@ -80,6 +80,7 @@ pub use session::CodeModeSessionProviderFuture;
 pub use session::CodeModeSessionResultFuture;
 pub use session::NotificationFuture;
 pub use session::REQUEST_CANCELLED;
+pub use session::REGEX_ESCAPES_CORRECTED_NOTICE;
 pub use session::RUNTIME_REPLACED_NOTICE;
 pub use session::SESSION_SHUTTING_DOWN;
 pub use session::HOST_QUEUE_FULL;

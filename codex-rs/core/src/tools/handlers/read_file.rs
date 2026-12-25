@@ -61,6 +61,7 @@ pub(crate) use arguments::validate_read_file_arguments;
 use environment::html_outside_workspace;
 use environment::read_environment_file;
 pub(crate) use environment::current_file_fingerprint;
+pub(crate) use environment::obligation_source_bytes;
 pub(crate) use environment::obligation_source_fingerprint;
 use projection::compact_file_diagnostics;
 pub(super) use projection::attach_source_inspection_evidence;
@@ -849,8 +850,13 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             if ordinary_snapshot && successful
                 && let Some(uri) = output.value()["canonical_uri"].as_str()
             {
-                if original_utf8 && environment_id == "local" && turn.file_system_sandbox_policy().has_full_disk_read_access() {
-                    crate::tools::source_changes::remember(turn, &resolved_path, uri, &canonical.sha256);
+                if original_utf8 && environment_id == "local"
+                    && turn.file_system_sandbox_policy().has_full_disk_read_access()
+                    && !invocation.cancellation_token.is_cancelled()
+                {
+                    crate::tools::source_changes::remember(
+                        turn, &resolved_path, uri, &canonical, complete_obligation_read,
+                    );
                 }
                 crate::session::turn_execution::record_complete_obligation_read(
                     &invocation,

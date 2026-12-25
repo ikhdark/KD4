@@ -18,8 +18,35 @@ fn too_large(selector: &Selector, range: CanonicalByteRange) -> Row {
     let mut row = Row::state(selector.clone(), Status::SelectorTooLarge);
     row.canonical_range = Some(range);
     row.child_selectors.push(bytes(range));
-    row.message = Some("Read child_selectors with if_file_revision for the exact bytes.".into());
+    row.continuation = Some(bytes(range));
+    row.message = Some("Read the byte continuation with if_file_revision for the exact lines.".into());
     row
+}
+
+// Fill unused space only after all individually fitting siblings have been
+// admitted. Prefer complete lines; even a huge single line can make progress
+// at a UTF-8 boundary. Resume by byte so no second line scan is necessary.
+async fn line_prefix(
+    reader: &mut Reader<'_>, selector: &Selector, range: CanonicalByteRange, budget: usize,
+) -> Result<Option<Row>, String> {
+    let limit = range.start + range.len().min(budget as u64);
+    let body = reader.body(CanonicalByteRange::new(range.start, limit)).await?;
+    let len = match memchr::memrchr(b'\n', &body) {
+        Some(last) => last + 1,
+        None => match std::str::from_utf8(&body) {
+            Ok(_) => body.len(),
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            Err(_) => return Err("live line prefix changed".into()),
+        },
+    };
+    if len == 0 { return Ok(None); }
+    let end = range.start + len as u64;
+    let mut row = successful_exact_selector_result(
+        selector.clone(), CanonicalByteRange::new(range.start, end), Vec::new(), &body[..len],
+    );
+    row.complete = false;
+    row.continuation = Some(bytes(CanonicalByteRange::new(end, range.end)));
+    Ok(Some(row))
 }
 
 async fn search(
@@ -65,14 +92,11 @@ pub(super) async fn select(
     let first = reader.read(0, FILE_RANGE_MAX_BYTES).await?;
     let size = reader.size.ok_or("missing live file size")?;
     let index = Index::scan(reader, selectors, size, first).await?;
-    let mut output = json!({
-        "path":reader.path.inferred_native_path_string(), "canonical_uri":reader.path.to_string(),
-        "environment_id":environment_id, "read_mode":crate::source::ReadMode::ByteRanges,
-        "selector_coordinate_space":crate::source::encoding::SelectorCoordinateSpace::SourceBytes, "file_revision":reader.revision,
-        "file_bytes":size,
-        "retained_bytes":0, "retained_artifact_complete":false,
-        "delivery_note":"Live selection, not a snapshot. Pass file_revision as if_file_revision to read_file for continuations, missing_context or child byte selectors.",
-    });
+    let revision = reader.revision.as_deref().ok_or("missing live file revision")?;
+    let mut output = super::live_output(reader.path, environment_id, revision, size);
+    if index.refusal.is_some() && size != 0 {
+        output["binary_recovery"] = super::binary_recovery(reader.path, 0, size, Some(revision));
+    }
     if index.lines > 0 && index.refusal.is_none() {
         output["total_lines"] = json!(index.lines);
     }
@@ -82,6 +106,7 @@ pub(super) async fn select(
     };
     let mut raw = args.max_bytes;
     let mut results = Vec::new();
+    let mut first_oversize = None;
     for (i, request) in selectors.iter().enumerate() {
         let mut row = match request {
             FileSelector::Exact(Selector::Bytes { start, end }) => {
@@ -130,7 +155,10 @@ pub(super) async fn select(
             FileSelector::Exact(s @ Selector::Lines { start, end }) => {
                 match index.range(*start, *end, size) {
                     None => refused(request, "invalid line range or start past EOF"),
-                    Some(range) if range.len() > remaining as u64 => json!(too_large(s, range)),
+                    Some(range) if range.len() > remaining as u64 => {
+                        first_oversize.get_or_insert((i, s, range));
+                        json!(too_large(s, range))
+                    }
                     Some(range) => {
                         let body = reader.body(range).await?;
                         remaining -= body.len();
@@ -138,14 +166,25 @@ pub(super) async fn select(
                     }
                 }
             }
-            FileSelector::Exact(s @ Selector::Search { .. }) => match &index.searches[&i] {
-                Err(message) => refused(request, message),
-                Ok(hits) => json!(search(reader, size, &index, s, hits, &mut remaining).await?),
+            FileSelector::Exact(s @ Selector::Search { .. }) => match index.searches.get(&i) {
+                Some(Err(message)) => refused(request, message),
+                Some(Ok(hits)) => json!(search(reader, size, &index, s, hits, &mut remaining).await?),
+                None => {
+                    let mut row = Row::state(s.clone(), Status::AggregateOmitted);
+                    row.message = Some("Search not scanned within the 512 MiB aggregate limit. Read this continuation separately with if_file_revision.".into());
+                    json!(row)
+                }
             },
             _ => unreachable!("live selector classification"),
         };
         row["selector_index"] = json!(i);
         results.push(row);
+    }
+    if remaining != 0 && let Some((i, selector, range)) = first_oversize
+        && let Some(row) = line_prefix(reader, selector, range, remaining).await?
+    {
+        results[i] = json!(row);
+        results[i]["selector_index"] = json!(i);
     }
     if reader.cancellation_token.is_cancelled() {
         return Err("read_file cancelled".into());
@@ -154,7 +193,12 @@ pub(super) async fn select(
         let rows = output["results"].as_array().map(Vec::as_slice).unwrap_or_default();
         let complete = rows.iter().all(Row::is_complete_row);
         let any = rows.iter().any(|row| Row::row_status(row) == Some(Status::Ok));
+        // One exact suffix per line or raw selector, in request order. Search
+        // cursors advance matches, not context; keep them on their own rows.
+        let pending = rows.iter().filter_map(|row| row.get("continuation"))
+            .filter(|next| next["kind"] == "bytes").cloned().collect();
         output["file_complete"] = json!(super::live_file_complete(rows, size));
+        super::set_recovery(output, pending, None);
         output["complete"] = json!(complete);
         output["delivered_selection_complete"] = json!(complete);
         output["selection_status"] = json!(crate::selector::selection_status_from_outcomes(
@@ -165,12 +209,34 @@ pub(super) async fn select(
     update_status(&mut output);
     if args.fits(&output) { return Ok(output); }
 
-    output["delivery_note"] = json!("Live selection exceeds delivery capacity. Retry fewer selectors or fewer matches/context lines with if_file_revision; use bounded bytes for oversized lines.");
+    output["delivery_note"] = json!("Live selection exceeds delivery capacity. Use read_file with if_file_revision; recover byte extents via range_recovery, other omitted selections individually.");
     for (i, request) in selectors.iter().enumerate().rev() {
         let row = &mut output["results"][i];
         if Row::row_status(row).is_some_and(Status::is_resumable) {
+            // Dropping a delivered prefix restores the original extent, not
+            // just its old suffix. Never lose the boundary found by the scan.
+            let next = match request {
+                FileSelector::Exact(Selector::Lines { start, end }) => {
+                    index.range(*start, *end, size).map(bytes)
+                }
+                FileSelector::Exact(Selector::Bytes { start, end }) => {
+                    Some(Selector::Bytes { start: *start, end: *end })
+                }
+                FileSelector::Exact(s @ Selector::Search { .. }) if selectors.len() == 1 => {
+                    let mut next = s.clone();
+                    if let Selector::Search { max_results, .. } = &mut next {
+                        *max_results = (*max_results).min(crate::ARTIFACT_SEARCH_MAX_RESULTS) / 2;
+                    }
+                    (!matches!(next, Selector::Search { max_results: 0, .. })).then_some(next)
+                }
+                FileSelector::Exact(s) if selectors.len() > 1 => Some(s.clone()),
+                _ => None,
+            };
             *row = json!({"selector_index":i, "selector":request,
                 "status":Status::AggregateOmitted, "complete":false});
+            if let Some(next) = next {
+                row["continuation"] = json!(next);
+            }
         } else if let Some(fields) = row.as_object_mut() {
             // Bound the diagnostic without making a refusal look resumable.
             fields.remove("message");

@@ -31,6 +31,7 @@ macro_rules! task_wire_enum {
 }
 
 mod assignment;
+pub(crate) mod delegation;
 mod evidence;
 
 pub use assignment::*;
@@ -416,6 +417,9 @@ pub struct AgentGate {
     pub assignment_id: AssignmentId,
     pub kind: GateKind,
     pub status: GateStatus,
+    /// Only a root verdict recorded after this immutable receipt was sealed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_receipt_attempt_id: Option<AttemptId>,
     pub reason: String,
     pub waiver_reason: Option<String>,
     #[serde(default)]
@@ -494,6 +498,9 @@ pub struct AgentTask {
     /// Derived at this read, not durable proof or a reusable freshness receipt.
     #[serde(default)]
     pub criterion_assessments: Vec<CriterionAssessment>,
+    /// Derived from this snapshot only. Exact historical lookups retain their old shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_coverage: Option<codex_verification::delegation::DelegationCoverage>,
     #[serde(default)]
     pub workspace_status: WorkspaceTaskStatus,
     pub observations: Vec<RuntimeObservation>,
@@ -512,32 +519,17 @@ impl AgentTask {
         let Some(criterion) = criteria.iter().find(|criterion| criterion.id == id) else {
             return false;
         };
-        if Self::criterion_requires_owner_evidence(criterion) {
-            return self.criterion_has_applicable_evidence(id);
+        if criterion.evidence_policy.kind != CriterionEvidenceRequirement::ReportOnly {
+            return delegation::has_evidence(&self.criterion_assessments, id);
         }
         receipt.criterion_results.iter()
             .any(|result| result.criterion_id == id && result.status == CriterionStatus::Passed)
     }
 
-    fn criterion_requires_owner_evidence(criterion: &AcceptanceCriterion) -> bool {
-        criterion.evidence_policy.kind != CriterionEvidenceRequirement::ReportOnly
-    }
-
-    fn criterion_has_applicable_evidence(&self, id: &str) -> bool {
-        self.criterion_assessments.iter()
-            .any(|assessment| assessment.criterion_id == id && assessment.satisfied)
-    }
-
     /// Covers the current receipt, live criterion assessments and prerequisite
     /// authority. Consumers still apply their own review/verification gates.
     pub fn current_contract_is_completed(&self) -> bool {
-        self.dependency_blockers.is_empty()
-            && self.receipt.as_ref().is_some_and(|receipt| {
-                receipt.completes_current_contract(&self.assignment, &self.current_attempt)
-                    && self.assignment.effective_criteria(self.current_attempt.amendment.as_ref())
-                        .iter().all(|criterion| !Self::criterion_requires_owner_evidence(criterion)
-                            || self.criterion_has_applicable_evidence(&criterion.id))
-            })
+        matches!(self.receipt_settlement(), codex_verification::delegation::Settlement::ReceiptOnly(_))
     }
 }
 

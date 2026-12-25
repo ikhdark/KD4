@@ -40,14 +40,19 @@ pub(crate) enum RunScope {
 
 pub(crate) type ScopedRuns = Mutex<HashMap<RunScope, HashSet<String>>>;
 
-/// Tracks whether this invocation can have effects, including launches whose
-/// result is no longer known to the caller.
+/// Tracks whether this invocation was entered, including launches whose
+/// result is no longer known to the caller. An entered run keeps its claim.
 #[derive(Default)]
 pub(crate) struct HookExecution(std::sync::atomic::AtomicBool);
 
 impl HookExecution {
-    pub(crate) fn mark_effects_possible(&self) {
+    pub(crate) fn mark_entered(&self) {
         self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Entered, and able to change the workspace.
+    pub(crate) fn mark_effects_possible(&self) {
+        self.mark_entered();
         let _ = COMMAND_EFFECTS
             .try_with(|entered| entered.store(true, std::sync::atomic::Ordering::Release));
     }

@@ -154,16 +154,6 @@ impl UnifiedExecProcessManager {
         } else {
             None
         };
-        let cargo_probe = if let Some((turn, _)) = direct_launch
-            && !tty && !pipe_stdin && request.arg0.is_none()
-            && let Ok(cwd) = request.cwd.to_abs_path()
-        {
-            crate::tools::source_path_repair::completion::begin_cargo_probe(
-                turn, cwd.as_path(), &request.command, &request.env,
-            ).await
-        } else {
-            None
-        };
         drop(setup_timing);
         drop(setup_phase);
         self.open_session_with_prepared_exec_env(
@@ -176,7 +166,6 @@ impl UnifiedExecProcessManager {
             pending_spawns,
         )
         .await
-        .inspect(|process| process.attach_cargo_reconciliation_probe(cargo_probe))
         .map(|process| {
             let bound = attributable.then(|| {
                 BoundSearch::bind(&request.command, search_scope, &process.environment_receipt()?).map(Arc::new)

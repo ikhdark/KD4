@@ -13,7 +13,115 @@ function sourceLineOffsets(text, maxLf = Infinity) {
   return offsets;
 }
 
-function installSourceLines({fail, capability, isLineWindow, arrayPush, arrayMap}) {
+// The live line scan has already located the exact byte extents. Use its
+// revision and only the gaps between delivered bodies; never repeat the
+// scan, alter a native receipt, or issue a snapshot/whole-file proof.
+async function completeLiveLines(evidence, requested, dispatch, reserve, fail) {
+  const {initial, pages} = evidence;
+  const reject = message => fail("incomplete live line selection: " + message, evidence);
+  const revision = liveFileRevision(initial);
+  const recovery = initial.range_recovery;
+  const args = recovery?.arguments;
+  const same = (a, b) => a?.kind === b.kind && a.start === b.start && a.end === b.end;
+  if (!revision || initial.complete !== false || initial.delivered_selection_complete !== false ||
+      initial.retained_artifact_complete !== false || !initial.environment_id || !initial.canonical_uri ||
+      !Number.isSafeInteger(initial.file_bytes) || !Number.isSafeInteger(initial.total_lines) ||
+      recovery?.tool !== "read_file" || args?.path !== initial.path || args.if_file_revision !== revision ||
+      !Array.isArray(args.selectors) || !Array.isArray(initial.results) ||
+      initial.results.length !== requested.length)
+    reject(fileReadFailure(initial, "missing revision or exact byte cursor"));
+
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder("utf-8", {fatal:true, ignoreBOM:true});
+  let count = 0;
+  const spans = initial.results.map((row, i) => {
+    const selector = requested[i], next = row.continuation, range = row.canonical_range;
+    if (row.selector_index !== i || !same(row.selector, selector) ||
+        selector.start > initial.total_lines || row.complete !== (next == null))
+      reject("missing or inconsistent native line selection");
+    if (next != null && (next.kind !== "bytes" || !same(args.selectors[count++], next)))
+      reject("unbound byte continuation");
+    const omitted = selectorOmitted(row.status);
+    const start = omitted ? next?.start : range?.start;
+    const end = next?.end ?? range?.end;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+        start < 0 || end <= start || end > initial.file_bytes)
+      reject("invalid requested extent");
+    if (omitted) {
+      if (!next || row.text !== undefined || row.data_base64 !== undefined ||
+          (range && (range.start !== start || range.end !== end)))
+        reject("invalid omitted line range");
+      return {selector, start, end};
+    }
+    if (row.status !== SelectorStatus.Ok || typeof row.text !== "string" ||
+        row.data_base64 !== undefined || !row.text.isWellFormed())
+      reject("invalid line prefix");
+    const prefix = encoder.encode(row.text);
+    if (prefix.length !== row.exact_bytes || start + prefix.length !== range.end ||
+        (next && (next.start !== range.end || next.start >= end)))
+      reject("line prefix does not meet its continuation");
+    return {selector, start, end, prefix};
+  });
+  if (!count || count !== args.selectors.length) reject("incomplete continuation manifest");
+  // Charge the requested windows, including duplicates, before allocating or
+  // awaiting any follow-up. Overlap and adjacency share one byte acquisition.
+  reserve(spans.reduce((n, span) => n + span.end - span.start, 0));
+  for (const scope of byteScopeUnion(spans)) {
+    const members = spans.filter(s => scope.start <= s.start && s.end <= scope.end);
+    const data = new Uint8Array(scope.end - scope.start);
+    let offset = scope.start;
+    const fill = async end => {
+      while (offset < end) {
+        const selector = {kind:"bytes", start:offset, end};
+        let page;
+        try {
+          page = await dispatch(selector);
+        } catch (cause) {
+          evidence.cause = cause;
+          reject("byte continuation failed");
+        }
+        pages.push(page);
+        const row = page?.results?.[0], range = row?.canonical_range;
+        if (page?.tool_failure || liveFileRevision(page) !== revision ||
+            page.path !== initial.path || page.canonical_uri !== initial.canonical_uri ||
+            page.environment_id !== initial.environment_id || page.file_bytes !== initial.file_bytes ||
+            page.retained_artifact_complete !== false || page.results?.length !== 1 ||
+            row?.selector_index !== 0 || !same(row.selector, selector) ||
+            row.status !== SelectorStatus.Ok || range?.start !== offset ||
+            !Number.isSafeInteger(range.end) || range.end <= offset || range.end > end)
+          reject(fileReadFailure(page, "changed identity or noncontiguous range"));
+        const done = range.end === end;
+        if (row.complete !== done || page.complete !== done || page.delivered_selection_complete !== done ||
+            (done ? row.continuation != null :
+              !same(row.continuation, {kind:"bytes", start:range.end, end})))
+          reject("invalid continuation progress");
+        if (typeof row.text !== "string" || !row.text.isWellFormed() || row.data_base64 !== undefined)
+          reject("byte continuation is not displayable UTF-8");
+        const body = encoder.encode(row.text);
+        if (row.exact_bytes !== body.length || body.length !== range.end - offset)
+          reject("inconsistent continuation byte count");
+        data.set(body, offset - scope.start);
+        offset = range.end;
+      }
+    };
+    for (const span of members.filter(s => s.prefix).sort((a, b) => a.start - b.start)) {
+      await fill(span.start);
+      data.set(span.prefix, span.start - scope.start);
+      offset = Math.max(offset, span.start + span.prefix.length);
+    }
+    await fill(scope.end);
+    for (const span of members) {
+      try {
+        span.text = decoder.decode(data.subarray(span.start - scope.start, span.end - scope.start));
+      } catch {
+        reject("invalid UTF-8 line boundary");
+      }
+    }
+  }
+  return spans;
+}
+
+function installSourceLines({fail, isLineWindow, arrayPush, arrayMap}) {
   const sliceText = Function.prototype.call.bind(String.prototype.slice);
   // Index the exact delivered text without normalizing CRLF, Unicode, empty
   // lines or a final line without LF. A clipped or missing line is not a span.
@@ -61,13 +169,12 @@ function installSourceLines({fail, capability, isLineWindow, arrayPush, arrayMap
     value: async function read_source_lines(path, start, end) {
       if (typeof path !== "string" || !path || !isLineWindow("lines", start, end))
         throw new TypeError("expected a file path and positive inclusive line bounds");
-      const read = await capability("read_file")({ path, selectors: [{ kind: "lines", start, end }] });
-      const row = read?.results?.[0];
-      if (read?.complete !== true || read.results?.length !== 1 ||
-          row?.complete !== true || row.status !== SelectorStatus.Ok ||
-          row.selector?.start !== start || row.selector?.end !== end || !exactLineSpan(row))
-        fail(fileReadFailure(read, "exact line selection unavailable"), read);
-      return row.text;
+      const [row] = await globalThis.read_files([path], {line_ranges:{[path]:[[start, end]]}});
+      if (row.status === BatchStatus.Rejected)
+        fail("exact line selection unavailable: " + readRowIssue(row), row.reason?.evidence ?? row);
+      if (row.value.selection_complete !== true)
+        fail("exact line selection unavailable: clipped at EOF", row.value);
+      return row.value.line_windows[0].text;
     },
   });
 

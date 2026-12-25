@@ -284,15 +284,13 @@ pub(super) fn append_worker_instructions(
     }
     instructions.push_str(guidance::TYPED_RECEIPT_LIFECYCLE);
     instructions.push_str(guidance::ASSIGNMENT_PRIORITIES);
-    let declared_changes = if assignment.write_scope.is_empty() {
+    if assignment.write_scope.is_empty() {
         instructions.push_str(guidance::INVESTIGATOR);
         instructions.push_str(guidance::TYPED_READ_ONLY);
-        serde_json::json!([])
     } else {
         instructions.push_str(guidance::IMPLEMENTER);
         instructions.push_str(guidance::TYPED_WRITABLE_VALIDATION);
-        serde_json::json!([{"path": "<repository-relative path>", "summary": "<change>"}])
-    };
+    }
     if !assignment.dependencies.is_empty() {
         instructions.push_str(guidance::TYPED_DEPENDENCY_RECEIPTS);
     }
@@ -315,13 +313,12 @@ pub(super) fn append_worker_instructions(
         "status": RECEIPT_TEMPLATE_STATUSES.map(AgentStatusClaim::as_str).join("|"),
         "summary": "<outcome>",
         "criterion_results": results,
-        "declared_changes": declared_changes,
     });
     instructions.push_str(&format!(
         "\n\nBase agent_task/submit_receipt arguments for the contract admitted at spawn; \
          when submitting, use these directly, without printing its description first (replace each placeholder; \
          a correction may add criterion IDs but never removes the original IDs; \
-         declared_changes is [] when nothing changed; \
+         the host lists every file you patched, so add declared_changes ([{{path, summary}}]) only for a file whose change needs explaining; \
          add blockers, risks or next_action only when they exist; \
          omit validation_call_ids for auto-citation of unambiguous passing inspections on completed or needs_main receipts and current executions on completed receipts only; \
          for other passing native criteria or ambiguous evidence supply criterion_results[].evidence_ref with call_id):\n{arguments}"

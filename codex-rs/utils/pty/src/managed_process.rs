@@ -130,6 +130,11 @@ impl ManagedRootProcess {
     }
 
     #[cfg(windows)]
+    pub(crate) fn usage(&self) -> Option<crate::process::TreeUsage> {
+        self.job.usage()
+    }
+
+    #[cfg(windows)]
     pub(crate) fn replay_job(&self) -> Arc<crate::JobObject> {
         let job = Arc::clone(&self.job);
         self.admission.observe(RootCustody::ReplayControlCloned);

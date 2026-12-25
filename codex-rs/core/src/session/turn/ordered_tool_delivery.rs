@@ -32,6 +32,19 @@ const BACKGROUND_COMPLETION_OUTPUT_TOKENS: usize = 700;
 const BACKGROUND_COMPLETION_LIMIT: usize = 4;
 pub(super) type BackgroundCommandCompletion = (u32, crate::tools::context::ExecCommandToolOutput);
 
+impl Session {
+    /// Automatic drains have no tool invocation to run the launch's PostToolUse.
+    /// Leave first collection to the normal interaction handler when it has work.
+    pub(crate) fn command_completion_requires_hook(&self) -> bool {
+        let hooks = self.hooks();
+        if !hooks.has_handler_for(codex_protocol::protocol::HookEventName::PostToolUse) {
+            return false;
+        }
+        let name = crate::tools::hook_names::HookToolName::exec_command();
+        !hooks.plan_post_tool_use(name.name(), name.matcher_aliases()).is_empty()
+    }
+}
+
 /// Render the results of ordinary empty polls. A short batch uses one
 /// fragment; oversized batches keep each terminal receipt intact rather than
 /// letting the envelope splice together fields from different commands.
@@ -45,7 +58,12 @@ async fn background_completion_receipts(
     fn encode(entries: &[serde_json::Value]) -> String {
         serde_json::json!({
             "background_completion": entries,
-            "note": "Execution evidence only. Check shutdown and success separately from exit. Use continuation only for remaining output. For cached terminal streams use manage_process/interact with session_id, incarnation, chars:\"\", recover_streams:true; check streams_complete. Only available output references support read_tool_output; incomplete capture may lack bytes. Do not rerun.",
+            "note": concat!(
+                "Execution evidence only. Check shutdown and success separately from exit. ",
+                "Use continuation only for remaining output. Do not restart. ",
+                "Only available references support read_tool_output. The recovery tail cannot restore uncaptured bytes. ",
+                "For cached streams use manage_process/interact with session_id, incarnation, chars:\"\", recover_streams:true; check streams_complete.",
+            ),
         })
         .to_string()
     }
@@ -55,6 +73,19 @@ async fn background_completion_receipts(
             "background_completion".to_string(),
             value,
         ))
+    }
+
+    fn set_preview(
+        entry: &mut serde_json::Value,
+        output: &crate::tools::context::ExecCommandToolOutput,
+        tokens: usize,
+    ) {
+        let preview = output.truncated_output(tokens);
+        entry["current_chunk_display_complete"] = (preview.as_bytes() == output.raw_output.as_slice()
+            && output.collector_complete != Some(false)
+            && output.output_ranges.as_ref().is_none_or(|ranges| ranges.gap.is_none()))
+            .into();
+        entry["output"] = preview.into();
     }
 
     if receipts.is_empty() {
@@ -71,7 +102,10 @@ async fn background_completion_receipts(
             .raw_output_artifact
             .as_ref()
             .and_then(|artifact| artifact.model_projection().0.map(|id| id.to_string()));
+        let collected = output.process_exited && output.process_id.is_none()
+            && output.output_drained() == Some(true);
         let mut entry = serde_json::json!({
+            "call_id": output.event_call_id,
             "session_id": session_id,
             "command": output.hook_command.as_deref().map(|command| {
                 command.chars().take(160).collect::<String>()
@@ -81,15 +115,31 @@ async fn background_completion_receipts(
             "output_drained": output.output_drained(),
             "incarnation": incarnation,
             "shutdown": output.session_capabilities.and_then(|caps| caps.shutdown),
-            "success": output.terminal_success(),
+            "success": if collected { output.terminal_success() } else { None },
             "capture_complete": reference["capture_complete"],
             "retrieval_availability": reference["retrieval_availability"],
             "missing_bytes": reference["missing_bytes"],
             "retained_bytes": reference["retained_bytes"],
             "error": output.error,
-            "output": output.truncated_output(per_receipt_tokens),
             "raw_output_artifact_id": artifact_id,
         });
+        set_preview(&mut entry, output, per_receipt_tokens);
+        if let Some(id) = &output.validation_receipt_id {
+            entry["validation_receipt_id"] = serde_json::json!(id);
+            if let Some(evidence) = &output.criterion_evidence {
+                entry["criterion_evidence"] = serde_json::json!(evidence);
+            }
+        }
+        // Reuse the capture owner's executable selector. An ID alone may be
+        // pending, private to a failed writer or wholly unavailable.
+        if artifact_id.is_some()
+            && entry["raw_output_artifact_id"] == reference["artifact_id"]
+            && reference["retrieval_availability"] == codex_tool_artifacts::RetrievalAvailability::Available.as_str()
+            && reference["retained_bytes"].as_u64().is_some_and(|bytes| bytes > 0)
+            && let Some(recovery) = reference.get("recovery")
+        {
+            entry["recovery"] = recovery.clone();
+        }
         if let Some(handle) = output.collection_handle() {
             entry["continuation"] = serde_json::json!(handle);
         }
@@ -115,13 +165,22 @@ async fn background_completion_receipts(
                         entry[key] = format!("{}…", &text[..end]).into();
                     }
                 }
-                entry["output"] = output.truncated_output(64).into();
+                set_preview(&mut entry, output, 64);
                 value = encode(std::slice::from_ref(&entry));
                 if AdditionalContextUserFragment::value_requires_recovery(&value) {
+                    entry["current_chunk_display_complete"] = false.into();
                     entry["output"] = "Output preview omitted.".into();
                     entry["command"] = serde_json::Value::Null;
                     entry["error"] = entry["error"].as_str().map(|_| "Error detail omitted.").into();
                     value = encode(std::slice::from_ref(&entry));
+                    if AdditionalContextUserFragment::value_requires_recovery(&value) {
+                        // Never clip an unusually large call ID or a proof that
+                        // embeds it. Session, incarnation and recovery stay exact.
+                        for key in ["call_id", "validation_receipt_id", "criterion_evidence"] {
+                            entry[key] = serde_json::Value::Null;
+                        }
+                        value = encode(std::slice::from_ref(&entry));
+                    }
                 }
             }
             fragment(value)
@@ -130,7 +189,7 @@ async fn background_completion_receipts(
 }
 
 enum BackgroundCompletionDestination {
-    ValidationBeforeHistory(Vec<u32>),
+    CommandsBeforeHistory(Vec<u32>),
     FinalTool {
         call_id: String,
         response_items: Vec<ResponseItem>,
@@ -139,9 +198,9 @@ enum BackgroundCompletionDestination {
 }
 
 /// A sampling boundary can follow a response with no tool relay, or a
-/// validation can become ready after the relay's final sweep. Commit these
+/// tracked command can become ready after the relay's final sweep. Commit these
 /// receipts before history capture, without waiting for running commands.
-pub(super) async fn collect_ready_validation_before_history(
+pub(super) async fn collect_ready_commands_before_history(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     process_ids: Vec<u32>,
@@ -152,7 +211,7 @@ pub(super) async fn collect_ready_validation_before_history(
     collect_and_commit_background(
         sess,
         turn_context,
-        BackgroundCompletionDestination::ValidationBeforeHistory(process_ids),
+        BackgroundCompletionDestination::CommandsBeforeHistory(process_ids),
     )
     .await
 }
@@ -176,7 +235,7 @@ async fn collect_and_commit_background(
             let _commit_owner = commit_owner;
             let mut receipts = Vec::with_capacity(BACKGROUND_COMPLETION_LIMIT);
             let process_ids = match &destination {
-                BackgroundCompletionDestination::ValidationBeforeHistory(ids) => Some(ids.as_slice()),
+                BackgroundCompletionDestination::CommandsBeforeHistory(ids) => Some(ids.as_slice()),
                 BackgroundCompletionDestination::FinalTool { .. } => None,
             };
             tokio::select! {
@@ -192,7 +251,7 @@ async fn collect_and_commit_background(
             }
             let items = background_completion_receipts(&sess, &receipts).await;
             match destination {
-                BackgroundCompletionDestination::ValidationBeforeHistory(_) => {
+                BackgroundCompletionDestination::CommandsBeforeHistory(_) => {
                     if !items.is_empty() {
                         sess.record_conversation_items(&turn_context, &items).await?;
                     }
@@ -211,6 +270,9 @@ async fn collect_and_commit_background(
                     )
                     .await?;
                 }
+            }
+            if !receipts.is_empty() {
+                turn_context.interventions.background_delivered();
             }
             Ok(receipts)
         })

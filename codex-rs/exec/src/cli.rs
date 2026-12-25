@@ -193,7 +193,7 @@ pub enum Command {
     ///
     /// The built-in result has a check code, a next step, and a provider effect.
     /// A missing provider observation is null; "none" means no effect was explicitly
-    /// observed. A passing compile alone is not native consumer verification.
+    /// observed. Compilation and Git checks do not verify consumer behavior.
     ///
     /// Use plain exec for narrative or --output-schema for a different contract.
     /// Use `codex exec -- verify` to send "verify" as a prose prompt.

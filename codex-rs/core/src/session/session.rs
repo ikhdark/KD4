@@ -651,7 +651,7 @@ impl Session {
                     build_hooks_for_config(
                         &config,
                         plugins_manager.as_ref(),
-                        resolved_environments.primary(),
+                        Arc::clone(&turn_environments) as _,
                         &session_configuration.session_source,
                     ),
                 ),

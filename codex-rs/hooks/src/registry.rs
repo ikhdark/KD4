@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use codex_config::ConfigLayerStack;
 use codex_plugin::PluginHookSource;
@@ -7,6 +7,7 @@ use codex_plugin::PluginHookSource;
 use crate::engine::ClaudeHooksEngine;
 use crate::engine::CommandShell;
 use crate::engine::HookListEntry;
+use crate::engine::HookShell;
 use crate::events::common::ContextInjectingHookOutcome;
 use crate::events::common::StatelessHookOutcome;
 use crate::events::compact::PostCompactRequest;
@@ -30,8 +31,8 @@ pub struct HooksConfig {
     pub config_layer_stack: Option<ConfigLayerStack>,
     pub plugin_hook_sources: Vec<PluginHookSource>,
     pub plugin_hook_load_warnings: Vec<String>,
-    /// Canonical executable from the host's PowerShell 7 resolver, if available.
-    pub pwsh_path: Option<PathBuf>,
+    /// Runs command hooks. Listing hooks needs none.
+    pub shell: Option<Arc<dyn HookShell>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -60,7 +61,7 @@ impl Hooks {
             config.plugin_hook_sources,
             config.plugin_hook_load_warnings,
             CommandShell {
-                pwsh_path: config.pwsh_path,
+                host: config.shell,
                 mcp_executor: None,
             },
         );

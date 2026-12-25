@@ -269,6 +269,25 @@ pub(super) fn unified_exec_output_schema() -> Value {
             "delivered_view_bytes": { "type": "integer", "minimum": 0, "description": "Verbatim UTF-8 bytes in this receipt's output view after CRLF normalization, excluding generated notices. Not retained or cumulative bytes, or proof of model consumption. Absent when not established." },
             "rendered_view_bytes": { "type": "integer", "minimum": 0, "description": "UTF-8 size of this receipt's output field including generated notices; independent of separate stream delivery." },
             "represented_producer_bytes": { "type": "integer", "minimum": 0, "description": "Unique original merged-output bytes represented in this receipt's output field, before CRLF normalization and excluding generated notices. Not the retained byte count or proof of model consumption. Absent when projection cannot be mapped exactly." },
+            "stream_digests": {
+                "type": "object",
+                "description": "Whole raw local pipes after exit and both EOFs, independent of display or retention.",
+                "properties": {
+                    "stdout_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                    "stderr_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                    "stdout_bytes": {"type": "integer", "minimum": 0},
+                    "stderr_bytes": {"type": "integer", "minimum": 0}
+                },
+                "required": ["stdout_sha256", "stderr_sha256", "stdout_bytes", "stderr_bytes"],
+                "additionalProperties": false
+            },
+            "process_resources": {
+                "type":"object", "description":"Final direct-child Windows counters when observed; not descendants.",
+                "properties": {
+                    "cpu_time_ms":{"type":["integer","null"],"minimum":0},
+                    "peak_working_set_bytes":{"type":["integer","null"],"minimum":0}
+                }
+            },
             "produced_stdout_bytes": { "type": "integer", "minimum": 0, "description": "Total stdout bytes for the invocation when terminal separate pipes were captured exactly. Not a poll delta." },
             "original_token_count_is_approximate": { "type": "boolean" },
             "raw_output_artifact_retention_limit_hit": { "type": ["boolean", "null"], "description": "Null when a historical receipt does not establish capture-retention limits." },
@@ -377,7 +396,7 @@ pub(super) fn unified_exec_output_schema() -> Value {
             "incarnation": {"type":"string", "description":"Creation identity bound to the retained process receipt."},
             "completion_provenance": {"type":"object", "description":"Original completion owner and call/execution or durable rollout coordinates. Historical evidence, not control authority.", "additionalProperties":true},
             "output_drained": {"type":["boolean","null"], "description":"Observed reader closure, separate from process exit, complete capture, and output delivery; null when not retained."},
-            "validation_receipt_id": {"type":"string", "description":"Optional durable evidence ID minted by the original native owner for an eligible successful validation with exact drained output. The terminal launch or ordinary final collection can return it; live/partial, status-only, event, cancellation and compilation reuse receipts do not. Not a tool call ID."},
+            "validation_receipt_id": {"type":"string", "description":"Optional durable evidence ID minted by the original native owner for an eligible successful check with exact drained output, not proof of behavior. The terminal launch or ordinary final collection can return it; live/partial, status-only, event, cancellation and compilation reuse receipts do not. Not a tool call ID."},
             "criterion_evidence": {"type":"object", "description":"Optional separate evidence reference for one matched agent-task attempt.", "additionalProperties":true},
             "compilation_evidence_reused": {"type":"boolean", "description":"Retained reuse result, not a new process or passing execution receipt. original_evidence describes the earlier execution."},
             "status": {"const":ValidationReceiptStatus::Reused},
@@ -495,7 +514,7 @@ pub(crate) fn unified_exec_eager_output_schema() -> Value {
         "output", "exit_code", "stdout", "stderr", "streams_complete", "session_id",
         "continuation", "recovery", "execution_state", "process_exited", "error", "output_drained",
         "search_no_match", "outcome", "shutdown", "completion_recovered", "mixed_search", "pending_deferred_completions",
-        "delivered_view_bytes", "produced_stdout_bytes", "validation_receipt_id",
+        "delivered_view_bytes", "produced_stdout_bytes", "process_resources", "validation_receipt_id",
         "compilation_evidence_reused", "original_evidence",
     ] {
         fields.insert(name.into(), source[name].clone());

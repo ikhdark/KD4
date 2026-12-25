@@ -8,6 +8,8 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
+use sha2::Digest;
+use sha2::Sha256;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
@@ -46,7 +48,7 @@ struct PipeChildTerminator {
     #[cfg(windows)]
     managed: Arc<ManagedRootProcess>,
     #[cfg(windows)]
-    process: OwnedHandle,
+    process: Arc<OwnedHandle>,
 }
 
 impl ChildTerminator for PipeChildTerminator {
@@ -90,7 +92,7 @@ impl PipeChildTerminator {
         crate::win::root_fallback_error(
             "pipe",
             job_error,
-            crate::win::terminate_process(&self.process),
+            crate::win::terminate_process(self.process.as_ref()),
         )
     }
 }
@@ -102,17 +104,41 @@ fn duplicate_process_handle(process: RawHandle) -> io::Result<OwnedHandle> {
     unsafe { BorrowedHandle::borrow_raw(process) }.try_clone_to_owned()
 }
 
+/// Raw bytes accepted by the output channel through native pipe EOF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamDigest {
+    pub sha256: [u8; 32],
+    pub bytes: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PipeDigests {
+    pub(crate) stdout: std::sync::OnceLock<StreamDigest>,
+    pub(crate) stderr: std::sync::OnceLock<StreamDigest>,
+}
+
 async fn read_output_stream<R>(
     mut reader: R,
     output_tx: mpsc::Sender<Vec<u8>>,
     complete: Arc<AtomicBool>,
+    digest: &std::sync::OnceLock<StreamDigest>,
 ) where
     R: AsyncRead + Unpin,
 {
     let mut buf = vec![0u8; 8_192];
+    let mut hash = Sha256::new();
+    let mut bytes = 0u64;
     loop {
         match reader.read(&mut buf).await {
             Ok(0) => {
+                // Publish before the EOF receipt and sender drop. An aborted
+                // reader, send failure or read error never certifies a prefix.
+                if bytes <= u64::MAX / 8 {
+                    let _ = digest.set(StreamDigest {
+                        sha256: hash.finalize().into(),
+                        bytes,
+                    });
+                }
                 complete.store(true, std::sync::atomic::Ordering::Release);
                 break;
             }
@@ -120,6 +146,9 @@ async fn read_output_stream<R>(
                 if output_tx.send(buf[..n].to_vec()).await.is_err() {
                     break;
                 }
+                // SHA-256 encodes its input bit length in a u64.
+                bytes = bytes.saturating_add(n as u64);
+                hash.update(&buf[..n]);
             }
             Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
@@ -276,7 +305,7 @@ fn finish_pipe_process_setup(
         match setup {
             Ok(process) => {
                 managed.bind_contained_root(&observation);
-                process
+                Arc::new(process)
             }
             Err(error) => {
                 // Registration transfers native custody immediately. Do not
@@ -330,7 +359,11 @@ fn finish_pipe_process_setup(
         tokio::spawn(async {})
     };
 
-    let capture = crate::process::OutputCapture::default();
+    let digests = Arc::new(PipeDigests::default());
+    let capture = crate::process::OutputCapture {
+        pipe_digests: Some(Arc::clone(&digests)),
+        ..Default::default()
+    };
     if stdout.is_none() {
         capture
             .stdout
@@ -344,15 +377,17 @@ fn finish_pipe_process_setup(
     let stdout_handle = stdout.map(|stdout| {
         let stdout_tx = stdout_tx.clone();
         let complete = Arc::clone(&capture.stdout);
+        let digests = Arc::clone(&digests);
         tokio::spawn(async move {
-            read_output_stream(BufReader::new(stdout), stdout_tx, complete).await;
+            read_output_stream(BufReader::new(stdout), stdout_tx, complete, &digests.stdout).await;
         })
     });
     let stderr_handle = stderr.map(|stderr| {
         let stderr_tx = stderr_tx.clone();
         let complete = Arc::clone(&capture.stderr);
+        let digests = Arc::clone(&digests);
         tokio::spawn(async move {
-            read_output_stream(BufReader::new(stderr), stderr_tx, complete).await;
+            read_output_stream(BufReader::new(stderr), stderr_tx, complete, &digests.stderr).await;
         })
     });
     let mut reader_abort_handles = Vec::new();
@@ -380,6 +415,8 @@ fn finish_pipe_process_setup(
     let wait_managed = Arc::clone(&managed);
     #[cfg(not(windows))]
     let wait_managed = managed;
+    #[cfg(windows)]
+    let usage = (Arc::clone(&windows_terminator), Arc::clone(&capture.resources));
     let wait_handle: JoinHandle<()> = tokio::spawn(async move {
         let wait = child.wait();
         let status = match wait.await {
@@ -394,6 +431,11 @@ fn finish_pipe_process_setup(
                 }
             }
         };
+        #[cfg(windows)]
+        {
+            let (process, resources) = usage;
+            let _ = resources.set(crate::ProcessResources::observe(&process, wait_managed.usage()));
+        }
         let code = exit_code_from_status(status);
         publish_exit_status(&wait_exit_status, &wait_exit_code, code);
         let _ = exit_tx.send(code);

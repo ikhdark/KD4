@@ -290,14 +290,21 @@ impl TurnExecutionControl {
         !self.pending_validation_processes.is_empty()
     }
 
-    pub(crate) fn pending_validation_process_ids(&self) -> Vec<u32> {
+    pub(crate) fn has_pending_command_collections(&self) -> bool {
+        !self.pending_command_collections.is_empty() || !self.pending_validation_processes.is_empty()
+    }
+
+    pub(crate) fn pending_command_process_ids(&self) -> Vec<u32> {
         self.pending_validation_processes
             .keys()
+            .chain(self.pending_command_collections.keys())
             .filter_map(|id| u32::try_from(*id).ok())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .collect()
     }
 
-    pub(crate) fn settle_pre_capture_validation(
+    pub(crate) fn settle_pre_capture_commands(
         &mut self,
         receipts: &[(u32, crate::tools::context::ExecCommandToolOutput)],
     ) -> bool {
@@ -312,23 +319,17 @@ impl TurnExecutionControl {
     pub(crate) fn obligation_stop_assessment(
         &self,
         mutation_revision: u64,
-        blocked: Option<&RequiredToolTerminal>,
+        blocked: &RequiredToolTerminal,
     ) -> codex_protocol::protocol::TurnCompletionAssessment {
         let mut assessment = self.completion_assessment(
             mutation_revision,
-            blocked.map(|terminal| terminal.message.clone()),
+            Some(blocked.message.clone()),
         );
         if let Some(disposition) = assessment.task_disposition.as_mut() {
-            // A failed stop hook can withhold the answer even without a plan.
             // Keep all unresolved IDs, including siblings of a blocked operation.
             // This receipt never claims every obligation was attempted or blocked.
-            let settlement = if let Some(blocked) = blocked {
-                disposition.evidence_refs.push(format!("native:required_tool:{}", blocked.call_id));
-                TaskSettlement::RequiredOperationBlocked
-            } else {
-                TaskSettlement::UnresolvedObligations
-            };
-            settlement.apply(disposition);
+            disposition.evidence_refs.push(format!("native:required_tool:{}", blocked.call_id));
+            TaskSettlement::RequiredOperationBlocked.apply(disposition);
         }
         assessment
     }

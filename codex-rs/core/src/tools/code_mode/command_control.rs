@@ -15,13 +15,25 @@ use super::ExecContext;
 use super::command_owns_work;
 use super::command_result_state;
 
+impl super::CodeModeService {
+    /// An interrupted observer or an explicit yield does not release the
+    /// script's output cursor. Both live and sealed, unobserved packets retain
+    /// their parent identity until the dispatch lease closes.
+    pub(crate) fn reserves_command_collection(&self, turn_id: &str, parent: &str) -> bool {
+        // The process store already owns its scan. Never queue on packet
+        // admission or take bytes while observation custody is uncertain.
+        let packets = match self.packet_admission.try_lock() {
+            Ok(packets) => packets,
+            Err(std::sync::TryLockError::WouldBlock) => return true,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        packets.turn_cells(turn_id).any(|cell| cell.parent_call_id.as_deref() == Some(parent))
+    }
+}
+
 pub(super) fn refresh_ready_command_states(exec: &ExecContext, packet: &mut CodeModePacketReceipt) {
     use codex_tools::ToolOutput;
-    let hook_name = crate::tools::hook_names::HookToolName::exec_command();
-    if !exec.session.hooks()
-        .plan_post_tool_use(hook_name.name(), hook_name.matcher_aliases())
-        .is_empty()
-    {
+    if exec.session.command_completion_requires_hook() {
         // A first terminal observation must run the original command's hook
         // through write_stdin's lifecycle. Ready-only projection cannot own it.
         return;
@@ -54,7 +66,8 @@ pub(super) fn refresh_ready_command_states(exec: &ExecContext, packet: &mut Code
         }
         packet.post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
             text: serde_json::json!({"nested_command_settlement": {
-                "call_id": state["call_id"], "result": result,
+                "call_id": state["call_id"], "polled_session_id": process_id,
+                "incarnation": incarnation, "result": result,
                 "notice": "This ready-only owner settlement supersedes the earlier command snapshot; no command was rerun.",
             }}).to_string(),
         });
@@ -112,6 +125,7 @@ pub(super) fn command_control_receipts(
             }
             if has_capabilities || state["process_exited"] == true {
                 let mut receipt = serde_json::json!({
+                    "call_id": state["call_id"],
                     "session_id": state["session_id"],
                     "session_capabilities": state["session_capabilities"],
                     "continuation": state["continuation"],
@@ -127,20 +141,23 @@ pub(super) fn command_control_receipts(
                 if !has_capabilities {
                     receipt.as_object_mut().unwrap().remove("session_capabilities");
                 }
-                if has_capabilities && running {
-                    // Only non-PTY exits are delivered at the next ordered
-                    // tool-result boundary; close_stdin is the non-PTY marker.
-                    // The continuation omits yield_time_ms, so it already waits
-                    // for output or exit. A short explicit yield is floored to
-                    // an idle poll that returns this same running state.
-                    if state.pointer("/session_capabilities/close_stdin")
-                        == Some(&JsonValue::Bool(true))
-                    {
+                let caps = &state["session_capabilities"];
+                if running && caps["polling"] == true && caps["close_stdin"] == true
+                    && caps["shutdown"].is_null()
+                    && caps["observation"]["termination_requested"] != true
+                    && state["continuation"].is_object()
+                {
+                    // Only closed-input non-PTY commands are unattended.
+                    // A writable pipe may be waiting for its caller's EOF.
+                    if caps["stdin"] == false {
                         receipt["completion"] = concat!(
-                            "Exit is attached automatically to a later tool result; polling for status is unnecessary. ",
-                            "To wait for output or exit, use await tools.manage_process(r.continuation.arguments). ",
-                            "For a bounded poll, put yield_time_ms inside r.continuation.arguments.arguments.",
+                            "Continue independent work without status polls. A ready result may accompany a later tool result. ",
+                            "If still needed, use await_command(r) on the original receipt, not a relaunch. ",
+                            "For one observation use await tools.manage_process(r.continuation.arguments); ",
+                            "put any yield_time_ms inside r.continuation.arguments.arguments.",
                         ).into();
+                    } else if caps["stdin"] == true {
+                        receipt["completion"] = "Input is open. Supply any required input or EOF through this owner before waiting for exit.".into();
                     }
                 }
                 items.push(FunctionCallOutputContentItem::InputText { text: receipt.to_string() });
@@ -287,11 +304,9 @@ impl<'a> VisibleCommandControls<'a> {
                     && (state["process_exited"] != true
                         || ["process_exited", "exit_code", "output_drained"].iter()
                             .all(|key| value.get(*key) == state.get(*key)))
-                    && (value["execution_state"] == ExecutionState::Running.as_str()
-                        || value.get("continuation").is_some_and(|continuation| {
-                            !continuation.is_null()
-                                && Some(continuation) == state.get("continuation")
-                        }))
+                    && value["continuation"] == state["continuation"]
+                    && (state["execution_state"] == ExecutionState::Running.as_str()
+                        || !state["continuation"].is_null())
             }))
     }
 

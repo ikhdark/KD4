@@ -3,6 +3,8 @@ use super::*;
 use std::collections::BTreeSet;
 use crate::scope::normalize_repo_path_async;
 
+mod host_recorded;
+
 impl LocalAgentTaskStore {
     pub(super) async fn submit_agent_receipt_impl(
         &self,
@@ -86,7 +88,10 @@ impl LocalAgentTaskStore {
         )?;
         let handoff_source_manifest = if draft.status == AgentStatusClaim::Completed {
             validate_declared_changes_tx(&mut transaction, &assignment, &attempt, &mut draft).await?
-        } else { None };
+        } else {
+            host_recorded::append_patched(&mut draft);
+            None
+        };
         let dispatch_manifest_sha256 = if handoff_source_manifest.is_some() {
             Some(crate::dispatch_manifest(&assignment, attempt.amendment.as_ref())?.sha256)
         } else { None };
@@ -380,7 +385,7 @@ fn validate_completion_manifest_delta(
         if observed != declared_keys {
             let expected = changed.iter().map(|(path, _)| *path).collect::<Vec<_>>();
             return Err(StoreError::InvalidAssignment(format!(
-                "declared changes do not match the observed scoped dispatch-to-handoff delta; expected {expected:?}, declared {declared:?}; this comparison does not attribute edits to a worker")));
+                "the host's record of this attempt's writes is incomplete, so declared_changes must match the observed scoped dispatch-to-handoff delta; expected {expected:?}, declared {declared:?}; this comparison does not attribute edits to a worker")));
         }
         return Ok(());
     };
@@ -395,7 +400,6 @@ fn validate_completion_manifest_delta(
         return Err(StoreError::InvalidAssignment(format!(
             "receipt declares source changes not written by this attempt: {claimed_foreign:?}")));
     }
-    let mut omitted = Vec::new();
     let mut foreign = Vec::new();
     for (path, operation) in changed {
         let key = key_of(path);
@@ -407,12 +411,8 @@ fn validate_completion_manifest_delta(
         // writer's workspace drift when the complete host ledger separates it.
         authorizer.authorize(path, operation)?;
         if !declared_keys.contains(key) {
-            omitted.push(path);
+            draft.declared_changes.push(host_recorded::change(path, operation));
         }
-    }
-    if !omitted.is_empty() {
-        return Err(StoreError::InvalidAssignment(format!(
-            "this attempt patched {omitted:?} but the receipt does not declare them; declare every path this attempt changed (declared {declared:?})")));
     }
     if !foreign.is_empty() {
         const LISTED: usize = 12;

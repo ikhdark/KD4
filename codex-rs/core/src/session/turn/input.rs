@@ -276,6 +276,17 @@ async fn record_inspected_batch(
             }
             return Err(error.into());
         }
+        // Use the same committed steering identity as the durable prompt owner.
+        // Rejected prompts, automatic context and agent mail are not user corrections.
+        if let TurnInput::UserInput { content, identity, .. } = item
+            && !content.is_empty()
+            && !turn.session_source.is_non_root_agent()
+        {
+            turn.interventions.user_input(
+                std::time::Instant::now(),
+                steering.is_some() || identity.is_receipted_steering(),
+            );
+        }
         if let Some(state) = state {
             let mut state = state.lock().await;
             for item in &input[..count] {

@@ -7,6 +7,9 @@ use crate::Prompt;
 use crate::ResponseStream;
 use crate::client::ModelClientSession;
 use crate::client_common::ResponseEvent;
+use super::ahead::AheadCompaction;
+use super::ahead::ReadyCheckpoint;
+use super::ahead::Unused;
 use super::analytics::CompactionAnalyticsAttempt;
 use super::analytics::CompactionAnalyticsDetails;
 use super::analytics::compaction_status_from_result;
@@ -20,6 +23,7 @@ use crate::responses_retry::ResponsesRecoveryWait;
 use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_retryable_response_stream_error;
+use crate::session::history_replacement::ReplacementBasis;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
@@ -42,8 +46,37 @@ use tokio_util::sync::CancellationToken;
 
 mod attempt;
 mod history;
-use attempt::RemoteCompactV2Attempt;
-use attempt::run_remote_compact_v2_attempt;
+pub(super) use attempt::RemoteCompactV2Attempt;
+pub(super) use attempt::RequestLane;
+pub(super) use attempt::run_remote_compact_v2_attempt;
+
+/// Where a compaction takes its checkpoint from.
+pub(crate) enum CheckpointSource<'a> {
+    /// Ask the provider now. The turn waits for the whole generation.
+    Provider,
+    /// The attempt beside the turn. Wait for what is left of it, and ask the
+    /// provider when it yields nothing usable.
+    Ahead(&'a mut AheadCompaction),
+    /// A checkpoint that is already there. Install it, or change nothing.
+    Ready(ReadyCheckpoint),
+}
+
+/// Which checkpoint went in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstalledCheckpoint {
+    Provider,
+    Ahead,
+}
+
+impl InstalledCheckpoint {
+    /// The `branch` of a relief row in the session's diagnostics.
+    pub(crate) fn branch(self) -> &'static str {
+        match self {
+            Self::Provider => "inline_remote",
+            Self::Ahead => "prepared_ahead",
+        }
+    }
+}
 
 
 // Compaction has a smaller safe recovery budget than sampling.
@@ -66,9 +99,15 @@ pub(crate) async fn run_inline_remote_compact_task(
     world_state: &WorldState,
     reason: CompactionReason,
     phase: CompactionPhase,
+    source: CheckpointSource<'_>,
     cancellation_token: &CancellationToken,
-) -> CodexResult<()> {
-    let queue = step_context.turn.extension_data.get::<super::inline::InlineCompaction>();
+) -> CodexResult<Option<InstalledCheckpoint>> {
+    // A finished checkpoint may still not go in, so it leaves a waiting manual
+    // request to the boundary that owns it.
+    let already_there = matches!(source, CheckpointSource::Ready(_));
+    let queue = (!already_there)
+        .then(|| step_context.turn.extension_data.get::<super::inline::InlineCompaction>())
+        .flatten();
     let requested = queue.as_ref().is_some_and(|queue| queue.begin());
     let manual = requested || matches!(reason, CompactionReason::UserRequested);
     let compaction_metadata = if manual {
@@ -80,18 +119,24 @@ pub(crate) async fn run_inline_remote_compact_task(
     } else {
         CompactionTurnMetadata::new(CompactionTrigger::Auto, reason, phase)
     };
-    crate::tasks::emit_compact_metric(&sess.services.session_telemetry, manual);
+    if !already_there {
+        crate::tasks::emit_compact_metric(&sess.services.session_telemetry, manual);
+    }
     let result = run_remote_compact_task_inner(
         sess,
         step_context,
         Some(client_session),
         world_state,
         compaction_metadata,
+        source,
         cancellation_token,
     )
     .await;
     if let Some(queue) = queue {
         queue.finish();
+    }
+    if already_there && matches!(result, Ok(Some(_))) {
+        crate::tasks::emit_compact_metric(&sess.services.session_telemetry, manual);
     }
     result
 }
@@ -117,9 +162,11 @@ pub(crate) async fn run_remote_compact_task(
         /*client_session*/ None,
         &world_state,
         compaction_metadata,
+        CheckpointSource::Provider,
         cancellation_token,
     )
     .await
+    .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -129,9 +176,13 @@ async fn run_remote_compact_task_inner(
     client_session: Option<&mut ModelClientSession>,
     world_state: &WorldState,
     compaction_metadata: CompactionTurnMetadata,
+    source: CheckpointSource<'_>,
     cancellation_token: &CancellationToken,
-) -> CodexResult<()> {
+) -> CodexResult<Option<InstalledCheckpoint>> {
     let turn_context = &step_context.turn;
+    // A finished checkpoint goes in within one step. Nothing is shown for it
+    // unless it did.
+    let already_there = matches!(source, CheckpointSource::Ready(_));
     let trigger = compaction_metadata.trigger();
     let reason = compaction_metadata.reason();
     let phase = compaction_metadata.phase();
@@ -173,19 +224,29 @@ async fn run_remote_compact_task_inner(
         CompactionTrigger::Manual => codex_protocol::items::ContextCompactionSource::Manual,
         CompactionTrigger::Auto => codex_protocol::items::ContextCompactionSource::Automatic,
     });
-    sess.emit_compaction_started(turn_context, &context_compaction_item)
-        .await;
+    if !already_there {
+        sess.emit_compaction_started(turn_context, &context_compaction_item)
+            .await;
+    }
     let result = run_remote_compact_task_inner_impl(
         sess,
         step_context,
         client_session,
         world_state,
         compaction_metadata,
+        source,
         &mut analytics_details,
         &mut context_compaction_item,
         cancellation_token,
     )
     .await;
+    if already_there {
+        if matches!(result, Ok(None)) {
+            return Ok(None);
+        }
+        sess.emit_compaction_started(turn_context, &context_compaction_item)
+            .await;
+    }
     sess.emit_compaction_completed(
         turn_context,
         context_compaction_item,
@@ -234,23 +295,102 @@ async fn run_remote_compact_task_inner_impl(
     mut client_session: Option<&mut ModelClientSession>,
     world_state: &WorldState,
     compaction_metadata: CompactionTurnMetadata,
+    source: CheckpointSource<'_>,
     analytics_details: &mut CompactionAnalyticsDetails,
     compaction_item: &mut ContextCompactionItem,
     cancellation_token: &CancellationToken,
-) -> CodexResult<()> {
-    let turn_context = &step_context.turn;
+) -> CodexResult<Option<InstalledCheckpoint>> {
+    let (prepared, or_ask_provider) = match source {
+        CheckpointSource::Provider => (None, true),
+        CheckpointSource::Ahead(ahead) => (
+            ahead.finish(sess, &step_context.turn, cancellation_token).await?,
+            true,
+        ),
+        CheckpointSource::Ready(checkpoint) => (Some(checkpoint), false),
+    };
+    if let Some(ReadyCheckpoint(prepared)) = prepared {
+        let installed = install_remote_checkpoint(
+            sess,
+            &step_context.turn,
+            client_session.as_deref_mut(),
+            world_state,
+            compaction_metadata,
+            *prepared,
+            ReplacementBasis::SettledPrefix,
+            analytics_details,
+            compaction_item,
+            cancellation_token,
+        )
+        .await;
+        match installed {
+            Ok(()) => return Ok(Some(InstalledCheckpoint::Ahead)),
+            // The history moved on, it would free too little, or preparing it
+            // failed. Nothing was written, so the turn goes on without it.
+            Err(CodexErr::InvalidRequest(reason)) => {
+                Unused::NotInstalled.record(sess, &step_context.turn, Some(reason)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if !or_ask_provider {
+        return Ok(None);
+    }
 
+    // Until the provider has answered with an early checkpoint in place, the
+    // history before it is the one it is known to accept.
+    let unconfirmed = super::ahead::unconfirmed(sess).await;
+    let source_history = match &unconfirmed {
+        Some(unconfirmed) => unconfirmed.before.clone(),
+        None => sess.clone_history().await,
+    };
     let mut recovery_wait = ResponsesRecoveryWait::default();
-    let attempt = run_remote_compact_v2_attempt(
+    let mut attempt = run_remote_compact_v2_attempt(
         sess,
         step_context,
         client_session.as_deref_mut(),
         compaction_metadata,
         analytics_details,
-        &mut recovery_wait,
+        source_history,
+        RequestLane::Turn(&mut recovery_wait),
         cancellation_token,
     )
     .await?;
+    let basis = match unconfirmed {
+        Some(unconfirmed) => {
+            attempt.source_history = unconfirmed.installed.clone();
+            ReplacementBasis::BeforeUnconfirmed
+        }
+        None => ReplacementBasis::WholeHistory,
+    };
+    install_remote_checkpoint(
+        sess,
+        &step_context.turn,
+        client_session,
+        world_state,
+        compaction_metadata,
+        attempt,
+        basis,
+        analytics_details,
+        compaction_item,
+        cancellation_token,
+    )
+    .await?;
+    Ok(Some(InstalledCheckpoint::Provider))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_remote_checkpoint(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    client_session: Option<&mut ModelClientSession>,
+    world_state: &WorldState,
+    compaction_metadata: CompactionTurnMetadata,
+    attempt: RemoteCompactV2Attempt,
+    basis: ReplacementBasis,
+    analytics_details: &mut CompactionAnalyticsDetails,
+    compaction_item: &mut ContextCompactionItem,
+    cancellation_token: &CancellationToken,
+) -> CodexResult<()> {
     let RemoteCompactV2Attempt {
         source_history,
         retained_input,
@@ -260,7 +400,12 @@ async fn run_remote_compact_task_inner_impl(
         ..
     } = attempt;
     if let Some(token_usage) = token_usage.as_ref() {
+        let live_tokens = analytics_details.active_context_tokens_before;
         analytics_details.record_compaction_receipt(token_usage);
+        if basis != ReplacementBasis::WholeHistory {
+            // The receipt covers the snapshot, not what the turn added since.
+            analytics_details.active_context_tokens_before = live_tokens;
+        }
     }
     let retained_images = retained_input.retained_images;
     let omitted_images = retained_input.omitted_images;
@@ -268,15 +413,23 @@ async fn run_remote_compact_task_inner_impl(
     // The common installer refreshes a plan fallback only when its actual
     // rendered initial context lacks authoritative task state.
     analytics_details.retained_image_count = Some(retained_images);
-    let (new_history, world_state_baseline, fragment_digests) =
-        process_compacted_history_with_retained_input(
-            sess.as_ref(),
-            turn_context.as_ref(),
-            compaction_output,
-            retained_input.items,
-            world_state,
-        )
-        .await?;
+    let built = process_compacted_history_with_retained_input(
+        sess.as_ref(),
+        turn_context.as_ref(),
+        compaction_output,
+        retained_input.items,
+        world_state,
+    )
+    .await;
+    let (new_history, world_state_baseline, fragment_digests) = match basis {
+        ReplacementBasis::WholeHistory | ReplacementBasis::BeforeUnconfirmed => built?,
+        // Nothing is written yet, so a prepared checkpoint is only dropped here.
+        ReplacementBasis::SettledPrefix => {
+            let built = built.map_err(super::ahead::dropped)?;
+            super::ahead::require_relief(sess, turn_context, &source_history, &built.0).await?;
+            built
+        }
+    };
 
     let reference_context_item = Some(turn_context.to_turn_context_item_async().await);
     if cancellation_token.is_cancelled() {
@@ -285,6 +438,7 @@ async fn run_remote_compact_task_inner_impl(
     sess.replace_compacted_history(
         turn_context,
         source_history,
+        basis,
         new_history,
         (reference_context_item, world_state_baseline, fragment_digests),
         CompactionOperation {
@@ -314,6 +468,47 @@ async fn run_remote_compact_task_inner_impl(
 struct RemoteCompactionV2Output {
     compaction_output: ResponseItem,
     token_usage: Option<TokenUsage>,
+}
+
+/// One request beside the turn. The caller drops every error, so this neither
+/// retries nor reports, and `timing` alone observes its usage.
+#[allow(clippy::too_many_arguments)]
+async fn request_checkpoint_beside_turn(
+    sess: &Session,
+    turn_context: &TurnContext,
+    request_effort: Option<ReasoningEffortConfig>,
+    client_session: &mut ModelClientSession,
+    prompt: &Prompt,
+    responses_metadata: &CodexResponsesMetadata,
+    timing: &Arc<TurnTimingState>,
+    cancellation_token: &CancellationToken,
+) -> CodexResult<RemoteCompactionV2Output> {
+    client_session.set_turn_timing(Arc::clone(timing));
+    timing.begin_compaction_generation();
+    let request_wait = timing.begin_model_request_wait();
+    let service_tier =
+        crate::session::turn::service_tier_for_sampling(sess, turn_context).await;
+    let stream = tokio::select! {
+        _ = cancellation_token.cancelled() => Err(CodexErr::TurnAborted),
+        result = client_session.stream(
+            prompt,
+            &turn_context.model_info,
+            &turn_context.session_telemetry,
+            request_effort,
+            codex_protocol::config_types::ReasoningSummary::None,
+            service_tier,
+            responses_metadata,
+        ) => result,
+    };
+    drop(request_wait);
+    collect_compaction_output(
+        stream?,
+        Some(timing),
+        /*accounting_context*/ None,
+        &turn_context.model_info.slug,
+        cancellation_token,
+    )
+    .await
 }
 
 

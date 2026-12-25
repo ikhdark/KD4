@@ -43,7 +43,7 @@ use tokio::sync::watch;
 
 use codex_rollout::state_integration::StateDbHandle;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ThreadConfigSnapshot {
     pub model: String,
     pub service_tier: Option<String>,

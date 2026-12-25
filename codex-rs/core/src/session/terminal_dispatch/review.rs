@@ -84,7 +84,7 @@ fn retrieval(inventory: &Value) -> Option<Value> {
     }))
 }
 
-fn verification(timing: &TurnTiming, operations: &Value) -> Value {
+fn checks(timing: &TurnTiming, operations: &Value) -> Value {
     let validations = &operations["executedValidations"];
     let mut commands = BTreeMap::new();
     for row in rows(&operations["commandInventory"]).unwrap_or_default() {
@@ -127,7 +127,8 @@ fn verification(timing: &TurnTiming, operations: &Value) -> Value {
     });
     json!({
         "executed":timing.counters.executed_validation_count, "exits":retained,
-        "basis":"operations.executedValidations by callId; observed state cannot certify external inputs"
+        "scope":codex_verification::assurance::EvidenceScope::CheckOnly,
+        "basis":"operations.executedValidations by callId; neither identity nor zero exit verifies behavior"
     })
 }
 
@@ -209,7 +210,7 @@ pub(super) fn snapshot(timing: &TurnTiming, outcome: &str, turn: &str) -> Value 
     let assessment = timing.completion_assessment.as_ref();
     let disposition = assessment.and_then(|a| a.task_disposition.as_ref());
     json!({
-        "schemaVersion":1, "turnId":turn, "outcome":outcome,
+        "schemaVersion":2, "turnId":turn, "outcome":outcome,
         "scope":"single turn; retained rows only; null = unavailable; observations are not waste or acceptance verdicts",
         "profileValid":timing.profile_valid, "classificationComplete":timing.classification_complete,
         "modelOnlyNs":timing.exclusive.model_only_ns, "elapsedNs":timing.inclusive_duration_ns,
@@ -245,7 +246,7 @@ pub(super) fn snapshot(timing: &TurnTiming, outcome: &str, turn: &str) -> Value 
             "failedChecks":assessment.map(|a| a.failed_checks.len()),
             "verificationGaps":assessment.map(|a| a.verification_gaps.len()),
         },
-        "verification":verification(timing, &evidence["operations"]),
+        "checks":checks(timing, &evidence["operations"]),
         "cache":cache(timing), "subagents":children,
     })
 }

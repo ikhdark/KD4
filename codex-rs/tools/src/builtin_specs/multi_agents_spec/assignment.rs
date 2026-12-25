@@ -75,7 +75,7 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
         ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")], None)),
     ]), Some(vec!["kind".into()]), Some(false.into()));
     let policy = JsonSchema::one_of(vec![source_policy, validation_policy, report_policy], Some(
-        "Writable assignments must retain owned source_inspection. A current validation_execution criterion can additionally bind native input-bound validation evidence; other verification can be recorded as report_only.".into()));
+        "Writable assignments must retain owned source_inspection. A current validation_execution criterion can additionally bind a native input-bound check, never consumer verification. Report observed behavior separately with evidence; acceptance is root-owned.".into()));
     let criterion = JsonSchema::object(BTreeMap::from([
         ("id".into(), nonblank_text_schema()),
         ("text".into(), nonblank_text_schema()),

@@ -145,16 +145,7 @@ function installBatchWorkflows(walkStructured) {
   });
 
   define("collect_commands", function collect_commands(receipts, options) {
-    const group = batch(receipts, 16);
-    const handles = new Set();
-    for (const r of group) {
-      check(r && typeof r === "object", "expected original command receipts");
-      if (r.session_id == null) continue;
-      const id = r.session_capabilities?.incarnation;
-      check(string(id) && !handles.has(id), "missing or duplicate command incarnation");
-      handles.add(id);
-    }
-    return settle(group, r => await_command(r, options));
+    return collectCommandGroup(batch(receipts, 16), options, settle);
   });
 
   // A logical group occupies one native key. Native serialization, quota

@@ -220,14 +220,19 @@ fn parse_completed(
     match common::decision_output(&run_result) {
         Err(error) => status = common::record_failure(&mut entries, error),
         Ok(DecisionOutput::Unusable { message, entry }) => {
-            // Unusable output cannot release a possible block. The diagnostic
-            // is not an instruction and must not become a continuation fragment.
-            status = HookRunStatus::Blocked;
-            should_block = true;
-            block_reason = Some(format!(
-                "{hook_event_name:?} hook blocked completion because its output could not be used: {message}"
-            ));
             entries.push(entry);
+            if run_result.exit_code == Some(2) {
+                // The exit status alone is a block. The diagnostic is not an
+                // instruction and must not become a continuation fragment.
+                status = HookRunStatus::Blocked;
+                should_block = true;
+                block_reason = Some(format!(
+                    "{hook_event_name:?} hook blocked completion, but its reason could not be used: {message}"
+                ));
+            } else {
+                // No decision was read. That is a failed hook, not a block.
+                status = HookRunStatus::Failed;
+            }
         }
         Ok(DecisionOutput::Stdout(stdout)) => {
             let parse: fn(&str) -> _ = match hook_event_name {

@@ -90,7 +90,7 @@ static GRAPH: BootstrapScript = BootstrapScript::new(
 // separators stable: installers share bindings and V8 caches the combined source.
 static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
     concat!(
-        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys, snapshotBytes, resolveNativeTool, commandFacts, statuses) => {\n",
+        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys, snapshotBytes, undoubledRegex, resolveNativeTool, commandFacts, statuses) => {\n",
         "const {BatchStatus, ExecutionState, PatchChangeKind, PatchOutcome, RetrievalAvailability, StepStatus, ToolDispatchState, ToolEffectsState, ToolExecutionState, ToolFailureCode} = statuses;\n",
         "const {ContinuationStopReason, FeatureStatus, HistoricalAuthenticity: Authenticity} = statuses;\n",
         "const {CommandReturnMarginMs: returnMarginMs, DependencyCoverage, ExecObservationReason, ValidationReceiptStatus} = statuses;\n",
@@ -108,6 +108,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         include_str!("globals/orchestration/files/range_order.js"), "\n",
         include_str!("globals/orchestration/sources/source_batch.js"), "\n",
         include_str!("globals/orchestration/sources/source_compose.js"), "\n",
+        include_str!("globals/orchestration/sources/line_pattern.js"), "\n",
         include_str!("globals/orchestration/sources/source_focus.js"), "\n",
         include_str!("globals/orchestration/sources/source_view.js"), "\n",
         include_str!("globals/orchestration/sources/source_window_display.js"), "\n",
@@ -120,6 +121,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         include_str!("globals/orchestration/orchestration.js"), "\n",
         include_str!("globals/orchestration/sources/source_retrieval.js"), "\n",
         include_str!("globals/orchestration/sources/rust_diagnostics.js"), "\n",
+        include_str!("../../../verification/src/runtime/workload.js"), "\n",
         include_str!("globals/orchestration/prototypes.js"), "\n",
         include_str!("globals/orchestration/files/patch_plans.js"), "\n",
         include_str!("globals/orchestration/files/patch_drafts.js"), "\n",
@@ -310,12 +312,13 @@ pub(super) fn install_globals<'s>(
     let expired_search_keys = helper_function(scope, "expiredSearchKeys",
         super::storage_callbacks::expired_search_keys_callback)?;
     let snapshot_bytes = helper_function(scope, "snapshotBytes", super::storage_callbacks::snapshot_bytes)?;
+    let undoubled_regex = helper_function(scope, "undoubledRegex", super::regex_escapes::undoubled_regex_callback)?;
     let resolve_native = helper_function(scope, "resolveNativeTool",
         tool_bindings::resolve_native_tool_callback)?;
     factory.call(scope, receiver, &[
         register.into(), register_command, observe_graph.into(), read_file_full_snapshot.into(),
         callback_capacity.into(), expired_search_keys.into(),
-        snapshot_bytes.into(), resolve_native.into(), command_facts, prepared.statuses,
+        snapshot_bytes.into(), undoubled_regex.into(), resolve_native.into(), command_facts, prepared.statuses,
     ])
         .ok_or_else(|| "failed to initialize orchestration helpers".to_string())?;
     Ok(())

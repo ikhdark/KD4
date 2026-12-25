@@ -11,6 +11,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
 use crate::client::ModelClientSession;
+use crate::compact::ahead::AheadCompaction;
+use crate::compact::ahead::ReadyCheckpoint;
+use crate::compact::remote::CheckpointSource;
+use crate::compact::remote::InstalledCheckpoint;
 use crate::compact::remote::run_inline_remote_compact_task;
 use crate::context::world_state::WorldState;
 use crate::context_manager::ContextManager;
@@ -95,6 +99,7 @@ fn rewritten_history_reclaim(
 
 pub(super) use model_transition::run_history_pre_sampling_compact;
 use pressure_retirement::retire_consumed_tool_outputs_for_context_pressure;
+pub(super) use pressure_retirement::summary_is_coming;
 pub(super) use proactive_retirement::retire_consumed_tool_outputs_before_limit;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -271,6 +276,8 @@ pub(super) async fn run_pending_input_pre_sampling_compact(
         ConsumedOutputRetirement::Eligible {
             projected_pressure: Some(projected_prompt_pressure),
         },
+        // An early checkpoint only runs inside a turn.
+        EarlyCheckpoint::None,
         cancellation_token,
     )
     .await?;
@@ -316,9 +323,42 @@ pub(super) enum ConsumedOutputRetirement {
     },
 }
 
+/// What the checkpoint prepared beside the turn can contribute to a relief.
+pub(super) enum EarlyCheckpoint<'a> {
+    None,
+    /// Still being written, if there is one. Retirement goes first, and a
+    /// summary waits for what is left of it instead of starting over.
+    Pending(&'a mut AheadCompaction),
+    /// It goes in at once. If it cannot, relief is due only at the limit.
+    Ready {
+        checkpoint: ReadyCheckpoint,
+        limit_reached: bool,
+    },
+}
+
+impl<'a> EarlyCheckpoint<'a> {
+    pub(super) async fn of(
+        ahead: &'a mut AheadCompaction,
+        sess: &Session,
+        turn_context: &TurnContext,
+        limit_reached: bool,
+    ) -> Self {
+        match ahead.take_ready(sess, turn_context).await {
+            Some(checkpoint) => Self::Ready { checkpoint, limit_reached },
+            None => Self::Pending(ahead),
+        }
+    }
+
+    pub(super) fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+}
+
 /// How `run_auto_compact` brought the context back under its limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ContextPressureRelief {
+    /// An early checkpoint could not go in, and the limit was not reached.
+    NotNeeded,
     /// Retired consumed results to exact recovery pins at the usual kept
     /// generations: the operation proactive retirement performs before the
     /// limit, which a spawned agent's compaction budget does not count.
@@ -536,6 +576,7 @@ pub(super) fn run_auto_compact<'a>(
     phase: CompactionPhase,
     allow_remote: bool,
     retire_consumed_outputs: ConsumedOutputRetirement,
+    early: EarlyCheckpoint<'a>,
     cancellation_token: &'a CancellationToken,
 ) -> BoxFuture<'a, CodexResult<ContextPressureRelief>> {
     // Bound the compaction future at the shared dispatch boundary. Otherwise
@@ -549,11 +590,10 @@ pub(super) fn run_auto_compact<'a>(
         // shows how often the window was relieved, by which means and how long
         // the turn waited for it. A failed or cancelled attempt writes none.
         let relief_started = std::time::Instant::now();
-        let relief_row = |relief: ContextPressureRelief| {
-            let (relief, branch) = match relief {
-                ContextPressureRelief::RoutineRetirement => ("retirement", "routine_retirement"),
-                ContextPressureRelief::Compaction => ("compaction", "inline_remote"),
-                ContextPressureRelief::BudgetExhausted => unreachable!("no relief was delivered"),
+        let relief_row = |installed: Option<InstalledCheckpoint>| {
+            let (relief, branch) = match installed {
+                None => ("retirement", "routine_retirement"),
+                Some(checkpoint) => ("compaction", checkpoint.branch()),
             };
             serde_json::json!({
                 "turn_id": turn_context.sub_id,
@@ -565,6 +605,36 @@ pub(super) fn run_auto_compact<'a>(
                 "phase": phase,
                 "elapsed_ms": u64::try_from(relief_started.elapsed().as_millis()).unwrap_or(u64::MAX),
             })
+        };
+        let source = match early {
+            EarlyCheckpoint::None => CheckpointSource::Provider,
+            EarlyCheckpoint::Pending(ahead) => CheckpointSource::Ahead(ahead),
+            EarlyCheckpoint::Ready { checkpoint, limit_reached } => {
+                let world_state = match prefetched_world_state.as_ref() {
+                    Some(world_state) => Arc::clone(world_state),
+                    None => Arc::new(sess.build_world_state_for_step(step_context.as_ref()).await),
+                };
+                if let Some(installed) = compact_window(
+                    sess,
+                    &step_context,
+                    client_session,
+                    &world_state,
+                    reason,
+                    phase,
+                    CheckpointSource::Ready(checkpoint),
+                    cancellation_token,
+                )
+                .await?
+                {
+                    sess.record_diagnostic("context_pressure_relief", relief_row(Some(installed)))
+                        .await;
+                    return Ok(ContextPressureRelief::Compaction);
+                }
+                if !limit_reached {
+                    return Ok(ContextPressureRelief::NotNeeded);
+                }
+                CheckpointSource::Provider
+            }
         };
         // Consumed results already have exact recovery pins. Retiring them
         // costs no model request; summarize only when that cannot bring the
@@ -582,9 +652,8 @@ pub(super) fn run_auto_compact<'a>(
             return if cancellation_token.is_cancelled() {
                 Err(CodexErr::TurnAborted)
             } else {
-                let relief = ContextPressureRelief::RoutineRetirement;
-                sess.record_diagnostic("context_pressure_relief", relief_row(relief)).await;
-                Ok(relief)
+                sess.record_diagnostic("context_pressure_relief", relief_row(None)).await;
+                Ok(ContextPressureRelief::RoutineRetirement)
             };
         }
         if cancellation_token.is_cancelled() {
@@ -611,39 +680,71 @@ pub(super) fn run_auto_compact<'a>(
             Some(world_state) => world_state,
             None => Arc::new(sess.build_world_state_for_step(step_context.as_ref()).await),
         };
-        run_inline_remote_compact_task(
+        let installed = compact_window(
             sess,
             &step_context,
             client_session,
             &world_state,
             reason,
             phase,
+            source,
             cancellation_token,
         )
         .await?;
-        if matches!(reason, CompactionReason::ContextLimit) {
-            let token_status = context_window::context_window_token_status(
-                sess,
-                turn_context.as_ref(),
-            )
-            .await;
-            tracing::info!(target: "codex_core::compact",
-                turn_id = %turn_context.sub_id,
-                branch = "inline_remote",
-                fit_after_save = !token_status.token_limit_reached,
-                physical_limit_reached = token_status.full_context_window_limit_reached,
-                soft_basis = ?turn_context.config.model_auto_compact_token_limit_scope,
-                completed_tool_history_projection = turn_context.config.completed_tool_history_projection,
-                "checked context fit after checkpoint"
-            );
-            if token_status.token_limit_reached {
-                return Err(CodexErr::Fatal(
-                    "The remote checkpoint was saved, but continuation would exceed the configured token limit. Stopped to avoid repeated compaction; reduce context or start a new task.".to_string(),
-                ));
-            }
-        }
-        let relief = ContextPressureRelief::Compaction;
-        sess.record_diagnostic("context_pressure_relief", relief_row(relief)).await;
-        Ok(relief)
+        debug_assert!(installed.is_some(), "only a finished checkpoint can be left out");
+        sess.record_diagnostic("context_pressure_relief", relief_row(installed)).await;
+        Ok(ContextPressureRelief::Compaction)
     })
+}
+
+/// Replace the window with a checkpoint and check that the turn can continue.
+#[allow(clippy::too_many_arguments)]
+async fn compact_window(
+    sess: &Arc<Session>,
+    step_context: &Arc<StepContext>,
+    client_session: &mut ModelClientSession,
+    world_state: &WorldState,
+    reason: CompactionReason,
+    phase: CompactionPhase,
+    source: CheckpointSource<'_>,
+    cancellation_token: &CancellationToken,
+) -> CodexResult<Option<InstalledCheckpoint>> {
+    let turn_context = &step_context.turn;
+    let Some(installed) = run_inline_remote_compact_task(
+        sess,
+        step_context,
+        client_session,
+        world_state,
+        reason,
+        phase,
+        source,
+        cancellation_token,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    if matches!(reason, CompactionReason::ContextLimit) {
+        let token_status = context_window::context_window_token_status(
+            sess,
+            turn_context.as_ref(),
+        )
+        .await;
+        tracing::info!(target: "codex_core::compact",
+            turn_id = %turn_context.sub_id,
+            branch = installed.branch(),
+            fit_after_save = !token_status.token_limit_reached,
+            physical_limit_reached = token_status.full_context_window_limit_reached,
+            soft_basis = ?turn_context.config.model_auto_compact_token_limit_scope,
+            completed_tool_history_projection = turn_context.config.completed_tool_history_projection,
+            "checked context fit after checkpoint"
+        );
+        if token_status.token_limit_reached {
+            return Err(CodexErr::Fatal(
+                "The remote checkpoint was saved, but continuation would exceed the configured token limit. Stopped to avoid repeated compaction; reduce context or start a new task.".to_string(),
+            ));
+        }
+    }
+    turn_context.interventions.compacted(matches!(reason, CompactionReason::ContextLimit));
+    Ok(Some(installed))
 }

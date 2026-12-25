@@ -48,11 +48,11 @@ function focusSource({integer, group, lines, check, isLineWindow, window, bytes}
       }
       query = query[2];
     }
-    const pattern = query instanceof RegExp ? new RegExp(query.source, query.flags) : null;
+    const pattern = linePattern(query);
     check(isFocusFilter(query),
       "expected a line literal, RegExp or [start,end,filter?]: " + path);
     answer.hits = [];
-    literals.push({query, pattern, hits: answer.hits, start, end});
+    literals.push({query, pattern, answer, hits: answer.hits, start, end});
   });
   return Array.from(files.values(), ({info, queries, literals, spans}) => {
     const {text, offsets} = lines(info.path);
@@ -64,7 +64,6 @@ function focusSource({integer, group, lines, check, isLineWindow, window, bytes}
       for (const {query, pattern, hits, start, end} of literals) {
         if (n < start || n > end) continue;
         if (pattern) {
-          pattern.lastIndex = 0;
           if (!pattern.test(line.replace(/\r?\n$/, ""))) continue;
         } else if (!line.includes(query)) continue;
         check(--hitsLeft >= 0, "more than 50000 focus hits; narrow the query");
@@ -74,6 +73,8 @@ function focusSource({integer, group, lines, check, isLineWindow, window, bytes}
       }
       if (right) spans.push([Math.max(left, n - context), Math.min(right, n + context)]);
     }
+    for (const {pattern, answer} of literals)
+      if (pattern?.widened) answer.single_escapes = true;
     const windows = [];
     for (const [start, end] of spans.sort((a, b) => a[0] - b[0])) {
       const last = windows.at(-1);

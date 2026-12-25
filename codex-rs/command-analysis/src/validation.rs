@@ -78,21 +78,12 @@ impl CommandValidation {
             }
             _ => Vec::new(),
         };
-        let mut verification = false;
-        let mut benchmark = false;
-        if let ValidationClassification::Validation { leaves, .. } = &self.classification {
-            for leaf in leaves.iter().filter(|leaf| leaf.mode.can_prove_validation()) {
-                if leaf.operation == ValidationOperation::Bench
-                    && leaf.mode == codex_shell_command::validation::ValidationExecutionMode::Execution
-                {
-                    benchmark = true;
-                } else {
-                    verification = true;
-                }
-            }
-        }
+        let benchmark = matches!(&self.classification, ValidationClassification::Validation { leaves, .. }
+            if leaves.iter().any(|leaf|leaf.operation == ValidationOperation::Bench
+                && leaf.mode == codex_shell_command::validation::ValidationExecutionMode::Execution));
         serde_json::json!({
-            "qualification_verification": verification,
+            // Classification precedes execution and says nothing about effects.
+            "qualification_verification": false,
             "qualification_benchmark": benchmark,
             "validation": self.is_validation(),
             "tests": self.is_test(),

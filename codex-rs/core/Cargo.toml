@@ -58,6 +58,7 @@ codex-plugin = { workspace = true }
 codex-model-provider = { workspace = true }
 codex-model-client = { workspace = true }
 codex-protocol = { workspace = true }
+codex-verification = { workspace = true }
 codex-prompts = { workspace = true }
 codex-rollout = { workspace = true }
 codex-rmcp-client = { workspace = true }

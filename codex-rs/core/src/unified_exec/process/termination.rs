@@ -313,27 +313,6 @@ impl UnifiedExecProcess {
             }
     }
 
-    pub(crate) fn attach_cargo_reconciliation_probe(
-        &self,
-        probe: Option<crate::tools::source_path_repair::completion::CargoProbe>,
-    ) {
-        *self.cargo_reconciliation_probe.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
-    }
-
-    pub(in crate::unified_exec) async fn settle_cargo_reconciliation(
-        &self,
-        turn: &crate::session::turn_context::TurnContext,
-        tty: bool,
-    ) {
-        let probe = self.cargo_reconciliation_probe.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        if let Some(probe) = probe && self.native_validation_passed() {
-            let output = self.snapshot_tool_output(tty).await;
-            probe.settle(turn, self.environment_receipt(), output).await;
-        }
-    }
-
     pub(in crate::unified_exec) fn native_validation_passed(&self) -> bool {
         let state = self.state_rx.borrow();
         state.has_exited && state.exit_code == Some(0) && state.shutdown.is_none()

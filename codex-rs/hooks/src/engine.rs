@@ -41,16 +41,24 @@ use codex_protocol::protocol::HookRunSummary;
 use codex_protocol::protocol::HookSource;
 use codex_protocol::protocol::HookTrustStatus;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use futures::future::BoxFuture;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 
+/// The host's shell. A session starts before it has located PowerShell 7, so a
+/// command hook asks for its command line when it runs.
+pub trait HookShell: Send + Sync {
+    /// Program and arguments that run `script`, write UTF-8 and report the exit
+    /// code of the hook's own program. Exit 2 is a hook's decision to block.
+    fn command_line<'a>(&'a self, script: &'a str) -> BoxFuture<'a, anyhow::Result<Vec<String>>>;
+}
+
 #[derive(Clone)]
 pub(crate) struct CommandShell {
-    pub pwsh_path: Option<PathBuf>,
+    pub host: Option<Arc<dyn HookShell>>,
     pub mcp_executor: Option<Arc<dyn crate::mcp::HookMcpExecutor>>,
 }
 
@@ -80,17 +88,27 @@ impl ConfiguredHandler {
         hook_run_id(self.event_name, self.display_order, &self.source_path)
     }
 
-    fn applies_to_terminal_event(&self, dispatched_mcp_servers: &HashSet<String>) -> bool {
-        // The REPL turn_ended endpoints clean up per-turn runtime state.
-        // Browser and Chrome share node_repl; independent hook endpoints can
-        // still intentionally notify a service the turn did not call.
-        self.source != HookSource::Plugin
-            || self.mcp_tool.as_ref().is_none_or(|target| {
-                !matches!(
+    /// The REPL turn_ended endpoints clean up per-turn runtime state. They are
+    /// repeatable notifications, not work on the user's files.
+    fn runtime_cleanup(&self) -> Option<&crate::mcp::McpHookTarget> {
+        self.mcp_tool.as_ref().filter(|target| {
+            self.source == HookSource::Plugin
+                && matches!(
                     (target.server.as_str(), target.tool.as_str()),
                     ("node_repl" | "cua_repl", "turn_ended")
-                ) || dispatched_mcp_servers.contains(&target.server)
-            })
+                )
+        })
+    }
+
+    pub(crate) fn can_change_workspace(&self) -> bool {
+        self.runtime_cleanup().is_none()
+    }
+
+    fn applies_to_terminal_event(&self, dispatched_mcp_servers: &HashSet<String>) -> bool {
+        // Browser and Chrome share node_repl; independent hook endpoints can
+        // still intentionally notify a service the turn did not call.
+        self.runtime_cleanup()
+            .is_none_or(|target| dispatched_mcp_servers.contains(&target.server))
     }
 }
 

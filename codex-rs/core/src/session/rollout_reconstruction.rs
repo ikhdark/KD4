@@ -13,6 +13,7 @@ use uuid::Uuid;
 mod process_invalidation;
 mod reasoning;
 mod tool_recovery;
+mod window_baseline;
 
 pub(super) use process_invalidation::append_unified_exec_resume_invalidation_with_rollout;
 pub(super) use process_invalidation::historical_process_ids;
@@ -50,6 +51,8 @@ pub(super) struct RolloutReconstruction {
     pub(super) first_window_id: Option<Uuid>,
     pub(super) previous_window_id: Option<Uuid>,
     pub(super) window_id: Option<Uuid>,
+    /// Input tokens of the current window's first metered request.
+    pub(super) window_input_tokens: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -760,6 +763,7 @@ impl Session {
             first_window_id: window.first_id,
             previous_window_id: window.previous_id,
             window_id: window.id,
+            window_input_tokens: window_baseline::first_observed_input(rollout_suffix),
         }
     }
 }

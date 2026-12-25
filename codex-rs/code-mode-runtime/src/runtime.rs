@@ -13,6 +13,7 @@ mod output_admission;
 mod output_callbacks;
 mod output_projection;
 mod receipt_status;
+mod regex_escapes;
 mod startup;
 mod storage_callbacks;
 mod stored_values;
@@ -343,7 +344,8 @@ fn run_runtime<'s>(
     if config.source.len() <= 128 * 1024
         && let Some(state) = scope.get_slot_mut::<RuntimeState>()
     {
-        state.edit_source = Some(config.source);
+        // The loader already kept the text of a cell it had to repair.
+        state.edit_source.get_or_insert(config.source);
     }
     let pending_promise = match evaluation {
         Ok(pending_promise) => pending_promise,

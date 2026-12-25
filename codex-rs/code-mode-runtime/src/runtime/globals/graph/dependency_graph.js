@@ -1,5 +1,8 @@
 // Cell-local dependency execution. Tool dispatch, permissions, cancellation and
 // resource admission remain owned by the normal nested-tool runtime.
+// Only this factory's failed maps and pending decision handoffs carry this
+// disposition. Caller-defined objects can have arbitrary node IDs and fields.
+const blockedGraphValues = new WeakSet();
 (() => {
 const observeGraph = globalThis.__codex_graph_observation;
 const monotonicNow = globalThis.__codex_monotonic_now;
@@ -56,6 +59,12 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
       ((item.status === BatchStatus.Rejected && typeof item.path === "string" && item.file_complete === false) ||
         (Number.isSafeInteger(item.input_index) && item.input_index >= 0 &&
           (item.status === BatchStatus.Rejected || Array.isArray(item.blocked_by))));
+    // Promise.allSettled supplies no input_index. Recognize its exact pair
+    // of own fields only in a settlement array, never a lone domain status.
+    const isSettlement = row =>
+      ((row?.status === BatchStatus.Fulfilled && Object.hasOwn(row, "value")) ||
+       (row?.status === BatchStatus.Rejected && Object.hasOwn(row, "reason"))) &&
+      Object.hasOwn(row, "status") && Reflect.ownKeys(row).length === 2;
     // Display helpers return the original owner receipt when they cannot
     // project it faithfully. Classify that receipt, not the display shell.
     const resultReceipt = (result) => {
@@ -93,7 +102,7 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
             isCommand(value.collection?.terminal) && Array.isArray(value.collection.observations))
           return [value, value.collection];
         const rows = Object.getOwnPropertyDescriptor(value, "rows")?.value;
-        if (Array.isArray(rows) && rows.length <= 32) {
+        if (Array.isArray(rows) && rows.length <= readFilePathLimit) {
           const failed = rows.find(isFailedBatchRow);
           if (failed) return [value, failed];
         }
@@ -108,8 +117,9 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
         (item.status === PathStatus.NotFound && item.exists === false));
     const defaultRejection = (value) => {
       let reason = "postcondition failed";
-      const accepted = resultItems(value).every((result) => {
+      const accepts = (result) => {
         const item = resultReceipt(result);
+        if (blockedGraphValues.has(item)) return false;
         if (isReadSourceAbsent(item)) {
           reason = "required source absent (default postcondition)";
           return false;
@@ -144,8 +154,21 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
           return terminal === observations[observations.length - 1] && settledNonzero(terminal);
         }
         return item.exit_code === 0 || settledNonzero(item);
-      });
-      return accepted ? undefined : reason;
+      };
+      // Settlement preserves every sibling, but is not a success condition.
+      // Apply the same postconditions to the original fulfilled receipts,
+      // including read/command batches, without replacing their evidence.
+      let seen;
+      const acceptsBatch = batch => {
+        if (!Array.isArray(batch) || !batch.every(isSettlement))
+          return resultItems(batch).every(accepts);
+        // Nested aggregates can share the same settled group.
+        if (seen?.has(batch)) return true;
+        (seen ??= new Set()).add(batch);
+        return batch.every(row => row.status === BatchStatus.Fulfilled &&
+          accepts(row) && acceptsBatch(row.value));
+      };
+      return acceptsBatch(value) ? undefined : reason;
     };
     const resultsSucceeded = (value) => defaultRejection(value) === undefined;
     // Capture definitions before running callbacks. Reject the entire graph
@@ -603,6 +626,8 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
         "dependency graph failed; all started nodes settled; no node was retried",
       );
       error.results = ordered;
+      blockedGraphValues.add(error);
+      blockedGraphValues.add(ordered);
       throw error;
     }
     return ordered;

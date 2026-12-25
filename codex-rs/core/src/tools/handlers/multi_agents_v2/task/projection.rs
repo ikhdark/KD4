@@ -122,7 +122,7 @@ fn bounded_receipt_projection_with_proof_limit(
         },
         "criterion_execution_references": execution_refs,
         "criterion_source_inspection_references": inspection_refs,
-        "evidence_scope": "Recorded source acquisitions and validation executions, distinguished by producer kind. Source acquisition is not execution or semantic review; test coverage and current freshness are not established by this receipt alone.",
+        "evidence_scope": "Worker-reported results and citations, not verified coverage. Source acquisition is not execution or semantic review; the receipt alone cannot establish applicability, behavioral coverage or current freshness.",
         "omitted_item_counts": {
             "changed_paths": omitted_changed_paths,
             "proof_references": omitted_proof_references,
@@ -240,6 +240,7 @@ pub(super) fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
         "bootstrap_recovery": result.bootstrap_recovery,
         "assignment_kind": task.assignment.assignment_kind,
         "attempt_state": task.current_attempt.state,
+        "delegation_coverage": task.delegation_coverage,
         "dependency_provenance": {
             "policy": "pin_at_admission; current durable authority checked separately; not a filesystem-freshness claim",
             "captured": task.dependency_admissions.len(),
@@ -261,7 +262,7 @@ pub(super) fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
             "acceptance_criteria": unresolved_criteria,
         },
         "criterion_assessments": {
-            "scope": "Explicit evidence policies only: source acquisition, exact historical execution, or source- and binary-bound native syntax. Not general semantic correctness.",
+            "scope": "Explicit policies only: source acquisition, exact historical execution, or source- and binary-bound native checks. Counts are criteria, not distinct inputs or semantic coverage.",
             "satisfied": task.criterion_assessments.iter().filter(|assessment| assessment.satisfied).count(),
             "unsatisfied": task.criterion_assessments.iter().filter(|assessment| !assessment.satisfied).count(),
             "recovery_json_pointer": CRITERION_ASSESSMENTS,
@@ -413,6 +414,9 @@ pub(super) fn task_projection_json_pointers(
     }
     if !task.criterion_assessments.is_empty() {
         push_predetermined_json_pointer(&mut selectors, "task:criterion-assessments", CRITERION_ASSESSMENTS);
+    }
+    if task.delegation_coverage.is_some() {
+        push_predetermined_json_pointer(&mut selectors, "task:delegation-coverage", "/task/delegation_coverage");
     }
     for index in 0..task.dependency_admissions.len() {
         push_predetermined_json_pointer(

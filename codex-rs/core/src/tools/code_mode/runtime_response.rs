@@ -181,6 +181,12 @@ pub(super) async fn handle_runtime_response(
     let completed_cleanly = matches!(&response, RuntimeResponse::Result {
         error_text: None, output_loss: None, ..
     });
+    let packet_kind = codex_verification::intervention::PacketKind::classify(
+        packet.tool_output_recovery_count > 0,
+        !packet.command_states.is_empty(),
+        packet.nested_recovery.values().any(|entry|
+            entry["tool_name"].as_str().is_some_and(codex_code_mode::is_read_name)),
+    );
     let quiet_code_mode_result = completed_cleanly && response.content_items().is_empty()
         && packet.post_tool_use_feedback.is_empty()
         && packet.unsettled_nested_calls.is_empty()
@@ -651,6 +657,15 @@ pub(super) async fn handle_runtime_response(
         .unwrap_or(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
         .max(packet.output_budget.unwrap_or_default())
         .min(hard_limit);
+    // This changes only the soft display target. The canonical body, explicit
+    // budgets and exact recovery paths keep the original limits.
+    let requested = if completed_cleanly && explicit_limit.is_none()
+        && !packet.output_budget_explicit && packet.tool_output_recovery_count == 0
+        && packet.process_handles.is_empty() && !pending_effects_possible
+        && canonical_states.iter().all(|s| !super::command_owns_work(s))
+    {
+        exec.turn.interventions.projection_limit(packet_kind, requested)
+    } else { requested };
     // Keep earlier call-specific evidence in the canonical record as well
     // as the visible controls, without restoring superseded live handles.
     if !observations.is_empty() {
@@ -690,6 +705,9 @@ pub(super) async fn handle_runtime_response(
         && let Some(locator) = identity.locator(items)
     {
         output.essential_inline.insert("nested_result_directory".into(), locator);
+    }
+    if let Some(bytes) = budget.consumed_bytes {
+        exec.turn.interventions.projected(packet_kind, bytes);
     }
     budget.boundary = boundary;
     budget.requested = explicit_limit;

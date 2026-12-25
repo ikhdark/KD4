@@ -739,6 +739,7 @@ dependencies = [
  "codex-state",
  "codex-utils-absolute-path",
  "codex-utils-path-uri",
+ "codex-verification",
  "hex",
  "serde",
  "serde_json",
@@ -1348,6 +1349,7 @@ name = "codex-code-mode-protocol"
 version = "0.0.0"
 dependencies = [
  "codex-protocol",
+ "codex-verification",
  "hex",
  "libc",
  "serde",
@@ -1365,6 +1367,7 @@ dependencies = [
  "codex-code-mode-protocol",
  "codex-protocol",
  "codex-utils-output-truncation",
+ "codex-verification",
  "deno_core_icudata",
  "fs2",
  "futures",
@@ -1514,6 +1517,7 @@ dependencies = [
  "codex-utils-output-truncation",
  "codex-utils-path-uri",
  "codex-utils-string",
+ "codex-verification",
  "dunce",
  "glob",
  "hex",
@@ -1591,6 +1595,7 @@ dependencies = [
  "codex-utils-path-uri",
  "codex-utils-pty",
  "codex-utils-string",
+ "codex-verification",
  "dunce",
  "flate2",
  "futures",
@@ -1695,6 +1700,7 @@ dependencies = [
  "codex-utils-build-info",
  "codex-utils-cli",
  "codex-utils-sandbox-summary",
+ "codex-verification",
  "owo-colors",
  "serde",
  "serde_json",
@@ -2611,6 +2617,7 @@ dependencies = [
  "log",
  "portable-pty",
  "serde",
+ "sha2",
  "tokio",
  "winapi",
 ]
@@ -2643,6 +2650,22 @@ dependencies = [
 [[package]]
 name = "codex-utils-template"
 version = "0.0.0"
+
+[[package]]
+name = "codex-verification"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "codex-file-system",
+ "codex-protocol",
+ "codex-utils-path-uri",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-util",
+]
 
 [[package]]
 name = "codex-web-search-extension"

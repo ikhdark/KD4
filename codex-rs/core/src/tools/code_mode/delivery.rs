@@ -73,6 +73,13 @@ fn direct_delivery_text(
             return Err(serde_json::json!({"category": DeliveryRefusal::CellRunning}));
         }
     };
+    // The runtime's own note precedes every item the cell printed. It is for
+    // the author of the cell, not part of the answer.
+    let content_items = match content_items.split_first() {
+        Some((FunctionCallOutputContentItem::InputText { text }, answer))
+            if text.starts_with(codex_code_mode::REGEX_ESCAPES_CORRECTED_NOTICE) => answer,
+        _ => content_items.as_slice(),
+    };
     let mut parts = Vec::with_capacity(content_items.len());
     let mut text_parts = Vec::new();
     for item in content_items {

@@ -425,6 +425,8 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
   });
   Object.defineProperty(globalThis, "read_sources", {
     value: async function read_sources(paths, options) {
+      // The batch index is narrower than read_files; refuse before reading.
+      if (paths?.length > 32) throw new TypeError("read_sources expects up to 32 paths; got " + paths.length);
       return source_batch(await read_files(paths, options));
     },
   });

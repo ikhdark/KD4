@@ -392,9 +392,6 @@ pub(super) fn spawn_exit_watcher(
                     process.retain_native_validation_proof(proof);
                 }
             }
-            if terminal_result.is_ok() && tracked {
-                process.settle_cargo_reconciliation(&turn_ref, tty).await;
-            }
             let previous_completion = terminal_completion.send_replace(Some(terminal_result));
             debug_assert!(
                 previous_completion.is_none(),
@@ -456,7 +453,8 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     // Public command lifetime uses the same process-owned host observations for
     // quick and background completion, not collection/drain/publication time.
     // Without confirmed exit, retain the explicitly non-exited legacy interval.
-    let duration = process.observed_lifetime().unwrap_or(duration);
+    let lifetime = process.observed_lifetime();
+    let duration = lifetime.unwrap_or(duration);
     let owner = process_id.as_deref().and_then(|id| id.parse::<u32>().ok())
         .map(|id| (id, process.observe_shutdown(&session_ref, id)))
         .zip(execution_id)
@@ -471,6 +469,11 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     let failure_cause = failure_cause.or_else(|| process.failure_message());
     let streams_are_exact = snapshot.streams_are_exact && !tty;
     let shutdown = process.shutdown_status();
+    // One producer for direct and yielded commands. Polls, cached receipts and
+    // unconfirmed termination must not create additional slow-command signals.
+    if !tty && process_exited && shutdown.is_none() && let Some(elapsed) = lifetime {
+        turn_ref.interventions.observe_command(process.launch_observed_at, elapsed);
+    }
     let failure = failure_cause.is_some() || timed_out;
     let eligible = process_exited && output_drained && !tty && !failure && shutdown.is_none();
     let evidence = CommandExitEvidence {
@@ -497,6 +500,41 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     } else {
         process.try_raw_output_artifact()
     };
+    let observed = match &source {
+        ToolCallSource::CodeMode { cell_id, .. } => turn_ref.extension_data
+            .get::<codex_verification::ledger::Ledger>()
+            .is_some_and(|ledger| ledger.capture(cell_id, &call_id, process.launch_observed_at, || {
+                if !eligible {
+                    return Err("unsettled, interrupted or terminal capture unavailable".into());
+                }
+                let [out, err] = snapshot.stream_digests.ok_or("native stream digests unavailable")?;
+                Ok(codex_verification::workload::Observation {
+                    call_id: call_id.clone(),
+                    exit_code: exit_code.ok_or("unknown exit")?,
+                    elapsed_ms: lifetime.ok_or("unknown duration")?.as_secs_f64() * 1000.0,
+                    cpu_time_ms: snapshot.process_resources.and_then(|r| r.cpu_time_ms),
+                    peak_working_set_bytes: snapshot.process_resources.and_then(|r| r.peak_working_set_bytes),
+                    stdout_sha256: hex::encode(out.sha256),
+                    stderr_sha256: hex::encode(err.sha256),
+                    stdout_bytes: out.bytes,
+                    stderr_bytes: err.bytes,
+                    stdout: streams_are_exact.then(|| snapshot.stdout.clone()),
+                    artifact: crate::tools::command_output_artifact::RawOutputArtifact::output_reference(
+                        raw_output_artifact.as_ref(),
+                    )["artifact_id"].as_str().map(str::to_owned),
+                })
+            })),
+        _ => false,
+    };
+    if !observed && eligible && streams_are_exact && exit_code == Some(0) {
+        turn_ref.interventions.inspect_report(&command, &snapshot.stdout);
+    }
+    crate::tools::reruns::finished(
+        &session_ref,
+        &call_id,
+        exit_code.zip(lifetime).filter(|_| eligible && streams_are_exact),
+        &snapshot,
+    ).await;
     let mut metadata = codex_protocol::items::CommandExecutionOutputMetadata {
         incarnation: Some(process.incarnation().to_string()),
         process_exited,

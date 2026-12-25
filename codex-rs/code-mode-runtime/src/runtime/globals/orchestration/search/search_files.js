@@ -1,4 +1,4 @@
-function installSearchFiles({fail, integer, bytes, capability}) {
+function installSearchFiles({fail, integer, capped, bytes, capability}) {
   Object.defineProperty(globalThis, "search_files", {
     value: __codex_paginate_search(async function search_files(
       pattern,
@@ -78,6 +78,7 @@ function installSearchFiles({fail, integer, bytes, capability}) {
           throw new TypeError(`${name} must be boolean`);
       }
       integer(max_per_file, 1, 1000, "max_per_file");
+      context_lines = capped(context_lines, 20);
       integer(context_lines, 0, 20, "context_lines");
       integer(max_hydrated_files, 1, 32, "max_hydrated_files");
       if (!Array.isArray(preferred_paths) || preferred_paths.length > 32 ||
@@ -433,9 +434,9 @@ function installSearchFiles({fail, integer, bytes, capability}) {
           right = b.path ?? b.path_bytes;
         return left < right ? -1 : left > right ? 1 : 0;
       });
-      const capped = sorted.some(entry => entry.capped === true);
+      const limitHit = sorted.some(entry => entry.capped === true);
       // Exhaustion describes traversal, not successful reads or full delivery.
-      const scopeExhausted = validSummary && !capped && !unparsed && !binary;
+      const scopeExhausted = validSummary && !limitHit && !unparsed && !binary;
       const searchComplete = scopeExhausted && filesSearched > 0 && !readErrors.present;
       const counts = jsonSearch ? {
         occurrences: sorted.reduce((sum, entry) => sum + entry.pattern_counts.reduce((n, p) => n + p.occurrences, 0), 0),
@@ -503,8 +504,8 @@ function installSearchFiles({fail, integer, bytes, capability}) {
           observed: { files_searched: filesSearched, matching_files: sorted.length,
             file_paths: "matching_files_only; nonmatching_and_inaccessible_paths_not_enumerated",
             complete: searchComplete },
-          scope_exhausted: scopeExhausted, result_limit_hit: capped, read_errors: readErrors,
-          reasons: [ ...(readErrors.present ? ["search_error"] : []), ...(capped ? ["line_limit"] : []),
+          scope_exhausted: scopeExhausted, result_limit_hit: limitHit, read_errors: readErrors,
+          reasons: [ ...(readErrors.present ? ["search_error"] : []), ...(limitHit ? ["line_limit"] : []),
             ...(!validSummary ? [summary === undefined ? "missing_summary" : "invalid_summary"] : []),
             ...(filesSearched === 0 ? ["no_files_searched"] : []),
             ...(unparsed ? ["unrepresentable_output"] : []), ...(binary ? ["binary"] : []) ] },
@@ -515,7 +516,7 @@ function installSearchFiles({fail, integer, bytes, capability}) {
         delivery,
         complete: searchComplete && (!hydration || hydration.complete),
         ...(hydration ? { hydration,
-          truncated: capped || hydration.truncated } : {}),
+          truncated: limitHit || hydration.truncated } : {}),
         ...(errors.length ? { errors: errors.slice(0, 20) } : {}),
         // The host's advisory for this search, such as existing paths near a
         // guessed one that rg could not open. Dropping it cost another search.

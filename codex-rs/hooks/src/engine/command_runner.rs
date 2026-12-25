@@ -2,7 +2,6 @@ mod capture;
 
 use std::future::Future;
 use std::io;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::process::Stdio;
@@ -12,6 +11,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use anyhow::Context;
 use tokio::io::AsyncWriteExt;
 use tokio::process::ChildStderr;
 use tokio::process::ChildStdin;
@@ -101,49 +101,18 @@ pub(crate) async fn run_command(
     cwd: &Path,
     execution: &HookExecution,
 ) -> CommandRunResult {
-    run_command_with_reservation(
-        shell,
-        handler,
-        input_json,
-        cwd,
-        execution,
-        codex_utils_pty::ManagedRootProcess::reserve_with_reclaim(),
-    )
-    .await
-}
-
-async fn run_command_with_reservation(
-    shell: &CommandShell,
-    handler: &ConfiguredHandler,
-    input_json: &str,
-    cwd: &Path,
-    execution: &HookExecution,
-    reservation: impl Future<Output = io::Result<codex_utils_pty::ManagedRootProcess>>,
-) -> CommandRunResult {
-    let mut command = match build_command(shell, handler) {
-        Ok(command) => command,
-        Err(error) => {
-            return finish_command_error(
-                chrono::Utc::now().timestamp(),
-                Instant::now(),
-                error.to_string(),
-                "spawn_error",
-            );
-        }
-    };
-    command.current_dir(cwd);
     run_owned_command(
-        command,
+        build_command(shell, handler, cwd),
         input_json,
         handler,
-        reservation,
+        codex_utils_pty::ManagedRootProcess::reserve_with_reclaim(),
         execution,
     )
     .await
 }
 
 async fn run_owned_command(
-    mut command: Command,
+    command: impl Future<Output = anyhow::Result<Command>>,
     input_json: &str,
     handler: &ConfiguredHandler,
     reservation: impl Future<Output = io::Result<codex_utils_pty::ManagedRootProcess>>,
@@ -162,6 +131,14 @@ async fn run_owned_command(
             "hook timeout exceeds supported deadline range".to_string(),
             "spawn_error",
         );
+    };
+    // Early hooks can wait here for the session's PowerShell lookup.
+    let mut command = match timeout_at(timeout_deadline, command).await {
+        Ok(Ok(command)) => command,
+        Ok(Err(error)) => {
+            return finish_command_error(started_at, started, error.to_string(), "spawn_error");
+        }
+        Err(_) => return finish_timeout(started_at, started, timeout_sec),
     };
     #[cfg(windows)]
     let plugin_snapshot = if let Some(trust) = plugin_trust {
@@ -748,15 +725,22 @@ fn finish_timeout(started_at: i64, started: Instant, timeout_sec: u64) -> Comman
     )
 }
 
-fn build_command(shell: &CommandShell, handler: &ConfiguredHandler) -> io::Result<Command> {
-    let pwsh_path = shell.pwsh_path.as_deref().ok_or_else(|| {
-        io::Error::new(ErrorKind::NotFound, "PowerShell 7 is unavailable for hook execution")
-    })?;
-    let mut command = Command::new(pwsh_path);
+async fn build_command(
+    shell: &CommandShell,
+    handler: &ConfiguredHandler,
+    cwd: &Path,
+) -> anyhow::Result<Command> {
+    let host = shell
+        .host
+        .as_ref()
+        .context("PowerShell 7 is unavailable for hook execution")?;
+    let script = plugin_command(handler);
+    let mut command_line = host.command_line(&script).await?.into_iter();
+    let mut command = Command::new(command_line.next().context("hook command line is empty")?);
     command
-        .args(["-NoProfile", "-NonInteractive", "-Command"])
-        .arg(plugin_command(handler))
-        .envs(&handler.env);
+        .args(command_line)
+        .envs(&handler.env)
+        .current_dir(cwd);
     Ok(command)
 }
 

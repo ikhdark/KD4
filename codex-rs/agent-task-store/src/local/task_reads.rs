@@ -55,6 +55,7 @@ impl LocalAgentTaskStore {
             {
                 gate.status = GateStatus::Pending;
                 gate.sealed_at = None;
+                gate.sealed_receipt_attempt_id = None;
                 gate.reason = "current attempt has no matching gate verdict".into();
             }
         }
@@ -211,7 +212,7 @@ impl LocalAgentTaskStore {
         let next_required_action = (!actions.is_empty()).then(|| actions.join("; "));
         let stale_reason = (!dependency_blockers.is_empty())
             .then(|| "dependency authority no longer matches admission".to_string());
-        Ok((AgentTask {
+        let mut task = AgentTask {
             assignment,
             dependency_admissions,
             dependency_blockers,
@@ -220,6 +221,7 @@ impl LocalAgentTaskStore {
             receipt,
             validation_calls,
             criterion_assessments,
+            delegation_coverage: None,
             workspace_status: WorkspaceTaskStatus {
                 last_progress_at,
                 lease_state,
@@ -229,7 +231,9 @@ impl LocalAgentTaskStore {
                 nudge_sent_at,
             },
             observations,
-        }, transaction))
+        };
+        task.delegation_coverage = Some(task.assess_delegation());
+        Ok((task, transaction))
     }
 
     async fn get_agent_task_authorization_impl(

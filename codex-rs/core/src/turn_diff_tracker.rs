@@ -366,6 +366,20 @@ impl TurnDiffTracker {
             .collect()
     }
 
+    /// Local files this turn is known to have patched. An incomplete diff still
+    /// names them, unlike `review_endpoints`.
+    pub(crate) fn patched_paths(&self) -> BTreeSet<PathBuf> {
+        let endpoints = self.review.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.baseline_by_path
+            .keys()
+            .chain(self.current_by_path.keys())
+            .chain(&self.unavailable_paths)
+            .filter(|path| path.environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID)
+            .map(|path| path.path.clone())
+            .chain(endpoints.paths.iter().cloned())
+            .collect()
+    }
+
     // A valid tracker can still render a partial diff. Unavailable paths
     // include unattributed endpoints and their affected move partners.
     fn patch_tracking_complete(&self) -> bool {

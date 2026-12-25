@@ -163,6 +163,7 @@ async fn maybe_run_model_transition_compact(
         // Exact retirement cannot restore compatibility or produce a
         // summary sized for a smaller model window.
         ConsumedOutputRetirement::Unavailable,
+        super::EarlyCheckpoint::None,
         cancellation_token,
     )
     .await?;

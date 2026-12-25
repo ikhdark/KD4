@@ -17,10 +17,10 @@ use super::{
     Contract, Endpoint, Hash, Intent, MANIFEST, MAX_CHANGES, MAX_ENDPOINTS, MAX_PENDING, Manifest,
     Operation, Proof, QueuedReceipt, Record, Reference, State, TurnLedger, bounded, exact_absence,
     flush_receipts, hash, inventory, managed, observe, persist, publish_custody, read_manifest,
-    recovery, restore_result, rust_cargo_proof,
+    recovery, restore_result,
 };
 use super::inventory::{Kind, Transition};
-use super::verification::{verify_endpoint, verify_endpoints};
+use super::readback::{verify_endpoint, verify_endpoints};
 
 pub(in crate::tools::source_path_repair) struct Preparation(Operation);
 
@@ -92,20 +92,10 @@ pub(in crate::tools::source_path_repair) async fn prepare(
                 return Err("the proved directory relocation has no applicable checkout-local diagnostic contract; register the outer relocation or a proved consumer move within it in .codex/path-layout-diagnostics.json");
             }
         }
-        let mut rust_consumer_workspaces = BTreeMap::<PathBuf, BTreeSet<String>>::new();
-        for path in rust_consumers {
-            let workspace = rust_cargo_proof::project_root(&root, &path)
-                .ok_or("the Cargo workspace owning an affected Rust interface changed")?;
-            let endpoint = root.join(path);
-            let path = endpoint.strip_prefix(&workspace)
-                .ok().and_then(|path| path.to_str().map(|path| path.replace('\\', "/")))
-                .ok_or("the Rust consumer input is outside its Cargo workspace")?;
-            rust_consumer_workspaces.entry(workspace).or_default().insert(path);
-        }
         Ok(Preparation(Operation {
             root, scope, references: transitions.into_iter().map(Reference::from).collect(),
             directories: directories.into_iter().map(Reference::from).collect(),
-            contracts, preservation, rust_consumers: BTreeSet::new(), rust_consumer_workspaces,
+            contracts, preservation, rust_consumers, rust_consumer_workspaces: BTreeMap::new(),
         }))
     }).await.ok_or("the checkout-local completion scope could not be prepared")?
 }
@@ -338,12 +328,17 @@ impl Admission {
             flush_receipts(session, &self.state, &mut journal.queued).await?;
         }
         if proved && let Some(operation) = self.intent.operation {
+            if !operation.contracts.is_empty() {
+                additions.push(format!(
+                    "Layout behavior remains open: both default and explicit override observations from {MANIFEST} require the registered consumer, directly and synchronously in the checkout root, under ordinary execution permissions.",
+                ));
+            }
             let endpoints = self.intent.endpoints;
             let observation = bounded(move || {
                 let mut issues = Vec::new();
                 verify_endpoints(&operation.root, &endpoints, &mut issues);
                 let gap = if issues.is_empty() {
-                    observe(&operation, false, &mut issues).1
+                    observe(&operation, None, &mut issues).1
                 } else {
                     Some(super::CoverageGap::new("the managed patch postimages could not be verified"))
                 };
@@ -373,9 +368,14 @@ fn relocation_contains(directory: &Transition, from: &str, to: &str, case: &inve
 }
 
 fn exact_contract<'a>(manifest: &'a Manifest, change: &Transition) -> Option<&'a Contract> {
-    let to = change.new.as_deref()?;
+    matching_contract(manifest, &change.old, change.new.as_deref()?)
+}
+
+pub(super) fn matching_contract<'a>(
+    manifest: &'a Manifest, from: &str, to: &str,
+) -> Option<&'a Contract> {
     let mut matches = manifest.operations.iter().filter(|contract| {
-        contract.from == change.old && contract.to == to
+        contract.from == from && contract.to == to
     });
     let contract = matches.next()?;
     if matches.next().is_some()
@@ -396,8 +396,16 @@ fn exact_contract<'a>(manifest: &'a Manifest, change: &Transition) -> Option<&'a
 }
 
 fn valid_argv(argv: &[String]) -> bool {
-    argv.first().is_some_and(|program| {
-        let program = Path::new(program);
-        program.is_absolute() && program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-    }) && argv.len() <= 32 && argv.iter().map(String::len).sum::<usize>() <= 2048 && argv.iter().all(|arg| !arg.is_empty() && arg.len() <= 2048 && !arg.chars().any(char::is_control))
+    let Some((program, _)) = argv.split_first() else { return false; };
+    let program = Path::new(program);
+    program.is_absolute()
+        && program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && program.file_stem().and_then(|name| name.to_str()).is_some_and(|name| {
+            !matches!(name.to_ascii_lowercase().as_str(),
+                "cmd" | "powershell" | "pwsh" | "bash" | "sh" | "echo" | "rg" | "rustc")
+        })
+        && codex_command_analysis::command_preflight::cargo_operation(argv).is_none()
+        && argv.len() <= 32
+        && argv.iter().map(String::len).sum::<usize>() <= 2048
+        && argv.iter().all(|arg| !arg.is_empty() && arg.len() <= 2048 && !arg.chars().any(char::is_control))
 }

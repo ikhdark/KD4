@@ -1,23 +1,18 @@
 use super::*;
+use codex_verification::delegation::Settlement;
 
-/// Only a completed, accepted receipt can reconcile a launched delegation.
-/// Abandonment releases the attempt, not the parent's original work.
+/// Reconciliation transfers custody, never semantic acceptance.
 fn delegation_settlement(task: &codex_agent_task_store::AgentTask) -> Option<String> {
-    use codex_agent_task_store::GateStatus;
-
-    let receipt = task.receipt.as_ref()?;
-    let complete = task.current_contract_is_completed()
-        && task.gates.iter().all(|gate| matches!(gate.status, GateStatus::Passed | GateStatus::Waived));
-    if !complete {
+    let Settlement::ReceiptOnly(scope) = task.delegation_coverage?.settlement else {
         return None;
-    }
+    };
+    let receipt = task.receipt.as_ref()?;
     let summary = receipt.summary.trim();
     let end = summary.char_indices().nth(600).map_or(summary.len(), |(offset, _)| offset);
     Some(format!(
-        "Worker assignment {} attempt {} delivered a completed receipt with all {} criteria passed. Delivery is not review of the final candidate. {}",
+        "Worker assignment {} attempt {} sealed a completed receipt. {scope} Worker summary: {}",
         receipt.assignment_id,
         receipt.attempt_id,
-        receipt.criterion_results.len(),
         &summary[..end],
     ))
 }
@@ -242,11 +237,8 @@ impl Session {
         }
     }
 
-    /// Close coverage rows whose worker sealed a completed receipt with every
-    /// criterion passed. That receipt is the reconciliation the row asks for;
-    /// leaving it to the model cost a deferred final plus bookkeeping requests.
-    /// Any other outcome keeps the row open for the parent.
-    // Order durable delegation coverage with plan publication and steering.
+    /// Close only the sender's delivery row. Failed or incomplete work stays
+    /// with the parent; user requirements and candidate review are separate.
     pub(crate) async fn settle_completed_delegations(self: &Arc<Self>) {
         self.settle_delivered_followups().await;
         self.settle_spawn_rows(None, None, None).await;
@@ -313,24 +305,18 @@ impl Session {
             {
                 continue;
             }
-            if delegation_settlement(&task).is_none() {
-                use codex_agent_task_store::GateStatus;
-
-                // The sealed claim is immutable; source freshness, dependency
-                // evidence and pending gates can recover on this same attempt.
-                // Only cache a miss that cannot become eligible on re-observation.
-                let may_settle = task.receipt.as_ref().is_some_and(|receipt| {
-                    receipt.completes_current_contract(&task.assignment, &task.current_attempt)
-                }) && task.gates.iter().all(|gate| {
-                    matches!(gate.status, GateStatus::Passed | GateStatus::Waived | GateStatus::Pending)
-                });
-                if !may_settle {
+            match task.delegation_coverage.map(|coverage| coverage.settlement) {
+                Some(Settlement::ReceiptOnly(_)) => {}
+                // Cache only immutable misses. A pending gate, live source or
+                // prerequisite can still recover on this exact attempt.
+                Some(Settlement::Ineligible) => {
                     let mut open = dispatches.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(entry) = open.iter_mut().find(|entry| entry.coverage_id == dispatch.coverage_id) {
                         entry.examined_attempt = Some(task.current_attempt.attempt_id);
                     }
+                    continue;
                 }
-                continue;
+                Some(Settlement::AwaitingReceipt | Settlement::Recheck) | None => continue,
             }
             let session = Arc::clone(self);
             let staged_dispatch = dispatch.clone();
@@ -346,7 +332,7 @@ impl Session {
                     let (_history, _inputs) = session
                         .plan_scope_inputs_for_turn(Some(&staged_dispatch.turn_id))
                         .await?;
-                    // Re-observe the exact accepted attempt after publication and
+                    // Re-observe the exact eligible attempt after publication and
                     // history waits. A superseding correction or stale source
                     // must not settle the original parent's durable row.
                     let review_turn = session.settlement_turn().await;

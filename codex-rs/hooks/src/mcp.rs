@@ -128,7 +128,11 @@ pub(crate) async fn run_mcp_tool(
         );
         ensure!(handler.admitted(), "workspace policy disabled this plugin hook");
         // This shares the existing effects ledger; timing out is not rollback.
-        execution.mark_effects_possible();
+        if handler.can_change_workspace() {
+            execution.mark_effects_possible();
+        } else {
+            execution.mark_entered();
+        }
         let text = executor.execute(call).await?;
         if text.len() > MAX_OUTPUT_BYTES {
             return Err(HookMcpCall::output_limit_error(MAX_OUTPUT_BYTES));

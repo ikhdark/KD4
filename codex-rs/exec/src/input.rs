@@ -58,9 +58,7 @@ pub(super) async fn prepare_initial_operation(
 ) -> anyhow::Result<(InitialOperation, String)> {
     let verification = matches!(command, Some(ExecCommand::Verify { .. }));
     let output_schema = if verification && output_schema_path.is_none() {
-        Some(serde_json::from_str(include_str!(
-            "../output-contracts/verification.json"
-        ))?)
+        Some(serde_json::from_str(codex_verification::OUTPUT_CONTRACT)?)
     } else {
         load_output_schema(output_schema_path).await?
     };

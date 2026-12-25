@@ -735,9 +735,6 @@ impl UnifiedExecProcessManager {
         // Direct output has no store consumer or replay cursor. Return the
         // captured response even when its tracked End has not persisted yet.
         if !process_started_alive {
-            if failure.is_none() && !completion_pending {
-                process.settle_cargo_reconciliation(&context.turn, request.tty).await;
-            }
             return match failure {
                 Some(message) => Err(UnifiedExecError::ProcessFailedWithOutput {
                     message,

@@ -61,8 +61,11 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
         // These sites are still in tuple order; report only this edit's matches.
         const first = sites.length - found;
         const offsets = sites.slice(first, first + 8).map(site => site.at);
+        const crlf = from.replace(/\r?\n/g, "\r\n");
+        const lineEndings = !found && crlf !== from && original.includes(crlf)
+          ? "; the source uses CRLF here and from would match with its LF converted to CRLF" : "";
         throw new Error(where + "literal count mismatch: expected " + count + ", found " + found +
-          (found ? "; original UTF-16 offsets: " + offsets.join(", ") + (found > offsets.length ? ", ..." : "") : "") +
+          lineEndings + (found ? "; original UTF-16 offsets: " + offsets.join(", ") + (found > offsets.length ? ", ..." : "") : "") +
           locations(before, path, offsets));
       }
       return [path, file.hash, from, to, count];

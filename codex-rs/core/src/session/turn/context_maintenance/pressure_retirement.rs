@@ -5,6 +5,7 @@ use codex_protocol::models::ResponseItem;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use crate::compact::ahead::START_HEADROOM_TOKENS;
 use crate::session::context_window;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
@@ -22,6 +23,36 @@ use super::project_retirement_checkpoint;
 /// back at the limit within sixteen requests, usually two, each re-read up to
 /// the whole history uncached, and the summary followed regardless.
 const ROUTINE_SOFT_RETIREMENT_MIN_RECLAIM_DIVISOR: i64 = 8;
+
+/// What a routine soft-limit retirement must reclaim at least.
+fn minimum_routine_reclaim(limit: i64) -> i64 {
+    limit.saturating_sub(super::retirement_target(limit)) / ROUTINE_SOFT_RETIREMENT_MIN_RECLAIM_DIVISOR
+}
+
+/// Whether this window will soon need a summary: little room is left, and all
+/// that retirement could free is under one and a half times what it must
+/// reclaim. The margin covers results that become retirable on the way there.
+pub(in crate::session::turn) async fn summary_is_coming(
+    sess: &Session,
+    status: &context_window::ContextWindowTokenStatus,
+) -> bool {
+    let Some(limit) = status.auto_compact_scope_limit.filter(|limit| *limit > 0) else {
+        return false;
+    };
+    let scope_room = limit.saturating_sub(status.auto_compact_scope_tokens);
+    let room = status.full_context_window_limit.map_or(scope_room, |full| {
+        scope_room.min(full.saturating_sub(status.active_context_tokens))
+    });
+    if room > START_HEADROOM_TOKENS {
+        return false;
+    }
+    let (_, retirable) = sess
+        .clone_history()
+        .await
+        .pressure_retirement_selection(CONTEXT_PRESSURE_KEPT_GENERATIONS, u64::MAX);
+    i64::try_from(retirable).unwrap_or(i64::MAX).saturating_mul(2)
+        < minimum_routine_reclaim(limit).saturating_mul(3)
+}
 
 /// Retires consumed tool results to their recovery pins; read_tool_output
 /// still recovers their exact bytes. Returns true when that alone brings the
@@ -94,7 +125,7 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
     // repeats that rewrite until the summary runs anyway. Physical-window
     // relief and recovery after a failed summary keep any fitting reclaim.
     let minimum_reclaim = if hard_reclaim == 0 && kept_generations == CONTEXT_PRESSURE_KEPT_GENERATIONS {
-        limit.saturating_sub(target) / ROUTINE_SOFT_RETIREMENT_MIN_RECLAIM_DIVISOR
+        minimum_routine_reclaim(limit)
     } else {
         0
     };

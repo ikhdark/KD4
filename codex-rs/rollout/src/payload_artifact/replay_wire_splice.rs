@@ -130,7 +130,11 @@ pub(super) fn compact(item: &RolloutItem) -> Option<CompactReplay<'_>> {
     })
 }
 
-pub(super) fn expand(record: &mut Value) -> io::Result<()> {
+pub(super) fn matches_digest(capture: &Map<String, Value>, hash: &str, request: &str) -> bool {
+    capture.get(hash).and_then(Value::as_str) == Some(digest(request.as_bytes()).as_str())
+}
+
+pub(super) fn expand(record: &mut Value, max_bytes: u64) -> io::Result<()> {
     let recognized = record["type"] == "context_replay" && record["payload"]["version"] == 1;
     let Some(capture) = record.pointer_mut("/payload/capture").and_then(Value::as_object_mut) else {
         return Ok(());
@@ -150,21 +154,18 @@ pub(super) fn expand(record: &mut Value) -> io::Result<()> {
     let shared = logical.get(splice.logical_start_bytes..end).ok_or_else(invalid)?;
     let size = splice.prefix.len().checked_add(shared.len())
         .and_then(|n| n.checked_add(splice.suffix.len())).ok_or_else(invalid)?;
-    if splice.shared_bytes == 0 || logical.len().max(size) as u64 > MAX_PAYLOAD_BYTES {
+    if splice.shared_bytes == 0 || logical.len().max(size) as u64 > MAX_PAYLOAD_BYTES.min(max_bytes)
+    {
         return Err(invalid());
     }
-    if capture.get("logical_request_sha256").and_then(Value::as_str)
-        != Some(digest(logical.as_bytes()).as_str())
-    {
+    if !matches_digest(capture, "logical_request_sha256", logical) {
         return Err(invalid());
     }
     let mut wire = String::with_capacity(size);
     wire.push_str(splice.prefix);
     wire.push_str(shared);
     wire.push_str(splice.suffix);
-    if capture.get("transport_request_sha256").and_then(Value::as_str)
-        != Some(digest(wire.as_bytes()).as_str())
-    {
+    if !matches_digest(capture, "transport_request_sha256", &wire) {
         return Err(invalid());
     }
     capture.remove(KEY);

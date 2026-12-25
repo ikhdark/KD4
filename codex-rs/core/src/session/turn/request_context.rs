@@ -287,6 +287,67 @@ fn spawned_agent_context_budget_notice(turn: &TurnContext, events: u32, remainin
     notice
 }
 
+/// Append only at the sampling tail, after late commands settle. Keep advice
+/// out of the policy prefix and use the history owner's turn expiry on replay.
+pub(super) async fn record_sampling_interventions(
+    sess: &Session,
+    turn: &TurnContext,
+    accepted_input: bool,
+    terminal: bool,
+    execution: &super::TurnExecutionControl,
+) -> CodexResult<()> {
+    use codex_verification::intervention::Notice;
+    let prior = execution.plan_snapshot().filter(|plan| plan.has_steps
+        && !plan.obligations.unresolved.is_empty());
+    turn.interventions.pending_work(prior.is_some(), execution.has_pending_command_collections());
+    let notices = turn.interventions.take_notices(
+        std::time::Instant::now(),
+        codex_verification::intervention::Sampling {
+            accepted_input,
+            terminal,
+            interactive: !turn.session_source.is_non_root_agent()
+                && turn.supports_interactive_user_input()
+                && turn.final_output_json_schema.is_none()
+                && !no_prose_authorized(turn),
+        },
+    );
+    if notices.is_empty() {
+        return Ok(());
+    }
+    let mut text = notices.iter().map(|notice| notice.text()).collect::<Vec<_>>().join("\n");
+    if notices.contains(&Notice::UserSteering) {
+        if let Some(plan) = prior {
+            text.push_str(&format!(
+                "\nOpen checklist revision {}: {} unresolved, {} stale check bindings. Reconcile with the accepted input, not the superseded decision.",
+                plan.revision, plan.obligations.unresolved.len(), plan.stale_validation_ids.len(),
+            ));
+        }
+        let pending = execution.pending_command_process_ids();
+        if !pending.is_empty() {
+            text.push_str(&format!(
+                "\n{} pending collections (first process IDs: {:?}). Keep the original owners; a pending collection does not establish a live process.",
+                pending.len(), &pending[..pending.len().min(8)],
+            ));
+        }
+    }
+    if notices.contains(&Notice::TimeRefresh) {
+        text.push_str(&format!("\nSampling boundary (UTC): {}.", chrono::Utc::now().to_rfc3339()));
+    }
+    if notices.contains(&Notice::RapidRefill)
+        && let Some(summary) = turn.interventions.refill_summary()
+    {
+        text.push('\n');
+        text.push_str(&summary);
+    }
+    let mut item = developer_message(text);
+    item.set_id(Some(codex_protocol::ResponseItemId::new("msg_turn_advice")));
+    sess.record_conversation_items(turn, &[item]).await?;
+    for notice in notices {
+        sess.note_steering(turn, "developer_message", notice.kind()).await;
+    }
+    Ok(())
+}
+
 pub(super) async fn record_sampling_notices(
     sess: &Session,
     turn: &TurnContext,

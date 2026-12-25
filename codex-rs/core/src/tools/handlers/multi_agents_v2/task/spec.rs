@@ -20,6 +20,7 @@ pub(super) fn get_agent_task_spec() -> ToolSpec {
     function_spec(
         GET_AGENT_TASK_TOOL,
         "Read a durable task. In the full result, use result.task.current_attempt.state, result.task.receipt, and result.task for gates, evidence and recent observations. \
+         task.delegation_coverage separates delivery from root verdicts on that attempt; neither establishes integrated correctness. \
          With attempt_id, recover that exact result.attempt and its sealed result.receipt at the top level, even after a follow-up; this historical result is not acceptance or current gate state. \
          For compact results, recover only needed contract, receipt or evidence fields with read_tool_output. \
          Use the top-level artifact_id (also in recovery.arguments.artifact_id when supplied) and the supplied JSON pointers. \
@@ -138,7 +139,7 @@ pub(super) fn submit_agent_receipt_spec() -> ToolSpec {
                     "declared_changes",
                     JsonSchema::array(
                         declared_change,
-                        Some("Repository changes attributed to this attempt.".to_string()),
+                        Some("Only files whose change needs explaining. The host adds every other file this attempt patched.".to_string()),
                     ),
                 ),
                 (
@@ -163,7 +164,7 @@ pub(super) fn submit_agent_receipt_spec() -> ToolSpec {
                     )).allow_null(),
                 ),
             ],
-            &["status", "summary", "criterion_results", "declared_changes"],
+            &["status", "summary", "criterion_results"],
         ),
     )
 }

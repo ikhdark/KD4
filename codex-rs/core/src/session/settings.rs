@@ -346,12 +346,11 @@ impl Session {
         if invalidate_discovery {
             self.services.plugins_manager.clear_cache();
         }
-        let environments = self.services.turn_environments.snapshot().await;
         let session_source = self.state.lock().await.session_configuration.session_source.clone();
         let hooks = match build_hooks_for_config(
             config.as_ref(),
             self.services.plugins_manager.as_ref(),
-            environments.primary(),
+            Arc::clone(&self.services.turn_environments) as _,
             &session_source,
         )
         .await
@@ -530,7 +529,7 @@ impl Session {
 pub(super) async fn build_hooks_for_config(
     config: &Config,
     plugins_manager: &PluginsManager,
-    environment: Option<&TurnEnvironment>,
+    shell: Arc<dyn codex_hooks::HookShell>,
     session_source: &SessionSource,
 ) -> std::result::Result<Hooks, tokio::task::JoinError> {
     // Hooks can launch commands independently of the tool registry.
@@ -543,7 +542,6 @@ pub(super) async fn build_hooks_for_config(
         tracing::debug!(target: "codex_core::session", "subagent hooks are root-owned; no opaque worker hooks admitted");
         return Ok(Hooks::new(HooksConfig::default()));
     }
-    let pwsh_path = environment.map(|environment| environment.shell.shell_path.clone());
     let plugins_input = config.plugins_config_input();
     let plugin_outcome = plugins_manager.plugins_for_config(&plugins_input).await;
     let plugin_hook_sources = plugin_outcome.effective_plugin_hook_sources();
@@ -553,7 +551,7 @@ pub(super) async fn build_hooks_for_config(
         config_layer_stack: Some(config.config_layer_stack.as_ref().clone()),
         plugin_hook_sources,
         plugin_hook_load_warnings,
-        pwsh_path,
+        shell: Some(shell),
     };
     let access = plugins_manager.workspace_access();
     tokio::task::spawn_blocking(move || {

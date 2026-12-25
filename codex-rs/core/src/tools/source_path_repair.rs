@@ -9,12 +9,11 @@
 //! records, build outputs, and vendored inputs are excluded; unrelated defects
 //! are reported separately, not repaired here.
 //!
-//! Opaque shell commands remain under ordinary execution admission (including
-//! Cargo). Direct shell writes are outside the native patch boundary, and a
-//! shell mutation warning is not reconciliation evidence.
+//! Shell commands remain under ordinary execution admission. Direct shell
+//! writes are outside the native patch boundary; a shell mutation warning is
+//! not reconciliation evidence.
 mod inventory;
 pub(crate) mod completion;
-mod rust_cargo_proof;
 mod rust_interfaces;
 mod transitions;
 use std::collections::BTreeSet;
@@ -209,7 +208,7 @@ impl Reconciliation {
             note
         } else if !self.diagnostics.is_empty() {
             format!(
-                "Dependency reconciliation: affected state accounted for with diagnostics (coverage limited to checkout-local static references; external and dynamic consumers are not certified):\n- {}",
+                "Dependency reconciliation: readback diagnostics (coverage limited to checkout-local static references; external and dynamic consumers are not certified):\n- {}",
                 self.diagnostics.join("\n- "),
             )
         } else if self.reference_inventory {
@@ -363,6 +362,8 @@ pub(super) async fn prepare(
     if !scan.edits.is_empty() {
         let result = if !generated_writes {
             Err("a pre-tool hook governs the submitted patch; generated mutations were not admitted")
+        } else if impact.omitted_names {
+            Err("the reference inventory exceeded its bound; no generated edits were admitted")
         } else if only_additions {
             Err(
                 "operation holds an additions-only workspace lease; generated writes were not authorized",

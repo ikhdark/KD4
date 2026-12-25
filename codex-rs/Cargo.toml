@@ -93,6 +93,7 @@ members = [
     "terminal-detection",
     "thread-store",
     "turn-timing",
+    "verification",
     "uds",
     "codex-experimental-api-macros",
     "plugin",
@@ -190,6 +191,7 @@ codex-stdio-to-uds = { path = "stdio-to-uds" }
 codex-terminal-detection = { path = "terminal-detection" }
 codex-thread-store = { path = "thread-store" }
 codex-turn-timing = { path = "turn-timing" }
+codex-verification = { path = "verification" }
 codex-tools = { path = "tools" }
 codex-tool-artifacts = { path = "tool-artifacts" }
 codex-uds = { path = "uds" }

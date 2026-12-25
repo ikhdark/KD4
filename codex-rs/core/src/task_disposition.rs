@@ -8,7 +8,6 @@ pub(crate) enum TaskSettlement {
     Unverified,
     RequiredOperationBlocked,
     MissingPrerequisite,
-    UnresolvedObligations,
 }
 
 impl TaskSettlement {
@@ -19,7 +18,6 @@ impl TaskSettlement {
             Self::Unverified => ("acceptance_unproven", "handoff_unverified"),
             Self::RequiredOperationBlocked => ("incomplete", "blocked_required_operation"),
             Self::MissingPrerequisite => ("incomplete", "blocked_missing_prerequisite"),
-            Self::UnresolvedObligations => ("incomplete", "stopped_with_unresolved_obligations"),
         }
     }
 
@@ -61,9 +59,5 @@ impl TaskSettlement {
             }
             None => slot.insert(self.disposition(authority)),
         }
-    }
-
-    pub(crate) fn matches_action(self, disposition: &TurnTaskDisposition) -> bool {
-        disposition.terminal_action == self.labels().1
     }
 }

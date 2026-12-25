@@ -104,36 +104,33 @@ impl SessionTask for RegularTask {
                                     () = crate::session::turn_execution::observe_plan_validation(&sess, &ctx, &mut plan) => {}
                                 }
                             }
-                            // Open plan steps never withhold an answer. Only validation the
-                            // harness itself retained, and which no longer matches the inputs,
-                            // still does.
-                            let stale = plan.obligations.unresolved.iter()
-                                .filter(|id| plan.stale_validation_ids.contains(*id))
-                                .collect::<Vec<_>>();
-                            if !stale.is_empty() {
-                                drop(publication);
-                                turn_result.discard_unpublished_answer();
-                                ctx.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
-                                let assessment = turn_result.completion_assessment.get_or_insert_with(Default::default);
-                                for id in stale {
+                            // Validation that no longer matches the inputs is a label on the
+                            // answer. Like open plan steps, it never withholds one.
+                            let labelled = turn_result.completion_assessment.as_ref()
+                                .and_then(|assessment| assessment.task_disposition.as_ref())
+                                .map_or(&[][..], |disposition| &disposition.unmet_obligations);
+                            let gaps = plan.obligations.unresolved.iter()
+                                .filter(|id| plan.stale_validation_ids.contains(*id) && !labelled.contains(id))
+                                .map(|id| {
                                     let reason = plan.stale_validation_reasons.get(id).copied()
                                         .unwrap_or("receipt no longer matches the current inputs");
-                                    let gap = format!("Declared plan requirement {id} is unresolved at final publication: retained native validation receipt rejected: {reason}.");
-                                    if !assessment.verification_gaps.contains(&gap) {
-                                        assessment.verification_gaps.push(gap);
-                                    }
-                                }
-                                let disposition = crate::task_disposition::TaskSettlement::UnresolvedObligations.record(
+                                    format!("Declared plan requirement {id} is unresolved at final publication: retained native validation receipt rejected: {reason}.")
+                                })
+                                .collect::<Vec<_>>();
+                            if !gaps.is_empty() {
+                                let assessment = turn_result.completion_assessment.get_or_insert_with(Default::default);
+                                let disposition = crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
                                     &mut assessment.task_disposition,
                                     "live plan publication guard",
                                 );
                                 disposition.plan_revision = Some(plan.revision.clone());
                                 disposition.unmet_obligations.clone_from(&plan.obligations.unresolved);
-                                crate::session::turn::emit_status_affecting_turn_error(
-                                    &sess, &ctx, "stopped_incomplete",
-                                    "Work stopped incomplete: retained native validation no longer matches the current inputs at final publication.",
-                                ).await;
-                                return Ok(turn_result);
+                                let message = gaps.join(" ");
+                                assessment.verification_gaps.extend(gaps);
+                                sess.send_event(&ctx, codex_protocol::protocol::EventMsg::Warning(
+                                    codex_protocol::protocol::WarningEvent { message },
+                                )).await;
+                                sess.note_steering(&ctx, "warning", "unverified_completion_warning").await;
                             }
                             Some(publication)
                         } else {

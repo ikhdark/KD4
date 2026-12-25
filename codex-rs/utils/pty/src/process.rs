@@ -182,12 +182,19 @@ fn drain_released_pipe_readers(reader: JoinHandle<()>, streams: Vec<AbortHandle>
 pub type StdinCloseResult = Result<(), (io::ErrorKind, String)>;
 pub type StdinCloseReceipt = tokio::sync::watch::Receiver<Option<StdinCloseResult>>;
 
+mod resources;
+pub use resources::ProcessResources;
+pub use resources::only_printed;
+pub(crate) use resources::TreeUsage;
+
 /// Producer EOF receipts. Channel closure alone is not proof of capture: a
 /// failed or aborted reader leaves its receipt false. Only the producer sets it.
 #[derive(Clone, Debug, Default)]
 pub struct OutputCapture {
     pub(crate) stdout: Arc<AtomicBool>,
     pub(crate) stderr: Arc<AtomicBool>,
+    pub(crate) resources: Arc<std::sync::OnceLock<ProcessResources>>,
+    pub(crate) pipe_digests: Option<Arc<crate::pipe::PipeDigests>>,
 }
 
 impl OutputCapture {
@@ -312,6 +319,20 @@ impl ProcessHandle {
         let (writer_tx, writer_rx) = crate::stdin_channel(1);
         drop(writer_rx);
         writer_tx
+    }
+
+    pub fn exit_resources(&self) -> Option<ProcessResources> {
+        self.output_capture.resources.get().copied()
+    }
+
+    /// Complete local pipe digests in stdout, stderr order. A missing
+    /// pipe, unlike a present pipe that reached EOF empty, has no digest.
+    pub fn stream_digests(&self) -> Option<[crate::pipe::StreamDigest; 2]> {
+        let digests = self.output_capture.pipe_digests.as_ref()?;
+        if !self.has_exited() || !self.output_capture.complete() {
+            return None;
+        }
+        Some([*digests.stdout.get()?, *digests.stderr.get()?])
     }
 
     /// True if the child process has exited.

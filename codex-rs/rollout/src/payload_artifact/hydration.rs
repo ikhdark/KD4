@@ -117,6 +117,61 @@ fn hydrate_line_with_limit(
     }
 }
 
+pub(super) struct AuthenticatedPayload {
+    pub(super) payload: Vec<u8>,
+    objects: Vec<(std::path::PathBuf, u64)>,
+}
+
+pub(super) fn read_authenticated_payload(
+    path: &Path,
+    reference: &serde_json::Value,
+    max_bytes: u64,
+    mut timing: Option<&mut AppendPayloadTiming>,
+) -> io::Result<AuthenticatedPayload> {
+    let sha256 = reference["payload"]["sha256"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("rollout payload has no hash"))?;
+    let bytes = reference["payload"]["bytes"]
+        .as_u64()
+        .ok_or_else(|| io::Error::other("rollout payload has no byte length"))?;
+    if bytes > max_bytes {
+        return Err(io::Error::other(format!(
+            "rollout payload exceeds the {max_bytes}-byte limit"
+        )));
+    }
+    let directory = root(path);
+    let objects = objects(&directory, &reference["payload"])?;
+    if max_bytes < u64::MAX && objects.iter().map(|(_, size)| size).sum::<u64>() > max_bytes {
+        return Err(io::Error::other(
+            "stored rollout payload exceeds byte limit",
+        ));
+    }
+    let payload = if objects[0]
+        .0
+        .extension()
+        .is_some_and(|e| e == replay_chunks::SUFFIX)
+    {
+        let blocks = replay_chunks::manifest(&reference["payload"])?
+            .ok_or_else(|| io::Error::other("missing chunk representation"))?;
+        let data = time_append_stage(timing.as_deref_mut().map(|t| &mut t.read), || {
+            replay_chunks::read(&directory, &blocks, bytes)
+        })?;
+        if let Some(t) = timing.as_deref_mut() {
+            t.bytes_read += data.len() as u64;
+        }
+        if time_append_stage(timing.as_deref_mut().map(|t| &mut t.sha256), || {
+            digest(&data)
+        }) != sha256
+        {
+            return Err(io::Error::other("rollout payload checksum mismatch"));
+        }
+        data
+    } else {
+        read_payload(&directory, sha256, bytes, timing)?
+    };
+    Ok(AuthenticatedPayload { payload, objects })
+}
+
 fn hydrate_record_with_limit(
     path: &Path,
     line: String,
@@ -141,52 +196,18 @@ fn hydrate_record_with_limit(
     if reference["type"] != KIND {
         return Ok(HydratedRecord::Text(line));
     }
-    let sha256 = reference["payload"]["sha256"]
-        .as_str()
-        .ok_or_else(|| io::Error::other("rollout payload has no hash"))?;
-    let bytes = reference["payload"]["bytes"]
-        .as_u64()
-        .ok_or_else(|| io::Error::other("rollout payload has no byte length"))?;
-    if bytes > max_bytes {
-        return Err(io::Error::other(format!(
-            "rollout payload exceeds the remaining {max_bytes}-byte export budget"
-        )));
-    }
+    let AuthenticatedPayload { payload, objects } =
+        read_authenticated_payload(path, &reference, max_bytes, timing.as_deref_mut())?;
     // Keep large nested bodies as borrowed JSON. Materializing a diagnostic
     // snapshot here only to serialize it for the canonical decoder duplicates
     // its entire object tree on every history read and cold resume.
-    let directory = root(path);
-    let objects = objects(&directory, &reference["payload"])?;
-    let payload = if objects[0]
-        .0
-        .extension()
-        .is_some_and(|e| e == replay_chunks::SUFFIX)
-    {
-        let blocks = replay_chunks::manifest(&reference["payload"])?
-            .ok_or_else(|| io::Error::other("missing chunk representation"))?;
-        let data = time_append_stage(timing.as_deref_mut().map(|t| &mut t.read), || {
-            replay_chunks::read(&directory, &blocks, bytes)
-        })?;
-        if let Some(t) = timing.as_deref_mut() {
-            t.bytes_read += data.len() as u64;
-        }
-        if time_append_stage(timing.as_deref_mut().map(|t| &mut t.sha256), || {
-            digest(&data)
-        }) != sha256
-        {
-            return Err(io::Error::other("rollout payload checksum mismatch"));
-        }
-        data
-    } else {
-        read_payload(&directory, sha256, bytes, timing.as_deref_mut())?
-    };
     if !enroll && reference["payload"]["item_type"] == "context_replay"
         && payload.windows(replay_wire_splice::KEY.len()).any(|window| window == replay_wire_splice::KEY.as_bytes())
     {
         let mut item: serde_json::Value = serde_json::from_slice(&payload)?;
         if item.pointer("/payload/capture/transport_request_splice_v1").is_some() {
             check_payload_type(&item["type"], &reference["payload"]["item_type"])?;
-            replay_wire_splice::expand(&mut item)?;
+            replay_wire_splice::expand(&mut item, max_bytes)?;
             item["timestamp"] = reference["timestamp"].take();
             item["format_version"] = reference["format_version"].take();
             if decode_value {

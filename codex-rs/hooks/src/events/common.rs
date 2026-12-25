@@ -137,8 +137,9 @@ pub(super) enum DecisionOutput<'a> {
     },
 }
 
-/// Decision hooks fail closed on unusable output, even with a simultaneous
-/// command error. An ordinary command error takes precedence over exit 2.
+/// Tool and permission hooks fail closed on unusable output, even with a
+/// simultaneous command error. A Stop hook blocks only on an actual decision.
+/// An ordinary command error takes precedence over exit 2.
 pub(super) fn decision_output(result: &CommandRunResult) -> Result<DecisionOutput<'_>, String> {
     match (result.output_failure, result.error.as_deref(), result.exit_code) {
         (Some(failure), _, _) => {

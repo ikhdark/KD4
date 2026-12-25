@@ -110,9 +110,7 @@ impl Session {
         let configured_reasoning_effort =
             session_configuration.model_reasoning_effort.clone();
         let reasoning_effort = configured_reasoning_effort.clone();
-        let reasoning_summary = session_configuration
-            .model_reasoning_summary
-            .unwrap_or(model_info.default_reasoning_summary);
+        let reasoning_summary = reasoning_summary::resolve(session_configuration, &model_info);
         let session_telemetry = session_telemetry.clone().with_model(
             session_configuration.model.as_str(),
             model_info.slug.as_str(),
@@ -179,6 +177,7 @@ impl Session {
             turn_metadata_state,
             extension_data,
             pending_post_tool_contexts: Arc::new(Mutex::new(HashMap::new())),
+            interventions: Default::default(),
             turn_timing_state: Arc::new(TurnTimingState::default()),
             tool_call_acceptance: Arc::new(crate::state::ToolCallAcceptanceGate::default()),
             full_suite_budget: Arc::default(),

@@ -259,10 +259,12 @@ impl PlanStore {
                     && let Some(item) = &row.inventory
                     && seen.insert(key.clone())
                 {
-                    let disposition = item.disposition.as_ref();
+                    let disposition = item.disposition.as_ref()
+                        .map(|value| item.display_disposition(&key, value));
                     obligations.push(serde_json::json!({
                         "inventory_id": id, "active": state.lineage.authorized_supersession(&key).is_none(), "status": row.status,
-                        "disposition_status": disposition.map(|value| value.status),
+                        "disposition_status": disposition.as_ref().map(|(status, _)| status),
+                        "evidence_scope": disposition.map(|(_, scope)| scope),
                     }));
                 }
             }
@@ -446,6 +448,16 @@ pub(super) fn account_for_removed_steps(
                 return Err(format!("inventory ID {id:?} cannot be carried by a checklist row; no changes were made"));
             }
             if !previous_by_id.contains_key(id.as_str()) && lineage.orphan(id, mapped).is_none() {
+                if let Some((carrier, _)) = lineage.step_requirements.iter()
+                    .find(|(_, requirements)| requirements.contains(id))
+                {
+                    let step = previous_by_id.get(carrier.as_str())
+                        .map(|item| format!(" {}", quoted_step(&item.step))).unwrap_or_default();
+                    return Err(format!(
+                        "step {} continues {id}, which step {carrier}{step} already carries; omit it from continues. If it is still unresolved, use resolve once its work is complete. No changes were made.",
+                        quoted_step(&item.step)
+                    ));
+                }
                 return Err(format!(
                     "step {} continues unknown step or unresolved orphan ID {id}; use returned step_ids or unresolved orphan IDs from retained plan obligations. No changes were made.",
                     quoted_step(&item.step)

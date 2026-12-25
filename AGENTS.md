@@ -29,8 +29,10 @@
 
 ## Rollout and session audits
 
-Use KDR for every audit involving a rollout or session, including audits within implementation, verification or benchmarking tasks.
-KD4 execution reviews, regression investigations, performance audits and optimizations also require offline analysis of recorded execution with KDR.
+Default to direct, query-driven rollout investigation. KDR is optional when its specialized analysis adds value.
+Inspect raw records to identify the schema, then adapt targeted Code Mode JavaScript, `query_structured`, `execution_evidence` or disposable Node.js queries to the findings.
+Correlate requests, attempts, calls, outputs, errors and timestamps. Retrieve referenced payloads only when needed.
+KD4 execution reviews, regression investigations, performance audits and optimizations require offline analysis of recorded execution.
 Analyze the execution itself, not just messages, findings or benchmark totals.
 
 - Daily sessions: `C:\Users\kuh\Desktop\LOCAL-KD\sessions`. Use named rollouts or representative sessions from the affected build. Daily workloads also inform ports, prototypes and other improvements.
@@ -38,7 +40,7 @@ Analyze the execution itself, not just messages, findings or benchmark totals.
 - Use matching saved evidence first, then original records and referenced payloads for gaps. Distinguish pre-send markers from dispatched attempts. Join by turn, request, attempt and call identity. Compare actual request payloads for unresolved wire or prefix differences.
 - Relate observations to original outcomes, current source and affected consumers. Identify coverage gaps and unsupported attribution. Counters alone do not establish waste, acceptance or savings.
 
-### Using KDR for offline diagnosis
+### When using KDR for offline diagnosis
 
 - Unless the task is read-only or prohibits writes, run from the KDR root: `.\kdr.cmd scan --home C:\Users\kuh\Desktop\LOCAL-KD <id-or-path> ...`. By default, `scan` selects the newest five rollout files, not five independent tasks.
 - For no-write audits and reviews, use matching saved KDR evidence or an already-current reader directly with `report --json --home C:\Users\kuh\Desktop\LOCAL-KD <id-or-path> ...`. Never build or persist results. Avoid `.\kdr.cmd` even for evidence lookup: it invokes Cargo. Both `scan` (including `scan --json`) and plain `report` save snapshots.
@@ -48,7 +50,7 @@ Analyze the execution itself, not just messages, findings or benchmark totals.
 
 - For authorized KD4 binary benchmarks, run `pwsh -NoProfile -File .\KD4binarybench\run-binary-benchmark.ps1` from the KDB root, not the A/B workflow. Default: current KD4 only, 5 pinned Astra High tasks adapted from the five largest LOCAL-KD rollout files by bytes at selection, once each (5 invocations). Use `-CurrentCli` and `-CurrentHost` to benchmark an older pair alone. For a requested comparison only, add `-ComparePrevious` or specify `-PreviousCli` and `-PreviousHost` (5 per build, 10 total). Both modes have a 30-minute live collection limit across all builds; retain partial results on timeout. Frozen upstream stays separate.
 - Keep the complete private run directory (reports, rollout ZIP, snapshots and replay evidence) under KDB's `KD4binarybench/astra-high/results/kd4/`, not scratch, unless the user specifies another destination. Report the saved path.
-- Outside the audit and diagnosis requirements above, implementation, verification and benchmarking do not require KDR. Benchmark requirements apply regardless of tool.
+- Benchmark requirements apply regardless of tool.
 - A/B benchmark harness implementations and performance claims against a matched baseline on representative real workloads. Use enough comparable runs to distinguish the effect from noise; two runs are not sufficient.
 - Measure the affected operation directly. Benchmark wallclock means model time only. Report tool, I/O and other non-model time separately, and total elapsed time when needed.
 - Compare calibrated subscription consumption per successfully completed task, including retries and worker usage. Raw token counts are not a substitute. Do not reduce reasoning budgets or sacrifice correctness, intelligence, reasoning depth, reliability, verification or execution quality for savings.

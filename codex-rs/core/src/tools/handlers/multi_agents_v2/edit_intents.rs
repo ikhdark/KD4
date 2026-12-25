@@ -1,3 +1,6 @@
+//! Explicit declarations from threads of older builds. The operation is accepted
+//! but no longer offered: every worker spent a request on it before patching,
+//! while patches check the current source themselves.
 use super::*;
 use crate::agent_communication::{AgentCommunicationContext, AgentCommunicationKind};
 use codex_agent_task_store::{AssignmentId, AttemptId, EditIntentRequest, TaskActor};

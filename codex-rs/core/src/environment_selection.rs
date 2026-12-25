@@ -6,6 +6,8 @@ use std::sync::Weak;
 use arc_swap::ArcSwap;
 use codex_exec_server::EnvironmentManager;
 use codex_exec_server::ExecServerError;
+use codex_shell_command::powershell::script_with_native_exit_code;
+use codex_shell_command::powershell::script_with_utf8_output;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -238,6 +240,21 @@ impl ThreadEnvironments {
         }));
         self.resolution_tasks.close();
         self.resolution_tasks.wait().await;
+    }
+}
+
+/// Hooks outlive any one cwd, so they use the session's lookup rather than a
+/// workspace that a later cwd change can cancel.
+impl codex_hooks::HookShell for ThreadEnvironments {
+    fn command_line<'a>(&'a self, script: &'a str) -> BoxFuture<'a, anyhow::Result<Vec<String>>> {
+        async move {
+            let shell = self.local_shell.resolve(&self.resolution_tasks).await?;
+            shell.derive_exec_args(
+                &script_with_utf8_output(&script_with_native_exit_code(script)),
+                /*use_login_shell*/ false,
+            )
+        }
+        .boxed()
     }
 }
 

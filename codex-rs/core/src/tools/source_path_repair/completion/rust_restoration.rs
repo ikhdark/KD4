@@ -18,6 +18,7 @@ const CAPTURE_DEADLINE: Duration = Duration::from_secs(3);
 pub(super) struct Plan {
     root: PathBuf,
     id: Uuid,
+    covered: Vec<Uuid>,
     files: Vec<File>,
 }
 
@@ -112,7 +113,21 @@ fn plan(entry: &Entry, successors: &[Entry]) -> Option<Plan> {
         }
         files.push(File { path: path.clone(), original, final_hash: hash, rust_consumer });
     }
-    successor_touched_consumer.then_some(Plan { root: op.root.clone(), id: entry.id, files })
+    if !successor_touched_consumer {
+        return None;
+    }
+    // A reversal can itself report an interface change. Only discharge
+    // successors wholly covered by this exact chain and its strict comparison.
+    let covered = successors.iter().filter(|later| {
+        later.proof.is_some() && later.intent.operation.as_ref().is_some_and(|next| {
+            next.root == op.root && next.contracts.is_empty() && next.directories.is_empty()
+                && next.preservation.is_empty()
+                && next.references.iter().all(|item| {
+                    matches!(item.kind, ReferenceKind::Symbol) && item.new.is_none()
+                })
+        }) && later.intent.endpoints.keys().all(|path| consumers.contains(path))
+    }).map(|entry| entry.id).collect();
+    Some(Plan { root: op.root.clone(), id: entry.id, covered, files })
 }
 
 pub(super) async fn capture(plans: Vec<Plan>) -> Baselines {
@@ -143,8 +158,21 @@ async fn capture_one(plan: Plan) -> Option<Captured> {
 }
 
 impl Baselines {
-    pub(super) fn verify(&self, id: Uuid) -> Option<Hash> {
-        let captured = self.0.get(&id)?;
+    pub(super) fn verified(&self) -> BTreeMap<Uuid, Hash> {
+        let mut restored = BTreeMap::new();
+        for captured in self.0.values() {
+            if let Some(hash) = Self::verify(captured) {
+                restored.insert(captured.plan.id, hash);
+                for &id in &captured.plan.covered {
+                    restored.insert(id, hash);
+                }
+            }
+        }
+        restored
+    }
+
+    fn verify(captured: &Captured) -> Option<Hash> {
+        let id = captured.plan.id;
         let root = &captured.plan.root;
         let mut witness = Sha256::new();
         witness.update(b"managed-rust-net-restoration-v1");
@@ -158,7 +186,7 @@ impl Baselines {
             }
             if let Some(original) = original
                 && !super::super::transitions::no_net_declaration_change(
-                    root, &file.path, original, live, deadline, file.rust_consumer,
+                    &file.path, original, live, deadline, file.rust_consumer,
                 )
             {
                 return None;

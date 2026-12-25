@@ -489,7 +489,14 @@ pub(super) fn analyze(
             {
                 continue;
             }
-            detail(path, source, range.start, message, notes);
+            if kind == Kind::Symbol && !transitions.iter().any(|change| {
+                change.kind == Kind::Symbol && change.new.is_some()
+            }) {
+                // A bare spelling is a review candidate, not a known broken reference.
+                super::advisory_detail(path, source, range.start, message, notes);
+            } else {
+                detail(path, source, range.start, message, notes);
+            }
         }
     }
     guarded_replacements(path, source, changes, notes)

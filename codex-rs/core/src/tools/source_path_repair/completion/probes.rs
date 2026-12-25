@@ -1,18 +1,25 @@
+use std::path::{Path, PathBuf};
+
+use codex_utils_path_uri::PathUri;
+use codex_utils_pty::process_observation::{ProcessProvenance, ProcessRole};
+use codex_verification::reconciliation::matches_resolution;
+
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::ExecCommandToolOutput;
-use std::collections::BTreeSet;
-use std::collections::HashMap;
-use std::path::Path;
-use std::path::PathBuf;
-use std::sync::Arc;
 
-use super::Probe;
+use super::Observations;
 use super::TurnLedger;
 use super::bounded;
 use super::can_read;
-use super::composed_operation;
-use super::observe;
-use super::rust_cargo_proof;
+use super::readback::{composed_operation, observe, postimages};
+
+pub(crate) struct Probe {
+    version: u64,
+    cwd: PathBuf,
+    program: PathBuf,
+    expected: String,
+    observations: Observations,
+}
 
 /// Acquire current source and executable fingerprints, without starting the
 /// registered program or granting its execution any special authority.
@@ -40,9 +47,9 @@ pub(crate) async fn begin_probe(
                 if op.root != cwd {
                     return None;
                 }
-                spec.branches().into_iter().enumerate()
-                    .find(|(_, (argv, _))| command == *argv)
-                    .map(|(branch, (_, expected))| ((id, contract, branch == 1), expected.to_owned(), index))
+                spec.branches().into_iter()
+                    .find(|(_, argv, _)| command == *argv)
+                    .map(|(branch, _, expected)| ((id, contract, branch), expected.to_owned(), index))
             })
         });
         let matches: Vec<_> = hits.collect();
@@ -60,121 +67,67 @@ pub(crate) async fn begin_probe(
     if matches.iter().any(|(_, output, _)| output != &expected) {
         return None;
     }
-    let observations = bounded(move || matches.into_iter().filter_map(|(key, _, index)| {
-        let operation = composed_operation(&entries, index)?;
-        let mut issues = Vec::new();
-        let (revision, gap) = observe(&operation, true, &mut issues);
-        (gap.is_none() && issues.is_empty()).then_some((key, revision))
-    }).collect::<Vec<_>>()).await?;
-    (!observations.is_empty()).then_some(Probe { version, expected, observations })
+    let root = cwd.to_path_buf();
+    let observations = bounded(move || {
+        let inputs = postimages(&entries, &root).ok()?;
+        let mut observations = Observations::new();
+        let mut revisions = std::collections::BTreeMap::new();
+        for (key, _, index) in matches {
+            let revision = revisions.entry(index).or_insert_with(|| {
+                let operation = composed_operation(&entries, index)?;
+                let mut issues = Vec::new();
+                let (revision, gap) = observe(&operation, Some(inputs.revision), &mut issues);
+                (gap.is_none() && issues.is_empty()).then_some(revision)
+            });
+            if let Some(revision) = *revision {
+                observations.insert(key, revision);
+            }
+        }
+        Some(observations)
+    }).await??;
+    (!observations.is_empty()).then_some(Probe {
+        version, cwd: cwd.to_path_buf(), program: PathBuf::from(command.first()?), expected, observations,
+    })
 }
 
 impl Probe {
+    fn matches_launch(&self, response: &ExecCommandToolOutput) -> bool {
+        let Some(receipt) = &response.environment_receipt else { return false; };
+        if receipt.requested_root_starts_observed != 1 || receipt.dropped_details != 0 {
+            return false;
+        }
+        let mut roots = receipt.roots.iter().filter(|start| start.role == ProcessRole::RequestedRoot);
+        let (Some(start), None) = (roots.next(), roots.next()) else { return false; };
+        let (Some(env), Some(image)) = (&start.environment, &start.resolved_executable) else {
+            return false;
+        };
+        start.provenance == ProcessProvenance::LocalOsCreation && start.os_pid.is_some()
+            && env.launcher_kind == "direct_executable" && env.shell.is_none()
+            && PathUri::parse(&env.cwd).ok().and_then(|cwd| cwd.to_abs_path().ok())
+                .is_some_and(|cwd| cwd.as_path() == self.cwd)
+            && dunce::simplified(Path::new(image)) == dunce::simplified(&self.program)
+    }
+
     pub(crate) fn settle(self, turn: &TurnContext, response: &ExecCommandToolOutput) {
-        if !response.process_exited || response.process_id.is_some()
-            || response.exit_code != Some(0) || response.sandbox_denied || response.error.is_some()
-        {
-            return;
-        }
-        let Some(output) = response.process_output.as_ref()
-            .filter(|output| output.output_closed && output.streams_are_exact)
-        else { return; };
-        let expected = self.expected.as_bytes();
-        if !output.stderr.is_empty()
-            || ![Some(output.stdout.as_slice()), output.stdout.strip_suffix(b"\r\n"), output.stdout.strip_suffix(b"\n")]
-                .into_iter().any(|line| line == Some(expected))
-        {
-            return;
-        }
+        let accepted = response.process_exited && response.process_id.is_none()
+            && response.exit_code == Some(0) && response.terminal_success() == Some(true)
+            && self.matches_launch(response)
+            && response.process_output.as_ref().is_some_and(|output| {
+                output.output_closed && output.streams_are_exact
+                    && matches_resolution(&self.expected, &output.stdout, &output.stderr)
+            });
         if let Some(state) = turn.extension_data.get::<TurnLedger>() {
             let mut pending = state.0.pending();
             if pending.version == self.version {
-                pending.observed.extend(self.observations);
-            }
-        }
-    }
-}
-
-/// Bind to the original native launch, before Cargo can consume source inputs.
-pub(crate) async fn begin_cargo_probe(
-    turn: &TurnContext,
-    cwd: &Path,
-    command: &[String],
-    environment: &HashMap<String, String>,
-) -> Option<CargoProbe> {
-    if !can_read(turn) || command.get(1).is_none_or(|part| part != "check") {
-        return None;
-    }
-    let state = turn.extension_data.get::<TurnLedger>()?;
-    let (version, affected) = {
-        let pending = state.0.pending();
-        let affected = pending.entries.iter()
-            .filter(|entry| entry.proof.is_some())
-            .filter_map(|entry| entry.intent.operation.as_ref())
-            .flat_map(|op| op.rust_consumer_groups().remove(cwd).into_iter().flatten())
-            .collect::<BTreeSet<_>>();
-        (pending.version, affected)
-    };
-    if affected.is_empty() {
-        return None;
-    }
-    let root = cwd.to_path_buf();
-    let workspace = root.clone();
-    let command = command.to_vec();
-    let cargo = PathBuf::from(command.first()?);
-    let environment = environment.clone();
-    let (affected, snapshot, source_lease) = bounded(move || {
-        let (snapshot, source_lease) =
-            rust_cargo_proof::capture(&workspace, &command, &environment, &affected)?;
-        Some((affected, snapshot, source_lease))
-    }).await??;
-    Some(CargoProbe { version, root, cargo, affected, snapshot, source_lease })
-}
-
-#[derive(Debug)]
-pub(crate) struct CargoProbe {
-    version: u64,
-    root: PathBuf,
-    cargo: PathBuf,
-    affected: BTreeSet<String>,
-    snapshot: rust_cargo_proof::Snapshot,
-    source_lease: rust_cargo_proof::SourceLease,
-}
-
-impl CargoProbe {
-    pub(crate) async fn settle(
-        self,
-        turn: &TurnContext,
-        launch: Option<codex_utils_pty::process_observation::ProcessStartSnapshot>,
-        output: Arc<crate::unified_exec::ProcessOutputSnapshot>,
-    ) {
-        let Some(launch) = launch else { return; };
-        if launch.requested_root_starts_observed != 1 || launch.dropped_details != 0
-            || !output.output_closed || !output.streams_are_exact
-        {
-            return;
-        }
-        let Some(image) = launch.roots.iter()
-            .find(|start| start.role == codex_utils_pty::process_observation::ProcessRole::RequestedRoot)
-            .filter(|start| start.os_pid.is_some())
-            .and_then(|start| start.resolved_executable.as_ref())
-        else { return; };
-        let image = PathBuf::from(image);
-        let Self { version, root, cargo, affected, snapshot, source_lease } = self;
-        let snapshot = bounded(move || {
-            let _source_lease = source_lease;
-            let actual = std::fs::canonicalize(image).ok()?;
-            if std::fs::canonicalize(cargo).ok()? != actual
-                || !snapshot.accept(&output.stdout) || !snapshot.is_current()
-            {
-                return None;
-            }
-            Some(Arc::new(snapshot))
-        }).await.flatten();
-        if let (Some(state), Some(snapshot)) = (turn.extension_data.get::<TurnLedger>(), snapshot) {
-            let mut pending = state.0.pending();
-            if pending.version == version {
-                pending.cargo.insert(root, (affected, snapshot));
+                // A later negative observation must not leave a previous pass live.
+                for (key, revision) in self.observations {
+                    if accepted {
+                        pending.observed.insert(key, revision);
+                    } else {
+                        pending.observed.remove(&key);
+                    }
+                }
+                pending.observation_version = pending.observation_version.saturating_add(1);
             }
         }
     }

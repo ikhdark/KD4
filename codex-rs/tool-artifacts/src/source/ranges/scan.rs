@@ -125,10 +125,21 @@ impl Index {
         if index.searches.is_empty() && index.boundaries.is_empty() {
             return Ok(index);
         }
-        if size.saturating_mul(index.searches.len().max(1) as u64) > 512 * 1024 * 1024 {
-            index.refusal = Some("Live line/search scan exceeds 512 MiB; split searches or use revision-guarded bytes.");
+        const SCAN_BYTES: u64 = 512 * 1024 * 1024;
+        if size > SCAN_BYTES {
+            index.refusal = Some("Live line/search scan exceeds 512 MiB; use revision-guarded bytes.");
             return Ok(index);
         }
+        // One streaming pass serves the line windows and as many independent
+        // searches as the aggregate budget allows. Retain invalid diagnostics;
+        // the caller returns individual cursors for the unscanned suffix.
+        let mut available = SCAN_BYTES / size.max(1);
+        index.searches.retain(|_, hits| {
+            if hits.is_err() { return true; }
+            if available == 0 { return false; }
+            available -= 1;
+            true
+        });
         let mut starts = vec![0usize];
         let mut first_line = 1;
         let mut base = 0;

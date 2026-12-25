@@ -10,6 +10,7 @@
 mod analysis;
 mod filesystem;
 mod references;
+mod rust_owner;
 
 use analysis::Unrelated;
 use analysis::analyze;
@@ -41,7 +42,7 @@ const DEPTH_LIMIT: usize = 48;
 const INVENTORY_LIMIT: usize = 8_192;
 pub(super) const PER_FILE_LIMIT: usize = 2 * 1024 * 1024;
 const BYTE_LIMIT: usize = 128 * 1024 * 1024;
-const TRANSITION_LIMIT: usize = 64;
+pub(super) const TRANSITION_LIMIT: usize = 64;
 const TOKEN_LIMIT: usize = 1_024;
 const MATCH_LIMIT: usize = 8_192;
 const DIAGNOSTIC_LIMIT: usize = 48;
@@ -66,6 +67,12 @@ pub(super) struct Transition {
     pub default_key: Option<String>,
 }
 
+impl Transition {
+    pub(super) fn name_only(&self) -> bool {
+        self.kind == Kind::Symbol && self.new.is_none()
+    }
+}
+
 pub(super) const GENERATED_RESULTS: &str = "KD4binarybench/astra-high/results/kd4";
 
 /// The same operation scope governs projection, guarded readback and
@@ -74,11 +81,14 @@ pub(super) const GENERATED_RESULTS: &str = "KD4binarybench/astra-high/results/kd
 pub(super) struct SourceScope {
     pub(super) prune_results: bool,
     pub(super) large_js: BTreeSet<String>,
+    /// Recompute the same bounded name census on current manifest metadata.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    rust_inputs: BTreeSet<String>,
 }
 
 impl SourceScope {
     pub(super) fn legacy(&self) -> bool {
-        !self.prune_results && self.large_js.is_empty()
+        !self.prune_results && self.large_js.is_empty() && self.rust_inputs.is_empty()
     }
 
     pub(super) fn image_limit(&self, path: &str) -> usize {
@@ -93,6 +103,7 @@ impl SourceScope {
 pub(super) struct Scan {
     pub edits: Vec<Edit>,
     pub diagnostics: Vec<String>,
+    pub(super) unresolved: bool,
     pub unrelated: Vec<String>,
     pub proven_directories: Vec<Transition>,
     expected: BTreeMap<String, Hash>,
@@ -192,6 +203,7 @@ struct Notes {
     entries: Vec<String>,
     overflow: usize,
     gap: Option<CoverageGap>,
+    unresolved: bool,
 }
 
 impl Notes {
@@ -222,6 +234,11 @@ impl Notes {
     }
 
     fn at(&mut self, path: &str, detail: &str) {
+        self.unresolved = true;
+        self.notice(path, detail);
+    }
+
+    fn notice(&mut self, path: &str, detail: &str) {
         fn bounded(value: &str) -> String {
             const WIDTH: usize = 300;
             if value.chars().nth(WIDTH).is_none() {
@@ -237,7 +254,7 @@ impl Notes {
     }
 
     fn gap(&mut self, path: &str, detail: &str) {
-        // This survives diagnostic sampling and name-only transition filtering.
+        // This survives diagnostic sampling and advisory name matches.
         self.gap.get_or_insert_with(|| CoverageGap::new(detail));
         self.at(path, detail);
     }
@@ -395,11 +412,11 @@ pub(super) fn endpoint_hash(root: &Path, path: &str) -> Option<Hash> {
 
 pub(super) fn diagnostic_program_hash(path: &Path) -> Option<Hash> {
     const MAX: u64 = 256 * 1024 * 1024;
-    let before = fs::symlink_metadata(path).ok()?;
-    if !before.is_file() || reparse(&before) || before.len() > MAX {
+    let (file, before) = codex_file_system::open_guarded_file_no_follow(path).ok()?;
+    if before.len() > MAX {
         return None;
     }
-    stable_open_file_hash(&fs::File::open(path).ok()?, &before, MAX)
+    stable_open_file_hash(&file, &before, MAX)
 }
 
 // Both callers bound the preimage before hashing. Read one byte past the
@@ -455,45 +472,6 @@ impl RelativeTargets<'_> {
     }
 }
 
-// Name-only transitions never authorize edits. Limit their lexical search
-// to the package (or enclosing Cargo workspace), not unrelated checkouts
-// embedded in the same Git tree. Keep all paths checkout-relative so guards,
-// leases and post-write verification share the original endpoint identity.
-fn rust_symbol_prefix(
-    root: &Path,
-    projected: &BTreeMap<String, Option<String>>,
-) -> Option<String> {
-    let mut owner = None;
-    for (path, body) in projected {
-        if body.is_none() || !valid_path(path) || !path.ends_with(".rs") {
-            return None;
-        }
-        let project = super::rust_cargo_proof::project_root(root, path)?;
-        if project == root || !root.join(path).starts_with(&project)
-            || owner.as_ref().is_some_and(|prior| prior != &project)
-        {
-            return None;
-        }
-        owner = Some(project);
-    }
-    let owner = owner?;
-    let prefix = owner.strip_prefix(root).ok()?.to_str()?.replace('\\', "/");
-    if !valid_path(&prefix) || prefix.split('/').count() >= DEPTH_LIMIT
-        || prefix.match_indices('/').any(|(i, _)| pruned(&key(&prefix[..i])))
-        || pruned(&key(&prefix))
-    {
-        return None;
-    }
-    // project_root conservatively retains unclassifiable manifest owners
-    // for Cargo proof. They cannot justify narrowing a reference census.
-    let manifest = diagnostic_read(root, &format!("{prefix}/Cargo.toml"), 32 * 1024)?;
-    let manifest = toml::from_str::<toml::Value>(std::str::from_utf8(&manifest).ok()?).ok()?;
-    (manifest.get("workspace").is_some_and(toml::Value::is_table)
-        || manifest.get("package").is_some_and(|package| {
-            package.get("name").is_some_and(toml::Value::is_str) && package.get("workspace").is_none()
-        })).then_some(prefix)
-}
-
 pub(super) fn scan(
     root: &Path,
     transitions: &[Transition],
@@ -515,15 +493,21 @@ pub(super) fn scan(
         root, case: &case, projection: projected.iter().map(|(path, text)| (case.path(path), text)).collect(),
         checked: BTreeMap::new(),
     };
+    let mut rust_inputs = scope.rust_inputs.clone();
     let prefix = if proven_directories.is_empty()
-        && transitions.iter().all(|change| change.kind == Kind::Symbol && change.new.is_none())
+        && transitions.iter().all(Transition::name_only)
     {
-        rust_symbol_prefix(root, projected).unwrap_or_default()
+        if !projected.is_empty() && projected.values().all(Option::is_some) {
+            rust_inputs = projected.keys().cloned().collect();
+        }
+        rust_owner::prefix(root, &rust_inputs).unwrap_or_default()
     } else {
         String::new()
     };
     if !prefix.is_empty() {
-        notes.at(&prefix, "Rust name search limited to this Cargo owner; other packages not certified");
+        notes.notice(&prefix, "Rust name search limited to this manifest owner; other packages not certified");
+    } else {
+        rust_inputs.clear();
     }
     let census = inventory(root, &prefix, &case, scope, &mut notes);
     let census_complete = notes.gap.is_none();
@@ -706,12 +690,13 @@ pub(super) fn scan(
     let membership_complete = census_complete && expected.len() == eligible_count;
     Scan {
         edits,
+        unresolved: notes.unresolved,
         diagnostics: notes.finish(),
         expected,
         original,
         deleted,
         gap,
-        scope: scope.clone(),
+        scope: SourceScope { rust_inputs, ..scope.clone() },
         membership_complete,
         inventory_prefix: Some(prefix),
         unrelated: unrelated.finish(),
@@ -728,6 +713,11 @@ fn replace_prefix(path: &str, offset: usize, new: &str) -> String {
 }
 
 fn detail(path: &str, source: &str, offset: usize, message: &str, notes: &mut Notes) {
+    notes.unresolved = true;
+    advisory_detail(path, source, offset, message, notes);
+}
+
+fn advisory_detail(path: &str, source: &str, offset: usize, message: &str, notes: &mut Notes) {
     if notes.entries.len() == DIAGNOSTIC_LIMIT {
         notes.overflow += 1;
         return;
@@ -737,7 +727,7 @@ fn detail(path: &str, source: &str, offset: usize, message: &str, notes: &mut No
         .filter(|byte| **byte == b'\n')
         .count()
         + 1;
-    notes.at(path, &format!("line {line}: {message}"));
+    notes.notice(path, &format!("line {line}: {message}"));
 }
 
 fn projected_only(
@@ -772,6 +762,7 @@ fn projected_only(
         gap: notes.gap.take(),
         scope: scope.clone(),
         membership_complete: false,
+        unresolved: notes.unresolved,
         diagnostics: notes.finish(),
         expected,
         original: BTreeMap::new(),

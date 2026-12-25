@@ -16,6 +16,7 @@ pub(crate) mod router;
 pub(crate) mod runtimes;
 pub(crate) mod sandboxing;
 pub(crate) use codex_command_analysis::shell_output_summary;
+pub(crate) mod reruns;
 pub(crate) mod source_changes;
 pub(crate) mod source_path_repair;
 pub(crate) mod spec_plan;

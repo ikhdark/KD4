@@ -111,7 +111,7 @@ pub(crate) struct UnifiedExecProcess {
     pub(crate) environment: std::sync::OnceLock<crate::session::turn_context::TurnEnvironment>,
     // Host-observed launch acknowledgement, before output readers or startup
     // reporting can wait.
-    launch_observed_at: std::time::Instant,
+    pub(super) launch_observed_at: std::time::Instant,
     incarnation: std::sync::OnceLock<uuid::Uuid>,
     pub(super) result_scope: std::sync::OnceLock<Arc<crate::tools::context::BoundSearch>>,
     validation: std::sync::OnceLock<crate::validation::CommandValidation>,
@@ -142,7 +142,6 @@ pub(crate) struct UnifiedExecProcess {
     state_rx: watch::Receiver<ProcessState>,
     terminal_completion: StdMutex<Option<TerminalCompletionReceiver>>,
     native_validation_proof: std::sync::OnceLock<crate::validation_task::ExecCompilationProof>,
-    cargo_reconciliation_probe: std::sync::Mutex<Option<crate::tools::source_path_repair::completion::CargoProbe>>,
     raw_output_artifact: Option<Arc<Mutex<RawOutputArtifact>>>,
     raw_output_target: Option<RawOutputArtifact>,
     artifact_ready: CancellationToken,
@@ -275,7 +274,6 @@ impl UnifiedExecProcess {
             state_rx,
             terminal_completion: StdMutex::new(None),
             native_validation_proof: std::sync::OnceLock::new(),
-            cargo_reconciliation_probe: std::sync::Mutex::new(None),
             raw_output_target: raw_output_artifact.clone(),
             raw_output_artifact: raw_output_artifact.map(|artifact| Arc::new(Mutex::new(artifact))),
             artifact_ready: CancellationToken::new(),

@@ -78,9 +78,19 @@ pub const NATIVE_EXIT_CODE_PROLOGUE: &str = "$global:LASTEXITCODE = $null\n";
 /// one (not found, cmdlet error) still exits 1, and success still exits 0.
 pub const NATIVE_EXIT_CODE_EPILOGUE: &str = "\n$codexCommandSucceeded = $?; $codexNativeExitCode = $global:LASTEXITCODE\nif (-not $codexCommandSucceeded) { if ($codexNativeExitCode -is [int] -and $codexNativeExitCode -ne 0) { exit $codexNativeExitCode }; exit 1 }";
 
-/// `pwsh -Command` reports every failing native exit code as 1, which hides codes
-/// such as a validation runner's 75 ("busy, pending"). When the original script is
-/// one plain command line ending the spawned script, keep that command's exit code.
+/// `pwsh -Command` reports every failing native exit code as 1. Keep the code of
+/// the script's last command. A position-sensitive header is left as written.
+pub fn script_with_native_exit_code(script: &str) -> std::borrow::Cow<'_, str> {
+    if has_powershell_preamble(script.trim_start()) {
+        script.into()
+    } else {
+        format!("{NATIVE_EXIT_CODE_PROLOGUE}{script}{NATIVE_EXIT_CODE_EPILOGUE}").into()
+    }
+}
+
+/// A reduced exit code hides codes such as a validation runner's 75 ("busy,
+/// pending"). When the original script is one plain command line ending the
+/// spawned script, keep that command's exit code.
 /// Apply only at launch, after approval and classification saw the original script.
 /// Returns `None` when the script does not qualify or does not end `command`.
 pub fn preserve_powershell_native_exit_code(
@@ -92,9 +102,7 @@ pub fn preserve_powershell_native_exit_code(
     }
     let extracted = extract_powershell_command_details(command)?;
     let preamble = extracted.script.strip_suffix(original_script)?;
-    let script = format!(
-        "{preamble}{NATIVE_EXIT_CODE_PROLOGUE}{original_script}{NATIVE_EXIT_CODE_EPILOGUE}"
-    );
+    let script = format!("{preamble}{}", script_with_native_exit_code(original_script));
     Some(extracted.with_script(command, &script))
 }
 

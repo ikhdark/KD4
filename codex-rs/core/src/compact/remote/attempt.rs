@@ -5,12 +5,15 @@ use super::history::REMOTE_COMPACTION_TRANSPORT_RESERVE_TOKENS;
 use super::history::remote_compaction_input_limit;
 use super::history::trim_function_call_history_to_fit_context_window_for_prompt;
 use super::prepare_v2_retained_input_source;
+use super::request_checkpoint_beside_turn;
 use super::run_remote_compaction_request_v2;
 use crate::Prompt;
 use crate::client::ModelClientSession;
 use crate::compact::analytics::CompactionAnalyticsDetails;
+use crate::context_manager::ContextManager;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::responses_metadata::CompactionTurnMetadata;
+use crate::responses_retry::AccountChangeIdentity;
 use crate::responses_retry::ResponsesRecoveryWait;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -19,14 +22,31 @@ use crate::session::turn::build_projected_prompt;
 use crate::session::turn::built_tools;
 use crate::session::turn::prompt_token_estimates;
 use crate::session::turn::validation_mode_base_instructions;
+use crate::tools::ToolRouter;
+use crate::turn_timing::TurnTimingState;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::TokenUsage;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-pub(super) struct RemoteCompactV2Attempt {
-    pub(super) source_history: crate::context_manager::ContextManager,
+/// How the provider request relates to the turn.
+pub(in crate::compact) enum RequestLane<'a> {
+    /// The turn waits for it, with the retries and notices of its own requests.
+    Turn(&'a mut ResponsesRecoveryWait),
+    /// The turn goes on meanwhile. One silent attempt with the tools of the last
+    /// request, so that its cached prefix is reused.
+    Beside {
+        tool_router: &'a Arc<ToolRouter>,
+        timing: &'a Arc<TurnTimingState>,
+    },
+}
+
+pub(in crate::compact) struct RemoteCompactV2Attempt {
+    /// The history that the checkpoint replaces.
+    pub(in crate::compact) source_history: ContextManager,
+    /// Only this account can read the checkpoint.
+    pub(in crate::compact) account: Option<AccountChangeIdentity>,
     pub(super) retained_input: crate::compact::history::TaskInputCheckpoint,
     pub(super) compaction_output: ResponseItem,
     pub(super) token_usage: Option<TokenUsage>,
@@ -35,26 +55,31 @@ pub(super) struct RemoteCompactV2Attempt {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_remote_compact_v2_attempt(
+pub(in crate::compact) async fn run_remote_compact_v2_attempt(
     sess: &Arc<Session>,
     step_context: &Arc<StepContext>,
     client_session: Option<&mut ModelClientSession>,
     compaction_metadata: CompactionTurnMetadata,
     analytics_details: &mut CompactionAnalyticsDetails,
-    recovery_wait: &mut ResponsesRecoveryWait,
+    source_history: ContextManager,
+    lane: RequestLane<'_>,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<RemoteCompactV2Attempt> {
     let turn_context = &step_context.turn;
-    let source_history = sess.clone_history().await;
     let mut history = source_history.clone();
     // The turn's own rendered instructions, so the compaction request shares its cached prefix.
     let base_instructions = validation_mode_base_instructions(turn_context).await.as_ref().clone();
-    let tool_router = built_tools(
-        sess.as_ref(),
-        step_context,
-        cancellation_token,
-    )
-    .await?;
+    let tool_router = match &lane {
+        RequestLane::Turn(_) => {
+            built_tools(
+                sess.as_ref(),
+                step_context,
+                cancellation_token,
+            )
+            .await?
+        }
+        RequestLane::Beside { tool_router, .. } => Arc::clone(tool_router),
+    };
     let mut owned_client_session = None;
     let client_session = match client_session {
         Some(client_session) => client_session,
@@ -318,23 +343,42 @@ pub(super) async fn run_remote_compact_v2_attempt(
         CodexResponsesRequestKind::Compaction(compaction_metadata),
     );
     prompt.stream_progress_timeout = Some(super::remote_compaction_progress_timeout());
-    let compaction_output_result = run_remote_compaction_request_v2(
-        sess,
-        turn_context.as_ref(),
-        request_effort,
-        client_session,
-        &prompt,
-        &responses_metadata,
-        recovery_wait,
-        cancellation_token,
-    )
-    .await;
+    let compaction_output_result = match lane {
+        RequestLane::Turn(recovery_wait) => {
+            run_remote_compaction_request_v2(
+                sess,
+                turn_context.as_ref(),
+                request_effort,
+                client_session,
+                &prompt,
+                &responses_metadata,
+                recovery_wait,
+                cancellation_token,
+            )
+            .await
+        }
+        RequestLane::Beside { timing, .. } => {
+            request_checkpoint_beside_turn(
+                sess,
+                turn_context.as_ref(),
+                request_effort,
+                client_session,
+                &prompt,
+                &responses_metadata,
+                timing,
+                cancellation_token,
+            )
+            .await
+        }
+    };
     let RemoteCompactionV2Output {
         compaction_output,
         token_usage,
     } = compaction_output_result?;
+    let account = client_session.dispatched_account().cloned();
     Ok(RemoteCompactV2Attempt {
         source_history,
+        account,
         retained_input,
         compaction_output,
         token_usage,

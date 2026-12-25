@@ -11,6 +11,9 @@ function cleanCommandExit(receipt) {
   return receipt.exit_code === 0 && receipt.success !== false && canCheckCommandExit(receipt);
 }
 
+// Private bridge to the batch installer's bounded, indexed settlement.
+let collectCommandGroup;
+
 function installCommandCollection({
   integer, capped, bytes, capability, nativeIsArray, arrayPush, arrayMap, arrayEvery,
   defineProperty, nativeStringify,
@@ -56,17 +59,64 @@ function installCommandCollection({
       }
     },
   });
+
+  const retainInput = (error, receipt) => Object.assign(error, {
+    evidence: { success: false, terminal: receipt, observations: [receipt] },
+  });
+  const snapshotInput = receipt => {
+    try {
+      return copyCommandPacket(receipt);
+    } catch (cause) {
+      // Do not read untrusted fields from a packet that failed the plain-data
+      // check. Retain the caller's exact object without invoking accessors.
+      throw retainInput(new Error("could not snapshot the command receipt; inspect the retained receipt before resuming",
+        { cause }), receipt);
+    }
+  };
+
+  collectCommandGroup = (receipts, options, settle) => {
+    // Snapshot every input before any progress callback or poll. Reject every
+    // occurrence of an ambiguous live owner, but still drain unrelated owners.
+    const owners = new Map();
+    const inputs = arrayMap(receipts, initial => {
+      try {
+        const packet = snapshotInput(initial);
+        if (!packet || typeof packet !== "object" || nativeIsArray(packet))
+          throw retainInput(new TypeError("expected an original command receipt"), packet);
+        if (packet.session_id == null) return { packet };
+        const owner = packet.session_capabilities?.incarnation;
+        if (typeof owner !== "string" || !owner || owner.includes("\0"))
+          throw retainInput(new TypeError("missing command incarnation"), packet);
+        owners.set(owner, (owners.get(owner) ?? 0) + 1);
+        return { packet, owner };
+      } catch (reason) {
+        return { reason };
+      }
+    });
+    return settle(inputs, input => {
+      if (Object.hasOwn(input, "reason")) throw input.reason;
+      const { packet, owner } = input;
+      if (owner !== undefined && owners.get(owner) !== 1)
+        throw retainInput(new TypeError("duplicate command incarnation; no poll issued for this owner"), packet);
+      return collectCommand(packet, options, [], [packet]);
+    });
+  };
+
   const closedRecovery = "; retain these observations, do not restart the command";
   // Keep native observations short enough to renew before the cell idle
   // handoff. Only an unattended collector owns the longer wall-clock budget.
   const commandWindowMs = 300_000;
   const unattendedCollectionMs = 60 * 60 * 1000;
-  async function collectCommand(
-      initial,
-      { max_observations = 256, max_wait_ms, max_bytes = 4 * 1024 * 1024,
-        on_progress, expected_exit_code, recover_streams = false } = {},
-      prior = [],
-    ) {
+  async function collectCommand(initial, options = {}, prior = [], snapshots) {
+      let max_observations, max_wait_ms, max_bytes, on_progress, expected_exit_code, recover_streams;
+      try {
+        ({ max_observations = 256, max_wait_ms, max_bytes = 4 * 1024 * 1024,
+          on_progress, expected_exit_code, recover_streams = false } = options);
+      } catch (cause) {
+        // An option getter can throw the same object for multiple siblings.
+        // Never replace its evidence or alias one sibling's receipt to another.
+        throw retainInput(new TypeError("could not read command collection options", { cause }), initial);
+      }
       try {
         integer(max_observations, 1, 1024, "max_observations");
         if (max_wait_ms !== undefined)
@@ -85,8 +135,7 @@ function installCommandCollection({
       } catch (error) {
         // The producer may already be running. A bad collection option must
         // not erase the caller's only receipt or invite a second launch.
-        error.evidence = { success: false, terminal: initial, observations: [initial] };
-        throw error;
+        throw retainInput(error, initial);
       }
       // Capture the host's steady clock for this observation chain. Wall-clock
       // corrections must not lengthen the budget or invalidate a live handle.
@@ -104,8 +153,10 @@ function installCommandCollection({
       // fields can be larger than this explicitly scoped retained-byte budget.
       let observationBytes = 0;
       const evidenceFramingBytes = bytes('{"observations":[]}');
-      let nextPrior = 0;
-      let current = prior[0] ?? initial;
+      // A group has already captured these exact packets for owner preflight.
+      const queued = snapshots ?? arrayMap([...prior, initial], snapshotInput);
+      let nextPrior = 1;
+      let current = queued[0];
       let session;
       let incarnation;
       const reject = (message, evidence, code = ToolFailureCode.Failed, cause) => {
@@ -151,18 +202,6 @@ function installCommandCollection({
         };
         throw error;
       };
-      // Only launch and previously published packets can have external aliases.
-      let queued;
-      try {
-        queued = arrayMap([...prior, initial], copy => copyCommandPacket(copy));
-        current = queued[nextPrior++];
-      } catch (cause) {
-        // Do not read untrusted fields from a packet that failed the plain-data
-        // check. Retain the caller's exact object without invoking accessors.
-        const error = new Error("could not snapshot the command receipt; inspect the retained receipt before resuming", { cause });
-        error.evidence = { success: false, terminal: current, observations: [current] };
-        throw error;
-      }
       while (true) {
         arrayPush(observations, current);
         const evidence = { terminal: current, observations };

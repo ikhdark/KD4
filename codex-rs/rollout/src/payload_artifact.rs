@@ -17,6 +17,7 @@ mod hydration;
 mod plain_replay;
 mod replay_chunks;
 mod replay_wire_splice;
+mod verification;
 
 pub use collection::{collect_home_payloads, home_retention_enabled};
 pub use dependencies::PayloadDependencyVersion;
@@ -35,6 +36,7 @@ pub(crate) use hydration::HydratedRecord;
 pub(crate) use hydration::hydrate_line;
 pub(crate) use hydration::hydrate_record;
 pub(crate) use hydration::time_append_stage;
+pub use verification::hydrate_verification_line;
 
 const MAX_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
 pub(crate) const INLINE_BYTES: usize = 8 * 1024;

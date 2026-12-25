@@ -466,6 +466,10 @@ impl SessionState {
             .ensure_server_observed_prefill_from_usage(usage);
     }
 
+    pub(crate) fn restore_auto_compact_window_prefill(&mut self, tokens: i64) {
+        self.auto_compact_window.restore_server_observed_prefill(tokens);
+    }
+
     pub(crate) fn set_auto_compact_window_estimated_prefill(&mut self, tokens: i64) {
         self.auto_compact_window.set_estimated_prefill(tokens);
     }
@@ -531,6 +535,11 @@ impl SessionState {
             info.replace_last_usage_preserving_context(&receipt.usage);
         }
         Some(info)
+    }
+
+    /// The account that the latest turn request was sent with.
+    pub(crate) fn rate_limit_account(&self) -> Option<&crate::responses_retry::AccountChangeIdentity> {
+        self.rate_limit_account.as_ref()
     }
 
     pub(crate) fn bind_rate_limit_account(

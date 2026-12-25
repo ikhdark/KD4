@@ -72,6 +72,36 @@ impl RangeReadOptions<'_> {
     }
 }
 
+fn live_output(path: &PathUri, environment_id: &str, revision: &str, size: u64) -> Value {
+    json!({
+        "path":path.inferred_native_path_string(), "canonical_uri":path.to_string(),
+        "environment_id":environment_id, "read_mode":super::ReadMode::ByteRanges,
+        "selector_coordinate_space":super::encoding::SelectorCoordinateSpace::SourceBytes,
+        "file_revision":revision, "file_bytes":size,
+        "retained_bytes":0, "retained_artifact_complete":false,
+        "delivery_note":"Live ranges, not a snapshot. Pass file_revision as if_file_revision to read_file for continuations or missing_context; it is not a content hash.",
+    })
+}
+
+/// Reuse the already acquired oversize diagnostic. Never display a binary
+/// prefix, split a scalar or claim that the rest of the file is text.
+pub fn text_preview(
+    path: &PathUri,
+    environment_id: &str,
+    prefix: &codex_file_system::FileRangeRead,
+) -> Option<Value> {
+    let size = prefix.file_bytes;
+    let requested = (0, size);
+    let row = range_row(0, requested, &prefix.bytes, size, None, path, Some(&prefix.revision));
+    if row["complete"] != false || row["text"].as_str()?.is_empty() {
+        return None;
+    }
+    let mut output = live_output(path, environment_id, &prefix.revision, size);
+    output["results"] = Value::Array(vec![row]);
+    update_range_coverage(&mut output, &[requested], size, None)?;
+    Some(output)
+}
+
 pub async fn read_ranges(
     args: RangeReadOptions<'_>,
     cancellation_token: &CancellationToken,
@@ -180,17 +210,10 @@ pub async fn read_ranges(
     if cancellation_token.is_cancelled() {
         return Err(cancelled());
     }
-    let file_bytes = reader.size;
-    let revision = reader.revision;
-    let mut output = json!({
-        "path":path.inferred_native_path_string(), "canonical_uri":path.to_string(),
-        "environment_id":environment_id, "read_mode":super::ReadMode::ByteRanges,
-        "selector_coordinate_space":super::encoding::SelectorCoordinateSpace::SourceBytes,
-        "file_revision":revision, "file_bytes":file_bytes,
-        "retained_bytes":0, "retained_artifact_complete":false,
-        "results":results,
-        "delivery_note":"Live byte ranges, not a retained snapshot. file_revision guards later pages against metadata changes; it is not a content hash.",
-    });
+    let size = reader.size.ok_or_else(missing_size)?;
+    let revision = reader.revision.as_deref().ok_or_else(|| error("missing byte-range revision".into()))?;
+    let mut output = live_output(path, environment_id, revision, size);
+    output["results"] = Value::Array(results);
     if let Some(hash) = readback_sha256 {
         output["readback_sha256"] = json!(hash);
     }
@@ -198,7 +221,7 @@ pub async fn read_ranges(
         output["encoding"] = json!(encoding);
     }
     let update = |output: &mut Value| {
-        update_range_coverage(output, &requested, file_bytes, revision.as_deref(), args.encoding)
+        update_range_coverage(output, &requested, size, args.encoding)
             .ok_or_else(|| error("invalid byte range coverage metadata".into()))
     };
     update(&mut output)?;
@@ -230,7 +253,6 @@ pub async fn read_ranges(
     }
 
     if let Some(first) = output["results"].get(0) {
-        let size = file_bytes.ok_or_else(missing_size)?;
         let selected_end = requested[0].1.min(size);
         let bytes = if let Some(body) = first["text"].as_str() {
             body.as_bytes().to_vec()
@@ -249,7 +271,7 @@ pub async fn read_ranges(
             len = len.div_ceil(2).min(len - 1);
             output["results"][0] = range_row(
                 0, requested[0], &bytes[..len], selected_end, args.encoding,
-                path, revision.as_deref(),
+                path, Some(revision),
             );
             update(&mut output)?;
             if args.fits(&output) {
@@ -339,8 +361,7 @@ fn live_file_complete(rows: &[Value], size: u64) -> bool {
 fn update_range_coverage(
     output: &mut Value,
     requested: &[(u64, u64)],
-    file_bytes: Option<u64>,
-    revision: Option<&str>,
+    size: u64,
     encoding: Option<ByteEncoding>,
 ) -> Option<()> {
     let results = output["results"].as_array()?;
@@ -350,23 +371,29 @@ fn update_range_coverage(
         json!({"kind":"bytes", "start":start, "end":end})
     }));
 
-    let file_complete = file_bytes.is_some_and(|size| live_file_complete(results, size));
+    let file_complete = live_file_complete(results, size);
     let complete = pending.is_empty();
     output["complete"] = json!(complete);
     output["delivered_selection_complete"] = json!(complete);
     output["selection_status"] = json!(crate::selector::selection_status_from_outcomes(complete, true, complete));
     output["file_complete"] = json!(file_complete);
-    if !complete {
+    set_recovery(output, pending, encoding);
+    Some(())
+}
+
+// A live cursor always carries the exact revision of the opened source.
+// Empty selector lists must never turn into default whole-file previews.
+fn set_recovery(output: &mut Value, pending: Vec<Value>, encoding: Option<ByteEncoding>) {
+    if !pending.is_empty() {
         let mut arguments = json!({
             "path":output["path"],
-            "if_file_revision":revision, "selectors":pending,
+            "if_file_revision":output["file_revision"], "selectors":pending,
         });
         if let Some(encoding) = encoding {
             arguments["encoding"] = json!(encoding);
         }
         output["range_recovery"] = json!({"tool":"read_file", "arguments":arguments});
-    } else {
-        output.as_object_mut()?.remove("range_recovery");
+    } else if let Some(fields) = output.as_object_mut() {
+        fields.remove("range_recovery");
     }
-    Some(())
 }

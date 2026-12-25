@@ -41,12 +41,29 @@
         throw new TypeError("local steps cannot depend on a decision that has not been made");
       }
 
-      const results = await graph([...steps, ...leaves], { concurrency });
+      let results;
+      try {
+        results = await graph([...steps, ...leaves], { concurrency });
+      } catch (error) {
+        // Keep successful decision inputs usable after an unrelated failure.
+        // The canonical graph attachment already owns their (possibly large)
+        // values; retain the reason there without duplicating that evidence.
+        if (blockedGraphValues.has(error) && blockedGraphValues.has(error.results)) {
+          for (const [id, reason] of reasons) {
+            const row = error.results[id];
+            if (row?.status === BatchStatus.Fulfilled && row.value !== null)
+              row.decision_reason = reason;
+          }
+        }
+        throw error;
+      }
       const handoff = leaves.flatMap(({ id }) => {
         const evidence = results[id].value;
         return evidence === null ? [] : [{ id, reason: reasons.get(id), evidence }];
       });
-      return { state: handoff.length ? "decision_required" : "settled", decisions: handoff, results };
+      const result = { state: handoff.length ? "decision_required" : "settled", decisions: handoff, results };
+      if (handoff.length) blockedGraphValues.add(result);
+      return result;
     },
   });
 })();

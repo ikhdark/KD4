@@ -113,20 +113,25 @@ impl PlanLineage {
     pub fn review_counts(&self, inherited: &BTreeSet<String>) -> serde_json::Value {
         let mut prior = 0;
         let mut dispatch = 0;
-        let mut bound = 0;
+        let mut checks = 0;
+        let mut inspections = 0;
         for (id, row) in &self.requirements {
             if inherited.contains(id) {
                 prior += 1;
             } else if id.strip_prefix(INVENTORY_ID_PREFIX).is_some_and(|name| name.starts_with(DELEGATION_ID_PREFIX)) {
                 dispatch += 1;
-            } else if row.inventory.as_ref().is_some_and(|entry| {
-                entry.validation_argv.is_some() || entry.worker_evidence.is_some()
-            }) {
-                bound += 1;
+            } else if let Some(entry) = &row.inventory {
+                if entry.validation_argv.is_some() {
+                    checks += 1;
+                } else if entry.worker_evidence.is_some() {
+                    inspections += 1;
+                }
             }
         }
+        let bound = checks + inspections;
         serde_json::json!({
             "inherited":prior, "current_dispatch":dispatch, "current_evidence_bound":bound,
+            "current_evidence_scope":{"check_only":checks, "source_acquisition":inspections},
             "current_declared":self.requirements.len() - prior - dispatch - bound,
         })
     }

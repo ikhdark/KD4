@@ -194,7 +194,7 @@ struct InventoryEntry {
 #[serde(deny_unknown_fields)]
 struct InventoryDispositionUpdate {
     id: String,
-    status: InventoryStatus,
+    status: inventory::DispositionStatus,
     evidence: String,
     validation_receipt_id: Option<String>,
     worker_proof: Option<PlanWorkerProofTarget>,

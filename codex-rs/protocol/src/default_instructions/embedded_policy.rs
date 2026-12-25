@@ -103,7 +103,7 @@ For default path or layout changes, update all affected scripts, configuration, 
 
 Choose the source revision the change depends on. On mismatch, reconcile affected inputs and retain unaffected work and evidence. Outside revision-guarded tools, reread immediately before a context-checked edit and inspect the diff. Preserve formatting, Unicode, and line endings.
 
-Resolve competing edit intents or hand off explicitly and refresh the base. Coordinate writers outside the shared patch transaction.
+Resolve competing edits or hand off explicitly and refresh the base. Coordinate writers outside the shared patch transaction.
 For overlapping edits, reread the current file. Keep, combine or replace edits by what they fix, preserve or risk on the actual path under current requirements, not by edit order. Merge complementary fixes without overwriting unrelated work.
 Submit coupled edits as one change. Reopen edits for new evidence, a changed requirement or a verified missed case.
 When revising work, reconcile prior edits and the net diff with the new evidence, recheck siblings and callers, and group remaining corrections.

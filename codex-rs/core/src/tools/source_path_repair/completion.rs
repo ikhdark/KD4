@@ -17,21 +17,18 @@
 
 mod admission;
 mod probes;
-mod verification;
+mod readback;
 
 pub(crate) use admission::Admission;
 pub(super) use admission::Preparation;
 pub(super) use admission::prepare;
 pub(super) use admission::register;
 
-use verification::composed_operation;
-use verification::current;
-use verification::exact_absence;
-use verification::is_windows_reparse;
-use verification::observe;
+use readback::current;
+use readback::exact_absence;
+use readback::is_windows_reparse;
+use readback::observe;
 
-pub(crate) use probes::CargoProbe;
-pub(crate) use probes::begin_cargo_probe;
 pub(crate) use probes::begin_probe;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use codex_protocol::protocol::{RolloutItem, SessionDiagnosticsItem};
+use codex_verification::reconciliation::{Branch, Contract, Revision as Hash};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -48,7 +46,6 @@ use super::CoverageGap;
 use super::inventory;
 use super::inventory::Kind;
 use super::inventory::Transition;
-use super::rust_cargo_proof;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
@@ -66,25 +63,7 @@ const MAX_ENDPOINTS: usize = 4 * super::FILE_LIMIT;
 const MAX_CONTRACT_BYTES: usize = 32 * 1024;
 const MAX_RECORD_BYTES: usize = 512 * 1024;
 
-type Hash = [u8; 32];
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Contract {
-    from: String,
-    to: String,
-    default: Vec<String>,
-    explicit: Vec<String>,
-    override_path: String,
-    #[serde(default)]
-    preserve: Vec<String>,
-}
-
-impl Contract {
-    fn branches(&self) -> [(&[String], &str); 2] {
-        [(&self.default, &self.to), (&self.explicit, &self.override_path)]
-    }
-}
+type Observations = BTreeMap<(Uuid, usize, Branch), Hash>;
 
 /// Register a version-1 operation with exact checkout-relative transition
 /// endpoints. Use the actual executable reaching the project's resolver,
@@ -165,8 +144,8 @@ struct Operation {
     preservation: BTreeMap<String, Hash>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     rust_consumers: BTreeSet<String>,
-    /// Package ownership is bound before publication. Legacy records used the
-    /// checkout root and keep their original encoding and interpretation.
+    /// Older records grouped the same paths relative to their manifests.
+    /// Retain the exact encoding for custody recovery and net restoration.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     rust_consumer_workspaces: BTreeMap<PathBuf, BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "inventory::SourceScope::legacy")]
@@ -283,11 +262,9 @@ struct Pending {
     version: u64,
     entries: Vec<Entry>,
     history_error: Option<String>,
-    observed: BTreeMap<(Uuid, usize, bool), Hash>,
-    // A completed compile is intentionally ephemeral until native turn
-    // completion commits. After restart, recheck the durable outstanding
-    // patch with a fresh invocation rather than trusting historical output.
-    cargo: BTreeMap<PathBuf, (BTreeSet<String>, Arc<rust_cargo_proof::Snapshot>)>,
+    // Runtime observations are never inferred from historical commands.
+    observed: Observations,
+    observation_version: u64,
 }
 
 impl State {
@@ -299,7 +276,7 @@ impl State {
 impl Pending {
     fn check_probe_compatibility(&self, operation: &Operation) -> io::Result<()> {
         let mut incoming = BTreeMap::new();
-        for (argv, expected) in operation.contracts.iter().flat_map(Contract::branches) {
+        for (_, argv, expected) in operation.contracts.iter().flat_map(Contract::branches) {
             if let Some(prior) = incoming.insert(argv, expected)
                 && prior != expected
             {
@@ -309,7 +286,7 @@ impl Pending {
             }
         }
         if incoming.is_empty() { return Ok(()); }
-        for (argv, prior) in self.entries.iter()
+        for (_, argv, prior) in self.entries.iter()
             .filter_map(|entry| entry.intent.operation.as_ref())
             .filter(|prior| prior.root == operation.root)
             .flat_map(|prior| prior.contracts.iter().flat_map(Contract::branches))
@@ -366,11 +343,6 @@ impl Pending {
                     })
                 });
                 self.observed.retain(|(id, _, _), _| !proofs.contains_key(id));
-                self.cargo.retain(|root, _| {
-                    self.entries.iter().filter_map(|entry| entry.intent.operation.as_ref())
-                        .any(|op| op.rust_consumer_workspaces.contains_key(root)
-                            || (&op.root == root && !op.rust_consumers.is_empty()))
-                });
             }
         }
         self.version = self.version.saturating_add(1);
@@ -553,12 +525,6 @@ async fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> O
     }).await.ok().flatten()
 }
 
-pub(crate) struct Probe {
-    version: u64,
-    expected: String,
-    observations: Vec<((Uuid, usize, bool), Hash)>,
-}
-
 fn can_read(turn: &TurnContext) -> bool {
     turn.file_system_sandbox_policy().has_full_disk_read_access()
         && !matches!(turn.permission_profile(), codex_protocol::models::PermissionProfile::External { .. })
@@ -567,16 +533,12 @@ fn can_read(turn: &TurnContext) -> bool {
 /// Final producer-side checkpoint, after any effectful completion hooks and
 /// immediately before the success candidate is eligible for publication.
 pub(crate) async fn settle_completion(session: &Session, turn: &TurnContext) -> Option<String> {
-    check_completion(session, turn, true).await
-}
-
-async fn check_completion(session: &Session, turn: &TurnContext, close: bool) -> Option<String> {
     if let Err(error) = restore_result(session, turn).await {
         tracing::warn!(target: "codex_core::tools::handlers::source_path_repair::completion", %error, "could not load managed-patch evidence");
         return Some(format!("durable managed-patch evidence could not be recovered: {error}"));
     }
     let state = turn.extension_data.get::<TurnLedger>()?;
-    let (version, entries, observed, cargo) = {
+    let (version, observation_version, entries, observed) = {
         let mut journal = state.0.publication().await;
         if let Err(error) = flush_receipts(session, &state.0, &mut journal.queued).await {
             tracing::warn!(target: "codex_core::tools::handlers::source_path_repair::completion", %error, "could not retry managed-patch evidence persistence");
@@ -592,12 +554,8 @@ async fn check_completion(session: &Session, turn: &TurnContext, close: bool) ->
         if !can_read(turn) {
             return Some("the selected policy does not admit current managed-patch reconciliation".into());
         }
-        (pending.version, pending.entries.clone(), pending.observed.clone(), pending.cargo.clone())
+        (pending.version, pending.observation_version, pending.entries.clone(), pending.observed.clone())
     };
-    // Successful native settlement cannot reconstruct an incomplete
-    // pre-write census: observe() intentionally drops name-only transitions.
-    let incomplete: BTreeSet<_> = entries.iter()
-        .filter_map(|entry| entry.gap.as_ref().map(|_| entry.id)).collect();
     let (entries, plans) = match bounded(move || {
         let plans = rust_restoration::plans(&entries);
         (entries, plans)
@@ -606,18 +564,16 @@ async fn check_completion(session: &Session, turn: &TurnContext, close: bool) ->
         None => return Some("mandatory restoration analysis did not finish within its native bound".into()),
     };
     let restoration = rust_restoration::capture(plans).await;
-    let result = bounded(move || current(entries, observed, cargo, restoration)).await;
+    let result = bounded(move || current(entries, observed, restoration)).await;
     let _journal = state.0.publication().await;
-    if state.0.pending().version != version {
-        return Some("a managed patch changed during completion verification".into());
+    {
+        let pending = state.0.pending();
+        if pending.version != version || pending.observation_version != observation_version {
+            return Some("managed-patch inputs or diagnostic observations changed during readback".into());
+        }
     }
     match result {
-        Some(Ok((proofs, current_revision))) if close => {
-            let record = if incomplete.is_empty() {
-                Record::Closed { proofs, current_revision }
-            } else {
-                Record::SettledWithGaps { proofs, current_revision, incomplete }
-            };
+        Some(Ok(record)) => {
             if let Err(error) = persist(session, &record).await {
                 tracing::warn!(target: "codex_core::tools::handlers::source_path_repair::completion", %error, "managed-patch closure could not be persisted");
                 return Some("managed-patch closure could not be persisted".into());
@@ -625,7 +581,6 @@ async fn check_completion(session: &Session, turn: &TurnContext, close: bool) ->
             state.0.pending().apply(record);
             None
         }
-        Some(Ok(_)) => None,
         Some(Err(issues)) => Some(issues.join("\n- ")),
         None => Some("mandatory managed-patch reconciliation did not finish within its native bound".into()),
     }

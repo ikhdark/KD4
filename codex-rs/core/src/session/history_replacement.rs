@@ -2,6 +2,60 @@ use super::*;
 use crate::rollout::truncation::rollback_target_turn_id;
 use codex_protocol::protocol::CompactedItem;
 use codex_protocol::protocol::ThreadRolledBackEvent;
+use std::sync::atomic::AtomicBool;
+
+/// What a replacement history was made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplacementBasis {
+    /// The whole live history. Anything recorded since makes it stale.
+    WholeHistory,
+    /// A settled beginning of it. What was recorded since follows unchanged.
+    SettledPrefix,
+    /// The history before an unconfirmed early checkpoint. It takes the place of
+    /// that checkpoint; what was recorded since follows unchanged.
+    BeforeUnconfirmed,
+}
+
+impl ReplacementBasis {
+    /// The items recorded after `source`, or `None` when `source` is no longer
+    /// an exact beginning of the live history or a tool call was still open at
+    /// its end: a result must never lose the call it answers.
+    pub(crate) fn newer_items<'a>(
+        self,
+        source: &ContextManager,
+        live: &'a ContextManager,
+    ) -> Option<&'a [ResponseItem]> {
+        if live.history_version() != source.history_version() {
+            return None;
+        }
+        let newer = live.raw_items().strip_prefix(source.raw_items())?;
+        match self {
+            Self::WholeHistory => newer.is_empty().then_some(newer),
+            Self::SettledPrefix | Self::BeforeUnconfirmed => {
+                let start = live.raw_items().len() - newer.len();
+                let pairs = crate::tool_occurrence::pairs(live.raw_items());
+                let settled = newer.iter().enumerate().all(|(offset, item)| {
+                    match crate::tool_occurrence::identity(item) {
+                        Some((_, /*is_call*/ false, _)) => {
+                            pairs[start + offset].is_some_and(|call| call >= start)
+                        }
+                        _ => true,
+                    }
+                });
+                settled.then_some(newer)
+            }
+        }
+    }
+}
+
+/// What follows a checkpoint of an earlier snapshot. Reasoning belongs to the
+/// context it was written in, so it stays behind with that context, as in
+/// OpenAI's own client.
+pub(crate) fn kept_after_checkpoint(newer: &[ResponseItem]) -> impl Iterator<Item = &ResponseItem> {
+    newer
+        .iter()
+        .filter(|item| !matches!(item, ResponseItem::Reasoning { .. }))
+}
 
 impl Session {
     pub(crate) async fn commit_rollback_history(
@@ -75,10 +129,12 @@ impl Session {
         }).await.map_err(std::io::Error::other)?
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn replace_compacted_history(
         self: &Arc<Self>,
         turn_context: &Arc<TurnContext>,
         expected_source_history: ContextManager,
+        basis: ReplacementBasis,
         items: Vec<ResponseItem>,
         (reference_context_item, world_state_baseline, fragment_digests): (
             Option<TurnContextItem>, Option<WorldStateSnapshot>, Vec<ContextFragmentDigest>,
@@ -88,6 +144,8 @@ impl Session {
     ) -> CodexResult<()> {
         let session = Arc::clone(self);
         let turn_context = Arc::clone(turn_context);
+        let write_started = Arc::new(AtomicBool::new(false));
+        let writing = Arc::clone(&write_started);
         let in_flight = DurableHistoryCommitInFlight::begin(&session);
         // Like ordinary ordered history commits, compaction owns its append and
         // publication even if the requesting future is dropped.
@@ -115,13 +173,13 @@ impl Session {
             if cancellation_token.is_cancelled() {
                 return Err(CodexErr::TurnAborted);
             }
-            if source_history.history_version() != expected_source_history.history_version()
-                || source_history.raw_items() != expected_source_history.raw_items()
-            {
+            // Decided under the commit gate, so nothing can be recorded between
+            // this answer and the replacement.
+            let Some(newer) = basis.newer_items(&expected_source_history, &source_history) else {
                 return Err(CodexErr::InvalidRequest(
                     "Conversation history changed during remote compaction; original history was retained.".to_string(),
                 ));
-            }
+            };
             let mut items = items;
             let application_context = session
                 .state
@@ -133,6 +191,7 @@ impl Session {
             // must contain the same policy before delivery is reconciled.
             let insertion_index = items.len().saturating_sub(1);
             items.splice(insertion_index..insertion_index, application_context);
+            items.extend(kept_after_checkpoint(newer).cloned());
             let mut items = Self::assign_missing_response_item_ids(Cow::Owned(items)).into_owned();
             let source_state = serde_json::to_value(&session.state.lock().await.additional_context)
                 .map_err(|error| {
@@ -219,6 +278,7 @@ impl Session {
             if cancellation_token.is_cancelled() {
                 return Err(CodexErr::TurnAborted);
             }
+            writing.store(true, Ordering::Relaxed);
             session
                 .live_thread()
                 .append_compaction_checkpoint_durable(&[
@@ -235,6 +295,14 @@ impl Session {
                 let mut state = session.state.lock().await;
                 super::rollout_persistence::checkpoint_coverage::install(&session, &items, false);
                 state.replace_history(items, None);
+                match basis {
+                    ReplacementBasis::SettledPrefix => {
+                        compact::ahead::installed(&session, source_history, state.clone_history());
+                    }
+                    ReplacementBasis::WholeHistory | ReplacementBasis::BeforeUnconfirmed => {
+                        compact::ahead::replaced(&session);
+                    }
+                }
                 state.restore_auto_compact_window(window_number, window_ids);
                 if let (Some(turn_context_item), Some(snapshot)) =
                     (reference_context_item, world_state_baseline)
@@ -280,5 +348,12 @@ impl Session {
         .map_err(|error| {
             CodexErr::Fatal(format!("compacted history commit task failed: {error}"))
         })?
+        .map_err(|error| match basis {
+            // Nothing was written yet, so a prepared checkpoint is only dropped.
+            ReplacementBasis::SettledPrefix if !write_started.load(Ordering::Relaxed) => {
+                compact::ahead::dropped(error)
+            }
+            _ => error,
+        })
     }
 }

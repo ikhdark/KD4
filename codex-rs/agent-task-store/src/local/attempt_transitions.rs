@@ -132,6 +132,7 @@ impl LocalAgentTaskStore {
                 assignment_id,
                 kind,
                 status: GateStatus::Pending,
+                sealed_receipt_attempt_id: None,
                 reason: "correction attempt requires a new current-attempt verdict".to_string(),
                 waiver_reason: None,
                 evidence_epoch: gate_epoch,

@@ -631,6 +631,16 @@ impl ExecCommandHandler {
         } else {
             None
         };
+        let exact = !invocation_changed && !shell_wrapper_is_owned && !tty && !pipe_stdin
+            && context.env_overrides.is_empty() && command == safety_command;
+        if let ToolCallSource::CodeMode { cell_id, .. } = &context.source
+            && let Some(ledger) = turn.extension_data.get::<codex_verification::ledger::Ledger>()
+        {
+            ledger.bind(cell_id, &call_id, &command, &cwd.inferred_native_path_string(), exact);
+        }
+        crate::tools::reruns::launching(
+            &session, &call_id, &command, native_cwd.as_path(), &effective_environment, exact,
+        ).await;
         let exec_result = manager
             .exec_command(
                 ExecCommandRequest {
@@ -874,6 +884,9 @@ impl ExecCommandHandler {
                 ))
             }
             Err(err) => {
+                if tracked_execution.is_none() {
+                    crate::tools::reruns::not_started(&session, &call_id).await;
+                }
                 let repair = repair_notice
                     .as_deref()
                     .map_or(String::new(), |notice| format!("\n{notice}"));

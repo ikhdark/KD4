@@ -271,7 +271,7 @@ function installPatchPlans({
           throw new Error("invalid deletion preimage");
         parts[position] += old.map(line => "-" + line + "\n").join("");
       };
-      // One read_files call admits 32 paths and 64 line ranges.
+      // Batch up to 32 paths; one read_files call admits 64 line ranges.
       const reads = [];
       if (!preview) for (const [path, removed] of deletions) {
         const edits = draft.update.filter(edit => edit[0] === path);

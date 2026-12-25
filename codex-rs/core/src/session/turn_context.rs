@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 mod construction;
 mod output_schema;
 mod reasoning_effort;
+mod reasoning_summary;
 
 pub(crate) use output_schema::PreparedOutputSchema;
 pub(crate) use reasoning_effort::LateReasoningEffort;
@@ -225,6 +226,7 @@ pub struct TurnContext {
     /// Shared by model variants of this turn; tool dispatch and ordered delivery
     /// access it without entering the synchronous extension type map.
     pub(crate) pending_post_tool_contexts: Arc<Mutex<HashMap<String, PendingToolContext>>>,
+    pub(crate) interventions: codex_verification::intervention::Interventions,
     pub(crate) turn_timing_state: Arc<TurnTimingState>,
     pub(crate) tool_call_acceptance: Arc<crate::state::ToolCallAcceptanceGate>,
     /// Shared across tool calls and model switches; never reset by test failures or edits.

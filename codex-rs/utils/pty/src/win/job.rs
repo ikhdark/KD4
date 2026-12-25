@@ -17,7 +17,9 @@ use winapi::um::winnt::JOB_OBJECT_LIMIT_BREAKAWAY_OK;
 use winapi::um::winnt::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 use winapi::um::winnt::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
 use winapi::um::winnt::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION;
+use winapi::um::winnt::JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION;
 use winapi::um::winnt::JobObjectBasicAccountingInformation;
+use winapi::um::winnt::JobObjectBasicAndIoAccountingInformation;
 use winapi::um::winnt::JobObjectExtendedLimitInformation;
 
 /// Owns a Windows Job Object used to terminate a spawned process tree.
@@ -121,6 +123,25 @@ impl JobObject {
             )
         };
         (queried, accounting.ActiveProcesses)
+    }
+
+    pub(crate) fn usage(&self) -> Option<crate::process::TreeUsage> {
+        // SAFETY: The integer-only structure is valid when zeroed. This owner
+        // retains both the job and the exact accounting output for the query.
+        let mut accounting: JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe {
+            QueryInformationJobObject(
+                self.handle.as_raw_handle().cast(),
+                JobObjectBasicAndIoAccountingInformation,
+                std::ptr::addr_of_mut!(accounting).cast(),
+                std::mem::size_of_val(&accounting) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        (queried != 0).then_some(crate::process::TreeUsage {
+            written_bytes: accounting.IoInfo.WriteTransferCount,
+            processes: accounting.BasicInfo.TotalProcesses,
+        })
     }
 
     fn custody_diagnostic(&self, phase: JobCustodyPhase, flags: u32) -> Option<JobCustodyDiagnostic> {

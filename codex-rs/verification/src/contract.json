@@ -3,7 +3,7 @@
   "properties": {
     "check": {
       "type": "string",
-      "description": "The caller's check code for this verification phase only. Compilation alone does not verify a native consumer."
+      "description": "The caller's check code for this verification phase only. Compilation and Git are checks, not evidence of the consumer's behavior."
     },
     "next_step": {
       "type": "string",

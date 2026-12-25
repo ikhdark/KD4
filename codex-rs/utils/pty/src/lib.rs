@@ -42,6 +42,8 @@ pub use managed_process::install_managed_root_admission_reclaimer;
 #[cfg(windows)]
 pub use managed_process::run_windows_process_operation;
 pub use process::OutputCapture;
+pub use process::ProcessResources;
+pub use process::only_printed;
 /// Handle for interacting with a spawned process (PTY or pipe).
 pub use process::ProcessHandle;
 /// Process signal supported by spawned-process handles.

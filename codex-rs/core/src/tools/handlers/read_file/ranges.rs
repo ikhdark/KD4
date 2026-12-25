@@ -50,18 +50,25 @@ pub(super) async fn read_ranges(
         &invocation.cancellation_token,
         fs, path, sandbox, environment_id,
     ).await?;
-    // The range owner emits this digest only for one delivered original-byte
-    // selection from zero through EOF. A partial page cannot satisfy the pin.
-    let complete_primary_read = output["readback_sha256"].is_string()
-        && invocation.step_context.environments.primary().is_some_and(|primary| {
-            primary.environment_id == environment_id
-        });
-    // A bounded raw page with a recovery cursor remains a successful read.
-    // As with snapshots, report failed selections without rejecting the cell.
-    let success = output["complete"] == true || output["range_recovery"].is_object();
+    deliver(invocation, args, environment_id, output).await
+}
+
+pub(super) async fn deliver(
+    invocation: &ToolInvocation,
+    args: &ReadFileArgs,
+    environment_id: &str,
+    output: serde_json::Value,
+) -> Result<JsonToolOutput, FunctionCallError> {
+    let primary = invocation.step_context.environments.primary()
+        .is_some_and(|env|env.environment_id == environment_id);
+    let valid_rows = output["results"].as_array().is_some_and(|rows| !rows.is_empty() &&
+        rows.iter().all(|row| codex_tool_artifacts::ToolOutputSelectorResult::row_status(row)
+            == Some(codex_tool_artifacts::ToolOutputSelectorStatus::Ok)));
+    let coverage = codex_verification::read::coverage(&output, valid_rows, primary);
+    let success = coverage.delivered();
     let result = JsonToolOutput::with_success(output.clone(), Some(success))
         .with_code_mode_failure_as_data()
-        .with_model_value(output);
+        .with_model_value(output.clone());
     crate::tools::context::ensure_exact_model_delivery(&result, invocation)?;
     if let Some(uri) = result.value()["canonical_uri"].as_str()
         && !result.value()["unchanged"].as_bool().unwrap_or(false)
@@ -71,7 +78,7 @@ pub(super) async fn read_ranges(
             &args.path,
             uri,
             environment_id,
-            complete_primary_read.then(|| result.value()["readback_sha256"].as_str()).flatten(),
+            coverage.readback(),
         ).await;
     }
     Ok(result)

@@ -166,7 +166,10 @@ impl Session {
             // Close the native accepted-tool inventory only for a new append.
             // Recovery reuses the original record, including its evidence.
             if persist && let Some(timing) = timing.as_mut() {
-                let summary = review::snapshot(timing, review_outcome, &turn_context.sub_id);
+                let mut summary = review::snapshot(timing, review_outcome, &turn_context.sub_id);
+                if let Some(ledger) = turn_context.extension_data.get::<codex_verification::ledger::Ledger>() {
+                    summary["behavioralEvidence"] = ledger.summary();
+                }
                 let evidence = timing.measurement_evidence.get_or_insert_with(|| serde_json::json!({"schemaVersion":1}));
                 if evidence.is_object() {
                     evidence["turnReview"] = summary;

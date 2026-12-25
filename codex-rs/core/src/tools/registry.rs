@@ -489,7 +489,14 @@ impl ToolRegistry {
         // after admission and immediately before handler entry. No new journal,
         // retry counter, or permission policy is introduced.
         let retry_memory = invocation.session.operation_attempt_advisory(attempt).await;
-        if let Some(failure) = attempt.recovery_preflight(&retry_memory) {
+        let declared_repeatable = matches!(
+            (&invocation.source, &invocation.payload),
+            (ToolCallSource::CodeMode { cell_id, .. }, ToolPayload::Function { arguments })
+                if invocation.step_context.turn.extension_data
+                    .get::<codex_verification::ledger::Ledger>()
+                    .is_some_and(|ledger| ledger.expects(cell_id, arguments))
+        );
+        if !declared_repeatable && let Some(failure) = attempt.recovery_preflight(&retry_memory) {
             let error = FunctionCallError::structured(failure);
             let accounted = notify_tool_finish_if_unclaimed(
                 &invocation, dispatch_state.as_ref(), &error,

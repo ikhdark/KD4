@@ -216,7 +216,8 @@ fn uncertain_content_advisory(paths: &[String]) -> Option<String> {
 
 #[derive(Default)]
 pub(super) struct CompletionStopHookReport {
-    pub(super) failure: Option<String>,
+    /// A label for the answer. Only `should_block` and `should_stop` hold it back.
+    failure: Option<String>,
     pub(super) mutation_receipt: Option<crate::tools::parallel::WorkspaceHookMutationReceipt>,
     pub(super) should_block: bool,
     pub(super) continuation_prompt: Option<ResponseItem>,
@@ -281,11 +282,12 @@ pub(super) async fn assess_completion_state(
     execution: &TurnExecutionControl,
     tracker: &SharedTurnDiffTracker,
     mutation_revision: u64,
-    hook_may_have_changed_state: bool,
+    hook: &CompletionStopHookReport,
+    work_moved: bool,
     delivery: Option<&crate::session::candidate_review::DeliveryScope>,
     native_delivery_environment: Option<&crate::session::turn_context::TurnEnvironment>,
     cancellation: &CancellationToken,
-) -> (codex_protocol::protocol::TurnCompletionAssessment, bool) {
+) -> codex_protocol::protocol::TurnCompletionAssessment {
     let (changed_existing, uncertain_contents) = {
         let tracker = tracker.lock().await;
         (
@@ -310,11 +312,30 @@ pub(super) async fn assess_completion_state(
     });
     changed_tests.incomplete.sort();
     changed_tests.incomplete.dedup();
+    let hook_may_have_changed_state = hook.mutation_receipt.is_some();
     let hook_gap = hook_may_have_changed_state.then(|| {
         // Matching proof inputs cannot establish the absence of other effects.
         "A Stop/SubagentStop hook may have changed workspace state. Earlier validation does not cover effects outside the re-observed inputs. The hook was not replayed to verify its effects.".to_string()
     });
     let mut assessment = execution.completion_assessment(mutation_revision, hook_gap);
+    assessment.advisories.extend(hook.failure.clone());
+    if let Some(ledger) = turn_context.extension_data.get::<codex_verification::ledger::Ledger>() {
+        if let Some(gap) = ledger.completion_gap() {
+            crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
+                &mut assessment.task_disposition, "unsettled behavioral evidence",
+            );
+            assessment.verification_gaps.push(gap);
+        }
+        if let Some(features) = ledger.unverified() {
+            assessment.advisories.push(format!("The latest result was not verified: {features}."));
+        }
+    }
+    if execution.has_pending_validation_for_stop() {
+        assessment.verification_gaps.push(
+            "A check started in this turn had no result when the answer was sent.".into(),
+        );
+    }
+    assessment.advisories.extend(crate::tools::reruns::completion_notes(sess, turn_context, tracker).await);
     let mut stale_delivery = false;
     if !turn_context.session_source.is_non_root_agent()
         && (execution.plan_snapshot().is_some() || delivery.is_some())
@@ -339,6 +360,20 @@ pub(super) async fn assess_completion_state(
                 disposition.evidence_refs.extend(coverage.references);
             }
         }
+    }
+    // The answer is still delivered. A hook's own effects are already named above.
+    let moved = if stale_delivery {
+        Some("The reviewed work changed before this answer was sent. The review does not cover its current state.")
+    } else if work_moved && !hook_may_have_changed_state {
+        Some("The work changed after this answer was written. The answer and earlier checks may not cover its current state.")
+    } else {
+        None
+    };
+    if let Some(gap) = moved {
+        crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
+            &mut assessment.task_disposition, "work changed before publication",
+        );
+        assessment.verification_gaps.push(gap.into());
     }
     // A native final can bypass the next sampling pass and its input notice.
     if let Some(environment) = native_delivery_environment {
@@ -387,7 +422,7 @@ pub(super) async fn assess_completion_state(
         .await;
         sess.note_steering(turn_context, "warning", "completion_advisory").await;
     }
-    (assessment, stale_delivery)
+    assessment
 }
 
 pub(super) async fn run_completion_stop_hook(
@@ -420,7 +455,7 @@ pub(super) async fn run_completion_stop_hook(
         // publication fence. A fresh completion attempt can hold it normally.
         if last_agent_message.is_some() && !candidate_withheld {
             return Ok(CompletionStopHookReport {
-                failure: Some("Completion hooks changed during sampling; no hook was run against the already streamed answer. Submit a new request to complete with the current hooks.".into()),
+                failure: Some("Completion hooks changed while this answer was being written, so none ran for it.".into()),
                 ..Default::default()
             });
         }
@@ -448,23 +483,16 @@ pub(super) async fn run_completion_stop_hook(
         .await;
         match result {
             Ok((observed, receipt)) => {
-                let failure = observed.failed.then(|| {
-                    if receipt.is_some() {
-                        "Completion hook failed after effects became possible; workspace effects may be unresolved. The hook was not replayed."
-                    } else {
-                        "Completion hook failed. See the hook result for details."
-                    }.to_string()
-                });
                 let receipt = if parent.is_some() && receipt.is_some() {
                     // Parent and worker trackers have independent revision spaces.
                     Some(crate::tools::parallel::WorkspaceHookMutationReceipt::record(sess, tracker).await)
                 } else { receipt };
-                (observed.stop, receipt, failure)
+                (observed.stop, receipt, observed.failure)
             }
             Err(error) => (
                 codex_hooks::StopOutcome::default(),
                 None,
-                Some(format!("Completion hook owner failed: {error}. Effects are not assumed absent; the hook was not replayed.")),
+                Some(format!("Completion hooks failed and were ignored: {error}. Their effects are not assumed absent.")),
             ),
         }
     } else {
@@ -477,7 +505,7 @@ pub(super) async fn run_completion_stop_hook(
         .should_block
         .then(|| build_hook_prompt_message(&stop.continuation_fragments))
         .flatten();
-    if failure.is_none() && stop.should_block && continuation_prompt.is_none() {
+    if stop.should_block && continuation_prompt.is_none() {
         let reason = stop
             .block_reason
             .as_deref()

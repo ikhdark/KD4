@@ -213,19 +213,23 @@ impl CommandPreflightError {
     }
 }
 
+/// Whether `rg` may load a configuration file. An unknown environment may.
+fn rg_may_load_config(environment: Option<&std::collections::HashMap<String, String>>) -> bool {
+    environment.is_none_or(|env| {
+        codex_utils_pty::environment_receipt::prepared_environment_value(
+            env, "RIPGREP_CONFIG_PATH",
+        )
+        .is_some_and(|value| !value.is_empty())
+    })
+}
+
 async fn analyze_preflight(
     invocation: &CommandInvocation,
     command: &[String],
     local_cwd: Option<&Path>,
     environment: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<CommandPreflightOutcome, CommandPreflightError> {
-    let rg_configured = command.first().is_some_and(|image| is_rg_program(image))
-        && environment.is_none_or(|env| {
-            codex_utils_pty::environment_receipt::prepared_environment_value(
-                env, "RIPGREP_CONFIG_PATH",
-            )
-            .is_some_and(|value| !value.is_empty())
-        });
+    let rg_configured = rg_may_load_config(environment);
     let registry = environment.and_then(|env| cargo_registry::candidate(invocation, command, env));
     let formatter = environment.and_then(|env| formatter::candidate(invocation, env));
     let invocation = invocation.clone();
@@ -284,8 +288,9 @@ pub async fn preflight_invocation_in_environment(
                 {
                     let invocation = invocation.clone();
                     let cwd = cwd.to_path_buf();
+                    let rg_configured = rg_may_load_config(environment);
                     match crate::run_blocking_command_analysis(move || {
-                        resolve_rg_leaf_glob(&invocation, &cwd)
+                        resolve_rg_leaf_glob(&invocation, &cwd, rg_configured)
                     }).await {
                         Ok(Some(LeafResolution::Repair(outcome))) => Some(outcome),
                         Ok(Some(LeafResolution::Advice(note))) => {
@@ -408,6 +413,7 @@ fn repair_powershell_rg_leaf_glob(
             args: args.to_vec(),
         },
         cwd,
+        /*rg_configured*/ true,
     )? else { return None; };
     let argv = repaired.invocation.to_direct_argv()?;
     let rewritten = powershell_invocation(invocation, &argv)?;
@@ -461,9 +467,29 @@ fn local_search_path(path: &Path) -> Option<std::path::PathBuf> {
     path.canonicalize().ok()
 }
 
+/// `is_known_safe_direct_argv` wants a leading `--no-config`. When no
+/// configuration can load, a copy carrying it proves the same behavior.
+fn rg_glob_repair_is_safe(argv: &[String], rg_configured: bool) -> bool {
+    use codex_shell_command::is_safe_command::is_known_safe_direct_argv;
+
+    if is_known_safe_direct_argv(argv) {
+        return true;
+    }
+    // The shared classifier admits `--pre-glob`, which only serves `--pre`.
+    if rg_configured
+        || argv.iter().any(|arg| arg == "--pre-glob" || arg.starts_with("--pre-glob="))
+    {
+        return false;
+    }
+    let mut guarded = argv.to_vec();
+    guarded.insert(1, "--no-config".to_string());
+    is_known_safe_direct_argv(&guarded)
+}
+
 fn resolve_rg_leaf_glob(
     invocation: &CommandInvocation,
     cwd: &Path,
+    rg_configured: bool,
 ) -> Option<LeafResolution> {
     let argv = invocation.to_direct_argv()?;
     if !argv.first().is_some_and(|program| is_rg_program(program))
@@ -544,8 +570,9 @@ fn resolve_rg_leaf_glob(
     }
     matches.sort();
     // Explicit roots are useful even when configuration prevents automatic
-    // repair. Never inject --no-config or turn advice into an approved retry.
-    if !codex_shell_command::is_safe_command::is_known_safe_direct_argv(&argv) {
+    // repair. Never launch an injected --no-config or turn advice into an
+    // approved retry.
+    if !rg_glob_repair_is_safe(&argv, rg_configured) {
         let paths = serde_json::to_string(&matches).ok()?;
         if paths.len() > 2048 { return None; }
         return Some(LeafResolution::Advice(format!(
@@ -559,7 +586,7 @@ fn resolve_rg_leaf_glob(
     }
     repaired_argv.extend(matches);
     repaired_argv.extend_from_slice(&argv[*operand_index + 1..]);
-    if !codex_shell_command::is_safe_command::is_known_safe_direct_argv(&repaired_argv) {
+    if !rg_glob_repair_is_safe(&repaired_argv, rg_configured) {
         return None;
     }
     // Do not chain a typo fix with this expansion.

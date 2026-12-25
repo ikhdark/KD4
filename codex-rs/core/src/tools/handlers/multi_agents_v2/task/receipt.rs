@@ -114,6 +114,13 @@ pub(super) async fn handle_submit_agent_receipt(
     // A patch can finish while we wait for the workspace. Read its ledger
     // under the same lease that protects the dispatch-to-handoff comparison.
     draft.host_written_paths = coordinator.attempt_written_paths(binding.attempt_id);
+    if draft.host_written_paths.is_none()
+        && draft.status != AgentStatusClaim::Completed
+        && draft.declared_changes.is_empty()
+        && !task.assignment.write_scope.is_empty()
+    {
+        draft.risks.push("Files changed by this attempt may be missing: neither the worker nor a complete host record lists them.".into());
+    }
     let receipt = store
         .submit_agent_receipt(binding.attempt_id, draft)
         .await
@@ -198,6 +205,7 @@ struct SubmitAgentReceiptArgs {
     status: AgentStatusClaim,
     summary: String,
     criterion_results: Vec<ReceiptCriterionArgs>,
+    #[serde(default)]
     declared_changes: Vec<DeclaredChangeArgs>,
     validation_call_ids: Option<Vec<String>>,
     #[serde(default)]

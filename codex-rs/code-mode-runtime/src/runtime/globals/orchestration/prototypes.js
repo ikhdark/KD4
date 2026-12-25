@@ -98,48 +98,13 @@ $id=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
     return apply_patch_plan(preview.plan);
   });
 
-  // A feature trace is an ordered chain, not a count of successful processes.
-  // Producers emit {source_sha256,feature,id,stage,value} at the actual branch
-  // and at the consumer. Never correlate across runs, binaries or features.
+  // Registered workflows may only read an ordered trace.
   const digest = async path => {
     const result = await inspect("checksum", {path});
     if (!/^[a-f0-9]{64}$/.test(result.sha256)) throw Error("missing source identity");
     return result;
   };
-  const scalar = v => typeof v === "string" || typeof v === "boolean" || Number.isFinite(v);
-  const verify = async ({source, trace, feature, trigger, consumer, expected}) => {
-    if (![source,trace,feature,trigger,consumer].every(v => typeof v === "string" && v) ||
-        trigger === consumer || !scalar(expected)) throw TypeError("invalid feature binding");
-    const before = await digest(source);
-    const result = await query({paths:[trace],format:"jsonl",limit:1000,malformed_rows:"report",
-      filter:{all:[{pointer:"/feature",op:"eq",value:feature},
-        {pointer:"/source_sha256",op:"eq",value:before.sha256},
-        {pointer:"/stage",in:[trigger,consumer]}]},
-      select:{id:"/id",stage:"/stage",value:"/value"}});
-    const pending = new Map(), seen = new Set(), outcomes = [];
-    let invalid = false;
-    for (const {fields:{stage,id,value},locator} of result.rows) {
-      if (typeof id !== "string" || !id) { invalid = true; continue; }
-      if (stage === trigger) {
-        if (seen.has(id)) invalid = true;
-        seen.add(id);
-        pending.set(id,locator);
-      } else if (pending.has(id) && scalar(value)) {
-        outcomes.push({id,trigger:pending.get(id),consumer:locator,value,matched:value===expected});
-        pending.delete(id);
-      } else invalid = true;
-    }
-    const current = await digest(source);
-    const gaps = {invalid, changed:current.sha256 !== before.sha256,
-      malformed:result.malformed, tail_bytes:result.pins[trace].tail_bytes,
-      omitted:result.rows_omitted, missing_consumers:[...pending.keys()]};
-    const incomplete = invalid || gaps.changed || gaps.malformed || gaps.tail_bytes || gaps.omitted || pending.size;
-    const status = !seen.size ? (incomplete ? FeatureStatus.Indeterminate : FeatureStatus.NotExercised) :
-      !invalid && !gaps.changed && outcomes.some(r => !r.matched) ? FeatureStatus.Regressed :
-      incomplete ? FeatureStatus.ExercisedButUnverified : FeatureStatus.Verified;
-    return {feature,source:before,trace:result.pins,expected,status,gaps,outcomes};
-  };
-  expose("verify_feature", verify);
+  const verify = verifyTrace;
 
   // Session JSON, not eval or durable authority. Only read-only operations are
   // replayable. Other actions must stay with their original operation owners.

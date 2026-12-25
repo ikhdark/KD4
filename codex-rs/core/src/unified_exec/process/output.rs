@@ -232,6 +232,9 @@ impl ProcessOutputChunk {
 /// Process-owned terminal output, retained independently of polling and live-event delivery.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ProcessOutputSnapshot {
+    pub(crate) process_resources: Option<codex_utils_pty::ProcessResources>,
+    /// Cumulative native receipts are independent of head/tail retention.
+    pub(crate) stream_digests: Option<[codex_utils_pty::pipe::StreamDigest; 2]>,
     pub(crate) process_duration: Option<Duration>,
     pub(crate) aggregated_output: Vec<u8>,
     pub(crate) stdout: Vec<u8>,
@@ -349,6 +352,8 @@ impl UnifiedExecProcess {
         let (stderr, stderr_exact, stderr_layout) =
             snapshot_retained_output(&self.stderr_buffer).await;
         ProcessOutputSnapshot {
+            process_resources: self.process_handle.exit_resources(),
+            stream_digests: if output_closed { self.process_handle.stream_digests() } else { None },
             process_duration: self.observed_lifetime(),
             aggregated_output,
             stdout,
@@ -410,6 +415,8 @@ impl UnifiedExecProcess {
         let stderr = self.stderr_buffer.try_lock().ok()?;
         let exact = |buffer: &HeadTailBuffer| buffer.raw_snapshot_is_exact();
         Some((Arc::new(ProcessOutputSnapshot {
+            process_resources: self.process_handle.exit_resources(),
+            stream_digests: self.process_handle.stream_digests(),
             process_duration: state.exit_observed_at.map(|at| at.saturating_duration_since(self.launch_observed_at)),
             aggregated_output: aggregated.to_bytes_with_loss_notice(&[]),
             stdout: stdout.to_bytes_with_loss_notice(&[]),

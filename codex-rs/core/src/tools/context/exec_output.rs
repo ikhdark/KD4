@@ -225,9 +225,21 @@ impl ToolOutput for ExecCommandToolOutput {
 
     fn code_mode_result_with_budget(&self, payload: &ToolPayload, budget: usize) -> JsonValue {
         #[derive(Serialize)]
+        struct StreamDigests {
+            stdout_sha256: String,
+            stderr_sha256: String,
+            stdout_bytes: u64,
+            stderr_bytes: u64,
+        }
+
+        #[derive(Serialize)]
         struct UnifiedExecCodeModeResult {
             #[serde(skip_serializing_if = "Option::is_none")]
             validation_receipt_id: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            process_resources: Option<codex_utils_pty::ProcessResources>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            stream_digests: Option<StreamDigests>,
             #[serde(skip_serializing_if = "Option::is_none")]
             criterion_evidence: Option<codex_agent_task_store::CriterionEvidenceRef>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -461,8 +473,20 @@ impl ToolOutput for ExecCommandToolOutput {
             .and_then(|snapshot| std::str::from_utf8(&snapshot.stderr).ok())
             .filter(|text| !text.trim().is_empty() && Some(*text) != stderr.as_deref())
             .map(crate::tools::code_mode::failure_ui::bounded_stderr);
+        let terminal = self.process_output.as_deref()
+            .filter(|_| facts.closed() && facts.drained == Some(true));
         let result = UnifiedExecCodeModeResult {
             validation_receipt_id: self.validation_receipt_id.clone(),
+            process_resources: terminal.and_then(|snapshot| snapshot.process_resources),
+            stream_digests: terminal
+                .filter(|_| !facts.failure && facts.shutdown.is_none())
+                .and_then(|snapshot| snapshot.stream_digests)
+                .map(|[stdout, stderr]| StreamDigests {
+                    stdout_sha256: hex::encode(stdout.sha256),
+                    stderr_sha256: hex::encode(stderr.sha256),
+                    stdout_bytes: stdout.bytes,
+                    stderr_bytes: stderr.bytes,
+                }),
             criterion_evidence: self.criterion_evidence.clone(),
             output_reference: RawOutputArtifact::output_reference(self.raw_output_artifact.as_ref()),
             environment_receipt: self.environment_receipt.clone(),

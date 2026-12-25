@@ -19,9 +19,94 @@ use codex_agent_task_store::PlanWorkerProofTarget;
 use codex_agent_task_store::VerifiedPlanWorkerProof;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::pending::{Kind, NextOperation, Owner};
+use codex_protocol::validation::ValidationTerminalStatus;
+use codex_verification::assurance::EvidenceScope;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
+
+// The plan ledger predates the distinct check result. Keep its durable
+// spelling (and therefore previous checkpoint digests), but expose the
+// command's own terminal status at the tool boundary.
+#[derive(Debug, Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub(super) enum DispositionStatus {
+    Claim(InventoryStatus),
+    Check(ValidationTerminalStatus),
+}
+
+impl DispositionStatus {
+    pub(super) fn closes(self) -> bool {
+        match self {
+            Self::Claim(status) => status.closes(),
+            Self::Check(status) => status.is_success(),
+        }
+    }
+
+    fn for_item(self, item: &InventoryItem) -> Option<InventoryStatus> {
+        match self {
+            // Legacy verified + validation_receipt_id still goes through the
+            // same exact native check below; it cannot verify another row.
+            Self::Claim(status) => Some(status),
+            Self::Check(ValidationTerminalStatus::Succeeded) if item.validation_argv.is_some() => {
+                Some(InventoryStatus::Verified)
+            }
+            Self::Check(_) => None,
+        }
+    }
+}
+
+enum RetainedBinding<'a> {
+    Unbound,
+    Check { argv: &'a [String], artifact_id: &'a str },
+    Source(&'a VerifiedPlanWorkerProof),
+    Invalid,
+}
+
+impl InventoryItem {
+    // Classify once for display and settlement. A legacy or malformed closing
+    // status must not bypass live revalidation, even if it says no_defect.
+    fn retained_binding<'a>(&'a self, claim: &'a InventoryDisposition) -> RetainedBinding<'a> {
+        match (
+            self.validation_argv.as_deref(), &self.worker_evidence,
+            claim.validation_receipt_id.as_deref(), &claim.worker_proof, claim.status,
+        ) {
+            (None, None, None, None, _) => RetainedBinding::Unbound,
+            (Some(argv), None, Some(artifact_id), None, InventoryStatus::Verified) =>
+                RetainedBinding::Check { argv, artifact_id },
+            (None, Some(policy), None, Some(proof), InventoryStatus::Verified) if policy.matches(proof) =>
+                RetainedBinding::Source(proof),
+            _ => RetainedBinding::Invalid,
+        }
+    }
+
+    /// Direct, compact, pending and conflict receipts must agree, including
+    /// after replay. Never derive authority from requirement or evidence prose.
+    pub(super) fn display_disposition(
+        &self,
+        id: &str,
+        disposition: &InventoryDisposition,
+    ) -> (serde_json::Value, EvidenceScope) {
+        use serde_json::json;
+        if !disposition.status.closes() {
+            return (json!(disposition.status), EvidenceScope::ReportOnly);
+        }
+        match self.retained_binding(disposition) {
+            RetainedBinding::Check { .. } =>
+                (json!(ValidationTerminalStatus::Succeeded), EvidenceScope::CheckOnly),
+            RetainedBinding::Source(_) =>
+                (json!(disposition.status), EvidenceScope::SourceAcquisition),
+            RetainedBinding::Invalid =>
+                (json!(InventoryStatus::Unverified), EvidenceScope::ReportOnly),
+            RetainedBinding::Unbound if self.unlaunched =>
+                (json!(StepStatus::Completed), EvidenceScope::NotLaunched),
+            RetainedBinding::Unbound if self.native_followup || self.spawn.is_some()
+                || id.strip_prefix(INVENTORY_ID_PREFIX).is_some_and(|key| key.starts_with(DELEGATION_ID_PREFIX)) =>
+                (json!(StepStatus::Completed), EvidenceScope::DeliveryOnly),
+            RetainedBinding::Unbound => (json!(disposition.status), EvidenceScope::ReportOnly),
+        }
+    }
+}
 
 impl WorkerEvidenceRequirement {
     fn matches(&self, proof: &VerifiedPlanWorkerProof) -> bool {
@@ -124,9 +209,9 @@ impl PlanLineage {
                 } else if external.starts_with(DELEGATION_ID_PREFIX) {
                     (Kind::Delegation, Owner::Parent, "reconcile assigned and remaining work; native follow-ups require owner settlement", NextOperation::InventoryDispositions)
                 } else if item.validation_argv.is_some() {
-                    (Kind::Inventory, Owner::Agent, "verified with matching validation_receipt_id", NextOperation::InventoryDispositions)
+                    (Kind::Inventory, Owner::Agent, "succeeded with matching validation_receipt_id for this check only, not behavioral verification", NextOperation::InventoryDispositions)
                 } else if item.worker_evidence.is_some() {
-                    (Kind::Inventory, Owner::Agent, "verified with matching worker_proof", NextOperation::InventoryDispositions)
+                    (Kind::Inventory, Owner::Agent, "verified with matching worker_proof for source acquisition only", NextOperation::InventoryDispositions)
                 } else {
                     (Kind::Inventory, Owner::Agent, "verified or no_defect with evidence", NextOperation::InventoryDispositions)
                 };
@@ -163,22 +248,16 @@ impl PlanLineage {
         self.requirements.iter().filter_map(|(id, requirement)| {
             let item = requirement.inventory.as_ref()?;
             let disposition = item.disposition.as_ref()?;
-            if !Self::requirement_completed(requirement) || disposition.status != InventoryStatus::Verified
-            {
+            if !Self::requirement_completed(requirement) {
                 return None;
             }
-            let evidence = match (
-                &item.validation_argv, &item.worker_evidence,
-                &disposition.validation_receipt_id, &disposition.worker_proof,
-            ) {
-                (None, None, None, None) => return None,
-                (Some(argv), None, Some(artifact_id), None) => PlanValidationEvidence::Command {
-                    argv: argv.clone(), artifact_id: artifact_id.clone(),
+            let evidence = match item.retained_binding(disposition) {
+                RetainedBinding::Unbound => return None,
+                RetainedBinding::Check { argv, artifact_id } => PlanValidationEvidence::Command {
+                    argv: argv.to_vec(), artifact_id: artifact_id.to_owned(),
                 },
-                (None, Some(policy), None, Some(proof)) if policy.matches(proof) => {
-                    PlanValidationEvidence::Worker(Box::new(proof.clone()))
-                }
-                _ => PlanValidationEvidence::InvalidBinding,
+                RetainedBinding::Source(proof) => PlanValidationEvidence::Worker(Box::new(proof.clone())),
+                RetainedBinding::Invalid => PlanValidationEvidence::InvalidBinding,
             };
             Some(PlanValidationReceipt {
                 obligation_id: id.clone(), requirement: requirement.text.clone(), evidence,
@@ -283,7 +362,10 @@ impl PlanLineage {
                 "evidence": requirement.superseded_reason, "source": reference["source"],
             });
         } else if let Some(disposition) = &item.disposition {
+            let (status, scope) = item.display_disposition(id, disposition);
             row["disposition"] = serde_json::json!(disposition);
+            row["disposition"]["status"] = status;
+            row["disposition"]["evidence_scope"] = serde_json::json!(scope);
         }
         row
     }
@@ -341,7 +423,7 @@ impl PlanLineage {
                 return Err(format!("duplicate inventory ID or invalid requirement for {id:?}; no changes were made"));
             }
             if validation_argv.as_ref().is_some_and(|argv| codex_protocol::validation::NativeValidation::parse(argv).is_none()) {
-                return Err(format!("inventory ID {id:?} cannot receive native evidence. {} No changes were made.", codex_protocol::validation::NATIVE_VALIDATION_HELP));
+                return Err(format!("inventory ID {id:?} requires a supported native syntax or compilation check, not behavioral verification. {} No changes were made.", codex_protocol::validation::NATIVE_VALIDATION_HELP));
             }
             if let Some(worker) = &worker_evidence
                 && (validation_argv.is_some() || !valid_text(&worker.criterion_id)
@@ -380,6 +462,9 @@ impl PlanLineage {
             let Some(item) = requirement.inventory.as_ref().filter(|_| !retired) else {
                 return Err(format!("inventory ID {id:?} is not active; no changes were made"));
             };
+            let status = status.for_item(item).ok_or_else(|| {
+                format!("inventory ID {id:?}: succeeded is only for a validation_argv check; no changes were made")
+            })?;
             if item.native_followup && (status.closes() || requirement.status == StepStatus::Completed) {
                 return Err(Self::native_followup_refusal(&id));
             }
@@ -408,7 +493,7 @@ impl PlanLineage {
                     }
                 }
                 (Some(_), status, _) if status.closes() =>
-                    return Err(format!("inventory ID {id:?} requires a matched native validation receipt to close; no changes were made")),
+                    return Err(format!("inventory ID {id:?} requires succeeded with a matched native check receipt to close; no changes were made")),
                 (_, _, Some(_)) =>
                     return Err(format!("inventory ID {id:?} cannot cite a validation receipt for this criterion or disposition; no changes were made")),
                 _ => {}

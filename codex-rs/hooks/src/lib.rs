@@ -14,6 +14,7 @@ pub use declarations::PluginHookDeclaration;
 pub use declarations::hook_event_key_label;
 pub use declarations::plugin_hook_declarations;
 pub use engine::HookListEntry;
+pub use engine::HookShell;
 pub use engine::observe_command_effects;
 pub use events::common::ContextInjectingHookOutcome;
 pub use events::common::StatelessHookOutcome;
