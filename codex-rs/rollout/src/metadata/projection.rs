@@ -133,7 +133,7 @@ impl RolloutMetadataAccumulator {
     }
 }
 
-pub(super) async fn file_modified_time_utc(path: &Path) -> Option<DateTime<Utc>> {
+async fn file_modified_time_utc(path: &Path) -> Option<DateTime<Utc>> {
     let modified = compression::file_modified_time(path).await.ok()??;
     DateTime::<Utc>::from_timestamp(modified.unix_timestamp(), modified.nanosecond())
 }

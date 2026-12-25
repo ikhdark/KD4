@@ -15,9 +15,9 @@ use super::memo::BackfillMemoStatus;
 use super::memo::observed_outcome;
 use super::progress::PassProgress;
 use super::rollout_read::BackfillRead;
-use crate::metadata::projection::file_modified_time_utc;
 use crate::metadata::source_fence::backfill_source_version;
 use crate::metadata::source_fence::prepare_reconciliation_source_fence;
+use crate::state_integration::apply_archive_hint;
 use crate::state_integration::normalize_cwd_for_state_db;
 
 /// Break ends the pass; `progress` then holds why.
@@ -121,12 +121,11 @@ pub(super) async fn settle_read(
             let mut metadata = outcome.metadata;
             metadata.legacy_name = legacy_names.get(&metadata.id).cloned().flatten();
             metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);
-            if rollout.archived && metadata.archived_at.is_none() {
-                let fallback_archived_at = metadata.updated_at;
-                metadata.archived_at = file_modified_time_utc(&rollout.path)
-                    .await
-                    .or(Some(fallback_archived_at));
-            }
+            apply_archive_hint(
+                &mut metadata.archived_at,
+                rollout.archived.then_some(true),
+                metadata.updated_at,
+            );
             let reconciled = match prepare_reconciliation_source_fence(
                 source_version.state_version.clone(),
                 source_version.stamp.clone(),
