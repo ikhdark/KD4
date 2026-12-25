@@ -21,6 +21,10 @@ use codex_verification::ledger::Ledger;
 use serde_json::Value;
 use std::path::PathBuf;
 
+const VERIFICATION_DESCRIPTION: &str =
+    "Native evidence owner behind execution_evidence and verify_feature. Reads authorized local inputs or settles the caller's actual process receipts. Never runs commands.";
+const USE_CODE_MODE_EVIDENCE_OWNER: &str = "use the Code Mode evidence owner";
+
 pub(crate) struct Handler;
 
 impl ToolExecutor<ToolInvocation> for Handler {
@@ -31,7 +35,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool{
             name:"observe_verification".into(),
-            description:"Native evidence owner behind execution_evidence and verify_feature. Reads authorized local inputs or settles the caller's actual process receipts. Never runs commands.".into(),
+            description:VERIFICATION_DESCRIPTION.into(),
             strict:false,defer_loading:None,
             parameters:JsonSchema::object(BTreeMap::from([
                 ("action".into(),JsonSchema::string(None)),
@@ -67,7 +71,7 @@ impl CoreToolRuntime for Handler {
 async fn observe(inv: &ToolInvocation, action: Action) -> Result<Value, String> {
     let turn = &inv.step_context.turn;
     let ToolCallSource::CodeMode { cell_id, .. } = &inv.source else {
-        return Err("use the Code Mode evidence owner".into());
+        return Err(USE_CODE_MODE_EVIDENCE_OWNER.into());
     };
     let token = &inv.cancellation_token;
     let env = wait_for_tool_environment(&inv.step_context.environments, token)

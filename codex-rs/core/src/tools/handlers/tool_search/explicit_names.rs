@@ -15,6 +15,12 @@ use super::index::matches_source;
 use super::query::ToolSearchQueryKey;
 use super::query::validate_tool_search_query;
 
+fn ambiguous_tool_name_casing(alternatives: impl std::fmt::Display) -> String {
+    format!(
+        "Ambiguous case-folded tool identity; use exact casing: {alternatives}"
+    )
+}
+
 impl ToolSearchHandler {
     pub(super) fn scoped_exact_documents<'a>(
         &'a self,
@@ -68,10 +74,7 @@ impl ToolSearchHandler {
                     .any(|term| self.exact_name_index.contains_key(term)) => {}
                 [] => key.query = folded,
                 _ => {
-                    return Err(FunctionCallError::RespondToModel(format!(
-                        "Ambiguous case-folded tool identity; use exact casing: {}",
-                        alternatives.join(", ")
-                    )));
+                    return Err(FunctionCallError::RespondToModel(ambiguous_tool_name_casing(alternatives.join(", "))));
                 }
             }
         }

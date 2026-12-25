@@ -26,6 +26,31 @@ use super::unsupported::WithheldSearch;
 use super::unsupported::unsupported_text_output;
 use crate::tools::handlers::read_file::failed_read::uses_project_doc_discovery_receipt;
 
+const SOURCE_INSPECTION_TARGET_UNBOUND: &str =
+    "Native read did not bind the opened source to the assignment's canonical inspection target; no source_inspection receipt was recorded.";
+const RETRY_READ_ONLY_IF_REQUIRED: &str =
+    "If the file is required, verify the intended path and retry only that read; otherwise continue without it.";
+const PREFIX_DOES_NOT_ESTABLISH_FORMAT: &str =
+    "file exceeds the 8 MiB text snapshot limit; readable prefix does not establish whole-file encoding or format";
+const DECODED_UTF16_IS_NOT_INSPECTION: &str =
+    "Decoded UTF-16 acquisition is not original-byte source_inspection evidence; no receipt was recorded.";
+
+fn path_not_found(native_path: impl std::fmt::Display) -> String {
+    format!(
+        "Not found: {native_path} does not exist, so nothing was read. This is a settled observation; do not retry this path."
+    )
+}
+
+fn path_is_directory(entries: impl std::fmt::Display) -> String {
+    format!(
+        "read_file requires a regular file; this path is a directory. Immediate entries (not file contents): {entries}. Use a file path, or inspect_files with operation 'list' if available for a larger listing."
+    )
+}
+
+fn file_over_snapshot_limit() -> String {
+    format!("file exceeds the {MAX_FILE_MIB} MiB snapshot limit; use bounded byte selectors")
+}
+
 /// Reads an ordinary path through the selected environment's filesystem.
 pub(super) async fn read_environment_file(
     invocation: &ToolInvocation,
@@ -137,7 +162,7 @@ pub(super) async fn read_environment_file(
                 !source.start.canonical_path().is_some_and(|expected| opened.as_deref() == Some(expected)))
             {
                 *source_inspection = None;
-                *inspection_proof_error = Some("Native read did not bind the opened source to the assignment's canonical inspection target; no source_inspection receipt was recorded.".into());
+                *inspection_proof_error = Some(SOURCE_INSPECTION_TARGET_UNBOUND.into());
             }
             bytes
         }))
@@ -244,9 +269,7 @@ pub(super) async fn read_environment_file(
                                 .to_string()
                         })
                         .collect::<Vec<_>>();
-                    let mut note = format!(
-                        "Not found: {native_path} does not exist, so nothing was read. This is a settled observation; do not retry this path."
-                    );
+                    let mut note = path_not_found(&native_path);
                     if !existing.is_empty() {
                         note.push_str(&format!(
                             " {SUGGESTION_LABEL} {}.",
@@ -276,7 +299,7 @@ pub(super) async fn read_environment_file(
                     format!("{}{note}", primary_error.unwrap_or_else(|| format!("unable to read {native_path}"))),
                 ).with_completed_execution();
                 error.safe_next_actions = vec![
-                    "If the file is required, verify the intended path and retry only that read; otherwise continue without it.".into(),
+                    RETRY_READ_ONLY_IF_REQUIRED.into(),
                 ];
                 error.details = Some(json!({
                     "kind": "native_read_not_found",
@@ -325,12 +348,7 @@ pub(super) async fn read_environment_file(
                             .unexplored
                             .iter()
                             .any(|stop| stop.known_reason() != Some(WalkStopReason::DepthLimit)));
-                return Err(diagnostic_error(format!(
-                    "read_file requires a regular file; this path is a directory. Immediate entries (not file contents): {}. Use a file path, or inspect_files with operation 'list' if available for a larger listing.",
-                    json!({"path":path.inferred_native_path_string(), "entries":listing.entries,
-                        "complete": !truncated && listing.errors.is_empty(),
-                        "truncated":truncated, "errors":listing.errors})
-                )));
+                return Err(diagnostic_error(path_is_directory(json!({"path":path.inferred_native_path_string(), "entries":listing.entries,"complete": !truncated && listing.errors.is_empty(),"truncated":truncated, "errors":listing.errors}))));
             }
             if !metadata.is_file {
                 return Err(diagnostic_error(
@@ -358,7 +376,7 @@ pub(super) async fn read_environment_file(
                         }
                         let classification = encoding::classify_page(&prefix.bytes, true)
                             .unwrap_or_else(|| encoding::Classification::unsupported(
-                                "file exceeds the 8 MiB text snapshot limit; readable prefix does not establish whole-file encoding or format".into(), None,
+                                PREFIX_DOES_NOT_ESTABLISH_FORMAT.into(), None,
                             ));
                         return unsupported_text_output(invocation, args, &path, &environment.environment_id,
                             (prefix.file_bytes, prefix.bytes.len(), Some(&prefix.revision)), classification, (None, None)).await;
@@ -366,7 +384,7 @@ pub(super) async fn read_environment_file(
                     return ranges::read_ranges(invocation, args, fs.as_ref(), &path,
                         &environment.environment_id).await.map(EnvironmentFileRead::Ranges);
                 }
-                return Err(diagnostic_error(format!("file exceeds the {MAX_FILE_MIB} MiB snapshot limit; use bounded byte selectors")));
+                return Err(diagnostic_error(file_over_snapshot_limit()));
             }
             return Err(FunctionCallError::RespondToModel(primary_error.unwrap_or_else(|| {
                 format!("file exceeds the {MAX_FILE_MIB} MiB read limit or changed while being read")
@@ -387,7 +405,7 @@ pub(super) async fn read_environment_file(
         }
     };
     if decoded.is_some() && source_inspection.take().is_some() {
-        *inspection_proof_error = Some("Decoded UTF-16 acquisition is not original-byte source_inspection evidence; no receipt was recorded.".into());
+        *inspection_proof_error = Some(DECODED_UTF16_IS_NOT_INSPECTION.into());
     }
     *decoded_source = decoded;
     Ok(EnvironmentFileRead::Snapshot((

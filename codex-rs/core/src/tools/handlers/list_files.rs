@@ -29,8 +29,15 @@ use fixture::FixtureListing;
 use crate::tools::handlers::missing_path::absence_is_settled;
 use crate::tools::handlers::missing_path::nearest_existing_paths;
 use crate::tools::handlers::missing_path::suggestion_note;
+use crate::tools::handlers::function_arguments_required;
+use crate::tools::handlers::selected_environment_required;
 use response_bound::bounded_listing_json;
 use response_bound::walk_recovery;
+
+const LISTING_SUMMARY_SCOPE: &str =
+    "Eligible descendants under effective_walk_options, excluding the root and skipped entries/subtrees; logical file bytes counted per path, not allocated storage or unique objects.";
+const LISTING_LINK_POLICY: &str =
+    "Directory links are omitted and never followed; file links count link sizes per path without probing targets.";
 
 pub(crate) struct ListFilesHandler;
 
@@ -107,9 +114,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         let listed = async move {
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(FunctionCallError::RespondToModel(
-                    "inspect_files/list requires function arguments".into(),
-                ));
+                return Err(FunctionCallError::RespondToModel(function_arguments_required("inspect_files/list")));
             };
             let args: ListFilesArgs = parse_arguments(arguments)?;
             let max_depth = args.max_depth.unwrap_or(8).min(MAX_DEPTH);
@@ -161,9 +166,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 )
                 .await?
                 .ok_or_else(|| {
-                    FunctionCallError::RespondToModel(
-                        "inspect_files/list requires a selected execution environment".into(),
-                    )
+                    FunctionCallError::RespondToModel(selected_environment_required("inspect_files/list"))
                 })?;
                 let path = environment
                     .cwd()
@@ -340,8 +343,8 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                     "directories_read": summary.directories_read,
                     "skipped": summary.skipped,
                     "totals_complete": complete,
-                    "scope": "Eligible descendants under effective_walk_options, excluding the root and skipped entries/subtrees; logical file bytes counted per path, not allocated storage or unique objects.",
-                    "symlink_policy": "Directory links are omitted and never followed; file links count link sizes per path without probing targets.",
+                    "scope": LISTING_SUMMARY_SCOPE,
+                    "symlink_policy": LISTING_LINK_POLICY,
                 });
             } else if outcome.gitignored_entries > 0 {
                 // Summaries already report this as summary.skipped.gitignored.

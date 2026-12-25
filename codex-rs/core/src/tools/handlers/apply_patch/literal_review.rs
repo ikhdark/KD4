@@ -2,6 +2,13 @@
 
 use codex_apply_patch::ApplyPatchAction;
 
+fn extra_closing_delimiter(
+    chunk: impl std::fmt::Display,
+    offset: impl std::fmt::Display,
+) -> String {
+    format!("Check a possible extra closing delimiter in codex-replace chunk {chunk} at UTF-8 byte {offset} (zero-based). Only the isolated replacement was parsed as a JavaScript expression, not the file.")
+}
+
 // Counted edits can target a few bytes inside multi-megabyte bundles. Inspect
 // the verified literals, not a truncated display diff or a later filesystem read.
 pub(super) fn javascript_literal_note(
@@ -25,7 +32,7 @@ pub(super) fn javascript_literal_note(
     Some(serde_json::json!({
         "kind": "javascript_fragment_syntax", "advisory": true,
         "path": change.path, "chunk": chunk, "replacement_byte": offset,
-        "message": format!("Check a possible extra closing delimiter in codex-replace chunk {chunk} at UTF-8 byte {offset} (zero-based). Only the isolated replacement was parsed as a JavaScript expression, not the file."),
+        "message": extra_closing_delimiter(chunk, offset),
     }))
 }
 

@@ -8,6 +8,12 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::context::ExecCommandToolOutput;
 use codex_command_analysis::command_search::missing_rg_path_advisory_with_cancellation;
 
+fn hidden_directories_skipped(directories: impl std::fmt::Display) -> String {
+    format!(
+        "rg_hidden_directories: no matches in the searched scope; without --hidden, rg skips hidden directories. Non-ignored candidates (bounded directory scan, not exhaustive):\n{directories}\nUse --hidden when these paths belong to the requested search scope."
+    )
+}
+
 /// Only probe a native local cwd. Bounded failure handbacks omit the
 /// workspace so they do not start the second, Git-backed advisory.
 pub(super) async fn attach_search_advisories(
@@ -103,9 +109,6 @@ async fn attach_hidden_rg_directory_advisory(
     if visible.is_empty() {
         return;
     }
-    let advisory = format!(
-        "rg_hidden_directories: no matches in the searched scope; without --hidden, rg skips hidden directories. Non-ignored candidates (bounded directory scan, not exhaustive):\n{}\nUse --hidden when these paths belong to the requested search scope.",
-        visible.join("\n")
-    );
+    let advisory = hidden_directories_skipped(visible.join("\n"));
     super::append_notice(&mut response.repair_notice, "\n\n", advisory);
 }

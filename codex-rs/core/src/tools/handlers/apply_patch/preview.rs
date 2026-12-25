@@ -94,12 +94,12 @@ fn format_update_chunks_for_progress(chunks: &[codex_apply_patch::UpdateFileChun
     for chunk in chunks {
         match &chunk.change_context {
             Some(context) => {
-                unified_diff.push_str("@@ ");
+                unified_diff.push_str(codex_apply_patch::CHANGE_CONTEXT_MARKER);
                 unified_diff.push_str(context);
                 unified_diff.push('\n');
             }
             None => {
-                unified_diff.push_str("@@");
+                unified_diff.push_str(codex_apply_patch::EMPTY_CHANGE_CONTEXT_MARKER);
                 unified_diff.push('\n');
             }
         }

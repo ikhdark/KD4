@@ -26,8 +26,21 @@ use crate::tools::handlers::checksum_file::checksum_source;
 use crate::tools::handlers::checksum_file::is_sha256_hex;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::wait_for_tool_environment;
+use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+
+const FRESHNESS_IDENTITY_REQUIRED: &str =
+    "provide a nonempty path and exactly one of source_sha256 or snapshot_id";
+const SNAPSHOT_FRESHNESS_PATH_DESCRIPTION: &str = "Original file path in the selected environment.";
+const SNAPSHOT_FRESHNESS_SOURCE_SHA256_DESCRIPTION: &str =
+    "Whole raw-file SHA-256, 64 hex characters; not a rendered-text or decoded-representation hash. Mutually exclusive with snapshot_id.";
+const SNAPSHOT_FRESHNESS_SNAPSHOT_ID_DESCRIPTION: &str =
+    "Exact snapshot_id returned by inspect_files/read_history for this path and environment. Missing history remains unknown.";
+const SNAPSHOT_FRESHNESS_CHECKS_DESCRIPTION: &str =
+    "1–32 independent checks, in input order. Mutually exclusive with all single-file fields. Invalid identities return unknown without losing successful siblings.";
+const SNAPSHOT_FRESHNESS_DESCRIPTION: &str =
+    "Check current raw file bytes against an existing snapshot identity without redisplaying or retaining content. Supply single-file fields or checks (1–32); each item needs exactly one of source_sha256 or snapshot_id. Independent ordered matches/changed/unknown outcomes share one checksum acquisition per resolved environment/path within this call, even with different expected hashes. Acquisition is bounded (at most 4 paths in flight; intervals may overlap), not an atomic workspace snapshot. Source identity and UTC observation intervals are recorded; duplicate results retain the original interval, not a later freshness claim. Reuses checksum_file's authorized revision-guarded streaming SHA-256, including large/binary files: size/mtime alone never prove freshness. Unavailable/denied/unstable sources, missing/ambiguous attribution and unsupported backends remain unknown. HTML snapshot IDs are unknown, as is a mismatching hash that may identify rendered HTML or decoded UTF-16 text rather than raw bytes. Host/Git locators are not current filesystem sources. A match is point-in-time content equality, not acquisition/semantic coverage or a continuing guarantee. Never reruns a producer or refreshes historical snapshots.";
 
 pub(crate) struct CheckSnapshotFreshnessHandler;
 
@@ -97,7 +110,7 @@ impl CheckInput {
     fn normalize(&mut self) -> Result<(), &'static str> {
         if self.path.trim().is_empty() || self.source_sha256.is_some() == self.snapshot_id.is_some()
         {
-            return Err("provide a nonempty path and exactly one of source_sha256 or snapshot_id");
+            return Err(FRESHNESS_IDENTITY_REQUIRED);
         }
         for hash in [&mut self.source_sha256, &mut self.snapshot_id]
             .into_iter()
@@ -123,15 +136,15 @@ impl ToolExecutor<ToolInvocation> for CheckSnapshotFreshnessHandler {
 
     fn spec(&self) -> ToolSpec {
         let fields = BTreeMap::from([
-            ("path".into(), JsonSchema::string(Some("Original file path in the selected environment.".into()))),
-            ("source_sha256".into(), JsonSchema::string(Some("Whole raw-file SHA-256, 64 hex characters; not a rendered-text or decoded-representation hash. Mutually exclusive with snapshot_id.".into()))),
-            ("snapshot_id".into(), JsonSchema::string(Some("Exact snapshot_id returned by inspect_files/read_history for this path and environment. Missing history remains unknown.".into()))),
+            ("path".into(), JsonSchema::string(Some(SNAPSHOT_FRESHNESS_PATH_DESCRIPTION.into()))),
+            ("source_sha256".into(), JsonSchema::string(Some(SNAPSHOT_FRESHNESS_SOURCE_SHA256_DESCRIPTION.into()))),
+            ("snapshot_id".into(), JsonSchema::string(Some(SNAPSHOT_FRESHNESS_SNAPSHOT_ID_DESCRIPTION.into()))),
         ]);
         let mut properties = fields.clone();
         properties.insert("checks".into(), JsonSchema {
             min_items: Some(1), max_items: Some(MAX_CHECKS as u64),
             ..JsonSchema::array(JsonSchema::object(fields, Some(vec!["path".into()]), Some(false.into())),
-                Some("1–32 independent checks, in input order. Mutually exclusive with all single-file fields. Invalid identities return unknown without losing successful siblings.".into()))
+                Some(SNAPSHOT_FRESHNESS_CHECKS_DESCRIPTION.into()))
         });
         let outcome = json!({
             "type":"object", "additionalProperties":false,
@@ -149,7 +162,7 @@ impl ToolExecutor<ToolInvocation> for CheckSnapshotFreshnessHandler {
         });
         ToolSpec::Function(ResponsesApiTool {
             name: "check_snapshot_freshness".into(),
-            description: "Check current raw file bytes against an existing snapshot identity without redisplaying or retaining content. Supply single-file fields or checks (1–32); each item needs exactly one of source_sha256 or snapshot_id. Independent ordered matches/changed/unknown outcomes share one checksum acquisition per resolved environment/path within this call, even with different expected hashes. Acquisition is bounded (at most 4 paths in flight; intervals may overlap), not an atomic workspace snapshot. Source identity and UTC observation intervals are recorded; duplicate results retain the original interval, not a later freshness claim. Reuses checksum_file's authorized revision-guarded streaming SHA-256, including large/binary files: size/mtime alone never prove freshness. Unavailable/denied/unstable sources, missing/ambiguous attribution and unsupported backends remain unknown. HTML snapshot IDs are unknown, as is a mismatching hash that may identify rendered HTML or decoded UTF-16 text rather than raw bytes. Host/Git locators are not current filesystem sources. A match is point-in-time content equality, not acquisition/semantic coverage or a continuing guarantee. Never reruns a producer or refreshes historical snapshots.".into(),
+            description: SNAPSHOT_FRESHNESS_DESCRIPTION.into(),
             strict: false, defer_loading: None,
             parameters: JsonSchema::object(properties, None, Some(false.into())),
             output_schema: Some(json!({"oneOf":[outcome, {
@@ -167,9 +180,7 @@ impl ToolExecutor<ToolInvocation> for CheckSnapshotFreshnessHandler {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         let checked = async move {
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(FunctionCallError::RespondToModel(
-                    "check_snapshot_freshness requires function arguments".into(),
-                ));
+                return Err(FunctionCallError::RespondToModel(function_arguments_required("check_snapshot_freshness")));
             };
             let mut raw: serde_json::Value = parse_arguments(arguments)?;
             let checks = raw

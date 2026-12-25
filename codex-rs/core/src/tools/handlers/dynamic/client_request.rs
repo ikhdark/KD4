@@ -23,6 +23,8 @@ use crate::session::turn_context::TurnContext;
 use super::images::DeferredDynamicImages;
 use super::images::validate_dynamic_response;
 
+const DYNAMIC_CALL_COMPLETION_UNKNOWN: &str =
+    "dynamic tool call was cancelled or disconnected after dispatch; completion unknown; inspect before retrying";
 const MISSING_FAILURE_DETAIL: &str =
     "Dynamic tool reported failure without a textual explanation. Check the operation's state before retrying.";
 
@@ -182,7 +184,7 @@ pub(super) async fn request_dynamic_tool(
             match outcome {
                 Some(DynamicToolOutcome::Completed(response)) => Ok(response),
                 Some(DynamicToolOutcome::Unknown { message }) => Err(unknown(message)),
-                None => Err(unknown("dynamic tool call was cancelled or disconnected after dispatch; completion unknown; inspect before retrying".to_string())),
+                None => Err(unknown(DYNAMIC_CALL_COMPLETION_UNKNOWN.to_string())),
             }
         }
         Some(false) => Err((

@@ -21,12 +21,33 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
+use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use crate::unified_exec::MAX_UNIFIED_EXEC_PROCESSES;
 use crate::unified_exec::ProcessEventFilter;
 use crate::unified_exec::process_inventory::EventLifecycle;
 use crate::unified_exec::process_inventory::ProcessWaitStatus;
+
+const WAIT_PROCESSES_SESSION_ID_DESCRIPTION: &str =
+    "Originating exec_command session_id, not an OS PID.";
+const WAIT_PROCESSES_INCARNATION_DESCRIPTION: &str =
+    "Creation identity from the originating session_capabilities.";
+const WAIT_PROCESSES_DESCRIPTION: &str =
+    "Observe process exit/failure for 1–64 distinct existing exec_command handles. mode any returns after the first settled outcome (including unavailable handles); all (default) waits for every outcome. Nonzero exits and stale/missing handles are independent outcomes, never fail-fast errors that erase siblings. timeout_ms is one total monotonic observation budget for the group, not per process; nested caller deadlines can shorten it. A synchronous history lookup already in progress may overrun the deadline, but late results are not accepted. After a timely any result, ready siblings are included only within the same deadline; unobserved siblings remain pending. Returns status completed, timed_out, deadline_exceeded or cancelled and ordered per-process outcomes (exited, failed, unavailable, pending, timed_out or cancelled). completed describes the wait, not command success; inspect each exit_code/succeeded. This tool never writes input, terminates processes, acknowledges/consumes output, or retires handles. Cancelling or dropping the wait closes only its subscriptions. Collect unread output afterward with ordinary manage_process/interact using each original handle.";
+const WAIT_PROCESSES_PROCESSES_DESCRIPTION: &str =
+    "Existing process handles in result order; duplicate session_id values are rejected.";
+const WAIT_PROCESSES_MODE_DESCRIPTION: &str =
+    "Wait for any or all independent outcomes; default all.";
+const WAIT_PROCESSES_SUCCEEDED_DESCRIPTION: &str =
+    "Owner verdict when available; an exit event alone is not a verdict.";
+
+fn wait_processes_timeout_description(
+    default_timeout_ms: impl std::fmt::Display,
+    max_timeout_ms: impl std::fmt::Display,
+) -> String {
+    format!("Total group wait budget; default {default_timeout_ms}, maximum {max_timeout_ms} milliseconds.")
+}
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -112,15 +133,11 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
             BTreeMap::from([
                 (
                     "session_id".into(),
-                    JsonSchema::integer(Some(
-                        "Originating exec_command session_id, not an OS PID.".into(),
-                    )),
+                    JsonSchema::integer(Some(WAIT_PROCESSES_SESSION_ID_DESCRIPTION.into())),
                 ),
                 (
                     "incarnation".into(),
-                    JsonSchema::string(Some(
-                        "Creation identity from the originating session_capabilities.".into(),
-                    )),
+                    JsonSchema::string(Some(WAIT_PROCESSES_INCARNATION_DESCRIPTION.into())),
                 ),
             ]),
             Some(vec!["session_id".into(), "incarnation".into()]),
@@ -128,23 +145,23 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
         );
         ToolSpec::Function(ResponsesApiTool {
             name: "wait_processes".into(),
-            description: "Observe process exit/failure for 1–64 distinct existing exec_command handles. mode any returns after the first settled outcome (including unavailable handles); all (default) waits for every outcome. Nonzero exits and stale/missing handles are independent outcomes, never fail-fast errors that erase siblings. timeout_ms is one total monotonic observation budget for the group, not per process; nested caller deadlines can shorten it. A synchronous history lookup already in progress may overrun the deadline, but late results are not accepted. After a timely any result, ready siblings are included only within the same deadline; unobserved siblings remain pending. Returns status completed, timed_out, deadline_exceeded or cancelled and ordered per-process outcomes (exited, failed, unavailable, pending, timed_out or cancelled). completed describes the wait, not command success; inspect each exit_code/succeeded. This tool never writes input, terminates processes, acknowledges/consumes output, or retires handles. Cancelling or dropping the wait closes only its subscriptions. Collect unread output afterward with ordinary manage_process/interact using each original handle.".into(),
+            description: WAIT_PROCESSES_DESCRIPTION.into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
                 ("processes".into(), JsonSchema {
                     min_items: Some(1),
                     max_items: Some(MAX_UNIFIED_EXEC_PROCESSES as u64),
-                    ..JsonSchema::array(handle, Some("Existing process handles in result order; duplicate session_id values are rejected.".into()))
+                    ..JsonSchema::array(handle, Some(WAIT_PROCESSES_PROCESSES_DESCRIPTION.into()))
                 }),
                 ("mode".into(), JsonSchema {
                     enum_values: Some(Mode::ALL.iter().map(|mode| json!(mode)).collect()),
-                    ..JsonSchema::string(Some("Wait for any or all independent outcomes; default all.".into()))
+                    ..JsonSchema::string(Some(WAIT_PROCESSES_MODE_DESCRIPTION.into()))
                 }),
                 ("timeout_ms".into(), JsonSchema {
                     minimum: Some(1.into()),
                     maximum: Some(self.max_timeout_ms.into()),
-                    ..JsonSchema::integer(Some(format!("Total group wait budget; default {}, maximum {} milliseconds.", self.default_timeout_ms(), self.max_timeout_ms)))
+                    ..JsonSchema::integer(Some(wait_processes_timeout_description(self.default_timeout_ms(), self.max_timeout_ms)))
                 }),
             ]), Some(vec!["processes".into()]), Some(false.into())),
             output_schema: Some(json!({
@@ -162,7 +179,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                             "incarnation": {"type": "string"},
                             "status": {"enum": ProcessWaitStatus::ALL},
                             "exit_code": {"type": ["integer", "null"]},
-                            "succeeded": {"type": ["boolean", "null"], "description": "Owner verdict when available; an exit event alone is not a verdict."},
+                            "succeeded": {"type": ["boolean", "null"], "description": WAIT_PROCESSES_SUCCEEDED_DESCRIPTION},
                             "error": {"type": ["string", "null"]}
                         }
                     }}
@@ -180,7 +197,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
                 crate::tools::handlers::argument_refusal(message, "wait_processes_arguments")
             };
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(refuse("wait_processes requires function arguments".into()));
+                return Err(refuse(function_arguments_required("wait_processes")));
             };
             let args: Arguments = parse_arguments(arguments)?;
             let timeout_ms = args.timeout_ms.unwrap_or_else(|| self.default_timeout_ms());

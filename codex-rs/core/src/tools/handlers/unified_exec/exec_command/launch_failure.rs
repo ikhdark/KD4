@@ -3,6 +3,9 @@
 use crate::FunctionCallError;
 use crate::unified_exec::UnifiedExecError;
 
+const REPORT_CHECK_UNPERFORMED: &str =
+    "Report this check as unperformed. Only the active root can reconcile the missing validation against current inputs.";
+
 pub(in crate::tools::handlers::unified_exec::exec_command) fn analysis_failure(stage: &str, error: impl std::fmt::Display) -> FunctionCallError {
     crate::tools::handlers::unified_exec::exec_command::command_not_started(format!("command {stage} worker failed: {error}"))
 }
@@ -41,7 +44,7 @@ pub(in crate::tools::handlers::unified_exec::exec_command) fn exec_command_error
             failure.dispatch_state = Some(ToolDispatchState::NotAdmitted);
             failure.details = Some(serde_json::json!({"handler_refusal": "stale_validation_root"}));
             failure.safe_next_actions = vec![
-                "Report this check as unperformed. Only the active root can reconcile the missing validation against current inputs.".into(),
+                REPORT_CHECK_UNPERFORMED.into(),
             ];
             failure
         }

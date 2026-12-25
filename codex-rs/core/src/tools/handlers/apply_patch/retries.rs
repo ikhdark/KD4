@@ -29,9 +29,43 @@ use codex_utils_path_uri::PathUri;
 use serde_json::Value;
 use sha2::Digest;
 
+const PATCH_ID_ALREADY_USED: &str =
+    "patch_id was already used by an earlier call; receipts are single-use. Inspect the current file before submitting a new patch.";
+const PATCH_ID_EVICTED: &str =
+    "patch_id was dropped to stay within the patch recovery limit after newer receipts were issued. Re-read the affected file and submit a fresh patch.";
+const RETRY_INDEXES_MISCOUNTED: &str =
+    "Replace Hunk takes one 1-based index; Replace Chunk takes hunk and chunk indexes";
+const RETRY_AMENDMENTS_OVERLAP: &str =
+    "retry amendments overlap; replace each hunk or chunk only once";
+const RETRY_CHANGES_REVISION_GUARDS: &str =
+    "retry amendments cannot change revision guards; submit a fresh reconciled patch";
+const RETRY_WITH_EXACT_ANCHOR: &str =
+    "codex-anchor-exact cannot be used in a retained retry; submit a fresh reconciled patch";
+const PATCH_ID_NOT_LIVE: &str =
+    "patch_id is not a live receipt in this session: it was never issued here, was issued before a restart (receipts are session-local), or was retired too long ago for its cause to be retained. Inspect the current file and submit a new patch.";
+const RETRY_AMENDMENT_EXAMPLE: &str =
+    "*** Replace Chunk: <hunk> <chunk>\n<the corrected @@ chunk>\n";
 const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RETAINED_PATCHES: usize = 32;
 const RETRY_HEADER: &str = "*** Retry Patch: ";
+/// Opens both amendment headers below.
+const REPLACE_HEADER: &str = "*** Replace ";
+const REPLACE_CHUNK_HEADER: &str = "*** Replace Chunk: ";
+const REPLACE_HUNK_HEADER: &str = "*** Replace Hunk: ";
+
+fn retry_envelope_incomplete() -> String {
+    format!("retry requires {RETRY_HEADER}<patch_id> and a final {END_PATCH_MARKER} line")
+}
+
+fn retry_instruction(example: impl std::fmt::Display) -> String {
+    format!(
+        "Retry with this apply_patch input, keeping its first and last lines:\n{example}\n\
+         To replace a whole hunk, use *** Replace Hunk: <hunk> and its corrected file hunk. \
+         Omit unchanged contents. \
+         Indexes refer to remaining_hunks. \
+         The receipt is single-use and session-local; all source context and permissions are checked again."
+    )
+}
 
 #[derive(Default)]
 pub(crate) struct RetainedPatches {
@@ -105,10 +139,10 @@ impl RetirementCause {
     fn describe(self) -> &'static str {
         match self {
             Self::Consumed => {
-                "patch_id was already used by an earlier call; receipts are single-use. Inspect the current file before submitting a new patch."
+                PATCH_ID_ALREADY_USED
             }
             Self::Evicted => {
-                "patch_id was dropped to stay within the patch recovery limit after newer receipts were issued. Re-read the affected file and submit a fresh patch."
+                PATCH_ID_EVICTED
             }
         }
     }
@@ -157,9 +191,7 @@ fn parse_retry(input: &str) -> Result<(String, Vec<Amendment>), String> {
         lines.first().map(|line| line.trim_end_matches('\r')) == Some(BEGIN_PATCH_MARKER),
     );
     if lines.len() < header + 2 || lines.last() != Some(&END_PATCH_MARKER) {
-        return Err(
-            format!("retry requires {RETRY_HEADER}<patch_id> and a final {END_PATCH_MARKER} line"),
-        );
+        return Err(retry_envelope_incomplete());
     }
     let id = lines
         .get(header)
@@ -172,9 +204,9 @@ fn parse_retry(input: &str) -> Result<(String, Vec<Amendment>), String> {
     let mut seen = BTreeSet::<(usize, Option<usize>)>::new();
     let mut i = header + 1;
     while i < lines.len() - 1 {
-        let (chunk, indexes) = if let Some(value) = lines[i].strip_prefix("*** Replace Chunk: ") {
+        let (chunk, indexes) = if let Some(value) = lines[i].strip_prefix(REPLACE_CHUNK_HEADER) {
             (true, value)
-        } else if let Some(value) = lines[i].strip_prefix("*** Replace Hunk: ") {
+        } else if let Some(value) = lines[i].strip_prefix(REPLACE_HUNK_HEADER) {
             (false, value)
         } else {
             return Err(format!(
@@ -188,10 +220,7 @@ fn parse_retry(input: &str) -> Result<(String, Vec<Amendment>), String> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| "retry indexes must be positive integers")?;
         if indexes.len() != if chunk { 2 } else { 1 } || indexes.contains(&0) {
-            return Err(
-                "Replace Hunk takes one 1-based index; Replace Chunk takes hunk and chunk indexes"
-                    .into(),
-            );
+            return Err(RETRY_INDEXES_MISCOUNTED.into());
         }
         let hunk = indexes[0] - 1;
         let part = if chunk { Some(indexes[1] - 1) } else { None };
@@ -201,12 +230,12 @@ fn parse_retry(input: &str) -> Result<(String, Vec<Amendment>), String> {
             seen.range((hunk, None)..=(hunk, Some(usize::MAX))).next().is_some()
         };
         if overlaps {
-            return Err("retry amendments overlap; replace each hunk or chunk only once".into());
+            return Err(RETRY_AMENDMENTS_OVERLAP.into());
         }
         seen.insert((hunk, part));
         i += 1;
         let start = i;
-        while i < lines.len() - 1 && !lines[i].starts_with("*** Replace ") {
+        while i < lines.len() - 1 && !lines[i].starts_with(REPLACE_HEADER) {
             i += 1;
         }
         let body = lines[start..i].join("\n");
@@ -219,7 +248,7 @@ fn parse_retry(input: &str) -> Result<(String, Vec<Amendment>), String> {
             codex_apply_patch::parse_patch(&format!("{BEGIN_PATCH_MARKER}\n{body}\n{END_PATCH_MARKER}"))
                 .map_err(|error| error.to_string())?;
         if !parsed.revision_guards.is_empty() {
-            return Err("retry amendments cannot change revision guards; submit a fresh reconciled patch".into());
+            return Err(RETRY_CHANGES_REVISION_GUARDS.into());
         }
         let mut hunks = parsed.hunks;
         if hunks.len() != 1 {
@@ -249,7 +278,7 @@ fn parse_retry(input: &str) -> Result<(String, Vec<Amendment>), String> {
 /// Exact-site edits require fresh reconciliation, including after an amendment or hook.
 pub(super) fn validate_retry_hunks(hunks: &[Hunk]) -> Result<(), &'static str> {
     if hunks.iter().any(Hunk::has_exact_anchor) {
-        return Err("codex-anchor-exact cannot be used in a retained retry; submit a fresh reconciled patch");
+        return Err(RETRY_WITH_EXACT_ANCHOR);
     }
     Ok(())
 }
@@ -381,8 +410,7 @@ impl RetainedPatches {
         match self.retired.get(id) {
             Some(cause) => cause.describe().to_string(),
             None => {
-                "patch_id is not a live receipt in this session: it was never issued here, was issued before a restart (receipts are session-local), or was retired too long ago for its cause to be retained. Inspect the current file and submit a new patch."
-                    .to_string()
+                PATCH_ID_NOT_LIVE.to_string()
             }
         }
     }
@@ -477,15 +505,9 @@ impl RetainedPatches {
         );
         let example = retry_input(
             &id,
-            "*** Replace Chunk: <hunk> <chunk>\n<the corrected @@ chunk>\n",
+            RETRY_AMENDMENT_EXAMPLE,
         );
-        let instruction = format!(
-            "Retry with this apply_patch input, keeping its first and last lines:\n{example}\n\
-             To replace a whole hunk, use *** Replace Hunk: <hunk> and its corrected file hunk. \
-             Omit unchanged contents. \
-             Indexes refer to remaining_hunks. \
-             The receipt is single-use and session-local; all source context and permissions are checked again."
-        );
+        let instruction = retry_instruction(&example);
         Some(serde_json::json!({
             "patch_id": id, "committed_hunks_excluded": count, "remaining_hunks": hunks,
             "observed_source": observed_source,

@@ -31,11 +31,17 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
+use crate::tools::handlers::unsupported_payload;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 pub(crate) use candidates::discover_plugin_install_candidates;
 use disabled_suggestion::handle_disabled_install_persistence;
 use install_verification::verify_request_plugin_install_completed;
+
+const INSTALL_REQUEST_NOT_SENT: &str =
+    "Installation request was not sent because its originating turn is no longer active. No user decision was received.";
+const INSTALL_OUTCOME_UNKNOWN: &str =
+    "Could not verify installation against the plugin catalog. The user accepted the request, but its outcome is unknown. Do not repeat the installation request based on this result.";
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
@@ -94,9 +100,7 @@ impl RequestPluginInstallHandler {
         let arguments = match payload {
             ToolPayload::Function { arguments } => arguments,
             _ => {
-                return Err(FunctionCallError::Fatal(format!(
-                    "{REQUEST_PLUGIN_INSTALL_TOOL_NAME} handler received unsupported payload"
-                )));
+                return Err(FunctionCallError::Fatal(unsupported_payload(REQUEST_PLUGIN_INSTALL_TOOL_NAME)));
             }
         };
 
@@ -181,9 +185,7 @@ impl RequestPluginInstallHandler {
             .await;
         let response = elicitation.response;
         if !elicitation.sent && response.is_none() {
-            return Err(FunctionCallError::RespondToModel(
-                "Installation request was not sent because its originating turn is no longer active. No user decision was received.".to_string(),
-            ));
+            return Err(FunctionCallError::RespondToModel(INSTALL_REQUEST_NOT_SENT.to_string()));
         }
         if let Some(response) = response.as_ref() {
             handle_disabled_install_persistence(
@@ -218,9 +220,7 @@ impl RequestPluginInstallHandler {
                     );
                     (
                         false,
-                        Some(
-                            "Could not verify installation against the plugin catalog. The user accepted the request, but its outcome is unknown. Do not repeat the installation request based on this result.",
-                        ),
+                        Some(INSTALL_OUTCOME_UNKNOWN),
                     )
                 }
             }
@@ -256,11 +256,7 @@ impl RequestPluginInstallHandler {
             },
             completion_verification_error,
         })
-        .map_err(|err| {
-            FunctionCallError::Fatal(format!(
-                "failed to serialize {REQUEST_PLUGIN_INSTALL_TOOL_NAME} response: {err}"
-            ))
-        })?;
+        .map_err(|err| FunctionCallError::response_not_serialized(REQUEST_PLUGIN_INSTALL_TOOL_NAME, err))?;
 
         Ok(boxed_tool_output(FunctionToolOutput::from_text(
             content,

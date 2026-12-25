@@ -17,6 +17,15 @@ use crate::session::session::Session;
 use super::refusals::command_argument_refusal;
 use super::refusals::command_permission_refusal;
 
+const ADDITIONAL_PERMISSIONS_MISSING: &str =
+    "missing `additional_permissions`; provide at least one of `network` or `file_system` when using `with_additional_permissions`";
+
+fn escalation_not_allowed(approval_policy: impl std::fmt::Debug) -> String {
+    format!(
+        "approval policy is {approval_policy:?}; reject command — you cannot ask for escalated permissions if the approval policy is {approval_policy:?}"
+    )
+}
+
 /// Whether a fresh inline sandbox override may reach its approval flow.
 /// Untrusted mode still classifies ordinary commands itself; it does not accept
 /// model-requested sandbox overrides. Preapproved grants bypass this check.
@@ -37,9 +46,7 @@ pub(in crate::tools) fn check_sandbox_override_allowed(
         && !permissions.permissions_preapproved
         && !allows_inline_sandbox_approval(approval_policy)
     {
-        return Err(command_permission_refusal(format!(
-            "approval policy is {approval_policy:?}; reject command — you cannot ask for escalated permissions if the approval policy is {approval_policy:?}"
-        )));
+        return Err(command_permission_refusal(escalation_not_allowed(approval_policy)));
     }
     Ok(())
 }
@@ -74,10 +81,7 @@ fn normalize_and_validate_permission_profile<T>(
 
     if uses_additional_permissions {
         let Some(additional_permissions) = additional_permissions else {
-            return Err(command_argument_refusal(
-                "missing `additional_permissions`; provide at least one of `network` or `file_system` when using `with_additional_permissions`"
-                    .to_string(),
-            ));
+            return Err(command_argument_refusal(ADDITIONAL_PERMISSIONS_MISSING.to_string()));
         };
         let normalized = normalize(additional_permissions).map_err(command_argument_refusal)?;
         if is_empty(&normalized) {

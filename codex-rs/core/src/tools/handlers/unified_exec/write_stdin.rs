@@ -43,6 +43,19 @@ use outcome::stdin_failure;
 use receipt::finish_receipt;
 use status::observe_status;
 use crate::tools::handlers::unified_exec::observation_window::owner_wait_yield_time_ms;
+use crate::tools::handlers::unsupported_payload;
+
+const ACKNOWLEDGE_ONLY_CONFLICT: &str =
+    "acknowledge_only requires nonempty data (not an interrupt) and cannot be combined with a close, termination, status, or output wait";
+const CLOSE_STDIN_CONFLICT: &str =
+    "close_stdin requires empty chars and cannot be combined with terminate or wait_for_output=true; send input separately";
+const TERMINATE_WITH_INPUT: &str = "terminate requires empty chars; send input separately";
+const WAIT_FOR_OUTPUT_WITH_INPUT: &str =
+    "wait_for_output requires empty chars; send input separately";
+
+fn shutdown_uncertain(detail: impl std::fmt::Display) -> String {
+    format!("shutdown uncertain: {detail}; owner and recovery handles retained; inspect the session before retrying")
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -165,9 +178,7 @@ impl WriteStdinHandler {
         let arguments = match payload {
             ToolPayload::Function { arguments } => arguments,
             _ => {
-                return Err(FunctionCallError::RespondToModel(
-                    "write_stdin handler received unsupported payload".to_string(),
-                ));
+                return Err(FunctionCallError::RespondToModel(unsupported_payload("write_stdin")));
             }
         };
 
@@ -189,14 +200,10 @@ impl WriteStdinHandler {
                 || args.status_only || args.event_filter.is_some()
                 || args.wait_for_output == Some(true))
         {
-            return Err(argument_refusal(
-                "acknowledge_only requires nonempty data (not an interrupt) and cannot be combined with a close, termination, status, or output wait",
-            ));
+            return Err(argument_refusal(ACKNOWLEDGE_ONLY_CONFLICT));
         }
         if args.close_stdin && (!args.chars.is_empty() || args.terminate || args.wait_for_output == Some(true)) {
-            return Err(argument_refusal(
-                "close_stdin requires empty chars and cannot be combined with terminate or wait_for_output=true; send input separately",
-            ));
+            return Err(argument_refusal(CLOSE_STDIN_CONFLICT));
         }
         if args.status_only {
             return observe_status(&session, &args).await;
@@ -218,14 +225,10 @@ impl WriteStdinHandler {
         };
         let wait_for_output = args.intent().waits_for_output();
         if args.terminate && !args.chars.is_empty() {
-            return Err(argument_refusal(
-                "terminate requires empty chars; send input separately",
-            ));
+            return Err(argument_refusal(TERMINATE_WITH_INPUT));
         }
         if wait_for_output && !args.chars.is_empty() {
-            return Err(argument_refusal(
-                "wait_for_output requires empty chars; send input separately",
-            ));
+            return Err(argument_refusal(WAIT_FOR_OUTPUT_WITH_INPUT));
         }
         if args.terminate
             && !session
@@ -246,7 +249,7 @@ impl WriteStdinHandler {
             return Err(stdin_failure(
                 &session,
                 ToolFailureCode::UncertainEffects,
-                format!("shutdown uncertain: {detail}; owner and recovery handles retained; inspect the session before retrying"),
+                shutdown_uncertain(detail),
                 args.session_id, incarnation, failure_bound,
             ).await);
         }

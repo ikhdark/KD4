@@ -9,10 +9,15 @@ use codex_protocol::tool_failure::ToolFailureCode;
 
 use crate::FunctionCallError;
 
+const RESOLVE_ADMISSION_BEFORE_PATCHING: &str =
+    "Resolve the reported admission issue through the owning checkout and native guarded workflow before submitting a patch.";
+const RESPECT_PATCH_CANCELLATION: &str =
+    "Respect the cancellation; do not reissue the patch automatically.";
+
 fn patch_admission_refused(message: String, kind: &str) -> FunctionCallError {
     let mut failure = ToolFailure::handler_refusal(ToolFailureCode::Failed, message, kind);
     failure.safe_next_actions = vec![
-        "Resolve the reported admission issue through the owning checkout and native guarded workflow before submitting a patch.".into(),
+        RESOLVE_ADMISSION_BEFORE_PATCHING.into(),
     ];
     FunctionCallError::structured(failure)
 }
@@ -22,7 +27,7 @@ pub(super) const PATCH_WORKSPACE_CANCELLED: &str = "apply_patch cancelled while 
 pub(super) fn patch_workspace_cancelled() -> ToolFailure {
     let mut failure = ToolFailure::no_effects(ToolFailureCode::Cancelled, PATCH_WORKSPACE_CANCELLED);
     failure.safe_next_actions = vec![
-        "Respect the cancellation; do not reissue the patch automatically.".into(),
+        RESPECT_PATCH_CANCELLATION.into(),
     ];
     failure
 }

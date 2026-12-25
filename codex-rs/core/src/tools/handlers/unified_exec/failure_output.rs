@@ -7,6 +7,24 @@ use crate::tools::context::ExecCommandToolOutput;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
 
+fn output_recovery_pending(
+    recipe: impl std::fmt::Display,
+    scope: impl std::fmt::Display,
+) -> String {
+    format!(
+        "Recovery storage pending for {scope}; this is separate from the process log. Do not rerun or resend input. {recipe}"
+    )
+}
+
+fn observed_before_durability_failure(
+    message: impl std::fmt::Display,
+    observed: impl std::fmt::Display,
+) -> String {
+    format!(
+        "{message}\nCommand result observed before durability failure (not successful persistence; do not rerun):\n{observed}"
+    )
+}
+
 /// The manager gives back control with NESTED_POLL_MARGIN remaining. Use
 /// only part of that headroom for optional handler work; leave the rest for
 /// dispatch and transport to return the failure.
@@ -88,10 +106,7 @@ pub(super) fn retain_nested_failure_output(
                 .await;
         }
     });
-    super::append_notice(&mut output.repair_notice, "\n", format!(
-        "Recovery storage pending for {scope}; this is separate from the process log. Do not rerun or resend input. {}",
-        crate::tools::command_output_artifact::byte_recovery_recipe(id.to_string(), length),
-    ));
+    super::append_notice(&mut output.repair_notice, "\n", output_recovery_pending(crate::tools::command_output_artifact::byte_recovery_recipe(id.to_string(), length), scope));
 }
 
 pub(super) async fn preserve_durability_failure_output(
@@ -117,7 +132,5 @@ pub(super) async fn preserve_durability_failure_output(
     let observed = output.code_mode_result(&ToolPayload::Function {
         arguments: "{}".into(),
     });
-    format!(
-        "{message}\nCommand result observed before durability failure (not successful persistence; do not rerun):\n{observed}"
-    )
+    observed_before_durability_failure(&message, &observed)
 }

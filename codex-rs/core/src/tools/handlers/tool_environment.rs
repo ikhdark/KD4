@@ -4,6 +4,12 @@ use crate::FunctionCallError;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::session::turn_context::TurnEnvironment;
 
+pub(super) const MISSING_ENVIRONMENT: &str = "missing environment";
+const ENVIRONMENT_WAIT_CANCELLED: &str =
+    "Cancelled while waiting for execution environment startup; no operation was started.";
+const ENVIRONMENT_READY_AFTER_SAMPLING: &str =
+    "The local execution environment became ready after this action was sampled. No operation was started. Its applicable AGENTS.md instructions were not observed for that sampling step. Reconsider the action after the next instruction refresh; do not replay it automatically.";
+
 pub(crate) fn resolve_tool_environment(
     environments: &TurnEnvironmentSnapshot,
 ) -> Result<Option<&TurnEnvironment>, FunctionCallError> {
@@ -36,7 +42,7 @@ pub(crate) async fn wait_for_tool_environment(
     let ready = tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err(FunctionCallError::RespondToModel(
-            "Cancelled while waiting for execution environment startup; no operation was started.".into())),
+            ENVIRONMENT_WAIT_CANCELLED.into())),
         result = starting.wait_until_ready() => result.map_err(|error|
             FunctionCallError::RespondToModel(environment_startup_error(error))),
     }?;
@@ -52,9 +58,11 @@ pub(crate) async fn wait_for_observed_tool_environment(
 ) -> Result<Option<TurnEnvironment>, FunctionCallError> {
     let ready = wait_for_tool_environment(environments, cancellation).await?;
     if ready.is_some() && environments.primary().is_none() {
-        return Err(FunctionCallError::RespondToModel(
-            "The local execution environment became ready after this action was sampled. No operation was started. Its applicable AGENTS.md instructions were not observed for that sampling step. Reconsider the action after the next instruction refresh; do not replay it automatically.".into(),
-        ));
+        return Err(FunctionCallError::RespondToModel(ENVIRONMENT_READY_AFTER_SAMPLING.into()));
     }
     Ok(ready)
+}
+
+pub(crate) fn selected_environment_required(tool: &str) -> String {
+    format!("{tool} requires a selected execution environment")
 }

@@ -7,6 +7,21 @@ use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ResponsesApiTool;
 
+fn compact_namespace_description(namespace: impl std::fmt::Display) -> String {
+    format!(
+        "Compact recovery for an exact tool match in `{namespace}`; the full schema exceeded the tool-search response budget."
+    )
+}
+
+fn compact_tool_description(
+    description: impl std::fmt::Display,
+    qualified_name: impl std::fmt::Display,
+) -> String {
+    format!(
+        "{description}\n\nCompact exact-match definition for `{qualified_name}`; verbose schema details were removed to fit the tool-search response budget."
+    )
+}
+
 pub(in crate::tools::handlers::tool_search) fn compact_exact_match_recovery(
     output: &LoadableToolSpec,
     exact_names: &HashSet<String>,
@@ -31,10 +46,7 @@ pub(in crate::tools::handlers::tool_search) fn compact_exact_match_recovery(
             (!tools.is_empty()).then(|| {
                 LoadableToolSpec::Namespace(ResponsesApiNamespace {
                     name: namespace.name.clone(),
-                    description: format!(
-                        "Compact recovery for an exact tool match in `{}`; the full schema exceeded the tool-search response budget.",
-                        namespace.name
-                    ),
+                    description: compact_namespace_description(&namespace.name),
                     tools,
                 })
             })
@@ -46,10 +58,7 @@ pub(in crate::tools::handlers::tool_search) fn compact_exact_match_recovery(
 fn compact_recovery_tool(tool: &ResponsesApiTool, qualified_name: &str) -> ResponsesApiTool {
     ResponsesApiTool {
         name: tool.name.clone(),
-        description: format!(
-            "{}\n\nCompact exact-match definition for `{qualified_name}`; verbose schema details were removed to fit the tool-search response budget.",
-            tool.description
-        ),
+        description: compact_tool_description(&tool.description, qualified_name),
         strict: tool.strict,
         defer_loading: Some(true),
         // Descriptions can specify units, prerequisites, or combinations that

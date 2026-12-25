@@ -14,6 +14,7 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_function_argument_value;
+use crate::tools::handlers::unsupported_payload;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::PostToolUsePayload;
@@ -203,9 +204,7 @@ impl McpHandler {
         let payload = match payload {
             ToolPayload::Function { arguments } => arguments,
             _ => {
-                return Err(FunctionCallError::RespondToModel(
-                    "mcp handler received unsupported payload".to_string(),
-                ));
+                return Err(FunctionCallError::RespondToModel(unsupported_payload("mcp")));
             }
         };
 

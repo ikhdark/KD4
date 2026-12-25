@@ -8,6 +8,7 @@ use crate::tools::context::boxed_tool_output;
 use crate::tools::context::deliver_exact_or_retain;
 use crate::tools::context::ensure_exact_model_delivery;
 use crate::tools::handlers::parse_arguments;
+use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use codex_tools::JsonSchema;
@@ -18,6 +19,16 @@ use codex_tools::ToolSpec;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
+
+const LINE_MAP_HASH_DESCRIPTION: &str =
+    "Exact canonical_sha256 of the retained source bytes (decoded UTF-8 for UTF-16 reads), not a preview/excerpt hash.";
+const LINE_MAP_DESCRIPTION: &str =
+    "Secondary, read-only line alignment between two complete authenticated retained UTF-8 artifacts from this thread. Requires exact before/after canonical SHA-256 hashes; rejects mismatches, gaps, incomplete/legacy captures and invalid UTF-8. Request an inclusive 1-based BEFORE range of at most 1000 lines; each source is limited to 1 MiB/20000 lines. LF-only coordinates preserve CRLF, lone CR and final-terminator bytes. A unique exact equal line in the ordered diff is mapped; duplicates or equal text outside that alignment are ambiguous; deleted/replaced text is unmapped. Only mapped entries have after_line. Oversized direct maps may use lossless mapping_ranges (line_count consecutive lines from before_start and after_start, or a null target), or return an exact retained-result receipt. This is textual correspondence, NOT semantic identity or reliable moved-code detection: even mapped text may have moved or changed meaning. Never relocate edits/findings or transfer read coverage using this alone; inspect the target snapshot. Hashes bind only these historical bytes, not current filesystem freshness. Diff work is time-bounded and may conservatively leave more lines unmapped. Does not rerun producers, change files or grant source-inspection credit.";
+const LINE_MAP_BEFORE_ARTIFACT_ID_DESCRIPTION: &str = "Thread-owned retained before snapshot UUID.";
+const LINE_MAP_AFTER_ARTIFACT_ID_DESCRIPTION: &str = "Thread-owned retained after snapshot UUID.";
+const LINE_MAP_START_LINE_DESCRIPTION: &str = "First before line, inclusive.";
+const LINE_MAP_END_LINE_DESCRIPTION: &str =
+    "Last before line, inclusive; at most 1000 lines and no past-EOF clipping.";
 
 pub(crate) struct LineMapHandler;
 
@@ -54,20 +65,20 @@ impl ToolExecutor<ToolInvocation> for LineMapHandler {
         let hash = || {
             JsonSchema {
             pattern: Some("^[0-9a-fA-F]{64}$".into()),
-            ..JsonSchema::string(Some("Exact canonical_sha256 of the retained source bytes (decoded UTF-8 for UTF-16 reads), not a preview/excerpt hash.".into()))
+            ..JsonSchema::string(Some(LINE_MAP_HASH_DESCRIPTION.into()))
         }
         };
         ToolSpec::Function(ResponsesApiTool {
             name: "line_map".into(),
-            description: "Secondary, read-only line alignment between two complete authenticated retained UTF-8 artifacts from this thread. Requires exact before/after canonical SHA-256 hashes; rejects mismatches, gaps, incomplete/legacy captures and invalid UTF-8. Request an inclusive 1-based BEFORE range of at most 1000 lines; each source is limited to 1 MiB/20000 lines. LF-only coordinates preserve CRLF, lone CR and final-terminator bytes. A unique exact equal line in the ordered diff is mapped; duplicates or equal text outside that alignment are ambiguous; deleted/replaced text is unmapped. Only mapped entries have after_line. Oversized direct maps may use lossless mapping_ranges (line_count consecutive lines from before_start and after_start, or a null target), or return an exact retained-result receipt. This is textual correspondence, NOT semantic identity or reliable moved-code detection: even mapped text may have moved or changed meaning. Never relocate edits/findings or transfer read coverage using this alone; inspect the target snapshot. Hashes bind only these historical bytes, not current filesystem freshness. Diff work is time-bounded and may conservatively leave more lines unmapped. Does not rerun producers, change files or grant source-inspection credit.".into(),
+            description: LINE_MAP_DESCRIPTION.into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
-                ("before_artifact_id".into(), JsonSchema::string(Some("Thread-owned retained before snapshot UUID.".into()))),
-                ("after_artifact_id".into(), JsonSchema::string(Some("Thread-owned retained after snapshot UUID.".into()))),
+                ("before_artifact_id".into(), JsonSchema::string(Some(LINE_MAP_BEFORE_ARTIFACT_ID_DESCRIPTION.into()))),
+                ("after_artifact_id".into(), JsonSchema::string(Some(LINE_MAP_AFTER_ARTIFACT_ID_DESCRIPTION.into()))),
                 ("before_sha256".into(), hash()), ("after_sha256".into(), hash()),
-                ("start_line".into(), JsonSchema { minimum: Some(1.into()), ..JsonSchema::integer(Some("First before line, inclusive.".into())) }),
-                ("end_line".into(), JsonSchema { minimum: Some(1.into()), ..JsonSchema::integer(Some("Last before line, inclusive; at most 1000 lines and no past-EOF clipping.".into())) }),
+                ("start_line".into(), JsonSchema { minimum: Some(1.into()), ..JsonSchema::integer(Some(LINE_MAP_START_LINE_DESCRIPTION.into())) }),
+                ("end_line".into(), JsonSchema { minimum: Some(1.into()), ..JsonSchema::integer(Some(LINE_MAP_END_LINE_DESCRIPTION.into())) }),
             ]), Some(vec!["before_artifact_id".into(), "after_artifact_id".into(), "before_sha256".into(), "after_sha256".into(), "start_line".into(), "end_line".into()]), Some(false.into())),
             output_schema: Some(crate::tools::context::exact_or_retained_output_schema(json!({
                 "type":"object", "additionalProperties":false,
@@ -103,9 +114,7 @@ impl ToolExecutor<ToolInvocation> for LineMapHandler {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         let mapped = async move {
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(FunctionCallError::RespondToModel(
-                    "line_map requires function arguments".into(),
-                ));
+                return Err(FunctionCallError::RespondToModel(function_arguments_required("line_map")));
             };
             let args: Arguments = parse_arguments(arguments)?;
             let mapping = map_lines(

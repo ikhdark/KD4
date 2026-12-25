@@ -17,6 +17,13 @@ use super::ReadFileArgs;
 use super::projection::file_projection_fits;
 use super::ranges;
 
+const CONFINED_CONTENT_WITHHELD: &str =
+    "Content was withheld before display. No snapshot was retained. Confined reads do not support live byte recovery; do not reopen without confinement.";
+const UNSUPPORTED_CONTENT_WITHHELD: &str =
+    "Content was withheld before display. Classification covers only inspected_bytes in classification_scope, not definitive format detection. No snapshot was retained; recovery reads current original bytes through the same filesystem permissions and bounds.";
+const BINARY_BYTES_WITHHELD: &str =
+    "Binary bytes withheld. Use read_tool_output with this artifact_id and a bytes selector to recover the immutable original.";
+
 /// The decoder consumes its input and drops large rejected buffers. Keep a
 /// temporary copy only for plausible control-byte refusals with literal work;
 /// the decoder's actual verdict still gates the scan. No recovery read.
@@ -145,10 +152,10 @@ pub(super) async fn unsupported_text_output(
     });
     if args.confined() {
         output["intent"] = json!(super::arguments::ReadIntent::Confined);
-        output["delivery_note"] = json!("Content was withheld before display. No snapshot was retained. Confined reads do not support live byte recovery; do not reopen without confinement.");
+        output["delivery_note"] = json!(CONFINED_CONTENT_WITHHELD);
     } else {
         output["binary_recovery"] = ranges::binary_recovery(path, 0, file_bytes, revision);
-        output["delivery_note"] = json!("Content was withheld before display. Classification covers only inspected_bytes in classification_scope, not definitive format detection. No snapshot was retained; recovery reads current original bytes through the same filesystem permissions and bounds.");
+        output["delivery_note"] = json!(UNSUPPORTED_CONTENT_WITHHELD);
     }
     if let Some(revision) = revision {
         output["file_revision"] = json!(revision);
@@ -193,7 +200,7 @@ pub(super) async fn unsupported_text_output(
             output["canonical_bytes"] = json!(canonical.exact_bytes);
             output["retained_bytes"] = json!(canonical.exact_bytes);
             output["retained_artifact_complete"] = json!(true);
-            output["delivery_note"] = json!("Binary bytes withheld. Use read_tool_output with this artifact_id and a bytes selector to recover the immutable original.");
+            output["delivery_note"] = json!(BINARY_BYTES_WITHHELD);
         } else {
             output["snapshot_error"] = json!(super::snapshot::snapshot_failure(&artifact));
         }

@@ -14,9 +14,12 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
+use crate::tools::handlers::unsupported_payload;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 
+const WAIT_FOR_ENVIRONMENT_DESCRIPTION: &str =
+    "Wait for environment readiness only. Filesystem tools already wait internally for the local environment: call the desired available operation directly instead of waiting first. Use this tool for readiness-only requests or when the desired tool surface is unavailable.";
 const WAIT_FOR_ENVIRONMENT_TOOL_NAME: &str = "wait_for_environment";
 
 #[derive(Deserialize)]
@@ -39,8 +42,7 @@ impl ToolExecutor<ToolInvocation> for WaitForEnvironmentHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: WAIT_FOR_ENVIRONMENT_TOOL_NAME.to_string(),
-            description: "Wait for environment readiness only. Filesystem tools already wait internally for the local environment: call the desired available operation directly instead of waiting first. Use this tool for readiness-only requests or when the desired tool surface is unavailable."
-                .to_string(),
+            description: WAIT_FOR_ENVIRONMENT_DESCRIPTION.to_string(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(
@@ -63,9 +65,7 @@ impl ToolExecutor<ToolInvocation> for WaitForEnvironmentHandler {
             let arguments = match payload {
                 ToolPayload::Function { arguments } => arguments,
                 _ => {
-                    return Err(FunctionCallError::Fatal(format!(
-                        "{WAIT_FOR_ENVIRONMENT_TOOL_NAME} handler received unsupported payload"
-                    )));
+                    return Err(FunctionCallError::Fatal(unsupported_payload(WAIT_FOR_ENVIRONMENT_TOOL_NAME)));
                 }
             };
             let _: WaitForEnvironmentArgs = parse_arguments(&arguments)

@@ -18,6 +18,8 @@ use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::wait_for_tool_environment;
+use crate::tools::handlers::function_arguments_required;
+use crate::tools::handlers::selected_environment_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 pub(crate) use configuration_identity::EffectiveSettings;
@@ -25,6 +27,8 @@ pub(crate) use configuration_identity::effective_configuration;
 pub(crate) use configuration_identity::effective_snapshot;
 pub(crate) use configuration_identity::turn_configuration;
 
+const BACKEND_CAPABILITIES_DESCRIPTION: &str =
+    "Verify workspace directory availability through the selected backend under inherited permissions. Returns effective model/restriction configuration identity. This is an observation, not launch permission; startup and generation recheck sensitive conditions.";
 const DESCRIPTION: &str = "Refresh the versioned, advisory configuration snapshot of the local execution backend. configuration_revision binds the backend process, version and helper, the selected cwd and the effective execution configuration. It never grants permission, approves a command, changes policy or replaces execution-time validation. Conditions may change immediately; execute through the normal owning tool, which revalidates support and permissions. Stale revisions require fresh discovery and reconsideration, never automatic replay. Does not probe by executing operations or fall back to the host.";
 
 pub(crate) struct BackendCapabilitiesHandler;
@@ -52,7 +56,7 @@ impl ToolExecutor<ToolInvocation> for BackendCapabilitiesHandler {
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
-                ("preflight".into(), JsonSchema::boolean(Some("Verify workspace directory availability through the selected backend under inherited permissions. Returns effective model/restriction configuration identity. This is an observation, not launch permission; startup and generation recheck sensitive conditions.".into()))),
+                ("preflight".into(), JsonSchema::boolean(Some(BACKEND_CAPABILITIES_DESCRIPTION.into()))),
             ]), None, Some(false.into())),
             output_schema: Some(json!({
                 "type":"object",
@@ -69,9 +73,7 @@ impl ToolExecutor<ToolInvocation> for BackendCapabilitiesHandler {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         let discovered = async move {
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(FunctionCallError::RespondToModel(
-                    "backend_capabilities requires function arguments".into(),
-                ));
+                return Err(FunctionCallError::RespondToModel(function_arguments_required("backend_capabilities")));
             };
             let args: Arguments = parse_arguments(arguments)?;
             let environment = wait_for_tool_environment(
@@ -80,9 +82,7 @@ impl ToolExecutor<ToolInvocation> for BackendCapabilitiesHandler {
             )
             .await?
             .ok_or_else(|| {
-                FunctionCallError::RespondToModel(
-                    "backend_capabilities requires a selected execution environment".into(),
-                )
+                FunctionCallError::RespondToModel(selected_environment_required("backend_capabilities"))
             })?;
             let turn = &invocation.step_context.turn;
             let mut configuration = turn_configuration(turn)?;

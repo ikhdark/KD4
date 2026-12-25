@@ -11,6 +11,7 @@ use crate::tools::handlers::command_argument_refusal;
 use crate::tools::handlers::command_not_started;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::rewrite_function_command_invocation;
+use crate::tools::handlers::unsupported_payload;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::PostToolUsePayload;
@@ -139,9 +140,7 @@ impl ExecCommandHandler {
         let arguments = match payload {
             ToolPayload::Function { arguments } => arguments,
             _ => {
-                return Err(command_argument_refusal(
-                    "exec_command handler received unsupported payload".to_string(),
-                ));
+                return Err(command_argument_refusal(unsupported_payload("exec_command")));
             }
         };
 

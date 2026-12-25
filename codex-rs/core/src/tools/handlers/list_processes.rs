@@ -24,8 +24,38 @@ use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::parse_arguments;
+use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+
+const LIST_PROCESSES_DESCRIPTION: &str =
+    "List processes on this local Windows host without starting a shell: a Toolhelp snapshot plus limited-information process handles. Filters combine with AND; entries within names or pids combine with OR. Command lines are read only for command_line_regex or include_command_line. Protected, exited or identity-unverified processes can lack path, times, memory or command line; they are counted, and with command_line_regex they cannot match, so absence among them is unknown. Point-in-time and read-only: processes can exit and ids be reused afterwards, parent_pid may name an exited or reused process, and nothing is signaled or stopped. after_pid takes a fresh live snapshot with no guarantee against changes or PID reuse across pages. For an oversized direct result, use read_tool_output with the returned recovery arguments to recover that exact captured page instead.";
+const LIST_PROCESSES_NAMES_DESCRIPTION: &str =
+    "Image names, case-insensitive; .exe is optional and * matches any run (python, rustc.exe, cargo-*). At most 64.";
+const LIST_PROCESSES_PIDS_DESCRIPTION: &str = "Process ids. At most 64.";
+const LIST_PROCESSES_PARENT_PID_DESCRIPTION: &str = "Only direct children of this process id.";
+const LIST_PROCESSES_COMMAND_LINE_REGEX_DESCRIPTION: &str =
+    "Case-insensitive Rust regex searched in each command line (cargo|rustc).";
+const LIST_PROCESSES_INCLUDE_COMMAND_LINE_DESCRIPTION: &str =
+    "Return a prefix of up to 4096 characters per command line and a bounded excerpt if the first regex match extends outside that prefix. Explicit false suppresses all command-line text even when filtering; omission defaults to true with a regex and false otherwise.";
+const LIST_PROCESSES_AFTER_PID_DESCRIPTION: &str =
+    "Only PIDs strictly above this value. For a fresh live page, pass next_after_pid with the same filters; this never resumes the original snapshot and can miss changes or reused PIDs.";
+const LIST_PROCESSES_LIMIT_DESCRIPTION: &str =
+    "Maximum processes returned, ordered by pid; default 100, at most 500. matched counts all matches above after_pid in this observation.";
+const LIST_PROCESSES_MATCHED_DESCRIPTION: &str =
+    "All matching processes in this snapshot after applying after_pid, if supplied.";
+const LIST_PROCESSES_NEXT_AFTER_PID_DESCRIPTION: &str =
+    "Present when more processes matched. This is a lower PID bound for a fresh live snapshot, not a captured-result cursor.";
+const LIST_PROCESSES_DETAILS_UNAVAILABLE_DESCRIPTION: &str =
+    "Returned processes whose path, times or memory could not be read.";
+const LIST_PROCESSES_COMMAND_LINE_UNAVAILABLE_DESCRIPTION: &str =
+    "Processes whose command line could not be read: all passing name/pid/parent/after_pid filters when command_line_regex is set, otherwise only returned processes when command-line output is requested. Never matched by command_line_regex.";
+const LIST_PROCESSES_COMMAND_LINE_MATCH_EXCERPT_DESCRIPTION: &str =
+    "Excerpt at the first regex match's undisplayed portion, capped at 256 characters. Offsets are zero-based UTF-8 bytes of the observed command-line text; the full match may extend outside the excerpt.";
+
+fn command_line_regex_invalid(error: impl std::fmt::Display) -> String {
+    format!("invalid command_line_regex: {error}. Use a case-insensitive Rust regex (1 MiB compile limit; no lookaround or backreferences), or filter by names or pids.")
+}
 
 pub(crate) struct ListProcessesHandler;
 
@@ -83,31 +113,31 @@ impl ToolExecutor<ToolInvocation> for ListProcessesHandler {
         );
         ToolSpec::Function(ResponsesApiTool {
             name: "list_processes".into(),
-            description: "List processes on this local Windows host without starting a shell: a Toolhelp snapshot plus limited-information process handles. Filters combine with AND; entries within names or pids combine with OR. Command lines are read only for command_line_regex or include_command_line. Protected, exited or identity-unverified processes can lack path, times, memory or command line; they are counted, and with command_line_regex they cannot match, so absence among them is unknown. Point-in-time and read-only: processes can exit and ids be reused afterwards, parent_pid may name an exited or reused process, and nothing is signaled or stopped. after_pid takes a fresh live snapshot with no guarantee against changes or PID reuse across pages. For an oversized direct result, use read_tool_output with the returned recovery arguments to recover that exact captured page instead.".into(),
+            description: LIST_PROCESSES_DESCRIPTION.into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
-                ("names".into(), strings("Image names, case-insensitive; .exe is optional and * matches any run (python, rustc.exe, cargo-*). At most 64.")),
-                ("pids".into(), JsonSchema::array(JsonSchema::integer(None), Some("Process ids. At most 64.".into()))),
-                ("parent_pid".into(), JsonSchema::integer(Some("Only direct children of this process id.".into()))),
-                ("command_line_regex".into(), JsonSchema::string(Some("Case-insensitive Rust regex searched in each command line (cargo|rustc).".into()))),
-                ("include_command_line".into(), JsonSchema::boolean(Some("Return a prefix of up to 4096 characters per command line and a bounded excerpt if the first regex match extends outside that prefix. Explicit false suppresses all command-line text even when filtering; omission defaults to true with a regex and false otherwise.".into()))),
+                ("names".into(), strings(LIST_PROCESSES_NAMES_DESCRIPTION)),
+                ("pids".into(), JsonSchema::array(JsonSchema::integer(None), Some(LIST_PROCESSES_PIDS_DESCRIPTION.into()))),
+                ("parent_pid".into(), JsonSchema::integer(Some(LIST_PROCESSES_PARENT_PID_DESCRIPTION.into()))),
+                ("command_line_regex".into(), JsonSchema::string(Some(LIST_PROCESSES_COMMAND_LINE_REGEX_DESCRIPTION.into()))),
+                ("include_command_line".into(), JsonSchema::boolean(Some(LIST_PROCESSES_INCLUDE_COMMAND_LINE_DESCRIPTION.into()))),
                 ("after_pid".into(), JsonSchema {
                     minimum: Some(0.into()),
                     maximum: Some(u32::MAX.into()),
-                    ..JsonSchema::integer(Some("Only PIDs strictly above this value. For a fresh live page, pass next_after_pid with the same filters; this never resumes the original snapshot and can miss changes or reused PIDs.".into()))
+                    ..JsonSchema::integer(Some(LIST_PROCESSES_AFTER_PID_DESCRIPTION.into()))
                 }),
-                ("limit".into(), JsonSchema::integer(Some("Maximum processes returned, ordered by pid; default 100, at most 500. matched counts all matches above after_pid in this observation.".into()))),
+                ("limit".into(), JsonSchema::integer(Some(LIST_PROCESSES_LIMIT_DESCRIPTION.into()))),
             ]), None, Some(false.into())),
             output_schema: Some(crate::tools::context::exact_or_retained_output_schema(json!({
                 "type":"object", "additionalProperties":false,
                 "properties":{
                     "observed_at":{"type":"string"}, "current_process_id":{"type":"integer"},
-                    "matched":{"type":"integer","minimum":0,"description":"All matching processes in this snapshot after applying after_pid, if supplied."},
+                    "matched":{"type":"integer","minimum":0,"description":LIST_PROCESSES_MATCHED_DESCRIPTION},
                     "truncated":{"type":"boolean"},
-                    "next_after_pid":{"type":"integer","description":"Present when more processes matched. This is a lower PID bound for a fresh live snapshot, not a captured-result cursor."},
-                    "details_unavailable":{"type":"integer","minimum":0, "description":"Returned processes whose path, times or memory could not be read."},
-                    "command_line_unavailable":{"type":"integer","minimum":0, "description":"Processes whose command line could not be read: all passing name/pid/parent/after_pid filters when command_line_regex is set, otherwise only returned processes when command-line output is requested. Never matched by command_line_regex."},
+                    "next_after_pid":{"type":"integer","description":LIST_PROCESSES_NEXT_AFTER_PID_DESCRIPTION},
+                    "details_unavailable":{"type":"integer","minimum":0, "description":LIST_PROCESSES_DETAILS_UNAVAILABLE_DESCRIPTION},
+                    "command_line_unavailable":{"type":"integer","minimum":0, "description":LIST_PROCESSES_COMMAND_LINE_UNAVAILABLE_DESCRIPTION},
                     "processes":{"type":"array","items":{"type":"object","additionalProperties":false,
                         "properties":{
                             "pid":{"type":"integer"}, "parent_pid":{"type":"integer"}, "name":{"type":"string"},
@@ -116,7 +146,7 @@ impl ToolExecutor<ToolInvocation> for ListProcessesHandler {
                             "working_set_bytes":{"type":["integer","null"]},
                             "command_line":{"type":["string","null"]}, "command_line_truncated":{"const":true},
                             "command_line_match_excerpt":{"type":"object","additionalProperties":false,
-                                "description":"Excerpt at the first regex match's undisplayed portion, capped at 256 characters. Offsets are zero-based UTF-8 bytes of the observed command-line text; the full match may extend outside the excerpt.",
+                                "description":LIST_PROCESSES_COMMAND_LINE_MATCH_EXCERPT_DESCRIPTION,
                                 "properties":{"start_byte":{"type":"integer"},"text":{"type":"string"},
                                     "match_start_byte":{"type":"integer"},"match_end_byte_exclusive":{"type":"integer"}},
                                 "required":["start_byte","text","match_start_byte","match_end_byte_exclusive"]}
@@ -134,7 +164,7 @@ impl ToolExecutor<ToolInvocation> for ListProcessesHandler {
                 crate::tools::handlers::argument_refusal(message, "list_processes_arguments")
             };
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(refuse("list_processes requires function arguments".into()));
+                return Err(refuse(function_arguments_required("list_processes")));
             };
             let args: Arguments = parse_arguments(arguments)?;
             // Registration requires the same local readiness and read-access gate.
@@ -162,7 +192,7 @@ impl ToolExecutor<ToolInvocation> for ListProcessesHandler {
                         .case_insensitive(true)
                         .size_limit(1 << 20)
                         .build()
-                        .map_err(|error| refuse(format!("invalid command_line_regex: {error}. Use a case-insensitive Rust regex (1 MiB compile limit; no lookaround or backreferences), or filter by names or pids.")))
+                        .map_err(|error| refuse(command_line_regex_invalid(&error)))
                 })
                 .transpose()?;
             let include_command_line = args.include_command_line.unwrap_or(command_line.is_some());

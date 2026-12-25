@@ -16,7 +16,10 @@ use crate::tools::context::encoded_size_at_most;
 use codex_tools::builtin_specs::create_list_available_plugins_to_install_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+use crate::tools::handlers::unsupported_payload;
 
+const PLUGIN_CATALOG_RECOVERY: &str =
+    "Use read_tool_output on the retained output with a root JSON pointer (empty string) or bounded byte ranges; follow continuations for the complete catalog.";
 const MAX_DESCRIPTION_CHARS: usize = 240;
 const MAX_PREVIEW_ENTRIES: usize = 32;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024;
@@ -33,11 +36,7 @@ impl ListAvailablePluginsToInstallHandler {
         });
         // Serialize the sorted catalog once without cloning its owned entries.
         // The model preview must never replace the canonical catalog.
-        let tools = serde_json::to_value(&tools).map_err(|err| {
-            FunctionCallError::Fatal(format!(
-                "failed to serialize {LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME} response: {err}"
-            ))
-        })?;
+        let tools = serde_json::to_value(&tools).map_err(|err| FunctionCallError::response_not_serialized(LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME, err))?;
         let preview = tools.as_array().and_then(|tools| catalog_preview(tools));
         let output = JsonToolOutput::new(Value::Object(
             [("tools".into(), tools)].into_iter().collect(),
@@ -76,9 +75,7 @@ impl ListAvailablePluginsToInstallHandler {
         match payload {
             ToolPayload::Function { .. } => {}
             _ => {
-                return Err(FunctionCallError::Fatal(format!(
-                    "{LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME} handler received unsupported payload"
-                )));
+                return Err(FunctionCallError::Fatal(unsupported_payload(LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME)));
             }
         }
 
@@ -102,7 +99,7 @@ fn catalog_preview(tools: &[Value]) -> Option<Value> {
             "total": tools.len(),
             "omitted": omitted,
             "descriptions_shortened": descriptions_shortened,
-            "recovery": "Use read_tool_output on the retained output with a root JSON pointer (empty string) or bounded byte ranges; follow continuations for the complete catalog."
+            "recovery": PLUGIN_CATALOG_RECOVERY
         })
     };
     // Reserve the enclosing JSON and the largest possible metadata first.

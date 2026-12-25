@@ -23,6 +23,10 @@ use crate::validation::classify_validation_invocations;
 use super::launch_failure::analysis_failure;
 use super::request::LaunchSite;
 
+fn regenerate_command(issue: impl std::fmt::Display) -> String {
+    format!("{issue}\nRegenerate the command and call `exec_command` again.")
+}
+
 // Match an authenticated repository runner, never an executable/display
 // substring. Opaque shell sequences are not the same managed invocation.
 pub(super) fn is_managed_build(
@@ -108,7 +112,7 @@ pub(super) async fn analyze_launch(
     .await
     // Returned before process reservation or spawn below.
     .map_err(|issue| {
-        let message = format!("{issue}\nRegenerate the command and call `exec_command` again.");
+        let message = regenerate_command(&issue);
         issue.into_pre_launch_error(message)
     })?;
     let repair_notice = {

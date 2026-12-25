@@ -5,6 +5,9 @@ use std::sync::Arc;
 use crate::tools::command_output_artifact::CanonicalOutputArtifact;
 use crate::tools::context::ToolInvocation;
 
+const NO_SNAPSHOT_CONTINUATION: &str =
+    "No snapshot continuation is available; use read_file with smaller selections.";
+
 // New snapshots share backing by byte identity. An attached artifact takes
 // the separate re-registration path below, not a second creation transaction.
 pub(super) async fn create_backed_snapshot(
@@ -41,7 +44,7 @@ pub(super) fn without_snapshot(result: &mut codex_tool_artifacts::ReadToolOutput
                 && row.value.as_ref().is_some_and(|v| v.get("missing_context").is_some())),
         };
         if needs_snapshot {
-            row.message = Some("No snapshot continuation is available; use read_file with smaller selections.".into());
+            row.message = Some(NO_SNAPSHOT_CONTINUATION.into());
         }
     }
 }

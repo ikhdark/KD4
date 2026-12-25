@@ -24,9 +24,21 @@ use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::wait_for_tool_environment;
+use crate::tools::handlers::function_arguments_required;
+use crate::tools::handlers::selected_environment_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 
+const CHANGED_NEEDS_REGULAR_FILE: &str =
+    "changed requires a regular file; use exists or absent for directories";
+const WAIT_FOR_FILE_CONDITION_DESCRIPTION: &str =
+    "Requested state; default changed. changed requires a regular file with revision support; a directory fails.";
+const WAIT_FOR_FILE_TIMEOUT_DESCRIPTION: &str =
+    "Total wait budget in milliseconds, including environment startup and registration; default 30000, maximum 300000. Nested Code Mode deadlines may shorten it.";
+const WAIT_FOR_FILE_DESCRIPTION: &str =
+    "Wait for local filesystem state without polling or shell sleeps, using the shared filesystem watcher. Conditions: exists, absent, or changed (default). changed compares a regular file's existence/opened-object revision against an initial observation, not content equivalence; metadata-only changes may qualify. exists/absent check path metadata and also accept directories. Notifications, duplicates and overflow only trigger state checks; they never establish success. Returns status matched, timed_out, deadline_exceeded or cancelled, plus elapsed_ms. A timeout whose latest check was still failing transiently (e.g. a sharing/lock violation, concurrent patch capture, pending deletion, or denial after a readable baseline) also returns that error as last_probe_error. Timeouts/cancellation do not prove the condition. The observed state can change after return.";
+const WAIT_FOR_FILE_PATH_DESCRIPTION: &str =
+    "Path, absolute or relative to the selected environment cwd; missing paths are supported.";
 const MAX_TIMEOUT_MS: u64 = 300_000;
 const BUSY_RECHECK_INITIAL: Duration = Duration::from_millis(25);
 const BUSY_RECHECK_MAX: Duration = Duration::from_millis(500);
@@ -82,7 +94,7 @@ async fn revision(
             match filesystem.get_metadata(path).await {
                 Ok(metadata) if metadata.is_directory => Err(io::Error::new(
                     io::ErrorKind::IsADirectory,
-                    "changed requires a regular file; use exists or absent for directories",
+                    CHANGED_NEEDS_REGULAR_FILE,
                 )),
                 Err(metadata_error) if metadata_error.kind() == io::ErrorKind::NotFound => {
                     Ok(None)
@@ -129,7 +141,7 @@ fn transient(error: &io::Error, was_readable: bool) -> bool {
             sharing_violation(error)
                 || error
                     .to_string()
-                    .contains("changed during byte-range acquisition")
+                    .contains(codex_exec_server::FILE_CHANGED_DURING_RANGE_READ)
         }
     }
 }
@@ -173,23 +185,20 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
     fn spec(&self) -> ToolSpec {
         let condition = JsonSchema {
             enum_values: Some(vec![json!(Condition::Exists), json!(Condition::Absent), json!(Condition::Changed)]),
-            ..JsonSchema::string(Some(
-                "Requested state; default changed. changed requires a regular file with revision support; a directory fails."
-                    .into(),
-            ))
+            ..JsonSchema::string(Some(WAIT_FOR_FILE_CONDITION_DESCRIPTION.into()))
         };
         let timeout = JsonSchema {
             minimum: Some(1.into()),
             maximum: Some(MAX_TIMEOUT_MS.into()),
-            ..JsonSchema::integer(Some("Total wait budget in milliseconds, including environment startup and registration; default 30000, maximum 300000. Nested Code Mode deadlines may shorten it.".into()))
+            ..JsonSchema::integer(Some(WAIT_FOR_FILE_TIMEOUT_DESCRIPTION.into()))
         };
         ToolSpec::Function(ResponsesApiTool {
             name: "wait_for_file".into(),
-            description: "Wait for local filesystem state without polling or shell sleeps, using the shared filesystem watcher. Conditions: exists, absent, or changed (default). changed compares a regular file's existence/opened-object revision against an initial observation, not content equivalence; metadata-only changes may qualify. exists/absent check path metadata and also accept directories. Notifications, duplicates and overflow only trigger state checks; they never establish success. Returns status matched, timed_out, deadline_exceeded or cancelled, plus elapsed_ms. A timeout whose latest check was still failing transiently (e.g. a sharing/lock violation, concurrent patch capture, pending deletion, or denial after a readable baseline) also returns that error as last_probe_error. Timeouts/cancellation do not prove the condition. The observed state can change after return.".into(),
+            description: WAIT_FOR_FILE_DESCRIPTION.into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
-                ("path".into(), JsonSchema::string(Some("Path, absolute or relative to the selected environment cwd; missing paths are supported.".into()))),
+                ("path".into(), JsonSchema::string(Some(WAIT_FOR_FILE_PATH_DESCRIPTION.into()))),
                 ("condition".into(), condition),
                 ("timeout_ms".into(), timeout),
             ]), Some(vec!["path".into()]), Some(false.into())),
@@ -201,7 +210,7 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
         let waited = async move {
             let error = |message: String| FunctionCallError::RespondToModel(message);
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(error("wait_for_file requires function arguments".into()));
+                return Err(error(function_arguments_required("wait_for_file")));
             };
             let args: Arguments = parse_arguments(arguments)?;
             let timeout_ms = args.timeout_ms.unwrap_or(30_000);
@@ -223,7 +232,7 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
                 )
                 .await?
                 .ok_or_else(|| {
-                    error("wait_for_file requires a selected execution environment".into())
+                    error(selected_environment_required("wait_for_file"))
                 })?;
                 let filesystem = environment.environment.get_filesystem();
                 if !filesystem.uses_host_native_paths() {

@@ -14,14 +14,15 @@ use super::WriteStdinArgs;
 use super::argument_refusal;
 use super::retained_receipt::durable_evidence_note;
 
+const STATUS_ONLY_IS_OBSERVATION_ONLY: &str =
+    "status_only is observation-only; omit chars, terminate, close_stdin, wait_for_output, yield_time_ms, max_output_tokens and event_filter";
+
 pub(super) async fn observe_status(
     session: &Session,
     args: &WriteStdinArgs,
 ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
     if args.has_interaction_options() || args.event_filter.is_some() {
-        return Err(argument_refusal(
-            "status_only is observation-only; omit chars, terminate, close_stdin, wait_for_output, yield_time_ms, max_output_tokens and event_filter",
-        ));
+        return Err(argument_refusal(STATUS_ONLY_IS_OBSERVATION_ONLY));
     }
     let incarnation = args.incarnation.ok_or_else(|| {
         FunctionCallError::structured(ToolFailure::no_effects(

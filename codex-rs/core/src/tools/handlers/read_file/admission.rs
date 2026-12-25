@@ -10,6 +10,9 @@ use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_MAX_SELECTOR
 use super::arguments::ReadFileArgs;
 use super::read_cancelled;
 
+const RESUME_INVENTORY_TAKES_NO_REVISION: &str =
+    "omit revision, encoding and if_file_revision for host-owned resume inventory";
+
 pub(super) fn admit_request(
     invocation: &ToolInvocation,
     args: &ReadFileArgs,
@@ -62,9 +65,7 @@ pub(super) fn admit_request(
         && (args.revision.is_some()
             || args.encoding.is_some() || args.if_file_revision.is_some())
     {
-        return Err(FunctionCallError::RespondToModel(
-            "omit revision, encoding and if_file_revision for host-owned resume inventory".into(),
-        ));
+        return Err(FunctionCallError::RespondToModel(RESUME_INVENTORY_TAKES_NO_REVISION.into()));
     }
     Ok(())
 }

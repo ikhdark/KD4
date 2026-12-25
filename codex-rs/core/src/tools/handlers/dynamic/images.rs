@@ -18,6 +18,28 @@ use crate::context_manager::estimate_image_bytes;
 use crate::tools::code_mode::VISIBLE_OUTPUT_TRUNCATED_KEY;
 use crate::tools::context::FunctionToolOutput;
 
+const DYNAMIC_RESPONSE_PROCESSING_FAILED: &str =
+    "The client reported its execution outcome, but response processing failed; do not rerun the operation to recover its output.";
+
+fn dynamic_images_omitted(omitted: impl std::fmt::Display) -> String {
+    format!("Omitted {omitted} dynamic image item(s) from model delivery due to the output budget; do not rerun the operation just to recover its output.")
+}
+
+fn unsupported_dynamic_images_omitted(
+    omitted: impl std::fmt::Display,
+    reason: impl std::fmt::Display,
+) -> String {
+    format!(
+        "Partial dynamic tool output: omitted {omitted} unsupported image item(s). {reason}. The success flag describes the client's reported execution outcome; output delivery is incomplete."
+    )
+}
+
+fn dynamic_images_deferred(count: impl std::fmt::Display) -> String {
+    format!(
+        "Deferred validation of {count} dynamic image item(s) due to the processing budget or cancellation. These images are not in the delivered response. Do not rerun the operation to recover its output."
+    )
+}
+
 // Avoid occupying async workers or creating one blocking decoder per call.
 // Queued calls own their response; cancellation can skip further costly work.
 static DYNAMIC_IMAGE_VALIDATORS: Semaphore = Semaphore::const_new(2);
@@ -53,7 +75,7 @@ pub(super) fn project_dynamic_images(
     visible.extend(body[first_omitted + 1..].iter().filter(|item| keep(item)).cloned());
     let omitted = body.len() - visible.len();
     visible.insert(0, FunctionCallOutputContentItem::InputText {
-        text: format!("Omitted {omitted} dynamic image item(s) from model delivery due to the output budget; do not rerun the operation just to recover its output."),
+        text: dynamic_images_omitted(omitted),
     });
 
     let mut output = FunctionToolOutput::from_content(visible, Some(success)).with_canonical_body(body);
@@ -157,17 +179,12 @@ fn screen_dynamic_images(
     }
     if let Some(reason) = last_reason {
         output.push(DynamicToolCallOutputContentItem::InputText {
-            text: format!(
-                "Partial dynamic tool output: omitted {omitted} unsupported image item(s). {reason}. The success flag describes the client's reported execution outcome; output delivery is incomplete."
-            ),
+            text: unsupported_dynamic_images_omitted(omitted, reason),
         });
     }
     if !deferred.is_empty() {
         output.push(DynamicToolCallOutputContentItem::InputText {
-            text: format!(
-                "Deferred validation of {} dynamic image item(s) due to the processing budget or cancellation. These images are not in the delivered response. Do not rerun the operation to recover its output.",
-                deferred.len()
-            ),
+            text: dynamic_images_deferred(deferred.len()),
         });
     }
     response.content_items = output;
@@ -205,7 +222,7 @@ pub(super) async fn validate_dynamic_response(
             let response = DynamicToolResponse {
                 success,
                 content_items: vec![DynamicToolCallOutputContentItem::InputText {
-                    text: "The client reported its execution outcome, but response processing failed; do not rerun the operation to recover its output.".to_string(),
+                    text: DYNAMIC_RESPONSE_PROCESSING_FAILED.to_string(),
                 }],
             };
             (response, Vec::new())

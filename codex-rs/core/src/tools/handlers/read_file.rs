@@ -70,6 +70,7 @@ use arguments::parse_read_file_arguments;
 pub(crate) use arguments::canonical_read_file_arguments;
 pub(crate) use arguments::validate_read_file_arguments;
 use crate::tools::handlers::read_file::external_html::html_outside_workspace;
+use crate::tools::handlers::function_arguments_required;
 pub(crate) use crate::tools::handlers::read_file::source_fingerprint::current_file_fingerprint;
 pub(crate) use crate::tools::handlers::read_file::source_fingerprint::obligation_source_bytes;
 pub(crate) use crate::tools::handlers::read_file::source_fingerprint::obligation_source_fingerprint;
@@ -83,7 +84,7 @@ pub(crate) use spec::eager_read_file_description;
 pub(crate) struct ReadFileHandler;
 
 fn read_cancelled() -> FunctionCallError {
-    FunctionCallError::RespondToModel("read_file cancelled".into())
+    FunctionCallError::RespondToModel(codex_tool_artifacts::source::ranges::READ_FILE_CANCELLED.into())
 }
 
 impl ToolExecutor<ToolInvocation> for ReadFileHandler {
@@ -102,9 +103,7 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         let read = async move {
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(FunctionCallError::RespondToModel(
-                    "read_file requires function arguments".to_string(),
-                ));
+                return Err(FunctionCallError::RespondToModel(function_arguments_required("read_file")));
             };
             let mut args = parse_read_file_arguments(arguments)?;
             let confined = args.confined();

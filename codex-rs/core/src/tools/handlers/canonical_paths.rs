@@ -14,8 +14,17 @@ use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::wait_for_tool_environment;
+use crate::tools::handlers::function_arguments_required;
+use crate::tools::handlers::selected_environment_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+
+const CANONICAL_PATHS_DESCRIPTION: &str =
+    "Inspect existing file or directory paths by resolving symlinks and Windows junctions through the selected environment's filesystem, without a shell or content reads. Accepts 1-32 native paths (1-4096 UTF-8 bytes each). Absolute paths stay absolute; relative paths and dot/parent segments are resolved lexically against the selected environment cwd before filesystem resolution. Uses one bounded filesystem batch. Returns one result per input in input order, including duplicates; missing, inaccessible, unsupported and other failures have no canonical_path and do not discard successful siblings. Does not invent paths for missing targets or fall back to the host. inspection_only is always true: each resolution is a separate point-in-time name observation, not an atomic batch, resource identity, confinement proof, permission grant or guarantee for later access. Resolving before access does not prevent replacement races; security-sensitive operations must validate the opened resource in their owning operation. No content, snapshot, read-history or source-inspection credit is delivered.";
+const CANONICAL_PATHS_PATH_DESCRIPTION: &str =
+    "Existing native file or directory path, absolute or cwd-relative. No URI, shell expansion or wildcard interpretation.";
+const CANONICAL_PATHS_PATHS_DESCRIPTION: &str =
+    "1-32 paths in result order; each 1-4096 UTF-8 bytes without NUL.";
 
 pub(crate) struct CanonicalPathsHandler;
 
@@ -39,13 +48,13 @@ impl ToolExecutor<ToolInvocation> for CanonicalPathsHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: "canonical_paths".into(),
-            description: "Inspect existing file or directory paths by resolving symlinks and Windows junctions through the selected environment's filesystem, without a shell or content reads. Accepts 1-32 native paths (1-4096 UTF-8 bytes each). Absolute paths stay absolute; relative paths and dot/parent segments are resolved lexically against the selected environment cwd before filesystem resolution. Uses one bounded filesystem batch. Returns one result per input in input order, including duplicates; missing, inaccessible, unsupported and other failures have no canonical_path and do not discard successful siblings. Does not invent paths for missing targets or fall back to the host. inspection_only is always true: each resolution is a separate point-in-time name observation, not an atomic batch, resource identity, confinement proof, permission grant or guarantee for later access. Resolving before access does not prevent replacement races; security-sensitive operations must validate the opened resource in their owning operation. No content, snapshot, read-history or source-inspection credit is delivered.".into(),
+            description: CANONICAL_PATHS_DESCRIPTION.into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
                 ("paths".into(), JsonSchema::array(
-                    JsonSchema::string(Some("Existing native file or directory path, absolute or cwd-relative. No URI, shell expansion or wildcard interpretation.".into())),
-                    Some("1-32 paths in result order; each 1-4096 UTF-8 bytes without NUL.".into()),
+                    JsonSchema::string(Some(CANONICAL_PATHS_PATH_DESCRIPTION.into())),
+                    Some(CANONICAL_PATHS_PATHS_DESCRIPTION.into()),
                 )),
             ]), Some(vec!["paths".into()]), Some(false.into())),
             output_schema: Some(json!({
@@ -73,7 +82,7 @@ impl ToolExecutor<ToolInvocation> for CanonicalPathsHandler {
         let inspected = async move {
             let error = |message: String| FunctionCallError::RespondToModel(message);
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(error("canonical_paths requires function arguments".into()));
+                return Err(error(function_arguments_required("canonical_paths")));
             };
             let args: Arguments = parse_arguments(arguments)?;
             if args.paths.is_empty()
@@ -94,7 +103,7 @@ impl ToolExecutor<ToolInvocation> for CanonicalPathsHandler {
             )
             .await?
             .ok_or_else(|| {
-                error("canonical_paths requires a selected execution environment".into())
+                error(selected_environment_required("canonical_paths"))
             })?;
             let filesystem = environment.environment.get_filesystem();
             let cancelled =

@@ -10,6 +10,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use codex_tool_artifacts::recovery::{drain_recovery_snapshot_with_byte_limit, recovery_envelope};
 
+const RECOVERY_METADATA_OVER_BUDGET: &str =
+    "Recovery metadata cannot fit the current delivery budget; request fewer or narrower selectors.";
 const MAX_AUTOMATIC_CONTINUATION_PAGES: u32 = 64;
 
 // Fit and deliver exactly the same snapshot envelope. Authenticity and the
@@ -73,9 +75,7 @@ pub(super) async fn drain_recovery_snapshot_for_delivery(
             .saturating_sub(margin)
             .min(token_ceiling - token_ceiling.div_ceil(4));
         if smaller == 0 || cancellation_token.is_cancelled() {
-            return Err(ReadToolOutputError::InvalidRange(
-                "Recovery metadata cannot fit the current delivery budget; request fewer or narrower selectors.".into(),
-            ));
+            return Err(ReadToolOutputError::InvalidRange(RECOVERY_METADATA_OVER_BUDGET.into()));
         }
         token_ceiling = smaller;
     }

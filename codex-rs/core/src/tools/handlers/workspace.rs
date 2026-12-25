@@ -4,6 +4,7 @@ use super::{parse_arguments, wait_for_tool_environment};
 use crate::FunctionCallError;
 use crate::tools::context::{ToolInvocation, ToolPayload, boxed_tool_output};
 use crate::tools::registry::{CoreToolRuntime, ToolExecutor};
+use crate::tools::handlers::tool_environment::MISSING_ENVIRONMENT;
 use codex_apply_patch::mutation_continuity_identity;
 use codex_utils_path_uri::PathUri;
 use codex_tools::{JsonSchema, JsonToolOutput, ResponsesApiTool, ToolName, ToolSpec};
@@ -24,6 +25,12 @@ pub(crate) mod compilation;
 mod inverse_plan;
 mod ledger;
 
+const WORKSPACE_DESCRIPTION: &str =
+    "Advisory session claims or dry-run inverse plans for owned paths and optional turn IDs. Never writes source; use revert_owned_changes for authorized guarded publication.";
+const INVERSE_PLAN_ENDPOINT_UNPROVEN: &str =
+    "legacy history lacks a proven workspace endpoint; narrow paths or turns";
+const INVERSE_PLAN_TOO_LARGE: &str = "inverse plan over 4 MiB; narrow paths or turns";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -41,7 +48,7 @@ impl ToolExecutor<ToolInvocation> for WorkspaceHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool{
             name:"workspace_ledger".into(),
-            description:"Advisory session claims or dry-run inverse plans for owned paths and optional turn IDs. Never writes source; use revert_owned_changes for authorized guarded publication.".into(),
+            description:WORKSPACE_DESCRIPTION.into(),
             strict:false,defer_loading:None,output_schema:None,
             parameters:JsonSchema::object(BTreeMap::from([
                 ("paths".into(),JsonSchema::array(JsonSchema::string(None),None)),
@@ -63,7 +70,7 @@ impl ToolExecutor<ToolInvocation> for WorkspaceHandler {
                 &invocation.cancellation_token,
             )
             .await?
-            .ok_or_else(|| fail("missing environment".into()))?;
+            .ok_or_else(|| fail(MISSING_ENVIRONMENT.into()))?;
             if env.environment_id != "local"
                 || !turn
                     .file_system_sandbox_policy()
@@ -140,7 +147,7 @@ impl ToolExecutor<ToolInvocation> for WorkspaceHandler {
                             }
                             let Some(identity) = identity else {
                                 if Path::new(&key).starts_with(&locator) {
-                                    return Err(fail("legacy history lacks a proven workspace endpoint; narrow paths or turns".into()));
+                                    return Err(fail(INVERSE_PLAN_ENDPOINT_UNPROVEN.into()));
                                 }
                                 continue;
                             };
@@ -162,7 +169,7 @@ impl ToolExecutor<ToolInvocation> for WorkspaceHandler {
                 let mut conflicts = Vec::new();
                 let mut visited = std::collections::BTreeSet::new();
                 const MAX_INVERSE_BYTES: usize = 4 << 20;
-                let too_large = || fail("inverse plan over 4 MiB; narrow paths or turns".into());
+                let too_large = || fail(INVERSE_PLAN_TOO_LARGE.into());
                 let mut budget = 0usize;
                 let mut charge = |entry: &Value| {
                     budget = budget.saturating_add(

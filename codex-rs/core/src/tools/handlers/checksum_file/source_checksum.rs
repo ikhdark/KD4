@@ -9,6 +9,9 @@ use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::handlers::wait_for_file::sharing_violation;
 use crate::tools::handlers::wait_for_tool_environment;
+use crate::tools::handlers::selected_environment_required;
+
+const CORRECT_CHECKSUM_PATH: &str = "Supply an absolute or resolvable cwd-relative file path.";
 
 pub(in crate::tools::handlers) struct FileChecksum {
     pub(in crate::tools::handlers) path: String,
@@ -46,7 +49,7 @@ impl ChecksumFailure {
                     "invalid_path",
                     "/path",
                     "a regular file path resolvable in the selected execution environment",
-                    "Supply an absolute or resolvable cwd-relative file path.",
+                    CORRECT_CHECKSUM_PATH,
                 ));
             }
             ChecksumFailureReason::AccessDenied => ToolFailureCode::PermissionDenied,
@@ -86,7 +89,7 @@ pub(in crate::tools::handlers) async fn stream_source(
         })?
         .ok_or_else(|| ChecksumFailure {
             reason: ChecksumFailureReason::EnvironmentUnavailable,
-            message: "checksum_file requires a selected execution environment".into(),
+            message: selected_environment_required("checksum_file"),
         })?;
     let path = environment.cwd().join(path).map_err(|error| {
         // The resolver can reject the selected cwd as well as the supplied path.

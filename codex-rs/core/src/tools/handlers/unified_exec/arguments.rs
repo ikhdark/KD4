@@ -8,6 +8,21 @@ use codex_protocol::models::SandboxPermissions;
 use crate::tools::handlers::parse_arguments;
 use super::observation_window::default_exec_yield_time_ms;
 
+const TIMEOUT_MS_IGNORED: &str =
+    "Ignored `timeout_ms`; `yield_time_ms` controls observation, not a process deadline.";
+const LOGIN_NEEDS_SCRIPT: &str =
+    "`login=true` requires a script command; omit `login` or set it to false with program/args.";
+const YIELD_TIME_STRING_INTERPRETED: &str =
+    "Interpreted decimal string `yield_time_ms` as integer milliseconds.";
+
+fn yield_time_adjusted(yield_time_ms: impl std::fmt::Display) -> String {
+    format!("Adjusted `yield_time_ms` to {yield_time_ms}.")
+}
+
+fn exec_field_ignored(field: impl std::fmt::Display) -> String {
+    format!("Ignored unsupported exec_command field `{field}`.")
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "RawExecCommandArgs")]
 pub(crate) struct ExecCommandArgs {
@@ -142,7 +157,7 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
             .collect();
         let mut argument_repairs = Vec::new();
         if raw.timeout_ms.is_some() {
-            argument_repairs.push("Ignored `timeout_ms`; `yield_time_ms` controls observation, not a process deadline.".to_string());
+            argument_repairs.push(TIMEOUT_MS_IGNORED.to_string());
         }
 
         let command = CommandInvocation::from_parts(
@@ -156,10 +171,7 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
         )
         .map_err(|error| error.to_string())?;
         if command.is_argv() && raw.login == Some(true) {
-            return Err(
-                "`login=true` requires a script command; omit `login` or set it to false with program/args."
-                    .to_string(),
-            );
+            return Err(LOGIN_NEEDS_SCRIPT.to_string());
         }
         // Workdir resolution intentionally happens in a separate boundary pass
         // before the command arguments are decoded. It stays declared here so
@@ -172,7 +184,7 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
             .yield_time_ms
             .map_or_else(|| i128::from(default_exec_yield_time_ms()), |window| window.milliseconds);
         if raw.yield_time_ms.is_some_and(|window| window.repaired_decimal_string) {
-            argument_repairs.push("Interpreted decimal string `yield_time_ms` as integer milliseconds.".to_string());
+            argument_repairs.push(YIELD_TIME_STRING_INTERPRETED.to_string());
         }
         let yield_time_ms = requested_yield_time_ms.clamp(
             i128::from(crate::unified_exec::MIN_YIELD_TIME_MS),
@@ -182,7 +194,7 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
             .yield_time_ms
             .is_some_and(|window| window.milliseconds != i128::from(yield_time_ms))
         {
-            argument_repairs.push(format!("Adjusted `yield_time_ms` to {yield_time_ms}."));
+            argument_repairs.push(yield_time_adjusted(yield_time_ms));
         }
         Ok(Self {
             command,
@@ -219,7 +231,7 @@ impl ExecCommandArgs {
                 ExtraExecArgumentField::CodeModeProjection(_) if nested => None,
                 ExtraExecArgumentField::Unsupported(field)
                 | ExtraExecArgumentField::CodeModeProjection(field) => {
-                    Some(format!("Ignored unsupported exec_command field `{field}`."))
+                    Some(exec_field_ignored(field))
                 }
             })
             .chain(self.argument_repairs.iter().cloned())

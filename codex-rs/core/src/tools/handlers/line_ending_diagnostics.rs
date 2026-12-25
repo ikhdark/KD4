@@ -15,8 +15,14 @@ use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::checksum_file::stream_source;
 use crate::tools::handlers::parse_arguments;
+use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+
+const LINE_ENDING_DIAGNOSTICS_DESCRIPTION: &str =
+    "Stream a regular file's original bytes to diagnose encoding/BOM, exact LF/CRLF/lone-CR counts, mixed endings and final newline, without collecting, retaining or delivering file contents. Uses checksum_file's cancellable, revision-guarded pass for any file size; returns raw SHA-256, bytes_scanned and source_identity. encoding_detection:bom confirms a declared encoding (not payload validity); inferred_utf8 means BOM-less bytes merely pass strict UTF-8 validation, not a confirmed author encoding; unknown means no supported encoding is established. decoding_error reports the first failure's attempted encoding, kind, zero-based original-file byte_offset (including BOM) and byte_length; decoding stops there without replacement or normalization. Subsequent errors are not enumerated. Recognizes UTF-8 with/without BOM and BOM-marked UTF-16LE/BE and UTF-32LE/BE; validates strictly across chunks, excludes the initial BOM from text and never guesses unmarked legacy encodings. Without a BOM, invalid UTF-8 is encoding unknown; malformed/unknown text has valid_encoding:false and null newline/count fields, not partial or byte-based claims. final_newline is lf, crlf, cr or none (empty/BOM-only also none); line_count counts terminators plus an unterminated last line, with zero for empty text. Only CR and LF are terminators, not Unicode line separators. Valid UTF-8 is not a binary-file classification. Changed sources and unsupported backends fail, with no host/per-page fallback. This is a point-in-time diagnostic, not a snapshot or source-inspection credit.";
+const LINE_ENDING_DIAGNOSTICS_PATH_DESCRIPTION: &str =
+    "Regular file path, absolute or relative to the selected environment cwd; follows file symlinks.";
 
 pub(crate) struct LineEndingDiagnosticsHandler;
 
@@ -42,11 +48,11 @@ impl ToolExecutor<ToolInvocation> for LineEndingDiagnosticsHandler {
         let final_newlines = FinalNewline::ALL.map(Some).into_iter().chain([None]).collect::<Vec<_>>();
         ToolSpec::Function(ResponsesApiTool {
             name: "line_ending_diagnostics".into(),
-            description: "Stream a regular file's original bytes to diagnose encoding/BOM, exact LF/CRLF/lone-CR counts, mixed endings and final newline, without collecting, retaining or delivering file contents. Uses checksum_file's cancellable, revision-guarded pass for any file size; returns raw SHA-256, bytes_scanned and source_identity. encoding_detection:bom confirms a declared encoding (not payload validity); inferred_utf8 means BOM-less bytes merely pass strict UTF-8 validation, not a confirmed author encoding; unknown means no supported encoding is established. decoding_error reports the first failure's attempted encoding, kind, zero-based original-file byte_offset (including BOM) and byte_length; decoding stops there without replacement or normalization. Subsequent errors are not enumerated. Recognizes UTF-8 with/without BOM and BOM-marked UTF-16LE/BE and UTF-32LE/BE; validates strictly across chunks, excludes the initial BOM from text and never guesses unmarked legacy encodings. Without a BOM, invalid UTF-8 is encoding unknown; malformed/unknown text has valid_encoding:false and null newline/count fields, not partial or byte-based claims. final_newline is lf, crlf, cr or none (empty/BOM-only also none); line_count counts terminators plus an unterminated last line, with zero for empty text. Only CR and LF are terminators, not Unicode line separators. Valid UTF-8 is not a binary-file classification. Changed sources and unsupported backends fail, with no host/per-page fallback. This is a point-in-time diagnostic, not a snapshot or source-inspection credit.".into(),
+            description: LINE_ENDING_DIAGNOSTICS_DESCRIPTION.into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
-                ("path".into(), JsonSchema::string(Some("Regular file path, absolute or relative to the selected environment cwd; follows file symlinks.".into()))),
+                ("path".into(), JsonSchema::string(Some(LINE_ENDING_DIAGNOSTICS_PATH_DESCRIPTION.into()))),
             ]), Some(vec!["path".into()]), Some(false.into())),
             output_schema: Some(json!({
                 "type":"object", "additionalProperties":false,
@@ -89,9 +95,7 @@ impl ToolExecutor<ToolInvocation> for LineEndingDiagnosticsHandler {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         let diagnosed = async move {
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(FunctionCallError::RespondToModel(
-                    "line_ending_diagnostics requires function arguments".into(),
-                ));
+                return Err(FunctionCallError::RespondToModel(function_arguments_required("line_ending_diagnostics")));
             };
             let args: Arguments = parse_arguments(arguments)?;
             let source = stream_source(

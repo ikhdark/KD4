@@ -46,6 +46,15 @@ use ownership::missing_artifact_error;
 pub(crate) use ownership::route_audit_to_readable_owner;
 pub(super) use ownership::thread_confined_artifact_error;
 
+const COMMAND_LOG_DISAPPEARED: &str =
+    "Command log disappeared while fitting recovery; no mixed page was delivered.";
+const COMMAND_LOG_CHANGED: &str =
+    "Command log identity changed while fitting recovery; no mixed page was delivered.";
+const COMMAND_CAPTURE_SCOPE: &str =
+    "finalized command capture only; not provider exposure or authentication";
+const COMMAND_RECOVERY_OVER_BUDGET: &str =
+    "Command recovery cannot fit this delivery budget; request fewer selectors or use bounded byte reads of the saved log.";
+
 // A nested result is serialized into a code-mode cell and then into the outer
 // exec result. Reserve enough space for that outer envelope so a fitting exact
 // recovery cannot be recursively truncated into another artifact.
@@ -57,6 +66,7 @@ const CODE_MODE_RECOVERY_TOKEN_CEILING: usize =
 pub(crate) use codex_tool_artifacts::recovery::DrainedRecoveryTransaction;
 use codex_tool_artifacts::recovery::recovery_call_succeeded;
 pub(crate) use arguments::file_only_selector_hint;
+pub(super) use arguments::max_bytes_out_of_range;
 pub(super) use crate::tools::handlers::refusals::settled_recovery_failure;
 use arguments::ReadToolOutputArgs;
 use arguments::parse_read_tool_output_args;
@@ -212,18 +222,14 @@ async fn select_and_deliver(
             &selectors, command_limit, search_wire_limit, Some(&invocation.cancellation_token),
         ).await.map_err(|error| FunctionCallError::RespondToModel(error.for_model()))? else {
             if command_identity.is_some() {
-                return Err(FunctionCallError::RespondToModel(
-                    "Command log disappeared while fitting recovery; no mixed page was delivered.".into(),
-                ));
+                return Err(FunctionCallError::RespondToModel(COMMAND_LOG_DISAPPEARED.into()));
             }
             break;
         };
         if args.source_thread_id.is_some() { output["source_thread_id"] = serde_json::json!(source_thread_id); }
         let identity = (output["canonical_sha256"].clone(), output["canonical_bytes"].clone());
         if command_identity.as_ref().is_some_and(|previous| previous != &identity) {
-            return Err(FunctionCallError::RespondToModel(
-                "Command log identity changed while fitting recovery; no mixed page was delivered.".into(),
-            ));
+            return Err(FunctionCallError::RespondToModel(COMMAND_LOG_CHANGED.into()));
         }
         // A command stream is not a generic tool-history receipt. Only
         // use the finalized log's producer, and only for same-thread timing.
@@ -242,7 +248,7 @@ async fn select_and_deliver(
                 "artifact_id":args.artifact_id, "reference_status":status.as_str(),
                 "origin_call_id":origin, "canonical_bytes":output["canonical_bytes"],
                 "canonical_sha256":output["canonical_sha256"],
-                "availability_scope":"finalized command capture only; not provider exposure or authentication",
+                "availability_scope":COMMAND_CAPTURE_SCOPE,
             });
         }
         command_identity = Some(identity);
@@ -284,9 +290,7 @@ async fn select_and_deliver(
                 || smaller == 0
                 || invocation.cancellation_token.is_cancelled()
             {
-                return Err(FunctionCallError::RespondToModel(
-                    "Command recovery cannot fit this delivery budget; request fewer selectors or use bounded byte reads of the saved log.".into(),
-                ));
+                return Err(FunctionCallError::RespondToModel(COMMAND_RECOVERY_OVER_BUDGET.into()));
             }
             halved_after_stall = !shrunk;
             previous_envelope = envelope_bytes;

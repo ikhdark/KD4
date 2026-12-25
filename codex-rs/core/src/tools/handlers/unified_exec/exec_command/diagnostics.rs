@@ -4,6 +4,11 @@ use crate::tools::context::ExecCommandToolOutput;
 use codex_command_analysis::command_shape::CommandInvocation;
 use codex_command_analysis::command_shape::powershell_script_failure_advisory;
 
+const RUST_COMPILER_MISMATCH: &str =
+    "Rust compiler mismatch: compare rustc -Vv in the Cargo workspace and the launch directory. Use the same installed toolchain as the producer (rustc +<toolchain>); do not clean shared artifacts.";
+const RUST_CRATE_NOT_FOUND: &str =
+    "Check --extern and any @response file against the same Cargo build. Use matching crate artifacts and include transitive dependency directories (-Ldependency), including proc-macro DLLs. A top-level rlib alone may not resolve.";
+
 pub(super) fn attach_command_failure_advisory(
     response: &mut ExecCommandToolOutput,
     invocation: &CommandInvocation,
@@ -21,15 +26,11 @@ pub(super) fn attach_command_failure_advisory(
             {
                 let output = String::from_utf8_lossy(&response.raw_output);
                 if output.lines().any(|line| line.starts_with("error[E0514]:")) {
-                    Some(
-                        "Rust compiler mismatch: compare rustc -Vv in the Cargo workspace and the launch directory. Use the same installed toolchain as the producer (rustc +<toolchain>); do not clean shared artifacts.",
-                    )
+                    Some(RUST_COMPILER_MISMATCH)
                 } else if output.lines().any(|line| line.starts_with("error[E0463]:"))
                     && args.iter().any(|arg| arg.starts_with("--extern") || arg.starts_with('@'))
                 {
-                    Some(
-                        "Check --extern and any @response file against the same Cargo build. Use matching crate artifacts and include transitive dependency directories (-Ldependency), including proc-macro DLLs. A top-level rlib alone may not resolve.",
-                    )
+                    Some(RUST_CRATE_NOT_FOUND)
                 } else {
                     None
                 }

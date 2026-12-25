@@ -27,6 +27,7 @@ use crate::tools::handlers::parse_arguments;
 use codex_tools::builtin_specs::ViewImageToolOptions;
 use codex_tools::builtin_specs::create_view_image_tool;
 use crate::tools::handlers::wait_for_tool_environment;
+use crate::tools::handlers::unsupported_payload;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use codex_tools::ToolName;
@@ -34,6 +35,37 @@ use codex_tools::ToolSearchInfo;
 use codex_tools::ToolSearchSourceInfo;
 use codex_tools::ToolSpec;
 use codex_tools::can_request_original_image_detail;
+
+const CORRECT_IMAGE_REGION: &str =
+    "Choose a rectangle inside the source, or omit `region` to view the whole image.";
+const VIEW_IMAGE_SOURCE_DESCRIPTION: &str = "Inspect a local image when visual context is needed.";
+const ORIGINAL_DETAIL_UNAVAILABLE: &str =
+    "view_image.detail `original` is unavailable for the current model; use `low`, `high`, or omit `detail` for default high resized behavior";
+const ANIMATION_NOTICE: &str =
+    " The source contains animation; the region comes from its static first/default image and other frames have not been analyzed.";
+
+fn image_detail_unsupported(detail: impl std::fmt::Display) -> String {
+    format!(
+        "view_image.detail only supports `low`, `high` or `original`; omit `detail` for default high resized behavior, got `{detail}`"
+    )
+}
+
+fn orientation_notice(orientation: impl std::fmt::Display) -> String {
+    format!(
+        " The source carries EXIF orientation {orientation}, retained here; the region addresses stored pixels before that orientation."
+    )
+}
+
+fn region_notice(
+    PromptImageRegion { x, y, width, height }: PromptImageRegion,
+    (source_width, source_height): (u32, u32),
+    orientation_notice: &str,
+    animation_notice: &str,
+) -> String {
+    format!(
+        "This image is only the {width}x{height} region at ({x}, {y}) of the {source_width}x{source_height} source, in stored pixel coordinates; the rest of the source is not shown.{orientation_notice}{animation_notice}"
+    )
+}
 
 pub struct ViewImageHandler {
     options: ViewImageToolOptions,
@@ -83,7 +115,7 @@ fn region_refusal(message: String, expected: String) -> FunctionCallError {
         "view_image_region",
         "/region",
         expected,
-        "Choose a rectangle inside the source, or omit `region` to view the whole image.",
+        CORRECT_IMAGE_REGION,
     ))
 }
 
@@ -108,9 +140,7 @@ impl ToolExecutor<ToolInvocation> for ViewImageHandler {
             registered_spec,
             Some(ToolSearchSourceInfo {
                 name: "Images".to_string(),
-                description: Some(
-                    "Inspect a local image when visual context is needed.".to_string(),
-                ),
+                description: Some(VIEW_IMAGE_SOURCE_DESCRIPTION.to_string()),
             }),
         )
     }
@@ -157,9 +187,7 @@ impl ViewImageHandler {
         let arguments = match payload {
             ToolPayload::Function { arguments } => arguments,
             _ => {
-                return Err(FunctionCallError::RespondToModel(
-                    "view_image handler received unsupported payload".to_string(),
-                ));
+                return Err(FunctionCallError::RespondToModel(unsupported_payload("view_image")));
             }
         };
 
@@ -172,15 +200,13 @@ impl ViewImageHandler {
             Some("original") => {
                 if !can_request_original_image_detail(&turn.model_info) {
                     return Err(FunctionCallError::RespondToModel(
-                        "view_image.detail `original` is unavailable for the current model; use `low`, `high`, or omit `detail` for default high resized behavior".to_string(),
+                        ORIGINAL_DETAIL_UNAVAILABLE.to_string(),
                     ));
                 }
                 ImageDetail::Original
             }
             Some(detail) => {
-                return Err(FunctionCallError::RespondToModel(format!(
-                    "view_image.detail only supports `low`, `high` or `original`; omit `detail` for default high resized behavior, got `{detail}`"
-                )));
+                return Err(FunctionCallError::RespondToModel(image_detail_unsupported(detail)));
             }
         };
 
@@ -286,23 +312,16 @@ impl ViewImageHandler {
                     "a smaller pixel rectangle".to_string(),
                 ));
             }
-            let (source_width, source_height) = image.source_dimensions;
-            let orientation_notice = image.region_exif_orientation.map_or_else(String::new, |orientation| {
-                format!(
-                    " The source carries EXIF orientation {orientation}, retained here; the region addresses stored pixels before that orientation."
-                )
-            });
+            let orientation_notice = image.region_exif_orientation.map_or_else(String::new, orientation_notice);
             let animation_notice = if image.animation_present {
-                " The source contains animation; the region comes from its static first/default image and other frames have not been analyzed."
+                ANIMATION_NOTICE
             } else {
                 ""
             };
             selection = Some(ViewImageSelection {
                 region,
                 source_dimensions: image.source_dimensions,
-                notice: format!(
-                    "This image is only the {width}x{height} region at ({x}, {y}) of the {source_width}x{source_height} source, in stored pixel coordinates; the rest of the source is not shown.{orientation_notice}{animation_notice}"
-                ),
+                notice: region_notice(region, image.source_dimensions, &orientation_notice, animation_notice),
             });
             selected_bytes = Some(image.bytes);
         } else if matches!(source, ToolCallSource::CodeMode { .. }) {

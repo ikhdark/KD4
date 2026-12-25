@@ -8,6 +8,8 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
+use crate::tools::handlers::function_arguments_required;
+use crate::tools::handlers::read_tool_output::max_bytes_out_of_range;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use codex_tools::JsonSchema;
@@ -18,6 +20,17 @@ use codex_tools::ToolSpec;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
+
+const COMPARE_ARTIFACTS_CANONICAL_SHA256_DESCRIPTION: &str =
+    "Null if an incomplete raw command log has no known digest.";
+const COMPARE_ARTIFACTS_DESCRIPTION: &str =
+    "Compare two retained tool artifacts from this thread without rerunning producers or comparing truncated previews. Exact bytes, not semantic/JSON equivalence: formatting, Unicode and line endings remain significant. Compares the common canonical prefix before any capture gap, up to max_bytes per side (default 64 KiB, maximum 1 MiB). Verdict equal requires authenticated complete captures and full byte coverage; different requires an authenticated mismatch where both producers captured complete output (retention gaps only shorten the compared prefix), or known complete lengths that differ; a mismatch involving a producer-truncated capture, such as head/tail command output with an inline omission marker, stays inconclusive. Otherwise inconclusive. Incomplete captures, unverified legacy/command-log origins and bounded comparisons stay explicit; missing bytes are never additions/deletions. difference_ranges are zero-based half-open mismatching positions, not an edit script, and retain at most 32 ranges; observed_different_bytes counts all mismatches within compared_bytes. difference_ranges_complete concerns only that compared prefix. comparison_complete concerns full capture/byte coverage, not origin authentication or current filesystem freshness. Use read_tool_output on the same artifacts for exact contexts or structured extraction, which this tool does not replace. Artifacts remain thread-private; unavailable or still-writing inputs return errors, not equality.";
+const COMPARE_ARTIFACTS_LEFT_ARTIFACT_ID_DESCRIPTION: &str =
+    "Retained artifact UUID owned by this thread.";
+const COMPARE_ARTIFACTS_RIGHT_ARTIFACT_ID_DESCRIPTION: &str =
+    "Second retained artifact UUID owned by this thread.";
+const COMPARE_ARTIFACTS_MAX_BYTES_DESCRIPTION: &str =
+    "Maximum prefix bytes compared per artifact; default 65536. Not an output/display budget.";
 
 pub(crate) struct CompareArtifactsHandler;
 
@@ -42,7 +55,7 @@ impl ToolExecutor<ToolInvocation> for CompareArtifactsHandler {
         let source = json!({
             "type":"object", "additionalProperties":false,
             "properties": {
-                "artifact_id":{"type":"string"}, "canonical_sha256":{"type":["string","null"],"description":"Null if an incomplete raw command log has no known digest."},
+                "artifact_id":{"type":"string"}, "canonical_sha256":{"type":["string","null"],"description":COMPARE_ARTIFACTS_CANONICAL_SHA256_DESCRIPTION},
                 "canonical_bytes":{"type":"integer","minimum":0},
                 "retained_bytes":{"type":"integer","minimum":0},
                 "capture_complete":{"type":"boolean"},
@@ -54,15 +67,15 @@ impl ToolExecutor<ToolInvocation> for CompareArtifactsHandler {
         });
         ToolSpec::Function(ResponsesApiTool {
             name: "compare_artifacts".into(),
-            description: "Compare two retained tool artifacts from this thread without rerunning producers or comparing truncated previews. Exact bytes, not semantic/JSON equivalence: formatting, Unicode and line endings remain significant. Compares the common canonical prefix before any capture gap, up to max_bytes per side (default 64 KiB, maximum 1 MiB). Verdict equal requires authenticated complete captures and full byte coverage; different requires an authenticated mismatch where both producers captured complete output (retention gaps only shorten the compared prefix), or known complete lengths that differ; a mismatch involving a producer-truncated capture, such as head/tail command output with an inline omission marker, stays inconclusive. Otherwise inconclusive. Incomplete captures, unverified legacy/command-log origins and bounded comparisons stay explicit; missing bytes are never additions/deletions. difference_ranges are zero-based half-open mismatching positions, not an edit script, and retain at most 32 ranges; observed_different_bytes counts all mismatches within compared_bytes. difference_ranges_complete concerns only that compared prefix. comparison_complete concerns full capture/byte coverage, not origin authentication or current filesystem freshness. Use read_tool_output on the same artifacts for exact contexts or structured extraction, which this tool does not replace. Artifacts remain thread-private; unavailable or still-writing inputs return errors, not equality.".into(),
+            description: COMPARE_ARTIFACTS_DESCRIPTION.into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
-                ("left_artifact_id".into(), JsonSchema::string(Some("Retained artifact UUID owned by this thread.".into()))),
-                ("right_artifact_id".into(), JsonSchema::string(Some("Second retained artifact UUID owned by this thread.".into()))),
+                ("left_artifact_id".into(), JsonSchema::string(Some(COMPARE_ARTIFACTS_LEFT_ARTIFACT_ID_DESCRIPTION.into()))),
+                ("right_artifact_id".into(), JsonSchema::string(Some(COMPARE_ARTIFACTS_RIGHT_ARTIFACT_ID_DESCRIPTION.into()))),
                 ("max_bytes".into(), JsonSchema {
                     minimum: Some(1.into()), maximum: Some(MAX_COMPARISON_BYTES.into()),
-                    ..JsonSchema::integer(Some("Maximum prefix bytes compared per artifact; default 65536. Not an output/display budget.".into()))
+                    ..JsonSchema::integer(Some(COMPARE_ARTIFACTS_MAX_BYTES_DESCRIPTION.into()))
                 }),
             ]), Some(vec!["left_artifact_id".into(), "right_artifact_id".into()]), Some(false.into())),
             output_schema: Some(json!({
@@ -91,16 +104,12 @@ impl ToolExecutor<ToolInvocation> for CompareArtifactsHandler {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         let compared = async move {
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(FunctionCallError::RespondToModel(
-                    "compare_artifacts requires function arguments".into(),
-                ));
+                return Err(FunctionCallError::RespondToModel(function_arguments_required("compare_artifacts")));
             };
             let args: Arguments = parse_arguments(arguments)?;
             let max_bytes = args.max_bytes.unwrap_or(DEFAULT_COMPARISON_BYTES);
             if !(1..=MAX_COMPARISON_BYTES).contains(&max_bytes) {
-                return Err(FunctionCallError::RespondToModel(format!(
-                    "max_bytes must be between 1 and {MAX_COMPARISON_BYTES}"
-                )));
+                return Err(FunctionCallError::RespondToModel(max_bytes_out_of_range(MAX_COMPARISON_BYTES)));
             }
             let comparison = compare_artifacts(
                 invocation.step_context.turn.config.codex_home.as_path(),

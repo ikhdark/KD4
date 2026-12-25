@@ -15,6 +15,13 @@ use super::diagnostics::attach_command_failure_advisory;
 use super::launch_result::LaunchedCommand;
 use super::launch_result::TrackedExecution;
 
+fn search_collection_incomplete(process_id: impl std::fmt::Display) -> String {
+    format!(
+        "Search collection incomplete ({} s observation window): the process may be running or have unread output after exit. This is not a no-match result. Poll with manage_process/interact using session_id {process_id} and incarnation from this result's session_capabilities. To stop the search and narrow the scope, use the same two fields with terminate: true.",
+        NESTED_SEARCH_EXEC_YIELD_TIME_MS / 1000,
+    )
+}
+
 pub(super) async fn observed_receipt(
     launched: LaunchedCommand<'_>,
     mut response: ExecCommandToolOutput,
@@ -33,10 +40,7 @@ pub(super) async fn observed_receipt(
     // partial listing of a search that is still scanning for its
     // complete answer or for a no-match result.
     if launched.nested_search_window && let Some(process_id) = response.process_id {
-        let notice = format!(
-            "Search collection incomplete ({} s observation window): the process may be running or have unread output after exit. This is not a no-match result. Poll with manage_process/interact using session_id {process_id} and incarnation from this result's session_capabilities. To stop the search and narrow the scope, use the same two fields with terminate: true.",
-            NESTED_SEARCH_EXEC_YIELD_TIME_MS / 1000,
-        );
+        let notice = search_collection_incomplete(process_id);
         append_notice(&mut response.repair_notice, "\n", notice);
     }
     if let Some(process_id) = response.process_id {

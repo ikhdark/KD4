@@ -14,6 +14,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::mcp_tool_call::HandledMcpToolCall;
 
+const MCP_CALL_INTERRUPTED: &str =
+    "MCP call interrupted; remote completion status is unknown. Check its outcome before retrying.";
+
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct McpJobKey {
     server: Arc<str>,
@@ -132,7 +135,7 @@ pub(crate) fn session_deferred_jobs(
 }
 
 fn cancelled_mcp_result(key: &McpJobKey, input: Value) -> Arc<HandledMcpToolCall> {
-    let message = "MCP call interrupted; remote completion status is unknown. Check its outcome before retrying.";
+    let message = MCP_CALL_INTERRUPTED;
     // A waiter cannot certify what the shared dispatch owner accomplished.
     let mut failure = ToolFailure::new(ToolFailureCode::UncertainEffects, message);
     failure.details = Some(serde_json::json!({

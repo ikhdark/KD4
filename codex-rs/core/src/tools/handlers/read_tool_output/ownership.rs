@@ -15,6 +15,48 @@ use codex_tool_artifacts::PRIOR_OUTPUT;
 use codex_tools::JsonToolOutput;
 use serde_json::Value;
 
+fn caller_owned_handle_instruction() -> String {
+    format!(
+        concat!(
+            "The handle was found in the calling thread. ",
+            "Audit or read it directly through read_tool_output without source_thread_id. {DO_NOT_REPLAY}",
+        ),
+        DO_NOT_REPLAY = DO_NOT_REPLAY,
+    )
+}
+
+fn descendant_owned_handle_instruction() -> String {
+    format!(
+        concat!(
+            "Audit or read it through read_tool_output with source_thread_id set to the owning descendant; ",
+            "{DESCENDANT_RECHECKED} {DO_NOT_REPLAY}",
+        ),
+        DESCENDANT_RECHECKED = DESCENDANT_RECHECKED,
+        DO_NOT_REPLAY = DO_NOT_REPLAY,
+    )
+}
+
+fn descendant_owned_handle_message(
+    artifact_id: impl std::fmt::Display,
+    owner_thread_id: impl std::fmt::Display,
+) -> String {
+    format!(
+        concat!(
+            "artifact handle {artifact_id} was found in another thread ({owner_thread_id}, a descendant agent of this thread), not this one; {OWNERSHIP_CAVEAT}",
+            "Cross-thread access requires verified descendant ownership. ",
+            "To read it, call read_tool_output with source_thread_id \"{owner_thread_id}\" and artifact_id \"{artifact_id}\"; ",
+            "{DESCENDANT_RECHECKED} ",
+            "{PRIOR_OUTPUT} {DO_NOT_REPLAY}",
+        ),
+        artifact_id = artifact_id,
+        owner_thread_id = owner_thread_id,
+        OWNERSHIP_CAVEAT = OWNERSHIP_CAVEAT,
+        PRIOR_OUTPUT = PRIOR_OUTPUT,
+        DESCENDANT_RECHECKED = DESCENDANT_RECHECKED,
+        DO_NOT_REPLAY = DO_NOT_REPLAY,
+    )
+}
+
 /// Audit through the same owners as recovery. This is a point-in-time access
 /// observation, not content delivery, semantic evidence or a retention lease.
 pub(super) async fn audit_evidence_handle(
@@ -71,25 +113,12 @@ pub(crate) async fn route_audit_to_readable_owner(
         OwnerRelation::Unknown => return false,
         OwnerRelation::Caller => (
             serde_json::json!({"artifact_id": artifact_id, "audit_only": true}),
-            format!(
-                concat!(
-                    "The handle was found in the calling thread. ",
-                    "Audit or read it directly through read_tool_output without source_thread_id. {DO_NOT_REPLAY}",
-                ),
-                DO_NOT_REPLAY = DO_NOT_REPLAY,
-            ),
+            caller_owned_handle_instruction(),
             caller_owned_handle_message(&owner_thread_id),
         ),
         OwnerRelation::Descendant => (
             serde_json::json!({"artifact_id": artifact_id, "source_thread_id": owner_thread_id, "audit_only": true}),
-            format!(
-                concat!(
-                    "Audit or read it through read_tool_output with source_thread_id set to the owning descendant; ",
-                    "{DESCENDANT_RECHECKED} {DO_NOT_REPLAY}",
-                ),
-                DESCENDANT_RECHECKED = DESCENDANT_RECHECKED,
-                DO_NOT_REPLAY = DO_NOT_REPLAY,
-            ),
+            descendant_owned_handle_instruction(),
             ReadToolOutputError::OwnedByOtherThread {
                 owner_thread_id: owner_thread_id.clone(),
                 known_descendant: true,
@@ -193,21 +222,7 @@ pub(in super::super) async fn thread_confined_artifact_error(
             && let Some(owner_thread_id) =
                 audit["recovery"]["arguments"]["source_thread_id"].as_str()
         {
-            return format!(
-                concat!(
-                    "artifact handle {artifact_id} was found in another thread ({owner_thread_id}, a descendant agent of this thread), not this one; {OWNERSHIP_CAVEAT}",
-                    "Cross-thread access requires verified descendant ownership. ",
-                    "To read it, call read_tool_output with source_thread_id \"{owner_thread_id}\" and artifact_id \"{artifact_id}\"; ",
-                    "{DESCENDANT_RECHECKED} ",
-                    "{PRIOR_OUTPUT} {DO_NOT_REPLAY}",
-                ),
-                artifact_id = artifact_id,
-                owner_thread_id = owner_thread_id,
-                DESCENDANT_RECHECKED = DESCENDANT_RECHECKED,
-                OWNERSHIP_CAVEAT = OWNERSHIP_CAVEAT,
-                PRIOR_OUTPUT = PRIOR_OUTPUT,
-                DO_NOT_REPLAY = DO_NOT_REPLAY,
-            );
+            return descendant_owned_handle_message(artifact_id, owner_thread_id);
         }
         break;
     }

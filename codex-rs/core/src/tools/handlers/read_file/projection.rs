@@ -20,6 +20,17 @@ use super::snapshot::create_backed_snapshot;
 use super::snapshot::snapshot_failure;
 use super::snapshot::without_snapshot;
 
+const SELECTOR_DIAGNOSTICS_BOUNDED: &str =
+    "Selector diagnostics were bounded for exact delivery. omitted_candidates and *_omitted count details not delivered; retry a smaller original-selector batch for complete diagnostics.";
+const REFITTED_WITHOUT_SNAPSHOT: &str =
+    "The selection was refitted without a retained snapshot. Use smaller read_file selections; original-selector coverage is incomplete.";
+const REFITTED_WITH_SNAPSHOT: &str =
+    "The requested envelope exceeded delivery capacity. Exact selections were refitted; when no selector resolved, a source prefix is provided. This is not complete original-selector coverage. Recover the immutable continuation; retry a smaller original-selector batch for omitted diagnostics.";
+const PREVIEW_SHORTENED_WITH_SNAPSHOT: &str =
+    "The preview was shortened to fit delivery. Recover the remaining bytes from this immutable snapshot.";
+const PREVIEW_SHORTENED_WITHOUT_SNAPSHOT: &str =
+    "The preview was shortened and snapshot recovery is unavailable. Use smaller selections on the current source.";
+
 pub(super) fn compact_file_diagnostics(value: &mut serde_json::Value, invocation: &ToolInvocation) {
     if let Some(errors) = value.get_mut("selector_errors").and_then(serde_json::Value::as_array_mut) {
         for error in errors {
@@ -35,7 +46,7 @@ pub(super) fn compact_file_diagnostics(value: &mut serde_json::Value, invocation
             }
         }
     }
-    value["delivery_note"] = json!("Selector diagnostics were bounded for exact delivery. omitted_candidates and *_omitted count details not delivered; retry a smaller original-selector batch for complete diagnostics.");
+    value["delivery_note"] = json!(SELECTOR_DIAGNOSTICS_BOUNDED);
     if let Some(fields) = value.as_object_mut() {
         fields.remove("page_selectors");
     }
@@ -115,16 +126,16 @@ async fn refit_selection(
     projected["retained_artifact_complete"] = json!(artifact_id.is_some());
     projected["retained_bytes"] = json!(if artifact_id.is_some() { canonical.exact_bytes } else { 0 });
     projected["delivery_note"] = if explicit_selection && artifact_id.is_none() {
-        json!("The selection was refitted without a retained snapshot. Use smaller read_file selections; original-selector coverage is incomplete.")
+        json!(REFITTED_WITHOUT_SNAPSHOT)
     } else if explicit_selection {
-        json!("The requested envelope exceeded delivery capacity. Exact selections were refitted; when no selector resolved, a source prefix is provided. This is not complete original-selector coverage. Recover the immutable continuation; retry a smaller original-selector batch for omitted diagnostics.")
+        json!(REFITTED_WITH_SNAPSHOT)
     } else if rendered_from.is_some() {
         // Refitting replaces the row carrying the HTML representation warning.
         output["results"][0]["message"].clone()
     } else if artifact_id.is_some() {
-        json!("The preview was shortened to fit delivery. Recover the remaining bytes from this immutable snapshot.")
+        json!(PREVIEW_SHORTENED_WITH_SNAPSHOT)
     } else {
-        json!("The preview was shortened and snapshot recovery is unavailable. Use smaller selections on the current source.")
+        json!(PREVIEW_SHORTENED_WITHOUT_SNAPSHOT)
     };
     let mut ceiling = budget.selection_ceiling / 2;
     loop {

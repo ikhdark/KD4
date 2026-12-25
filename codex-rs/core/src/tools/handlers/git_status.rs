@@ -13,10 +13,35 @@ use crate::tools::context::ToolPayload;
 use crate::tools::handlers::git_inspection::GitRead;
 use crate::tools::handlers::git_inspection::git_observation_output;
 use crate::tools::handlers::git_inspection::native_limit_retry;
+use crate::tools::handlers::git_inspection::git_read_cancelled;
 use crate::tools::handlers::git_inspection::prepare_git_read;
 use crate::tools::handlers::parse_arguments;
+use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+
+const GIT_STATUS_DESCRIPTION: &str =
+    "Inspect Git's machine-readable NUL-delimited porcelain status with separate staged (HEAD to index), unstaged (index to working tree), untracked and conflicted views. Files with both staged and unstaged edits belong to both views, retaining both exact X/Y status columns (space means unchanged). Use compact_files to store each displayed record once. path is the current/destination repository-root-relative path; original_path preserves the rename/copy source, never a parsed arrow string. Conflicts appear only in conflicted, not as staged resolutions. total_files counts unique status records; view totals overlap and remain complete when their file lists are truncated. Untracked directories are expanded to individual files; ignored files are excluded. Status paths limit changed-file selection, not a tracked-path existence check. Mutable observations are not coherent snapshots. Submodules report checked-out commit changes, not dirty nested working trees. Uses a private index copy, disables configured clean/process filters, hooks and fsmonitor, and never refreshes or locks the caller's index. Where suppressed conversion matters, the worktree column can differ from ordinary Git status; see warnings. No fetching or repository writes. Local full-disk-read environments only; failures, non-UTF-8 paths, timeouts and capture above 8 MiB fail explicitly, never as a clean view. Opt in with wait_ms/baseline for deduplicated working-tree/index/ref notifications and with include_ownership for advisory operation/agent lineage. Add ownership_only for bounded displayed-path hints without a baseline; events alone prove no change and hints authorize no overwrite. Use git_diff for patch contents of one comparison. No source-read credit. An oversized direct result retains the exact returned observation, not files outside the capture limit.";
+const GIT_STATUS_WAIT_MS_DESCRIPTION: &str =
+    "Opt in to working-tree notifications: 0 captures a baseline; 1..300000 subscribes to relevant paths plus index/refs BEFORE baseline capture, then rechecks authoritative Git/content state. Duplicate events are ignored. Event overflow is rechecked against that state; lost or degraded coverage returns rescan_required, never proof of a change. Wait budget starts after capture; Git reads retain their own bounded deadlines. No atomic snapshot. Raw capture is bounded to 10000 selected files, 8 MiB/file and 64 MiB total; narrow paths on refusal.";
+const GIT_STATUS_BASELINE_DESCRIPTION: &str =
+    "Optional previous state_sha256 for the same repository/path selection. Compared immediately after subscription; detects changes between calls. Requires wait_ms or include_ownership. Omit to wait for a change from a newly captured baseline.";
+const GIT_STATUS_INCLUDE_OWNERSHIP_DESCRIPTION: &str =
+    "Include process-local advisory producing-operation/agent hints for displayed changed paths, preserving overlapping patch lineage. By default this also returns the established whole-scope state_sha256, even without waiting. Unrecorded/ambiguous changes are unknown. Hints are not locks, exclusive ownership or authority to overwrite; a byte match is not exclusive attribution.";
+const GIT_STATUS_OWNERSHIP_ONLY_DESCRIPTION: &str =
+    "Requires include_ownership and no wait_ms or baseline. Hash only regular displayed files (including rename/copy sources), with 8 MiB/file and 64 MiB total limits. Directories, symlinks, path aliases, Git links and paths through unvalidated parents are omitted from hints. If optional capture fails, valid status still returns; warnings note unavailable hints. Returns no state_sha256 or wait flags: omitted paths are not observed for state identity. Omit this option or use wait_ms:0 to capture a reusable whole-scope baseline.";
+const GIT_STATUS_OWNERSHIP_BEFORE_SEQUENCE_DESCRIPTION: &str =
+    "Previous ownership_hints.next_before_sequence with the same paths and include_ownership for older retained lineage. Fresh observations may differ; a cursor does not pin provenance.";
+const GIT_STATUS_PATHS_DESCRIPTION: &str =
+    "Literal, case-sensitive repository-root-relative file/directory paths; omitted means the whole repository.";
+const GIT_STATUS_MAX_FILES_DESCRIPTION: &str =
+    "Maximum file records per view; default 50. Totals cover all selected changes.";
+const GIT_STATUS_COMPACT_FILES_DESCRIPTION: &str =
+    "Default false. Return each displayed record once in top-level files; each view's files are zero-based indices into it, in unchanged view order. View totals and truncation are unchanged. False returns full records in each view.";
+
+fn status_view_capped(retry: impl std::fmt::Display) -> String {
+    format!("Each view caps at 1000 records.{retry} If the native limit is insufficient, partition a fresh observation by nonoverlapping literal paths; for unknown paths beyond an unpartitionable prefix, stream NUL-delimited porcelain v1 status in an authorized read-only Git workflow using a private index and with filters and fsmonitor disabled. A fresh observation can differ from this one.")
+}
 
 pub(crate) struct GitStatusHandler;
 
@@ -62,17 +87,17 @@ impl ToolExecutor<ToolInvocation> for GitStatusHandler {
             "truncated":{"type":"boolean"}},"required":["total_files","files","truncated"]});
         ToolSpec::Function(ResponsesApiTool {
             name: "git_status".into(),
-            description: "Inspect Git's machine-readable NUL-delimited porcelain status with separate staged (HEAD to index), unstaged (index to working tree), untracked and conflicted views. Files with both staged and unstaged edits belong to both views, retaining both exact X/Y status columns (space means unchanged). Use compact_files to store each displayed record once. path is the current/destination repository-root-relative path; original_path preserves the rename/copy source, never a parsed arrow string. Conflicts appear only in conflicted, not as staged resolutions. total_files counts unique status records; view totals overlap and remain complete when their file lists are truncated. Untracked directories are expanded to individual files; ignored files are excluded. Status paths limit changed-file selection, not a tracked-path existence check. Mutable observations are not coherent snapshots. Submodules report checked-out commit changes, not dirty nested working trees. Uses a private index copy, disables configured clean/process filters, hooks and fsmonitor, and never refreshes or locks the caller's index. Where suppressed conversion matters, the worktree column can differ from ordinary Git status; see warnings. No fetching or repository writes. Local full-disk-read environments only; failures, non-UTF-8 paths, timeouts and capture above 8 MiB fail explicitly, never as a clean view. Opt in with wait_ms/baseline for deduplicated working-tree/index/ref notifications and with include_ownership for advisory operation/agent lineage. Add ownership_only for bounded displayed-path hints without a baseline; events alone prove no change and hints authorize no overwrite. Use git_diff for patch contents of one comparison. No source-read credit. An oversized direct result retains the exact returned observation, not files outside the capture limit.".into(),
+            description: GIT_STATUS_DESCRIPTION.into(),
             strict: false, defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
-                ("wait_ms".into(), JsonSchema { minimum: Some(0.into()), maximum: Some(MAX_WAIT_MS.into()), ..JsonSchema::integer(Some("Opt in to working-tree notifications: 0 captures a baseline; 1..300000 subscribes to relevant paths plus index/refs BEFORE baseline capture, then rechecks authoritative Git/content state. Duplicate events are ignored. Event overflow is rechecked against that state; lost or degraded coverage returns rescan_required, never proof of a change. Wait budget starts after capture; Git reads retain their own bounded deadlines. No atomic snapshot. Raw capture is bounded to 10000 selected files, 8 MiB/file and 64 MiB total; narrow paths on refusal.".into())) }),
-                ("baseline".into(), JsonSchema::string(Some("Optional previous state_sha256 for the same repository/path selection. Compared immediately after subscription; detects changes between calls. Requires wait_ms or include_ownership. Omit to wait for a change from a newly captured baseline.".into()))),
-                ("include_ownership".into(), JsonSchema::boolean(Some("Include process-local advisory producing-operation/agent hints for displayed changed paths, preserving overlapping patch lineage. By default this also returns the established whole-scope state_sha256, even without waiting. Unrecorded/ambiguous changes are unknown. Hints are not locks, exclusive ownership or authority to overwrite; a byte match is not exclusive attribution.".into()))),
-                ("ownership_only".into(), JsonSchema::boolean(Some("Requires include_ownership and no wait_ms or baseline. Hash only regular displayed files (including rename/copy sources), with 8 MiB/file and 64 MiB total limits. Directories, symlinks, path aliases, Git links and paths through unvalidated parents are omitted from hints. If optional capture fails, valid status still returns; warnings note unavailable hints. Returns no state_sha256 or wait flags: omitted paths are not observed for state identity. Omit this option or use wait_ms:0 to capture a reusable whole-scope baseline.".into()))),
-                ("ownership_before_sequence".into(), JsonSchema { minimum: Some(1.into()), ..JsonSchema::integer(Some("Previous ownership_hints.next_before_sequence with the same paths and include_ownership for older retained lineage. Fresh observations may differ; a cursor does not pin provenance.".into())) }),
-                ("paths".into(), JsonSchema { max_items: Some(64), ..JsonSchema::array(JsonSchema::string(None), Some("Literal, case-sensitive repository-root-relative file/directory paths; omitted means the whole repository.".into())) }),
-                ("max_files".into(), JsonSchema { minimum: Some(1.into()), maximum: Some(1000.into()), ..JsonSchema::integer(Some("Maximum file records per view; default 50. Totals cover all selected changes.".into())) }),
-                ("compact_files".into(), JsonSchema::boolean(Some("Default false. Return each displayed record once in top-level files; each view's files are zero-based indices into it, in unchanged view order. View totals and truncation are unchanged. False returns full records in each view.".into()))),
+                ("wait_ms".into(), JsonSchema { minimum: Some(0.into()), maximum: Some(MAX_WAIT_MS.into()), ..JsonSchema::integer(Some(GIT_STATUS_WAIT_MS_DESCRIPTION.into())) }),
+                ("baseline".into(), JsonSchema::string(Some(GIT_STATUS_BASELINE_DESCRIPTION.into()))),
+                ("include_ownership".into(), JsonSchema::boolean(Some(GIT_STATUS_INCLUDE_OWNERSHIP_DESCRIPTION.into()))),
+                ("ownership_only".into(), JsonSchema::boolean(Some(GIT_STATUS_OWNERSHIP_ONLY_DESCRIPTION.into()))),
+                ("ownership_before_sequence".into(), JsonSchema { minimum: Some(1.into()), ..JsonSchema::integer(Some(GIT_STATUS_OWNERSHIP_BEFORE_SEQUENCE_DESCRIPTION.into())) }),
+                ("paths".into(), JsonSchema { max_items: Some(64), ..JsonSchema::array(JsonSchema::string(None), Some(GIT_STATUS_PATHS_DESCRIPTION.into())) }),
+                ("max_files".into(), JsonSchema { minimum: Some(1.into()), maximum: Some(1000.into()), ..JsonSchema::integer(Some(GIT_STATUS_MAX_FILES_DESCRIPTION.into())) }),
+                ("compact_files".into(), JsonSchema::boolean(Some(GIT_STATUS_COMPACT_FILES_DESCRIPTION.into()))),
             ]), Some(vec![]), Some(false.into())),
             output_schema: Some(crate::tools::context::exact_or_retained_output_schema(json!({"type":"object","additionalProperties":false,"properties":{
                 "environment_id":string,"repository_root":string,"paths":{"type":"array","items":string},
@@ -89,9 +114,7 @@ impl ToolExecutor<ToolInvocation> for GitStatusHandler {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         let observed = async move {
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(FunctionCallError::RespondToModel(
-                    "git_status requires function arguments".into(),
-                ));
+                return Err(FunctionCallError::RespondToModel(function_arguments_required("git_status")));
             };
             let args: Arguments = parse_arguments(arguments)?;
             if args.wait_ms.is_some_and(|wait| wait > MAX_WAIT_MS)
@@ -112,7 +135,7 @@ impl ToolExecutor<ToolInvocation> for GitStatusHandler {
             let (environment, cwd) = prepare_git_read(&invocation, GitRead::Status).await?;
             let max_files = args.max_files.unwrap_or(50);
             let mut result = tokio::select! {
-                _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("git_status cancelled; no repository writes were requested".into())),
+                _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel(git_read_cancelled("git_status"))),
                 result = async {
                     if args.ownership_only {
                         let (status, files) = codex_git_utils::inspect_status_with_ownership_candidates(cwd, args.paths, max_files).await?;
@@ -136,7 +159,7 @@ impl ToolExecutor<ToolInvocation> for GitStatusHandler {
             };
             if STATUS_VIEWS.into_iter().any(|view| result[view]["truncated"] == true) {
                 let retry = native_limit_retry("max_files", max_files, 1000);
-                result["capture_limit_guidance"] = json!(format!("Each view caps at 1000 records.{retry} If the native limit is insufficient, partition a fresh observation by nonoverlapping literal paths; for unknown paths beyond an unpartitionable prefix, stream NUL-delimited porcelain v1 status in an authorized read-only Git workflow using a private index and with filters and fsmonitor disabled. A fresh observation can differ from this one."));
+                result["capture_limit_guidance"] = json!(status_view_capped(&retry));
             }
             if args.compact_files {
                 compact_status_files(&mut result);

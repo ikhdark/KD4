@@ -12,6 +12,15 @@ use super::artifact_handoff;
 
 pub(super) const ARTIFACT_PICKER_TIMEOUT_MS: u64 = 5 * 60 * 1_000;
 
+fn artifact_choice_description(
+    path: impl std::fmt::Display,
+    sha256: impl std::fmt::Display,
+) -> String {
+    format!(
+        "Return the verified path and checksum without running anything: {path} (SHA-256 {sha256})."
+    )
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ArtifactBinding {
@@ -93,10 +102,7 @@ pub(super) async fn offer_artifacts(
         // Show the actual target and effect that the host will dispatch,
         // not an artifact identity asserted only in model-written prose.
         for (option, artifact) in [first, second].into_iter().zip(&observed) {
-            option.description = format!(
-                "Return the verified path and checksum without running anything: {} (SHA-256 {}).",
-                artifact.path, artifact.sha256,
-            );
+            option.description = artifact_choice_description(&artifact.path, &artifact.sha256);
         }
         Some((question.clone(), observed))
     } else {

@@ -12,6 +12,7 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_function_argument_value;
+use crate::tools::handlers::unsupported_payload;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use crate::tools::registry::ToolExposure;
@@ -35,6 +36,8 @@ use client_request::DynamicFailurePhase;
 use client_request::dynamic_failure_receipt;
 use client_request::request_dynamic_tool;
 use images::project_dynamic_images;
+
+const DYNAMIC_TOOLS_SOURCE_DESCRIPTION: &str = "Tools provided by the current Codex thread.";
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
@@ -116,7 +119,7 @@ impl ToolExecutor<ToolInvocation> for DynamicToolHandler {
             },
             _ => ToolSearchSourceInfo {
                 name: "Dynamic tools".to_string(),
-                description: Some("Tools provided by the current Codex thread.".to_string()),
+                description: Some(DYNAMIC_TOOLS_SOURCE_DESCRIPTION.to_string()),
             },
         };
         ToolSearchInfo::from_tool_spec(registered_spec, Some(source))
@@ -146,9 +149,7 @@ impl DynamicToolHandler {
         let arguments = match payload {
             ToolPayload::Function { arguments } => arguments,
             _ => {
-                return Err(FunctionCallError::RespondToModel(
-                    "dynamic tool handler received unsupported payload".to_string(),
-                ));
+                return Err(FunctionCallError::RespondToModel(unsupported_payload("dynamic tool")));
             }
         };
 

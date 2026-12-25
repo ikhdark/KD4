@@ -11,6 +11,9 @@ use super::WriteStdinArgs;
 use super::retained_receipt::completed_process_output;
 use super::retained_receipt::durable_evidence_note;
 
+const PROCESS_HANDLE_STALE: &str =
+    "process handle is stale or lacks its creation identity; supply incarnation from the originating session_capabilities. No process was polled, written, or terminated.";
+
 pub(super) enum HandleAuthority {
     Live {
         incarnation: uuid::Uuid,
@@ -50,7 +53,7 @@ pub(super) async fn authorize_handle(
     let incarnation = match args.incarnation {
         Some(incarnation) if live_incarnation == Some(incarnation) => incarnation,
         _ => {
-            let mut message = "process handle is stale or lacks its creation identity; supply incarnation from the originating session_capabilities. No process was polled, written, or terminated.".to_string();
+            let mut message = PROCESS_HANDLE_STALE.to_string();
             if let Some(cause) = &durable_error {
                 message.push(' ');
                 message.push_str(&durable_evidence_note(cause));

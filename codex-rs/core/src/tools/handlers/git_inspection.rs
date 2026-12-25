@@ -13,11 +13,14 @@ use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::parse_arguments;
+use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 pub(super) use capture_limits::native_limit_retry;
+use read_access::GIT_INSPECTION;
 pub(super) use read_access::GitRead;
 pub(super) use read_access::git_observation_output;
+pub(super) use read_access::git_read_cancelled;
 pub(super) use read_access::prepare_git_read;
 use capture_limits::DEFAULT_MAX_COMMITS;
 use capture_limits::add_capture_limit_guidance;
@@ -77,9 +80,7 @@ impl ToolExecutor<ToolInvocation> for GitInspectionHandler {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         let inspected = async move {
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(FunctionCallError::RespondToModel(
-                    "Git inspection requires function arguments".into(),
-                ));
+                return Err(FunctionCallError::RespondToModel(function_arguments_required(GIT_INSPECTION)));
             };
             let args: Arguments = parse_arguments(arguments)?;
             let range = args.include_history;
@@ -146,7 +147,7 @@ impl ToolExecutor<ToolInvocation> for GitInspectionHandler {
                     args.if_layer_sha256,
                 );
                 let layers = tokio::select! {
-                    _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("Git layer inspection cancelled; no repository writes were requested".into())),
+                    _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel(git_read_cancelled("Git layer inspection"))),
                     result = operation => result.map_err(FunctionCallError::RespondToModel)?,
                 };
                 let mut value = serde_json::to_value(layers)
@@ -204,7 +205,7 @@ impl ToolExecutor<ToolInvocation> for GitInspectionHandler {
                 .map_err(|error| error.to_string())
             };
             let mut output = tokio::select! {
-                _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("Git inspection cancelled; no repository writes were requested".into())),
+                _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel(git_read_cancelled(GIT_INSPECTION))),
                 result = operation => result.map_err(FunctionCallError::RespondToModel)?,
             };
             add_capture_limit_guidance(

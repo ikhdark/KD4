@@ -13,6 +13,8 @@ use crate::tools::context::boxed_tool_output;
 use codex_tools::builtin_specs::create_update_plan_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+use crate::tools::handlers::unsupported_payload;
+use crate::tools::handlers::unparsed_function_arguments;
 use codex_protocol::protocol::EventMsg;
 use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
@@ -28,6 +30,11 @@ use receipt::DirectInventorySelection;
 use receipt::FULL_RECEIPT;
 use receipt::PlanReceipt;
 use receipt::STATUS_RECEIPT;
+
+const REPORT_BLOCKED_STANDS_ALONE: &str =
+    "provide report_blocked and expected_revision without checklist edits or measurements";
+const USE_OBSERVED_PLAN_REVISION: &str =
+    "Use the observed plan revision; do not replay the stale write.";
 
 #[derive(Default)]
 pub struct PlanHandler;
@@ -67,21 +74,19 @@ impl PlanHandler {
         let arguments = match &invocation.payload {
             ToolPayload::Function { arguments } => arguments,
             _ => {
-                return Err(no_effects(
-                    "update_plan handler received unsupported payload".to_string(),
-                ));
+                return Err(no_effects(unsupported_payload("update_plan")));
             }
         };
 
         let invalid_arguments = |error: serde_json::Error| {
-            no_effects(format!("failed to parse function arguments: {error}"))
+            no_effects(unparsed_function_arguments(error))
         };
         let mut arguments: JsonValue = serde_json::from_str(arguments).map_err(invalid_arguments)?;
         if let Some(args) = arguments.as_object_mut().and_then(|args| args.remove("report_blocked")) {
             let expected_revision = arguments.as_object().filter(|args| args.len() == 1)
                 .and_then(|args| args.get("expected_revision"))
                 .and_then(JsonValue::as_str)
-                .ok_or_else(|| no_effects("provide report_blocked and expected_revision without checklist edits or measurements".into()))?;
+                .ok_or_else(|| no_effects(REPORT_BLOCKED_STANDS_ALONE.into()))?;
             let args = serde_json::from_value(args)
                 .map_err(|error| no_effects(format!("invalid report_blocked: {error}")))?;
             let result = crate::session::turn_execution::report_blocked_prerequisite(
@@ -465,7 +470,7 @@ impl CoreToolRuntime for PlanHandler {
             return crate::tools::context::ToolEffectRecovery {
                 committed_effects: Vec::new(),
                 uncertain_effects: Vec::new(),
-                safe_next_actions: vec!["Use the observed plan revision; do not replay the stale write.".into()],
+                safe_next_actions: vec![USE_OBSERVED_PLAN_REVISION.into()],
                 observed_result: Some(observation.clone()),
             };
         }

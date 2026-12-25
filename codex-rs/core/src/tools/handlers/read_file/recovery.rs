@@ -8,6 +8,9 @@ use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_SCRIPT_MAX_B
 
 use super::packet::ReadPacket;
 
+const FIXTURE_RECOVERY: &str =
+    "The fixture is immutable. Use read_file with smaller line or byte selections for omitted ranges.";
+
 pub(super) fn attach_recovery_recipe(output: &mut serde_json::Value, artifact_id: &str, script_consumer: bool) {
     if let Some(mut recovery) = file_recovery_recipe(output, artifact_id, READ_TOOL_OUTPUT_MAX_SELECTORS)
     {
@@ -28,9 +31,7 @@ pub(super) fn settle_recovery(packet: &mut ReadPacket, from_fixture: bool) {
     if retained.artifact_id.is_none() {
         for packet in [&mut *output, &mut *projected] {
             if from_fixture && packet["complete"] != true {
-                packet["delivery_note"] = json!(
-                    "The fixture is immutable. Use read_file with smaller line or byte selections for omitted ranges."
-                );
+                packet["delivery_note"] = json!(FIXTURE_RECOVERY);
             }
             if let Some(fields) = packet.as_object_mut() {
                 for field in ["continuation", "recovery", "page_selectors"] { fields.remove(field); }

@@ -12,8 +12,23 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::wait_for_tool_environment;
+use crate::tools::handlers::function_arguments_required;
+use crate::tools::handlers::selected_environment_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+
+const CARGO_WORKSPACE_DESCRIPTION: &str =
+    "Discover Cargo workspace packages and targets with Cargo's own JSON metadata in the selected Windows execution environment. Runs the selected PATH Cargo's --version, locate-project --message-format=json, then metadata --format-version=1 --no-deps using that exact manifest and executable. Does not reconstruct workspace membership, target inference or dependency resolution. offline and locked default true; false only omits that flag and never overrides Cargo configuration/environment requirements. Returns the normal exec_command receipt: stdout contains one JSON provenance record (Cargo executable/version, selected manifest, requested flags), followed by Cargo's unchanged metadata JSON. Cargo failures retain stderr and nonzero exits, never substitute inventories; a provenance record alone is not a successful inventory. Large output retains the normal command recovery route. If still running, resume the returned process with manage_process/interact; do not launch another discovery. Uses the existing exec_command authorization, hooks, validation, cancellation and process ownership; requires that execution tool and a PowerShell-capable Windows environment. No host fallback, builds or tests. Cargo/rustup retain their ordinary cache and toolchain behavior under the execution policy; discovery grants no provisioning authority and is not a read-only filesystem operation.";
+const CARGO_WORKSPACE_MANIFEST_PATH_DESCRIPTION: &str =
+    "Optional literal Cargo manifest path, relative to workdir. Omitted: Cargo selects it from workdir.";
+const CARGO_WORKSPACE_WORKDIR_DESCRIPTION: &str =
+    "Execution cwd; omitted uses the selected environment cwd.";
+const CARGO_WORKSPACE_OFFLINE_DESCRIPTION: &str =
+    "Pass --offline; default true. Does not relax configured offline requirements.";
+const CARGO_WORKSPACE_LOCKED_DESCRIPTION: &str =
+    "Pass --locked; default true. Does not relax configured locked requirements.";
+const CARGO_WORKSPACE_MAX_OUTPUT_TOKENS_DESCRIPTION: &str =
+    "Command display budget; original output uses normal exec_command retention/recovery.";
 
 pub(crate) struct CargoWorkspaceHandler;
 
@@ -35,15 +50,15 @@ impl ToolExecutor<ToolInvocation> for CargoWorkspaceHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: "cargo_workspace".into(),
-            description: "Discover Cargo workspace packages and targets with Cargo's own JSON metadata in the selected Windows execution environment. Runs the selected PATH Cargo's --version, locate-project --message-format=json, then metadata --format-version=1 --no-deps using that exact manifest and executable. Does not reconstruct workspace membership, target inference or dependency resolution. offline and locked default true; false only omits that flag and never overrides Cargo configuration/environment requirements. Returns the normal exec_command receipt: stdout contains one JSON provenance record (Cargo executable/version, selected manifest, requested flags), followed by Cargo's unchanged metadata JSON. Cargo failures retain stderr and nonzero exits, never substitute inventories; a provenance record alone is not a successful inventory. Large output retains the normal command recovery route. If still running, resume the returned process with manage_process/interact; do not launch another discovery. Uses the existing exec_command authorization, hooks, validation, cancellation and process ownership; requires that execution tool and a PowerShell-capable Windows environment. No host fallback, builds or tests. Cargo/rustup retain their ordinary cache and toolchain behavior under the execution policy; discovery grants no provisioning authority and is not a read-only filesystem operation.".into(),
+            description: CARGO_WORKSPACE_DESCRIPTION.into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
-                ("manifest_path".into(), JsonSchema::string(Some("Optional literal Cargo manifest path, relative to workdir. Omitted: Cargo selects it from workdir.".into()))),
-                ("workdir".into(), JsonSchema::string(Some("Execution cwd; omitted uses the selected environment cwd.".into()))),
-                ("offline".into(), JsonSchema::boolean(Some("Pass --offline; default true. Does not relax configured offline requirements.".into()))),
-                ("locked".into(), JsonSchema::boolean(Some("Pass --locked; default true. Does not relax configured locked requirements.".into()))),
-                ("max_output_tokens".into(), JsonSchema::integer(Some("Command display budget; original output uses normal exec_command retention/recovery.".into()))),
+                ("manifest_path".into(), JsonSchema::string(Some(CARGO_WORKSPACE_MANIFEST_PATH_DESCRIPTION.into()))),
+                ("workdir".into(), JsonSchema::string(Some(CARGO_WORKSPACE_WORKDIR_DESCRIPTION.into()))),
+                ("offline".into(), JsonSchema::boolean(Some(CARGO_WORKSPACE_OFFLINE_DESCRIPTION.into()))),
+                ("locked".into(), JsonSchema::boolean(Some(CARGO_WORKSPACE_LOCKED_DESCRIPTION.into()))),
+                ("max_output_tokens".into(), JsonSchema::integer(Some(CARGO_WORKSPACE_MAX_OUTPUT_TOKENS_DESCRIPTION.into()))),
             ]), Some(vec![]), Some(false.into())),
             output_schema: Some(super::shell_spec::unified_exec_eager_output_schema().into()),
         })
@@ -82,9 +97,7 @@ impl CoreToolRuntime for CargoWorkspaceHandler {
     ) -> futures::future::BoxFuture<'a, Result<ToolInvocation, FunctionCallError>> {
         Box::pin(async move {
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(FunctionCallError::RespondToModel(
-                    "cargo_workspace requires function arguments".into(),
-                ));
+                return Err(FunctionCallError::RespondToModel(function_arguments_required("cargo_workspace")));
             };
             let args: Arguments = parse_arguments(arguments)?;
             wait_for_tool_environment(
@@ -93,9 +106,7 @@ impl CoreToolRuntime for CargoWorkspaceHandler {
             )
             .await?
             .ok_or_else(|| {
-                FunctionCallError::RespondToModel(
-                    "cargo_workspace requires a selected execution environment".into(),
-                )
+                FunctionCallError::RespondToModel(selected_environment_required("cargo_workspace"))
             })?;
             let manifest = match args.manifest_path {
                 Some(path) if path.is_empty() || path.contains('\0') => {

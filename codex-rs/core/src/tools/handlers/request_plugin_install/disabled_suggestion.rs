@@ -13,6 +13,12 @@ use codex_tools::REQUEST_PLUGIN_INSTALL_PERSIST_KEY;
 use serde_json::Value;
 use tracing::warn;
 
+fn suggestion_preference_not_saved(name: impl std::fmt::Display) -> String {
+    format!(
+        "Could not save the do-not-suggest-again preference for {name}. This suggestion may appear again in a future turn."
+    )
+}
+
 async fn maybe_persist_disabled_install_request(
     codex_home: &codex_utils_absolute_path::AbsolutePathBuf,
     tool: &DiscoverablePluginInfo,
@@ -46,10 +52,7 @@ pub(super) async fn handle_disabled_install_persistence(
                 .send_event(
                     turn,
                     EventMsg::Warning(WarningEvent {
-                        message: format!(
-                            "Could not save the do-not-suggest-again preference for {}. This suggestion may appear again in a future turn.",
-                            tool.name()
-                        ),
+                        message: suggestion_preference_not_saved(tool.name()),
                     }),
                 )
                 .await;

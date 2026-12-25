@@ -25,6 +25,15 @@ use super::interaction_event::unconfirmed_interaction_publication;
 use super::retained_receipt::completed_process_output;
 use super::retained_receipt::durable_evidence_note;
 
+const RETRY_UNSENT_INPUT_ONLY: &str =
+    "Only this unsent input can be retried on the same handle if stdin remains available. Do not relaunch the command.";
+const COLLECT_EXISTING_OPERATION: &str =
+    "Use the originating handle with empty chars to inspect/collect the existing operation; do not resend input or launch a replacement command. A retired handle is not proof of rollback.";
+
+fn write_stdin_failed(err: impl std::fmt::Display) -> String {
+    format!("write_stdin failed: {err}")
+}
+
 pub(super) async fn stdin_failure(
     session: &crate::session::Session,
     code: ToolFailureCode,
@@ -60,9 +69,9 @@ pub(super) async fn stdin_failure(
     failure.details = Some(serde_json::json!({"output_reference": reference}));
     failure.live_operations.push(ToolOperationHandle::process_collection(session_id, incarnation));
     failure.safe_next_actions.push(if failure.retry_safe {
-        "Only this unsent input can be retried on the same handle if stdin remains available. Do not relaunch the command.".into()
+        RETRY_UNSENT_INPUT_ONLY.into()
     } else {
-        "Use the originating handle with empty chars to inspect/collect the existing operation; do not resend input or launch a replacement command. A retired handle is not proof of rollback.".into()
+        COLLECT_EXISTING_OPERATION.into()
     });
     FunctionCallError::structured(failure)
 }
@@ -144,7 +153,7 @@ pub(super) async fn settle_outcome(
             Err(stdin_failure(
                 session,
                 ToolFailureCode::RetryableFailure,
-                format!("write_stdin failed: {err}"),
+                write_stdin_failed(&err),
                 args.session_id, incarnation, failure_bound,
             ).await)
         }
@@ -155,12 +164,12 @@ pub(super) async fn settle_outcome(
             Err(stdin_failure(
                 session,
                 ToolFailureCode::InvalidInput,
-                format!("write_stdin failed: {err}"),
+                write_stdin_failed(&err),
                 args.session_id, incarnation, failure_bound,
             ).await)
         }
         Err(err) => {
-            let mut message = format!("write_stdin failed: {err}");
+            let mut message = write_stdin_failed(&err);
             if let Some(cause) = &unreadable_history {
                 message.push_str("; ");
                 message.push_str(&durable_evidence_note(cause));

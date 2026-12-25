@@ -10,6 +10,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+const OPERATION_ID_HEADER: &str = "*** Operation ID: ";
+const CHECKPOINT_OVER_RETENTION_BOUND: &str =
+    "Native patch checkpoint exceeds its retention bound; do not reapply.";
+const RECEIPT_REFERENCE_OVER_JOURNAL_BOUND: &str =
+    "Patch receipt reference exceeds the journal bound; do not reapply.";
 const MAX_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
 const INLINE_RECEIPT_INTEGRITY: &str = "receipt_sha256";
 const INLINE_RECEIPT_SEAL_BYTES: usize = 1 + 2 + INLINE_RECEIPT_INTEGRITY.len() + 1 + 2 + 64;
@@ -18,6 +23,56 @@ const NATIVE_RECEIPT_BOUNDARY: &str = "native_patch_settlement";
 const RECEIPT_STORAGE: &str = "owned-sha256-v1";
 // Disjoint from the process-scoped "<approval UUID>:<runtime>" owner IDs.
 const LOCAL_RECEIPT_OWNER: &str = "local-filesystem-v1";
+
+fn checkpoint_unconfirmed(e: impl std::fmt::Display) -> String {
+    format!("Native patch checkpoint could not be confirmed: {e}. Do not reapply.")
+}
+
+fn patch_operation_unrecoverable(id: impl std::fmt::Display, e: impl std::fmt::Display) -> String {
+    format!("Cannot recover patch operation {id}: {e}")
+}
+
+fn patch_operation_owned_by_live_task(id: impl std::fmt::Display) -> String {
+    format!("Patch operation {id} is owned by a live mutation task. Recover this identity after its owner settles; do not submit another patch.")
+}
+
+fn patch_reservation_incomplete(id: impl std::fmt::Display) -> String {
+    format!(
+        "Patch operation {id} has an incomplete reservation. Do not reapply."
+    )
+}
+
+fn patch_operation_id_rebound(id: impl std::fmt::Display) -> String {
+    format!(
+        "Operation ID {id} is already bound to a different patch, guards or execution scope. Conflicting reuse was rejected; the original operation is unchanged."
+    )
+}
+
+fn checkpoint_unreadable(error: impl std::fmt::Display) -> String {
+    format!("Cannot read native patch checkpoint: {error}. Do not reapply.")
+}
+
+fn patch_effects_unknown(id: impl std::fmt::Display) -> String {
+    format!(
+        "Patch operation {id} has a durable pending reservation but no terminal receipt. Its effects are unknown; reconcile through the mutation owner, never apply it again."
+    )
+}
+
+fn checkpoint_not_opened(error: impl std::fmt::Display) -> String {
+    format!("Cannot open native patch checkpoint: {error}. Do not reapply.")
+}
+
+fn receipt_payload_unrecoverable(e: impl std::fmt::Display) -> String {
+    format!("Cannot recover patch receipt payload: {e}. Do not reapply.")
+}
+
+fn receipt_payload_unreadable(e: impl std::fmt::Display) -> String {
+    format!("Cannot read patch receipt payload: {e}. Do not reapply.")
+}
+
+fn receipt_publication_unconfirmed(e: impl std::fmt::Display) -> String {
+    format!("Patch settled but durable receipt publication was not confirmed: {e}. Do not reapply; recover the same operation identity.")
+}
 
 pub(in crate::tools::handlers) struct Binding {
     patch: String,
@@ -85,10 +140,10 @@ impl NativeCheckpoint {
         let mut bytes = serde_json::to_vec(receipt).map_err(|error| unknown(error.to_string()))?;
         seal_inline_receipt(&mut bytes, &self.seal_key)?;
         if bytes.len() >= MAX_JOURNAL_BYTES {
-            return Err(unknown("Native patch checkpoint exceeds its retention bound; do not reapply."));
+            return Err(unknown(CHECKPOINT_OVER_RETENTION_BOUND));
         }
         let parent = self.path.parent().ok_or_else(receipt_identity_error)?;
-        let failed = |e| unknown(format!("Native patch checkpoint could not be confirmed: {e}. Do not reapply."));
+        let failed = |e| unknown(checkpoint_unconfirmed(&e));
         let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(failed)?;
         temporary.write_all(&bytes).and_then(|()| temporary.as_file().sync_all())
             .map_err(failed)?;
@@ -118,7 +173,7 @@ pub(in crate::tools::handlers) fn split(input: &str) -> Result<(Option<String>, 
     }
     let declaration = second
         .trim_end_matches(['\r', '\n'])
-        .strip_prefix("*** Operation ID: ");
+        .strip_prefix(OPERATION_ID_HEADER);
     if let Some(id) = declaration
         && (id.is_empty()
         || id.len() > 128
@@ -156,7 +211,7 @@ pub(in crate::tools::handlers) fn with_id(input: &str, id: Option<&str>) -> Resu
             let (first, rest) = patch
                 .split_once('\n')
                 .ok_or_else(|| unknown("Hook returned an invalid patch envelope"))?;
-            Ok(format!("{first}\n*** Operation ID: {id}\n{rest}"))
+            Ok(format!("{first}\n{OPERATION_ID_HEADER}{id}\n{rest}"))
         }
         None => Ok(patch),
     }
@@ -214,14 +269,14 @@ pub(in crate::tools::handlers) fn begin(
                     }));
                 }
                 Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    open().map_err(|e| unknown(format!("Cannot recover patch operation {id}: {e}")))?
+                    open().map_err(|e| unknown(patch_operation_unrecoverable(id, &e)))?
                 }
                 Err(error) => return Err(unknown(format!("Cannot publish patch operation {id}: {error}"))),
             }
         }
-        Err(error) => return Err(unknown(format!("Cannot recover patch operation {id}: {error}"))),
+        Err(error) => return Err(unknown(patch_operation_unrecoverable(id, &error))),
     };
-    file.try_lock().map_err(|_| unknown(format!("Patch operation {id} is owned by a live mutation task. Recover this identity after its owner settles; do not submit another patch.")))?;
+    file.try_lock().map_err(|_| unknown(patch_operation_owned_by_live_task(id)))?;
     // The reservation must be complete. A single interrupted terminal append
     // can use the independently published native checkpoint, never the torn
     // bytes; do not rewrite either historical record during lookup.
@@ -232,9 +287,7 @@ pub(in crate::tools::handlers) fn begin(
         .map_err(|e| unknown(format!("Cannot read patch receipt: {e}")))?;
     let reservation_end = bytes.iter().position(|byte| *byte == b'\n')
         .filter(|_| bytes.len() <= MAX_JOURNAL_BYTES)
-        .ok_or_else(|| unknown(format!(
-            "Patch operation {id} has an incomplete reservation. Do not reapply."
-        )))?;
+        .ok_or_else(|| unknown(patch_reservation_incomplete(id)))?;
     let (reservation, tail) = (&bytes[..reservation_end], &bytes[reservation_end + 1..]);
     let torn_terminal = !tail.is_empty() && !tail.ends_with(b"\n");
     if torn_terminal && tail.contains(&b'\n') {
@@ -260,9 +313,7 @@ pub(in crate::tools::handlers) fn begin(
     if !matches {
         return Err(FunctionCallError::structured(ToolFailure::no_effects(
             ToolFailureCode::InvalidInput,
-            format!(
-                "Operation ID {id} is already bound to a different patch, guards or execution scope. Conflicting reuse was rejected; the original operation is unchanged."
-            ),
+            patch_operation_id_rebound(id),
         )));
     }
     let terminal_bytes = match (!torn_terminal).then(|| records.next()).flatten() {
@@ -271,7 +322,7 @@ pub(in crate::tools::handlers) fn begin(
             Ok(file) => {
                 let mut bytes = Vec::new();
                 file.take(MAX_JOURNAL_BYTES as u64).read_to_end(&mut bytes)
-                    .map_err(|error| unknown(format!("Cannot read native patch checkpoint: {error}. Do not reapply.")))?;
+                    .map_err(|error| unknown(checkpoint_unreadable(&error)))?;
                 if bytes.len() >= MAX_JOURNAL_BYTES {
                     return Err(receipt_identity_error());
                 }
@@ -288,11 +339,9 @@ pub(in crate::tools::handlers) fn begin(
                 return Ok(Admission::Recovered(receipt));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(unknown(format!(
-                    "Patch operation {id} has a durable pending reservation but no terminal receipt. Its effects are unknown; reconcile through the mutation owner, never apply it again."
-                )));
+                return Err(unknown(patch_effects_unknown(id)));
             }
-            Err(error) => return Err(unknown(format!("Cannot open native patch checkpoint: {error}. Do not reapply."))),
+            Err(error) => return Err(unknown(checkpoint_not_opened(&error))),
         },
     };
     let receipt: Value = serde_json::from_slice(terminal_bytes)
@@ -318,7 +367,7 @@ fn mutation_binding_text(input: &str) -> Result<std::borrow::Cow<'_, str>, Funct
     let trimmed = input.trim_start();
     let mut lines = trimmed.lines();
     if lines.next() == Some(BEGIN_PATCH_MARKER) && let Some(second) = lines.next() {
-        if second.starts_with("*** Operation ID: ") {
+        if second.starts_with(OPERATION_ID_HEADER) {
             return split(input).map(|(_, patch)| std::borrow::Cow::Owned(patch));
         }
         return Ok(std::borrow::Cow::Borrowed(trimmed));
@@ -346,13 +395,13 @@ fn read_receipt_payload(path: &Path, reference: &Value) -> Result<Value, Functio
         .ok_or_else(receipt_identity_error)?;
     let digest = reference["sha256"].as_str().ok_or_else(receipt_identity_error)?;
     let file = File::open(path)
-        .map_err(|e| unknown(format!("Cannot recover patch receipt payload: {e}. Do not reapply.")))?;
+        .map_err(|e| unknown(receipt_payload_unrecoverable(&e)))?;
     if !file.metadata().is_ok_and(|metadata| metadata.is_file() && metadata.len() == length) {
         return Err(receipt_identity_error());
     }
     let mut bytes = Vec::new();
     file.take(length + 1).read_to_end(&mut bytes)
-        .map_err(|e| unknown(format!("Cannot read patch receipt payload: {e}. Do not reapply.")))?;
+        .map_err(|e| unknown(receipt_payload_unreadable(&e)))?;
     if bytes.len() as u64 != length || hex::encode(Sha256::digest(&bytes)) != digest {
         return Err(receipt_identity_error());
     }
@@ -409,7 +458,7 @@ impl Operation {
 
     pub(in crate::tools::handlers) fn finish(mut self, receipt: &Value) -> Result<(), FunctionCallError> {
         let mut bytes = serde_json::to_vec(receipt).map_err(|e| unknown(e.to_string()))?;
-        let unconfirmed = |e| unknown(format!("Patch settled but durable receipt publication was not confirmed: {e}. Do not reapply; recover the same operation identity."));
+        let unconfirmed = |e| unknown(receipt_publication_unconfirmed(&e));
         if bytes.len().saturating_add(INLINE_RECEIPT_SEAL_BYTES)
             >= MAX_JOURNAL_BYTES - self.reservation_bytes
         {
@@ -427,7 +476,7 @@ impl Operation {
             seal_inline_receipt(&mut bytes, &self.journal_key)?;
         }
         if bytes.len() >= MAX_JOURNAL_BYTES - self.reservation_bytes {
-            return Err(unknown("Patch receipt reference exceeds the journal bound; do not reapply."));
+            return Err(unknown(RECEIPT_REFERENCE_OVER_JOURNAL_BOUND));
         }
         bytes.push(b'\n');
         self.journal.write_all(&bytes).and_then(|()| self.journal.sync_all())

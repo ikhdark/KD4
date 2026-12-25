@@ -15,8 +15,22 @@ use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::wait_for_tool_environment;
+use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+
+const READ_STATUS_PATHS_DESCRIPTION: &str = "1–32 file paths; no source files are read.";
+const READ_STATUS_DESCRIPTION: &str =
+    "Report obtained snapshot byte coverage from read/recovery history, newest observations first (legacy recency may be unknown). Select query.source_sha256 for an exact historical hash; use returned offsets for more snapshots, ranges, or artifacts. No source reread, freshness check, or semantic-read claim. Missing history is unknown; different hashes are never merged.";
+const READ_STATUS_SOURCE_SHA256_DESCRIPTION: &str = "Select the requested source snapshot hash.";
+const READ_STATUS_SNAPSHOT_ID_DESCRIPTION: &str =
+    "Select an exact returned snapshot identity, including source attribution.";
+const READ_STATUS_SNAPSHOT_OFFSET_DESCRIPTION: &str =
+    "Continue at next_snapshot_offset; default 0.";
+const READ_STATUS_RANGE_OFFSET_DESCRIPTION: &str =
+    "Continue at next_range_offset for an exact snapshot; default 0.";
+const READ_STATUS_ARTIFACT_OFFSET_DESCRIPTION: &str =
+    "Continue at next_artifact_offset for an exact snapshot; default 0.";
 
 pub(crate) struct ReadStatusHandler;
 
@@ -28,22 +42,22 @@ impl ToolExecutor<ToolInvocation> for ReadStatusHandler {
     fn spec(&self) -> ToolSpec {
         let mut paths = JsonSchema::array(
             JsonSchema::string(None),
-            Some("1–32 file paths; no source files are read.".into()),
+            Some(READ_STATUS_PATHS_DESCRIPTION.into()),
         );
         paths.min_items = Some(1);
         paths.max_items = Some(32);
         ToolSpec::Function(ResponsesApiTool {
             name: "read_status".into(),
-            description: "Report obtained snapshot byte coverage from read/recovery history, newest observations first (legacy recency may be unknown). Select query.source_sha256 for an exact historical hash; use returned offsets for more snapshots, ranges, or artifacts. No source reread, freshness check, or semantic-read claim. Missing history is unknown; different hashes are never merged.".into(),
+            description: READ_STATUS_DESCRIPTION.into(),
             strict: false, defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
                 ("paths".into(), paths),
                 ("query".into(), JsonSchema::object(BTreeMap::from([
-                    ("source_sha256".into(), JsonSchema::string(Some("Select the requested source snapshot hash.".into()))),
-                    ("snapshot_id".into(), JsonSchema::string(Some("Select an exact returned snapshot identity, including source attribution.".into()))),
-                    ("snapshot_offset".into(), JsonSchema { minimum: Some(0.into()), maximum: Some(usize::MAX.into()), ..JsonSchema::integer(Some("Continue at next_snapshot_offset; default 0.".into())) }),
-                    ("range_offset".into(), JsonSchema { minimum: Some(0.into()), maximum: Some(usize::MAX.into()), ..JsonSchema::integer(Some("Continue at next_range_offset for an exact snapshot; default 0.".into())) }),
-                    ("artifact_offset".into(), JsonSchema { minimum: Some(0.into()), maximum: Some(usize::MAX.into()), ..JsonSchema::integer(Some("Continue at next_artifact_offset for an exact snapshot; default 0.".into())) }),
+                    ("source_sha256".into(), JsonSchema::string(Some(READ_STATUS_SOURCE_SHA256_DESCRIPTION.into()))),
+                    ("snapshot_id".into(), JsonSchema::string(Some(READ_STATUS_SNAPSHOT_ID_DESCRIPTION.into()))),
+                    ("snapshot_offset".into(), JsonSchema { minimum: Some(0.into()), maximum: Some(usize::MAX.into()), ..JsonSchema::integer(Some(READ_STATUS_SNAPSHOT_OFFSET_DESCRIPTION.into())) }),
+                    ("range_offset".into(), JsonSchema { minimum: Some(0.into()), maximum: Some(usize::MAX.into()), ..JsonSchema::integer(Some(READ_STATUS_RANGE_OFFSET_DESCRIPTION.into())) }),
+                    ("artifact_offset".into(), JsonSchema { minimum: Some(0.into()), maximum: Some(usize::MAX.into()), ..JsonSchema::integer(Some(READ_STATUS_ARTIFACT_OFFSET_DESCRIPTION.into())) }),
                 ]), None, Some(false.into()))),
             ]), Some(vec!["paths".into()]), Some(false.into())),
             output_schema: Some(json!({"type":"object", "properties":{
@@ -71,9 +85,7 @@ impl ToolExecutor<ToolInvocation> for ReadStatusHandler {
                 query: crate::tool_history::ReadStatusQuery,
             }
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(FunctionCallError::RespondToModel(
-                    "read_status requires function arguments".into(),
-                ));
+                return Err(FunctionCallError::RespondToModel(function_arguments_required("read_status")));
             };
             let args: Args = parse_arguments(arguments)?;
             if args.paths.is_empty()

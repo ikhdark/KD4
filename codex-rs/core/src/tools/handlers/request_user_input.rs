@@ -17,6 +17,7 @@ use codex_tools::builtin_specs::normalize_request_user_input_args;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutionTiming;
 use crate::tools::registry::ToolExecutor;
+use crate::tools::handlers::unsupported_payload;
 use codex_protocol::request_user_input::RequestUserInputDisposition;
 use codex_protocol::request_user_input::RequestUserInputQuestion;
 use codex_protocol::request_user_input::RequestUserInputResponse;
@@ -66,9 +67,7 @@ impl RequestUserInputHandler {
         let arguments = match &invocation.payload {
             ToolPayload::Function { arguments } => arguments,
             _ => {
-                return Err(FunctionCallError::RespondToModel(format!(
-                    "{REQUEST_USER_INPUT_TOOL_NAME} handler received unsupported payload"
-                )));
+                return Err(FunctionCallError::RespondToModel(unsupported_payload(REQUEST_USER_INPUT_TOOL_NAME)));
             }
         };
 
@@ -138,11 +137,7 @@ impl RequestUserInputHandler {
             }
         };
 
-        let mut content = serde_json::to_value(&response).map_err(|err| {
-            FunctionCallError::Fatal(format!(
-                "failed to serialize {REQUEST_USER_INPUT_TOOL_NAME} response: {err}"
-            ))
-        })?;
+        let mut content = serde_json::to_value(&response).map_err(|err| FunctionCallError::response_not_serialized(REQUEST_USER_INPUT_TOOL_NAME, err))?;
 
         if !response.interrupted {
             let (_guard, inputs) = session.plan_scope_inputs().await.map_err(|error| {

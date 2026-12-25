@@ -4,6 +4,9 @@ use crate::session::turn_execution::SamplingToolOutcomeKind;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::unified_exec::write_stdin::WriteStdinArgs;
 
+const SEPARATE_STREAMS_NOT_RETAINED: &str =
+    "exact separate streams were not retained or have expired; the mixed log is not a substitute";
+
 pub(in crate::tools::handlers::unified_exec::write_stdin) fn completed_process_output(
     mut result: serde_json::Value,
     args: &WriteStdinArgs,
@@ -40,7 +43,7 @@ pub(in crate::tools::handlers::unified_exec::write_stdin) fn completed_process_o
     // historical result may contain only a mixed log or checkpoint metadata.
     if args.recover_streams && result["streams_complete"] != true {
         result["streams_complete"] = false.into();
-        result["stream_recovery_status"] = "exact separate streams were not retained or have expired; the mixed log is not a substitute".into();
+        result["stream_recovery_status"] = SEPARATE_STREAMS_NOT_RETAINED.into();
     }
     let facts = codex_code_mode::command_outcome::CommandOutcome::from_receipt(&result);
     let cancelled = facts.cancelled() && !facts.failure;

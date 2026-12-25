@@ -9,6 +9,7 @@ use crate::tools::exact_reuse::ExactResultCache;
 use spec::create_tool_search_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+use crate::tools::handlers::unsupported_payload;
 use bm25::Tokenizer;
 use codex_tools::LoadableToolSpec;
 use codex_tools::ResponsesApiNamespaceTool;
@@ -49,6 +50,11 @@ use result_cache::MAX_TOOL_SEARCH_CACHE_ENTRY_BYTES;
 use result_cache::MAX_TOOL_SEARCH_RESULT_CACHE;
 use result_cache::ToolSearchReuseKey;
 
+const CALL_READ_FILE_DIRECTLY: &str =
+    "If `read_file` is in your tool list, call it directly; this search does not load it.";
+const SEARCH_BY_CAPABILITY_TERMS: &str =
+    "Use plain-language capability terms to search for alternatives.";
+
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
@@ -61,6 +67,25 @@ const TOOL_SEARCH_CANDIDATE_MULTIPLIER: usize = 3;
 // task entities are not negative capability evidence. One recognized term
 // qualifies even when the query also names an unknown task entity.
 const MIN_TOOL_ACTIVATION_RELEVANCE: f32 = 0.5;
+
+fn source_scope_unknown(
+    source: impl std::fmt::Display,
+    alternatives: impl std::fmt::Display,
+    omitted: impl std::fmt::Display,
+) -> String {
+    format!(
+        "No callable source `{source}` exists in the current inventory. Use canonical scope tokens, not display names. Available: {alternatives} ({omitted} omitted). Shared namespaces may contain multiple connectors."
+    )
+}
+
+fn exact_tool_names_unknown(
+    names: impl std::fmt::Display,
+    guidance: impl std::fmt::Display,
+) -> String {
+    format!(
+        "No deferred tool by these exact names exists in the selected scope: {names}. {guidance}"
+    )
+}
 
 #[derive(Clone)]
 pub struct ToolSearchHandler {
@@ -219,9 +244,7 @@ impl ToolSearchHandler {
         let args = match payload {
             ToolPayload::ToolSearch { arguments } => arguments,
             _ => {
-                return Err(FunctionCallError::Fatal(format!(
-                    "{TOOL_SEARCH_TOOL_NAME} handler received unsupported payload"
-                )));
+                return Err(FunctionCallError::Fatal(unsupported_payload(TOOL_SEARCH_TOOL_NAME)));
             }
         };
 
@@ -315,12 +338,7 @@ impl ToolSearchHandler {
                     (bytes <= 1024).then(|| format!("source:{scope}"))
                 })
                 .collect::<Vec<_>>();
-            return Err(FunctionCallError::RespondToModel(format!(
-                "No callable source `{}` exists in the current inventory. Use canonical scope tokens, not display names. Available: {} ({} omitted). Shared namespaces may contain multiple connectors.",
-                key.source.as_deref().unwrap_or_default(),
-                alternatives.join(", "),
-                scopes.len() - alternatives.len(),
-            )));
+            return Err(FunctionCallError::RespondToModel(source_scope_unknown(key.source.as_deref().unwrap_or_default(), alternatives.join(", "), scopes.len() - alternatives.len())));
         }
         let query = self.search_index.query_terms(&key.query, &self.exact_name_index);
         let query_terms = &query.tokens;
@@ -367,18 +385,11 @@ impl ToolSearchHandler {
             // Eager native tools are outside this deferred index. Give a
             // conditional call hint without implying the tool is available.
             let guidance = if key.source.is_none() && key.query == "read_file" {
-                "If `read_file` is in your tool list, call it directly; this search does not load it."
+                CALL_READ_FILE_DIRECTLY
             } else {
-                "Use plain-language capability terms to search for alternatives."
+                SEARCH_BY_CAPABILITY_TERMS
             };
-            return Err(FunctionCallError::RespondToModel(format!(
-                "No deferred tool by these exact names exists in the selected scope: {}. {guidance}",
-                missing_names
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )));
+            return Err(FunctionCallError::RespondToModel(exact_tool_names_unknown(missing_names.iter().map(String::as_str).collect::<Vec<_>>().join(", "), guidance)));
         }
         if self.search_infos.is_empty() {
             return Ok(self.finish_search(key, ToolSearchResult {

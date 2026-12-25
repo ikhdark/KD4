@@ -12,6 +12,9 @@ use crate::tools::handlers::read_file::packet::ReadPacket;
 use crate::tools::handlers::read_file::projection::file_projection_fits;
 use crate::tools::handlers::read_file::selection::SourceRead;
 
+const SOURCE_CHANGED_BEFORE_INSPECTION: &str =
+    "Source snapshot no longer matches the authorized current file; no source_inspection receipt was recorded.";
+
 /// Only exact source selections acquire inspection coverage. Search hydration,
 /// parsed JSON, outline listings and failed batches retain their ordinary read
 /// history without being promoted to a typed acquisition receipt.
@@ -76,7 +79,7 @@ pub(in crate::tools::handlers) async fn completed_source_inspection_evidence(
         || !current_file_fingerprint(&invocation.step_context, &arguments, Some(path)).await
         .is_some_and(|(hash, size)| hash == sha256 && size == bytes)
     {
-        return Err("Source snapshot no longer matches the authorized current file; no source_inspection receipt was recorded.".into());
+        return Err(SOURCE_CHANGED_BEFORE_INSPECTION.into());
     }
     if invocation.cancellation_token.is_cancelled() { return Ok(None); }
     store.record_source_inspection(source.start, call_id, sha256.to_string(), bytes).await

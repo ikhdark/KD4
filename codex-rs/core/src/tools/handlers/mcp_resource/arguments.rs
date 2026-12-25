@@ -7,6 +7,8 @@ use serde_json::Value;
 use crate::FunctionCallError;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::refusals::settled_recovery_failure;
+use crate::tools::handlers::unsupported_payload;
+use crate::tools::handlers::unparsed_function_arguments;
 
 fn ensure_cursor_has_server(
     server: Option<&str>,
@@ -88,16 +90,12 @@ pub(super) fn validate_optional_selector(
 }
 
 fn argument_error(err: impl std::fmt::Display) -> FunctionCallError {
-    settled_recovery_failure(FunctionCallError::RespondToModel(format!(
-        "failed to parse function arguments: {err}"
-    )))
+    settled_recovery_failure(FunctionCallError::RespondToModel(unparsed_function_arguments(err)))
 }
 
 pub(super) fn parse_arguments(payload: &ToolPayload, tool: &str) -> Result<Option<Value>, FunctionCallError> {
     let ToolPayload::Function { arguments } = payload else {
-        return Err(settled_recovery_failure(FunctionCallError::RespondToModel(format!(
-            "{tool} handler received unsupported payload"
-        ))));
+        return Err(settled_recovery_failure(FunctionCallError::RespondToModel(unsupported_payload(tool))));
     };
     if arguments.trim().is_empty() {
         return Ok(None);

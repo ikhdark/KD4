@@ -11,6 +11,9 @@ use structure::FileSelector;
 
 pub(super) use codex_protocol::artifact::ReadIntent;
 
+const READ_FILE_TAKES_ONE_PATH: &str =
+    "read_file requires one path, not newline-delimited output. Select the exact file from the existing results or pass distinct paths to read_files.";
+
 #[derive(Deserialize)]
 #[serde(try_from = "RawReadFileArgs")]
 pub(super) struct ReadFileArgs {
@@ -49,7 +52,7 @@ impl TryFrom<RawReadFileArgs> for ReadFileArgs {
         // A directory search can return several paths (including lock files).
         // Don't pass the entire transcript to Windows or guess the first match.
         if raw.revision.is_none() && raw.path.contains(['\r', '\n']) {
-            return Err("read_file requires one path, not newline-delimited output. Select the exact file from the existing results or pass distinct paths to read_files.".into());
+            return Err(READ_FILE_TAKES_ONE_PATH.into());
         }
         if raw.intent == Some(ReadIntent::Confined)
             && (raw.revision.is_some() || raw.encoding.is_some() || raw.if_file_revision.is_some()

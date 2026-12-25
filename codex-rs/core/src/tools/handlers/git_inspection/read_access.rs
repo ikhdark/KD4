@@ -11,6 +11,13 @@ use crate::session::turn_context::TurnEnvironment;
 use crate::tools::context::ToolInvocation;
 use crate::tools::handlers::wait_for_tool_environment;
 
+/// How refusals of the diff tool name it.
+pub(super) const GIT_INSPECTION: &str = "Git inspection";
+
+pub(in crate::tools::handlers) fn git_read_cancelled(read: &str) -> String {
+    format!("{read} cancelled; no repository writes were requested")
+}
+
 pub(in crate::tools::handlers) enum GitRead<'a> {
     Diff,
     Status,
@@ -27,7 +34,7 @@ pub(in crate::tools::handlers) async fn prepare_git_read(
 ) -> Result<(TurnEnvironment, PathBuf), FunctionCallError> {
     const RESTRICTED: &str = "; remote/restricted reads are unsupported";
     let (label, restriction, repository) = match operation {
-        GitRead::Diff => ("Git inspection", RESTRICTED, None),
+        GitRead::Diff => (GIT_INSPECTION, RESTRICTED, None),
         GitRead::Status => ("git_status", RESTRICTED, None),
         GitRead::Conflicts => ("git_conflicts", RESTRICTED, None),
         GitRead::Blame => ("git_blame", "; remote/restricted Git reads are not supported", None),

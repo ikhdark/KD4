@@ -8,6 +8,9 @@ use codex_protocol::protocol::TerminalInteractionEvent;
 
 use super::outcome::DispatchedInteraction;
 
+const INTERACTION_EVENT_UNCONFIRMED: &str =
+    "Terminal interaction event publication was not confirmed before handback. This says nothing about input delivery; do not resend input.";
+
 /// A passive poll remains visible while the process has a live handle.
 /// Attempted input stays visible even on exit, but a recovery-only
 /// receipt must not echo an interaction that was never dispatched.
@@ -52,5 +55,5 @@ pub(in crate::tools::handlers::unified_exec::write_stdin) async fn publish_inter
 }
 
 pub(in crate::tools::handlers::unified_exec::write_stdin) fn unconfirmed_interaction_publication() -> &'static str {
-    "Terminal interaction event publication was not confirmed before handback. This says nothing about input delivery; do not resend input."
+    INTERACTION_EVENT_UNCONFIRMED
 }

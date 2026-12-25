@@ -10,6 +10,27 @@ use serde_json::Value;
 
 use crate::FunctionCallError;
 
+const ARGUMENTS_REJECTED_BEFORE_EXECUTION: &str =
+    "Arguments rejected before execution: a field does not satisfy the advertised contract.";
+const ADVERTISED_FIELD_VALUE: &str = "a value accepted by the advertised field contract";
+const CORRECT_FIELD_BY_ADVERTISED_TYPE: &str =
+    "Correct this field using its advertised type, allowed values and bounds.";
+
+/// Opens the refusal of arguments that are not valid JSON for their tool.
+pub(crate) const UNPARSED_FUNCTION_ARGUMENTS: &str = "failed to parse function arguments: ";
+
+pub(crate) fn unparsed_function_arguments(error: impl std::fmt::Display) -> String {
+    format!("{UNPARSED_FUNCTION_ARGUMENTS}{error}")
+}
+
+pub(crate) fn function_arguments_required(tool: &str) -> String {
+    format!("{tool} requires function arguments")
+}
+
+pub(crate) fn unsupported_payload(handler: &str) -> String {
+    format!("{handler} handler received unsupported payload")
+}
+
 tokio::task_local! {
     static PARSED_FUNCTION_ARGUMENTS: ParsedFunctionArguments;
 }
@@ -141,11 +162,11 @@ where
         // The registry adds schema-derived expectations where available.
         let mut failure = codex_protocol::tool_failure::ToolFailure::no_effects(
         codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-            "Arguments rejected before execution: a field does not satisfy the advertised contract.",
+            ARGUMENTS_REJECTED_BEFORE_EXECUTION,
         );
         failure.field_errors.push(codex_protocol::tool_failure::ToolFieldError {
-            path, expected: "a value accepted by the advertised field contract".into(),
-            correction: "Correct this field using its advertised type, allowed values and bounds.".into(),
+            path, expected: ADVERTISED_FIELD_VALUE.into(),
+            correction: CORRECT_FIELD_BY_ADVERTISED_TYPE.into(),
         });
         FunctionCallError::structured(failure)
     })

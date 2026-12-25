@@ -22,6 +22,11 @@ use crate::tools::sandboxing::ToolError;
 use crate::tools::handlers::workspace;
 use crate::tools::handlers::apply_patch::literal_review::javascript_literal_note;
 
+const PATCH_CANCELLATION_IS_NOT_ROLLBACK: &str =
+    "Patch operation was cancelled; cancellation is not rollback.";
+const PATCH_FAILED_INSPECT_RECEIPT: &str =
+    "Patch failed; inspect the retained diagnostic and committed receipt.";
+
 /// The file a change leaves behind and, for a move, the one it came from.
 fn edited_paths(change: &AppliedPatchChange) -> impl Iterator<Item = &Path> {
     let destination = match &change.change {
@@ -163,7 +168,7 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
         );
         use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode};
         let terminal_failure = if req.cancellation_token.is_cancelled() {
-            Some(ToolFailure::new(ToolFailureCode::Cancelled, "Patch operation was cancelled; cancellation is not rollback."))
+            Some(ToolFailure::new(ToolFailureCode::Cancelled, PATCH_CANCELLATION_IS_NOT_ROLLBACK))
         } else if let Err(crate::tools::sandboxing::ToolError::ApprovalRefused(failure)) = &out {
             Some(failure.as_ref().clone())
         } else if matches!(&out, Err(crate::tools::sandboxing::ToolError::Denied(_))) {
@@ -274,7 +279,7 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
                 let failure = terminal_failure.unwrap_or_else(||
                     codex_protocol::tool_failure::ToolFailure::new(
                         codex_protocol::tool_failure::ToolFailureCode::Failed,
-                        "Patch failed; inspect the retained diagnostic and committed receipt.",
+                        PATCH_FAILED_INSPECT_RECEIPT,
                     ));
                 let mut text = text;
                 if local_ledger {

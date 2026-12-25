@@ -12,6 +12,7 @@ use serde_json::json;
 use crate::FunctionCallError;
 use crate::tools::context::{ToolInvocation, ToolPayload, boxed_tool_output};
 use crate::tools::handlers::{parse_arguments, wait_for_tool_environment};
+use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::{CoreToolRuntime, ToolExecutor};
 
 mod arguments;
@@ -23,6 +24,32 @@ pub(crate) use launch_proof::cancelled_before_launch;
 use capture::CaptureFailure;
 use capture::retain_capture;
 use launch_proof::SearchLaunch;
+
+const FILE_SEARCH_COUNT_STATS_DESCRIPTION: &str =
+    "Count mode only: append ripgrep's final traversal statistics.";
+const FILE_SEARCH_MAX_COUNT_DESCRIPTION: &str =
+    "JSON mode only: 1..1001 matching lines per file, including any caller lookahead.";
+const FILE_SEARCH_DESCRIPTION: &str =
+    "Read-only search backend for search_files. Prefer that helper for parsed counts, coverage, hydration and pagination. Fixed ripgrep argv: nonempty paths, 1-64 patterns (none for inventory), and ordered globs; original helper path/glob cardinality is preserved. No shell, caller-selected executable, preprocessing, config file, or write options. Returns exact stdout/stderr and exit_code (0 matches, 1 no match, 2 partial/error), not a command handle. Requires bundled ripgrep and a local full-disk-read environment. Capture is bounded to 8 MiB per stream and 60 seconds; overflow, invalid UTF-8, cancellation and unsupported environments fail explicitly, never as complete search coverage. Does not grant worker command execution.";
+const FILE_SEARCH_ENVIRONMENT_RECEIPT_DESCRIPTION: &str =
+    "Actual execution environment and resolution of the requested search roots.";
+const FILE_SEARCH_NEEDS_FULL_DISK_READ: &str =
+    "file_search requires local full-disk read access; use read_file search selectors for known files";
+const FILE_SEARCH_OVER_CAPTURE: &str = "file search exceeded exact capture; narrow paths or globs";
+const INSPECT_RETAINED_SEARCH_PREFIX: &str =
+    "Inspect retained captured prefixes; they do not establish complete search coverage. Narrow paths/globs or omit lines for further authorized acquisition; do not automatically replay this search.";
+const FILE_SEARCH_PATTERN_REPAIR: &str =
+    "Pattern rejected before matching. PCRE2 is unavailable; use a Rust regex without lookaround or backreferences, or search for a literal anchor with fixed:true and filter the lines.";
+
+fn bundled_ripgrep_unavailable(error: impl std::fmt::Display) -> String {
+    format!(
+        "file_search requires ripgrep bundled with this Windows installation ({error}); use read_file search selectors for known files"
+    )
+}
+
+fn file_search_prefix_recovery(reason: impl std::fmt::Display) -> String {
+    format!("{reason}; recover the retained prefix, then narrow paths or globs")
+}
 
 pub(crate) struct FileSearchHandler;
 
@@ -54,12 +81,12 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             ("patterns".into(), JsonSchema { max_items: Some(64), ..strings() }),
             ("globs".into(), strings()),
             ("count_stats".into(), JsonSchema::boolean(Some(
-                "Count mode only: append ripgrep's final traversal statistics.".into(),
+                FILE_SEARCH_COUNT_STATS_DESCRIPTION.into(),
             ))),
             ("max_count".into(), JsonSchema {
                 minimum: Some(1.into()),
                 maximum: Some(1001.into()),
-                ..JsonSchema::integer(Some("JSON mode only: 1..1001 matching lines per file, including any caller lookahead.".into()))
+                ..JsonSchema::integer(Some(FILE_SEARCH_MAX_COUNT_DESCRIPTION.into()))
             }.allow_null()),
         ]);
         for name in [
@@ -75,7 +102,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
         }
         ToolSpec::Function(ResponsesApiTool {
             name: "file_search".into(),
-            description: "Read-only search backend for search_files. Prefer that helper for parsed counts, coverage, hydration and pagination. Fixed ripgrep argv: nonempty paths, 1-64 patterns (none for inventory), and ordered globs; original helper path/glob cardinality is preserved. No shell, caller-selected executable, preprocessing, config file, or write options. Returns exact stdout/stderr and exit_code (0 matches, 1 no match, 2 partial/error), not a command handle. Requires bundled ripgrep and a local full-disk-read environment. Capture is bounded to 8 MiB per stream and 60 seconds; overflow, invalid UTF-8, cancellation and unsupported environments fail explicitly, never as complete search coverage. Does not grant worker command execution.".into(),
+            description: FILE_SEARCH_DESCRIPTION.into(),
             strict: false, defer_loading: None,
             parameters: JsonSchema::object(properties, Some(vec!["paths".into()]), Some(false.into())),
             output_schema: Some(json!({
@@ -103,7 +130,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                     "process_exited":{"const":true},
                     "environment_receipt":{
                         "type":"object",
-                        "description":"Actual execution environment and resolution of the requested search roots."
+                        "description":FILE_SEARCH_ENVIRONMENT_RECEIPT_DESCRIPTION
                     }
                 },
                 "required":["exit_code","stdout","stderr","search_backend","streams_complete","execution_state","process_exited","environment_receipt"],
@@ -119,9 +146,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             // follow a started process and keep unknown effects.
             let settled = super::read_tool_output::settled_recovery_failure;
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(settled(FunctionCallError::RespondToModel(
-                    "file_search requires function arguments".into(),
-                )));
+                return Err(settled(FunctionCallError::RespondToModel(function_arguments_required("file_search"))));
             };
             let args: Arguments = parse_arguments(arguments)?;
             let fixture = codex_sandboxing::retrieval_fixture();
@@ -145,7 +170,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                     .file_system_sandbox_policy()
                     .has_full_disk_read_access()
             {
-                return Err(settled(FunctionCallError::RespondToModel("file_search requires local full-disk read access; use read_file search selectors for known files".into())));
+                return Err(settled(FunctionCallError::RespondToModel(FILE_SEARCH_NEEDS_FULL_DISK_READ.into())));
             }
             tokio::select! {
                 biased;
@@ -193,9 +218,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 env.insert(key, value);
             }
             let (executable, _executable_lease) = Self::bundled_rg().map_err(|error| settled(
-                FunctionCallError::RespondToModel(format!(
-                    "file_search requires ripgrep bundled with this Windows installation ({error}); use read_file search selectors for known files"
-                )),
+                FunctionCallError::RespondToModel(bundled_ripgrep_unavailable(&error)),
             ))?;
             let executable = executable.as_path().to_str().ok_or_else(|| settled(
                 FunctionCallError::RespondToModel("bundled ripgrep path is not Unicode".into()),
@@ -246,10 +269,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                             let remaining = MAX_STREAM_BYTES - target.len();
                             target.extend_from_slice(&packet[..remaining]);
                             capture_overflowed = true;
-                            return Err(
-                                "file search exceeded exact capture; narrow paths or globs"
-                                    .to_owned(),
-                            );
+                            return Err(FILE_SEARCH_OVER_CAPTURE.to_owned());
                         }
                         target.extend(packet);
                     } else {
@@ -321,7 +341,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 }
                 let mut failure = ToolFailure::new(
                     code,
-                    format!("{reason}; recover the retained prefix, then narrow paths or globs"),
+                    file_search_prefix_recovery(&reason),
                 );
                 // Overflow settles the invocation, not the separate process-exit
                 // fact. Other collection errors require confirmed tree cleanup.
@@ -329,7 +349,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                     failure = failure.with_completed_execution();
                 }
                 failure.safe_next_actions = vec![
-                    "Inspect retained captured prefixes; they do not establish complete search coverage. Narrow paths/globs or omit lines for further authorized acquisition; do not automatically replay this search.".into(),
+                    INSPECT_RETAINED_SEARCH_PREFIX.into(),
                 ];
                 failure.details = Some(json!({
                     "search_backend":SEARCH_BACKEND,
@@ -376,7 +396,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 "environment_receipt":environment_receipt});
             if regex_rejected {
                 result["regex_rejected"] = true.into();
-                result["repair"] = "Pattern rejected before matching. PCRE2 is unavailable; use a Rust regex without lookaround or backreferences, or search for a literal anchor with fixed:true and filter the lines.".into();
+                result["repair"] = FILE_SEARCH_PATTERN_REPAIR.into();
             }
             let output = JsonToolOutput::new(result);
             crate::tools::context::ensure_exact_model_delivery(&output, &invocation)?;

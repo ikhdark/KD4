@@ -16,6 +16,9 @@ use super::argument_refusal;
 use super::outcome::stdin_failure;
 use super::retained_receipt::durable_evidence_note;
 
+const EVENT_FILTER_IS_OBSERVATION_ONLY: &str =
+    "event_filter is observation-only; omit chars, terminate, close_stdin, wait_for_output, yield_time_ms and max_output_tokens";
+
 /// When a subscription ends without its event.
 pub(super) struct SubscriptionLimits<'a> {
     pub(super) max_timeout_ms: u64,
@@ -32,9 +35,7 @@ pub(super) async fn subscribe_events(
     limits: SubscriptionLimits<'_>,
 ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
     if args.has_interaction_options() {
-        return Err(argument_refusal(
-            "event_filter is observation-only; omit chars, terminate, close_stdin, wait_for_output, yield_time_ms and max_output_tokens",
-        ));
+        return Err(argument_refusal(EVENT_FILTER_IS_OBSERVATION_ONLY));
     }
     filter.validate(limits.max_timeout_ms).map_err(|message| argument_refusal(&message))?;
     let incarnation = args.incarnation.ok_or_else(|| FunctionCallError::structured(ToolFailure::no_effects(

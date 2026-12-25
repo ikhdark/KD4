@@ -6,12 +6,19 @@ use serde_json::Value;
 use crate::FunctionCallError;
 use crate::tools::command_output_artifact::ToolOutputSelector;
 use crate::tools::handlers::parse_arguments;
+use crate::tools::handlers::function_arguments::UNPARSED_FUNCTION_ARGUMENTS;
 use super::spec::ITEM_LANGUAGES;
 use super::spec::READ_TOOL_OUTPUT_MAX_BYTES;
 use super::spec::READ_TOOL_OUTPUT_MAX_SELECTORS;
 use super::spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
 
 const DEFAULT_LINE_COUNT: usize = 200;
+
+fn read_tool_output_arguments_invalid(detail: impl std::fmt::Display) -> String {
+    format!(
+        "failed to parse read_tool_output arguments: {detail}. Consult the advertised read_tool_output schema."
+    )
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,12 +40,10 @@ pub(super) fn parse_read_tool_output_args(arguments: &str) -> Result<ReadToolOut
         FunctionCallError::Structured(mut failure) => {
             let detail = failure
                 .message
-                .strip_prefix("failed to parse function arguments: ")
+                .strip_prefix(UNPARSED_FUNCTION_ARGUMENTS)
                 .unwrap_or(&failure.message);
             let detail = file_only_selector_hint(arguments).unwrap_or_else(|| detail.to_string());
-            failure.message = format!(
-                "failed to parse read_tool_output arguments: {detail}. Consult the advertised read_tool_output schema."
-            );
+            failure.message = read_tool_output_arguments_invalid(&detail);
             FunctionCallError::Structured(failure)
         }
         err => err,
@@ -97,12 +102,14 @@ pub(super) fn resolved_selectors(
     }])
 }
 
+pub(in crate::tools::handlers) fn max_bytes_out_of_range(limit: usize) -> String {
+    format!("max_bytes must be between 1 and {limit}")
+}
+
 pub(super) fn resolved_max_bytes(max_bytes: Option<usize>, code_mode: bool) -> Result<usize, FunctionCallError> {
     let limit = if code_mode { READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES } else { READ_TOOL_OUTPUT_MAX_BYTES };
     match max_bytes {
-        Some(0) => Err(FunctionCallError::RespondToModel(format!(
-            "max_bytes must be between 1 and {READ_TOOL_OUTPUT_MAX_BYTES}"
-        ))),
+        Some(0) => Err(FunctionCallError::RespondToModel(max_bytes_out_of_range(READ_TOOL_OUTPUT_MAX_BYTES))),
         Some(bytes) => Ok(bytes.min(limit)),
         None => Ok(limit),
     }

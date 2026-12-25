@@ -2,6 +2,9 @@
 
 use crate::FunctionCallError;
 
+const ONE_SOURCE_SCOPE: &str = "Use at most one nonempty source:<canonical namespace> scope.";
+const SOURCE_SCOPE_NEEDS_TERM: &str =
+    "A source scope needs a capability term or exact tool name, using `capability source:<advertised-source>` from the current deferred catalog. In Code Mode, filter ALL_TOOL_NAMES locally to inspect names without a search. No search ran.";
 const MAX_TOOL_SEARCH_QUERY_BYTES: usize = 4 * 1024;
 
 pub(super) const MAX_TOOL_SEARCH_LIMIT: usize = 64;
@@ -48,9 +51,7 @@ pub(super) fn validate_tool_search_query(
             .or_else(|| term.strip_prefix("+source:"))
         {
             if identity.is_empty() || source.is_some() {
-                return Err(FunctionCallError::RespondToModel(
-                    "Use at most one nonempty source:<canonical namespace> scope.".to_string(),
-                ));
+                return Err(FunctionCallError::RespondToModel(ONE_SOURCE_SCOPE.to_string()));
             }
             source = Some(identity.to_string());
         } else {
@@ -61,7 +62,7 @@ pub(super) fn validate_tool_search_query(
     if query.is_empty() {
         return Err(FunctionCallError::RespondToModel(
             if source.is_some() {
-                "A source scope needs a capability term or exact tool name, using `capability source:<advertised-source>` from the current deferred catalog. In Code Mode, filter ALL_TOOL_NAMES locally to inspect names without a search. No search ran."
+                SOURCE_SCOPE_NEEDS_TERM
             } else {
                 "query must not be empty"
             }.to_string(),

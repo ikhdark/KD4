@@ -8,6 +8,11 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnEnvironment;
 use crate::tool_history::EvidenceAttribution;
 
+const PATCH_CONTENT_UNLIKE_LATEST_READ: &str =
+    "has the same SHA-256 as this session's latest recorded read_file snapshot; the patch does not match that content";
+const SOURCE_CHANGED_SINCE_LATEST_READ: &str =
+    "has a different SHA-256 from this session's latest recorded read_file snapshot; compare the same source representation before reconciling";
+
 /// Says whether each mismatched file still has the content of this session's
 /// latest read_file snapshot of it. Only exact snapshot hashes count: shell
 /// reads leave no snapshot, and a hunk that edits an earlier hunk's result has
@@ -61,9 +66,9 @@ pub(super) async fn read_snapshot_note(
             continue;
         }
         let finding = if read == *current {
-            "has the same SHA-256 as this session's latest recorded read_file snapshot; the patch does not match that content"
+            PATCH_CONTENT_UNLIKE_LATEST_READ
         } else {
-            "has a different SHA-256 from this session's latest recorded read_file snapshot; compare the same source representation before reconciling"
+            SOURCE_CHANGED_SINCE_LATEST_READ
         };
         note.push_str(&format!("\n{} {finding}.", path.display()));
     }

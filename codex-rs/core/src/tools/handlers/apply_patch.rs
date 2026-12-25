@@ -10,7 +10,17 @@ mod publication;
 pub(crate) mod retries;
 mod workspace_admission;
 
+const INVERSION_REWRITTEN_BY_HOOK: &str =
+    "workspace inversion cannot be rewritten by a hook; regenerate the guarded plan";
+const RETRY_GUARDS_CHANGED_BY_HOOK: &str =
+    "retained retry hook must preserve the original revision guards; submit a fresh reconciled patch to change them";
 const APPLY_PATCH_TRACE_TARGET: &str = module_path!();
+
+fn reused_preflight_failure(call_id: impl std::fmt::Display) -> String {
+    format!(
+        "\nReused confirmed no-effect preflight failure from call {call_id}: patch semantics, source revision and engine context match. Use the retained Retry Patch receipt for intentional re-verification."
+    )
+}
 
 use execution::run_owned_patch;
 use policy::effective_patch_permissions;
@@ -33,6 +43,7 @@ use crate::tools::events::ToolEmitter;
 use codex_tools::builtin_specs::create_apply_patch_freeform_tool;
 use crate::tools::handlers::resolve_tool_environment;
 use crate::tools::handlers::updated_hook_command;
+use crate::tools::handlers::unsupported_payload;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::PostToolUsePayload;
@@ -68,7 +79,7 @@ fn apply_patch_payload_command(payload: &ToolPayload) -> Option<String> {
 }
 
 fn unsupported_patch_payload() -> FunctionCallError {
-    FunctionCallError::RespondToModel("apply_patch handler received unsupported payload".into())
+    FunctionCallError::RespondToModel(unsupported_payload("apply_patch"))
 }
 
 // Before parsing there is no manifest. After environment selection use the
@@ -385,10 +396,7 @@ impl ApplyPatchHandler {
                 reused_failure = Some(prior);
             }
             let failure_was_reused = reused_failure.is_some();
-            let repeated_note = reused_failure.as_ref().map(|prior| format!(
-                "\nReused confirmed no-effect preflight failure from call {}: patch semantics, source revision and engine context match. Use the retained Retry Patch receipt for intentional re-verification.",
-                prior.call_id,
-            )).unwrap_or_default();
+            let repeated_note = reused_failure.as_ref().map(|prior| reused_preflight_failure(&prior.call_id)).unwrap_or_default();
             let verified = match reused_failure {
                 Some(prior) => Err(
                     codex_apply_patch::ApplyPatchError::PatchContextMismatch(prior.mismatch)),
@@ -616,9 +624,7 @@ impl CoreToolRuntime for ApplyPatchHandler {
         let (_, patch) = operations::split(&command)?;
         let check_inverse = |args: &codex_apply_patch::ApplyPatchArgs| {
             if args.patch != patch && args.revision_guards.iter().any(|guard| guard.endpoint.is_some()) {
-                return Err(FunctionCallError::RespondToModel(
-                    "workspace inversion cannot be rewritten by a hook; regenerate the guarded plan".into(),
-                ));
+                return Err(FunctionCallError::RespondToModel(INVERSION_REWRITTEN_BY_HOOK.into()));
             }
             Ok(())
         };
@@ -656,9 +662,7 @@ impl CoreToolRuntime for ApplyPatchHandler {
                 .iter()
                 .all(|guard| updated_guard_keys.contains(&guard_key(guard)))
             {
-                return Err(FunctionCallError::RespondToModel(
-                    "retained retry hook must preserve the original revision guards; submit a fresh reconciled patch to change them".into(),
-                ));
+                return Err(FunctionCallError::RespondToModel(RETRY_GUARDS_CHANGED_BY_HOOK.into()));
             }
             let environment = resolve_tool_environment(
                 &invocation.step_context.environments,
