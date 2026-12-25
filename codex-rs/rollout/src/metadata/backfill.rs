@@ -11,7 +11,6 @@ use codex_state::BackfillState;
 use codex_state::BackfillStats;
 use codex_state::BackfillStatus;
 use codex_state::DB_ERROR_METRIC;
-use codex_state::DB_METRIC_BACKFILL;
 use codex_state::DB_METRIC_BACKFILL_DURATION_MS;
 use futures::StreamExt;
 use std::collections::HashMap;
@@ -40,8 +39,8 @@ use super::finish_backfill_read;
 use super::prepare_reconciliation_source_fence;
 use super::start_backfill_read;
 use memo::observed_outcome;
-use pass_metrics::BackfillMetricStatus;
 use pass_metrics::finish_backfill_timer;
+use pass_metrics::report_pass;
 
 const BACKFILL_BATCH_SIZE: usize = 200;
 /// Concurrent rollout reads within one pass; capped so a cold corpus scan cannot
@@ -544,29 +543,7 @@ pub(crate) async fn backfill_sessions_until(
         PassRemainder::Settled
     });
 
-    info!(target: super::LOG_TARGET,
-        "state db backfill scanned={}, extracted={}, unchanged={}, upserted={}, failed={}, payload_gaps={}",
-        stats.scanned, report.extracted, report.unchanged, stats.upserted, stats.failed, payload_gaps
-    );
-    if metric_client.is_some() || timer.is_some() {
-        // SDK instrument creation and measurement may take shared SDK locks or
-        // invoke configured tracing subscribers. Keep these synchronous operations
-        // off the executor that drives embedded archive/startup backfill.
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Some(metric_client) = metric_client {
-                for (status, count) in [
-                    (BackfillMetricStatus::Upserted, stats.upserted),
-                    (BackfillMetricStatus::Failed, stats.failed),
-                ] {
-                    let _ = metric_client.counter(DB_METRIC_BACKFILL, count as i64, &[status.tag()]);
-                }
-            }
-            if let Some(timer) = timer {
-                finish_backfill_timer(timer, Some(&stats));
-            }
-        })
-        .await;
-    }
+    report_pass(metric_client, timer, stats, report, payload_gaps).await;
     report
 }
 

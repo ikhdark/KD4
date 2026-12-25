@@ -1,5 +1,9 @@
 //! Read task snapshots, authorization, and exact attempts.
+mod next_action;
+
 use super::*;
+use crate::local::gates::load_current_gates_tx;
+use next_action::recommend_next_action;
 
 impl LocalAgentTaskStore {
     async fn get_agent_task_impl(
@@ -45,20 +49,7 @@ impl LocalAgentTaskStore {
         let current_attempt = load_current_attempt_tx(&mut transaction, assignment_id).await?;
         let receipt = load_receipt_tx(&mut transaction, &current_attempt).await?
             .map(|(receipt, _)| receipt);
-        let mut gates = gates::load_gates_tx(&mut transaction, assignment_id).await?;
-        // Sealed verdicts authorize exactly the attempt recorded in history.
-        // This also fails closed for corrections persisted by older runtimes.
-        for gate in &mut gates {
-            if GateKind::ATTEMPT_SCOPED.contains(&gate.kind)
-                && gate.status.is_sealed()
-                && !gates::matches_verdict_tx(&mut transaction, current_attempt.attempt_id, gate).await?
-            {
-                gate.status = GateStatus::Pending;
-                gate.sealed_at = None;
-                gate.sealed_receipt_attempt_id = None;
-                gate.reason = "current attempt has no matching gate verdict".into();
-            }
-        }
+        let gates = load_current_gates_tx(&mut transaction, assignment_id, &current_attempt).await?;
         let validation_calls: Vec<ValidationCall> = sqlx::query(
             "SELECT body_json FROM validation_calls WHERE attempt_id = ? ORDER BY julianday(json_extract(recorded_at, '$')), call_id",
         )
@@ -197,21 +188,13 @@ impl LocalAgentTaskStore {
             applicable_receipt.map_or(&[], |receipt| receipt.validation_call_ids.as_slice()), false,
             &validation_calls,
         ).await?;
-        if receipt.as_ref().is_some_and(|receipt| receipt.status.is_success()) {
-            if applicable_receipt.is_none() {
-                actions.push("historical receipt did not retain the original assignment contract; reconcile its requirements with current evidence".into());
-            } else if let Some(index) = criterion_assessments.iter().position(|assessment| !assessment.satisfied) {
-                actions.push(format!(
-                    "criterion evidence is not applicable; inspect /task/criterion_assessments/{index} and any other unsatisfied assessments before consuming this result",
-                ));
-            }
-        }
-        if !dependency_blockers.is_empty() {
-            actions.push("prerequisite authority is unavailable or changed; recover dependency_blockers before consuming this result or create a replacement assignment against current prerequisites".into());
-        }
-        let next_required_action = (!actions.is_empty()).then(|| actions.join("; "));
-        let stale_reason = (!dependency_blockers.is_empty())
-            .then(|| "dependency authority no longer matches admission".to_string());
+        let (next_required_action, stale_reason) = recommend_next_action(
+            &receipt,
+            actions,
+            &dependency_blockers,
+            applicable_receipt,
+            &criterion_assessments,
+        );
         let mut task = AgentTask {
             assignment,
             dependency_admissions,

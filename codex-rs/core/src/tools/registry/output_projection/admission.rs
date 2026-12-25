@@ -19,13 +19,9 @@ use crate::tools::handlers::ParsedFunctionArguments;
 
 use super::consolidated_history_output_text;
 use super::fragments::canonical_projection_sections;
-use super::fragments::distinct_fragment_bytes_exceed;
-use super::fragments::full_typed_fragment_facts;
-use super::fragments::select_typed_projection_fragments;
 use super::history_output_text;
 use super::ModelProjectionInput;
 use super::ProjectionMaterialization;
-use super::ProjectionSelectionFacts;
 use crate::tools::registry::output_projection::response_text::non_text_projection_byte_cost;
 use crate::tools::registry::output_projection::response_text::non_text_projection_token_cost;
 use crate::tools::registry::output_projection::response_text::preserved_non_text_content;
@@ -33,8 +29,8 @@ use crate::tools::registry::output_projection::response_text::projected_response
 use super::super::AnyToolResult;
 use super::super::authorized_tool_invocation_sha256;
 use super::super::UnavailableModelProjectionOutput;
-use crate::tools::registry::output_projection::source_dependencies::precomputed_projection_source_dependencies;
-use crate::tools::registry::output_projection::source_dependencies::resolve_projection_source_dependencies;
+use crate::tools::registry::output_projection::fragments::select_fragments;
+use crate::tools::registry::output_projection::source_dependencies::resolve_dependencies;
 
 pub(in crate::tools::registry) fn projection_is_provider_visible(source: &ToolCallSource) -> bool {
     matches!(source, ToolCallSource::Direct)
@@ -260,53 +256,8 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
         limits.applied_limit,
         limits.hard_limit,
     );
-    let mut typed_projection_bounded = false;
-    let (typed_projected_text, selection_facts) =
-        if materialization == ProjectionMaterialization::InlineCarrier {
-            (
-                None,
-                ProjectionSelectionFacts {
-                    mode: super::ProjectionSelectionMode::InlineContinuationCarrier,
-                    available_fragments: metadata.fragments.len(),
-                    selected_fragments: metadata.fragments.len(),
-                    exact_duplicates_removed: 0,
-                    selected_ids: metadata
-                        .fragments
-                        .iter()
-                        .filter_map(|fragment| fragment.id.clone())
-                        .collect(),
-                    omitted_inline_ids: Vec::new(),
-                    partial_ids: Vec::new(),
-                },
-            )
-        } else if metadata.fragments.is_empty() {
-            (
-                None,
-                ProjectionSelectionFacts {
-                    mode: super::ProjectionSelectionMode::GenericFallback,
-                    available_fragments: 0,
-                    selected_fragments: 0,
-                    exact_duplicates_removed: 0,
-                    selected_ids: Vec::new(),
-                    omitted_inline_ids: Vec::new(),
-                    partial_ids: Vec::new(),
-                },
-            )
-        } else if materialization == ProjectionMaterialization::AdmissionOnly {
-            // Admission delivers the producer's packet. Only its directory
-            // uses the deduplicated fragment identities, never rendered text.
-            (None, full_typed_fragment_facts(&metadata.fragments))
-        } else {
-            // If distinct raw fragment bytes alone exceed the carrier
-            // ceiling, a full rendered candidate cannot fit even before its
-            // headings and envelope. Avoid materializing it; the serializer
-            // can still refit directly from the original fragments.
-            typed_projection_bounded =
-                distinct_fragment_bytes_exceed(&metadata.fragments, applied_token_limit);
-            let ceiling = if typed_projection_bounded { applied_token_limit } else { usize::MAX };
-            let (text, facts) = select_typed_projection_fragments(&metadata.fragments, ceiling);
-            (Some(text), facts)
-        };
+    let (typed_projection_bounded, typed_projected_text, selection_facts) =
+        select_fragments(&metadata, materialization, applied_token_limit);
     let projection_truncated = projection_truncated || typed_projection_bounded;
 
     let mut canonical = result
@@ -354,23 +305,10 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
             | ToolOutputOutcome::Skipped => "tool_output",
         }
     };
-    let native_cwd = crate::tools::parallel::native_workspace_analysis_cwd(
-        &invocation.step_context, &invocation.payload,
-    );
-    let source_dependencies = resolve_projection_source_dependencies(
-        &invocation.step_context.turn.turn_timing_state,
-        source_dependencies_override.cloned(),
-        precomputed_projection_source_dependencies(),
-        || {
-            crate::tool_history::source_dependencies_for_tool_call_with_parsed_arguments(
-                flat_tool_name(&invocation.tool_name).as_ref(),
-                &invocation.payload,
-                parsed_function_arguments.and_then(|parsed| parsed.value().ok()),
-                native_cwd.as_ref()
-                    .unwrap_or(&invocation.step_context.turn.config.cwd).as_path(),
-                native_cwd.is_some(),
-            )
-        },
+    let source_dependencies = resolve_dependencies(
+        invocation,
+        parsed_function_arguments,
+        source_dependencies_override,
     )
     .await;
     let original_output_sha256 = crate::tool_history::sha256(original_output_text.as_bytes());

@@ -11,9 +11,6 @@ use self::layer_io::LoadedConfigLayers;
 use self::layer_io::load_config_toml_for_required_layer;
 pub use crate::loader::managed_requirements::load_requirements_toml;
 use self::layer_io::load_user_config_layer;
-use self::project::load_project_layers;
-use self::project::merge_project_discovery_layer;
-use self::project::project_trust_context;
 pub use self::project::project_trust_key;
 #[doc(hidden)]
 pub use self::relative_paths::resolve_relative_paths_in_config_toml;
@@ -24,29 +21,22 @@ use crate::CONFIG_TOML_FILE;
 use crate::CloudConfigBundleLayers;
 use crate::ConfigLayerSource;
 use crate::compose_requirements;
-use crate::diagnostics::ConfigPathSegment;
-use crate::diagnostics::config_error_for_layered_path;
-use crate::diagnostics::deserialize_layered_config;
-use crate::diagnostics::io_error_from_config_error;
 use crate::overrides::build_cli_overrides_layer;
 use crate::overrides::cli_overrides_need_merged_validation;
 use crate::overrides::validate_surviving_cli_overrides;
-use crate::project_root_markers::default_project_root_markers;
-use crate::project_root_markers::project_root_markers_from_config;
 use crate::state::ConfigLayerEntry;
 use crate::state::ConfigLayerStack;
 use crate::loader::options::ConfigLoadOptions;
-use crate::state::ProjectDiscoveryContext;
 use crate::state::insert_layer_by_precedence;
 use crate::thread_config::ThreadConfigContext;
 use crate::thread_config::ThreadConfigLoader;
 use codex_file_system::ExecutorFileSystem;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_absolute_path::AbsolutePathBufGuard;
 use std::io;
 use std::path::Path;
 use toml::Value as TomlValue;
 use managed_requirements::requirements_layers_from_legacy_scheme;
+use crate::loader::project::boundary::discover_project_layers;
 
 /// To build up the set of admin-enforced constraints, requirements layers are
 /// collected in ascending precedence order, matching config layers, and then
@@ -283,91 +273,17 @@ pub async fn load_config_layers_state(
             None
         };
 
-        let mut startup_warnings = None;
-        let mut project_discovery = None;
-        if let Some(cwd) = cwd {
-            let mut merged_so_far = TomlValue::Table(toml::map::Map::new());
-            let discovery_layers = || layers.iter().chain(cli_layer.iter()).chain(managed_layer.iter());
-            for layer in discovery_layers().filter(|layer| !layer.is_disabled()) {
-                merge_project_discovery_layer(&mut merged_so_far, &layer.config);
-            }
-
-            let project_root_markers = project_root_markers_from_config(&merged_so_far)
-                .map_err(|err| {
-                    let mut path = vec![ConfigPathSegment::Key("project_root_markers")];
-                    if let Some(entries) = merged_so_far
-                        .get("project_root_markers")
-                        .and_then(TomlValue::as_array)
-                        && let Some(index) = entries.iter().position(|entry| !entry.is_str())
-                    {
-                        path.push(ConfigPathSegment::Index(index));
-                    }
-                    match config_error_for_layered_path(
-                        discovery_layers().rev(),
-                        None,
-                        &path,
-                        "project_root_markers must be an array of strings",
-                        CONFIG_TOML_FILE,
-                    ) {
-                        Some(diagnostic) => io_error_from_config_error(
-                            io::ErrorKind::InvalidData,
-                            diagnostic,
-                            /*source*/ None,
-                        ),
-                        None => err,
-                    }
-                })?
-                .unwrap_or_else(default_project_root_markers);
-            let projects = {
-                let _guard = AbsolutePathBufGuard::new(codex_home);
-                merged_so_far
-                    .get("projects")
-                    .cloned()
-                    .map(|value| {
-                        deserialize_layered_config(
-                            value,
-                            || discovery_layers().rev(),
-                            Some("projects"),
-                            None,
-                        )
-                    })
-                    .transpose()?
-                    .unwrap_or_default()
-            };
-            let project_trust_context = project_trust_context(
-                fs,
-                projects,
-                &cwd,
-                &project_root_markers,
-                &active_user_file,
-            )
-            .await?;
-            let project_layers = load_project_layers(
-                fs,
-                &cwd,
-                &project_trust_context.project_root,
-                &project_trust_context,
-                codex_home,
-                strict_config,
-            )
-            .await?;
-            let active_project_lookup_keys =
-                project_trust_context.active_project_lookup_keys_for_cwd(&cwd);
-            project_discovery = Some(
-                ProjectDiscoveryContext::new(
-                    cwd.clone(),
-                    project_trust_context.project_root.clone(),
-                    project_root_markers,
-                    project_trust_context.checkout_root.clone(),
-                    project_trust_context.repo_root.clone(),
-                    fs,
-                )
-                .with_active_project_lookup_keys(active_project_lookup_keys)
-                .with_project_root_marker(project_trust_context.has_project_root_marker),
-            );
-            layers.extend(project_layers.layers);
-            startup_warnings = Some(project_layers.startup_warnings);
-        }
+        let (startup_warnings, project_discovery) = discover_project_layers(
+            fs,
+            codex_home,
+            cwd,
+            strict_config,
+            &mut layers,
+            active_user_file,
+            &cli_layer,
+            &managed_layer,
+        )
+        .await?;
 
         // Add a layer for runtime overrides from the CLI or UI, if any exist.
         layers.extend(cli_layer);

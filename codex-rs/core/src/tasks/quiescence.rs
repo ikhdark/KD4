@@ -9,6 +9,14 @@ use tokio::sync::Notify;
 use tracing::warn;
 
 use crate::state::RunningTask;
+use codex_code_mode::CancellationCause;
+use codex_protocol::protocol::TurnAbortReason;
+use crate::session::turn_context::TurnContext;
+use crate::tasks::Session;
+use crate::tasks::TerminalFinalization;
+use crate::tasks::TurnTerminalOutcome;
+use crate::tasks::failed_turn_agents::failed_turn_stops_agents;
+use tracing::trace;
 
 const GRACEFUL_INTERRUPTION_MARGIN: Duration = Duration::from_millis(250);
 
@@ -122,5 +130,63 @@ pub(super) async fn quiesce_turn_tasks(task: &mut RunningTask, wait_for_worker: 
         if !task.auxiliary_tasks.is_empty() {
             warn!(target: super::LOG_TARGET, turn_id = %task.turn_context.sub_id, "turn auxiliary tasks have not stopped after forced cancellation");
         }
+    }
+}
+
+impl Session {
+    pub(super) async fn stop_worker_with_owned_agents(
+        self: &Arc<Self>,
+        finalization: &mut TerminalFinalization,
+        turn_context: &Arc<TurnContext>,
+    ) -> (bool, bool) {
+        let requires_abort_cleanup = matches!(
+            finalization.outcome,
+            TurnTerminalOutcome::Aborted(_) | TurnTerminalOutcome::WorkerJoinFailed(_)
+        );
+        if requires_abort_cleanup {
+            trace!(target: "codex_core::tasks",
+                task_kind = ?finalization.task.kind,
+                sub_id = %turn_context.sub_id,
+                "quiescing task before terminal finalization"
+            );
+            // Record the reason before signalling, so a tool woken by this
+            // cancellation reports the turn's own abort rather than defaulting
+            // to a user interrupt.
+            if let Some(reason) = finalization.abort_reason.clone() {
+                let _ = turn_context
+                    .cancellation_cause
+                    .set(CancellationCause::TurnAborted { reason });
+            }
+            finalization.task.cancellation_token.cancel();
+        }
+
+        let interrupted = finalization.abort_reason == Some(TurnAbortReason::Interrupted);
+        let known_fatal_error = match &finalization.outcome {
+            TurnTerminalOutcome::WorkerJoinFailed(_) => true,
+            TurnTerminalOutcome::ReturnedError(error) if finalization.abort_reason.is_none() => {
+                failed_turn_stops_agents(&error.to_error_event(None), &finalization.outcome)
+            }
+            TurnTerminalOutcome::Completed { .. } if finalization.abort_reason.is_none() => {
+                turn_context.terminal_error.lock().await.as_ref().is_some_and(|error| {
+                    failed_turn_stops_agents(error, &finalization.outcome)
+                })
+            }
+            _ => false,
+        };
+        // Enqueue owned descendant stops alongside worker quiescence, before
+        // history, command cleanup, and extension callbacks can stall it.
+        tokio::join!(
+            quiesce_turn_tasks(&mut finalization.task, requires_abort_cleanup),
+            async {
+                if interrupted {
+                    // Reparented/detached and earlier-turn children are
+                    // outside this turn's ownership fence.
+                    self.interrupt_turn_owned_agents(turn_context, false).await;
+                } else if known_fatal_error {
+                    self.interrupt_spawned_agents_after_failed_turn(turn_context).await;
+                }
+            },
+        );
+        (requires_abort_cleanup, known_fatal_error)
     }
 }

@@ -1,3 +1,5 @@
+mod remote_status;
+
 use crate::APP_SERVER_LOG_TARGET;
 use crate::AppServerTransport;
 use crate::connection::ConnectionCleanupTasks;
@@ -23,7 +25,6 @@ use codex_app_server_handlers::MessageProcessor;
 use codex_app_server_protocol_types::ClientOutputObservation;
 use codex_app_server_protocol_types::JSONRPCMessage;
 use codex_app_server_protocol_types::OverloadReason;
-use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::overloaded_error;
 use codex_app_server_transport::RemoteControlHandle;
 use codex_rollout::state_integration::StateDbHandle;
@@ -36,6 +37,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing::warn;
+use remote_status::spawn_remote_status_publisher;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProcessorExit {
@@ -144,37 +146,12 @@ impl ProcessorTask<'_> {
         // Initialization watchdogs share `connection_cleanup_tasks`; release them
         // when the loop exits so shutdown cleanup does not wait out their timer.
         let init_watchdog_shutdown = CancellationToken::new();
-        let remote_control_status_rx = remote_control_handle.status_receiver();
-        let remote_status_publication = Arc::new(tokio::sync::Mutex::new(()));
-        {
-            // Watch coalesces status changes while the bounded output owner is
-            // congested. No status send can hold the shared ingress dispatcher.
-            let mut status_rx = remote_control_status_rx.clone();
-            let outgoing = Arc::clone(&initialize_notification_sender);
-            let stop = init_watchdog_shutdown.clone();
-            let publication = Arc::clone(&remote_status_publication);
-            #[expect(
-                clippy::await_holding_invalid_type,
-                reason = "Status changes hold publication ownership until sent so initial snapshots cannot interleave"
-            )]
-            connection_cleanup_tasks.spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = stop.cancelled() => break,
-                        changed = status_rx.changed() => if changed.is_err() { break; },
-                    }
-                    let _publication = tokio::select! {
-                        _ = stop.cancelled() => break,
-                        guard = publication.lock() => guard,
-                    };
-                    let status = status_rx.borrow_and_update().clone();
-                    tokio::select! {
-                        _ = stop.cancelled() => break,
-                        _ = outgoing.send_server_notification(ServerNotification::RemoteControlStatusChanged(status)) => {},
-                    }
-                }
-            });
-        }
+        let (remote_control_status_rx, remote_status_publication) = spawn_remote_status_publisher(
+            &initialize_notification_sender,
+            remote_control_handle,
+            &mut connection_cleanup_tasks,
+            &init_watchdog_shutdown,
+        );
         let transport_shutdown_token = transport_shutdown_token.clone();
         let force_shutdown_token = force_shutdown_token.clone();
         tokio::spawn(async move {

@@ -9,7 +9,6 @@ use serde_json::Value as JsonValue;
 use crate::session::turn_context::TurnContext;
 
 use super::CodeModeService;
-use codex_code_mode::command_outcome::CommandOutcome;
 use super::delivery_recovery::delivery_recovery_refusal;
 pub(super) use answer_text::ValidatedDelivery;
 pub(super) use attachment::attach_delivery;
@@ -18,9 +17,12 @@ pub(super) use passive_wait::cancelled_passive_delivery_wait;
 pub(super) use passive_wait::collected_delivery_streams;
 pub(super) use retained_answer::RetainedDeliveryAnswer;
 use answer_text::schema_validated_delivery;
+use command_refusal::refuse_for_commands;
+use retained_answer::resolve_retained_answer;
 
 mod answer_text;
 mod attachment;
+mod command_refusal;
 mod evidence;
 mod passive_wait;
 mod retained_answer;
@@ -236,29 +238,7 @@ impl CodeModeService {
         let schema = intent.schema.clone();
         drop(admission);
 
-        let command_refusal = command_states.iter().find_map(|state| {
-            // Absence of a running flag is not terminal proof. The command
-            // owner must settle execution and deferred work affirmatively.
-            let facts = CommandOutcome::from_receipt(state);
-            let category = if state["unobserved_settlement_output"] == true {
-                DeliveryRefusal::CommandOutputUnobserved
-            } else if facts.pending {
-                DeliveryRefusal::DeferredWorkPending
-            } else if facts.closed() && facts.drained != Some(false) && facts.control_succeeded()
-                && !state["prior_command_observations"].as_array().is_some_and(|observations|
-                    observations.iter().any(|prior| CommandOutcome::from_receipt(prior).failure))
-            {
-                return None;
-            } else if state["execution_state"] == codex_code_mode::command_outcome::ExecutionState::Running.as_str()
-                || state["session_id"].is_number()
-            {
-                DeliveryRefusal::CommandRunningOrDraining
-            } else {
-                DeliveryRefusal::CommandFailedOrUnverified
-            };
-            Some(serde_json::json!({"category":category, "session_id":state["session_id"],
-                "execution_state":state["execution_state"], "exit_code":state["exit_code"]}))
-        });
+        let command_refusal = refuse_for_commands(command_states);
 
         // Rendering can copy media, tokenize text, and invoke the schema
         // validator. Recheck the live turn state under the admission lock
@@ -330,67 +310,6 @@ impl CodeModeService {
         if let Ok(answer) = &mut delivery {
             answer.review = review.as_ref().ok().cloned().flatten();
         }
-        let retained_answers = &mut admission.retained_answers;
-        let stale = delivery.is_err() && retained_answers.get(&turn.sub_id).is_some_and(|retained| {
-            let same_review = match (&retained.delivery.review, review.as_ref().ok().and_then(Option::as_ref)) {
-                (None, None) => true,
-                (Some(old), Some(current)) => old.matches(current),
-                _ => false,
-            };
-            !same_review || retained.schema != intent.schema || retained.input_activity.has_changed().unwrap_or(true)
-        });
-        if stale {
-            retained_answers.remove(&turn.sub_id);
-        }
-        if let Some(mut refusal) = recovery {
-            if let Ok(delivery) = delivery {
-                retained_answers.insert(
-                    turn.sub_id.clone(),
-                    RetainedDeliveryAnswer {
-                        delivery,
-                        schema: intent.schema.clone(),
-                        input_activity: intent.input_activity,
-                    },
-                );
-            }
-            if stale {
-                refusal["retained_answer"] = "discarded as stale; recover the evidence and print a new answer.".into();
-            } else if retained_answers.contains_key(&turn.sub_id) {
-                refusal["retained_answer"] = "kept; once recovered, a deliver cell that prints nothing delivers it unchanged. Print a new answer instead if the recovered evidence changes it.".into();
-            }
-            return Err(refusal);
-        }
-        let mut refusal = match delivery {
-            Ok(delivery) => {
-                retained_answers.remove(&turn.sub_id);
-                return Ok(Some(delivery));
-            }
-            Err(refusal) => refusal,
-        };
-        let empty_retry = super::receipt_status(&refusal["category"]) == Some(DeliveryRefusal::EmptyOutput);
-        if stale {
-            return if empty_retry {
-                Err(serde_json::json!({"category":DeliveryRefusal::RetainedAnswerStale,
-                    "reason":"input, candidate, review scope or output schema changed after the refusal; print the answer"}))
-            } else {
-                Err(refusal)
-            };
-        }
-        let Some(retained) = retained_answers.get(&turn.sub_id) else {
-            return Err(refusal);
-        };
-        if !empty_retry {
-            // Refuse invalid replacement output without consuming the prior answer.
-            refusal["retained_answer"] = "kept".into();
-            return Err(refusal);
-        }
-        let required_tokens = retained.delivery.text_tokens;
-        if required_tokens > limit {
-            // A smaller retry budget does not invalidate an otherwise fresh
-            // answer. Keep it for another empty retry with an adequate budget.
-            return Err(serde_json::json!({"category":DeliveryRefusal::OutputBudget, "limit":limit,
-                "required_tokens":required_tokens, "retained_answer":"kept"}));
-        }
-        Ok(retained_answers.remove(&turn.sub_id).map(|retained| retained.delivery))
+        resolve_retained_answer(turn, limit, admission, intent, recovery, review, delivery)
     }
 }

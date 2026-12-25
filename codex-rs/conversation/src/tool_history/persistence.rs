@@ -1,5 +1,6 @@
 //! Completed-tool history load/write admission, checkpoint commits and journal durability.
 
+mod journal_tail;
 mod legacy_directories;
 mod load;
 mod quarantine;
@@ -8,7 +9,6 @@ mod replay;
 
 use std::collections::BTreeMap;
 use std::io::BufWriter;
-use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
@@ -28,6 +28,7 @@ pub use load::load_tool_history_state_for_fork;
 pub use load::load_tool_history_state_for_initialization;
 use quarantine::corrupt_ledger_quarantine_path;
 use quarantine::rename_tool_history_for_quarantine;
+use journal_tail::repair_torn_tail;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
@@ -374,42 +375,7 @@ pub async fn persist_tool_history_mutations_with_writer(
                 .open(&path)
                 .map_err(|error| format!("failed to open tool-history journal: {error}"))?,
         };
-        let existing_len = current_stamp.as_ref().map_or(0, |stamp| stamp.len);
-        if existing_len > 0 && !retained {
-            // A complete journal needs only its final byte inspected. Scan an
-            // incomplete tail backwards with fixed memory instead of rereading
-            // the full journal into a growing allocation on every append.
-            let mut chunk = [0_u8; 8 * 1024];
-            let mut remaining = existing_len;
-            let mut scan_bytes = 1;
-            let complete_len = loop {
-                if remaining == 0 {
-                    break 0;
-                }
-                let chunk_start = remaining.saturating_sub(scan_bytes);
-                let chunk_len = (remaining - chunk_start) as usize;
-                file.seek(SeekFrom::Start(chunk_start))
-                    .map_err(|error| format!("failed to seek tool-history journal: {error}"))?;
-                file.read_exact(&mut chunk[..chunk_len])
-                    .map_err(|error| format!("failed to read tool-history journal: {error}"))?;
-                if let Some(index) = chunk[..chunk_len].iter().rposition(|byte| *byte == b'\n') {
-                    break chunk_start + index as u64 + 1;
-                }
-                remaining = chunk_start;
-                scan_bytes = chunk.len() as u64;
-            };
-            if complete_len < existing_len {
-                // An append-only Windows handle cannot truncate. Keep append
-                // semantics for records and use a writable handle for repair.
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&path)
-                    .and_then(|repair| repair.set_len(complete_len))
-                    .map_err(|error| {
-                        format!("failed to repair incomplete tool-history journal: {error}")
-                    })?;
-            }
-        }
+        let existing_len = repair_torn_tail(&path, current_stamp, retained, &mut file)?;
         let append_offset = file
             .seek(SeekFrom::End(0))
             .map_err(|error| format!("failed to seek tool-history journal append: {error}"))?;

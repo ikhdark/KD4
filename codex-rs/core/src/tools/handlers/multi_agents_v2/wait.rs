@@ -8,11 +8,7 @@ use codex_agent_task_store::WakeEvent;
 use codex_agent_task_store::WakeRead;
 use codex_tools::builtin_specs::WaitAgentTimeoutOptions;
 use codex_tools::builtin_specs::create_wait_agent_tool_v2;
-use codex_agent_task_store::MAX_WAKE_EVENTS_PER_ROOT;
 use codex_agent_task_store::WakeEventId;
-use codex_protocol::protocol::DeterministicContinuationClass;
-use codex_protocol::protocol::DeterministicContinuationHostAction;
-use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
 use codex_tools::ToolSpec;
 use serde_json::json;
 use std::sync::Arc;
@@ -72,6 +68,7 @@ use arguments::WaitArgs;
 use continuation::MAX_WAKE_EVENT_DRAIN_PAGES;
 use continuation::sha256_text;
 use delivery::PendingWakeArtifact;
+use continuation::continuation_receipt;
 
 const WAIT_TRACE_TARGET: &str = module_path!();
 const SELECTED_TARGET_RESOLUTIONS: usize = 8;
@@ -1039,43 +1036,12 @@ impl Handler {
                 &owner_states,
                 Some(&result.message),
             )).flatten();
-            if drained_event_pages > 0 {
-                let resource_identity_hash = sha256_text(&format!(
-                    "agent-event-wait\0{}\0{}",
-                    root_session_id.as_deref().unwrap_or_default(),
-                    consuming_agent_path,
-                ));
-                let state_revision = sha256_text(
-                    &json!({
-                        "cursor": &result.cursor,
-                        "typed_deltas": &result.typed_deltas,
-                        "truncated_count": result.truncated_count,
-                        "nudged_assignment_ids": &result.nudged_assignment_ids,
-                        "timed_out": result.timed_out,
-                    })
-                    .to_string(),
-                );
-                result.deterministic_continuation_receipts.push(
-                    TurnTimingDeterministicContinuationReceipt {
-                        class: DeterministicContinuationClass::AgentEventWait,
-                        wire_identity: String::new(),
-                        resource_identity_hash,
-                        state_revision,
-                        host_action: DeterministicContinuationHostAction::AwaitStateChange,
-                        action_bounds_hash: sha256_text(
-                            &json!({
-                                "cursor": &result.cursor,
-                                "internally_drained_event_pages": drained_event_pages,
-                                "max_event_pages": MAX_WAKE_EVENT_DRAIN_PAGES,
-                                "max_events": MAX_WAKE_EVENTS_PER_ROOT,
-                                "termination": "backlog-exhausted-or-revision-change-or-input-or-terminal-or-error-or-aggregate-bound-or-cancellation",
-                            })
-                            .to_string(),
-                        ),
-                        suppressed_continuation_count: drained_event_pages,
-                    },
-                );
-            }
+            continuation_receipt(
+                &root_session_id,
+                &consuming_agent_path,
+                drained_event_pages,
+                &mut result,
+            );
             delivery_checkpoint!(cursor);
             if deadline.is_none() {
                 record_delivered_wait(&turn, outcome, wait_started);

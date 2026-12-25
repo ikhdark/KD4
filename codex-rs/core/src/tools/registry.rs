@@ -12,7 +12,7 @@ mod output_projection;
 mod preflight;
 pub(crate) use preflight::{rejection_message, schema_compile_error};
 mod result;
-mod runtime;
+pub(super) mod runtime;
 mod schema_diagnostics;
 mod handler_entry;
 mod invocation_identity;
@@ -99,6 +99,10 @@ use phase_timing::LifecyclePhase;
 use phase_timing::record_lifecycle_phase;
 use terminal_accounting::finish_projected_tool;
 use terminal_accounting::notify_tool_finish_if_unclaimed;
+use terminal_accounting::settle_terminal;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+pub(super) const LOG_TARGET: &str = module_path!();
 
 pub struct ToolRegistry {
     tools: HashMap<ToolName, RegisteredTool>,
@@ -169,7 +173,7 @@ impl ToolRegistry {
         result
     }
 
-    async fn capture_operation_attempt(
+    pub(super) async fn capture_operation_attempt(
         &self, invocation: &ToolInvocation,
     ) -> crate::tools::operation_history::OperationAttempt {
         let registered = self.tools.get(&invocation.tool_name);
@@ -352,44 +356,15 @@ impl ToolRegistry {
             return Err(error);
         }
 
-        let hook_rewrote_input = hook_input_notice.is_some();
-        if hook_rewrote_input {
-            *attempt = self.capture_operation_attempt(&invocation).await;
-            let name = flat_tool_name(&invocation.tool_name);
-            if crate::tool_history::tool_observes_workspace(name.as_ref()) {
-                rewritten_source_dependencies = Some(
-                    if let Some(native_cwd) = crate::tools::parallel::native_workspace_analysis_cwd(
-                        &invocation.step_context,
-                        &invocation.payload,
-                    ) {
-                        let name = name.into_owned();
-                        let payload = invocation.payload.clone();
-                        let parsed_arguments = parsed_function_arguments.clone();
-                        match codex_command_analysis::run_blocking_command_analysis(move || {
-                            crate::tool_history::source_dependencies_for_tool_call_with_parsed_arguments(
-                                &name,
-                                &payload,
-                                parsed_arguments.as_ref().and_then(|parsed| parsed.value().ok()),
-                                native_cwd.as_path(),
-                                true,
-                            )
-                        })
-                        .await
-                        {
-                            Ok(dependencies) => dependencies,
-                            Err(error) => {
-                                tracing::warn!(%error, "hook-rewritten workspace dependencies are unscoped");
-                                Default::default()
-                            }
-                        }
-                    } else {
-                        // No host-native read authority: keep an authoritative,
-                        // unscoped override rather than reusing the old payload.
-                        Default::default()
-                    },
-                );
-            }
-        }
+        let hook_rewrote_input = self
+            .reanalyze_rewritten_input(
+                &invocation,
+                &hook_input_notice,
+                attempt,
+                &parsed_function_arguments,
+                &mut rewritten_source_dependencies,
+            )
+            .await;
         // Recorded after PreToolUse hooks so a hook sees only earlier dispatches.
         invocation
             .step_context
@@ -834,32 +809,9 @@ impl ToolRegistry {
                 Ok(result)
             }
             Err(err) => {
-                if let Err(accounting) = crate::tools::lifecycle::notify_required_tool_finish(
-                    &invocation,
-                    lifecycle_outcome,
-                )
-                .await
-                {
-                    if dispatch_state.try_accounting_unconfirmed() {
-                        let error =
-                            FunctionCallError::RespondToModel(format!("{err}\n\n{accounting}"));
-                        notify_tool_finish(&invocation, lifecycle_outcome).await;
-                        return Err(error);
-                    }
-                    return Err(err);
-                }
-                if finish_projected_tool(&invocation, &dispatch_state, lifecycle_outcome).await
-                    || dispatch_state.is_aborted()
-                {
-                    // The cancellation owner retains every handler's recovery information
-                    // and owns the single aborted lifecycle notification.
-                    Err(err)
-                } else {
-                    Err(FunctionCallError::RespondToModel(
-                        "tool cancelled after runtime cleanup".to_string(),
-                    ))
-                }
+                settle_terminal(invocation, dispatch_state, lifecycle_outcome, err).await
             }
         }
     }
+
 }

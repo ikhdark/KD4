@@ -10,6 +10,14 @@ use crate::request_processors::ThreadStateManager;
 use crate::request_processors::invalid_request;
 use crate::thread_state::PendingDirectTurnStart;
 use super::TurnStartReason;
+use crate::request_processors::Arc;
+use crate::request_processors::CancellationToken;
+use crate::request_processors::ConnectionRequestId;
+use crate::request_processors::TurnStartParams;
+use crate::request_processors::internal_error;
+use super::QueuedTurnStartError;
+use super::TURN_START_FINALIZATION_WAIT_TIMEOUT;
+use super::super::TurnRequestProcessor;
 
 fn active_turn_in_progress_error(turn_id: Option<&str>) -> JSONRPCErrorError {
     let mut error = invalid_request(
@@ -140,4 +148,60 @@ pub(super) fn direct_turn_start_cancelled_error() -> JSONRPCErrorError {
     let mut error = invalid_request("turn start was cancelled before dispatch");
     error.data = Some(serde_json::json!({"reason": TurnStartReason::TurnStartCancelled}));
     error
+}
+
+impl TurnRequestProcessor {
+    pub(super) async fn settle_previous_turn(
+        &self,
+        request_id: &ConnectionRequestId,
+        params: &TurnStartParams,
+        cancellation: &CancellationToken,
+        thread_id: ThreadId,
+        thread: &Arc<codex_core::CodexThread>,
+        queued: bool,
+    ) -> Result<(), QueuedTurnStartError> {
+        let finalized_turn_id = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                return Err(invalid_request("turn start was cancelled by startup interrupt").into());
+            }
+            result = thread.wait_for_turn_finalization(TURN_START_FINALIZATION_WAIT_TIMEOUT) => result,
+        }
+        .map_err(|pending| {
+            self.track_error_response(request_id, /*error_type*/ None);
+            let mut error = internal_error(format!(
+                "timed out waiting for turn {}; terminal persistence is not confirmed. No new turn was started; retry after the turn settles",
+                pending.turn_id,
+            ));
+            error.data = Some(serde_json::json!({
+                "reason": TurnStartReason::TurnFinalizationPending,
+                "turnId": pending.turn_id,
+            }));
+            error
+        })?;
+        let active_turn_id = thread.active_turn_id().await;
+        validate_turn_start_target(active_turn_id.as_deref()).inspect_err(|_| {
+            tracing::info!(target: "codex_task_observation", %thread_id, ?active_turn_id, queued,
+                has_client_user_message_id = params.client_user_message_id.is_some(),
+                "turn/start rejected: thread has an active turn");
+            self.track_error_response(request_id, /*error_type*/ None);
+        })?;
+        Ok(if let Some(previous) = self
+            .thread_state_manager
+            .pending_turn_start_id(thread_id)
+            .await
+            && (finalized_turn_id.as_deref() == Some(previous.as_str())
+                || thread
+                    .turn_terminal_event(&previous)
+                    .await
+                    .map_err(|error| {
+                        internal_error(format!("failed to reconcile previous turn: {error}"))
+                    })?
+                    .is_some())
+        {
+            self.thread_state_manager
+                .release_turn_start(thread_id, &previous)
+                .await;
+        })
+    }
 }

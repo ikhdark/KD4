@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
-use tracing::trace;
 use tracing::warn;
 
 use crate::hook_runtime::run_turn_interrupt_hooks;
@@ -13,7 +12,6 @@ use crate::session::turn_context::TurnContext;
 use crate::state::TurnTerminalPermit;
 use codex_analytics::TurnProfileFact;
 use codex_analytics::TurnTokenUsageFact;
-use codex_code_mode::CancellationCause;
 use codex_otel::TURN_E2E_DURATION_METRIC;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ErrorEvent;
@@ -25,15 +23,12 @@ use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::error::CodexErr;
 
 use super::FORCED_INTERRUPTION_TIMEOUT;
-use super::InterruptedTurnHistoryMarker;
 use super::Session;
 use super::TerminalFinalization;
 use super::TurnTerminalOutcome;
 use super::abort_worker_and_wait;
 use super::failed_turn_agents::failed_turn_stops_agents;
 use super::last_message_before_turn_error;
-use super::quiesce_turn_tasks;
-use super::turn_boundary_history_marker;
 use super::unsaved_turn_record_warning;
 
 impl Session {
@@ -43,54 +38,9 @@ impl Session {
             .turn_metadata_state
             .cancel_git_enrichment_task();
 
-        let requires_abort_cleanup = matches!(
-            finalization.outcome,
-            TurnTerminalOutcome::Aborted(_) | TurnTerminalOutcome::WorkerJoinFailed(_)
-        );
-        if requires_abort_cleanup {
-            trace!(target: "codex_core::tasks",
-                task_kind = ?finalization.task.kind,
-                sub_id = %turn_context.sub_id,
-                "quiescing task before terminal finalization"
-            );
-            // Record the reason before signalling, so a tool woken by this
-            // cancellation reports the turn's own abort rather than defaulting
-            // to a user interrupt.
-            if let Some(reason) = finalization.abort_reason.clone() {
-                let _ = turn_context
-                    .cancellation_cause
-                    .set(CancellationCause::TurnAborted { reason });
-            }
-            finalization.task.cancellation_token.cancel();
-        }
-
-        let interrupted = finalization.abort_reason == Some(TurnAbortReason::Interrupted);
-        let known_fatal_error = match &finalization.outcome {
-            TurnTerminalOutcome::WorkerJoinFailed(_) => true,
-            TurnTerminalOutcome::ReturnedError(error) if finalization.abort_reason.is_none() => {
-                failed_turn_stops_agents(&error.to_error_event(None), &finalization.outcome)
-            }
-            TurnTerminalOutcome::Completed { .. } if finalization.abort_reason.is_none() => {
-                turn_context.terminal_error.lock().await.as_ref().is_some_and(|error| {
-                    failed_turn_stops_agents(error, &finalization.outcome)
-                })
-            }
-            _ => false,
-        };
-        // Enqueue owned descendant stops alongside worker quiescence, before
-        // history, command cleanup, and extension callbacks can stall it.
-        tokio::join!(
-            quiesce_turn_tasks(&mut finalization.task, requires_abort_cleanup),
-            async {
-                if interrupted {
-                    // Reparented/detached and earlier-turn children are
-                    // outside this turn's ownership fence.
-                    self.interrupt_turn_owned_agents(&turn_context, false).await;
-                } else if known_fatal_error {
-                    self.interrupt_spawned_agents_after_failed_turn(&turn_context).await;
-                }
-            },
-        );
+        let (requires_abort_cleanup, known_fatal_error) = self
+            .stop_worker_with_owned_agents(finalization, &turn_context)
+            .await;
         if finalization.abort_reason.is_some() {
             self.settle_paired_lifecycle(finalization).await;
         }
@@ -121,85 +71,14 @@ impl Session {
         // finish before synthesizing outputs for calls that truly have none.
         // Execution and its durable record are separate outcomes, so a record
         // that could not be saved is reported to the client, not only logged.
-        let mut unsaved_records = Vec::new();
-        if let Err(err) = self
-            .flush_rollout_after_ordered_commits(&turn_context)
-            .await
-        {
-            warn!(target: "codex_core::tasks",
-                turn_id = %turn_context.sub_id,
-                "failed to flush rollout before terminal event: {err}"
-            );
-            unsaved_records.push(format!("conversation history ({err})"));
-        }
-        if matches!(finalization.outcome, TurnTerminalOutcome::Aborted(_))
-            && let Err(err) = self.revoke_pending_turn_input(&turn_context.sub_id, &finalization.turn_state).await
-        {
-            warn!(target: "codex_core::tasks", turn_id = %turn_context.sub_id, "failed to revoke cancelled input receipts: {err}");
-            unsaved_records.push(format!("cancelled input receipts ({err})"));
-        }
-        if let Err(err) = self
-            .persist_missing_call_outputs_durable(&turn_context)
-            .await
-        {
-            warn!(target: "codex_core::tasks",
-                turn_id = %turn_context.sub_id,
-                "failed to persist missing tool outputs before terminal event: {err}"
-            );
-            unsaved_records.push(format!("synthesized tool outputs ({err})"));
-        }
-        if let Err(err) = self.flush_tool_history_persistence().await {
-            warn!(target: "codex_core::tasks", turn_id = %turn_context.sub_id, "failed to checkpoint tool history before terminal event: {err}");
-            unsaved_records.push(format!("tool history ({err})"));
-        }
+        let mut unsaved_records = self.save_outstanding_records(finalization, &turn_context).await;
         turn_context.turn_timing_state.begin_finalization();
 
         let abort_reason = finalization.abort_reason.clone();
         self.emit_worker_join_failure_before_terminal(finalization, turn_context.as_ref())
             .await;
 
-        let history_marker = if matches!(
-            abort_reason,
-            Some(TurnAbortReason::Interrupted | TurnAbortReason::SessionShutdown)
-        ) {
-            let mode = InterruptedTurnHistoryMarker::from_config(turn_context.config.as_ref());
-            if matches!(mode, InterruptedTurnHistoryMarker::Disabled) {
-                None
-            } else if abort_reason == Some(TurnAbortReason::SessionShutdown) {
-                let history = self.clone_history().await;
-                let plan = self.services.plan_store.snapshot().await;
-                let guidance = crate::context::TurnAborted::shutdown_guidance(
-                    history.raw_items(),
-                    plan.as_ref(),
-                );
-                turn_boundary_history_marker(mode, &guidance)
-            } else {
-                let history = self.clone_history().await;
-                let plan = self.services.plan_store.snapshot().await;
-                let mut pending = history.tool_history_state_ref().pending_operation_calls();
-                pending.extend(self.services.unified_exec_manager.pending_launch_calls().await);
-                let guidance = crate::context::TurnAborted::interrupted_guidance(
-                    history.raw_items(),
-                    plan.as_ref(),
-                    matches!(mode, InterruptedTurnHistoryMarker::Developer),
-                    &turn_context.sub_id, &pending,
-                );
-                turn_boundary_history_marker(mode, &guidance)
-            }
-        } else {
-            None
-        };
-        if let Some(marker) = history_marker
-            && let Err(err) = self
-                .record_conversation_items_durable(&turn_context, std::slice::from_ref(&marker))
-                .await
-        {
-            warn!(target: "codex_core::tasks",
-                turn_id = %turn_context.sub_id,
-                "failed to persist interrupted-turn marker before terminal event: {err}"
-            );
-            unsaved_records.push(format!("interrupted-turn marker ({err})"));
-        }
+        self.record_interruption_marker(&turn_context, &mut unsaved_records, &abort_reason).await;
         if !unsaved_records.is_empty() {
             self.send_terminal_record_warning(
                 &turn_context.sub_id,

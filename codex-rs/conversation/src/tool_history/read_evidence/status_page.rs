@@ -254,64 +254,85 @@ impl ToolHistoryState {
                 }
             }
         }
-        let rows = paths.iter().map(|path| {
-            let key = SourceDependencyV1::new(path, false).path;
-            let path_snapshots = snapshots_by_path.get_mut(source_locator_key(&key).as_ref());
-            let mut snapshots = path_snapshots.into_iter().flatten().collect::<Vec<_>>();
-            snapshots.sort_by(|left, right| right.1.observed.cmp(&left.1.observed).then_with(|| left.0.cmp(right.0)));
-            let total = snapshots.len();
-            let snapshots = snapshots.into_iter().skip(query.snapshot_offset).take(8).filter_map(|(identity, coverage)| {
-                let id = match &query.snapshot_id {
-                    Some(selected) => selected.clone(),
-                    None => read_status_snapshot_id(identity)?,
-                };
-                let (environment, uri, hash, size, legacy, representation) = identity;
-                let ReadStatusSnapshotCoverage { ranges, artifacts, current, forgotten, observed } = coverage;
-                let (size, current, forgotten) = (*size, *current, *forgotten);
-                let merged = merged_byte_ranges(ranges);
-                let covered = merged.iter().map(|(start, end)| end - start).sum::<u64>();
-                let mut missing = Vec::new();
-                let mut end = 0;
-                for &(start, next) in &merged {
-                    if start > end { missing.push((end, start)); }
-                    end = next;
-                }
-                if end < size { missing.push((end, size)); }
-                let mut snapshot = serde_json::json!({"snapshot_id":id, "source_sha256":hash, "canonical_bytes":size,
-                    "environment_id":environment, "canonical_uri":uri,
-                    "source_attribution":EvidenceAttribution::from_recorded(legacy.is_none()).as_str(),
-                    "observation_recency":EvidenceAttribution::from_recorded(observed.is_some()).as_str(),
-                    "coverage": if covered == size {ReadCoverage::Full} else {ReadCoverage::Partial},
-                    "obtained_bytes":covered, "obtained_ranges":merged.iter().skip(query.range_offset).take(64).collect::<Vec<_>>(),
-                    "omitted_obtained_ranges":merged.len().saturating_sub(query.range_offset.saturating_add(64)),
-                    "next_range_offset": (merged.len().max(missing.len()) > query.range_offset.saturating_add(64)).then(|| query.range_offset.saturating_add(64)),
-                    "coverage_history_complete": !forgotten,
-                    "unknown_ranges": if forgotten { missing.iter().skip(query.range_offset).take(64).collect::<Vec<_>>() } else { Vec::new() },
-                    "unread_ranges": if forgotten { Vec::new() } else { missing.iter().skip(query.range_offset).take(64).collect::<Vec<_>>() },
-                    "omitted_unknown_ranges":if forgotten { missing.len().saturating_sub(query.range_offset.saturating_add(64)) } else { 0 },
-                    "omitted_unread_ranges":if forgotten { 0 } else { missing.len().saturating_sub(query.range_offset.saturating_add(64)) },
-                    "artifact_ids":artifacts.iter().skip(query.artifact_offset).take(8).collect::<Vec<_>>(),
-                    "omitted_artifact_ids":artifacts.len().saturating_sub(query.artifact_offset.saturating_add(8)),
-                    "next_artifact_offset":(artifacts.len() > query.artifact_offset.saturating_add(8)).then(|| query.artifact_offset.saturating_add(8)),
-                    "freshness":if current {ReadFreshness::Unverified} else {ReadFreshness::Invalidated}});
-                // Like read_file, UTF-8 snapshots omit identities and labels
-                // that only a decoded snapshot distinguishes.
-                if let Some((canonical_hash, source_encoding, source_bytes)) = representation {
-                    if canonical_hash != hash {
-                        snapshot["canonical_sha256"] = serde_json::json!(canonical_hash);
-                    }
-                    if let Some(encoding) = source_encoding {
-                        snapshot["source_encoding"] = serde_json::json!(encoding);
-                        snapshot["source_bytes"] = serde_json::json!(source_bytes);
-                        snapshot["selector_coordinate_space"] = serde_json::json!("decoded_utf8");
-                    }
-                }
-                Some(snapshot)
-            }).collect::<Vec<_>>();
-            serde_json::json!({"path":path, "status":if total == 0 {PathObservation::Unknown} else {PathObservation::Observed},
-                "snapshots":snapshots, "omitted_snapshots":total.saturating_sub(query.snapshot_offset.saturating_add(8)),
-                "next_snapshot_offset":(total > query.snapshot_offset.saturating_add(8)).then(|| query.snapshot_offset.saturating_add(8))})
-        }).collect::<Vec<_>>();
-        serde_json::json!({"paths":rows, "scope":"obtained snapshot bytes, not model-visible or semantic read coverage; missing history is unknown; no freshness check performed"})
+        render_page(paths, query, snapshots_by_path)
     }
+}
+
+fn render_page(
+    paths: &[PathBuf],
+    query: &ReadStatusQuery,
+    mut snapshots_by_path: BTreeMap<
+        Cow<'_, str>,
+        BTreeMap<
+            (
+                Option<String>,
+                Option<String>,
+                String,
+                u64,
+                Option<String>,
+                Option<(String, Option<String>, Option<u64>)>,
+            ),
+            ReadStatusSnapshotCoverage,
+        >,
+    >,
+) -> serde_json::Value {
+    let rows = paths.iter().map(|path| {
+        let key = SourceDependencyV1::new(path, false).path;
+        let path_snapshots = snapshots_by_path.get_mut(source_locator_key(&key).as_ref());
+        let mut snapshots = path_snapshots.into_iter().flatten().collect::<Vec<_>>();
+        snapshots.sort_by(|left, right| right.1.observed.cmp(&left.1.observed).then_with(|| left.0.cmp(right.0)));
+        let total = snapshots.len();
+        let snapshots = snapshots.into_iter().skip(query.snapshot_offset).take(8).filter_map(|(identity, coverage)| {
+            let id = match &query.snapshot_id {
+                Some(selected) => selected.clone(),
+                None => read_status_snapshot_id(identity)?,
+            };
+            let (environment, uri, hash, size, legacy, representation) = identity;
+            let ReadStatusSnapshotCoverage { ranges, artifacts, current, forgotten, observed } = coverage;
+            let (size, current, forgotten) = (*size, *current, *forgotten);
+            let merged = merged_byte_ranges(ranges);
+            let covered = merged.iter().map(|(start, end)| end - start).sum::<u64>();
+            let mut missing = Vec::new();
+            let mut end = 0;
+            for &(start, next) in &merged {
+                if start > end { missing.push((end, start)); }
+                end = next;
+            }
+            if end < size { missing.push((end, size)); }
+            let mut snapshot = serde_json::json!({"snapshot_id":id, "source_sha256":hash, "canonical_bytes":size,
+                "environment_id":environment, "canonical_uri":uri,
+                "source_attribution":EvidenceAttribution::from_recorded(legacy.is_none()).as_str(),
+                "observation_recency":EvidenceAttribution::from_recorded(observed.is_some()).as_str(),
+                "coverage": if covered == size {ReadCoverage::Full} else {ReadCoverage::Partial},
+                "obtained_bytes":covered, "obtained_ranges":merged.iter().skip(query.range_offset).take(64).collect::<Vec<_>>(),
+                "omitted_obtained_ranges":merged.len().saturating_sub(query.range_offset.saturating_add(64)),
+                "next_range_offset": (merged.len().max(missing.len()) > query.range_offset.saturating_add(64)).then(|| query.range_offset.saturating_add(64)),
+                "coverage_history_complete": !forgotten,
+                "unknown_ranges": if forgotten { missing.iter().skip(query.range_offset).take(64).collect::<Vec<_>>() } else { Vec::new() },
+                "unread_ranges": if forgotten { Vec::new() } else { missing.iter().skip(query.range_offset).take(64).collect::<Vec<_>>() },
+                "omitted_unknown_ranges":if forgotten { missing.len().saturating_sub(query.range_offset.saturating_add(64)) } else { 0 },
+                "omitted_unread_ranges":if forgotten { 0 } else { missing.len().saturating_sub(query.range_offset.saturating_add(64)) },
+                "artifact_ids":artifacts.iter().skip(query.artifact_offset).take(8).collect::<Vec<_>>(),
+                "omitted_artifact_ids":artifacts.len().saturating_sub(query.artifact_offset.saturating_add(8)),
+                "next_artifact_offset":(artifacts.len() > query.artifact_offset.saturating_add(8)).then(|| query.artifact_offset.saturating_add(8)),
+                "freshness":if current {ReadFreshness::Unverified} else {ReadFreshness::Invalidated}});
+            // Like read_file, UTF-8 snapshots omit identities and labels
+            // that only a decoded snapshot distinguishes.
+            if let Some((canonical_hash, source_encoding, source_bytes)) = representation {
+                if canonical_hash != hash {
+                    snapshot["canonical_sha256"] = serde_json::json!(canonical_hash);
+                }
+                if let Some(encoding) = source_encoding {
+                    snapshot["source_encoding"] = serde_json::json!(encoding);
+                    snapshot["source_bytes"] = serde_json::json!(source_bytes);
+                    snapshot["selector_coordinate_space"] = serde_json::json!("decoded_utf8");
+                }
+            }
+            Some(snapshot)
+        }).collect::<Vec<_>>();
+        serde_json::json!({"path":path, "status":if total == 0 {PathObservation::Unknown} else {PathObservation::Observed},
+            "snapshots":snapshots, "omitted_snapshots":total.saturating_sub(query.snapshot_offset.saturating_add(8)),
+            "next_snapshot_offset":(total > query.snapshot_offset.saturating_add(8)).then(|| query.snapshot_offset.saturating_add(8))})
+    }).collect::<Vec<_>>();
+    serde_json::json!({"paths":rows, "scope":"obtained snapshot bytes, not model-visible or semantic read coverage; missing history is unknown; no freshness check performed"})
 }

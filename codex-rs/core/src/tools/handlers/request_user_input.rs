@@ -31,6 +31,7 @@ use artifact_handoff::ARTIFACT_PICKER_TIMEOUT_MS;
 use artifact_handoff::handoff_error;
 use artifact_handoff::observe_artifacts;
 use artifact_handoff::same_artifacts;
+use artifact_handoff::offer_artifacts;
 
 pub struct RequestUserInputHandler;
 
@@ -96,42 +97,7 @@ impl RequestUserInputHandler {
             }
             (None, handoff) => (None, handoff),
         };
-        let offered = if let Some(artifacts) = handoff.as_ref() {
-            let [question] = args.questions.as_mut_slice() else {
-                return Err(handoff_error("artifact handoff requires one question"));
-            };
-            let Some([first, second]) = question.options.as_deref_mut() else {
-                return Err(handoff_error("artifact handoff requires two displayed options"));
-            };
-            let first_label = first.label.trim();
-            let second_label = second.label.trim();
-            if question.is_secret
-                || first_label.is_empty()
-                || second_label.is_empty()
-                || first_label == second_label
-            {
-                return Err(handoff_error(
-                    "artifact handoff requires distinct, nonblank, non-secret choices",
-                ));
-            }
-            let observed = observe_artifacts(&invocation, artifacts)
-                .await
-                .ok_or_else(|| handoff_error("the two artifact paths and verified hashes do not match"))?;
-            if observed[0].source_identity == observed[1].source_identity {
-                return Err(handoff_error("artifact handoff requires distinct artifacts"));
-            }
-            // Show the actual target and effect that the host will dispatch,
-            // not an artifact identity asserted only in model-written prose.
-            for (option, artifact) in [first, second].into_iter().zip(&observed) {
-                option.description = format!(
-                    "Return the verified path and checksum without running anything: {} (SHA-256 {}).",
-                    artifact.path, artifact.sha256,
-                );
-            }
-            Some((question.clone(), observed))
-        } else {
-            None
-        };
+        let offered = offer_artifacts(&invocation, &mut args, &handoff).await?;
         // A user-owned decision stays pending even if no plan has been
         // recorded. Keep the dedicated artifact picker's lifecycle separate.
         let auto_resolution_ms = offered.as_ref().map(|_| ARTIFACT_PICKER_TIMEOUT_MS);

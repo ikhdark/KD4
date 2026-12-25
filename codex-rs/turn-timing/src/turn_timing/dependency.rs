@@ -10,12 +10,16 @@ use serde_json::Value;
 use super::CausalAgentKind;
 use super::labels::{DependencyRelation, ParentJoinBasis};
 
+mod annotations;
 mod inputs;
 mod projection;
+mod tool_lanes;
 
 use inputs::nested_key;
 pub(super) use inputs::{Attempt, Inputs, handler_lifecycle_is_partial, handler_spans};
 use projection::{RetainedNodes, check_connectivity, insert_handoffs, project_lanes};
+use annotations::repeat_annotations;
+use tool_lanes::tool_lanes;
 
 const MAX_NODES: usize = 8192;
 const MAX_EDGES: usize = 32768;
@@ -231,51 +235,7 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
             reasons.insert("ambiguous_or_invalid_request_span");
         }
     }
-    let mut waits = BTreeMap::<&str, Vec<Span>>::new();
-    if let Some(blocking) = &timeline.blocking {
-        for interval in &blocking.intervals {
-            // Do not turn a right-censored interval into a closed await.
-            if let Some(end) = interval.end_ns.filter(|end| interval.start_ns < *end) {
-                waits.entry(interval.dependent.as_str()).or_default().push((interval.start_ns, end));
-            }
-        }
-    }
-    let sampling_waits = merge_spans(waits.remove("sampling").unwrap_or_default());
-    for call in &timing.tool_calls {
-        let release = inputs.delivered_release(call);
-        let endpoint = release.or_else(|| inputs.tool_owner_end(call));
-        let (Some(start), Some(end)) = (ns(call.accepted_at_ms), ns(endpoint)) else {
-            reasons.insert("missing_tool_endpoint");
-            continue;
-        };
-        let id = call.execution_id.0.clone();
-        if id.is_empty() || start > end || end > timeline.duration_ns {
-            reasons.insert("ambiguous_or_invalid_tool_span");
-            continue;
-        }
-        let clip = |(a, b): Span| (a.max(start) < b.min(end)).then_some((a.max(start), b.min(end)));
-        if handler_lifecycle_is_partial(timing, call) {
-            reasons.insert("tool_handler_lifecycle_truncated");
-        }
-        let handler = match handler_spans(call) {
-            Some(spans) => spans.into_iter().filter_map(clip).collect::<Vec<_>>(),
-            None => {
-                reasons.insert("missing_or_ambiguous_tool_handler_span");
-                Vec::new()
-            }
-        };
-        let dispatch_wait = ns(call.first_poll_at_ms)
-            .filter(|&poll| ns(call.handler_entry_at_ms).is_none_or(|entry| poll <= entry))
-            .map(|poll| (start, poll));
-        let waits = merge_spans(waits.get(id.as_str()).into_iter().flatten().copied()
-            .chain(dispatch_wait).filter_map(clip).collect());
-        let cuts = handler.iter().chain(&waits).flat_map(|&(a, b)| [a, b])
-            .chain([start, end]).collect();
-        if lanes.insert(id, Lane {
-            kind: Kind::Tool, start, end, request: None, cuts, releases: BTreeSet::new(),
-            prerequisites: BTreeSet::new(), handler, waits, owner_end: release.is_none(),
-        }).is_some() { reasons.insert("ambiguous_tool_identity"); }
-    }
+    let sampling_waits = tool_lanes(timing, timeline, &mut reasons, &inputs, &mut lanes);
 
     let mut parent_joins = BTreeMap::<&str, Vec<ParentJoin<'_>>>::new();
     let mut joined_children = BTreeSet::new();
@@ -451,36 +411,7 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
 
     // Whole-envelope repeat annotations cannot silently become first-fragment
     // attributions. Keep them in measurementEvidence; apply only unsplit lanes.
-    if let Some(rows) = timing.measurement_evidence.as_ref()
-        .and_then(|evidence| evidence["dependencyNodes"].as_array()) {
-        let unsplit = |id: &str| !retry_attempts.contains_key(id)
-            && lanes.get(id).is_some_and(|lane| lane.cuts.len() <= 2
-                && (lane.kind == Kind::Model || covers(&lane.handler, lane.start, lane.end))
-                && lane.waits.is_empty());
-        for annotation in rows {
-            let Some(id) = annotation["id"].as_str() else { continue; };
-            let repeat = annotation["repeatOf"].as_str();
-            // A whole-operation comparison needs both complete unsplit lanes.
-            if !unsplit(id) || repeat.is_some_and(|prior| !unsplit(prior) || !nodes.contains_key(prior)) {
-                continue;
-            }
-            if let Some(row) = nodes.get_mut(id) {
-                row.repeat_of = repeat.map(str::to_owned);
-                row.work_identity = annotation["workIdentity"].as_str().map(str::to_owned);
-                row.input_identity = annotation["inputIdentity"].as_str().map(str::to_owned);
-                row.necessity = annotation["necessity"].as_str().map(str::to_owned);
-                // A label must not replace or impersonate native endpoint evidence.
-                if row.evidence_ref.is_none() {
-                    row.evidence_ref = annotation["evidenceRef"].as_str()
-                        .filter(|reference| !reference.starts_with("requestOwnerClosures:")
-                            && !reference.starts_with("toolOwnerClosures:"))
-                        .map(str::to_owned);
-                }
-                row.necessity_evidence = annotation["necessityEvidence"].as_array().into_iter().flatten()
-                    .filter_map(|reference| reference.as_str().map(str::to_owned)).collect();
-            }
-        }
-    }
+    repeat_annotations(timing, lanes, retry_attempts, &mut nodes);
     Some(TurnTimingDependencyGraph {
         schema_version: 2, complete: reasons.is_empty(), includes_descendants: false,
         clock_domain_id: timeline.clock_domain_id.clone(), started_at_ns: timeline.started_at_ns,

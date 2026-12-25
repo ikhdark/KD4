@@ -5,6 +5,10 @@ use crate::session::step_context::StepContext;
 use crate::tools::context::ToolPayload;
 use crate::tools::router::ToolCall;
 use crate::tools::router::ToolRouter;
+use crate::tools::context::ToolInvocation;
+use crate::tools::flat_tool_name;
+use crate::tools::handlers::ParsedFunctionArguments;
+use crate::tools::registry::ToolRegistry;
 
 /// What a call observes, and how its command may hold the workspace lease.
 pub(crate) type WorkspaceAdmission = (
@@ -147,4 +151,57 @@ pub(in crate::tools::parallel) async fn executed_workspace_classification(
 pub(in crate::tools::parallel) fn is_passive_workspace_poll(router: &ToolRouter, call: &ToolCall) -> bool {
     router.semantic_tool_name(&call.tool_name) == codex_tools::ToolName::plain("write_stdin")
         && router.permits_shared_workspace_observation(call)
+}
+
+impl ToolRegistry {
+    pub(in crate::tools) async fn reanalyze_rewritten_input(
+        &self,
+        invocation: &ToolInvocation,
+        hook_input_notice: &Option<String>,
+        attempt: &mut codex_conversation::operation_history::OperationAttempt,
+        parsed_function_arguments: &Option<ParsedFunctionArguments>,
+        rewritten_source_dependencies: &mut Option<
+            std::collections::BTreeSet<codex_conversation::tool_history::SourceDependencyV1>,
+        >,
+    ) -> bool {
+        let hook_rewrote_input = hook_input_notice.is_some();
+        if hook_rewrote_input {
+            *attempt = self.capture_operation_attempt(invocation).await;
+            let name = flat_tool_name(&invocation.tool_name);
+            if crate::tool_history::tool_observes_workspace(name.as_ref()) {
+                *rewritten_source_dependencies = Some(
+                    if let Some(native_cwd) = crate::tools::parallel::native_workspace_analysis_cwd(
+                        &invocation.step_context,
+                        &invocation.payload,
+                    ) {
+                        let name = name.into_owned();
+                        let payload = invocation.payload.clone();
+                        let parsed_arguments = parsed_function_arguments.clone();
+                        match codex_command_analysis::run_blocking_command_analysis(move || {
+                            crate::tool_history::source_dependencies_for_tool_call_with_parsed_arguments(
+                                &name,
+                                &payload,
+                                parsed_arguments.as_ref().and_then(|parsed| parsed.value().ok()),
+                                native_cwd.as_path(),
+                                true,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(dependencies) => dependencies,
+                            Err(error) => {
+                                tracing::warn!(target: crate::tools::registry::LOG_TARGET, %error, "hook-rewritten workspace dependencies are unscoped");
+                                Default::default()
+                            }
+                        }
+                    } else {
+                        // No host-native read authority: keep an authoritative,
+                        // unscoped override rather than reusing the old payload.
+                        Default::default()
+                    },
+                );
+            }
+        }
+        hook_rewrote_input
+    }
 }

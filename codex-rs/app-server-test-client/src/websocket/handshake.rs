@@ -1,6 +1,9 @@
 //! Owns connecting with redirects and retries until a deadline.
 
 use std::time::Duration;
+use anyhow::Context;
+use std::time::Instant;
+use url::Url;
 
 pub(super) fn websocket_connect_retry_delay(error: &tungstenite::Error) -> Option<Duration> {
     match error {
@@ -40,5 +43,72 @@ pub(super) fn websocket_connect_retry_delay(error: &tungstenite::Error) -> Optio
             )
         }
         _ => None,
+    }
+}
+
+pub(super) async fn connect_until_deadline(
+    deadline: Instant,
+    url: String,
+) -> std::prelude::v1::Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    anyhow::Error,
+> {
+    let mut last_error = None;
+    let result = tokio::time::timeout_at(deadline.into(), async {
+        loop {
+            let mut target = url.clone();
+            // Blocking tungstenite::connect followed up to three redirects.
+            for redirect in 0..=3 {
+                match tokio_tungstenite::connect_async_with_config(
+                    target.as_str(),
+                    None,
+                    true,
+                )
+                .await
+                {
+                    Ok((socket, _response)) => return Ok(socket),
+                    Err(tokio_tungstenite::tungstenite::Error::Http(response))
+                        if response.status().is_redirection() && redirect < 3 =>
+                    {
+                        let location = response
+                            .headers()
+                            .get("Location")
+                            .and_then(|location| location.to_str().ok())
+                            .and_then(|location| {
+                                let base = Url::parse(&target).ok()?;
+                                let next = base.join(location).ok()?;
+                                // As in tungstenite::connect, never follow a TLS
+                                // redirect onto a plaintext connection.
+                                if base.scheme() == "wss" && next.scheme() != "wss" {
+                                    return None;
+                                }
+                                Some(next)
+                            });
+                        let Some(location) = location else {
+                            return Err(tokio_tungstenite::tungstenite::Error::Http(
+                                response,
+                            ));
+                        };
+                        target = location.to_string();
+                    }
+                    Err(error) => {
+                        let Some(delay) = websocket_connect_retry_delay(&error) else {
+                            return Err(error);
+                        };
+                        last_error = Some(error);
+                        tokio::time::sleep(delay).await;
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    match result {
+        Ok(result) => result.map_err(anyhow::Error::from),
+        Err(error) => Err(last_error
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| error.into()))
+        .context("websocket connection deadline expired"),
     }
 }

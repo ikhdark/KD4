@@ -2,6 +2,7 @@
 
 mod pending_spill;
 mod storage_failure;
+mod termination_receipt;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,7 +33,6 @@ use crate::cell_actor::CompletionCommit;
 use crate::runtime::StoredValue;
 use crate::runtime::stored_values_with_writes_within_limits;
 use pending_spill::PendingTerminalSpill;
-use pending_spill::TERMINAL_SPILL_TIMEOUT;
 use storage_failure::StoreCommitFailure;
 use storage_failure::snapshot_precommit_timeout;
 use storage_failure::storage_failure_event;
@@ -52,6 +52,7 @@ impl<D: SessionRuntimeDelegate> RuntimeCellHost<D> {
         let bytes = Arc::clone(&self.inner.spill_bytes).try_acquire_many_owned(weight).ok()?;
         Some((job, bytes))
     }
+
 }
 
 impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
@@ -449,74 +450,7 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
         let mut finalized_termination = None;
         // Nested callbacks have settled before this hook. Retain cancellation
         // evidence, but snapshot only committed values, never this cell's writes.
-        if let Some(terminal) = &event
-            && matches!(terminal.as_ref(), CellEvent::Terminated { .. })
-            && let Some(durable) = self.inner.durable_state.get().cloned()
-        {
-            let deadline = tokio::time::Instant::now() + TERMINAL_SPILL_TIMEOUT;
-            let admission = async {
-                let gate = Arc::clone(&self.inner.commit_gate).lock_owned().await;
-                let values = self.inner.stored_values.lock().await.clone();
-                (gate, values)
-            };
-            let result = match tokio::time::timeout_at(deadline, admission).await {
-                Ok((gate, values)) if tokio::time::Instant::now() < deadline => {
-                    let call_id = self.parent_tool_call_id.clone();
-                    let cell_id = self.cell_id.to_string();
-                    let terminal = Arc::clone(terminal);
-                    let publication = self.inner.storage_tasks.spawn_blocking(move || {
-                        let _gate = gate;
-                        let expired = || "snapshot publication deadline expired before commit".into();
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(expired());
-                        }
-                        let staged = durable.stage(call_id, values, cell_id, terminal, HashMap::new())?;
-                        // Gate custody permits staging, not publication. Once
-                        // this decision passes, the blocking owner must settle.
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(expired());
-                        }
-                        durable.publish(staged)
-                    });
-                    match tokio::time::timeout_at(deadline, publication).await {
-                        Ok(Ok(result)) => result,
-                        result => Err(format!("{result:?}")),
-                    }
-                }
-                _ => Err(
-                    "snapshot publication admission expired; no publisher was started".to_string(),
-                ),
-            };
-            if let Err(reason) = result {
-                // Only a changed termination receipt must go back to the actor.
-                // Its active permit still bounds outstanding close preparations.
-                let Some(original) = event.take() else {
-                    unreachable!("termination has a receipt");
-                };
-                let prep = {
-                    let original = Arc::clone(&original);
-                    self.inner.storage_tasks.spawn_blocking(move || {
-                        let mut annotated = original.as_ref().clone();
-                        if let CellEvent::Terminated { content_items } = &mut annotated {
-                            content_items.push(OutputItem::Text { text: format!(
-                                "Termination receipt durability is unconfirmed ({reason}); do not replay external effects."
-                            ) });
-                        }
-                        Arc::new(annotated)
-                    })
-                };
-                match prep.await {
-                    Ok(receipt) => {
-                        finalized_termination = Some(Arc::clone(&receipt));
-                        event = Some(receipt);
-                    }
-                    Err(error) => {
-                        tracing::error!(target: super::TRACE_TARGET, %error, "termination receipt preparation failed");
-                        event = Some(original);
-                    }
-                }
-            }
-        }
+        self.persist_termination(&mut event, &mut finalized_termination).await;
         // Pending spills share the live receipt and are charged against separate
         // job and byte admission. Do not evict old receipts for temporary bytes.
         let pending_yield_items = state.take_terminal_yield().await;
@@ -589,27 +523,7 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
         self.cell_permit.lock().await.take();
         self.inner.spawn_spill_cleanup(retired_spills);
         self.inner.delegate.cell_closed(&self.cell_id);
-        if let Some((mut pending, admission)) = pending_spill {
-            let source = Arc::clone(&pending.inline);
-            let bytes = pending.bytes;
-            let storage_tasks = self.inner.storage_tasks.clone();
-            let byte_budget = Arc::clone(&self.inner.spill_bytes);
-            let spill = self.inner.storage_tasks.spawn_blocking(move || {
-                (source.spill(&storage_tasks, &byte_budget), admission)
-            });
-            let settled = tokio::time::timeout(TERMINAL_SPILL_TIMEOUT, spill).await;
-            let replacement = match &settled {
-                Ok(Ok((Ok(Some(spilled)), _))) => (Arc::clone(spilled), 0),
-                Ok(Ok((Err(error), _))) => {
-                    tracing::warn!(target: super::TRACE_TARGET, %error, bytes, "terminal cache spill failed; retaining inline");
-                    (Arc::clone(&pending.inline), bytes)
-                }
-                _ => (Arc::clone(&pending.inline), bytes),
-            };
-            // A timed-out worker owns cleanup, not cache publication. Keep any
-            // returned admission until the pending entry settles.
-            pending.finish(replacement);
-        }
+        self.finish_spill(pending_spill).await;
         finalized_termination
     }
 }

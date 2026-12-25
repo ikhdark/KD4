@@ -346,7 +346,6 @@ async fn finish_successful_task_if_unblocked_tx(
     Ok(())
 }
 
-
 async fn transition_attempt_to_needs_main_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     attempt: &Attempt,
@@ -382,4 +381,24 @@ pub(super) async fn pending_gate_count(
     .bind(encode(&verification)?)
     .fetch_one(&mut **transaction)
     .await?)
+}
+
+pub(super) async fn load_current_gates_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment_id: AssignmentId,
+    current_attempt: &Attempt,
+) -> Result<Vec<AgentGate>, StoreError> {
+    let mut gates = gates::load_gates_tx(transaction, assignment_id).await?;
+    for gate in &mut gates {
+        if GateKind::ATTEMPT_SCOPED.contains(&gate.kind)
+            && gate.status.is_sealed()
+            && !gates::matches_verdict_tx(transaction, current_attempt.attempt_id, gate).await?
+        {
+            gate.status = GateStatus::Pending;
+            gate.sealed_at = None;
+            gate.sealed_receipt_attempt_id = None;
+            gate.reason = "current attempt has no matching gate verdict".into();
+        }
+    }
+    Ok(gates)
 }

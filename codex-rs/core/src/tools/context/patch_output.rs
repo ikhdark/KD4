@@ -1,3 +1,5 @@
+mod added_line_advisories;
+
 use codex_code_mode::{PatchChangeKind, PatchOutcome};
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseInputItem;
@@ -10,6 +12,7 @@ use codex_tools::ToolOutput;
 use codex_tools::ToolPayload;
 
 use super::function_tool_response;
+use added_line_advisories::scan_added_lines;
 
 pub struct ApplyPatchToolOutput {
     pub text: String,
@@ -215,56 +218,7 @@ impl ApplyPatchToolOutput {
             .collect();
         // Repeated sections can break and then repair one file. Compare its
         // original preimage to its final committed bytes, not intermediate writes.
-        let syntax_deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
-        let mut syntax_budget_reported = false;
-        for (path, (before_path, before, after, display_diff)) in syntax_changes {
-            let diff =
-                display_diff.unwrap_or_else(|| similar::TextDiff::from_lines(before, after));
-            // Match the LF-based coordinates of the published unified diff.
-            for hunk in diff.unified_diff().context_radius(0).iter_hunks() {
-                for change in hunk.iter_changes() {
-                    if change.tag() != similar::ChangeTag::Insert {
-                        continue;
-                    }
-                    let text = change.value().trim_end_matches(['\r', '\n']);
-                    let mut kinds = Vec::new();
-                    if text.ends_with([' ', '\t']) {
-                        kinds.push("trailing_whitespace");
-                    }
-                    let indentation =
-                        &text[..text.len() - text.trim_start_matches([' ', '\t']).len()];
-                    if indentation.contains(" \t") {
-                        kinds.push("space_before_tab");
-                    }
-                    if ["<<<<<<<", "=======", ">>>>>>>", "|||||||"]
-                        .iter()
-                        .any(|marker| {
-                            text.strip_prefix(marker).is_some_and(|rest| {
-                                rest.is_empty() || rest.starts_with(char::is_whitespace)
-                            })
-                        })
-                    {
-                        kinds.push("conflict_marker");
-                    }
-                    for kind in kinds {
-                        diagnostics.push(serde_json::json!({
-                            "path": path, "line": change.new_index().unwrap_or(0) + 1,
-                            "kind": kind,
-                        }));
-                    }
-                }
-            }
-            if let Some(warning) = codex_tool_artifacts::source::code_sections::syntax_regression(
-                &before_path.to_string_lossy(),
-                &path.to_string_lossy(),
-                before,
-                after,
-                syntax_deadline,
-                &mut syntax_budget_reported,
-            ) {
-                diagnostics.push(warning);
-            }
-        }
+        scan_added_lines(&mut diagnostics, syntax_changes);
         Self {
             text,
             success,

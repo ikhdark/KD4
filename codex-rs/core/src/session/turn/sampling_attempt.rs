@@ -77,6 +77,7 @@ use super::terminal_read_delivery;
 use crate::tools::parallel::required_terminal::RequiredToolTerminal;
 use futures::FutureExt;
 use crate::session::turn::background_completions::BackgroundCommandCompletion;
+use crate::session::response_diagnostics::publish_provider_notices;
 
 #[derive(Default)]
 pub(super) struct SamplingAttemptProgress {
@@ -675,7 +676,7 @@ pub(super) fn try_run_sampling_request<'a>(
                 ResponseEvent::ServerReasoningIncluded(_) => {}
                 ResponseEvent::RateLimits(snapshot) => {
                     // Publish each keyed family before another update selects a different bucket.
-                    sess.update_rate_limits(&turn_context, snapshot).await;
+                    publish_provider_notices(&sess, &turn_context, snapshot).await;
                 }
                 ResponseEvent::Completed {
                     response_id,

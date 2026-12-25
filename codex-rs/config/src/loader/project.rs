@@ -1,6 +1,6 @@
 //! Loading the .codex layers between the project root and cwd in precedence order.
 
-mod boundary;
+pub(super) mod boundary;
 mod denied_keys;
 mod discovery;
 mod trust;
@@ -19,7 +19,6 @@ use std::io;
 use std::path::Path;
 use toml::Value as TomlValue;
 pub use trust::project_trust_key;
-pub(super) use boundary::merge_project_discovery_layer;
 pub(super) use trust::ProjectTrustContext;
 pub(super) use trust::project_trust_context;
 use denied_keys::project_ignored_config_keys_warning;

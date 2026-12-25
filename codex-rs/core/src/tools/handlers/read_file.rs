@@ -11,7 +11,6 @@ use serde_json::json;
 
 use crate::FunctionCallError;
 use crate::tools::command_output_artifact::CanonicalOutputArtifact;
-use crate::tools::command_output_artifact::RECOVERY_AGGREGATE_TOKEN_CEILING;
 use crate::tools::command_output_artifact::ToolOutputSelector;
 use codex_tool_artifacts::select_current_file_snapshot;
 use crate::tools::command_output_artifact::select_file_snapshot_with_ceiling;
@@ -34,11 +33,11 @@ use codex_tool_artifacts::source::snapshot::{file_snapshot, file_recovery_recipe
 use structure::FileSelector;
 use acquisition::EnvironmentFileRead;
 use budget::DEFAULT_FILE_READ_TOKEN_CEILING;
-use budget::MIN_FILE_READ_PREVIEW_TOKENS;
 use projection::file_projection_fits;
 use snapshot::create_backed_snapshot;
 use snapshot::snapshot_failure;
 use snapshot::without_snapshot;
+use budget::choose_budget;
 mod acquisition;
 mod arguments;
 mod budget;
@@ -255,42 +254,14 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
                 && html_outside_workspace(&invocation, &environment_id, &resolved_path);
             // Display-sized continuations remain useful for direct model reads.
             // Script selection itself uses a fixed byte cap, not this budget.
-            let output_budget = match &invocation.source {
-                ToolCallSource::CodeMode { cell_id, .. } => invocation
-                    .session
-                    .services
-                    .code_mode_service
-                    .output_budget(cell_id),
-                _ => {
-                    let policy: codex_protocol::protocol::TruncationPolicy =
-                        turn.model_info.truncation_policy.into();
-                    Some(invocation.step_context.model_output_token_limit(
-                        &invocation.session,
-                        policy.token_budget(),
-                    ).await)
-                }
-            }
-            .unwrap_or(RECOVERY_AGGREGATE_TOKEN_CEILING);
-            // Tiny/zero projections must not disable data processing inside JS.
-            // Reserve space for file metadata, page handles, and the exec wrapper.
-            let token_ceiling = if script_consumer {
-                output_budget.max(2_000).saturating_sub(1_000)
-            } else {
-                output_budget.saturating_sub(256)
-            }
-            .min(RECOVERY_AGGREGATE_TOKEN_CEILING.saturating_sub(1_000));
-            let default_preview = !explicit_selection
-                && !matches!(environment_id.as_str(), "host-context");
-            let selection_ceiling = if default_preview {
-                if script_consumer {
-                    token_ceiling
-                        .clamp(MIN_FILE_READ_PREVIEW_TOKENS, DEFAULT_FILE_READ_TOKEN_CEILING)
-                } else {
-                    token_ceiling.min(DEFAULT_FILE_READ_TOKEN_CEILING)
-                }
-            } else {
-                token_ceiling
-            };
+            let (token_ceiling, default_preview, selection_ceiling) = choose_budget(
+                &invocation,
+                script_consumer,
+                turn,
+                &environment_id,
+                explicit_selection,
+            )
+            .await;
             let structure_path = if module_resolution.is_some() { resolved_path.clone() } else { args.path.clone() };
             let if_source_hash = args.if_source_hash;
             let expected_hash = if_source_hash.clone();

@@ -3,6 +3,9 @@
 use std::sync::Arc;
 
 use crate::turn_timing::TurnTimingState;
+use crate::tools::context::ToolInvocation;
+use crate::tools::flat_tool_name;
+use crate::tools::handlers::ParsedFunctionArguments;
 
 tokio::task_local! {
     static PRECOMPUTED_PROJECTION_SOURCE_DEPENDENCIES:
@@ -69,4 +72,33 @@ where
             fallback()
         }
     }
+}
+
+pub(super) async fn resolve_dependencies(
+    invocation: &ToolInvocation,
+    parsed_function_arguments: Option<&ParsedFunctionArguments>,
+    source_dependencies_override: Option<
+        &std::collections::BTreeSet<codex_conversation::tool_history::SourceDependencyV1>,
+    >,
+) -> std::collections::BTreeSet<codex_conversation::tool_history::SourceDependencyV1> {
+    let native_cwd = crate::tools::parallel::native_workspace_analysis_cwd(
+        &invocation.step_context, &invocation.payload,
+    );
+    let source_dependencies = resolve_projection_source_dependencies(
+        &invocation.step_context.turn.turn_timing_state,
+        source_dependencies_override.cloned(),
+        precomputed_projection_source_dependencies(),
+        || {
+            crate::tool_history::source_dependencies_for_tool_call_with_parsed_arguments(
+                flat_tool_name(&invocation.tool_name).as_ref(),
+                &invocation.payload,
+                parsed_function_arguments.and_then(|parsed| parsed.value().ok()),
+                native_cwd.as_ref()
+                    .unwrap_or(&invocation.step_context.turn.config.cwd).as_path(),
+                native_cwd.is_some(),
+            )
+        },
+    )
+    .await;
+    source_dependencies
 }

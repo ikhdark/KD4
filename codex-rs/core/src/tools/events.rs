@@ -1,7 +1,9 @@
 //! ToolEmitter: which event each stage of a tool produces.
 
 mod command;
+mod command_effects;
 mod patch;
+mod turn_diff;
 
 use crate::FunctionCallError;
 use crate::session::BackgroundCommandAppendReceipt;

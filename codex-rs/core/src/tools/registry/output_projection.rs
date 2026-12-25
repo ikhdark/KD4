@@ -15,6 +15,8 @@ mod rendering;
 mod source_dependencies;
 mod cell_paging;
 mod response_text;
+mod canonical_storage;
+mod recovery_notice;
 
 use std::sync::Arc;
 use codex_protocol::models::ResponseInputItem;
@@ -27,9 +29,7 @@ use codex_tools::ToolProjectionInclusion;
 use codex_tools::ToolProjectionV1;
 use codex_utils_output_truncation::approx_token_count;
 use serde_json::Value;
-use crate::tools::command_output_artifact::attach_canonical_output_artifact;
 
-use admission::admission_only_artifact_is_profitable;
 pub(super) use admission::admission_tracking_enabled;
 pub(crate) use crate::tools::registry::output_projection::source_dependencies::precomputed_projection_source_dependencies;
 pub(super) use admission::projection_admission_required;
@@ -51,6 +51,8 @@ use crate::tools::registry::output_projection::response_text::projected_response
 use rendering::render_projection_with_exact_metrics;
 use rendering::serialize_projection_fragments;
 use rendering::refresh_omitted_sections;
+use canonical_storage::persist_canonical;
+use recovery_notice::overflow_notice;
 
 const MIN_PROJECTION_ENVELOPE_TOKENS: usize = 64;
 
@@ -178,66 +180,17 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
     // has the complete canonical output to work from.
     // Small, complete admission-only outputs stay inline: nothing needs to
     // recover them and a receipt would not be smaller than the output.
-    let lazy_inline_admission = materialization == ProjectionMaterialization::AdmissionOnly
-        && !canonical_artifact_required
-        && !admission_only_artifact_is_profitable(&canonical);
-    let persisted_artifact =
-        if (materialization == ProjectionMaterialization::InlineCarrier && recovery_owner.is_none())
-            || lazy_inline_admission {
-            None
-        } else {
-            let existing_artifact_id = essential_inline
-                .get("raw_output_artifact_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let mut artifact_created = recovery_owner.is_some() || existing_artifact_id.is_none();
-            let artifact = if let Some(owner) = recovery_owner {
-                owner.create_source_snapshot_artifact(origin_call_id.clone(), Arc::new(canonical.clone()), None).await
-            } else if let Some(artifact_id) = existing_artifact_id {
-                let attached = attach_canonical_output_artifact(&codex_home, &thread_id, &artifact_id, &canonical)
-                    .await;
-            if attached.complete && attached.retained_bytes == canonical.exact_bytes {
-                attached
-            } else {
-                // A cumulative stream and this poll's packet are different
-                // coordinate spaces. Never weaken exact-byte attachment.
-                artifact_created = true;
-                crate::tools::command_output_artifact::create_tool_history_output_artifact(
-                    &codex_home,
-                    &thread_id,
-                    &canonical,
-                )
-                .await
-            }
-        } else {
-            crate::tools::command_output_artifact::create_tool_history_output_artifact(
-                &codex_home,
-                &thread_id,
-                &canonical,
-            )
-            .await
-        };
-        let artifact_id = artifact.artifact_id();
-        if let Some(artifact_id) = artifact_id
-            && artifact.complete
-            && artifact.retained_bytes == canonical.exact_bytes
-            && artifact.unavailable_ranges.is_empty()
-            && (artifact_created
-                || crate::tools::command_output_artifact::protect_active_tool_history_artifact(
-                    &codex_home,
-                    &thread_id,
-                    &artifact_id,
-                    canonical.exact_bytes,
-                    &canonical.sha256,
-                )
-                .await
-                .is_ok())
-        {
-            Some((artifact, artifact_id, artifact_created))
-        } else {
-            None
-        }
-    };
+    let persisted_artifact = persist_canonical(
+        &essential_inline,
+        &origin_call_id,
+        &codex_home,
+        &thread_id,
+        &canonical,
+        canonical_artifact_required,
+        recovery_owner,
+        materialization,
+    )
+    .await;
     let preserve_non_text_content = !preserved_content.is_empty()
         && non_text_tokens <= applied_token_limit.saturating_sub(MIN_PROJECTION_ENVELOPE_TOKENS);
     let retained_non_text_tokens = if preserve_non_text_content {
@@ -689,27 +642,15 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
     // Mandatory controls can exceed a soft request. A hard history cut
     // would corrupt their JSON and could falsely acknowledge a merged read.
     // Keep only a complete recovery identity when the carrier cannot fit.
-    let history_overflow = bounded.rendered().len() > direct_history_bytes;
-    let projection_truncated = projection_truncated || history_overflow;
-    let (bounded, drained_content, deterministic_continuation_receipt) =
-        if history_overflow {
-            let mut compact = bounded.envelope()?.clone();
-            compact.result = serde_json::json!({"selected_text":""});
-            compact.omitted_sections = compact.sections.iter().map(|section| section.id.clone()).collect();
-            let notice = serde_json::json!({"complete":false,"output_truncated":true,
-                "artifact_id":artifact_id,"recovery_tool":"read_tool_output"});
-            let rendered = [
-                notice.to_string(),
-                serde_json::json!({"artifact_id":artifact_id,"complete":false}).to_string(),
-                serde_json::json!({"artifact_id":artifact_id}).to_string(),
-                r#"{"complete":false}"#.to_owned(), "{}".to_owned(),
-            ].into_iter().find(|s| s.len() <= direct_history_bytes).unwrap_or_default();
-            compact.model_bytes = rendered.len() as u64;
-            compact.model_approximate_tokens = approx_token_count(&rendered) as u64;
-            (BoundedModelProjection::Envelope { envelope: Box::new(compact), rendered }, Vec::new(), None)
-        } else {
-            (bounded, drained_content, deterministic_continuation_receipt)
-        };
+    let (projection_truncated, bounded, drained_content, deterministic_continuation_receipt) =
+        overflow_notice(
+            direct_history_bytes,
+            projection_truncated,
+            &artifact_id,
+            bounded,
+            drained_content,
+            deterministic_continuation_receipt,
+        )?;
     let final_envelope = bounded.envelope()?;
     let omitted_section_count = final_envelope.omitted_sections.len() as u64;
     let projection_truncated = projection_truncated

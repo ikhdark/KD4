@@ -41,6 +41,7 @@ mod environment;
 mod failure;
 pub(crate) mod interaction;
 mod launch;
+mod launch_approval;
 mod observation;
 mod registration;
 mod startup_cleanup;

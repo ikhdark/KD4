@@ -6,6 +6,10 @@ use codex_protocol::protocol::StreamErrorEvent;
 use codex_protocol::protocol::TurnModerationMetadataEvent;
 
 use crate::session::*;
+use crate::session::session::Session;
+use crate::session::turn_context::TurnContext;
+use std::sync::Arc;
+use tracing::info;
 
 impl Session {
     pub(in crate::session) async fn send_response_diagnostic(
@@ -109,4 +113,12 @@ impl Session {
         });
         self.send_event(turn_context, event).await;
     }
+}
+
+pub(super) async fn publish_provider_notices(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    snapshot: codex_protocol::protocol::RateLimitSnapshot,
+) {
+    sess.update_rate_limits(turn_context, snapshot).await;
 }

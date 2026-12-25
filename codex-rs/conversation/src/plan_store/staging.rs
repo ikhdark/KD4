@@ -1,3 +1,7 @@
+mod checked_delivery;
+mod input_pins;
+mod step_revisions;
+
 use super::APPROVED_PLAN_ID_PREFIX;
 use crate::plan_store::removed_steps::account_for_removed_steps;
 use super::mapped_requirement_ids;
@@ -13,6 +17,9 @@ use codex_protocol::plan_tool::UpdatePlanArgs;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use checked_delivery::certify_checked_delivery;
+use input_pins::retain_cited_inputs;
+use step_revisions::advance_step_revisions;
 
 impl PlanStore {
     /// Prepare an update without publishing the plan or its revision.
@@ -206,36 +213,13 @@ impl PlanStore {
         // Anchor a checklist to the authentic request, not to its summary.
         // A replacement can start new work after a plan persisted across turns.
         // Retirement still requires the existing scope-authorization path.
-        if anchor_input && let Some(inputs) = &scope_inputs {
-            for pinned in &inputs.initial_pins {
-                if let Some(source) = &pinned.source {
-                    Arc::make_mut(&mut lineage).retain_input(pinned.text.clone(), source.clone())
-                        .map_err(|error| format!("could not identify accepted requirement: {error}"))?;
-                }
-            }
-        }
-        if !pin.is_empty() {
-            let inputs = scope_inputs.as_ref().ok_or(
-                "pinning requires authentic accepted user input; no changes were made"
-            )?;
-            for pinned in pin {
-                if pinned.text.trim().is_empty() {
-                    return Err("pinned requirement text cannot be empty; no changes were made".into());
-                }
-                let source = pinned.source.or_else(|| inputs.latest_source());
-                let source = source.as_ref().filter(|reference| inputs.permits(
-                    reference, scope_change_reviewed_revision.as_deref(),
-                )).ok_or_else(|| format!(
-                    "pin source must cite authentic accepted user text, reconciled with later input; no changes were made. Available input provenance: {}",
-                    inputs.reconciliation(
-                        source.as_ref().map(|reference| reference.input_id.as_str()),
-                        source.as_ref().map(|reference| reference.sha256.as_str()),
-                    )
-                ))?;
-                Arc::make_mut(&mut lineage).retain_input(pinned.text, source.clone())
-                    .map_err(|error| format!("could not identify pinned requirement: {error}"))?;
-            }
-        }
+        retain_cited_inputs(
+            anchor_input,
+            pin,
+            scope_change_reviewed_revision,
+            &scope_inputs,
+            &mut lineage,
+        )?;
         if let Some(inventory) = inventory {
             Arc::make_mut(&mut lineage).reconcile_inventory(inventory, &validated_receipts, &verified_worker_proofs)?;
         }
@@ -310,27 +294,7 @@ impl PlanStore {
         // A checked final status can certify the checklist's own input in
         // this CAS. Never infer closure for summaries, extra pins, approved
         // plans, replaced steps, inventory, or a different turn's request.
-        if checked_delivery && !next.plan.is_empty() && !lineage.lineage_gap
-            && lineage.requirements.len() == next.plan.len() + 1
-            && next.plan.iter().all(|step| {
-                let id = lineage.step_id(&step.step);
-                step.status == StepStatus::Completed
-                    && lineage.step_requirements.get(&id).is_some_and(|ids| ids.as_slice() == [id.as_str()])
-                    && lineage.requirements.get(&id).is_some_and(|row|
-                        row.text == step.step && row.source.is_none() && row.inventory.is_none()
-                            && row.superseded_reason.is_none())
-            })
-            && let Some(inputs) = &scope_inputs
-            && let [input] = inputs.initial_pins.as_slice()
-            && let Some(source) = input.source.as_ref()
-            && inputs.latest_source().as_ref() == Some(source)
-            && let Ok(id) = PlanLineage::input_id(&input.text, source)
-            && lineage.requirements.get(&id).is_some_and(|row|
-                row.source.as_ref() == Some(source) && row.text == input.text
-                    && row.inventory.is_none() && row.superseded_reason.is_none())
-        {
-            resolve.push(id);
-        }
+        certify_checked_delivery(checked_delivery, &mut resolve, scope_inputs, &lineage, &next);
         if !resolve.is_empty() {
             let lineage = Arc::make_mut(&mut lineage);
             let mut descendants_completed = HashMap::<&str, bool>::new();
@@ -384,34 +348,7 @@ impl PlanStore {
                 }
             }
         }
-        if let Some(previous) = &current.plan {
-            let previous_steps = previous
-                .plan
-                .iter()
-                .map(|step| (guard.lineage.step_id(&step.step), step))
-                .collect::<HashMap<_, _>>();
-            for step in &next.plan {
-                let id = lineage.step_id(&step.step);
-                if previous_steps.get(&id).is_some_and(|old| {
-                    *old != step
-                        || guard.lineage.step_requirements.get(&id)
-                            != lineage.step_requirements.get(&id)
-                }) {
-                    let version = guard
-                        .lineage
-                        .step_revisions
-                        .get(&id)
-                        .copied()
-                        .unwrap_or_default();
-                    Arc::make_mut(&mut lineage).step_revisions.insert(
-                        id,
-                        version
-                            .checked_add(1)
-                            .ok_or("plan step revision exhausted")?,
-                    );
-                }
-            }
-        }
+        advance_step_revisions(&guard, &current, &mut lineage, &next)?;
         // Checklist equality does not imply graph equality: a retained pending
         // step can acquire a resolved requirement without changing any row.
         // Visible changes are normalized by commit; avoid aggregating twice.

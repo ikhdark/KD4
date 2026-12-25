@@ -1,13 +1,16 @@
 //! Project retained observations into terminal measurement and recovery evidence.
 
+mod recovery_assertions;
+mod request_rows;
+
 use std::collections::BTreeMap;
 
-use codex_protocol::protocol::{TurnTimingModelRequest, TurnTimingRequestDiagnosticsStatus};
+use codex_protocol::protocol::TurnTimingModelRequest;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Capture, REQUEST_ANNOTATION_FIELDS, text};
-use super::{AttemptRetention, ModelAttemptOutcome, RecoveryOutcome};
+use super::{Capture, text};
+use super::{ModelAttemptOutcome, RecoveryOutcome};
 use crate::turn_timing::labels::RetryPhase;
 
 fn digest(value: &impl serde::Serialize) -> Option<String> {
@@ -22,49 +25,7 @@ impl Capture {
     pub(in crate::turn_timing) fn snapshot(&self, requests: &[TurnTimingModelRequest], duration_ns: u128,
                           clock: Option<&str>, scope: &str, retries: &Value) -> (Option<Value>, Option<Value>) {
         if !self.enabled { return (None, None); }
-        let mut annotations = Vec::new();
-        let direct_context = requests.iter().any(|request| request.logical_context_sha256.is_some());
-        let mut previous: Option<(&TurnTimingModelRequest, String)> = None;
-        for request in requests {
-            let Some(id) = &request.sampling_request_id else { continue; };
-            let mut row = json!({"samplingRequestId":id});
-            if let Some(annotation) = self.annotations.get(id) {
-                for &field in REQUEST_ANNOTATION_FIELDS {
-                    if let Some(value) = annotation.get(field) {
-                        row[field] = value.clone();
-                    }
-                }
-            }
-            // These are full logical-prompt provenance hashes, never WS delta
-            // hashes or token-volume guesses. Ordinary history growth counts.
-            let context = if direct_context { request.logical_context_sha256.clone() } else {
-                request.request_token_categories.as_ref()
-                .filter(|_| request.request_diagnostics_status == TurnTimingRequestDiagnosticsStatus::Complete)
-                .filter(|categories| !categories.prompt_section_sha256.is_empty())
-                .and_then(|categories| digest(&categories.prompt_section_sha256))
-            };
-            if let Some(context) = context {
-                row["contextSha256"] = json!(context);
-                row["contextBasis"] = json!(if direct_context { super::LOGICAL_CONTEXT_BASIS }
-                    else { "full_logical_prompt_section_hashes_v1" });
-                if let Some((prior, before)) = &previous {
-                    if prior.completed_ms.zip(request.dispatch_ms).is_some_and(|(end, start)| end <= start) {
-                        row["contextChange"] = if before == &context { Value::Null } else { json!({
-                            "previousRequestId":prior.sampling_request_id, "beforeSha256":before,
-                            "afterSha256":context, "reason":"logical_prompt_components_changed",
-                            "evidenceRef":if direct_context { format!("native:logical_context_sha256:{id}") }
-                                else { format!("native:prompt_section_sha256:{id}") }
-                        }) };
-                    }
-                } else if annotations.is_empty() {
-                    row["contextChange"] = Value::Null;
-                }
-                previous = Some((request, context));
-            } else {
-                previous = None;
-            }
-            annotations.push(row);
-        }
+        let annotations = self.request_context_rows(requests);
         let mut attempts = self.attempts.values().cloned().collect::<Vec<_>>();
         // IDs index observations, not their order. Use the native turn clock
         // for both inventories, including decisions without a matching retry.
@@ -185,63 +146,7 @@ impl Capture {
                 "retryDecisions":retries,
                 "eventScope":"physical_model_retry_activity; other recovery mechanisms and causal delay require referenced evidence"}
         });
-        if let Some(evidence) = &self.recovery_evidence {
-            if let Some(labels) = evidence.get("events").and_then(Value::as_array)
-                && let Some(events) = recovery["events"].as_array_mut()
-            {
-                let mut event_indices = BTreeMap::new();
-                for (index, event) in events.iter().enumerate() {
-                    if let Some(id) = event["event_id"].as_str() {
-                        event_indices.entry(id.to_owned())
-                            .and_modify(|index| *index = None)
-                            .or_insert(Some(index));
-                    }
-                }
-                for label in labels {
-                    if let Some(event) = label["event_id"].as_str()
-                        .and_then(|id| event_indices.get(id).copied().flatten())
-                        .and_then(|index| events.get_mut(index))
-                        && let (Some(target), Some(source)) = (event.as_object_mut(), label.as_object())
-                    {
-                        for key in ["outcome","progress_evidence_ref","necessity","unnecessary","necessity_evidence_ref",
-                                    "operation_id","duplicate_of"] {
-                            if let Some(value) = source.get(key) { target.insert(key.to_owned(), value.clone()); }
-                        }
-                    }
-                }
-            }
-            for key in ["critical_path", "model_time_attribution_complete",
-                        "model_time_components_complete"] {
-                if let Some(value) = evidence.get(key) { recovery[key] = value.clone(); }
-            }
-        }
-        // A caller's completeness assertion cannot substitute for native
-        // inventory coverage or a reference on each explicit assessment.
-        let attempt_inventory_complete = recovery["scope_complete"] == true
-            && recovery["counter_saturated"] == false
-            && recovery["attempts"].as_array().is_some_and(|rows| rows.len() as u64 == self.actual_attempts);
-        let necessity_complete = self.recovery_evidence.as_ref()
-            .is_none_or(|evidence| evidence["necessity_complete"] != false)
-            && attempt_inventory_complete
-            && recovery["events_complete"] == true
-            && recovery["attempts"].as_array().is_some_and(|rows| rows.iter().all(referenced_necessity_label))
-            && recovery["events"].as_array().is_some_and(|rows| rows.iter().all(referenced_necessity_label));
-        recovery["necessity_complete"] = json!(necessity_complete);
-        // A vacuous or truncated retained set cannot establish turn-wide attribution.
-        let attribution_complete = attempt_inventory_complete
-            && self.actual_attempts != 0
-            && recovery["attempts"].as_array().is_some_and(|rows| rows.iter().all(|row| {
-                row["retention_status"] == AttemptRetention::Complete.as_str() && row["model_time_attribution"]["complete"] == true
-            }));
-        if attribution_complete && recovery["model_time_attribution_complete"] != false {
-            recovery["model_time_attribution_complete"] = json!(true);
-        } else {
-            for key in ["model_time_attribution_complete", "model_time_components_complete"] {
-                if recovery[key] == true {
-                    recovery[key] = json!(false);
-                }
-            }
-        }
+        self.recovery_assertions(&mut recovery);
         let with_parent = |row: &Value| {
             let mut row = row.clone();
             if let Some(parent) = row["cellId"].as_str().and_then(|id| self.nested_cell_parents.get(id)) {
@@ -306,4 +211,5 @@ impl Capture {
                 "semanticLabels":"explicit_referenced_assertions_not_automatic_waste_verdicts"}
         })), Some(recovery))
     }
+
 }

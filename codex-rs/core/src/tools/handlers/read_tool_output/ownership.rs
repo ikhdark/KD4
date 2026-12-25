@@ -259,3 +259,21 @@ async fn known_live_descendants(session: &Session) -> Vec<codex_protocol::Thread
     .filter(|known| *known != session.thread_id)
     .collect()
 }
+
+pub(super) async fn authorize_owner(
+    invocation: &ToolInvocation,
+    source_thread_id: codex_protocol::ThreadId,
+) -> Result<bool, FunctionCallError> {
+    let foreign_source = source_thread_id != invocation.session.thread_id;
+    if foreign_source {
+        // Possession of a child-private ID is not authority. Verify persisted
+        // spawn lineage, without waking or asking the producer to run again.
+        let subtree = invocation.session.services.agent_control
+            .list_live_agent_subtree_thread_ids(invocation.session.thread_id).await
+            .map_err(|error| FunctionCallError::RespondToModel(format!("cannot authorize artifact owner: {error}")))?;
+        if !subtree.contains(&source_thread_id) {
+            return Err(FunctionCallError::RespondToModel("source_thread_id must name this thread or its verified descendant; peer/ancestor/unrelated artifacts remain private".into()));
+        }
+    }
+    Ok(foreign_source)
+}

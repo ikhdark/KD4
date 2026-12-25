@@ -7,16 +7,14 @@ use std::time::Duration;
 
 use codex_protocol::protocol::TurnTiming;
 use codex_protocol::protocol::TurnTimingCounters;
-use codex_protocol::protocol::TurnTimingExclusive;
 use codex_protocol::protocol::TurnTimingGenerationPurpose;
-use codex_protocol::protocol::TurnTimingLocal;
-use codex_protocol::protocol::TurnTimingMilestones;
 use codex_protocol::protocol::TurnTimingModelRequest;
-use codex_protocol::protocol::TurnTimingPreFirstModelOutput;
-use codex_protocol::protocol::TurnTimingUnions;
 use codex_protocol::timing::prompt_token_residual;
 
+mod durations;
 pub(super) mod generation_diagnostics;
+mod measurement_evidence;
+mod milestones;
 
 use generation_diagnostics::{
     diagnostic_latency_aggregate, diagnostic_token_aggregate, generation_owner_count,
@@ -29,6 +27,8 @@ use super::TurnTimingSnapshot;
 use super::dependency;
 use super::duration_from_nanos;
 use super::clock::NANOS_PER_MILLISECOND;
+use durations::duration_totals;
+use milestones::milestone_rows;
 
 impl TurnTimingSnapshot {
     pub fn inclusive_duration(&self) -> Option<Duration> {
@@ -52,203 +52,8 @@ impl TurnTimingSnapshot {
         let inclusive_duration_ms = public_ms(profile.inclusive_duration_ns, &mut saturation_count);
         let machine_duration_ns = public_ns(profile.machine_duration_ns, &mut saturation_count);
         let machine_duration_ms = public_ms(profile.machine_duration_ns, &mut saturation_count);
-        let exclusive = TurnTimingExclusive {
-            model_only_ns: public_ns(profile.exclusive.model_only_ns, &mut saturation_count),
-            tool_only_ns: public_ns(profile.exclusive.tool_only_ns, &mut saturation_count),
-            model_plus_tool_ns: public_ns(
-                profile.exclusive.model_tool_overlap_ns,
-                &mut saturation_count,
-            ),
-            interactive_only_wait_ns: public_ns(
-                profile.exclusive.interactive_only_wait_ns,
-                &mut saturation_count,
-            ),
-            interactive_plus_machine_ns: public_ns(
-                profile.exclusive.interactive_machine_overlap_ns,
-                &mut saturation_count,
-            ),
-            retry_only_ns: public_ns(profile.exclusive.retry_only_ns, &mut saturation_count),
-            orchestration_ns: public_ns(profile.exclusive.orchestration_ns, &mut saturation_count),
-            standalone_work_ns: public_ns(
-                profile.exclusive.standalone_work_ns,
-                &mut saturation_count,
-            ),
-            finalization_ns: public_ns(profile.exclusive.finalization_ns, &mut saturation_count),
-            unclassified_ns: public_ns(profile.exclusive.unclassified_ns, &mut saturation_count),
-        };
-        let unions = TurnTimingUnions {
-            model_active_union_ns: public_ns(profile.unions.model_active_ns, &mut saturation_count),
-            model_active_union_ms: public_ms(profile.unions.model_active_ns, &mut saturation_count),
-            model_request_wait_union_ns: public_ns(
-                profile.unions.model_request_wait_ns,
-                &mut saturation_count,
-            ),
-            model_stream_wait_union_ns: public_ns(
-                profile.unions.model_stream_wait_ns,
-                &mut saturation_count,
-            ),
-            model_stream_processing_union_ns: public_ns(
-                profile.unions.model_stream_processing_ns,
-                &mut saturation_count,
-            ),
-            tool_active_union_ns: public_ns(profile.unions.tool_active_ns, &mut saturation_count),
-            tool_active_union_ms: public_ms(profile.unions.tool_active_ns, &mut saturation_count),
-            interactive_wait_union_ns: public_ns(
-                profile.unions.interactive_wait_ns,
-                &mut saturation_count,
-            ),
-        };
-        let local = TurnTimingLocal {
-            preparation_union_ns: public_ns(profile.local.preparation_ns, &mut saturation_count),
-            planning_union_ns: public_ns(profile.local.planning_ns, &mut saturation_count),
-            planning_exclusive_union_ns: public_ns(
-                profile
-                    .local
-                    .planning_ns
-                    .saturating_sub(profile.local.planning_compaction_overlap_ns),
-                &mut saturation_count,
-            ),
-            planning_compaction_overlap_union_ns: public_ns(
-                profile.local.planning_compaction_overlap_ns,
-                &mut saturation_count,
-            ),
-            compaction_union_ns: public_ns(profile.local.compaction_ns, &mut saturation_count),
-            persistence_union_ns: public_ns(profile.local.persistence_ns, &mut saturation_count),
-            serialization_union_ns: public_ns(
-                profile.local.serialization_ns,
-                &mut saturation_count,
-            ),
-            router_build_union_ns: public_ns(profile.local.router_build_ns, &mut saturation_count),
-            startup_prewarm_wait_union_ns: public_ns(
-                profile.local.startup_prewarm_wait_ns,
-                &mut saturation_count,
-            ),
-            executor_readiness_wait_union_ns: public_ns(
-                profile.local.executor_readiness_wait_ns,
-                &mut saturation_count,
-            ),
-        };
-        let milestones = TurnTimingMilestones {
-            turn_worker_started_ms: profile
-                .milestones
-                .turn_worker_started_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_request_preparation_started_ms: profile
-                .milestones
-                .first_request_preparation_started_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            user_input_recorded_ms: profile
-                .milestones
-                .user_input_recorded_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_tool_accepted_ms: profile
-                .milestones
-                .first_tool_accepted_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_tool_gate_admitted_ms: profile
-                .milestones
-                .first_tool_gate_admitted_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_tool_handler_entry_ms: profile
-                .milestones
-                .first_tool_handler_entry_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_useful_tool_accepted_ms: profile
-                .milestones
-                .first_useful_tool_accepted_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_useful_tool_gate_admitted_ms: profile
-                .milestones
-                .first_useful_tool_gate_admitted_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_useful_action_ms: profile
-                .milestones
-                .first_useful_action_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_successful_useful_action_ms: profile
-                .milestones
-                .first_successful_useful_action_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_infrastructure_action_ms: profile
-                .milestones
-                .first_infrastructure_action_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_tool_discovery_action_ms: profile
-                .milestones
-                .first_tool_discovery_action_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_domain_action_ms: profile
-                .milestones
-                .first_domain_action_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_successful_domain_action_ms: profile
-                .milestones
-                .first_successful_domain_action_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_model_output_ms: profile
-                .milestones
-                .first_model_output_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_actionable_output_ms: profile
-                .milestones
-                .first_actionable_output_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_visible_output_ms: profile
-                .milestones
-                .first_visible_output_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_agent_message_ms: profile
-                .milestones
-                .first_agent_message_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_assistant_text_ms: profile
-                .milestones
-                .first_assistant_text_ns
-                .map(|value| public_ms(value, &mut saturation_count)),
-            first_assistant_text_item_id: profile.milestones.first_assistant_text_item_id.clone(),
-            first_assistant_text_phase: profile.milestones.first_assistant_text_phase.clone(),
-        };
-        let pre_first_model_output =
-            profile
-                .pre_first_model_output
-                .as_ref()
-                .map(|timing| TurnTimingPreFirstModelOutput {
-                    captured_at_ns: public_ns(timing.captured_at_ns, &mut saturation_count),
-                    first_request_dispatch_ready_ns: public_ns(
-                        timing.first_request_dispatch_ready_ns,
-                        &mut saturation_count,
-                    ),
-                    client_critical_path_ns: public_ns(
-                        timing.client_critical_path_ns,
-                        &mut saturation_count,
-                    ),
-                    attributed_client_union_ns: public_ns(
-                        timing.attributed_client_union_ns,
-                        &mut saturation_count,
-                    ),
-                    unattributed_pre_output_ns: public_ns(
-                        timing.unattributed_pre_output_ns,
-                        &mut saturation_count,
-                    ),
-                    history_snapshot_ns: public_ns(
-                        timing.history_snapshot_ns,
-                        &mut saturation_count,
-                    ),
-                    normalization_ns: public_ns(timing.normalization_ns, &mut saturation_count),
-                    prompt_construction_ns: public_ns(
-                        timing.prompt_construction_ns,
-                        &mut saturation_count,
-                    ),
-                    request_transformation_ns: public_ns(
-                        timing.request_transformation_ns,
-                        &mut saturation_count,
-                    ),
-                    serialization_ns: public_ns(timing.serialization_ns, &mut saturation_count),
-                    transport_readiness_ns: public_ns(
-                        timing.transport_readiness_ns,
-                        &mut saturation_count,
-                    ),
-                });
+        let (exclusive, unions, local) = duration_totals(profile, &mut saturation_count);
+        let (milestones, pre_first_model_output) = milestone_rows(profile, &mut saturation_count);
         let model_requests: Vec<TurnTimingModelRequest> = profile
             .model_requests
             .iter()
@@ -375,45 +180,8 @@ impl TurnTimingSnapshot {
             saturation_count,
         };
 
-        let scope = format!("native-turn:{}", model_requests.first()
-            .and_then(|request: &TurnTimingModelRequest| request.sampling_request_id.as_deref())
-            .map(str::to_owned).unwrap_or_else(|| self.started_at_unix_ms.unwrap_or_default().to_string()));
-        let (mut measurement_evidence, recovery_telemetry) = profile.measurements.snapshot(
-            &model_requests, profile.inclusive_duration_ns,
-            self.activity_timeline.clock_domain_id.as_deref(), &scope,
-            &profile.retry_measurements,
-        );
-        if let Some(evidence) = measurement_evidence.as_mut() {
-            // These counters advance at guard_notice_delivered, not for
-            // every steering message recorded on the wire.
-            use super::ConvergenceGuardNotice;
-            evidence["steeringNotices"]["armedByKind"] = serde_json::json!(BTreeMap::from([
-                (ConvergenceGuardNotice::ProgressAssessment, counters.progress_assessment_count),
-                (ConvergenceGuardNotice::BatchingAdvice, counters.batching_advice_count),
-                (ConvergenceGuardNotice::WaitAdvice, counters.wait_advice_count),
-            ]));
-            evidence["operations"] = profile.measurements.operations.snapshot(
-                &profile.tool_calls, &evidence["nestedDependencies"]);
-            evidence["structural"] = profile.measurements.structural_snapshot();
-        }
-        if !self.activity_timeline.tail_unknown {
-            let evidence = measurement_evidence.get_or_insert_with(|| serde_json::json!({"schemaVersion": 1}));
-            evidence["modelExecutionBasis"] = serde_json::json!("physical_attempts_v1");
-            let rows = profile.model_requests.iter().filter_map(|request| {
-                let id = request.sampling_request_id.as_deref()?;
-                let (attempt, start, end) = request.ready_to_dispatch_span_ns.as_ref()?;
-                Some(serde_json::json!({
-                    "samplingRequestId": id, "physicalAttemptId": attempt,
-                    "readyAtNs": u64::try_from(*start).ok()?,
-                    "dispatchedAtNs": u64::try_from(*end).ok()?,
-                }))
-            }).collect::<Vec<_>>();
-            if !rows.is_empty() || profile.model_request_history_truncated {
-                evidence["samplingReadySpans"] = serde_json::json!({
-                    "rows": rows, "complete": !profile.model_request_history_truncated,
-                });
-            }
-        }
+        let (measurement_evidence, recovery_telemetry) =
+            self.measurement_packet(profile, &model_requests, &counters);
         let mut timing = TurnTiming {
             stop_cause: None,
             activity_timeline: Some(self.activity_timeline.clone()),
@@ -457,6 +225,7 @@ impl TurnTimingSnapshot {
         timing.dependency_graph = dependency::snapshot(&timing);
         timing
     }
+
 }
 
 impl ModelRequestTiming {

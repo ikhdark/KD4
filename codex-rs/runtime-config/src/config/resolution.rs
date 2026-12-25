@@ -4,13 +4,11 @@ use codex_config::ConstrainedWithSource;
 use codex_config::DEFAULT_CHATGPT_BASE_URL;
 use codex_config::canonicalize_chatgpt_base_url;
 use codex_config::config_toml::ConfigToml;
-use codex_config::config_toml::ProjectConfig;
 use codex_config::validate_openai_base_url;
 use codex_exec_server::ExecutorFileSystem;
 use codex_features::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
 use codex_features::Feature;
 use codex_features::MIN_EMPTY_YIELD_TIME_MS;
-use codex_git_utils::resolve_root_git_project_for_trust;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
@@ -18,9 +16,7 @@ use codex_protocol::config_types::ServiceTier;
 use codex_protocol::config_types::WebSearchConfig;
 use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::models::PermissionProfile;
-use codex_protocol::protocol::AskForApproval;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_absolute_path::normalize_for_native_workdir;
 use codex_utils_path_uri::PathUri;
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -45,6 +41,8 @@ use super::resolve_sqlite_home_env;
 use super::resolve_tool_suggest_config;
 use crate::config::permission_selection::merge_managed_permission_profiles;
 use crate::config::permission_selection::resolve_default_permissions;
+use crate::config::active_project::locate_active_project;
+use crate::config::approval_policy::decide_approval_policy;
 
 fn apply_requirement_constrained_value<T>(
     field_name: &'static str,
@@ -173,54 +171,16 @@ impl Config {
 
         let tool_suggest = resolve_tool_suggest_config(&cfg, &config_layer_stack);
         let features = ManagedFeatures::from_config_toml(&cfg, feature_requirements)?;
-        let resolved_cwd = AbsolutePathBuf::try_from(normalize_for_native_workdir({
-            use std::env;
-
-            match cwd {
-                None => {
-                    tracing::info!(target: "codex_core::config", "cwd not set, using current dir");
-                    env::current_dir()?
-                }
-                Some(p) if p.is_absolute() => p,
-                Some(p) => {
-                    // Resolve relative path against the current working directory.
-                    tracing::info!(target: "codex_core::config", "cwd is relative, resolving against current dir");
-                    let mut current = env::current_dir()?;
-                    current.push(p);
-                    current
-                }
-            }
-        }))?;
-        let requested_additional_writable_roots: Vec<AbsolutePathBuf> = additional_writable_roots
-            .into_iter()
-            .map(|path| AbsolutePathBuf::resolve_path_against_base(path, resolved_cwd.as_path()))
-            .collect();
-        let project_discovery = if ignore_project_config {
-            None
-        } else {
-            config_layer_stack
-                .project_discovery()
-                .filter(|discovery| discovery.matches(&resolved_cwd, fs))
-        };
-        let repo_root = if ignore_project_config {
-            None
-        } else if let Some(discovery) = project_discovery {
-            discovery.git_trust_root().cloned()
-        } else {
-            resolve_root_git_project_for_trust(fs, &resolved_cwd).await
-        };
-        let active_project = if let Some(lookup_keys) =
-            project_discovery.and_then(|discovery| discovery.active_project_lookup_keys())
-        {
-            cfg.get_active_project_for_lookup_keys(lookup_keys)
-                .unwrap_or(ProjectConfig { trust_level: None })
-        } else {
-            cfg.get_active_project(
-                resolved_cwd.as_path(),
-                repo_root.as_ref().map(AbsolutePathBuf::as_path),
+        let (resolved_cwd, requested_additional_writable_roots, active_project) =
+            locate_active_project(
+                fs,
+                &cfg,
+                &config_layer_stack,
+                ignore_project_config,
+                cwd,
+                additional_writable_roots,
             )
-            .unwrap_or(ProjectConfig { trust_level: None })
-        };
+            .await?;
         let requirements_toml = config_layer_stack.requirements_toml();
         let profiles = merge_managed_permission_profiles(cfg.permissions.as_ref(), requirements_toml)?;
         validate_user_permission_profile_names(profiles.as_ref())?;
@@ -319,29 +279,13 @@ impl Config {
         .into_iter()
         .filter(|profile| !is_builtin_permission_profile_name(&profile.id))
         .collect();
-        let effective_approval_policy_override = approval_policy_override.or(headless_approval_policy);
-        let approval_policy_was_explicit =
-            effective_approval_policy_override.is_some() || cfg.approval_policy.is_some();
-        let mut approval_policy = effective_approval_policy_override
-            .or(cfg.approval_policy)
-            .unwrap_or_else(|| {
-                if active_project.is_trusted() {
-                    AskForApproval::OnRequest
-                } else if active_project.is_untrusted() {
-                    AskForApproval::UnlessTrusted
-                } else {
-                    AskForApproval::default()
-                }
-            });
-        if !approval_policy_was_explicit
-            && let Err(err) = constrained_approval_policy.can_set(&approval_policy)
-        {
-            tracing::warn!(target: "codex_core::config",
-                error = %err,
-                "default approval policy is disallowed by requirements; falling back to required default"
-            );
-            approval_policy = constrained_approval_policy.value();
-        }
+        let approval_policy = decide_approval_policy(
+            &cfg,
+            &constrained_approval_policy,
+            approval_policy_override,
+            headless_approval_policy,
+            &active_project,
+        );
         let web_search_config = resolve_web_search_config(&cfg);
         let (multi_agent_v2, openai_base_url) = validate_runtime_settings(&cfg)?;
 

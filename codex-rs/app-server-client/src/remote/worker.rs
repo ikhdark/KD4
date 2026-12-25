@@ -1,5 +1,6 @@
 //! Coordinate socket reads, command admission, heartbeat and retirement in one task.
 
+mod heartbeat;
 mod pending_requests;
 mod socket;
 mod writer;
@@ -44,6 +45,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::warn;
 use pending_requests::PendingRemoteRequests;
+use heartbeat::pause_heartbeat;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const HEARTBEAT_PONG_TIMEOUT: Duration = Duration::from_secs(30);
@@ -88,13 +90,13 @@ where
                 Some(pending_requests.has_waiter())
             };
             let can_read = awaiting_reply.unwrap_or(true);
-            if !can_read || closing {
-                // Local event backpressure is not transport failure. A pong
-                // cannot be observed while this coordinator pauses reads.
-                pending_ping = None;
-                pending_ping_write = None;
-                heartbeat_deadline = tokio::time::Instant::now() + HEARTBEAT_INTERVAL;
-            }
+            pause_heartbeat(
+                closing,
+                &mut heartbeat_deadline,
+                &mut pending_ping,
+                &mut pending_ping_write,
+                can_read,
+            );
             tokio::select! {
                 _ = event_tx.closed() => break,
                 _ = worker_shutdown.cancelled() => {

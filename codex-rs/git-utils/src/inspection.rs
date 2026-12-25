@@ -21,7 +21,6 @@ use crate::diff_source::DiffSourceRequest;
 
 use crate::filter_config::disabled_filter_config;
 use crate::operations::read::read_git;
-use crate::operations::read::read_git_command;
 use crate::operations::read::read_git_command_with;
 use crate::git_path::relative_git_paths;
 use crate::operations::read::spawn_git_read;
@@ -42,9 +41,7 @@ pub(crate) use private_index::private_index_copy;
 pub(crate) use windows_argv::check_inspection_argv;
 #[cfg(windows)]
 pub(crate) use windows_argv::windows_argument_units;
-use endpoints::endpoint;
-use endpoints::live_endpoint;
-use endpoints::sole_merge_base;
+use endpoints::resolve_endpoints;
 
 const CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_WARNING_BYTES: usize = 2 * 1024;
@@ -232,82 +229,8 @@ fn capture_diff(
     if use_merge_base && comparison != DiffComparison::Revisions {
         return Err("merge-base comparison requires two revisions".into());
     }
-    let (from, to) = match comparison {
-        DiffComparison::Revisions => (
-            endpoint(
-                root,
-                base.ok_or("revisions comparison requires base")?,
-                control,
-            )?,
-            endpoint(
-                root,
-                head.ok_or("revisions comparison requires head")?,
-                control,
-            )?,
-        ),
-        DiffComparison::Staged | DiffComparison::Unstaged => {
-            if base.is_some() || head.is_some() {
-                return Err("base/head are only valid for revisions comparisons".into());
-            }
-            if comparison == DiffComparison::Unstaged {
-                (live_endpoint(DiffEndpointKind::Index), live_endpoint(DiffEndpointKind::WorkingTree))
-            } else {
-                // Do not confuse a broken/missing HEAD object with an unborn branch.
-                let head_ref = read_git_command(
-                    root,
-                    &["rev-parse", "--verify", "--quiet", "HEAD"],
-                    1024,
-                    control,
-                )?;
-                if head_ref.status.success() {
-                    let oid = String::from_utf8(head_ref.stdout).map_err(|_| "invalid HEAD")?;
-                    (
-                        endpoint(root, oid.trim().to_string(), control)?,
-                        live_endpoint(DiffEndpointKind::Index),
-                    )
-                } else {
-                    let branch = read_git(
-                        root,
-                        &["symbolic-ref", "--quiet", "HEAD"],
-                        32 * 1024,
-                        control,
-                    )?;
-                    let exists = read_git_command(
-                        root,
-                        &["show-ref", "--verify", "--quiet", branch.trim()],
-                        1024,
-                        control,
-                    )?;
-                    if exists.status.code() != Some(1) {
-                        return Err("HEAD is unavailable, not an unborn branch".into());
-                    }
-                    let tree = read_git(
-                        root,
-                        &["hash-object", "-t", "tree", "--stdin"],
-                        1024,
-                        control,
-                    )?
-                    .trim()
-                    .to_string();
-                    (
-                        DiffEndpoint {
-                            kind: DiffEndpointKind::EmptyTree,
-                            revision: None,
-                            commit_oid: None,
-                            tree_oid: Some(tree),
-                        },
-                        live_endpoint(DiffEndpointKind::Index),
-                    )
-                }
-            }
-        }
-    };
-    let (from, merge_base_selection) = if use_merge_base {
-        let actual_base = sole_merge_base(root, &from, &to, control)?;
-        (actual_base, Some(MergeBaseSelection { requested_base: from }))
-    } else {
-        (from, None)
-    };
+    let (to, from, merge_base_selection) =
+        resolve_endpoints(root, control, comparison, use_merge_base, base, head)?;
     let mut args = vec!["--literal-pathspecs".to_string()];
     // --no-textconv does not disable clean/process filters. Override every
     // configured driver through Git's own config interface, without running it.

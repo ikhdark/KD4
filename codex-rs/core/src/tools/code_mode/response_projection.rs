@@ -16,7 +16,6 @@ use crate::tools::parallel::required_terminal::RequiredToolTerminalCause;
 
 use super::CodeModeNestedResultEvidence;
 use super::CodeModeNestedTerminal;
-use super::VISIBLE_OUTPUT_TRUNCATED_KEY;
 use super::command_control::command_control_receipts;
 use super::nested_results::nested_result_already_emitted;
 use super::nested_results::nested_result_content_items;
@@ -27,13 +26,15 @@ use crate::turn_timing::BudgetDecision;
 mod budget;
 mod failure_guidance;
 mod helper_failure;
+mod truncation_marker;
 
 use budget::fit_code_mode_controls;
-use budget::omitted_line_selector;
 use budget::truncate_code_mode_result_at_lines;
 pub(super) use helper_failure::helper_failure_receipt;
 use failure_guidance::NestedEffects;
-use helper_failure::append_helper_summary;
+use helper_failure::address_helper_evidence;
+use helper_failure::extract_helper_evidence;
+use truncation_marker::mark_truncation;
 
 pub(super) fn merge_code_mode_signal(mut output: FunctionToolOutput, signal: JsonValue) -> FunctionToolOutput {
     if let (Some(existing), Some(additional)) = (
@@ -156,28 +157,8 @@ pub(super) fn format_runtime_response(
     // item. Keep its full evidence under the existing canonical artifact owner,
     // independently of the bounded model diagnostic. Never infer this custody
     // from script-printed marker text or from a partial/admission-lost item.
-    let mut helper_failure = script_error.as_deref().and_then(helper_failure_receipt);
-    let helper_evidence = helper_failure.as_mut().and_then(|receipt| {
-        let prefix = receipt["evidence_prefix"].as_str()?;
-        let bytes = receipt["evidence_bytes"].as_u64()?;
-        let index = content_items.iter().rposition(|item| matches!(item,
-            FunctionCallOutputContentItem::InputText { text }
-                if text.starts_with(prefix) && text.len() as u64 == bytes))?;
-        receipt.as_object_mut()?.remove("evidence_prefix");
-        if index < attribution.len() {
-            attribution.remove(index);
-        }
-        Some(content_items.remove(index))
-    });
-    if let Some(receipt) = &mut helper_failure {
-        script_error = Some(receipt["diagnostic"].as_str().unwrap_or("dependency graph failed").to_owned());
-        receipt["evidence_output_available"] = JsonValue::Bool(helper_evidence.is_some());
-        receipt["notice"] = if receipt["attachment"] == "evidence" {
-            "Recover the helper attachment from the canonical cell-output artifact. Verify committed endpoints; do not replay writes.".into()
-        } else {
-            "All started nodes settled; do not replay completed work. Recover only needed node selectors from the canonical cell-output artifact; unavailable evidence is not permission to rerun effects.".into()
-        };
-    }
+    let (helper_failure, helper_evidence) =
+        extract_helper_evidence(&mut content_items, &mut attribution, &mut script_error);
 
     // Read only the runtime's error envelope, never script-printed output.
     // Reuse the existing nested-result ledger rather than maintaining another
@@ -340,53 +321,15 @@ pub(super) fn format_runtime_response(
     // The saved artifact includes a four-line status prefix (three header lines
     // plus the item separator), and optionally one output-loss metadata line.
     let line_offset = script_status.lines().count() + 3 + usize::from(output_loss.is_some());
-    let mut helper_recovery_selector = None;
-    if let Some(receipt) = &mut helper_failure {
-        if let Some(FunctionCallOutputContentItem::InputText { text }) = &helper_evidence {
-            let text_only = canonical_content_items.iter().all(|item|
-                matches!(item, FunctionCallOutputContentItem::InputText { .. }));
-            let start = text_only.then(|| {
-                let prefix = code_mode_text_content(&canonical_content_items);
-                // The two summary newlines below precede this canonical-only item.
-                line_offset + prefix.bytes().filter(|byte| *byte == b'\n').count()
-                    + usize::from(!prefix.is_empty()) + 3
-            });
-            if let Some(nodes) = receipt["nodes"].as_array_mut() {
-                for node in nodes {
-                    if let (Some(start), Some(relative)) = (start, node["evidence_line"].as_u64()) {
-                        let line = start + relative.saturating_sub(1) as usize;
-                        node["selector"] = serde_json::json!({"kind":"lines", "start":line, "end":line});
-                    }
-                    if let Some(node) = node.as_object_mut() { node.remove("evidence_line"); }
-                }
-            }
-            let selector = match start {
-                Some(start) => serde_json::json!({"kind":"lines", "start":start,
-                    "end":start + text.lines().count().saturating_sub(1)}),
-                None => {
-                    // Mixed-modality canonical output is a JSON item array,
-                    // not line-oriented text. Address the exact helper item.
-                    let index = canonical_content_items.len() + 1 + usize::from(output_loss.is_some());
-                    serde_json::json!({"kind":"json_pointer", "pointer":format!("/{index}/text")})
-                }
-            };
-            receipt["evidence_selector"] = selector.clone();
-            helper_recovery_selector = Some(selector);
-        }
-        if let Some(index) = diagnostic_index {
-            append_helper_summary(&mut canonical_content_items[index], receipt);
-            // The same diagnostic was placed verbatim under "Script error".
-            // Keep its structured copy in custody, not twice in the display.
-            // Both summaries occupy one JSON line for the selectors above.
-            if receipt["diagnostic"].is_string()
-                && let Some(fields) = receipt.as_object_mut()
-            {
-                fields.shift_remove("diagnostic");
-            }
-            append_helper_summary(&mut content_items[index], receipt);
-        }
-    }
-    canonical_content_items.extend(helper_evidence);
+    let helper_recovery_selector = address_helper_evidence(
+        &output_loss,
+        &mut content_items,
+        helper_failure,
+        helper_evidence,
+        diagnostic_index,
+        &mut canonical_content_items,
+        line_offset,
+    );
     let canonical_text_only = canonical_content_items.iter().all(|item|
         matches!(item, FunctionCallOutputContentItem::InputText { .. }));
     let total_lines = line_offset
@@ -605,39 +548,14 @@ pub(super) fn format_runtime_response(
         );
         output.essential_inline.insert("retry_safe".into(), false.into());
     }
-    if visible_output_truncated || helper_recovery_selector.is_some() {
-        output.essential_inline.insert(
-            "cell_output_packet_token_limit".into(),
-            packet_token_limit.into(),
-        );
-        output.essential_inline.insert(
-            VISIBLE_OUTPUT_TRUNCATED_KEY.to_string(),
-            JsonValue::Bool(true),
-        );
-        let mut omitted_lines = omitted_lines;
-        let recovery_selector = match (omitted_lines.is_empty(), helper_recovery_selector) {
-            // Ordinary line coordinates address joined text only. The root
-            // selector works for mixed output without treating byte ranges as
-            // lines or retrieving the wrong text item.
-            (_, _) if visible_output_truncated && !canonical_text_only =>
-                Some(serde_json::json!({"kind":"json_pointer", "pointer":""})),
-            (false, Some(helper)) if helper["kind"] == "lines" => {
-                if let (Some(start), Some(end)) = (helper["start"].as_u64(), helper["end"].as_u64()) {
-                    omitted_lines.push((start as usize, end as usize));
-                }
-                omitted_line_selector(omitted_lines)
-            }
-            (false, Some(_)) => Some(serde_json::json!({"kind":"json_pointer", "pointer":""})),
-            (true, helper) => helper,
-            (false, None) => omitted_line_selector(omitted_lines),
-        };
-        if let Some(selector) = recovery_selector {
-            output.essential_inline.insert(
-                "cell_output_recovery_selector".into(),
-                selector,
-            );
-        }
-    }
+    mark_truncation(
+        helper_recovery_selector,
+        canonical_text_only,
+        packet_token_limit,
+        visible_output_truncated,
+        omitted_lines,
+        &mut output,
+    );
     // A selector is an offer, not evidence of persistence or a later read.
     budget.recovery = Some(output.essential_inline.contains_key("cell_output_recovery_selector"));
     let output = match required_terminal {

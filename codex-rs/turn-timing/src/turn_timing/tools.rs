@@ -6,6 +6,7 @@ pub(super) mod closure;
 pub(super) mod dispatch;
 mod first_action;
 mod generation_concurrency;
+pub(super) mod model_resumption;
 mod model_visibility;
 pub(super) mod output;
 mod process_exit;

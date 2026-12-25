@@ -40,7 +40,6 @@ use tracing::Instrument;
 use admission::TurnStartAdmission;
 use admission::claim_turn_start_before_connection_updates;
 use admission::direct_turn_start_cancelled_error;
-use admission::validate_turn_start_target;
 
 // Bound only the start request's observation, never the original terminal owner.
 const TURN_START_FINALIZATION_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -272,51 +271,15 @@ impl TurnRequestProcessor {
         // A finalizing turn is no longer steerable, but still fences its writes.
         // Wait for that owner rather than bouncing the client between a rejected
         // steer and a rejected start using the listener's lagging projection.
-        let finalized_turn_id = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => {
-                return Err(invalid_request("turn start was cancelled by startup interrupt").into());
-            }
-            result = thread.wait_for_turn_finalization(TURN_START_FINALIZATION_WAIT_TIMEOUT) => result,
-        }
-        .map_err(|pending| {
-            self.track_error_response(&request_id, /*error_type*/ None);
-            let mut error = internal_error(format!(
-                "timed out waiting for turn {}; terminal persistence is not confirmed. No new turn was started; retry after the turn settles",
-                pending.turn_id,
-            ));
-            error.data = Some(serde_json::json!({
-                "reason": TurnStartReason::TurnFinalizationPending,
-                "turnId": pending.turn_id,
-            }));
-            error
-        })?;
-        let active_turn_id = thread.active_turn_id().await;
-        validate_turn_start_target(active_turn_id.as_deref()).inspect_err(|_| {
-            tracing::info!(target: "codex_task_observation", %thread_id, ?active_turn_id, queued,
-                has_client_user_message_id = params.client_user_message_id.is_some(),
-                "turn/start rejected: thread has an active turn");
-            self.track_error_response(&request_id, /*error_type*/ None);
-        })?;
-        // Core can release interaction before the listener consumes its terminal
-        // event. Retire only a claim proven terminal, never a pending preparation.
-        if let Some(previous) = self
-            .thread_state_manager
-            .pending_turn_start_id(thread_id)
-            .await
-            && (finalized_turn_id.as_deref() == Some(previous.as_str())
-                || thread
-                    .turn_terminal_event(&previous)
-                    .await
-                    .map_err(|error| {
-                        internal_error(format!("failed to reconcile previous turn: {error}"))
-                    })?
-                    .is_some())
-        {
-            self.thread_state_manager
-                .release_turn_start(thread_id, &previous)
-                .await;
-        }
+        self.settle_previous_turn(
+            &request_id,
+            &params,
+            &cancellation,
+            thread_id,
+            &thread,
+            queued,
+        )
+        .await?;
         let turn_id = reserved_turn_id.unwrap_or_else(|| thread.reserve_turn_id());
         // Direct intake accepts responsibility before configuration/preparation
         // or execution admission can wait. Rejections remain censored attempts.
@@ -563,4 +526,5 @@ impl TurnRequestProcessor {
             turn: turn_start_acknowledgment(turn_id),
         })
     }
+
 }

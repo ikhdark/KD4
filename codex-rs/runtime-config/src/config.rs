@@ -49,6 +49,8 @@ mod tool_suggest;
 mod session_rebuild;
 mod permission_selection;
 mod permission_admission;
+mod approval_policy;
+mod active_project;
 pub use codex_config::ConfigLoadOptions;
 pub use codex_config::Constrained;
 pub use codex_config::ConstraintError;

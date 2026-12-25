@@ -67,6 +67,7 @@ use attempt::RecoveryAttemptObservation;
 use attempt::RecoveryPhase;
 use attempt::RecoverySettlement;
 use attempt::record_recovery_metrics;
+use ownership::authorize_owner;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
@@ -153,17 +154,7 @@ async fn select_and_deliver(
         .filter(|id| id == &args.artifact_id)
         .unwrap_or_default();
     attempt.phase = RecoveryPhase::Authorization;
-    let foreign_source = source_thread_id != invocation.session.thread_id;
-    if foreign_source {
-        // Possession of a child-private ID is not authority. Verify persisted
-        // spawn lineage, without waking or asking the producer to run again.
-        let subtree = invocation.session.services.agent_control
-            .list_live_agent_subtree_thread_ids(invocation.session.thread_id).await
-            .map_err(|error| FunctionCallError::RespondToModel(format!("cannot authorize artifact owner: {error}")))?;
-        if !subtree.contains(&source_thread_id) {
-            return Err(FunctionCallError::RespondToModel("source_thread_id must name this thread or its verified descendant; peer/ancestor/unrelated artifacts remain private".into()));
-        }
-    }
+    let foreign_source = authorize_owner(invocation, source_thread_id).await?;
     if args.audit_only {
         if args.selectors.is_some() || args.max_bytes.is_some() || args.cell_recovery
         {

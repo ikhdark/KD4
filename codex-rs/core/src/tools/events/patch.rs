@@ -7,12 +7,11 @@ use codex_apply_patch::AppliedPatchDelta;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::items::FileChangeItem;
 use codex_protocol::items::TurnItem;
-use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::FileChange;
 use codex_protocol::protocol::PatchApplyStatus;
-use codex_protocol::protocol::TurnDiffEvent;
 
 use super::ToolEventCtx;
+use crate::tools::events::turn_diff::update_turn_diff;
 
 pub(super) enum TurnDiffTrackerUpdate<'a> {
     Track {
@@ -131,54 +130,6 @@ pub(super) async fn emit_patch_end(
         }
         None => {}
     }
-    if let Some(tracker) = ctx.turn_diff_tracker {
-        let (unified_diff, invalidation_warning) = {
-            let mut guard = tracker.lock().await;
-            let unified_diff = match tracker_update {
-                TurnDiffTrackerUpdate::Track {
-                    environment_id,
-                    delta,
-                } => {
-                    guard.track_delta_for_call(
-                        environment_id.as_deref().unwrap_or_default(),
-                        delta,
-                        Some(ctx.call_id),
-                        Some(&ctx.session.thread_id().to_string()),
-                        ctx.workspace_bridges,
-                    );
-                    guard.take_unified_diff_if_changed()
-                }
-                TurnDiffTrackerUpdate::Invalidate => {
-                    guard.record_invalidation_cause(serde_json::json!({
-                        "call_id": ctx.call_id, "tool": "apply_patch",
-                        "mutation_class": "unknown_patch_mutation",
-                    }));
-                    guard.record_unknown_mutation();
-                    guard.take_unified_diff_if_changed()
-                }
-                TurnDiffTrackerUpdate::None => None,
-            };
-            (
-                unified_diff,
-                guard.take_invalidation_warning(),
-            )
-        };
-        if let Some(message) = invalidation_warning {
-            ctx.session
-                .send_event(
-                    ctx.turn,
-                    EventMsg::Warning(codex_protocol::protocol::WarningEvent {
-                        message: message.to_string(),
-                    }),
-                )
-                .await;
-            ctx.session.note_steering(ctx.turn, "warning", "turn_diff_notice").await;
-        }
-        if let Some(unified_diff) = unified_diff {
-            ctx.session
-                .send_event(ctx.turn, EventMsg::TurnDiff(TurnDiffEvent { unified_diff }))
-                .await;
-        }
-    }
+    update_turn_diff(ctx, tracker_update).await;
     Ok(())
 }

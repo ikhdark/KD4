@@ -14,6 +14,8 @@ use codex_utils_output_truncation::truncate_text_to_token_ceiling;
 
 use super::ProjectionSelectionFacts;
 use super::ProjectionSelectionMode;
+use codex_tools::ToolOutputProjectionMetadata;
+use crate::tools::registry::output_projection::ProjectionMaterialization;
 
 fn fragment_id(index: usize, fragment: &ToolOutputProjectionFragment) -> String {
     fragment.id.clone().unwrap_or_else(|| format!("fragment:{index}"))
@@ -403,4 +405,59 @@ fn fragment_section_heading(kind: ToolOutputProjectionFragmentKind) -> &'static 
         ToolOutputProjectionFragmentKind::ProcessFinalStatus => "[process final status]",
         ToolOutputProjectionFragmentKind::ContextualSpillableText => "[context]",
     }
+}
+
+pub(super) fn select_fragments(
+    metadata: &ToolOutputProjectionMetadata,
+    materialization: ProjectionMaterialization,
+    applied_token_limit: usize,
+) -> (bool, Option<String>, ProjectionSelectionFacts) {
+    let mut typed_projection_bounded = false;
+    let (typed_projected_text, selection_facts) =
+        if materialization == ProjectionMaterialization::InlineCarrier {
+            (
+                None,
+                ProjectionSelectionFacts {
+                    mode: crate::tools::registry::output_projection::ProjectionSelectionMode::InlineContinuationCarrier,
+                    available_fragments: metadata.fragments.len(),
+                    selected_fragments: metadata.fragments.len(),
+                    exact_duplicates_removed: 0,
+                    selected_ids: metadata
+                        .fragments
+                        .iter()
+                        .filter_map(|fragment| fragment.id.clone())
+                        .collect(),
+                    omitted_inline_ids: Vec::new(),
+                    partial_ids: Vec::new(),
+                },
+            )
+        } else if metadata.fragments.is_empty() {
+            (
+                None,
+                ProjectionSelectionFacts {
+                    mode: crate::tools::registry::output_projection::ProjectionSelectionMode::GenericFallback,
+                    available_fragments: 0,
+                    selected_fragments: 0,
+                    exact_duplicates_removed: 0,
+                    selected_ids: Vec::new(),
+                    omitted_inline_ids: Vec::new(),
+                    partial_ids: Vec::new(),
+                },
+            )
+        } else if materialization == ProjectionMaterialization::AdmissionOnly {
+            // Admission delivers the producer's packet. Only its directory
+            // uses the deduplicated fragment identities, never rendered text.
+            (None, full_typed_fragment_facts(&metadata.fragments))
+        } else {
+            // If distinct raw fragment bytes alone exceed the carrier
+            // ceiling, a full rendered candidate cannot fit even before its
+            // headings and envelope. Avoid materializing it; the serializer
+            // can still refit directly from the original fragments.
+            typed_projection_bounded =
+                distinct_fragment_bytes_exceed(&metadata.fragments, applied_token_limit);
+            let ceiling = if typed_projection_bounded { applied_token_limit } else { usize::MAX };
+            let (text, facts) = select_typed_projection_fragments(&metadata.fragments, ceiling);
+            (Some(text), facts)
+        };
+    (typed_projection_bounded, typed_projected_text, selection_facts)
 }

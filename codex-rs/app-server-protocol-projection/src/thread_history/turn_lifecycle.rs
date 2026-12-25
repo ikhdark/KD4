@@ -202,3 +202,20 @@ impl ThreadHistoryBuilder {
         }
     }
 }
+
+impl ThreadHistoryBuilder {
+    pub(super) fn handle_imported_turn_closed(&mut self, payload: &codex_protocol::protocol::TurnCompleteEvent) {
+        if let Some(index) = self.close_turn(&payload.turn_id) {
+            // The stable wire status stays `completed`; completion facts
+            // the imported source never asserted remain absent.
+            let turn = &mut self.turns[index];
+            turn.status = TurnStatus::Completed;
+            turn.error = None;
+            turn.completed_at = None;
+            turn.duration_ms = None;
+            turn.timing = None;
+            turn.surfaced_result = None;
+            self.record_changed_turn(index);
+        }
+    }
+}

@@ -202,18 +202,7 @@ impl ThreadHistoryBuilder {
             EventMsg::TurnStarted(payload) => self.handle_turn_started(payload),
             EventMsg::TurnComplete(payload) => self.handle_turn_complete(payload),
             EventMsg::ImportedTurnClosed(payload) => {
-                if let Some(index) = self.close_turn(&payload.turn_id) {
-                    // The stable wire status stays `completed`; completion facts
-                    // the imported source never asserted remain absent.
-                    let turn = &mut self.turns[index];
-                    turn.status = TurnStatus::Completed;
-                    turn.error = None;
-                    turn.completed_at = None;
-                    turn.duration_ms = None;
-                    turn.timing = None;
-                    turn.surfaced_result = None;
-                    self.record_changed_turn(index);
-                }
+                self.handle_imported_turn_closed(payload);
             }
             _ => {}
         }

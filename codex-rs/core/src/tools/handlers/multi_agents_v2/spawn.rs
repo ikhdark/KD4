@@ -19,7 +19,6 @@ use codex_protocol::tool_failure::ToolDispatchState;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ToolSpec;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use std::sync::Arc;
 
 mod admission_metrics;
@@ -35,6 +34,7 @@ pub(in crate::tools::handlers) mod service_tier;
 pub(in crate::tools::handlers) mod session_source;
 pub(in crate::tools::handlers) mod startup_preflight;
 mod worker_instructions;
+mod working_directory;
 
 const SPAWN_TRACE_TARGET: &str = module_path!();
 
@@ -61,6 +61,7 @@ use refusals::pre_effect_capability_refusal;
 use refusals::pre_effect_settings_refusal;
 use refusals::prelaunch_capsule_failure;
 use refusals::typed_task_store_error;
+use working_directory::admit_working_directory;
 
 #[derive(Default)]
 pub(crate) struct Handler {
@@ -155,34 +156,7 @@ async fn spawn_agent_with_coverage(
     if cancellation_token.is_cancelled() {
         return Err(spawn_cancelled());
     }
-    let admission_cwd = primary.native_cwd().clone();
-    let admission_cwd = if let Some(cwd) = args.cwd.as_deref() {
-        let selected = tokio::fs::canonicalize(cwd).await.map_err(|error| {
-            pre_effect_refusal("spawn_agent_cwd", format!("agent_control/spawn: cannot resolve cwd {cwd}: {error}"))
-        })?;
-        if !tokio::fs::metadata(&selected).await.is_ok_and(|metadata| metadata.is_dir()) {
-            return Err(pre_effect_refusal("spawn_agent_cwd", "agent_control/spawn: cwd must be an existing local directory",
-            ));
-        }
-        if !config.permissions.file_system_sandbox_policy()
-            .can_read_path_with_cwd(&selected, admission_cwd.as_path())
-        {
-            return Err(pre_effect_refusal("spawn_agent_cwd", "agent_control/spawn: selected cwd is outside inherited read permissions",
-            ));
-        }
-        // Changing a task's location is not a permission grant. Pin any implicit
-        // project root to the parent's directory before changing the child cwd.
-        if config.permissions.workspace_roots().is_empty() {
-            config.permissions.set_workspace_roots(vec![admission_cwd.clone()]);
-        }
-        if config.workspace_roots.is_empty() {
-            config.workspace_roots = config.permissions.workspace_roots().to_vec();
-        }
-        AbsolutePathBuf::from_absolute_path(selected)
-            .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?
-    } else {
-        admission_cwd
-    };
+    let admission_cwd = admit_working_directory(&args, &mut config, &primary).await?;
     // Durable admission normalizes the assignment again, but only after capacity
     // reservation and task-store work. Run the same read-only normalization
     // against the same repository root first so a correctable contract or scope

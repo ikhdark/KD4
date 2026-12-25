@@ -6,6 +6,12 @@ use super::SUMMARY_MAX_BYTES;
 use super::SUMMARY_MAX_LINES;
 use super::ShellOutputSummary;
 use super::selection::classify_line;
+use super::COMPLETE_SUCCESS_MAX_LINES;
+use super::FOCUS_CONTEXT_LINES;
+use super::ShellOutputSummaryOptions;
+use super::selected_diagnostic_indexes;
+use super::selection::progress_line_key;
+use super::selection;
 
 // Reserve room for the retention counts and an explicit cap marker.
 pub(super) const SUMMARY_FOOTER_BYTES: usize = 128;
@@ -199,4 +205,223 @@ pub(super) fn summarize_oversized_line(line: &str, max_bytes: usize) -> std::bor
     let tail_start = line.ceil_char_boundary(line.len().saturating_sub(tail_bytes));
     let tail = &line[tail_start..];
     std::borrow::Cow::Owned(format!("{head}{MARKER}{tail}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fit_selected_lines(
+    output: &str,
+    options: ShellOutputSummaryOptions<'_>,
+    failed: bool,
+    validation: bool,
+    line_count: usize,
+    selection: selection::LineSelection,
+    mut builder: SummaryBuilder,
+    first_omitted_diagnostic_group: Option<(usize, usize)>,
+) -> Option<ShellOutputSummary> {
+    let mut lines = output.lines();
+    let mut next_index = 0;
+    let mut selected = selection
+        .indexes
+        .iter()
+        .filter_map(|&index| {
+            let line = lines.nth(index - next_index)?;
+            next_index = index + 1;
+            Some((index, line))
+        })
+        .collect::<Vec<_>>();
+    // Fit source lines AND their gap markers before source-order rendering.
+    // Otherwise early progress samples can exhaust the line ceiling and hide
+    // the final status even though selection explicitly retained it.
+    let available_lines =
+        (SUMMARY_MAX_LINES - SUMMARY_FOOTER_LINES).saturating_sub(builder.lines);
+    let diagnostic_indexes = selected_diagnostic_indexes(&selected);
+    let mut removal_order = selected
+        .iter()
+        .map(|(index, line)| {
+            let kind = classify_line(line);
+            let priority = if kind.status {
+                4
+            } else if kind.critical || kind.advisory {
+                3
+            } else if progress_line_key(line).is_some() {
+                0
+            } else if diagnostic_indexes
+                .iter()
+                .any(|diagnostic| index.abs_diff(*diagnostic) <= FOCUS_CONTEXT_LINES)
+            {
+                2
+            } else {
+                1
+            };
+            (priority, *index)
+        })
+        .collect::<Vec<_>>();
+    removal_order.sort_unstable();
+    for (_, remove) in removal_order {
+        let gap_lines = selected
+            .windows(2)
+            .filter(|pair| pair[1].0 != pair[0].0 + 1)
+            .count();
+        if selected.len() + gap_lines <= available_lines {
+            break;
+        }
+        selected.retain(|(index, _)| *index != remove);
+        builder.capped = true;
+    }
+    if selected.is_empty() {
+        return None;
+    }
+    let gap_bytes: usize = selected
+        .windows(2)
+        .filter(|pair| pair[1].0 != pair[0].0 + 1)
+        .map(|pair| 1 + omitted_lines_marker(pair[1].0 - pair[0].0 - 1).len())
+        .sum();
+    let prefixes: usize = selected
+        .iter()
+        .map(|(index, _)| format!("{:>5}: ", index + 1).len())
+        .sum();
+    let available = SUMMARY_MAX_BYTES.saturating_sub(
+        SUMMARY_FOOTER_BYTES + builder.text.len() + gap_bytes + prefixes + selected.len(),
+    );
+    let mut low = 0;
+    let mut high = available;
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if selected
+            .iter()
+            .map(|(_, line)| line.len().min(mid))
+            .sum::<usize>()
+            <= available
+        {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let render = |selected: &[(usize, &str)], budget| {
+        render_selected_lines(
+            builder.clone(),
+            selected,
+            budget,
+            line_count,
+            false,
+            first_omitted_diagnostic_group,
+        )
+    };
+    let mut line_budget = low;
+    let mut summary = render(&selected, line_budget)?;
+    if let Some(limit) = options.applied_token_limit
+        && codex_utils_string::approx_token_count_exceeds(&summary.text, limit)
+    {
+        if !(failed || validation) && line_count <= COMPLETE_SUCCESS_MAX_LINES {
+            // Every line is selected; abbreviate the long ones further before
+            // omitting any whole line.
+            let fits = |budget| {
+                render(&selected, budget).filter(
+                    |rendered| !codex_utils_string::approx_token_count_exceeds(&rendered.text, limit),
+                )
+            };
+            if let Some(minimum) = fits(MIN_COMPLETE_LINE_BYTES.min(line_budget)) {
+                let mut low = MIN_COMPLETE_LINE_BYTES.min(line_budget);
+                let mut high = line_budget;
+                summary = minimum;
+                while low < high {
+                    let mid = low + (high - low).div_ceil(2);
+                    match fits(mid) {
+                        Some(rendered) => {
+                            low = mid;
+                            summary = rendered;
+                        }
+                        None => high = mid - 1,
+                    }
+                }
+                return (summary.text.len() < output.len()).then_some(summary);
+            }
+        }
+        // The byte ceiling does not honor a caller's smaller token budget (or
+        // punctuation-dense diagnostics). Fit the entire selected summary so
+        // downstream truncation cannot discard a middle diagnostic region.
+        // Give diagnostic context priority over extra head/tail lines before
+        // shortening diagnostics themselves. Every omission remains explicit.
+        let diagnostic_indexes = selected_diagnostic_indexes(&selected);
+        let (kept, mut pruned): (Vec<_>, Vec<_>) = std::mem::take(&mut selected)
+            .into_iter()
+            .partition(|(index, _)| {
+                *index < FOCUS_CONTEXT_LINES
+                    || *index >= line_count.saturating_sub(FOCUS_CONTEXT_LINES)
+                    || diagnostic_indexes
+                        .iter()
+                        .any(|diagnostic| index.abs_diff(*diagnostic) <= FOCUS_CONTEXT_LINES)
+            });
+        selected = kept;
+        summary = render(&selected, line_budget)?;
+        if !codex_utils_string::approx_token_count_exceeds(&summary.text, limit) {
+            // Pruning is coarse. Return the remaining budget to the pruned
+            // lines, nearest the tail first, so an output slightly over the
+            // budget does not collapse to its diagnostics alone.
+            pruned.reverse();
+            let mut low = 0;
+            let mut high = pruned.len();
+            while low < high {
+                let mid = low + (high - low).div_ceil(2);
+                let mut candidate = selected.clone();
+                candidate.extend_from_slice(&pruned[..mid]);
+                candidate.sort_unstable_by_key(|(index, _)| *index);
+                let rendered = render(&candidate, line_budget)?;
+                if codex_utils_string::approx_token_count_exceeds(&rendered.text, limit) {
+                    high = mid - 1;
+                } else {
+                    low = mid;
+                    summary = rendered;
+                }
+            }
+            return (summary.text.len() < output.len()).then_some(summary);
+        }
+        let minimum = render(&selected, 0)?;
+        if codex_utils_string::approx_token_count_exceeds(&minimum.text, limit) {
+            // Even metadata does not fit. Use ordinary truncation/recovery.
+            return None;
+        }
+        let mut low = 0;
+        let mut high = line_budget;
+        summary = minimum;
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            let candidate = render(&selected, mid)?;
+            if codex_utils_string::approx_token_count_exceeds(&candidate.text, limit) {
+                high = mid - 1;
+            } else {
+                low = mid;
+                summary = candidate;
+            }
+        }
+        line_budget = low;
+        // An empty line selection is less useful than ordinary truncation.
+        if line_budget == 0 {
+            return None;
+        }
+    } else if validation
+        && line_budget >= 24
+        && selected.windows(3).any(|run| {
+            let (index, line) = run[0];
+            line.len() >= 24 && run[1] == (index + 1, line) && run[2] == (index + 2, line)
+        })
+        && let Some(folded) = render_selected_lines(
+            builder,
+            &selected,
+            line_budget,
+            line_count,
+            true,
+            first_omitted_diagnostic_group,
+        )
+        && folded.text.len() < summary.text.len()
+        && options.applied_token_limit.is_none_or(|limit| {
+            !codex_utils_string::approx_token_count_exceeds(&folded.text, limit)
+        })
+    {
+        // Fold after ordinary selection and budget fitting, never inside the
+        // search that adds or removes selected diagnostic context.
+        summary = folded;
+    }
+    (summary.text.len() < output.len()).then_some(summary)
 }

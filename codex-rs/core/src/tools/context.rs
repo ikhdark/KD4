@@ -11,6 +11,7 @@ mod exec_projection;
 mod exec_receipt;
 mod exec_recovery;
 mod exec_result;
+mod exec_signal;
 mod function_output;
 mod mcp_output;
 mod output_encoding;
