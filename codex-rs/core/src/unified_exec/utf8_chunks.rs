@@ -1,5 +1,23 @@
 //! Owns cutting raw output bytes at UTF-8 scalar boundaries.
 
+/// The length without an incomplete scalar at the end. Invalid bytes count as complete.
+pub(crate) fn complete_utf8_prefix_len(bytes: &[u8]) -> usize {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        match std::str::from_utf8(&bytes[offset..]) {
+            Ok(_) => return bytes.len(),
+            Err(error) => {
+                offset += error.valid_up_to();
+                let Some(error_len) = error.error_len() else {
+                    return offset;
+                };
+                offset += error_len;
+            }
+        }
+    }
+    bytes.len()
+}
+
 pub(crate) fn split_valid_utf8_prefix_with_max<'a>(
     buffer: &mut &'a [u8],
     max_bytes: usize,
@@ -15,16 +33,7 @@ pub(crate) fn split_valid_utf8_prefix_with_max<'a>(
     let split = if flush_incomplete && max_len == buffer.len() {
         max_len
     } else {
-        let mut remainder = &buffer[..max_len];
-        loop {
-            match std::str::from_utf8(remainder) {
-                Ok(_) => break max_len,
-                Err(error) => match error.error_len() {
-                    Some(invalid) => remainder = &remainder[error.valid_up_to() + invalid..],
-                    None => break max_len - remainder.len() + error.valid_up_to(),
-                },
-            }
-        }
+        complete_utf8_prefix_len(&buffer[..max_len])
     };
     if split == 0 {
         return None;

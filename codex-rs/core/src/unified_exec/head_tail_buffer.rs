@@ -3,6 +3,7 @@
 mod retained_stream;
 
 use crate::unified_exec::UNIFIED_EXEC_OUTPUT_MAX_BYTES;
+use crate::unified_exec::utf8_chunks::complete_utf8_prefix_len;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 pub(crate) use retained_stream::StreamLayout;
@@ -292,23 +293,13 @@ impl HeadTailBuffer {
         if !closed {
             // Validate only the suffix: prior invalid bytes must remain lossy
             // errors, not cause a genuinely incomplete final character to flush.
-            let mut offset = output.len().saturating_sub(4);
-            while offset < output.len() {
-                match std::str::from_utf8(&output[offset..]) {
-                    Ok(_) => break,
-                    Err(error) => {
-                        offset += error.valid_up_to();
-                        if let Some(length) = error.error_len() {
-                            offset += length;
-                        } else {
-                            report.utf8_tail.extend_from_slice(&output[offset..]);
-                            output.truncate(offset);
-                            if let Some(ranges) = &mut ranges {
-                                ranges.range.end -= report.utf8_tail.len() as u64;
-                            }
-                            break;
-                        }
-                    }
+            let suffix = output.len().saturating_sub(4);
+            let complete = suffix + complete_utf8_prefix_len(&output[suffix..]);
+            if complete < output.len() {
+                report.utf8_tail.extend_from_slice(&output[complete..]);
+                output.truncate(complete);
+                if let Some(ranges) = &mut ranges {
+                    ranges.range.end -= report.utf8_tail.len() as u64;
                 }
             }
         }

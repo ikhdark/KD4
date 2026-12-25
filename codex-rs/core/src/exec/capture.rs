@@ -28,6 +28,7 @@ use super::RawExecToolCallOutput;
 use super::StdoutStream;
 use super::TIMEOUT_CODE;
 use super::synthetic_exit_status;
+use crate::unified_exec::utf8_chunks::complete_utf8_prefix_len;
 
 // I/O buffer sizing
 const READ_CHUNK_SIZE: usize = 8192; // bytes per read
@@ -402,23 +403,6 @@ fn take_utf8_safe_output_chunk(pending: &mut Vec<u8>, flush_incomplete: bool) ->
         return Some(std::mem::take(pending));
     }
     None
-}
-
-fn complete_utf8_prefix_len(bytes: &[u8]) -> usize {
-    let mut offset = 0;
-    while offset < bytes.len() {
-        match std::str::from_utf8(&bytes[offset..]) {
-            Ok(_) => return bytes.len(),
-            Err(error) => {
-                offset += error.valid_up_to();
-                let Some(error_len) = error.error_len() else {
-                    return offset;
-                };
-                offset += error_len;
-            }
-        }
-    }
-    bytes.len()
 }
 
 fn output_delta_event(stream: &StdoutStream, is_stderr: bool, chunk: Vec<u8>) -> Event {

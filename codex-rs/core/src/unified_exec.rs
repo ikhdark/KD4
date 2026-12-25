@@ -57,7 +57,7 @@ pub(crate) mod process_inventory;
 pub(crate) mod process_manager;
 mod process_state;
 mod process_store;
-mod utf8_chunks;
+pub(crate) mod utf8_chunks;
 mod yield_window;
 
 pub(crate) use process::shutdown_receipt::{SHUTDOWN_OBSERVATION, ShutdownReceipt};
