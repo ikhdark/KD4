@@ -25,7 +25,6 @@ mod json_members;
 pub mod mcp;
 pub mod mcp_approval_meta;
 pub mod models;
-pub mod network_policy;
 pub mod num_format;
 pub mod openai_models;
 pub mod operation_history;

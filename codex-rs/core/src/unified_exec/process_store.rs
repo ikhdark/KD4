@@ -102,7 +102,6 @@ impl ProcessStore {
             search_scope: response.search_scope.clone(),
             environment_receipt: response.environment_receipt.clone(),
             process_output: response.process_output.clone(),
-            sandbox_denied: response.sandbox_denied,
             error: response.error.clone(),
             validation: response.validation.clone(),
             event_call_id: response.event_call_id.clone(),

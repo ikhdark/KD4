@@ -17,11 +17,8 @@ use codex_app_server_rpc::outgoing_message::ConnectionRequestId;
 use codex_app_server_rpc::outgoing_message::OutgoingMessageSender;
 use codex_core::config::Config;
 use codex_core::config::ConfigOverrides;
-use codex_core::exec::ExecCapturePolicy;
 use codex_core::exec::ExecExpiration;
-use codex_core::exec::ExecParams;
 use codex_core::exec_env::create_env;
-use codex_core::sandboxing::SandboxPermissions;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
 use tokio_util::sync::CancellationToken;
@@ -265,36 +262,12 @@ impl CommandExecRequestProcessor {
                 None => ExecExpiration::DefaultTimeout,
             }
         };
-        let capture_policy = if disable_output_cap {
-            ExecCapturePolicy::FullBuffer
-        } else {
-            ExecCapturePolicy::ShellTool
-        };
-        let sandbox_cwd = config.cwd.clone();
-        let effective_permission_profile = config.permissions.effective_permission_profile();
-        let windows_sandbox_workspace_roots = config.effective_workspace_roots();
-        let exec_params = ExecParams {
-            command,
-            codex_home: config.codex_home.clone(),
-            cwd: cwd.clone(),
-            expiration,
-            capture_policy,
-            env,
-            sandbox_permissions: SandboxPermissions::UseDefault,
-            justification: None,
-            arg0: None,
-        };
-
         let outgoing = self.outgoing.clone();
         let request_for_task = request.clone();
 
-        let exec_request = codex_core::exec::build_exec_request_async(
-            exec_params,
-            &effective_permission_profile,
-            &sandbox_cwd,
-            windows_sandbox_workspace_roots.as_slice(),
+        codex_sandboxing::ensure_permission_profile_supported(
+            &config.permissions.effective_permission_profile(),
         )
-        .await
         .map_err(|err| internal_error(format!("exec failed: {err}")))?;
         self.command_exec_manager
             .start_with_gate(
@@ -302,7 +275,10 @@ impl CommandExecRequestProcessor {
                     outgoing,
                     request_id: request_for_task,
                     process_id,
-                    exec_request,
+                    command,
+                    cwd,
+                    env,
+                    expiration,
                     tty,
                     stream_stdin,
                     stream_stdout_stderr,

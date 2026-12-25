@@ -23,7 +23,6 @@ use tokio_util::sync::CancellationToken;
 use super::EXEC_CANCELLED_EXIT_CODE;
 use super::EXEC_TIMEOUT_EXIT_CODE;
 use super::IO_DRAIN_TIMEOUT_MS;
-use super::empty_command;
 use super::expiration::ExecExpirationOutcome;
 use super::output_deltas::OutputDeltas;
 use crate::unified_exec::head_tail_buffer::HeadTailBuffer;
@@ -46,7 +45,9 @@ impl CapturedCommand<'_> {
     /// this future hands a live process tree to native cleanup.
     pub(crate) async fn run(self, deltas: OutputDeltas<'_>) -> Result<ExecToolCallOutput> {
         let start = Instant::now();
-        let (program, args) = self.command.split_first().ok_or_else(empty_command)?;
+        let (program, args) = self.command.split_first().ok_or_else(|| {
+            CodexErr::Io(io::Error::new(io::ErrorKind::InvalidInput, "command args are empty"))
+        })?;
         let launch = NativeLaunch {
             program,
             args,

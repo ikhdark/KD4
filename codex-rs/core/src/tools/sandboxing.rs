@@ -1,13 +1,12 @@
-//! Shared approvals and sandboxing traits used by tool runtimes.
+//! Shared approval traits used by tool runtimes.
 //!
 //! Consolidates the approval flow primitives (`ApprovalDecision`, `ApprovalStore`,
-//! `ApprovalCtx`, `Approvable`) together with the sandbox orchestration traits
-//! and helpers (`ToolRuntime`, `SandboxAttempt`, etc.).
+//! `ApprovalCtx`, `Approvable`) together with the trait of an approved launch
+//! (`ToolRuntime`).
 
 mod approval_cache;
 mod approval_requirement;
 
-use crate::sandboxing::ExecOptions;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::hook_names::HookToolName;
@@ -15,10 +14,7 @@ use codex_protocol::approvals::NetworkApprovalContext;
 use codex_protocol::error::CodexErr;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::tool_failure::ToolFailure;
-use codex_sandboxing::SandboxCommand;
-use codex_sandboxing::SandboxExecRequest;
 use codex_tools::ToolName;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use futures::future::BoxFuture;
 use serde::Serialize;
 use std::fmt::Debug;
@@ -128,41 +124,12 @@ pub(crate) enum ToolError {
 }
 
 pub(crate) trait ToolRuntime<Req, Out>: Approvable<Req> {
+    /// Runs once after approval. The owner of a launch refuses a permission profile
+    /// that it cannot enforce.
     async fn run(
         &mut self,
         req: &Req,
-        attempt: &SandboxAttempt<'_>,
+        permission_profile: &PermissionProfile,
         ctx: &ToolCtx,
     ) -> Result<Out, ToolError>;
-}
-
-/// Approval orchestration still supplies an attempt, but KD4 no longer installs
-/// filesystem or network sandboxes; every attempt launches directly.
-pub(crate) struct SandboxAttempt<'a> {
-    pub(crate) codex_home: &'a AbsolutePathBuf,
-    pub(crate) permission_profile: PermissionProfile,
-}
-
-impl SandboxAttempt<'_> {
-    pub async fn env_for(
-        &self,
-        command: SandboxCommand,
-        options: ExecOptions,
-    ) -> Result<crate::sandboxing::ExecRequest, CodexErr> {
-        let mut argv = Vec::with_capacity(1 + command.args.len());
-        argv.push(command.program.to_string_lossy().into_owned());
-        argv.extend(command.args);
-        let request = SandboxExecRequest {
-            command: argv,
-            cwd: command.cwd,
-            env: command.env,
-            permission_profile: self.permission_profile.clone(),
-        };
-        crate::sandboxing::ExecRequest::from_sandbox_exec_request(
-            request,
-            options,
-            Vec::new(),
-            self.codex_home.clone(),
-        )
-    }
 }

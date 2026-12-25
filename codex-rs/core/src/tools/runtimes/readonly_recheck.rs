@@ -6,7 +6,7 @@ use std::path::Path;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::protocol::AskForApproval;
 
-use crate::sandboxing::SandboxPermissions;
+use codex_protocol::models::SandboxPermissions;
 use crate::tools::sandboxing::ExecApprovalRequirement;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;

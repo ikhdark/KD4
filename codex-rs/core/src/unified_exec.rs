@@ -4,13 +4,13 @@
 //! - Manages interactive processes (create, reuse, buffer output with caps).
 //! - Uses the shared ToolOrchestrator for approval; commands run with full
 //!   access because KD4 has no sandbox.
-//! - Spawns the PTY from a direct `ExecRequest`; a failure is returned without
+//! - Spawns the PTY directly; a failure is returned without
 //!   replaying the command.
 //!
 //! Flow at a glance (open process)
 //! 1) Build a small request `{ command, cwd }`.
 //! 2) Orchestrator: approval (bypass/cache/prompt) → run.
-//! 3) Runtime: build a direct `ExecRequest` -> spawn PTY.
+//! 3) Runtime: prepare argv and environment -> spawn PTY.
 //! 4) Return the process handle with streaming output + metadata, or the
 //!    original failure without a second launch.
 //!
@@ -36,7 +36,7 @@ use rand::RngExt;
 use rand::rng;
 use tokio::sync::Mutex;
 
-use crate::sandboxing::SandboxPermissions;
+use codex_protocol::models::SandboxPermissions;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_context::TurnEnvironment;

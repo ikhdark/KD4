@@ -1,5 +1,7 @@
 use super::*;
 use codex_code_mode::command_outcome::ExecutionState;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use crate::unified_exec::process_inventory::ObservationStatus;
 use serde_json::Value;
 use serde_json::json;
@@ -506,7 +508,7 @@ impl Session {
             "notice": "Durable terminal evidence reused; no live handle was queried. Recover output through the original artifact owner; exit does not prove complete capture or delivery.",
         });
         if sandbox_denied {
-            result["tool_failure"] = json!(crate::tools::context::executor_sandbox_denial_failure());
+            result["tool_failure"] = json!(recorded_sandbox_denial_failure());
         }
         if let Some(id) = artifact_id.as_str() {
             let recovery = crate::tools::command_output_artifact::command_log_recovery_recipe(id);
@@ -531,4 +533,18 @@ pub(in crate::session) struct DurableProcessCache {
 pub(crate) struct DurableProcessRecords {
     terminal_records: BTreeMap<(u32, uuid::Uuid), Value>,
     incomplete_history: Option<String>,
+}
+
+/// Builds before the removal of the sandbox could report a denial after launch. The command may
+/// have performed work already, so neither rollback nor retry is established.
+fn recorded_sandbox_denial_failure() -> ToolFailure {
+    let mut failure = ToolFailure::new(
+        ToolFailureCode::PermissionDenied,
+        "The local executor reported a sandbox denial.",
+    )
+    .with_completed_execution();
+    failure.details = Some(json!({
+        "permission_denial": {"source": "executor_sandbox", "scope": "local_process"},
+    }));
+    failure
 }

@@ -267,7 +267,6 @@ impl ProcessExecRequestProcessor {
 
         let stream_stdin = tty || stream_stdin;
         let stream_stdout_stderr = tty || stream_stdout_stderr;
-        let arg0 = None;
         let (controls, control_rx, write_rx) = ProcessControls::channels(tty);
         let process_key = ConnectionProcessHandle {
             connection_id: request_id.connection_id,
@@ -288,7 +287,7 @@ impl ProcessExecRequestProcessor {
             return Err(internal_error("validated process command unexpectedly empty"));
         };
         let spawned = crate::native_process::spawn_native(
-            program, args, cwd.as_path(), &env, &arg0,
+            program, args, cwd.as_path(), &env,
             tty.then(|| size.unwrap_or_default()), stream_stdin,
         ).await;
         let spawned = match spawned {

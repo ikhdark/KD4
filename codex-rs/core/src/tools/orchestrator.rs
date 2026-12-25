@@ -1,14 +1,13 @@
 /*
 Module: orchestrator
 
-Central place for approvals and sandbox selection. Each ToolRuntime gets one
-attempt; a completed sandbox-denial result does not prove replay is safe.
+Central place for approvals. Each ToolRuntime runs once; a failed run does not
+prove that a replay is safe.
 */
 use crate::hook_runtime::run_permission_request_hooks;
 use crate::tools::flat_tool_name;
 use crate::tools::sandboxing::ApprovalCtx;
 use crate::tools::sandboxing::ExecApprovalRequirement;
-use crate::tools::sandboxing::SandboxAttempt;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
 use crate::tools::sandboxing::ToolRuntime;
@@ -16,13 +15,10 @@ use crate::tools::sandboxing::command_permission_profile;
 use crate::tools::sandboxing::default_exec_approval_requirement;
 use codex_hooks::PermissionRequestDecision;
 use codex_otel::ToolDecisionSource;
-use codex_protocol::error::CodexErr;
-use codex_protocol::error::SandboxErr;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
-use std::time::Instant;
 
 pub(crate) struct ToolOrchestrator;
 
@@ -33,21 +29,6 @@ pub(crate) struct OrchestratorRunResult<Out> {
 impl ToolOrchestrator {
     pub fn new() -> Self {
         Self
-    }
-
-    async fn run_attempt<Rq, Out, T>(
-        tool: &mut T,
-        req: &Rq,
-        tool_ctx: &ToolCtx,
-        attempt: &SandboxAttempt<'_>,
-    ) -> Result<Out, ToolError>
-    where
-        T: ToolRuntime<Rq, Out>,
-    {
-        let timing = tool_ctx.turn.turn_timing_state.begin_tool_execution();
-        let result = tool.run(req, attempt, tool_ctx).await;
-        drop(timing);
-        result
     }
 
     pub async fn run<Rq, Out, T>(
@@ -112,34 +93,10 @@ impl ToolOrchestrator {
         }
 
         // Approval and effective policy admission are independent gates.
-        let initial_attempt = SandboxAttempt {
-            codex_home: &turn_ctx.config.codex_home,
-            permission_profile: permissions,
-        };
-
-        let initial_attempt_start = Instant::now();
-        let first_result = Self::run_attempt(tool, req, tool_ctx, &initial_attempt).await;
-        let initial_duration = initial_attempt_start.elapsed();
-        match first_result {
-            Ok(out) => {
-                // We have a successful initial result
-                Ok(OrchestratorRunResult {
-                    output: out,
-                })
-            }
-            Err(err) => {
-                if let Some(outcome) = sandbox_outcome_from_tool_error(&err) {
-                    otel.sandbox_outcome(
-                        &otel_tn,
-                        otel_ci,
-                        outcome,
-                        initial_duration,
-                        /*escalated_duration*/ None,
-                    );
-                }
-                Err(err)
-            }
-        }
+        let timing = tool_ctx.turn.turn_timing_state.begin_tool_execution();
+        let result = tool.run(req, &permissions, tool_ctx).await;
+        drop(timing);
+        result.map(|output| OrchestratorRunResult { output })
     }
 
     // PermissionRequest hooks take top precedence for answering approval
@@ -230,13 +187,4 @@ fn approval_denial(message: impl Into<String>, source: &'static str) -> ToolErro
         message, source, "tool_execution_approval",
     ).failure();
     ToolError::ApprovalRefused(Box::new(failure))
-}
-
-fn sandbox_outcome_from_tool_error(err: &ToolError) -> Option<&'static str> {
-    match err {
-        ToolError::Codex(CodexErr::Sandbox(SandboxErr::Denied { .. })) => Some("denied"),
-        ToolError::Codex(CodexErr::Sandbox(SandboxErr::Timeout { .. })) => Some("timed_out"),
-        ToolError::Codex(CodexErr::Sandbox(SandboxErr::Signal(_))) => Some("signal"),
-        _ => None,
-    }
 }

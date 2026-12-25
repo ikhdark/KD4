@@ -15,15 +15,12 @@ use crate::tools::handlers::unified_exec::failure_output::preserve_durability_fa
 use crate::tools::source_path_repair::completion::Probe;
 use crate::unified_exec::UnifiedExecContext;
 use crate::unified_exec::UnifiedExecError;
-use crate::validation::CommandValidation;
 use crate::validation_task::ExecValidationOwner;
 
 use super::launch_failure::exec_command_error_output;
 use super::nested_failure;
 use super::observed_receipt::observed_receipt;
 use super::request::LaunchSite;
-use super::sandbox_denial::finalize_sandbox_denial_artifact;
-use super::sandbox_denial::sandbox_denial_receipt;
 
 /// What every receipt of one launch is built from.
 pub(super) struct LaunchedCommand<'a> {
@@ -32,12 +29,10 @@ pub(super) struct LaunchedCommand<'a> {
     pub(super) tracker: &'a SharedTurnDiffTracker,
     pub(super) command_invocation: CommandInvocation,
     pub(super) hook_command: String,
-    pub(super) validation: Option<CommandValidation>,
     pub(super) process_id: u32,
     pub(super) raw_output_artifact: RawOutputArtifact,
     pub(super) repair_notice: Option<String>,
     pub(super) quiet_on_success: bool,
-    pub(super) max_output_tokens: Option<usize>,
     pub(super) nested_search_window: bool,
 }
 
@@ -106,21 +101,6 @@ pub(super) async fn settle_launch(
         Ok(response) => {
             background_process_expected = response.process_id.is_some();
             Ok(observed_receipt(launched, response, &tracked_execution, validation_owner, layout_probe).await)
-        }
-        Err(UnifiedExecError::SandboxDenied {
-            output,
-            raw_output_artifact: preserved_artifact,
-            ..
-        }) => {
-            let output_text = output.aggregated_output.text;
-            let finalized_artifact = finalize_sandbox_denial_artifact(
-                &launched.raw_output_artifact,
-                preserved_artifact,
-                output_text.as_bytes(),
-            )
-            .await;
-            tracked_execution.finish(output.exit_code).await;
-            Ok(sandbox_denial_receipt(launched, output_text, output.exit_code, output.duration, finalized_artifact).await)
         }
         Err(UnifiedExecError::ToolHistoryPersistence {
             message,

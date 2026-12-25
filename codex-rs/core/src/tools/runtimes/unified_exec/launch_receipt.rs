@@ -6,24 +6,23 @@ use super::UnifiedExecRequest;
 
 pub(super) fn describe_launch(
     req: &UnifiedExecRequest,
-    env: HashMap<String, String>,
-    shell_startup_command: Vec<String>,
-    command: &codex_sandboxing::SandboxCommand,
+    env: &HashMap<String, String>,
+    command: &[String],
 ) -> codex_utils_pty::environment_receipt::LaunchEnvironment {
     let mut environment_receipt = codex_utils_pty::environment_receipt::LaunchEnvironment::new(
         req.turn_environment.environment_id.clone(),
         req.cwd.to_string(),
-        if req.shell_wrapper_is_owned && req.command.first().is_some_and(|program| {
-            std::path::Path::new(program) == std::path::Path::new(&command.program)
+        if req.shell_wrapper_is_owned && req.command.first().zip(command.first()).is_some_and(|(requested, program)| {
+            std::path::Path::new(requested) == std::path::Path::new(program)
         }) { "shell_launcher" } else { "direct_executable" }.into(),
         "prepared_launch_environment".into(),
         req.explicit_env_overrides.keys().map(|name| {
-            let value = codex_utils_pty::environment_receipt::prepared_environment_value(&env, name)
+            let value = codex_utils_pty::environment_receipt::prepared_environment_value(env, name)
                 .map(str::to_owned);
             (name.clone(), value)
         }),
     )
-    .with_shell_command(&shell_startup_command, req.shell_wrapper_is_owned);
+    .with_shell_command(command, req.shell_wrapper_is_owned);
     // Reuse the argv-role and environment path owners. No filesystem probes,
     // second traversal, symlink canonicalization or shell-text inference.
     environment_receipt.search_roots =

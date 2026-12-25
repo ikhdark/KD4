@@ -38,7 +38,6 @@ fn finished_has_compaction_recovery(output: &ExecCommandToolOutput) -> bool {
     let clean_empty = output.process_exited
         && output.exit_code == Some(0)
         && output.error.is_none()
-        && !output.sandbox_denied
         && output.validation.is_none()
         && output.repair_notice.is_none()
         && output.session_capabilities.is_none_or(|caps| caps.shutdown.is_none())

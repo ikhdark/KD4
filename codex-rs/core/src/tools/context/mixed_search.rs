@@ -19,7 +19,6 @@ impl ExecCommandToolOutput {
         if self.exit_code != Some(2)
             || !self.process_exited
             || self.process_id.is_some()
-            || self.sandbox_denied
             || self.error.is_some()
             || !snapshot.output_closed
             || !snapshot.streams_are_exact

@@ -147,10 +147,6 @@ impl ExecCommandToolOutput {
                 if let Some(error) = &self.error {
                     metadata["error"] = JsonValue::String(error.clone());
                 }
-                if let Some(failure) = self.tool_failure() {
-                    metadata["tool_failure"] = serde_json::json!(failure);
-                    metadata["success"] = false.into();
-                }
                 if self.original_token_count.is_some() {
                     metadata["original_token_count_is_approximate"] = JsonValue::Bool(true);
                 }
@@ -196,10 +192,6 @@ impl ExecCommandToolOutput {
             fields.insert("quiet_success".into(), true.into());
             fields.insert("success".into(), true.into());
             fields.insert("retained_artifact_complete".into(), true.into());
-        }
-        if let Some(failure) = self.tool_failure() {
-            fields.insert("tool_failure".into(), serde_json::json!(failure));
-            fields.insert("success".into(), false.into());
         }
         if let Some(code) = self.exit_code {
             fields.insert("exit_code".into(), code.into());

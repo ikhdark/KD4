@@ -84,7 +84,7 @@ pub(in crate::tools::handlers::unified_exec::exec_command) fn exec_command_error
         UnifiedExecError::PermissionDenied { .. } if no_process_registered => {
             ToolFailure::no_effects(ToolFailureCode::PermissionDenied, message)
         }
-        UnifiedExecError::SandboxDenied { .. } | UnifiedExecError::PermissionDenied { .. } => {
+        UnifiedExecError::PermissionDenied { .. } => {
             ToolFailure::new(ToolFailureCode::PermissionDenied, message)
         }
         _ => ToolFailure::new(ToolFailureCode::UncertainEffects, message),

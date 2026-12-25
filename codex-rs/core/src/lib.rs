@@ -81,7 +81,6 @@ pub(crate) mod prompt_debug;
 #[doc(hidden)]
 pub use prompt_debug::build_prompt_input;
 mod sandbox_tags;
-pub mod sandboxing;
 mod session_startup_prewarm;
 mod output_item_completion;
 pub use codex_tool_artifacts::RetainedCommandOutputPage;

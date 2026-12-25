@@ -4,7 +4,7 @@ use codex_command_analysis::command_shape::CommandInvocation;
 use codex_protocol::models::AdditionalPermissionProfile;
 use serde::Deserialize;
 
-use crate::sandboxing::SandboxPermissions;
+use codex_protocol::models::SandboxPermissions;
 use crate::tools::handlers::parse_arguments;
 use super::observation_window::default_exec_yield_time_ms;
 

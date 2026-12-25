@@ -1,7 +1,6 @@
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseInputItem;
-use codex_protocol::tool_failure::ToolFailure;
 use codex_tools::CanonicalToolResult;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputProjectionMetadata;
@@ -17,7 +16,6 @@ use super::ExecCommandToolOutput;
 use super::ExecOutputEncoding;
 use super::ExecSessionCapabilities;
 use codex_code_mode::command_outcome::{CommandExit, CommandResult, ExecutionState};
-use super::executor_sandbox_denial_failure;
 use super::function_tool_response;
 use super::windows_abnormal_exit_notice;
 
@@ -54,10 +52,6 @@ impl ExecCommandToolOutput {
 
 /// A validated negative-search receipt, not a newly executed process or retained streams.
 impl ToolOutput for ExecCommandToolOutput {
-    fn tool_failure(&self) -> Option<ToolFailure> {
-        self.sandbox_denied.then(executor_sandbox_denial_failure)
-    }
-
     fn code_mode_failure_is_error(&self) -> bool {
         false
     }
@@ -176,8 +170,6 @@ impl ToolOutput for ExecCommandToolOutput {
             criterion_evidence: Option<codex_agent_task_store::CriterionEvidenceRef>,
             #[serde(skip_serializing_if = "Option::is_none")]
             environment_receipt: Option<codex_utils_pty::process_observation::ProcessStartSnapshot>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            tool_failure: Option<ToolFailure>,
             #[serde(skip_serializing_if = "Option::is_none")]
             quiet_success: Option<bool>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,7 +315,7 @@ impl ToolOutput for ExecCommandToolOutput {
         // remain unavailable here; the combined output artifact is still retained.
         let locator_only = self.exit_code == Some(0) && self.process_id.is_none()
             && self.session_capabilities.is_none_or(|caps| caps.shutdown.is_none())
-            && self.error.is_none() && !self.sandbox_denied
+            && self.error.is_none()
             && self.process_exited && self.raw_output_artifact.as_ref().is_some_and(RawOutputArtifact::capture_finalized_complete)
             && !self.raw_output_artifact.as_ref().is_some_and(RawOutputArtifact::retention_limit_hit)
             && raw_output_artifact_id.is_some() && raw_output_artifact_error.is_none()
@@ -422,13 +414,10 @@ impl ToolOutput for ExecCommandToolOutput {
             criterion_evidence: self.criterion_evidence.clone(),
             output_reference: RawOutputArtifact::output_reference(self.raw_output_artifact.as_ref()),
             environment_receipt: self.environment_receipt.clone(),
-            tool_failure: self.tool_failure(),
             quiet_success: self.quiet_success_applied().then_some(true),
             // Report the owner's outcome for ordinary and quiet commands alike.
             // A live handle, unknown exit or shutdown is not a completed check.
-            success: if self.sandbox_denied {
-                Some(false)
-            } else if facts.closed() && facts.drained == Some(true) {
+            success: if facts.closed() && facts.drained == Some(true) {
                 facts.success()
             } else {
                 None

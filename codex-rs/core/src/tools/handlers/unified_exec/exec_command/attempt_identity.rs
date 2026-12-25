@@ -8,7 +8,7 @@ use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
 use sha2::Digest;
 use sha2::Sha256;
 
-use crate::sandboxing::SandboxPermissions;
+use codex_protocol::models::SandboxPermissions;
 use crate::session::turn_context::TurnContext;
 use crate::tools::command_execution::CommandAttemptKey;
 use crate::tools::context::SharedTurnDiffTracker;

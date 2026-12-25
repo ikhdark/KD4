@@ -871,6 +871,7 @@ dependencies = [
  "codex-app-server-rpc",
  "codex-core",
  "codex-protocol",
+ "codex-sandboxing",
  "codex-utils-absolute-path",
  "codex-utils-pty",
  "futures",
@@ -2055,7 +2056,6 @@ version = "0.0.0"
 dependencies = [
  "http",
  "httpdate",
- "serde",
  "tokio",
 ]
 

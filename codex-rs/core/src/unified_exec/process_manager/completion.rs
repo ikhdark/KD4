@@ -44,7 +44,6 @@ pub(super) fn process_response(
         session_capabilities: None,
         search_scope: None,
         process_output: None,
-        sandbox_denied: false,
         error: None,
         raw_output: Vec::new(),
         output_ranges: None,

@@ -1,5 +1,3 @@
-use crate::tools::command_output_artifact::RawOutputArtifact;
-use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_utils_path_uri::PathUri;
 use thiserror::Error;
 
@@ -62,12 +60,6 @@ pub(crate) enum UnifiedExecError {
     CloseStdin { message: String },
     #[error("missing command line for unified exec request")]
     MissingCommandLine,
-    #[error("Command denied by sandbox: {message}")]
-    SandboxDenied {
-        message: String,
-        output: Box<ExecToolCallOutput>,
-        raw_output_artifact: Option<RawOutputArtifact>,
-    },
     #[error("{path} is not valid on {}", std::env::consts::OS)]
     ForeignPath { path: PathUri },
 }
@@ -83,13 +75,4 @@ impl UnifiedExecError {
     pub(crate) fn process_failed(message: String) -> Self {
         Self::ProcessFailed { message }
     }
-
-    pub(crate) fn sandbox_denied(message: String, output: ExecToolCallOutput) -> Self {
-        Self::SandboxDenied {
-            message,
-            output: Box::new(output),
-            raw_output_artifact: None,
-        }
-    }
-
 }

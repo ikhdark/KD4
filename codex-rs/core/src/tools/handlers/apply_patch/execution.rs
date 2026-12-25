@@ -154,12 +154,7 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
             Some(ToolFailure::new(ToolFailureCode::Cancelled, "Patch operation was cancelled; cancellation is not rollback."))
         } else if let Err(crate::tools::sandboxing::ToolError::ApprovalRefused(failure)) = &out {
             Some(failure.as_ref().clone())
-        } else if matches!(&out,
-            Err(crate::tools::sandboxing::ToolError::Denied(_)) |
-            Err(crate::tools::sandboxing::ToolError::Codex(codex_protocol::error::CodexErr::Sandbox(
-                codex_protocol::error::SandboxErr::Denied { .. }
-            )))
-        ) {
+        } else if matches!(&out, Err(crate::tools::sandboxing::ToolError::Denied(_))) {
             Some(ToolFailure::new(ToolFailureCode::PermissionDenied, "Patch execution was denied by the active permission policy."))
         } else { runtime.failure().cloned() };
         runtime.release_reconciliation();

@@ -76,7 +76,7 @@ impl ExecCommandToolOutput {
             validation_output,
             self.validation.as_ref(),
             self.exit_code,
-            self.process_exited && self.error.is_none() && !self.sandbox_denied,
+            self.process_exited && self.error.is_none(),
         );
         Some(signal)
     }

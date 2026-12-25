@@ -41,7 +41,6 @@ mod nested_failure;
 mod observed_receipt;
 mod permissions;
 mod request;
-mod sandbox_denial;
 mod validation_reservation;
 
 use attempt_identity::attempt_context;
@@ -267,7 +266,7 @@ impl ExecCommandHandler {
             .exec_command(
                 ExecCommandRequest {
                     effective_environment,
-                    validation: validation.clone(),
+                    validation,
                     command,
                     command_for_safety: safety_command,
                     attempt_key: attempt.key,
@@ -307,12 +306,10 @@ impl ExecCommandHandler {
                 tracker: &tracker,
                 command_invocation,
                 hook_command,
-                validation,
                 process_id,
                 raw_output_artifact,
                 repair_notice,
                 quiet_on_success,
-                max_output_tokens,
                 nested_search_window,
             },
             exec_result,

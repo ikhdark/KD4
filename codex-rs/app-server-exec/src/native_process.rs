@@ -15,7 +15,6 @@ pub(crate) async fn spawn_native(
     args: &[String],
     cwd: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
-    arg0: &Option<String>,
     terminal: Option<TerminalSize>,
     stream_stdin: bool,
 ) -> Result<codex_utils_pty::SpawnedProcess, String> {
@@ -24,7 +23,7 @@ pub(crate) async fn spawn_native(
         args,
         cwd,
         env,
-        arg0,
+        arg0: &None,
         inherited_fds: &[],
         terminal,
         pipe_stdin: stream_stdin,

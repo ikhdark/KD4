@@ -95,9 +95,6 @@ impl CommandExecutionLedger {
             "retained_artifact_complete": process_exited && output_reference["capture_complete"] == true,
             "notice": "Retained process receipt, not a live control handle. Retirement alone does not establish exit or complete output capture. Output is not replayed; use the retained output reference. Do not restart the command.",
         });
-        if facts.is_some_and(|facts| facts.sandbox_denied) {
-            result["tool_failure"] = serde_json::json!(crate::tools::context::executor_sandbox_denial_failure());
-        }
         if let Some(signal) = facts.and_then(|facts| facts.sampling_signal.as_ref()) {
             let mut signal = signal.clone();
             if let Some(facts) = command.filter(|facts| facts.shutdown.is_some() || facts.failure) {

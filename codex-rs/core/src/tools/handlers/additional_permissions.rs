@@ -12,7 +12,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 
 use crate::FunctionCallError;
-use crate::sandboxing::SandboxPermissions;
+use codex_protocol::models::SandboxPermissions;
 use crate::session::session::Session;
 use super::refusals::command_argument_refusal;
 use super::refusals::command_permission_refusal;

@@ -131,7 +131,7 @@ impl UnifiedExecProcessManager {
         incarnation: uuid::Uuid,
     ) -> Result<(ObservationStatus, Value), String> {
         let store = self.process_store.lock().await;
-        let (status, exit_code, error, output_drained, sandbox_denied, shutdown, shutdown_error) =
+        let (status, exit_code, error, output_drained, shutdown, shutdown_error) =
             if let Some(entry) = store.processes.get(&process_id) {
                 if entry.process.incarnation() != incarnation {
                     return Err("stale process incarnation; no status observed".into());
@@ -142,7 +142,6 @@ impl UnifiedExecProcessManager {
                     state.has_exited.then_some(state.exit_code).flatten(),
                     state.failure_message,
                     Some(entry.process.output_is_closed()),
-                    false,
                     state.shutdown,
                     state.shutdown_error,
                 )
@@ -158,16 +157,15 @@ impl UnifiedExecProcessManager {
                             output.process_exited.then_some(output.exit_code).flatten(),
                             output.error.clone(),
                             output.output_drained(),
-                            output.sandbox_denied,
                             shutdown,
                             None,
                         )
                     }
                     // An issued ID alone is not evidence that a process exited.
-                    None => (ObservationStatus::Unavailable, None, None, None, false, None, None),
+                    None => (ObservationStatus::Unavailable, None, None, None, None, None),
                 }
             };
-        let mut result = serde_json::json!({
+        let result = serde_json::json!({
             "status_only": true,
             "session_id": process_id,
             "incarnation": incarnation,
@@ -178,10 +176,6 @@ impl UnifiedExecProcessManager {
             "shutdown": shutdown,
             "shutdown_error": shutdown_error,
         });
-        if sandbox_denied {
-            result["tool_failure"] =
-                serde_json::json!(crate::tools::context::executor_sandbox_denial_failure());
-        }
         Ok((status, result))
     }
 

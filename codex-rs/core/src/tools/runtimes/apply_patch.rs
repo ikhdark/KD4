@@ -5,15 +5,14 @@
 //! Approval and source-write scope checks remain independent of full host access.
 use crate::session::turn_context::TurnEnvironment;
 use crate::tools::sandboxing::ExecApprovalRequirement;
-use crate::tools::sandboxing::SandboxAttempt;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
 use crate::tools::sandboxing::ToolRuntime;
 use codex_apply_patch::AppliedPatchDelta;
 use codex_apply_patch::ApplyPatchAction;
-use codex_exec_server::FileSystemSandboxContext;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::exec_output::StreamOutput;
+use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::FileChange;
 use codex_utils_path_uri::PathUri;
 use std::path::PathBuf;
@@ -91,22 +90,13 @@ impl ApplyPatchRuntime {
     pub(crate) fn failure(&self) -> Option<&codex_protocol::tool_failure::ToolFailure> {
         self.failure.as_ref()
     }
-
-    fn file_system_sandbox_context_for_attempt(
-        _req: &ApplyPatchRequest,
-        _attempt: &SandboxAttempt<'_>,
-    ) -> Option<FileSystemSandboxContext> {
-        // Compatibility permission hints do not install a sandbox.
-        // Source-write scope checks remain separate.
-        None
-    }
 }
 
 impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRuntime {
     async fn run(
         &mut self,
         req: &ApplyPatchRequest,
-        attempt: &SandboxAttempt<'_>,
+        _permission_profile: &PermissionProfile,
         ctx: &ToolCtx,
     ) -> Result<ApplyPatchRuntimeOutput, ToolError> {
         self.mutation_in_progress
@@ -115,7 +105,6 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
             self.validate_assignment(ctx, req).await?;
             let started_at = Instant::now();
             let fs = req.turn_environment.environment.get_filesystem();
-            let sandbox = Self::file_system_sandbox_context_for_attempt(req, attempt);
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let result = codex_apply_patch::apply_checked_patch_with_cancellation(
@@ -123,7 +112,7 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
                 &mut stdout,
                 &mut stderr,
                 fs.as_ref(),
-                sandbox.as_ref(),
+                None,
                 &|| req.cancellation_token.is_cancelled(),
                 Some(crate::tools::handlers::apply_patch::publication_refusal),
             )

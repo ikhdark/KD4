@@ -51,7 +51,6 @@ pub enum CodexErrKind {
     InternalServerError,
     RetryLimit,
     InternalAgentDied,
-    Sandbox,
     UnsupportedOperation,
     RefreshTokenFailed,
     Fatal,
@@ -117,7 +116,6 @@ impl From<&CodexErr> for CodexErrKind {
             CodexErr::InternalAgentDied | CodexErr::AgentDeliveryIncomplete { .. } => {
                 CodexErrKind::InternalAgentDied
             }
-            CodexErr::Sandbox(_) => CodexErrKind::Sandbox,
             CodexErr::UnsupportedOperation(_) => CodexErrKind::UnsupportedOperation,
             CodexErr::RefreshTokenFailed(_) => CodexErrKind::RefreshTokenFailed,
             CodexErr::Fatal(_) | CodexErr::GitCompatibilityPending { .. } => CodexErrKind::Fatal,

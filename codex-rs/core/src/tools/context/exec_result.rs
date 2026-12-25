@@ -9,8 +9,6 @@ use codex_code_mode::command_outcome::CommandResult;
 use codex_code_mode::command_outcome::ExecObservationReason;
 use codex_code_mode::command_outcome::ExecShutdownStatus;
 use codex_code_mode::command_outcome::ExecutionState;
-use codex_protocol::tool_failure::ToolFailure;
-use codex_protocol::tool_failure::ToolFailureCode;
 use codex_utils_output_truncation::TruncationPolicy;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -54,8 +52,6 @@ pub struct ExecCommandToolOutput {
     pub(crate) environment_receipt: Option<codex_utils_pty::process_observation::ProcessStartSnapshot>,
     /// Bounded process-owned streams, separate from the display projection.
     pub(crate) process_output: Option<Arc<crate::unified_exec::ProcessOutputSnapshot>>,
-    /// An exited process was explicitly reported as denied by its executor.
-    pub(crate) sandbox_denied: bool,
     pub(crate) error: Option<String>,
     /// Model-declared attribution only; it does not establish successful coverage.
     pub validation: Option<crate::validation::CommandValidation>,
@@ -104,7 +100,7 @@ pub struct ExecCommandToolOutput {
 impl ExecCommandToolOutput {
     fn exit_evidence(&self) -> CommandExitEvidence<'_> {
         let eligible = self.process_exited && self.process_id.is_none()
-            && !self.sandbox_denied && self.error.is_none()
+            && self.error.is_none()
             && self.session_capabilities.is_none_or(|caps| caps.shutdown.is_none());
         CommandExitEvidence {
             code: self.exit_code,
@@ -124,7 +120,7 @@ impl ExecCommandToolOutput {
             exited: self.process_exited,
             has_handle: self.process_id.is_some(),
             drained: self.output_drained(),
-            failure: self.sandbox_denied || self.error.is_some(),
+            failure: self.error.is_some(),
             shutdown: self.session_capabilities.and_then(|caps| caps.shutdown),
             pending: !self.pending_deferred_completions.is_empty(),
         }
@@ -154,20 +150,6 @@ impl ExecCommandToolOutput {
             .and_then(|validation| validation.declared.as_ref())
             .map(declared_validation_metadata)
     }
-}
-
-pub(crate) fn executor_sandbox_denial_failure() -> ToolFailure {
-    // The executor reported a denial after launch. The command may have
-    // already performed work, so neither rollback nor retry is established.
-    let mut failure = ToolFailure::new(
-        ToolFailureCode::PermissionDenied,
-        "The local executor reported a sandbox denial.",
-    )
-    .with_completed_execution();
-    failure.details = Some(serde_json::json!({
-        "permission_denial": {"source": "executor_sandbox", "scope": "local_process"},
-    }));
-    failure
 }
 
 /// Windows reports an abnormal termination as an NTSTATUS exit code, which reads

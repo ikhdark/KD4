@@ -13,9 +13,7 @@ use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::context::ToolCallSource;
 use crate::tools::sandboxing::ToolError;
 use codex_apply_patch::AppliedPatchDelta;
-use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::error::SandboxErr;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::items::FileChangeItem;
 use codex_protocol::items::TurnItem;
@@ -106,15 +104,10 @@ pub(crate) enum ToolEventStage<'a> {
 }
 
 pub(crate) enum ToolEventFailure<'a> {
-    Output {
-        output: ExecToolCallOutput,
-        formatted_output: Option<String>,
-    },
     Message(String),
     PatchExecution {
         message: String,
         delta: Option<&'a AppliedPatchDelta>,
-        output: Option<ExecToolCallOutput>,
     },
     Refused {
         message: String,
@@ -261,35 +254,14 @@ impl ToolEmitter {
                 .await?;
             }
             (
-                Self::ApplyPatch {
-                    changes,
-                    ..
-                },
-                ToolEventStage::Failure(ToolEventFailure::Output { output, .. }),
-            ) => {
-                emit_patch_end(
-                    ctx,
-                    changes.clone(),
-                    output.stdout.text.clone(),
-                    output.stderr.text.clone(),
-                    if output.exit_code == 0 {
-                        PatchApplyStatus::Completed
-                    } else {
-                        PatchApplyStatus::Failed
-                    },
-                    TurnDiffTrackerUpdate::Invalidate,
-                )
-                .await?;
-            }
-            (
                 Self::ApplyPatch { changes, environment_id, .. },
-                ToolEventStage::Failure(ToolEventFailure::PatchExecution { message, delta, output }),
+                ToolEventStage::Failure(ToolEventFailure::PatchExecution { message, delta }),
             ) => {
                 emit_patch_end(
                     ctx,
                     changes.clone(),
-                    output.as_ref().map_or_else(String::new, |value| value.stdout.text.clone()),
-                    output.as_ref().map_or_else(|| message.clone(), |value| value.stderr.text.clone()),
+                    String::new(),
+                    message.clone(),
                     PatchApplyStatus::Failed,
                     delta.map(|delta| tracker_update_for_known_delta(environment_id.as_deref(), delta))
                         .unwrap_or(TurnDiffTrackerUpdate::Invalidate),
@@ -476,24 +448,6 @@ impl ToolEmitter {
                 };
                 (event, result)
             }
-            Err(ToolError::Codex(CodexErr::Sandbox(
-                SandboxErr::Timeout { output } | SandboxErr::Denied { output, .. },
-            ))) => {
-                let response = self.format_exec_output_for_model(&output, ctx);
-                let event = match self {
-                    Self::ApplyPatch { .. } => ToolEventStage::Failure(ToolEventFailure::PatchExecution {
-                        message: response.clone(),
-                        delta: applied_patch_delta,
-                        output: Some(*output),
-                    }),
-                    _ => ToolEventStage::Failure(ToolEventFailure::Output {
-                        output: *output,
-                        formatted_output: Some(response.clone()),
-                    }),
-                };
-                let result = Err(FunctionCallError::RespondToModel(response));
-                (event, result)
-            }
             Err(ToolError::Codex(err)) => {
                 let message = format!("execution error: {err}");
                 let message = self.bound_error_message(message);
@@ -501,7 +455,6 @@ impl ToolEmitter {
                     ToolEventFailure::PatchExecution {
                         message: message.clone(),
                         delta: applied_patch_delta,
-                        output: None,
                     }
                 } else {
                     ToolEventFailure::Message(message.clone())
@@ -516,7 +469,6 @@ impl ToolEmitter {
                         ToolEventStage::Failure(ToolEventFailure::PatchExecution {
                             message: bounded.clone(),
                             delta: applied_patch_delta,
-                            output: None,
                         })
                     } else {
                         ToolEventStage::Failure(ToolEventFailure::Message(bounded.clone()))

@@ -13,6 +13,5 @@ workspace = true
 [dependencies]
 http = { workspace = true }
 httpdate = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["time"] }
 

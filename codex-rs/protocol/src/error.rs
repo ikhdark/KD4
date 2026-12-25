@@ -1,8 +1,6 @@
 use crate::ThreadId;
 pub use crate::auth::RefreshTokenFailedError;
 pub use crate::auth::RefreshTokenFailedReason;
-use crate::exec_output::ExecToolCallOutput;
-use crate::network_policy::NetworkPolicyDecisionPayload;
 use crate::protocol::CodexErrorInfo;
 use crate::protocol::ErrorEvent;
 use codex_async_utils::CancelErr;
@@ -38,30 +36,6 @@ fn is_retryable_io_kind(kind: io::ErrorKind) -> bool {
             | io::ErrorKind::InvalidData
             | io::ErrorKind::Unsupported
     )
-}
-
-/// Limit UI error messages to a reasonable size while keeping useful context.
-const ERROR_MESSAGE_UI_MAX_BYTES: usize = 2 * 1024;
-
-#[derive(Error, Debug)]
-pub enum SandboxErr {
-    /// Error from sandbox execution
-    #[error(
-        "sandbox denied exec error, exit code: {}, output: {}",
-        .output.exit_code, bounded_exec_output(.output)
-    )]
-    Denied {
-        output: Box<ExecToolCallOutput>,
-        network_policy_decision: Option<NetworkPolicyDecisionPayload>,
-    },
-
-    /// Command timed out
-    #[error("command timed out")]
-    Timeout { output: Box<ExecToolCallOutput> },
-
-    /// Command was killed by a signal
-    #[error("command was killed by a signal")]
-    Signal(i32),
 }
 
 #[derive(Error, Debug)]
@@ -181,9 +155,6 @@ pub enum CodexErr {
     /// that closure. Classified exactly like `InternalAgentDied`.
     #[error("agent runtime ended after its live event stream closed early ({reason}); completed work remains in durable thread history")]
     AgentDeliveryIncomplete { reason: &'static str },
-    /// Sandbox error
-    #[error("sandbox error: {0}")]
-    Sandbox(#[from] SandboxErr),
     #[error("unsupported operation: {0}")]
     UnsupportedOperation(String),
     #[error("{0}")]
@@ -307,7 +278,6 @@ impl CodexErr {
             | CodexErr::ProviderFailure { .. }
             | CodexErr::RefreshTokenFailed(_)
             | CodexErr::UnsupportedOperation(_)
-            | CodexErr::Sandbox(_)
             | CodexErr::RetryLimit(_)
             | CodexErr::ContextWindowExceeded
             | CodexErr::ThreadNotFound(_)
@@ -390,7 +360,6 @@ impl CodexErr {
             | CodexErr::ThreadNotFound(_)
             | CodexErr::ResumeParentNotLoaded(_)
             | CodexErr::AgentLimitReached { .. } => CodexErrorInfo::BadRequest,
-            CodexErr::Sandbox(_) => CodexErrorInfo::SandboxError,
             _ => CodexErrorInfo::Other,
         }
     }
@@ -442,41 +411,3 @@ impl std::fmt::Display for EnvVarError {
         Ok(())
     }
 }
-
-fn bounded_exec_output(output: &ExecToolCallOutput) -> String {
-    let lost = |stream: &crate::exec_output::StreamOutput<String>| {
-        stream.truncated || stream.truncated_after_lines.is_some()
-    };
-    let (parts, truncated) = if !output.aggregated_output.text.trim().is_empty() {
-        (
-            [output.aggregated_output.text.as_str(), "", ""],
-            lost(&output.aggregated_output),
-        )
-    } else {
-        let stderr = output.stderr.text.trim();
-        let stdout = output.stdout.text.trim();
-        let separate_lost = lost(&output.stderr) || lost(&output.stdout);
-        match (stderr.is_empty(), stdout.is_empty()) {
-            (false, false) => ([stderr, "\n", stdout], separate_lost),
-            (false, true) => ([output.stderr.text.as_str(), "", ""], separate_lost),
-            (true, false) => ([output.stdout.text.as_str(), "", ""], separate_lost),
-            (true, true) => (
-                ["", "", ""],
-                lost(&output.aggregated_output) || separate_lost,
-            ),
-        }
-    };
-    // Put producer loss before the retained fragment so a later UI head/tail
-    // budget cannot hide it. This is independent of display-time shortening.
-    const LOSS_MARKER: &str = "[output truncated by producer]\n";
-    let budget =
-        ERROR_MESSAGE_UI_MAX_BYTES.saturating_sub(if truncated { LOSS_MARKER.len() } else { 0 });
-    let text = codex_utils_string::truncate_middle_chars_from_parts(&parts, budget);
-    if truncated {
-        format!("{LOSS_MARKER}{text}")
-    } else {
-        text
-    }
-}
-
-

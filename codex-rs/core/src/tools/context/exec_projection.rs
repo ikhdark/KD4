@@ -78,7 +78,6 @@ impl ExecCommandToolOutput {
         // Compact only terminal validation with recoverable raw bytes; the
         // authoritative streams and execution-evidence parser stay unchanged.
         let compact_validation = self.process_id.is_none()
-            && !self.sandbox_denied
             && self.process_exited
             && self.exit_code == Some(0)
             && self

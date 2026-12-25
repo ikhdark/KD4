@@ -1,13 +1,14 @@
 mod control;
 mod run;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::Ordering;
 
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_core::exec::ExecExpiration;
-use codex_core::sandboxing::ExecRequest;
+use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_pty::SpawnedProcess;
 use codex_utils_pty::TerminalSize;
 use tokio::sync::Mutex;
@@ -82,7 +83,10 @@ pub(crate) struct StartCommandExecParams {
     pub(crate) outgoing: Arc<OutgoingMessageSender>,
     pub(crate) request_id: ConnectionRequestId,
     pub(crate) process_id: Option<String>,
-    pub(crate) exec_request: ExecRequest,
+    pub(crate) command: Vec<String>,
+    pub(crate) cwd: AbsolutePathBuf,
+    pub(crate) env: HashMap<String, String>,
+    pub(crate) expiration: ExecExpiration,
     pub(crate) tty: bool,
     pub(crate) stream_stdin: bool,
     pub(crate) stream_stdout_stderr: bool,
@@ -129,7 +133,10 @@ impl CommandExecManager {
             outgoing,
             request_id,
             process_id,
-            exec_request,
+            command,
+            cwd,
+            env,
+            expiration,
             tty,
             stream_stdin,
             stream_stdout_stderr,
@@ -164,19 +171,6 @@ impl CommandExecManager {
             process_id: process_id.clone(),
         };
 
-        let ExecRequest {
-            command,
-            cwd,
-            env,
-            expiration,
-            arg0,
-            ..
-        } = exec_request;
-        // TODO(anp): Keep PathUri through the local command launch boundary.
-        let cwd = cwd
-            .to_abs_path()
-            .map_err(|err| invalid_request(format!("invalid command cwd: {err}")))?;
-
         let stream_stdin = tty || stream_stdin;
         let stream_stdout_stderr = tty || stream_stdout_stderr;
         let (controls, control_rx, write_rx) = ProcessControls::channels(tty);
@@ -197,7 +191,7 @@ impl CommandExecManager {
             let spawned = match command.split_first() {
                 Some((program, args)) => {
                     let result = crate::native_process::spawn_native(
-                        program, args, cwd.as_path(), &env, &arg0,
+                        program, args, cwd.as_path(), &env,
                         tty.then(|| size.unwrap_or_default()), stream_stdin,
                     ).await;
                     result.map_err(|err| internal_error(format!("failed to spawn command: {err}")))

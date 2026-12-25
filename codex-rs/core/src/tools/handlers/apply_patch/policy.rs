@@ -102,7 +102,7 @@ pub(in crate::tools::handlers) async fn effective_patch_permissions(
         session,
         approval_scope_id,
         native_cwd.as_path(),
-        crate::sandboxing::SandboxPermissions::UseDefault,
+        codex_protocol::models::SandboxPermissions::UseDefault,
         write_permissions_for_paths(&native_file_paths, &file_system_sandbox_policy, &native_cwd),
     )
     .await;
@@ -130,7 +130,7 @@ fn external_patch_permissions(
         (
             file_paths,
             crate::tools::handlers::EffectiveAdditionalPermissions {
-                sandbox_permissions: crate::sandboxing::SandboxPermissions::UseDefault,
+                sandbox_permissions: codex_protocol::models::SandboxPermissions::UseDefault,
                 additional_permissions_uri: None,
                 permissions_preapproved: false,
             },

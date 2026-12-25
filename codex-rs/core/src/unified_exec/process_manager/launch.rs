@@ -2,18 +2,14 @@
 
 use codex_command_analysis::command_search::rg_record_scope;
 use codex_protocol::error::CodexErr;
-use codex_protocol::error::SandboxErr;
-use codex_sandboxing::SandboxCommand;
+use codex_protocol::models::PermissionProfile;
 use codex_tools::ToolName;
 use codex_utils_path_uri::PathUri;
-use crate::sandboxing::ExecOptions;
-use crate::sandboxing::ExecRequest;
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::BoundSearch;
 use crate::tools::orchestrator::ToolOrchestrator;
 use crate::tools::runtimes::unified_exec::UnifiedExecRequest as UnifiedExecToolRequest;
 use crate::tools::runtimes::unified_exec::UnifiedExecRuntime;
-use crate::tools::sandboxing::SandboxAttempt;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
 use crate::tools::tool_dispatch_trace::active_tool_dispatch_timing;
@@ -27,6 +23,7 @@ use crate::unified_exec::UnifiedExecError;
 use crate::unified_exec::UnifiedExecProcessManager;
 use crate::unified_exec::process::SpawnLifecycleHandle;
 use crate::unified_exec::process::UnifiedExecProcess;
+use std::collections::HashMap;
 use std::sync::Arc;
 use crate::unified_exec::process_manager::launch_approval::resolve_launch_approval;
 
@@ -35,9 +32,10 @@ impl UnifiedExecProcessManager {
     pub(crate) async fn open_session_with_exec_env(
         &self,
         process_id: u32,
-        command: SandboxCommand,
-        options: ExecOptions,
-        attempt: &SandboxAttempt<'_>,
+        command: Vec<String>,
+        cwd: &PathUri,
+        env: HashMap<String, String>,
+        permission_profile: &PermissionProfile,
         tty: bool,
         pipe_stdin: bool,
         spawn_lifecycle: SpawnLifecycleHandle,
@@ -49,16 +47,17 @@ impl UnifiedExecProcessManager {
         let setup_timing = active_tool_dispatch_timing()
             .and_then(|timing| timing.turn_timing_state())
             .map(|timing| timing.begin_local_phase(TurnLocalPhase::ExecutorReadinessWait));
-        let request = attempt.env_for(command, options).await.map_err(ToolError::Codex)?;
+        codex_sandboxing::ensure_permission_profile_supported(permission_profile)
+            .map_err(ToolError::Codex)?;
         // Only direct launches carry this turn. Use the final argv and
         // prepared environment, including any executable pinning or config.
-        let attributable = cfg!(windows) && !tty && !pipe_stdin && request.arg0.is_none()
-            && direct_launch.is_some_and(|(_, argv)| argv.get(1..) == request.command.get(1..));
+        let attributable = cfg!(windows) && !tty && !pipe_stdin
+            && direct_launch.is_some_and(|(_, argv)| argv.get(1..) == command.get(1..));
         let search_scope = if attributable {
             let configured = codex_utils_pty::environment_receipt::prepared_environment_value(
-                &request.env, "RIPGREP_CONFIG_PATH",
+                &env, "RIPGREP_CONFIG_PATH",
             ).is_some_and(|value| !value.is_empty());
-            rg_record_scope(&request.command, configured)
+            rg_record_scope(&command, configured)
         } else {
             None
         };
@@ -66,7 +65,10 @@ impl UnifiedExecProcessManager {
         drop(setup_phase);
         self.open_session_with_prepared_exec_env(
             process_id,
-            &request,
+            &command,
+            cwd,
+            &env,
+            permission_profile,
             tty,
             pipe_stdin,
             spawn_lifecycle,
@@ -76,7 +78,7 @@ impl UnifiedExecProcessManager {
         .await
         .map(|process| {
             let bound = attributable.then(|| {
-                BoundSearch::bind(&request.command, search_scope, &process.environment_receipt()?).map(Arc::new)
+                BoundSearch::bind(&command, search_scope, &process.environment_receipt()?).map(Arc::new)
             }).flatten();
             if let Some(scope) = &bound {
                 let _ = process.result_scope.set(Arc::clone(scope));
@@ -90,7 +92,10 @@ impl UnifiedExecProcessManager {
     async fn open_session_with_prepared_exec_env(
         &self,
         process_id: u32,
-        request: &ExecRequest,
+        command: &[String],
+        cwd: &PathUri,
+        env: &HashMap<String, String>,
+        permission_profile: &PermissionProfile,
         tty: bool,
         pipe_stdin: bool,
         mut spawn_lifecycle: SpawnLifecycleHandle,
@@ -102,13 +107,13 @@ impl UnifiedExecProcessManager {
             && let Some(timing) = dispatch.turn_timing_state()
             && timing.runtime_async_observations_enabled()
         {
-            let effective_env = request.env.iter().collect::<std::collections::BTreeMap<_, _>>();
+            let effective_env = env.iter().collect::<std::collections::BTreeMap<_, _>>();
+            // The two constants keep these digests equal to those of earlier builds.
             let command = codex_conversation::operation_history::digest(serde_json::json!({
-                "command":request.command, "cwd":request.cwd, "environment":effective_env,
-                "arg0":request.arg0, "tty":tty, "pipe_stdin":pipe_stdin}));
+                "command":command, "cwd":cwd, "environment":effective_env,
+                "arg0":null, "tty":tty, "pipe_stdin":pipe_stdin}));
             let configuration = codex_conversation::operation_history::digest(serde_json::json!({
-                "permissions":request.permission_profile,
-                "workspace_roots":request.windows_sandbox_workspace_roots}));
+                "permissions":permission_profile, "workspace_roots":[]}));
             // This sample precedes spawn but is not a durability gate.
             timing.observe_runtime_queued("command_prepared", &dispatch.execution_id().0,
                 serde_json::json!({"command_sha256":command, "configuration_sha256":configuration,
@@ -122,15 +127,13 @@ impl UnifiedExecProcessManager {
         let inherited_fds = spawn_lifecycle.inherited_fds();
 
         // TODO(anp): Keep PathUri through the local PTY/process launch boundary.
-        let native_cwd = request
-            .cwd
+        let native_cwd = cwd
             .to_abs_path()
             .map_err(|_| UnifiedExecError::ForeignPath {
-                path: request.cwd.clone(),
+                path: cwd.clone(),
             })?;
 
-        let (program, args) = request
-            .command
+        let (program, args) = command
             .split_first()
             .ok_or(UnifiedExecError::MissingCommandLine)?;
         // Only the native spawn below can launch the command.
@@ -139,8 +142,8 @@ impl UnifiedExecProcessManager {
             program,
             args,
             cwd: native_cwd.as_path(),
-            env: &request.env,
-            arg0: &request.arg0,
+            env,
+            arg0: &None,
             inherited_fds: &inherited_fds,
             terminal: tty.then(codex_utils_pty::TerminalSize::default),
             pipe_stdin,
@@ -186,7 +189,7 @@ impl UnifiedExecProcessManager {
         .await
     }
 
-    pub(in crate::unified_exec) async fn open_session_with_sandbox(
+    pub(in crate::unified_exec) async fn open_session_after_approval(
         &self,
         request: &mut ExecCommandRequest,
         cwd: PathUri,
@@ -252,16 +255,6 @@ impl UnifiedExecProcessManager {
                         Some(error) => *error,
                         None => UnifiedExecError::process_failed("native launch evidence became unavailable".into()),
                     }
-                }
-                ToolError::Codex(CodexErr::Sandbox(SandboxErr::Denied { output, .. })) => {
-                    let output = *output;
-                    let message = if output.aggregated_output.text.is_empty() {
-                        let exit_code = output.exit_code;
-                        format!("Process exited with code {exit_code}")
-                    } else {
-                        output.aggregated_output.text.clone()
-                    };
-                    UnifiedExecError::sandbox_denied(message, output)
                 }
                 other => UnifiedExecError::create_process(format!("{other:?}")),
             })

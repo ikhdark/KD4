@@ -234,7 +234,7 @@ impl UnifiedExecProcessManager {
         let executor_started_at = Instant::now();
         let tool_execution_timing_guard = context.turn.turn_timing_state.begin_tool_execution();
         let launch = self
-            .open_session_with_sandbox(request, cwd.clone(), context, registration.pending_spawns())
+            .open_session_after_approval(request, cwd.clone(), context, registration.pending_spawns())
             .await;
 
         let (process, search_scope) = launch?;

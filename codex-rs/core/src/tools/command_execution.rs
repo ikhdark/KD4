@@ -53,7 +53,6 @@ struct CommandTerminalFacts {
     command: CommandOutcome,
     shutdown: crate::unified_exec::ShutdownReceipt,
     failure_cause: Option<String>,
-    sandbox_denied: bool,
     sampling_signal: Option<serde_json::Value>,
 }
 impl CommandTerminalFacts {
@@ -235,7 +234,6 @@ impl CommandExecutionLedger {
         let mut facts = CommandTerminalFacts {
             command,
             shutdown,
-            sandbox_denied: metadata.sandbox_denied == Some(true),
             failure_cause: metadata.failure_cause.as_deref().map(|cause| cause.chars().take(2048).collect()),
             sampling_signal: None,
         };
@@ -250,7 +248,6 @@ impl CommandExecutionLedger {
                     facts.command.drained = Some(true);
                 }
                 facts.command.shutdown = facts.command.shutdown.or(previous.command.shutdown);
-                facts.sandbox_denied |= previous.sandbox_denied;
                 facts.sampling_signal = previous.sampling_signal.clone();
                 // Exit-only and duplicate observers must not erase a known
                 // late failure merely because they have no diagnostic of their own.
@@ -264,7 +261,7 @@ impl CommandExecutionLedger {
                     || previous.command.success() == Some(false);
                 facts.command.result = facts.command.result.or(previous.command.result);
             }
-            if facts.sandbox_denied || facts.failure_cause.is_some() {
+            if facts.failure_cause.is_some() {
                 facts.command.failure = true;
                 facts.command.result = None;
             }

@@ -6,20 +6,15 @@ mod launch_receipt;
 /*
 Runtime: unified exec
 
-Handles approval + sandbox orchestration for unified exec requests, delegating to
-the process manager to spawn PTYs once an ExecRequest is prepared.
+Handles approval for unified exec requests, delegating to the process manager
+to spawn PTYs once the command is prepared.
 */
-use crate::exec::ExecCapturePolicy;
-use crate::exec::ExecExpiration;
-use crate::sandboxing::ExecOptions;
-use crate::sandboxing::SandboxPermissions;
+use codex_protocol::models::SandboxPermissions;
 use crate::session::turn_context::TurnEnvironment;
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use crate::tools::runtimes::ShellCommandPreparation;
-use crate::tools::runtimes::build_sandbox_command;
 use crate::tools::runtimes::prepare_shell_command;
 use crate::tools::sandboxing::ExecApprovalRequirement;
-use crate::tools::sandboxing::SandboxAttempt;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
 use crate::tools::sandboxing::ToolRuntime;
@@ -28,6 +23,7 @@ use crate::unified_exec::PendingSpawnRegistration;
 use crate::unified_exec::LaunchedProcess;
 use crate::unified_exec::UnifiedExecProcessManager;
 use codex_protocol::models::AdditionalPermissionProfile;
+use codex_protocol::models::PermissionProfile;
 use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
 use codex_utils_path_uri::PathUri;
 use std::collections::BTreeSet;
@@ -35,8 +31,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use launch_receipt::describe_launch;
 
-/// Request payload used by the unified-exec runtime after approvals and
-/// sandbox preferences have been resolved for the current turn.
+/// Request payload used by the unified-exec runtime after approvals have been
+/// resolved for the current turn.
 #[derive(Clone, Debug)]
 pub struct UnifiedExecRequest {
     pub command: Vec<String>,
@@ -74,18 +70,11 @@ impl UnifiedExecRequest {
     }
 }
 
-/// Runtime adapter that keeps policy and sandbox orchestration on the
-/// unified-exec side while delegating process startup to the manager.
+/// Runtime adapter that keeps policy on the unified-exec side while delegating
+/// process startup to the manager.
 pub struct UnifiedExecRuntime<'a> {
     manager: &'a UnifiedExecProcessManager,
     pending_spawns: PendingSpawnRegistration,
-}
-
-fn unified_exec_options() -> ExecOptions {
-    ExecOptions {
-        expiration: ExecExpiration::DefaultTimeout,
-        capture_policy: ExecCapturePolicy::default(),
-    }
 }
 
 impl<'a> UnifiedExecRuntime<'a> {
@@ -104,7 +93,7 @@ impl<'a> ToolRuntime<UnifiedExecRequest, LaunchedProcess> for UnifiedExecRuntime
     async fn run(
         &mut self,
         req: &UnifiedExecRequest,
-        attempt: &SandboxAttempt<'_>,
+        permission_profile: &PermissionProfile,
         ctx: &ToolCtx,
     ) -> Result<LaunchedProcess, ToolError> {
         let pending_spawns = self.pending_spawns.clone();
@@ -162,22 +151,15 @@ impl<'a> ToolRuntime<UnifiedExecRequest, LaunchedProcess> for UnifiedExecRuntime
             })?;
         }
 
-        let shell_startup_command = command.clone();
-        let command = build_sandbox_command(&command, req.cwd.clone(), &env).map_err(|error| {
-            match error {
-                ToolError::Rejected(_) => {
-                    ToolError::Rejected("missing command line for PTY".to_string())
-                }
-                other => other,
-            }
-        })?;
-        let options = unified_exec_options();
+        if command.is_empty() {
+            return Err(ToolError::Rejected("missing command line for PTY".to_string()));
+        }
         drop(setup_phase);
         drop(setup_timing);
         let validation_resource = crate::validation_task::acquire_execution_resources(
             ctx, &req.command_for_approval,
             native_cwd.as_ref().map(codex_utils_absolute_path::AbsolutePathBuf::as_path),
-            Some((shell_startup_command.as_slice(), &env)),
+            Some((command.as_slice(), &env)),
         ).await.map_err(ToolError::Rejected)?;
         crate::validation_task::begin_policy_attempt(ctx).await.map_err(|error| {
             use crate::validation_task::ValidationAdmissionError;
@@ -190,15 +172,16 @@ impl<'a> ToolRuntime<UnifiedExecRequest, LaunchedProcess> for UnifiedExecRuntime
             }
         })?;
         let spawned = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let environment_receipt = describe_launch(req, env, shell_startup_command, &command);
+        let environment_receipt = describe_launch(req, &env, &command);
         let result =
             codex_utils_pty::process_observation::ProcessObservationContext::scope_environment(
                 environment_receipt,
                 self.manager.open_session_with_exec_env(
                     req.process_id,
                     command,
-                    options,
-                    attempt,
+                    &req.cwd,
+                    env,
+                    permission_profile,
                     req.tty,
                     req.pipe_stdin,
                     Box::new(ObservedSpawnLifecycle::new(

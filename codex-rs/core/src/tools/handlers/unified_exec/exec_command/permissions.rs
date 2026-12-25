@@ -4,7 +4,7 @@ use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
 
 use crate::FunctionCallError;
-use crate::sandboxing::SandboxPermissions;
+use codex_protocol::models::SandboxPermissions;
 use crate::tools::handlers::apply_granted_turn_permissions_uri;
 use crate::tools::handlers::check_sandbox_override_allowed;
 use crate::tools::handlers::command_argument_refusal;

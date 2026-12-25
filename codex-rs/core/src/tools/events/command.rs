@@ -107,7 +107,6 @@ pub(super) async fn emit_exec_stage(
                 // even if the root exited zero before descendants stopped.
                 metadata.shutdown.is_some()
                     || metadata.failure_cause.is_some()
-                    || metadata.sandbox_denied == Some(true)
             });
     match stage {
         ToolEventStage::Begin => {
@@ -127,11 +126,7 @@ pub(super) async fn emit_exec_stage(
             output,
             formatted_output,
             ..
-        }
-        | ToolEventStage::Failure(ToolEventFailure::Output {
-            output,
-            formatted_output,
-        }) => {
+        } => {
             let exit_code = ctx.observed_exit_code.unwrap_or(Some(output.exit_code));
             let formatted_output = formatted_output.unwrap_or_else(|| {
                 format_exec_output_str(&output, ctx.turn.model_info.truncation_policy.into())

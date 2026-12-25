@@ -17,6 +17,7 @@ codex-app-server-protocol-types = { workspace = true }
 codex-app-server-rpc = { workspace = true }
 codex-core = { workspace = true }
 codex-protocol = { workspace = true }
+codex-sandboxing = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
 codex-utils-pty = { workspace = true }
 futures = { workspace = true }

@@ -51,7 +51,7 @@ pub(super) async fn resolve_launch_approval(
                             permission_profile: crate::tools::sandboxing::command_permission_profile(&context.turn),
                             windows_sandbox_level: WindowsSandboxLevel::Disabled,
                             sandbox_permissions: if request.additional_permissions_preapproved {
-                                crate::sandboxing::SandboxPermissions::UseDefault
+                                codex_protocol::models::SandboxPermissions::UseDefault
                             } else {
                                 request.sandbox_permissions
                             },
@@ -72,7 +72,7 @@ pub(super) async fn resolve_launch_approval(
         permission_profile: crate::tools::sandboxing::command_permission_profile(&context.turn),
         windows_sandbox_level: WindowsSandboxLevel::Disabled,
         sandbox_permissions: if request.additional_permissions_preapproved {
-            crate::sandboxing::SandboxPermissions::UseDefault
+            codex_protocol::models::SandboxPermissions::UseDefault
         } else {
             request.sandbox_permissions
         },

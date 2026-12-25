@@ -52,7 +52,6 @@ pub(crate) use exact_delivery::deliver_exact_or_retain;
 pub(crate) use exact_delivery::ensure_exact_model_delivery;
 pub(crate) use exact_delivery::exact_or_retained_output_schema;
 pub(crate) use exec_result::QUIET_SUCCESS_SUMMARY;
-pub(crate) use exec_result::executor_sandbox_denial_failure;
 pub(crate) use exec_result::windows_abnormal_exit_notice;
 pub(crate) use output_encoding::ExecOutputEncoding;
 use function_output::function_tool_response;

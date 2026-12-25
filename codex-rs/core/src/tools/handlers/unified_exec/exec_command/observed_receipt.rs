@@ -64,9 +64,7 @@ pub(super) async fn observed_receipt(
             &session.thread_id.to_string(),
         )
         .await;
-    if !response.sandbox_denied
-        && let ExecValidationOwner::Direct(targets) = validation_owner
-    {
+    if let ExecValidationOwner::Direct(targets) = validation_owner {
         crate::validation_task::retain_exec_compilation(
             session, turn, call_id, &mut response, &launched.site.turn_environment, targets,
         ).await;

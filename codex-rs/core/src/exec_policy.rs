@@ -39,7 +39,7 @@ use tokio::task::spawn_blocking;
 use tracing::instrument;
 
 use crate::config::Config;
-use crate::sandboxing::SandboxPermissions;
+use codex_protocol::models::SandboxPermissions;
 use crate::tools::sandboxing::ApprovalPrompt;
 use crate::tools::sandboxing::ExecApprovalRequirement;
 use codex_utils_absolute_path::AbsolutePathBuf;

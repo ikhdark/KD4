@@ -8,7 +8,7 @@ use codex_utils_path_uri::PathUri;
 use futures::future::BoxFuture;
 
 use crate::command_canonicalization::approval_command_for_cache;
-use crate::sandboxing::SandboxPermissions;
+use codex_protocol::models::SandboxPermissions;
 use crate::tools::sandboxing::Approvable;
 use crate::tools::sandboxing::ApprovalCtx;
 use crate::tools::sandboxing::ApprovalResolution;
