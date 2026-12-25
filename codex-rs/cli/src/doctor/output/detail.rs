@@ -12,6 +12,16 @@ use std::env;
 use super::DoctorCheck;
 use super::HumanOutputOptions;
 use super::redact_detail;
+use crate::doctor::config;
+use crate::doctor::git;
+use crate::doctor::installation;
+use crate::doctor::installation::IGNORED_LAUNCH_ENV;
+use crate::doctor::runtime;
+use crate::doctor::state;
+use crate::doctor::system;
+use crate::doctor::title;
+
+const FULL_LIST_HINT: &str = " (full list with --all)";
 
 const LIST_LIMIT: usize = 7;
 const PATH_LIMIT: usize = 48;
@@ -54,8 +64,8 @@ pub(super) fn detail_lines(check: &DoctorCheck, options: HumanOutputOptions) -> 
 
 fn system_details(parsed: &[ParsedDetail]) -> Vec<HumanDetail> {
     let mut out = Vec::new();
-    push_row_if_present(&mut out, parsed, "os", "os");
-    push_row_if_present(&mut out, parsed, "os language", "OS language");
+    push_row_if_present(&mut out, parsed, system::OS_LABEL, "os");
+    push_row_if_present(&mut out, parsed, system::OS_LANGUAGE_LABEL, "OS language");
     push_row_if_present(&mut out, parsed, "LC_ALL", "LC_ALL");
     push_row_if_present(&mut out, parsed, "LC_CTYPE", "LC_CTYPE");
     push_row_if_present(&mut out, parsed, "LANG", "LANG");
@@ -69,10 +79,10 @@ fn system_details(parsed: &[ParsedDetail]) -> Vec<HumanDetail> {
         &mut out,
         parsed,
         &[
-            "os",
-            "os type",
-            "os version",
-            "os language",
+            system::OS_LABEL,
+            system::OS_TYPE_LABEL,
+            system::OS_VERSION_LABEL,
+            system::OS_LANGUAGE_LABEL,
             "LC_ALL",
             "LC_CTYPE",
             "LANG",
@@ -102,9 +112,9 @@ pub(super) fn detail_value(check: &DoctorCheck, label: &str) -> Option<String> {
 
 pub(super) fn rollout_summary(value: &str, options: HumanOutputOptions) -> Option<String> {
     let sep = super::inline_separator(options);
-    let (files, rest) = value.split_once(" files, ")?;
-    let (total_bytes, rest) = rest.split_once(" total bytes, ")?;
-    let (average_bytes, _) = rest.split_once(" average bytes")?;
+    let (files, rest) = value.split_once(state::ROLLOUT_FILES_UNIT)?;
+    let (total_bytes, rest) = rest.split_once(state::ROLLOUT_TOTAL_UNIT)?;
+    let (average_bytes, _) = rest.split_once(state::ROLLOUT_AVERAGE_UNIT)?;
     let files = files.trim().parse::<u64>().ok()?;
     let total_bytes = total_bytes.trim().parse::<u64>().ok()?;
     let average_bytes = average_bytes.trim().parse::<u64>().ok()?;
@@ -117,8 +127,8 @@ pub(super) fn rollout_summary(value: &str, options: HumanOutputOptions) -> Optio
 }
 
 pub(super) fn rollout_files_and_bytes(value: &str) -> Option<(u64, u64)> {
-    let (files, rest) = value.split_once(" files, ")?;
-    let (total_bytes, _) = rest.split_once(" total bytes, ")?;
+    let (files, rest) = value.split_once(state::ROLLOUT_FILES_UNIT)?;
+    let (total_bytes, _) = rest.split_once(state::ROLLOUT_TOTAL_UNIT)?;
     Some((
         files.trim().parse::<u64>().ok()?,
         total_bytes.trim().parse::<u64>().ok()?,
@@ -184,19 +194,19 @@ fn parsed_details(check: &DoctorCheck, options: HumanOutputOptions) -> Vec<Parse
 
 fn runtime_details(parsed: &[ParsedDetail]) -> Vec<HumanDetail> {
     let mut out = Vec::new();
-    push_row_if_present(&mut out, parsed, "version", "version");
-    push_row_if_present(&mut out, parsed, "install method", "install method");
-    push_row_if_present(&mut out, parsed, "commit", "commit");
-    push_row_if_present(&mut out, parsed, "current executable", "executable");
+    push_row_if_present(&mut out, parsed, runtime::VERSION_LABEL, "version");
+    push_row_if_present(&mut out, parsed, runtime::INSTALL_METHOD_LABEL, "install method");
+    push_row_if_present(&mut out, parsed, runtime::COMMIT_LABEL, "commit");
+    push_row_if_present(&mut out, parsed, runtime::CURRENT_EXECUTABLE_LABEL, "executable");
     push_remaining(
         &mut out,
         parsed,
         &[
-            "version",
-            "platform",
-            "install method",
-            "commit",
-            "current executable",
+            runtime::VERSION_LABEL,
+            runtime::PLATFORM_LABEL,
+            runtime::INSTALL_METHOD_LABEL,
+            runtime::COMMIT_LABEL,
+            runtime::CURRENT_EXECUTABLE_LABEL,
         ],
         &[],
     );
@@ -206,19 +216,19 @@ fn runtime_details(parsed: &[ParsedDetail]) -> Vec<HumanDetail> {
 fn install_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<HumanDetail> {
     let sep = super::inline_separator(options);
     let mut out = Vec::new();
-    push_row_if_present(&mut out, parsed, "install context", "context");
+    push_row_if_present(&mut out, parsed, installation::INSTALL_CONTEXT_LABEL, "context");
     if parsed.iter().any(|detail| {
-        detail.value == "ignored inherited package-manager launch env for cargo-built binary"
+        detail.value == IGNORED_LAUNCH_ENV
     }) {
         out.push(HumanDetail::Bullet(
-            "ignored inherited package-manager launch env for cargo-built binary".to_string(),
+            IGNORED_LAUNCH_ENV.to_string(),
         ));
     }
 
-    let managed_by_npm = value(parsed, "managed by npm").unwrap_or("false");
-    let managed_by_bun = value(parsed, "managed by bun").unwrap_or("false");
-    let managed_by_pnpm = value(parsed, "managed by pnpm").unwrap_or("false");
-    let package_root = value(parsed, "managed package root").unwrap_or("not set");
+    let managed_by_npm = value(parsed, installation::MANAGED_BY_NPM_LABEL).unwrap_or("false");
+    let managed_by_bun = value(parsed, installation::MANAGED_BY_BUN_LABEL).unwrap_or("false");
+    let managed_by_pnpm = value(parsed, installation::MANAGED_BY_PNPM_LABEL).unwrap_or("false");
+    let package_root = value(parsed, installation::MANAGED_PACKAGE_ROOT_LABEL).unwrap_or("not set");
     out.push(HumanDetail::Row {
         label: "managed by".to_string(),
         value: format!(
@@ -235,62 +245,62 @@ fn install_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<
         expected: expected(
             parsed,
             &[
-                "managed by npm",
-                "managed by bun",
-                "managed by pnpm",
-                "managed package root",
+                installation::MANAGED_BY_NPM_LABEL,
+                installation::MANAGED_BY_BUN_LABEL,
+                installation::MANAGED_BY_PNPM_LABEL,
+                installation::MANAGED_PACKAGE_ROOT_LABEL,
             ],
         ),
     });
 
-    push_path_entries(&mut out, parsed, options, "PATH codex entries", "PATH codex #");
+    push_path_entries(&mut out, parsed, options, installation::PATH_CODEX_ENTRIES_LABEL, installation::PATH_CODEX_ENTRY_PREFIX);
 
     push_remaining(
         &mut out,
         parsed,
         &[
-            "current executable",
-            "install context",
-            "managed by npm",
-            "managed by bun",
-            "managed by pnpm",
-            "managed package root",
-            "PATH codex entries",
+            runtime::CURRENT_EXECUTABLE_LABEL,
+            installation::INSTALL_CONTEXT_LABEL,
+            installation::MANAGED_BY_NPM_LABEL,
+            installation::MANAGED_BY_BUN_LABEL,
+            installation::MANAGED_BY_PNPM_LABEL,
+            installation::MANAGED_PACKAGE_ROOT_LABEL,
+            installation::PATH_CODEX_ENTRIES_LABEL,
         ],
-        &["PATH codex #"],
+        &[installation::PATH_CODEX_ENTRY_PREFIX],
     );
     out
 }
 
 fn git_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<HumanDetail> {
     let mut out = Vec::new();
-    push_row_if_present(&mut out, parsed, "selected git", "selected git");
-    push_row_if_present(&mut out, parsed, "git version", "version");
-    push_row_if_present(&mut out, parsed, "git exec path", "exec path");
-    push_row_if_present(&mut out, parsed, "repo detected", "repo detected");
-    push_row_if_present(&mut out, parsed, "repo root", "repo root");
-    push_row_if_present(&mut out, parsed, ".git entry", ".git entry");
-    push_row_if_present(&mut out, parsed, "git branch", "branch");
-    push_row_if_present(&mut out, parsed, "core.fsmonitor", "core.fsmonitor");
+    push_row_if_present(&mut out, parsed, git::SELECTED_GIT_LABEL, "selected git");
+    push_row_if_present(&mut out, parsed, git::GIT_VERSION_LABEL, "version");
+    push_row_if_present(&mut out, parsed, git::GIT_EXEC_PATH_LABEL, "exec path");
+    push_row_if_present(&mut out, parsed, git::REPO_DETECTED_LABEL, "repo detected");
+    push_row_if_present(&mut out, parsed, git::REPO_ROOT_LABEL, "repo root");
+    push_row_if_present(&mut out, parsed, git::GIT_ENTRY_LABEL, ".git entry");
+    push_row_if_present(&mut out, parsed, git::GIT_BRANCH_LABEL, "branch");
+    push_row_if_present(&mut out, parsed, git::CORE_FSMONITOR_LABEL, "core.fsmonitor");
 
-    push_path_entries(&mut out, parsed, options, "PATH git entries", "PATH git #");
+    push_path_entries(&mut out, parsed, options, git::PATH_GIT_ENTRIES_LABEL, git::PATH_GIT_ENTRY_PREFIX);
 
     push_remaining(
         &mut out,
         parsed,
         &[
-            "selected git",
-            "PATH git entries",
-            "git version",
-            "git exec path",
-            "git build options",
-            "repo detected",
-            "repo root",
-            ".git entry",
-            "git branch",
-            "core.fsmonitor",
+            git::SELECTED_GIT_LABEL,
+            git::PATH_GIT_ENTRIES_LABEL,
+            git::GIT_VERSION_LABEL,
+            git::GIT_EXEC_PATH_LABEL,
+            git::GIT_BUILD_OPTIONS_LABEL,
+            git::REPO_DETECTED_LABEL,
+            git::REPO_ROOT_LABEL,
+            git::GIT_ENTRY_LABEL,
+            git::GIT_BRANCH_LABEL,
+            git::CORE_FSMONITOR_LABEL,
         ],
-        &["PATH git #"],
+        &[git::PATH_GIT_ENTRY_PREFIX],
     );
     out
 }
@@ -334,12 +344,7 @@ fn push_path_entries(
         );
         if shown < total {
             out.push(HumanDetail::Continuation(
-                (if options.ascii {
-                    "... (full list with --all)"
-                } else {
-                    "… (full list with --all)"
-                })
-                .to_string(),
+                format!("{}{FULL_LIST_HINT}", if options.ascii { "..." } else { "…" }),
             ));
         }
     }
@@ -347,30 +352,30 @@ fn push_path_entries(
 
 fn title_details(parsed: &[ParsedDetail]) -> Vec<HumanDetail> {
     let mut out = Vec::new();
-    push_row_if_present(&mut out, parsed, "terminal title source", "title source");
-    push_row_if_present(&mut out, parsed, "terminal title items", "title items");
-    push_row_if_present(&mut out, parsed, "terminal title activity", "activity item");
+    push_row_if_present(&mut out, parsed, title::TITLE_SOURCE_LABEL, "title source");
+    push_row_if_present(&mut out, parsed, title::TITLE_ITEMS_LABEL, "title items");
+    push_row_if_present(&mut out, parsed, title::TITLE_ACTIVITY_LABEL, "activity item");
     push_row_if_present(
         &mut out,
         parsed,
-        "terminal title project source",
+        title::TITLE_PROJECT_SOURCE_LABEL,
         "project source",
     );
     push_row_if_present(
         &mut out,
         parsed,
-        "terminal title project value",
+        title::TITLE_PROJECT_VALUE_LABEL,
         "project value",
     );
     push_remaining(
         &mut out,
         parsed,
         &[
-            "terminal title source",
-            "terminal title items",
-            "terminal title activity",
-            "terminal title project source",
-            "terminal title project value",
+            title::TITLE_SOURCE_LABEL,
+            title::TITLE_ITEMS_LABEL,
+            title::TITLE_ACTIVITY_LABEL,
+            title::TITLE_PROJECT_SOURCE_LABEL,
+            title::TITLE_PROJECT_VALUE_LABEL,
         ],
         &[],
     );
@@ -380,7 +385,7 @@ fn title_details(parsed: &[ParsedDetail]) -> Vec<HumanDetail> {
 fn config_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<HumanDetail> {
     let sep = super::inline_separator(options);
     let mut out = Vec::new();
-    if let Some(model) = value(parsed, "model") {
+    if let Some(model) = value(parsed, config::MODEL_LABEL) {
         let value = value(parsed, "model provider").map_or_else(
             || model.to_string(),
             |provider| format!("{model}{sep}{provider}"),
@@ -388,33 +393,33 @@ fn config_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<H
         out.push(HumanDetail::Row {
             label: "model".to_string(),
             value,
-            expected: expected(parsed, &["model", "model provider"]),
+            expected: expected(parsed, &[config::MODEL_LABEL, "model provider"]),
         });
     }
-    push_row_if_present(&mut out, parsed, "cwd", "cwd");
-    push_row_if_present(&mut out, parsed, "config.toml", "config.toml");
-    push_row_if_present(&mut out, parsed, "config.toml parse", "config.toml parse");
-    push_row_if_present(&mut out, parsed, "config.toml read", "config.toml read");
-    push_row_if_present(&mut out, parsed, "mcp servers", "MCP servers");
+    push_row_if_present(&mut out, parsed, config::CWD_LABEL, "cwd");
+    push_row_if_present(&mut out, parsed, config::CONFIG_TOML_LABEL, "config.toml");
+    push_row_if_present(&mut out, parsed, config::CONFIG_TOML_PARSE_LABEL, "config.toml parse");
+    push_row_if_present(&mut out, parsed, config::CONFIG_TOML_READ_LABEL, "config.toml read");
+    push_row_if_present(&mut out, parsed, config::MCP_SERVERS_LABEL, "MCP servers");
     push_feature_flags(&mut out, parsed, options);
 
     push_remaining(
         &mut out,
         parsed,
         &[
-            "CODEX_HOME",
-            "cwd",
-            "model",
+            state::CODEX_HOME_LABEL,
+            config::CWD_LABEL,
+            config::MODEL_LABEL,
             "model provider",
-            "log dir",
-            "sqlite home",
-            "mcp servers",
-            "feature flags enabled",
-            "enabled feature flags",
-            "feature flag overrides",
-            "config.toml",
-            "config.toml parse",
-            "config.toml read",
+            state::LOG_DIR_LABEL,
+            state::SQLITE_HOME_LABEL,
+            config::MCP_SERVERS_LABEL,
+            config::FEATURE_FLAGS_ENABLED_LABEL,
+            config::ENABLED_FEATURE_FLAGS_LABEL,
+            config::FEATURE_FLAG_OVERRIDES_LABEL,
+            config::CONFIG_TOML_LABEL,
+            config::CONFIG_TOML_PARSE_LABEL,
+            config::CONFIG_TOML_READ_LABEL,
         ],
         &[],
     );
@@ -423,14 +428,14 @@ fn config_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<H
 
 fn state_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<HumanDetail> {
     let mut out = Vec::new();
-    push_row_if_present(&mut out, parsed, "CODEX_HOME", "CODEX_HOME");
-    push_row_if_present(&mut out, parsed, "log dir", "log dir");
-    push_row_if_present(&mut out, parsed, "sqlite home", "sqlite home");
-    push_database_row(&mut out, parsed, "state DB", options);
-    push_database_row(&mut out, parsed, "log DB", options);
+    push_row_if_present(&mut out, parsed, state::CODEX_HOME_LABEL, "CODEX_HOME");
+    push_row_if_present(&mut out, parsed, state::LOG_DIR_LABEL, "log dir");
+    push_row_if_present(&mut out, parsed, state::SQLITE_HOME_LABEL, "sqlite home");
+    push_database_row(&mut out, parsed, codex_state::STATE_DB_LABEL, options);
+    push_database_row(&mut out, parsed, codex_state::LOG_DB_LABEL, options);
     for (source, label) in [
-        ("active rollout files", "active rollouts"),
-        ("archived rollout files", "archived rollouts"),
+        (state::ACTIVE_ROLLOUTS_LABEL, "active rollouts"),
+        (state::ARCHIVED_ROLLOUTS_LABEL, "archived rollouts"),
     ] {
         if let Some(value) = value(parsed, source) {
             out.push(HumanDetail::Row {
@@ -445,15 +450,15 @@ fn state_details(parsed: &[ParsedDetail], options: HumanOutputOptions) -> Vec<Hu
         &mut out,
         parsed,
         &[
-            "CODEX_HOME",
-            "log dir",
-            "sqlite home",
-            "state DB",
-            "log DB",
-            "state DB integrity",
-            "log DB integrity",
-            "active rollout files",
-            "archived rollout files",
+            state::CODEX_HOME_LABEL,
+            state::LOG_DIR_LABEL,
+            state::SQLITE_HOME_LABEL,
+            codex_state::STATE_DB_LABEL,
+            codex_state::LOG_DB_LABEL,
+            &state::integrity_label(codex_state::STATE_DB_LABEL),
+            &state::integrity_label(codex_state::LOG_DB_LABEL),
+            state::ACTIVE_ROLLOUTS_LABEL,
+            state::ARCHIVED_ROLLOUTS_LABEL,
         ],
         &[],
     );
@@ -483,13 +488,13 @@ fn push_feature_flags(
     options: HumanOutputOptions,
 ) {
     let sep = super::inline_separator(options);
-    let enabled_count = value(parsed, "feature flags enabled")
+    let enabled_count = value(parsed, config::FEATURE_FLAGS_ENABLED_LABEL)
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or_default();
-    let overrides = list_items(value(parsed, "feature flag overrides").unwrap_or("none"));
+    let overrides = list_items(value(parsed, config::FEATURE_FLAG_OVERRIDES_LABEL).unwrap_or("none"));
     let override_count = overrides.len();
     let hint = if !options.show_all && enabled_count > 0 {
-        " (full list with --all)"
+        FULL_LIST_HINT
     } else {
         ""
     };
@@ -499,9 +504,9 @@ fn push_feature_flags(
         expected: expected(
             parsed,
             &[
-                "feature flags enabled",
-                "feature flag overrides",
-                "enabled feature flags",
+                config::FEATURE_FLAGS_ENABLED_LABEL,
+                config::FEATURE_FLAG_OVERRIDES_LABEL,
+                config::ENABLED_FEATURE_FLAGS_LABEL,
             ],
         ),
     });
@@ -512,18 +517,18 @@ fn push_feature_flags(
             "overrides",
             &overrides,
             options,
-            expected(parsed, &["feature flag overrides"]),
+            expected(parsed, &[config::FEATURE_FLAG_OVERRIDES_LABEL]),
         );
     }
     if options.show_all {
-        let enabled = list_items(value(parsed, "enabled feature flags").unwrap_or("none"));
+        let enabled = list_items(value(parsed, config::ENABLED_FEATURE_FLAGS_LABEL).unwrap_or("none"));
         if !enabled.is_empty() {
             push_list_row(
                 out,
                 "enabled flags",
                 &enabled,
                 options,
-                expected(parsed, &["enabled feature flags"]),
+                expected(parsed, &[config::ENABLED_FEATURE_FLAGS_LABEL]),
             );
         }
     }
@@ -548,11 +553,8 @@ fn push_list_row(
         .collect::<Vec<_>>()
         .join(", ");
     if limit < items.len() {
-        value.push_str(if options.ascii {
-            ", ... (full list with --all)"
-        } else {
-            ", … (full list with --all)"
-        });
+        value.push_str(if options.ascii { ", ..." } else { ", …" });
+        value.push_str(FULL_LIST_HINT);
     }
     out.push(HumanDetail::Row {
         label: label.to_string(),
@@ -568,7 +570,7 @@ fn push_database_row(
     options: HumanOutputOptions,
 ) {
     let sep = super::inline_separator(options);
-    let integrity_label = format!("{label} integrity");
+    let integrity_label = state::integrity_label(label);
     let integrity = value(parsed, &integrity_label);
     let Some(path) = value(parsed, label) else {
         if let Some(integrity) = integrity {
@@ -587,7 +589,7 @@ fn push_database_row(
     out.push(HumanDetail::Row {
         label: label.to_string(),
         value,
-        expected: expected(parsed, &[label, &format!("{label} integrity")]),
+        expected: expected(parsed, &[label, &state::integrity_label(label)]),
     });
 }
 
@@ -613,7 +615,7 @@ fn push_remaining(
     consumed_prefixes: &[&str],
 ) {
     for detail in parsed {
-        if detail.value == "ignored inherited package-manager launch env for cargo-built binary" {
+        if detail.value == IGNORED_LAUNCH_ENV {
             continue;
         }
         if consumed_labels.contains(&detail.label.as_str())
@@ -667,20 +669,20 @@ fn issue_remedies(check: &DoctorCheck) -> Vec<HumanDetail> {
 fn humanize_source_value(label: &str, value: &str, options: HumanOutputOptions) -> String {
     let path_field = matches!(
         label,
-        "current executable"
-            | "selected git"
-            | "git exec path"
-            | "repo root"
-            | "cwd"
-            | "config.toml"
-            | "CODEX_HOME"
-            | "log dir"
-            | "sqlite home"
-            | "state DB"
-            | "log DB"
-            | "managed package root"
-    ) || label.starts_with("PATH codex #")
-        || label.starts_with("PATH git #");
+        runtime::CURRENT_EXECUTABLE_LABEL
+            | git::SELECTED_GIT_LABEL
+            | git::GIT_EXEC_PATH_LABEL
+            | git::REPO_ROOT_LABEL
+            | config::CWD_LABEL
+            | config::CONFIG_TOML_LABEL
+            | state::CODEX_HOME_LABEL
+            | state::LOG_DIR_LABEL
+            | state::SQLITE_HOME_LABEL
+            | codex_state::STATE_DB_LABEL
+            | codex_state::LOG_DB_LABEL
+            | installation::MANAGED_PACKAGE_ROOT_LABEL
+    ) || label.starts_with(installation::PATH_CODEX_ENTRY_PREFIX)
+        || label.starts_with(git::PATH_GIT_ENTRY_PREFIX);
     if path_field && looks_like_path(value) {
         let value = home_shortened_path(value);
         if options.show_all {

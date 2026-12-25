@@ -21,6 +21,12 @@ use super::super::CheckStatus;
 use super::super::DoctorCheck;
 use super::super::redaction::redact_detail;
 
+const CHECK_NETWORK_PATH: &str =
+    "Check proxy, VPN, firewall, DNS, custom CA, and WebSocket policy support.";
+// Labels of this check's details; the human report finds them by these.
+pub(in crate::doctor) const HANDSHAKE_RESULT_LABEL: &str = "handshake result";
+pub(in crate::doctor) const CONNECT_TIMEOUT_LABEL: &str = "connect timeout";
+
 const OPENAI_BETA_HEADER: &str = "OpenAI-Beta";
 
 const WEBSOCKET_IMMEDIATE_CLOSE_GRACE: Duration = Duration::from_millis(250);
@@ -35,7 +41,7 @@ pub(in crate::doctor) async fn websocket_reachability_check(
 ) -> DoctorCheck {
     let mut details = Vec::new();
     details.push(format!(
-        "connect timeout: {} ms",
+        "{CONNECT_TIMEOUT_LABEL}: {} ms",
         WEBSOCKET_CONNECT_TIMEOUT.as_millis()
     ));
 
@@ -97,7 +103,7 @@ pub(in crate::doctor) async fn websocket_reachability_check(
     .await
     {
         Ok(Ok(probe)) => {
-            details.push(format!("handshake result: HTTP {}", probe.status));
+            details.push(format!("{HANDSHAKE_RESULT_LABEL}: HTTP {}", probe.status));
             details.push(format!("reasoning header: {}", probe.reasoning_included));
             details.push(format!(
                 "models etag present: {}",
@@ -131,7 +137,7 @@ pub(in crate::doctor) async fn websocket_reachability_check(
                 )
                 .details(details)
                 .remediation(
-                    "Check proxy, VPN, firewall, DNS, custom CA, and WebSocket policy support.",
+                    CHECK_NETWORK_PATH,
                 );
             }
             if probe.rejection_observed {
@@ -159,7 +165,7 @@ pub(in crate::doctor) async fn websocket_reachability_check(
             ApiError::Transport(codex_api::TransportError::ConnectionTimeout)
         ) => {
             if let Some(status) = err.status {
-                details.push(format!("handshake result: HTTP {status}"));
+                details.push(format!("{HANDSHAKE_RESULT_LABEL}: HTTP {status}"));
             }
             details.push(format!("handshake failure stage: {:?}", err.stage));
             if err.rejection_observed {
@@ -169,14 +175,14 @@ pub(in crate::doctor) async fn websocket_reachability_check(
                 "Responses WebSocket failed",
                 details,
                 websocket_error_detail(&err.error),
-                "Check proxy, VPN, firewall, DNS, custom CA, and WebSocket policy support.",
+                CHECK_NETWORK_PATH,
             )
         }
         Err(_) | Ok(Err(_)) => websocket_probe_warning(
             "Responses WebSocket timed out",
             details,
             "handshake timed out".to_string(),
-            "Check proxy, VPN, firewall, DNS, custom CA, and WebSocket policy support.",
+            CHECK_NETWORK_PATH,
         ),
     }
 }

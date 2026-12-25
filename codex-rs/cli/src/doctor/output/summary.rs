@@ -10,6 +10,20 @@ use super::HumanOutputOptions;
 use super::detail;
 use super::display_status;
 use super::inline_separator;
+use crate::doctor::companion_binaries;
+use crate::doctor::config;
+use crate::doctor::git;
+use crate::doctor::mcp;
+use crate::doctor::network;
+use crate::doctor::runtime;
+use crate::doctor::state;
+use crate::doctor::system;
+use crate::doctor::terminal;
+use crate::doctor::title;
+use crate::doctor::updates;
+
+/// Follows the version in the update note; the renderer splits the note at it.
+pub(super) const UPDATE_AVAILABLE: &str = " available";
 
 pub(super) fn row_description(check: &DoctorCheck, options: HumanOutputOptions) -> String {
     if matches!(check.status, CheckStatus::Warning | CheckStatus::Fail) && !check.issues.is_empty()
@@ -78,10 +92,10 @@ fn update_note(check: &DoctorCheck, report: &DoctorReport) -> Option<DoctorNote>
     if check.highlight != Some(CheckHighlight::UpdateAvailable) {
         return None;
     }
-    let latest = detail::detail_value(check, "latest version")
-        .or_else(|| detail::detail_value(check, "cached latest version"))
+    let latest = detail::detail_value(check, updates::LATEST_VERSION_LABEL)
+        .or_else(|| detail::detail_value(check, updates::CACHED_LATEST_VERSION_LABEL))
         .unwrap_or_else(|| "newer version".to_string());
-    let dismissed = detail::detail_value(check, "dismissed version");
+    let dismissed = detail::detail_value(check, updates::DISMISSED_VERSION_LABEL);
     let mut parenthetical = format!("current {}", report.codex_version);
     if let Some(dismissed) = dismissed
         && !detail::is_falsy(&dismissed)
@@ -91,13 +105,13 @@ fn update_note(check: &DoctorCheck, report: &DoctorReport) -> Option<DoctorNote>
     Some(DoctorNote {
         status: DisplayStatus::Update,
         name: "updates".to_string(),
-        summary: format!("{latest} available ({parenthetical})"),
+        summary: format!("{latest}{UPDATE_AVAILABLE} ({parenthetical})"),
     })
 }
 
 fn rollout_note(check: &DoctorCheck, options: HumanOutputOptions) -> Option<DoctorNote> {
     let sep = inline_separator(options);
-    let active = detail::detail_value(check, "active rollout files")?;
+    let active = detail::detail_value(check, state::ACTIVE_ROLLOUTS_LABEL)?;
     let (files, bytes) = detail::rollout_files_and_bytes(&active)?;
     if files < 1000 && bytes < 1024 * 1024 * 1024 {
         return None;
@@ -118,8 +132,8 @@ fn sandbox_note(check: &DoctorCheck, options: HumanOutputOptions) -> Option<Doct
         return None;
     }
     let sep = inline_separator(options);
-    let filesystem = detail::detail_value(check, "filesystem sandbox")?;
-    let network = detail::detail_value(check, "network sandbox")?;
+    let filesystem = detail::detail_value(check, config::FILESYSTEM_SANDBOX_LABEL)?;
+    let network = detail::detail_value(check, config::NETWORK_SANDBOX_LABEL)?;
     Some(DoctorNote {
         status: DisplayStatus::Warning,
         name: "sandbox".to_string(),
@@ -170,20 +184,20 @@ fn display_summary(check: &DoctorCheck, options: HumanOutputOptions) -> String {
 }
 
 fn system_summary(check: &DoctorCheck) -> String {
-    detail::detail_value(check, "os language").unwrap_or_else(|| check.summary.clone())
+    detail::detail_value(check, system::OS_LANGUAGE_LABEL).unwrap_or_else(|| check.summary.clone())
 }
 
 fn runtime_summary(check: &DoctorCheck) -> String {
-    if detail::detail_value(check, "profile").is_some_and(|profile| profile == "debug") {
+    if detail::detail_value(check, runtime::PROFILE_LABEL).is_some_and(|profile| profile == "debug") {
         return "local debug build".to_string();
     }
-    detail::detail_value(check, "install method").unwrap_or_else(|| check.summary.clone())
+    detail::detail_value(check, runtime::INSTALL_METHOD_LABEL).unwrap_or_else(|| check.summary.clone())
 }
 
 fn search_summary(check: &DoctorCheck) -> String {
-    let provider = detail::detail_value(check, "search provider");
-    let command = detail::detail_value(check, "search command");
-    let readiness = detail::detail_value(check, "search command readiness");
+    let provider = detail::detail_value(check, companion_binaries::SEARCH_PROVIDER_LABEL);
+    let command = detail::detail_value(check, companion_binaries::SEARCH_COMMAND_LABEL);
+    let readiness = detail::detail_value(check, companion_binaries::SEARCH_READINESS_LABEL);
     match (readiness, provider, command) {
         (Some(readiness), Some(provider), Some(command)) if check.status == CheckStatus::Ok => {
             format!("{readiness} ({provider}, `{command}`)")
@@ -193,16 +207,16 @@ fn search_summary(check: &DoctorCheck) -> String {
 }
 
 fn git_summary(check: &DoctorCheck) -> String {
-    detail::detail_value(check, "git version")
-        .or_else(|| detail::detail_value(check, "selected git"))
+    detail::detail_value(check, git::GIT_VERSION_LABEL)
+        .or_else(|| detail::detail_value(check, git::SELECTED_GIT_LABEL))
         .unwrap_or_else(|| check.summary.clone())
 }
 
 fn terminal_summary(check: &DoctorCheck, options: HumanOutputOptions) -> String {
     let sep = inline_separator(options);
     let mut parts = Vec::new();
-    if let Some(terminal) = detail::detail_value(check, "terminal") {
-        let version = detail::detail_value(check, "terminal version");
+    if let Some(terminal) = detail::detail_value(check, terminal::TERMINAL_LABEL) {
+        let version = detail::detail_value(check, terminal::TERMINAL_VERSION_LABEL);
         parts.push(version.map_or(terminal.clone(), |version| format!("{terminal} {version}")));
     }
     if let Some(term) = detail::detail_value(check, "TERM") {
@@ -216,8 +230,8 @@ fn terminal_summary(check: &DoctorCheck, options: HumanOutputOptions) -> String 
 }
 
 fn title_summary(check: &DoctorCheck, options: HumanOutputOptions) -> String {
-    let source = detail::detail_value(check, "terminal title source");
-    let project = detail::detail_value(check, "terminal title project value");
+    let source = detail::detail_value(check, title::TITLE_SOURCE_LABEL);
+    let project = detail::detail_value(check, title::TITLE_PROJECT_VALUE_LABEL);
     match (source, project) {
         (Some(source), Some(project)) => {
             let separator = if options.ascii { " | " } else { " · " };
@@ -238,11 +252,11 @@ fn state_summary(check: &DoctorCheck) -> String {
 
 fn mcp_summary(check: &DoctorCheck, options: HumanOutputOptions) -> String {
     let sep = inline_separator(options);
-    let Some(count) = detail::detail_value(check, "configured servers") else {
+    let Some(count) = detail::detail_value(check, mcp::CONFIGURED_SERVERS_LABEL) else {
         return check.summary.clone();
     };
     let disabled =
-        detail::detail_value(check, "disabled servers").unwrap_or_else(|| "0".to_string());
+        detail::detail_value(check, mcp::DISABLED_SERVERS_LABEL).unwrap_or_else(|| "0".to_string());
     let transports = check
         .details
         .iter()
@@ -264,9 +278,9 @@ fn mcp_summary(check: &DoctorCheck, options: HumanOutputOptions) -> String {
 
 fn sandbox_summary(check: &DoctorCheck, options: HumanOutputOptions) -> String {
     let sep = inline_separator(options);
-    let approval = detail::detail_value(check, "approval policy");
-    let filesystem = detail::detail_value(check, "filesystem sandbox");
-    let network = detail::detail_value(check, "network sandbox");
+    let approval = detail::detail_value(check, config::APPROVAL_POLICY_LABEL);
+    let filesystem = detail::detail_value(check, config::FILESYSTEM_SANDBOX_LABEL);
+    let network = detail::detail_value(check, config::NETWORK_SANDBOX_LABEL);
     match (approval, filesystem, network) {
         (Some(approval), Some(filesystem), Some(network)) => {
             format!("full access; configured {filesystem} fs + {network} network{sep}approval {approval}")
@@ -289,9 +303,9 @@ fn network_summary(check: &DoctorCheck) -> String {
 
 fn websocket_summary(check: &DoctorCheck, options: HumanOutputOptions) -> String {
     let sep = inline_separator(options);
-    let status = detail::detail_value(check, "handshake result")
+    let status = detail::detail_value(check, network::HANDSHAKE_RESULT_LABEL)
         .or_else(|| detail::detail_value(check, "handshake status"));
-    let timeout = detail::detail_value(check, "connect timeout")
+    let timeout = detail::detail_value(check, network::CONNECT_TIMEOUT_LABEL)
         .map(|value| value.replace("000 ms", "s").replace(" ms", "ms"));
     match (status, timeout) {
         (Some(status), Some(timeout)) => format!("connected ({status}){sep}{timeout} timeout"),

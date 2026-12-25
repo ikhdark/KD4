@@ -8,6 +8,11 @@ use crate::doctor::CheckStatus;
 use crate::doctor::DoctorCheck;
 use crate::doctor::probe_command::command_version_lines;
 
+// Labels of this check's details; the human report finds them by these.
+pub(super) const SEARCH_PROVIDER_LABEL: &str = "search provider";
+pub(super) const SEARCH_COMMAND_LABEL: &str = "search command";
+pub(super) const SEARCH_READINESS_LABEL: &str = "search command readiness";
+
 /// Use the same override and sibling discovery as the runtime. Finding the host
 /// is necessary for tool calls, but does not prove a compatible IPC handshake.
 pub(in crate::doctor) fn code_mode_check() -> DoctorCheck {
@@ -39,8 +44,8 @@ pub(in crate::doctor) async fn search_check() -> DoctorCheck {
         Ok(command) => command,
         Err(err) => {
             let mut details = vec![
-                "search provider: bundled".to_string(),
-                format!("search command readiness: {err}"),
+                format!("{SEARCH_PROVIDER_LABEL}: bundled"),
+                format!("{SEARCH_READINESS_LABEL}: {err}"),
             ];
             // Thread search can still use PATH on an unpinned build. Report
             // that candidate separately without executing an untrusted helper.
@@ -64,17 +69,17 @@ pub(in crate::doctor) async fn search_check() -> DoctorCheck {
         }
     };
     let mut details = vec![
-        format!("search command: {}", rg_command.display()),
-        "search provider: bundled".to_string(),
+        format!("{SEARCH_COMMAND_LABEL}: {}", rg_command.display()),
+        format!("{SEARCH_PROVIDER_LABEL}: bundled"),
     ];
 
     let status = match command_version_lines(&rg_command).await {
         Ok(lines) => {
-            details.push(format!("search command readiness: {}", lines[0]));
+            details.push(format!("{SEARCH_READINESS_LABEL}: {}", lines[0]));
             CheckStatus::Ok
         }
         Err(err) => {
-            details.push(format!("search command readiness: {err}"));
+            details.push(format!("{SEARCH_READINESS_LABEL}: {err}"));
             CheckStatus::Warning
         }
     };

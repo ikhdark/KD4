@@ -12,6 +12,14 @@ use super::CheckStatus;
 use super::DoctorCheck;
 
 use codex_protocol::config_types::DEFAULT_TERMINAL_TITLE_ITEMS;
+
+// Labels of this check's details; the human report finds them by these.
+pub(super) const TITLE_SOURCE_LABEL: &str = "terminal title source";
+pub(super) const TITLE_ITEMS_LABEL: &str = "terminal title items";
+pub(super) const TITLE_ACTIVITY_LABEL: &str = "terminal title activity";
+pub(super) const TITLE_PROJECT_SOURCE_LABEL: &str = "terminal title project source";
+pub(super) const TITLE_PROJECT_VALUE_LABEL: &str = "terminal title project value";
+
 const PROJECT_TITLE_MAX_CHARS: usize = 24;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -62,16 +70,16 @@ fn terminal_title_check_from_inputs(inputs: TerminalTitleInputs) -> DoctorCheck 
         ),
     };
     let mut details = vec![
-        format!("terminal title source: {source}"),
+        format!("{TITLE_SOURCE_LABEL}: {source}"),
         format!(
-            "terminal title items: {}",
+            "{TITLE_ITEMS_LABEL}: {}",
             if items.is_empty() {
                 "none".to_string()
             } else {
                 items.join(", ")
             }
         ),
-        format!("terminal title activity: {}", activity_enabled(&items)),
+        format!("{TITLE_ACTIVITY_LABEL}: {}", activity_enabled(&items)),
     ];
     if !invalid_items.is_empty() {
         details.push(format!(
@@ -83,9 +91,9 @@ fn terminal_title_check_from_inputs(inputs: TerminalTitleInputs) -> DoctorCheck 
     if project_title_selected(&items) {
         let (project_source, project_value) =
             project_title_candidate(inputs.project_root, &inputs.cwd);
-        details.push(format!("terminal title project source: {project_source}"));
+        details.push(format!("{TITLE_PROJECT_SOURCE_LABEL}: {project_source}"));
         if let Some(project_value) = project_value {
-            details.push(format!("terminal title project value: {project_value}"));
+            details.push(format!("{TITLE_PROJECT_VALUE_LABEL}: {project_value}"));
         }
     }
 

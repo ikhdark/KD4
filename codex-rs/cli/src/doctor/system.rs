@@ -4,8 +4,14 @@ use std::env;
 use super::DoctorCheck;
 use super::LOCALE_ENV_VARS;
 
-const EDITOR_ENV_VARS: &[&str] = &["VISUAL", "EDITOR"];
-const PAGER_ENV_VARS: &[&str] = &["PAGER", "GIT_PAGER", "GH_PAGER", "LESS"];
+// Labels of this check's details; the human report finds them by these.
+pub(super) const OS_LABEL: &str = "os";
+pub(super) const OS_TYPE_LABEL: &str = "os type";
+pub(super) const OS_VERSION_LABEL: &str = "os version";
+pub(super) const OS_LANGUAGE_LABEL: &str = "os language";
+
+pub(super) const EDITOR_ENV_VARS: &[&str] = &["VISUAL", "EDITOR"];
+pub(super) const PAGER_ENV_VARS: &[&str] = &["PAGER", "GIT_PAGER", "GH_PAGER", "LESS"];
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct SystemCheckInputs {
@@ -63,14 +69,14 @@ pub(super) fn system_check() -> DoctorCheck {
 
 fn system_check_from_inputs(inputs: SystemCheckInputs) -> DoctorCheck {
     let mut details = vec![
-        format!("os: {}", inputs.os),
-        format!("os type: {}", inputs.os_type),
-        format!("os version: {}", inputs.os_version),
+        format!("{OS_LABEL}: {}", inputs.os),
+        format!("{OS_TYPE_LABEL}: {}", inputs.os_type),
+        format!("{OS_VERSION_LABEL}: {}", inputs.os_version),
     ];
     if let Some(language) = inputs.os_language.as_deref() {
-        details.push(format!("os language: {language}"));
+        details.push(format!("{OS_LANGUAGE_LABEL}: {language}"));
     } else {
-        details.push("os language: unavailable".to_string());
+        details.push(format!("{OS_LANGUAGE_LABEL}: unavailable"));
     }
     for name in LOCALE_ENV_VARS {
         if let Some(value) = inputs.locale_env.get(*name) {

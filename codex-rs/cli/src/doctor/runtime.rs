@@ -21,6 +21,14 @@ pub(super) use crate::doctor::local_publish::local_publish_check;
 pub(super) use crate::doctor::local_publish::local_publish_target_path;
 pub(super) use crate::doctor::local_publish::target_sha256;
 
+// Labels of this check's details; the human report finds them by these.
+pub(super) const VERSION_LABEL: &str = "version";
+pub(super) const PLATFORM_LABEL: &str = "platform";
+pub(super) const INSTALL_METHOD_LABEL: &str = "install method";
+pub(super) const COMMIT_LABEL: &str = "commit";
+pub(super) const PROFILE_LABEL: &str = "profile";
+pub(super) const CURRENT_EXECUTABLE_LABEL: &str = "current executable";
+
 /// Builds the process provenance row for the current Codex executable.
 ///
 /// This check is informational and should not fail on its own; inconsistent
@@ -34,18 +42,18 @@ pub(super) fn runtime_check() -> DoctorCheck {
     let install_method = install_method_name(&install_context);
     let build_info = BuildInfo::current();
     let mut details = vec![
-        format!("version: {}", build_info.version),
-        format!("platform: {platform}"),
+        format!("{VERSION_LABEL}: {}", build_info.version),
+        format!("{PLATFORM_LABEL}: {platform}"),
         format!(
-            "install method: {}",
+            "{INSTALL_METHOD_LABEL}: {}",
             describe_install_context(&install_context)
         ),
-        format!("commit: {}", build_info.commit),
+        format!("{COMMIT_LABEL}: {}", build_info.commit),
         format!("dirty: {}", build_info.dirty),
-        format!("profile: {}", build_info.profile),
+        format!("{PROFILE_LABEL}: {}", build_info.profile),
         format!("built: {}", build_info.built),
     ];
-    push_path_detail(&mut details, "current executable", current_exe.as_deref());
+    push_path_detail(&mut details, CURRENT_EXECUTABLE_LABEL, current_exe.as_deref());
 
     DoctorCheck::new(
         "runtime.provenance",

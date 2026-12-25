@@ -20,37 +20,49 @@ pub(super) use npm_root::NpmRootCheck;
 pub(super) use npm_root::npm_global_root_check;
 use crate::doctor::probe_command::run_command_with_timeout;
 use crate::doctor::probe_command::successful_command_stdout;
+use crate::doctor::runtime::CURRENT_EXECUTABLE_LABEL;
+
+pub(super) const IGNORED_LAUNCH_ENV: &str =
+    "ignored inherited package-manager launch env for cargo-built binary";
+// Labels of this check's details; the human report finds them by these.
+pub(super) const INSTALL_CONTEXT_LABEL: &str = "install context";
+pub(super) const MANAGED_BY_NPM_LABEL: &str = "managed by npm";
+pub(super) const MANAGED_BY_BUN_LABEL: &str = "managed by bun";
+pub(super) const MANAGED_BY_PNPM_LABEL: &str = "managed by pnpm";
+pub(super) const MANAGED_PACKAGE_ROOT_LABEL: &str = "managed package root";
+pub(super) const PATH_CODEX_ENTRIES_LABEL: &str = "PATH codex entries";
+pub(super) const PATH_CODEX_ENTRY_PREFIX: &str = "PATH codex #";
 
 pub(super) fn installation_check(show_details: bool) -> DoctorCheck {
     let mut details = Vec::new();
     let current_exe = env::current_exe().ok();
-    push_path_detail(&mut details, "current executable", current_exe.as_deref());
+    push_path_detail(&mut details, CURRENT_EXECUTABLE_LABEL, current_exe.as_deref());
     let inherited_managed_env = inherited_managed_env_for_cargo_binary(current_exe.as_deref());
     let install_context = doctor_install_context(current_exe.as_deref());
     details.push(format!(
-        "install context: {}",
+        "{INSTALL_CONTEXT_LABEL}: {}",
         describe_install_context(&install_context)
     ));
     if inherited_managed_env {
         details.push(
-            "ignored inherited package-manager launch env for cargo-built binary".to_string(),
+            IGNORED_LAUNCH_ENV.to_string(),
         );
     }
     details.push(format!(
-        "managed by npm: {}",
+        "{MANAGED_BY_NPM_LABEL}: {}",
         doctor_managed_by_npm(current_exe.as_deref())
     ));
     details.push(format!(
-        "managed by bun: {}",
+        "{MANAGED_BY_BUN_LABEL}: {}",
         env::var_os("CODEX_MANAGED_BY_BUN").is_some()
     ));
     details.push(format!(
-        "managed by pnpm: {}",
+        "{MANAGED_BY_PNPM_LABEL}: {}",
         env::var_os("CODEX_MANAGED_BY_PNPM").is_some()
     ));
     push_env_path_detail(
         &mut details,
-        "managed package root",
+        MANAGED_PACKAGE_ROOT_LABEL,
         "CODEX_MANAGED_PACKAGE_ROOT",
     );
 
@@ -61,14 +73,14 @@ pub(super) fn installation_check(show_details: bool) -> DoctorCheck {
     match codex_path_entries() {
         Ok(path_entries) => {
             if path_entries.len() > 1 {
-                details.push(format!("PATH codex entries: {}", path_entries.len()));
+                details.push(format!("{PATH_CODEX_ENTRIES_LABEL}: {}", path_entries.len()));
             }
             if show_details || path_entries.len() > 1 {
                 details.extend(
                     path_entries
                         .iter()
                         .enumerate()
-                        .map(|(index, path)| format!("PATH codex #{}: {path}", index + 1)),
+                        .map(|(index, path)| format!("{PATH_CODEX_ENTRY_PREFIX}{}: {path}", index + 1)),
                 );
             }
         }

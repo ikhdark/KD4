@@ -29,6 +29,11 @@ use codex_http_client::HttpClientFactory;
 use codex_login::default_client::create_client_pool_without_request_logging;
 use std::time::Duration;
 
+// Labels of this check's details; the human report finds them by these.
+pub(super) const LATEST_VERSION_LABEL: &str = "latest version";
+pub(super) const CACHED_LATEST_VERSION_LABEL: &str = "cached latest version";
+pub(super) const DISMISSED_VERSION_LABEL: &str = "dismissed version";
+
 const VERSION_FILE_NAME: &str = "version.json";
 const GITHUB_LATEST_RELEASE_URL: &str = codex_install_context::LATEST_RELEASE_API_URL;
 
@@ -104,7 +109,7 @@ fn updates_check_from_inputs(
                     "version comparison unavailable"
                 }
             };
-            check.details.push(format!("latest version: {latest_version}"));
+            check.details.push(format!("{LATEST_VERSION_LABEL}: {latest_version}"));
             check.details.push(format!("latest version status: {comparison}"));
         }
         Some(Err(err)) => {
@@ -123,12 +128,12 @@ fn push_cached_version_details(details: &mut Vec<String>, version_file: &Path) {
     match std::fs::read_to_string(version_file) {
         Ok(contents) => match serde_json::from_str::<VersionInfo>(&contents) {
             Ok(info) => {
-                details.push(format!("cached latest version: {}", info.latest_version));
+                details.push(format!("{CACHED_LATEST_VERSION_LABEL}: {}", info.latest_version));
                 if let Some(last_checked_at) = info.last_checked_at {
                     details.push(format!("last checked at: {last_checked_at}"));
                 }
                 if let Some(dismissed_version) = info.dismissed_version {
-                    details.push(format!("dismissed version: {dismissed_version}"));
+                    details.push(format!("{DISMISSED_VERSION_LABEL}: {dismissed_version}"));
                 }
             }
             Err(err) => details.push(format!("version cache parse: {err}")),

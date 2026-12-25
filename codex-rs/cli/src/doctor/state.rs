@@ -13,13 +13,24 @@ use super::CheckHighlight;
 use super::CheckStatus;
 use super::DoctorCheck;
 
+// Labels of this check's details; the human report finds them by these.
+pub(super) const CODEX_HOME_LABEL: &str = "CODEX_HOME";
+pub(super) const LOG_DIR_LABEL: &str = "log dir";
+pub(super) const SQLITE_HOME_LABEL: &str = "sqlite home";
+pub(super) const ACTIVE_ROLLOUTS_LABEL: &str = "active rollout files";
+pub(super) const ARCHIVED_ROLLOUTS_LABEL: &str = "archived rollout files";
+// Units of the rollout statistics line; the human report splits the line at them.
+pub(super) const ROLLOUT_FILES_UNIT: &str = " files, ";
+pub(super) const ROLLOUT_TOTAL_UNIT: &str = " total bytes, ";
+pub(super) const ROLLOUT_AVERAGE_UNIT: &str = " average bytes";
+
 pub(super) async fn state_check(config: &Config) -> DoctorCheck {
     let mut details = Vec::new();
     let mut failures = Vec::new();
     for (label, path) in [
-        ("CODEX_HOME", config.codex_home.as_path()),
-        ("log dir", config.log_dir.as_path()),
-        ("sqlite home", config.sqlite_home.as_path()),
+        (CODEX_HOME_LABEL, config.codex_home.as_path()),
+        (LOG_DIR_LABEL, config.log_dir.as_path()),
+        (SQLITE_HOME_LABEL, config.sqlite_home.as_path()),
     ] {
         if !path_readiness(&mut details, label, path).await {
             failures.push(format!(
@@ -35,7 +46,7 @@ pub(super) async fn state_check(config: &Config) -> DoctorCheck {
         databases_healthy &= integrity == DbIntegrity::Healthy;
         if integrity == DbIntegrity::Corrupt {
             let recovery = match db.label {
-                "state DB" => {
+                codex_state::STATE_DB_LABEL => {
                     "Restart can reconstruct some rollout metadata, but reconstruction may be incomplete and does not restore unrelated database contents."
                 }
                 _ => {
@@ -95,45 +106,50 @@ enum DbIntegrity {
     Unverified,
 }
 
+pub(super) fn integrity_label(database: &str) -> String {
+    format!("{database} integrity")
+}
+
 async fn sqlite_integrity_detail(
     details: &mut Vec<String>,
     failures: &mut Vec<String>,
     label: &str,
     path: &Path,
 ) -> DbIntegrity {
+    let integrity = integrity_label(label);
     details.push(format!("{label}: {}", path.display()));
     match tokio::fs::metadata(path).await {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => {
             failures.push(format!(
-                "{label} integrity: {} is not a regular database file",
+                "{integrity}: {} is not a regular database file",
                 path.display()
             ));
             return DbIntegrity::Unverified;
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            details.push(format!("{label} integrity: skipped (missing)"));
+            details.push(format!("{integrity}: skipped (missing)"));
             return DbIntegrity::Unverified;
         }
         Err(err) => {
-            failures.push(format!("{label} integrity: {} ({err})", path.display()));
+            failures.push(format!("{integrity}: {} ({err})", path.display()));
             return DbIntegrity::Unverified;
         }
     }
     match codex_state::sqlite_integrity_check(path).await {
         Ok(rows) if !rows.is_empty() && rows.iter().all(|row| row == "ok") => {
-            details.push(format!("{label} integrity: ok"));
+            details.push(format!("{integrity}: ok"));
             DbIntegrity::Healthy
         }
         Ok(rows) => {
-            failures.push(format!("{label} integrity: {}", rows.join("; ")));
+            failures.push(format!("{integrity}: {}", rows.join("; ")));
             DbIntegrity::Corrupt
         }
         Err(err) => {
             let detail = err.to_string();
             let corrupt = !codex_state::sqlite_error_detail_is_lock(&detail)
                 && codex_state::sqlite_error_detail_is_corruption(&detail);
-            failures.push(format!("{label} integrity: {detail}"));
+            failures.push(format!("{integrity}: {detail}"));
             if corrupt { DbIntegrity::Corrupt } else { DbIntegrity::Unverified }
         }
     }
@@ -142,8 +158,8 @@ async fn sqlite_integrity_detail(
 fn rollout_stats_details(details: &mut Vec<String>, codex_home: &Path) {
     let active = collect_rollout_stats(&codex_home.join(codex_rollout::SESSIONS_SUBDIR));
     let archived = collect_rollout_stats(&codex_home.join(codex_rollout::ARCHIVED_SESSIONS_SUBDIR));
-    push_rollout_stats_detail(details, "active rollout files", active);
-    push_rollout_stats_detail(details, "archived rollout files", archived);
+    push_rollout_stats_detail(details, ACTIVE_ROLLOUTS_LABEL, active);
+    push_rollout_stats_detail(details, ARCHIVED_ROLLOUTS_LABEL, archived);
 }
 
 fn push_rollout_stats_detail(details: &mut Vec<String>, label: &str, stats: RolloutStats) {
@@ -153,7 +169,7 @@ fn push_rollout_stats_detail(details: &mut Vec<String>, label: &str, stats: Roll
             stats.files, stats.total_bytes
         )),
         None => details.push(format!(
-            "{label}: {} files, {} total bytes, {} average bytes",
+            "{label}: {}{ROLLOUT_FILES_UNIT}{}{ROLLOUT_TOTAL_UNIT}{}{ROLLOUT_AVERAGE_UNIT}",
             stats.files,
             stats.total_bytes,
             stats.average_bytes()
@@ -263,7 +279,7 @@ pub(super) fn fallback_state_check() -> DoctorCheck {
             CheckStatus::Ok,
             "CODEX_HOME was resolved without config",
         )
-        .detail(format!("CODEX_HOME: {}", path.display())),
+        .detail(format!("{CODEX_HOME_LABEL}: {}", path.display())),
         Err(err) => DoctorCheck::new(
             "state.paths",
             "state",

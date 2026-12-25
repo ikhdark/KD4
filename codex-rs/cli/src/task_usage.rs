@@ -27,6 +27,10 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
+const REQUEST_FILE_UNREADABLE: &str = "Could not read the task usage request file.";
+const REQUEST_FILE_NOT_REGULAR: &str = "Expected a regular task usage request file.";
+const BACKEND_CONFIG_INVALID: &str = "Invalid task usage backend configuration.";
+
 const MAX_REQUEST_FILE_BYTES: u64 = 1024 * 1024;
 const COLLECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -191,7 +195,7 @@ pub(super) async fn run(
                 let path = root.cwd.as_ref().map_or_else(|| path.clone(), |cwd| cwd.join(&path));
                 Some(tokio::task::spawn_blocking(move || read_request(&path))
                     .await
-                    .map_err(|_| anyhow::anyhow!("Could not read the task usage request file."))??)
+                    .map_err(|_| anyhow::anyhow!("{REQUEST_FILE_UNREADABLE}"))??)
             }
             None => None,
         };
@@ -333,16 +337,16 @@ pub(super) async fn run(
 }
 
 fn read_request(path: &Path) -> anyhow::Result<TaskUsageRequest> {
-    let file_error = |_| anyhow::anyhow!("Could not read the task usage request file.");
+    let file_error = |_| anyhow::anyhow!("{REQUEST_FILE_UNREADABLE}");
     let metadata = path.metadata().map_err(file_error)?;
     anyhow::ensure!(
         metadata.is_file(),
-        "Expected a regular task usage request file."
+        "{REQUEST_FILE_NOT_REGULAR}"
     );
     let file = File::open(path).map_err(file_error)?;
     anyhow::ensure!(
         file.metadata().map_err(file_error)?.is_file(),
-        "Expected a regular task usage request file."
+        "{REQUEST_FILE_NOT_REGULAR}"
     );
     let mut data = Vec::new();
     file.take(MAX_REQUEST_FILE_BYTES + 1)
@@ -357,9 +361,9 @@ fn read_request(path: &Path) -> anyhow::Result<TaskUsageRequest> {
 
 fn chatgpt_backend_scope(base: &str) -> anyhow::Result<String> {
     let backend = codex_backend_client::backend_request_url(base, "")
-        .map_err(|_| anyhow::anyhow!("Invalid task usage backend configuration."))?;
+        .map_err(|_| anyhow::anyhow!("{BACKEND_CONFIG_INVALID}"))?;
     let url = url::Url::parse(&backend)
-        .map_err(|_| anyhow::anyhow!("Invalid task usage backend configuration."))?;
+        .map_err(|_| anyhow::anyhow!("{BACKEND_CONFIG_INVALID}"))?;
     anyhow::ensure!(
         url.scheme() == "https"
             && url.username().is_empty()

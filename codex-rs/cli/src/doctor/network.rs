@@ -10,6 +10,8 @@ use super::CheckStatus;
 use super::DoctorCheck;
 use super::read_probe_file;
 pub(super) use provider::provider_reachability_check;
+pub(super) use websocket::CONNECT_TIMEOUT_LABEL;
+pub(super) use websocket::HANDSHAKE_RESULT_LABEL;
 pub(super) use websocket::websocket_reachability_check;
 
 pub(super) fn network_check() -> DoctorCheck {

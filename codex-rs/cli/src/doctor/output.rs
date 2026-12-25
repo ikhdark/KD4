@@ -19,8 +19,10 @@ use super::CheckStatus;
 use super::DoctorCheck;
 use super::DoctorReport;
 use super::redaction::redact_detail;
+use summary::UPDATE_AVAILABLE;
 use summary::notes_for_report;
 use summary::row_description;
+use crate::doctor::runtime;
 
 const NAME_WIDTH: usize = 12;
 const DETAIL_LABEL_WIDTH: usize = 24;
@@ -328,19 +330,19 @@ fn style_update_note_summary(summary: &str, options: HumanOutputOptions) -> Stri
         return summary.to_string();
     }
 
-    let Some((version, rest)) = summary.split_once(" available") else {
+    let Some((version, rest)) = summary.split_once(UPDATE_AVAILABLE) else {
         return amber(summary, options);
     };
     let Some((action, parenthetical)) = rest.split_once(" (") else {
         return format!(
             "{}{}",
-            amber(&format!("{version} available"), options),
+            amber(&format!("{version}{UPDATE_AVAILABLE}"), options),
             amber(rest, options)
         );
     };
     format!(
         "{}{} {}",
-        amber(&format!("{version} available"), options),
+        amber(&format!("{version}{UPDATE_AVAILABLE}"), options),
         amber(action, options),
         dim(&format!("({parenthetical}"), options)
     )
@@ -458,7 +460,7 @@ fn header_suffix(report: &DoctorReport, options: HumanOutputOptions) -> String {
         .checks
         .iter()
         .find(|check| check.category == "runtime")
-        .and_then(|check| detail::detail_value(check, "platform"))
+        .and_then(|check| detail::detail_value(check, runtime::PLATFORM_LABEL))
         .map_or(version.clone(), |platform| {
             format!("{version}{sep}{platform}")
         })

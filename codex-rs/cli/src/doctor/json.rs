@@ -7,6 +7,8 @@ use super::DoctorCheck;
 use super::DoctorIssue;
 use super::DoctorReport;
 use super::redaction::redact_detail;
+use crate::doctor::system::EDITOR_ENV_VARS;
+use crate::doctor::system::PAGER_ENV_VARS;
 
 /// JSON support report emitted by `codex doctor --json`.
 ///
@@ -139,10 +141,8 @@ fn structured_json_details(details: &[String]) -> (BTreeMap<String, JsonDetailVa
 }
 
 fn json_detail_value(key: &str, value: &str) -> String {
-    if matches!(
-        key,
-        "VISUAL" | "EDITOR" | "PAGER" | "GIT_PAGER" | "GH_PAGER" | "LESS"
-    ) && !value.eq_ignore_ascii_case("not set")
+    if (EDITOR_ENV_VARS.contains(&key) || PAGER_ENV_VARS.contains(&key))
+        && !value.eq_ignore_ascii_case("not set")
     {
         // Editor and pager configuration can contain arbitrary arguments or
         // inline environment assignments. Keep full values local to human output

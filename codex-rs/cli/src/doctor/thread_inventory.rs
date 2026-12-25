@@ -20,6 +20,10 @@ use rollout_scan::SCAN_ISSUE;
 use rollout_scan::path_key;
 use rollout_scan::scan_rollout_files;
 
+const COMPARISON_INCOMPLETE: &str = "rollout/state DB comparison is incomplete";
+const REBUILD_STATE_DB: &str =
+    "Start Codex with no state DB present so startup backfill can create it from rollout files.";
+
 const MAX_PARITY_DB_ROWS: u32 = 10_000;
 const SAMPLE_LIMIT: usize = 5;
 const SUMMARY_LIMIT: usize = 8;
@@ -92,7 +96,7 @@ async fn thread_inventory_check_for_roots(
                 CHECK_ID,
                 CHECK_CATEGORY,
                 CheckStatus::Warning,
-                "rollout/state DB comparison is incomplete",
+                COMPARISON_INCOMPLETE,
             )
             .details(details)
             .issue(
@@ -117,7 +121,7 @@ async fn thread_inventory_check_for_roots(
             CHECK_ID,
             CHECK_CATEGORY,
             CheckStatus::Warning,
-            "rollout/state DB comparison is incomplete",
+            COMPARISON_INCOMPLETE,
         )
         .detail(format!("comparison error: {err}"))
     })
@@ -175,10 +179,10 @@ fn missing_state_db_check(scan: RolloutScan, details: Vec<String>) -> DoctorChec
                     scan.observed_suffix()
                 ))
                 .expected("state DB contains matching thread rows")
-                .remedy("Start Codex with no state DB present so startup backfill can create it from rollout files."),
+                .remedy(REBUILD_STATE_DB),
         )
             .remediation(
-                "Start Codex with no state DB present so startup backfill can create it from rollout files.",
+                REBUILD_STATE_DB,
             );
     }
     if let Some(issue) = scan_issue {
@@ -334,7 +338,7 @@ fn parity_check_from_scan_and_rows(
     let (status, summary) = if !comparison_complete {
         (
             CheckStatus::Warning,
-            "rollout/state DB comparison is incomplete",
+            COMPARISON_INCOMPLETE,
         )
     } else if found_differences {
         (

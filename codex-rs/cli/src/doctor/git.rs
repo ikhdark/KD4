@@ -12,7 +12,22 @@ use codex_utils_pty::captured_command::run_supervised;
 use super::CheckStatus;
 use super::DoctorCheck;
 use super::DoctorIssue;
+use super::probe_command::NO_VERSION_OUTPUT;
 use super::probe_command::UNLIMITED_POLICY;
+
+const GIT_EXECUTABLE_MISSING: &str = "Git repository detected but git executable was not found";
+// Labels of this check's details; the human report finds them by these.
+pub(super) const SELECTED_GIT_LABEL: &str = "selected git";
+pub(super) const PATH_GIT_ENTRIES_LABEL: &str = "PATH git entries";
+pub(super) const GIT_VERSION_LABEL: &str = "git version";
+pub(super) const GIT_EXEC_PATH_LABEL: &str = "git exec path";
+pub(super) const GIT_BUILD_OPTIONS_LABEL: &str = "git build options";
+pub(super) const REPO_DETECTED_LABEL: &str = "repo detected";
+pub(super) const REPO_ROOT_LABEL: &str = "repo root";
+pub(super) const GIT_ENTRY_LABEL: &str = ".git entry";
+pub(super) const GIT_BRANCH_LABEL: &str = "git branch";
+pub(super) const CORE_FSMONITOR_LABEL: &str = "core.fsmonitor";
+pub(super) const PATH_GIT_ENTRY_PREFIX: &str = "PATH git #";
 
 const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 2);
 
@@ -95,14 +110,14 @@ pub(super) async fn git_check(cwd: &Path) -> DoctorCheck {
 fn git_check_from_inputs(inputs: GitCheckInputs) -> DoctorCheck {
     let mut details = Vec::new();
     match inputs.selected_git.as_deref() {
-        Some(path) => details.push(format!("selected git: {}", path.display())),
-        None => details.push("selected git: not found".to_string()),
+        Some(path) => details.push(format!("{SELECTED_GIT_LABEL}: {}", path.display())),
+        None => details.push(format!("{SELECTED_GIT_LABEL}: not found")),
     }
-    details.push(format!("PATH git entries: {}", inputs.git_candidates.len()));
+    details.push(format!("{PATH_GIT_ENTRIES_LABEL}: {}", inputs.git_candidates.len()));
     for (index, path) in inputs.git_candidates.iter().enumerate() {
-        details.push(format!("PATH git #{}: {}", index + 1, path.display()));
+        details.push(format!("{PATH_GIT_ENTRY_PREFIX}{}: {}", index + 1, path.display()));
     }
-    push_optional_detail(&mut details, "git version", inputs.git_version.as_deref());
+    push_optional_detail(&mut details, GIT_VERSION_LABEL, inputs.git_version.as_deref());
     push_optional_detail(
         &mut details,
         "git version error",
@@ -110,30 +125,30 @@ fn git_check_from_inputs(inputs: GitCheckInputs) -> DoctorCheck {
     );
     push_optional_detail(
         &mut details,
-        "git exec path",
+        GIT_EXEC_PATH_LABEL,
         inputs.git_exec_path.as_deref(),
     );
     push_optional_detail(
         &mut details,
-        "git build options",
+        GIT_BUILD_OPTIONS_LABEL,
         inputs.git_build_options.as_deref(),
     );
     match inputs.repo_root.as_deref() {
         Some(root) => {
-            details.push("repo detected: true".to_string());
-            details.push(format!("repo root: {}", root.display()));
+            details.push(format!("{REPO_DETECTED_LABEL}: true"));
+            details.push(format!("{REPO_ROOT_LABEL}: {}", root.display()));
         }
-        None => details.push("repo detected: false".to_string()),
+        None => details.push(format!("{REPO_DETECTED_LABEL}: false")),
     }
-    push_optional_detail(&mut details, ".git entry", inputs.git_entry.as_deref());
+    push_optional_detail(&mut details, GIT_ENTRY_LABEL, inputs.git_entry.as_deref());
     push_optional_detail(
         &mut details,
-        "git branch",
+        GIT_BRANCH_LABEL,
         normalized_branch(inputs.branch.as_deref()),
     );
     push_optional_detail(
         &mut details,
-        "core.fsmonitor",
+        CORE_FSMONITOR_LABEL,
         inputs
             .core_fsmonitor
             .as_deref()
@@ -159,20 +174,20 @@ fn git_check_from_inputs(inputs: GitCheckInputs) -> DoctorCheck {
             .measured(inputs.git_version_error.clone().unwrap_or_else(|| "version unavailable".to_string()))
             .expected("git --version succeeds")
             .remedy("Inspect the Git version probe error and verify the selected executable and working directory.")
-            .field("git version")
-            .field("selected git"),
+            .field(GIT_VERSION_LABEL)
+            .field(SELECTED_GIT_LABEL),
         );
     } else if inputs.selected_git.is_none() && inputs.repo_root.is_some() {
         check.status = CheckStatus::Warning;
-        check.summary = "Git repository detected but git executable was not found".to_string();
+        check.summary = GIT_EXECUTABLE_MISSING.to_string();
         check = check.issue(
             DoctorIssue::new(
                 CheckStatus::Warning,
-                "Git repository detected but git executable was not found",
+                GIT_EXECUTABLE_MISSING,
             )
             .expected("git available on PATH")
             .remedy("Install Git or fix PATH so Codex can inspect repository metadata.")
-            .field("selected git"),
+            .field(SELECTED_GIT_LABEL),
         );
     } else if let Some(cause) =
         old_windows_git_warning(inputs.git_version.as_deref(), cfg!(windows))
@@ -186,8 +201,8 @@ fn git_check_from_inputs(inputs: GitCheckInputs) -> DoctorCheck {
                 .remedy(
                     "Update Git for Windows or the bundled Git executable Codex resolves first.",
                 )
-                .field("git version")
-                .field("selected git"),
+                .field(GIT_VERSION_LABEL)
+                .field(SELECTED_GIT_LABEL),
         );
     }
 
@@ -264,7 +279,7 @@ fn command_output_text(output: Output) -> Result<String, String> {
         .collect::<Vec<_>>()
         .join("; ");
     if normalized.is_empty() {
-        Err("command produced no version output".to_string())
+        Err(NO_VERSION_OUTPUT.to_string())
     } else {
         Ok(normalized)
     }

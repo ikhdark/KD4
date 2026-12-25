@@ -9,6 +9,10 @@ use codex_core::config::Config;
 use super::CheckStatus;
 use super::DoctorCheck;
 
+// Labels of this check's details; the human report finds them by these.
+pub(super) const CONFIGURED_SERVERS_LABEL: &str = "configured servers";
+pub(super) const DISABLED_SERVERS_LABEL: &str = "disabled servers";
+
 pub(super) async fn mcp_check(config: &Config) -> DoctorCheck {
     mcp_check_from_servers(config.mcp_servers.get()).await
 }
@@ -83,8 +87,8 @@ async fn mcp_check_from_servers(servers: &HashMap<String, McpServerConfig>) -> D
         }
     }
 
-    details.push(format!("configured servers: {}", servers.len()));
-    details.push(format!("disabled servers: {disabled}"));
+    details.push(format!("{CONFIGURED_SERVERS_LABEL}: {}", servers.len()));
+    details.push(format!("{DISABLED_SERVERS_LABEL}: {disabled}"));
     details.push(format!("stdio servers: {}", servers.len()));
     details.extend(input_issues.iter().cloned());
 

@@ -11,8 +11,14 @@ use serde::Deserialize;
 
 use super::CheckStatus;
 use super::DoctorCheck;
+use crate::doctor::local_publish::PUBLISH_REMEDY;
+use crate::doctor::local_publish::PUBLISH_TARGET_MISSING;
 use crate::doctor::probe_command::command_output_with_timeout;
 use crate::doctor::local_publish::target_is_file;
+
+fn receipt_unavailable(err: &impl std::fmt::Display) -> String {
+    format!("desktop runtime receipt status: {err}")
+}
 
 /// Checks backend provenance without starting or stopping Desktop. A matching
 /// backend receipt alone cannot verify the GUI's actual connection.
@@ -33,10 +39,10 @@ pub(super) async fn desktop_runtime_chain_check(
             "desktop.runtime_chain",
             "desktop",
             CheckStatus::Warning,
-            "local publish target is missing",
+            PUBLISH_TARGET_MISSING,
         )
         .details(details)
-        .remediation("Run just publish-local-codex-final, then restart Codex Desktop.");
+        .remediation(PUBLISH_REMEDY);
     }
 
     let (processes, matching_count) = match desktop_process_probe(&target_path).await {
@@ -89,7 +95,7 @@ pub(super) async fn desktop_runtime_chain_check(
     let receipt = match receipt {
         Ok(receipt) => receipt,
         Err(err) => {
-            details.push(format!("desktop runtime receipt status: {err}"));
+            details.push(receipt_unavailable(&err));
             return DoctorCheck::new(
                 "desktop.runtime_chain",
                 "desktop",
@@ -126,7 +132,7 @@ pub(super) async fn desktop_runtime_chain_check(
     let gui_validation = match validation {
         Ok(result) => result,
         Err(err) => {
-            details.push(format!("desktop runtime receipt status: {err}"));
+            details.push(receipt_unavailable(&err));
             return DoctorCheck::new(
                 "desktop.runtime_chain",
                 "desktop",

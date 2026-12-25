@@ -17,6 +17,9 @@ use codex_mcp::configured_mcp_servers;
 use codex_utils_cli::CliConfigOverrides;
 use codex_utils_cli::format_env_display;
 
+pub(crate) const CONFIG_LOAD_FAILED: &str = "failed to load configuration";
+const ENVIRONMENT_ENTRY_FORM: &str = "environment entries must be in KEY=VALUE form";
+
 /// Subcommands:
 /// - `list`   — list configured servers (with `--json`)
 /// - `get`    — show a single server (with `--json`)
@@ -128,7 +131,15 @@ async fn load_command_config(
         .fallback_cwd(cwd)
         .build()
         .await
-        .context("failed to load configuration")
+        .context(CONFIG_LOAD_FAILED)
+}
+
+fn servers_not_written(codex_home: &std::path::Path) -> String {
+    format!("failed to write MCP servers to {}", codex_home.display())
+}
+
+fn server_not_found(name: &str) -> String {
+    format!("No MCP server named '{name}' found.")
 }
 
 async fn run_add(config: &Config, add_args: AddArgs) -> Result<()> {
@@ -170,7 +181,7 @@ async fn run_add(config: &Config, add_args: AddArgs) -> Result<()> {
         }])
         .apply()
         .await
-        .with_context(|| format!("failed to write MCP servers to {}", codex_home.display()))?;
+        .with_context(|| servers_not_written(codex_home))?;
 
     out_println!("Added global MCP server '{name}'.")?;
 
@@ -196,13 +207,13 @@ async fn run_remove(config: &Config, remove_args: RemoveArgs) -> Result<()> {
             }])
             .apply()
             .await
-            .with_context(|| format!("failed to write MCP servers to {}", codex_home.display()))?;
+            .with_context(|| servers_not_written(codex_home))?;
     }
 
     if removed {
         out_println!("Removed global MCP server '{name}'.")?;
     } else {
-        out_println!("No MCP server named '{name}' found.")?;
+        out_println!("{}", server_not_found(&name))?;
     }
 
     Ok(())
@@ -354,7 +365,7 @@ async fn run_get(config: &Config, get_args: GetArgs) -> Result<()> {
     let mcp_servers = load_configured_servers(config).await;
 
     let Some(server) = mcp_servers.get(&get_args.name) else {
-        bail!("No MCP server named '{name}' found.", name = get_args.name);
+        bail!("{}", server_not_found(&get_args.name));
     };
 
     if get_args.json {
@@ -463,11 +474,11 @@ fn parse_env_pair(raw: &str) -> Result<(String, String), String> {
         .next()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "environment entries must be in KEY=VALUE form".to_string())?;
+        .ok_or_else(|| ENVIRONMENT_ENTRY_FORM.to_string())?;
     let value = parts
         .next()
         .map(str::to_string)
-        .ok_or_else(|| "environment entries must be in KEY=VALUE form".to_string())?;
+        .ok_or_else(|| ENVIRONMENT_ENTRY_FORM.to_string())?;
 
     Ok((key.to_string(), value))
 }

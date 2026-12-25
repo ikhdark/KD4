@@ -6,18 +6,35 @@ use codex_protocol::permissions::NetworkSandboxPolicy;
 use super::CheckHighlight;
 use super::CheckStatus;
 use super::DoctorCheck;
+use crate::doctor::state::CODEX_HOME_LABEL;
+use crate::doctor::state::LOG_DIR_LABEL;
+use crate::doctor::state::SQLITE_HOME_LABEL;
+
+// Labels of this check's details; the human report finds them by these.
+pub(super) const CWD_LABEL: &str = "cwd";
+pub(super) const MODEL_LABEL: &str = "model";
+pub(super) const MCP_SERVERS_LABEL: &str = "mcp servers";
+pub(super) const FEATURE_FLAGS_ENABLED_LABEL: &str = "feature flags enabled";
+pub(super) const ENABLED_FEATURE_FLAGS_LABEL: &str = "enabled feature flags";
+pub(super) const FEATURE_FLAG_OVERRIDES_LABEL: &str = "feature flag overrides";
+pub(super) const CONFIG_TOML_LABEL: &str = "config.toml";
+pub(super) const CONFIG_TOML_PARSE_LABEL: &str = "config.toml parse";
+pub(super) const CONFIG_TOML_READ_LABEL: &str = "config.toml read";
+pub(super) const APPROVAL_POLICY_LABEL: &str = "approval policy";
+pub(super) const FILESYSTEM_SANDBOX_LABEL: &str = "filesystem sandbox";
+pub(super) const NETWORK_SANDBOX_LABEL: &str = "network sandbox";
 
 pub(super) fn config_check(config: &Config) -> DoctorCheck {
     let mut details = Vec::new();
-    details.push(format!("CODEX_HOME: {}", config.codex_home.display()));
-    details.push(format!("cwd: {}", config.cwd.display()));
+    details.push(format!("{CODEX_HOME_LABEL}: {}", config.codex_home.display()));
+    details.push(format!("{CWD_LABEL}: {}", config.cwd.display()));
     details.push(format!(
-        "model: {}",
+        "{MODEL_LABEL}: {}",
         config.model.as_deref().unwrap_or("<default>")
     ));
-    details.push(format!("log dir: {}", config.log_dir.display()));
-    details.push(format!("sqlite home: {}", config.sqlite_home.display()));
-    details.push(format!("mcp servers: {}", config.mcp_servers.get().len()));
+    details.push(format!("{LOG_DIR_LABEL}: {}", config.log_dir.display()));
+    details.push(format!("{SQLITE_HOME_LABEL}: {}", config.sqlite_home.display()));
+    details.push(format!("{MCP_SERVERS_LABEL}: {}", config.mcp_servers.get().len()));
     feature_flag_details(config, &mut details);
     config_toml_details(config, &mut details);
 
@@ -65,29 +82,29 @@ fn feature_flag_details(config: &Config, details: &mut Vec<String>) {
         .filter(|spec| features.enabled(spec.id) != spec.default_enabled)
         .map(|spec| format!("{}={}", spec.key, features.enabled(spec.id)))
         .collect::<Vec<_>>();
-    details.push(format!("feature flags enabled: {}", enabled_features.len()));
+    details.push(format!("{FEATURE_FLAGS_ENABLED_LABEL}: {}", enabled_features.len()));
     details.push(format!(
-        "enabled feature flags: {}",
+        "{ENABLED_FEATURE_FLAGS_LABEL}: {}",
         display_list(&enabled_features)
     ));
     details.push(format!(
-        "feature flag overrides: {}",
+        "{FEATURE_FLAG_OVERRIDES_LABEL}: {}",
         display_list(&overrides)
     ));
 }
 
 fn config_toml_details(config: &Config, details: &mut Vec<String>) {
     let config_path = config.codex_home.join(codex_config::CONFIG_TOML_FILE);
-    details.push(format!("config.toml: {}", config_path.display()));
+    details.push(format!("{CONFIG_TOML_LABEL}: {}", config_path.display()));
     match std::fs::read_to_string(&config_path) {
         Ok(contents) => match toml::from_str::<toml::Value>(&contents) {
-            Ok(_) => details.push("config.toml parse: ok".to_string()),
-            Err(err) => details.push(format!("config.toml parse: {err}")),
+            Ok(_) => details.push(format!("{CONFIG_TOML_PARSE_LABEL}: ok")),
+            Err(err) => details.push(format!("{CONFIG_TOML_PARSE_LABEL}: {err}")),
         },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            details.push("config.toml: missing".to_string());
+            details.push(format!("{CONFIG_TOML_LABEL}: missing"));
         }
-        Err(err) => details.push(format!("config.toml read: {err}")),
+        Err(err) => details.push(format!("{CONFIG_TOML_READ_LABEL}: {err}")),
     }
 }
 
@@ -106,13 +123,13 @@ fn display_list<T: AsRef<str>>(items: &[T]) -> String {
 pub(super) fn sandbox_check(config: &Config) -> DoctorCheck {
     let mut details = Vec::new();
     details.push(format!(
-        "approval policy: {:?}",
+        "{APPROVAL_POLICY_LABEL}: {:?}",
         config.permissions.approval_policy.value()
     ));
     let file_system_sandbox = config.permissions.file_system_sandbox_policy();
-    details.push(format!("filesystem sandbox: {}", file_system_sandbox.kind));
+    details.push(format!("{FILESYSTEM_SANDBOX_LABEL}: {}", file_system_sandbox.kind));
     let network_sandbox = config.permissions.network_sandbox_policy();
-    details.push(format!("network sandbox: {network_sandbox}"));
+    details.push(format!("{NETWORK_SANDBOX_LABEL}: {network_sandbox}"));
     let mut check = DoctorCheck::new(
         "sandbox.helpers",
         "sandbox",

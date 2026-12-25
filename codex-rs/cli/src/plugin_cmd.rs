@@ -11,6 +11,7 @@ use codex_core_plugins::PluginInstallOutcome;
 use codex_core_plugins::PluginInstallRequest;
 use codex_core_plugins::PluginsConfigInput;
 use codex_core_plugins::PluginsManager;
+use codex_core_plugins::marketplace::MarketplaceError;
 use codex_core_plugins::marketplace::MarketplaceListError;
 use codex_core_plugins::marketplace::MarketplacePluginSource;
 use codex_plugin::PluginId;
@@ -19,11 +20,16 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::marketplace_cmd::CODEX_HOME_UNRESOLVED;
 use crate::marketplace_cmd::JsonMarketplaceSource;
 use crate::marketplace_cmd::MarketplaceCli;
 use crate::marketplace_cmd::configured_marketplace_snapshot_issues;
 use crate::marketplace_cmd::configured_marketplace_sources;
 use crate::marketplace_cmd::load_cli_auth_mode;
+use crate::mcp_cmd::CONFIG_LOAD_FAILED;
+
+const MARKETPLACE_PLUGINS_NOT_LISTED: &str = "failed to list marketplace plugins";
+const MARKETPLACE_DIAGNOSTICS_FAILED: &str = "configured marketplace diagnostics worker failed";
 
 #[derive(Debug, Parser)]
 #[command(bin_name = "codex plugin")]
@@ -206,7 +212,7 @@ pub async fn run_plugin_list(
     let outcome = manager
         .list_marketplaces_for_config_async(&plugins_input, /*include_openai_curated*/ true)
         .await
-        .context("failed to list marketplace plugins")?;
+        .context(MARKETPLACE_PLUGINS_NOT_LISTED)?;
     let marketplace_name = args.marketplace_name.clone();
     let json = args.json;
     let marketplace_sources = tokio::task::spawn_blocking(move || {
@@ -223,7 +229,7 @@ pub async fn run_plugin_list(
         })
     })
     .await
-    .context("configured marketplace diagnostics worker failed")??;
+    .context(MARKETPLACE_DIAGNOSTICS_FAILED)??;
 
     let marketplaces = outcome
         .marketplaces
@@ -574,10 +580,10 @@ async fn load_plugin_command_context(
 ) -> Result<PluginCommandContext> {
     let codex_home = find_codex_home_async()
         .await
-        .context("failed to resolve CODEX_HOME")?;
+        .context(CODEX_HOME_UNRESOLVED)?;
     let config = Config::load_with_cli_overrides(overrides)
         .await
-        .context("failed to load configuration")?;
+        .context(CONFIG_LOAD_FAILED)?;
     let plugins_input = config.plugins_config_input();
     let manager = PluginsManager::new(codex_home.to_path_buf());
     manager.set_auth_mode(load_cli_auth_mode(&config).await?);
@@ -643,7 +649,7 @@ async fn find_marketplace_for_plugin(
     let outcome = manager
         .list_marketplaces_for_config_async(plugins_input, /*include_openai_curated*/ true)
         .await
-        .context("failed to list marketplace plugins")?;
+        .context(MARKETPLACE_PLUGINS_NOT_LISTED)?;
     let diagnostic_home = codex_home.to_path_buf();
     let diagnostic_input = plugins_input.clone();
     let diagnostic_name = marketplace_name.to_string();
@@ -656,7 +662,7 @@ async fn find_marketplace_for_plugin(
         )
     })
     .await
-    .context("configured marketplace diagnostics worker failed")??;
+    .context(MARKETPLACE_DIAGNOSTICS_FAILED)??;
     let mut matches = outcome
         .marketplaces
         .into_iter()
@@ -670,7 +676,10 @@ async fn find_marketplace_for_plugin(
 
     match (matches.next(), matches.next()) {
         (None, _) => {
-            bail!("plugin `{plugin_name}` was not found in marketplace `{marketplace_name}`")
+            bail!(MarketplaceError::PluginNotFound {
+                plugin_name: plugin_name.to_string(),
+                marketplace_name: marketplace_name.to_string(),
+            })
         }
         (Some(marketplace), None) => Ok(marketplace),
         (Some(_), Some(_)) => bail!(

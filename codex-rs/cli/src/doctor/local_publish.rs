@@ -15,6 +15,11 @@ use crate::doctor::DoctorIssue;
 use crate::doctor::probe_command::command_output_with_timeout;
 use crate::doctor::probe_command::command_version_lines;
 use crate::doctor::push_path_detail;
+use crate::doctor::runtime::CURRENT_EXECUTABLE_LABEL;
+
+pub(super) const PUBLISH_TARGET_MISSING: &str = "local publish target is missing";
+pub(super) const PUBLISH_REMEDY: &str =
+    "Run just publish-local-codex-final, then restart Codex Desktop.";
 
 /// Resolves the explicitly configured local binary, or the fork's implicit Windows LOCAL-KD
 /// target.
@@ -90,7 +95,7 @@ pub(in crate::doctor) async fn local_publish_check(
         format!("current profile: {}", build_info.profile),
         format!("current built: {}", build_info.built),
     ];
-    push_path_detail(&mut details, "current executable", current_exe.as_deref());
+    push_path_detail(&mut details, CURRENT_EXECUTABLE_LABEL, current_exe.as_deref());
 
     match target_sha256 {
         Ok(hash) => details.push(format!("target sha256: {hash}")),
@@ -148,17 +153,17 @@ pub(in crate::doctor) async fn local_publish_check(
             "local_publish.readiness",
             "local-publish",
             CheckStatus::Warning,
-            "local publish target is missing",
+            PUBLISH_TARGET_MISSING,
         )
         .details(details)
         .issue(
             DoctorIssue::new(CheckStatus::Warning, "LOCAL-KD codex.exe is missing")
                 .measured(target_path.display().to_string())
                 .expected("existing local Codex desktop payload")
-                .remedy("Run just publish-local-codex-final, then restart Codex Desktop.")
+                .remedy(PUBLISH_REMEDY)
                 .field("target path"),
         )
-        .remediation("Run just publish-local-codex-final, then restart Codex Desktop.");
+        .remediation(PUBLISH_REMEDY);
     }
 
     if let Some(err) = version_probe_error {
@@ -201,7 +206,7 @@ pub(in crate::doctor) async fn local_publish_check(
             .remedy(
                 "Run the published LOCAL-KD codex.exe or restart Codex Desktop after publishing.",
             )
-            .field("current executable")
+            .field(CURRENT_EXECUTABLE_LABEL)
             .field("target path"),
         );
     }

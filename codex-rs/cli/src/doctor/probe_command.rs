@@ -16,6 +16,8 @@ use codex_utils_pty::captured_command::HelperDescendants;
 use codex_utils_pty::captured_command::run_blocking;
 use codex_utils_pty::captured_command::run_supervised;
 
+pub(super) const NO_VERSION_OUTPUT: &str = "command produced no version output";
+
 const DIAGNOSTIC_OUTPUT_LIMIT: u64 = 64 * 1024;
 
 const DIAGNOSTIC_POLICY: CapturePolicy = CapturePolicy {
@@ -71,7 +73,7 @@ pub(super) async fn command_version_lines(path: &Path) -> Result<Vec<String>, St
         return Err(format!("exit {}: {detail}", output.status));
     }
     if lines.is_empty() {
-        return Err("command produced no version output".to_string());
+        return Err(NO_VERSION_OUTPUT.to_string());
     }
     Ok(lines)
 }

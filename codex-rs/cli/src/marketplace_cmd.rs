@@ -38,6 +38,9 @@ use configured_sources::configured_marketplace_candidate_root;
 use configured_sources::configured_marketplace_snapshot_issues_with;
 use configured_sources::configured_marketplaces;
 use configured_sources::configured_source_type;
+use crate::mcp_cmd::CONFIG_LOAD_FAILED;
+
+pub(crate) const CODEX_HOME_UNRESOLVED: &str = "failed to resolve CODEX_HOME";
 
 #[derive(Debug, Parser)]
 #[command(bin_name = "codex plugin marketplace")]
@@ -163,7 +166,7 @@ async fn run_add(overrides: Vec<(String, toml::Value)>, args: AddMarketplaceArgs
 
     let config = Config::load_with_cli_overrides(overrides)
         .await
-        .context("failed to load configuration")?;
+        .context(CONFIG_LOAD_FAILED)?;
     let outcome = add_marketplace(
         config.codex_home.to_path_buf(),
         config.config_layer_stack.requirements().clone(),
@@ -221,7 +224,7 @@ impl JsonMarketplaceAddOutput {
 async fn run_list(overrides: Vec<(String, toml::Value)>, args: ListMarketplaceArgs) -> Result<()> {
     let config = Config::load_with_cli_overrides(overrides)
         .await
-        .context("failed to load configuration")?;
+        .context(CONFIG_LOAD_FAILED)?;
     let manager = PluginsManager::new(config.codex_home.to_path_buf());
     manager.set_auth_mode(load_cli_auth_mode(&config).await?);
     let plugins_input = config.plugins_config_input();
@@ -402,10 +405,10 @@ async fn run_upgrade(
     } = args;
     let config = Config::load_with_cli_overrides(overrides.clone())
         .await
-        .context("failed to load configuration")?;
+        .context(CONFIG_LOAD_FAILED)?;
     let codex_home = find_codex_home_async()
         .await
-        .context("failed to resolve CODEX_HOME")?;
+        .context(CODEX_HOME_UNRESOLVED)?;
     let manager = PluginsManager::new(codex_home.to_path_buf());
     let plugins_input = config.plugins_config_input();
     let reload_config = marketplace_config_reload(overrides);
@@ -433,7 +436,7 @@ async fn run_remove(
     } = args;
     let codex_home = find_codex_home_async()
         .await
-        .context("failed to resolve CODEX_HOME")?;
+        .context(CODEX_HOME_UNRESOLVED)?;
     let outcome = remove_marketplace(
         codex_home.to_path_buf(),
         marketplace_config_reload(overrides),
@@ -476,12 +479,13 @@ impl JsonMarketplaceRemoveOutput {
     }
 }
 
+fn upgrade_failed(marketplace_name: &str, message: &str) -> String {
+    format!("Failed to upgrade marketplace `{marketplace_name}`: {message}")
+}
+
 fn print_upgrade_outcome_json(outcome: &PluginMarketplaceUpgradeOutcome) -> Result<()> {
     for error in &outcome.errors {
-        eprintln!(
-            "Failed to upgrade marketplace `{}`: {}",
-            error.marketplace_name, error.message
-        );
+        eprintln!("{}", upgrade_failed(&error.marketplace_name, &error.message));
     }
 
     let output = JsonMarketplaceUpgradeOutput::from_outcome(outcome);
@@ -533,10 +537,7 @@ fn print_upgrade_outcome(
     marketplace_name: Option<&str>,
 ) -> Result<()> {
     for error in &outcome.errors {
-        eprintln!(
-            "Failed to upgrade marketplace `{}`: {}",
-            error.marketplace_name, error.message
-        );
+        eprintln!("{}", upgrade_failed(&error.marketplace_name, &error.message));
     }
 
     let selection_label = marketplace_name.unwrap_or("all configured Git marketplaces");

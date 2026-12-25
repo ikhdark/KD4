@@ -10,6 +10,7 @@ use codex_core_plugins::PluginsConfigInput;
 use codex_core_plugins::allowed_configured_marketplace_names;
 use codex_core_plugins::installed_marketplaces::marketplace_install_root;
 use codex_core_plugins::installed_marketplaces::resolve_configured_marketplace_root;
+use codex_core_plugins::marketplace::MARKETPLACE_MANIFEST_MISSING;
 use codex_core_plugins::marketplace::MarketplaceListError;
 use codex_core_plugins::marketplace::find_marketplace_manifest_path;
 use codex_plugin::validate_plugin_segment;
@@ -193,7 +194,7 @@ pub(super) fn configured_marketplace_snapshot_issues_with(
                 issues.push(ConfiguredMarketplaceSnapshotIssue {
                     marketplace_name: configured_name.clone(),
                     path: candidate_root,
-                    message: "marketplace root does not contain a supported manifest".to_string(),
+                    message: MARKETPLACE_MANIFEST_MISSING.to_string(),
                 });
             }
         }

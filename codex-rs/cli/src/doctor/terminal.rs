@@ -17,6 +17,12 @@ use super::LOCALE_ENV_VARS;
 use super::read_probe_file;
 use super::should_enable_color;
 
+const WIDEN_TERMINAL: &str = "resize the window to at least 80 columns";
+const HEIGHTEN_TERMINAL: &str = "resize the window to at least 24 rows";
+// Labels of this check's details; the human report finds them by these.
+pub(super) const TERMINAL_LABEL: &str = "terminal";
+pub(super) const TERMINAL_VERSION_LABEL: &str = "terminal version";
+
 const COLOR_ENV_VARS: &[&str] = &[
     "COLORTERM",
     "NO_COLOR",
@@ -135,12 +141,12 @@ fn windows_console_details() -> Vec<String> {
 fn terminal_check_from_inputs(inputs: TerminalCheckInputs) -> DoctorCheck {
     let info = &inputs.info;
     let name = info.name;
-    let mut details = vec![format!("terminal: {}", terminal_name(info))];
+    let mut details = vec![format!("{TERMINAL_LABEL}: {}", terminal_name(info))];
     if let Some(term_program) = info.term_program.as_deref() {
         details.push(format!("TERM_PROGRAM: {term_program}"));
     }
     if let Some(version) = info.version.as_deref() {
-        details.push(format!("terminal version: {version}"));
+        details.push(format!("{TERMINAL_VERSION_LABEL}: {version}"));
     }
     if let Some(term) = info.term.as_deref() {
         details.push(format!("TERM: {term}"));
@@ -377,6 +383,14 @@ fn is_non_utf8_locale(locale: &str) -> bool {
     !(locale.contains("utf-8") || locale.contains("utf8"))
 }
 
+fn expected_columns() -> String {
+    format!(">= {NARROW_TERMINAL_COLUMNS} columns")
+}
+
+fn expected_rows() -> String {
+    format!(">= {NARROW_TERMINAL_ROWS} rows")
+}
+
 fn terminal_size_issues(inputs: &TerminalCheckInputs) -> Vec<DoctorIssue> {
     let mut issues = Vec::new();
     if let Ok((columns, rows)) = inputs.terminal_size {
@@ -387,8 +401,8 @@ fn terminal_size_issues(inputs: &TerminalCheckInputs) -> Vec<DoctorIssue> {
                     format!("width {columns} cols - output may wrap (recommended >=80)"),
                 )
                 .measured(format!("{columns} x {rows}"))
-                .expected(format!(">= {NARROW_TERMINAL_COLUMNS} columns"))
-                .remedy("resize the window to at least 80 columns")
+                .expected(expected_columns())
+                .remedy(WIDEN_TERMINAL)
                 .field("terminal size"),
             );
         }
@@ -399,8 +413,8 @@ fn terminal_size_issues(inputs: &TerminalCheckInputs) -> Vec<DoctorIssue> {
                     format!("height {rows} rows - content may scroll off (recommended >=24)"),
                 )
                 .measured(format!("{columns} x {rows}"))
-                .expected(format!(">= {NARROW_TERMINAL_ROWS} rows"))
-                .remedy("resize the window to at least 24 rows")
+                .expected(expected_rows())
+                .remedy(HEIGHTEN_TERMINAL)
                 .field("terminal size"),
             );
         }
@@ -418,8 +432,8 @@ fn terminal_size_issues(inputs: &TerminalCheckInputs) -> Vec<DoctorIssue> {
                 format!("COLUMNS={columns} - output may wrap (recommended >=80)"),
             )
             .measured(format!("{columns} columns"))
-            .expected(format!(">= {NARROW_TERMINAL_COLUMNS} columns"))
-            .remedy("resize the window to at least 80 columns")
+            .expected(expected_columns())
+            .remedy(WIDEN_TERMINAL)
             .field("COLUMNS"),
         );
     }
@@ -435,8 +449,8 @@ fn terminal_size_issues(inputs: &TerminalCheckInputs) -> Vec<DoctorIssue> {
                 format!("LINES={rows} - content may scroll off (recommended >=24)"),
             )
             .measured(format!("{rows} rows"))
-            .expected(format!(">= {NARROW_TERMINAL_ROWS} rows"))
-            .remedy("resize the window to at least 24 rows")
+            .expected(expected_rows())
+            .remedy(HEIGHTEN_TERMINAL)
             .field("LINES"),
         );
     }
