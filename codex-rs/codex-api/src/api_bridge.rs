@@ -5,7 +5,7 @@ use crate::error::ApiError;
 use crate::rate_limits::parse_promo_message;
 use crate::rate_limits::parse_rate_limit_for_limit;
 use crate::rate_limits::parse_rate_limit_reached_type;
-use crate::requests::headers::REQUEST_ID_HEADERS;
+use crate::requests::headers::request_id;
 use crate::responses_stream::USAGE_NOT_INCLUDED_CODE;
 use base64::Engine;
 use chrono::DateTime;
@@ -227,7 +227,7 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                         // scheme, host and path are enough for diagnosis.
                         url: url.as_deref().map(codex_http_client::diagnostic_url),
                         cf_ray: extract_header(headers.as_ref(), CF_RAY_HEADER),
-                        request_id: extract_request_id(headers.as_ref()),
+                        request_id: headers.as_ref().and_then(request_id).map(str::to_string),
                         identity_authorization_error: extract_header(
                             headers.as_ref(),
                             X_OPENAI_AUTHORIZATION_ERROR_HEADER,
@@ -322,12 +322,6 @@ fn map_unexpected_response(mut error: UnexpectedResponseError) -> CodexErr {
 
 fn is_cloudflare_access_block(status: http::StatusCode, body: &str) -> bool {
     status == http::StatusCode::FORBIDDEN && body.contains("Cloudflare") && body.contains("blocked")
-}
-
-fn extract_request_id(headers: Option<&HeaderMap>) -> Option<String> {
-    REQUEST_ID_HEADERS
-        .into_iter()
-        .find_map(|name| extract_header(headers, name))
 }
 
 fn extract_header(headers: Option<&HeaderMap>, name: &str) -> Option<String> {

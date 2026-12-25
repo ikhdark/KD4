@@ -3,7 +3,7 @@
 use crate::X_OPENAI_AUTHORIZATION_ERROR_HEADER;
 use crate::api_bridge::extract_x_error_json_code;
 use crate::error::ApiError;
-use crate::requests::headers::REQUEST_ID_HEADERS;
+use crate::requests::headers::request_id;
 use codex_http_client::TransportError;
 
 const CF_RAY_HEADER: &str = "cf-ray";
@@ -30,11 +30,7 @@ pub fn extract_response_debug_context(transport: &TransportError) -> ResponseDeb
             .and_then(|value| value.to_str().ok())
     };
 
-    let request_id = |name| extract_header(name).filter(|value| !value.trim().is_empty());
-    context.request_id = REQUEST_ID_HEADERS
-        .into_iter()
-        .find_map(request_id)
-        .map(str::to_string);
+    context.request_id = headers.as_ref().and_then(request_id).map(str::to_string);
     context.cf_ray = extract_header(CF_RAY_HEADER).map(str::to_string);
     context.auth_error = extract_header(X_OPENAI_AUTHORIZATION_ERROR_HEADER).map(str::to_string);
     context.auth_error_code = extract_x_error_json_code(headers.as_ref());

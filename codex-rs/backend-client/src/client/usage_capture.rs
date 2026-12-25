@@ -367,8 +367,9 @@ fn capture_endpoint(url: &url::Url, route: &str) -> String {
 }
 
 fn provider_request_id(headers: &http::HeaderMap) -> Option<String> {
-    ["x-request-id", "openai-request-id", "x-openai-request-id"]
+    codex_api::REQUEST_ID_HEADERS
         .into_iter()
+        .chain(["openai-request-id", "x-openai-request-id"])
         .filter_map(|name| headers.get(name)?.to_str().ok())
         .find(|id| {
             let token = id.strip_prefix("req_").unwrap_or(id);
