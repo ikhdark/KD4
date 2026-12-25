@@ -323,12 +323,9 @@ impl AgentControl {
                 let history = stored_thread
                     .history
                     .ok_or(CodexErr::ThreadNotFound(thread_id))?;
-                let initial_history = InitialHistory::Resumed(ResumedHistory {
-                    conversation_id: thread_id,
-                    history: Arc::new(history.items),
-                    rollout_path: stored_thread.rollout_path,
-                    diagnostic_origins: history.diagnostic_origins,
-                });
+                let initial_history = crate::thread_manager::resumable_history(
+                    thread_id, history, stored_thread.rollout_path,
+                );
                 (initial_history, stored_source, stored_parent_thread_id)
             }
         };

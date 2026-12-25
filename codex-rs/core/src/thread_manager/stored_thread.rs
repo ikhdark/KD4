@@ -12,6 +12,7 @@ use codex_protocol::protocol::InitialHistory;
 use codex_protocol::protocol::ResumedHistory;
 use codex_thread_store::ReadThreadParams;
 use codex_thread_store::StoredThread;
+use codex_thread_store::StoredThreadHistory;
 use codex_thread_store::ThreadStore;
 use codex_thread_store::ThreadStoreError;
 
@@ -93,12 +94,21 @@ pub(super) fn stored_thread_to_initial_history(
             "thread {thread_id} did not include persisted history"
         ))
     })?;
-    Ok(InitialHistory::Resumed(ResumedHistory {
+    Ok(resumable_history(thread_id, history, rollout_path.or(stored_thread.rollout_path)))
+}
+
+/// A thread without a stored history cannot be resumed; what that means is up to the caller.
+pub(crate) fn resumable_history(
+    thread_id: ThreadId,
+    history: StoredThreadHistory,
+    rollout_path: Option<PathBuf>,
+) -> InitialHistory {
+    InitialHistory::Resumed(ResumedHistory {
         conversation_id: thread_id,
         history: Arc::new(history.items),
-        rollout_path: rollout_path.or(stored_thread.rollout_path),
+        rollout_path,
         diagnostic_origins: history.diagnostic_origins,
-    }))
+    })
 }
 
 pub(super) fn thread_store_rollout_read_error(err: ThreadStoreError) -> CodexErr {

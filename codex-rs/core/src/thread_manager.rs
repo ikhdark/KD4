@@ -81,6 +81,7 @@ pub(crate) use registry::ThreadRegistryLease;
 pub(crate) use registry::V2ResidencyOwner;
 pub(crate) use registry::V2ResidencyRegistration;
 use registry::THREAD_CREATED_CHANNEL_CAPACITY;
+pub(crate) use stored_thread::resumable_history;
 use stored_thread::stored_thread_to_initial_history;
 use stored_thread::thread_store_rollout_read_error;
 
