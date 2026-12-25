@@ -53,6 +53,17 @@ pub(crate) fn is_large_validation_context(item: &RolloutItem) -> bool {
         }) >= MIN_CHECKPOINT_BYTES)
 }
 
+/// The reference type of a record stored as replay chunks, not as one whole object.
+pub(super) fn chunked_item_type(item: &RolloutItem) -> Option<&'static str> {
+    match item {
+        RolloutItem::ContextReplay { .. } => Some("context_replay"),
+        RolloutItem::TurnContext(_) => Some("turn_context"),
+        RolloutItem::EventMsg(EventMsg::TurnDiff(_)) => Some("event_msg"),
+        _ if is_file_change_record(item) => Some("event_msg"),
+        _ => None,
+    }
+}
+
 /// A terminal profile is bounded by rows, not bytes. An aggregate diff can
 /// span multiple patch calls. Both can outgrow queue admission while still
 /// fitting in the payload store.

@@ -320,7 +320,7 @@ async fn verify_checkpointed_metadata(
                     diagnostic_origin: None,
                     item: &item,
                 };
-                if crate::payload_artifact::store_value(&path, serde_json::to_value(&line)?)?
+                if crate::payload_artifact::store_value(&path, &item, serde_json::to_value(&line)?)?
                     .as_deref() != Some(record.as_bytes())
                 {
                     return Ok(false);

@@ -282,7 +282,7 @@ impl JsonlWriter {
             } else {
                 serde_json::to_value(line.projected())
                     .map_err(IoError::other)
-                    .and_then(|value| crate::payload_artifact::store_value(path, value))
+                    .and_then(|value| crate::payload_artifact::store_value(path, item, value))
             };
             match stored {
                 Ok(Some(stored)) => bytes.extend_from_slice(&stored),

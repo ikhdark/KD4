@@ -55,6 +55,7 @@ pub(crate) use reference_record::may_be_reference;
 pub(crate) use retention_lock::lock_publication;
 pub(crate) use retention_lock::request_collection_yield;
 pub(crate) use retention_lock::try_lock_compression;
+use item_routing::chunked_item_type;
 use item_routing::is_spooled_event;
 use reference_record::payload_reference;
 use retention_lock::YIELD_SIGNAL;
@@ -128,8 +129,10 @@ fn digest(bytes: &[u8]) -> String {
 /// Each new body is synced before its rename; the durable rollout barrier syncs names.
 /// Failures and oversized bodies fall back to the original inline record at the writer boundary.
 /// The caller selects eligible items and checks the complete JSONL byte threshold.
+/// `item` is the JSON line of `canonical`, with its envelope.
 pub(crate) fn store_value(
     path: &Path,
+    canonical: &RolloutItem,
     mut item: serde_json::Value,
 ) -> io::Result<Option<Vec<u8>>> {
     // Full tool-manifest definitions are usually byte-identical across threads,
@@ -139,19 +142,7 @@ pub(crate) fn store_value(
         .ok_or_else(|| io::Error::other("invalid rollout object"))?;
     let timestamp = fields.remove("timestamp");
     let format_version = fields.remove("format_version");
-    let chunked_kind = match item["type"].as_str() {
-        Some("context_replay") => Some("context_replay"),
-        Some("turn_context") => Some("turn_context"),
-        Some("event_msg")
-            if matches!(item["payload"]["type"].as_str(), Some("turn_diff"))
-                || (matches!(item["payload"]["type"].as_str(), Some("item_started" | "item_completed"))
-                    && item["payload"]["item"]["type"].as_str() == Some("FileChange")) =>
-        {
-            Some("event_msg")
-        }
-        _ => None,
-    };
-    if let Some(kind) = chunked_kind {
+    if let Some(kind) = chunked_item_type(canonical) {
         return replay_chunks::store(
             path,
             &item,
@@ -209,14 +200,7 @@ pub(crate) fn store_replay(
     timestamp: String,
     format_version: u32,
 ) -> io::Result<Vec<u8>> {
-    let chunked_kind = match item {
-        RolloutItem::ContextReplay { .. } => Some("context_replay"),
-        RolloutItem::TurnContext(_) => Some("turn_context"),
-        RolloutItem::EventMsg(EventMsg::TurnDiff(_)) => Some("event_msg"),
-        _ if is_file_change_record(item) => Some("event_msg"),
-        _ => None,
-    };
-    if let Some(kind) = chunked_kind {
+    if let Some(kind) = chunked_item_type(item) {
         let stored = if let Some(compact) = replay_wire_splice::compact(item) {
             replay_chunks::store(path, &compact, kind, timestamp.into(), format_version.into())
         } else {
