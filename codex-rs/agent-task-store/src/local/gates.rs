@@ -1,5 +1,17 @@
-//! Record gate decisions and settle the affected attempt and workspace actor.
+//! Record gate decisions, say which attempt they apply to, and settle the affected attempt and workspace actor.
 use super::*;
+
+/// SQL form of [`matches_verdict_tx`]: whether gate row `g` is the verdict recorded for
+/// attempt row `a`. It compares stored bodies, which one transaction writes to both tables.
+macro_rules! gate_matches_verdict_sql {
+    () => {
+        "EXISTS (
+                                SELECT 1 FROM gate_verdicts v WHERE v.attempt_id = a.attempt_id
+                                  AND v.assignment_id = g.assignment_id AND v.kind = g.kind
+                                  AND v.body_json = g.body_json)"
+    };
+}
+pub(super) use gate_matches_verdict_sql;
 
 pub(super) fn requires_main(gate: &AgentGate) -> bool {
     GateKind::ATTEMPT_SCOPED.contains(&gate.kind) && GateStatus::REJECTED.contains(&gate.status)
@@ -227,6 +239,22 @@ impl LocalAgentTaskStore {
     }
 }
 
+/// Only the original attempt can be corrected, so its review needs no verdict match.
+pub(super) async fn review_requests_changes_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment_id: AssignmentId,
+) -> StoreResult<bool> {
+    Ok(sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM gates WHERE assignment_id = ? AND kind = ? AND status = ?",
+    )
+    .bind(assignment_id.to_string())
+    .bind(encode(&GateKind::Review)?)
+    .bind(encode(&GateStatus::ChangesRequested)?)
+    .fetch_one(&mut **transaction)
+    .await?
+        != 0)
+}
+
 async fn load_gate_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment_id: AssignmentId,
@@ -270,7 +298,7 @@ async fn verdict_body_tx(
     .await?)
 }
 
-pub(super) async fn matches_verdict_tx(
+async fn matches_verdict_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     attempt_id: AttemptId,
     gate: &AgentGate,
@@ -399,18 +427,53 @@ async fn pending_gate_count(
     .await?)
 }
 
+/// Gates admitted with a dependency, and those that keep it from being cleared.
+pub(super) type DependencyGates = (Vec<AgentGate>, Vec<(GateKind, GateStatus)>);
+
+pub(super) async fn load_dependency_gates_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    dependency: AssignmentId,
+    attempt_id: AttemptId,
+) -> StoreResult<DependencyGates> {
+    let mut blocking_gates = Vec::new();
+    let mut accepted_gates = Vec::new();
+    for gate in load_gates_tx(transaction, dependency).await? {
+        if gate.assignment_id != dependency {
+            return Err(StoreError::CorruptData(format!(
+                "gate identity does not match dependency {dependency}"
+            )));
+        }
+        if GateKind::ATTEMPT_SCOPED.contains(&gate.kind) {
+            // Pending review remains deliberately speculative. Only an
+            // explicit verdict bound to the current attempt fences it.
+            if requires_main(&gate)
+                && matches_verdict_tx(transaction, attempt_id, &gate).await?
+            {
+                blocking_gates.push((gate.kind, gate.status));
+            }
+            continue;
+        }
+        if !matches!(gate.status, GateStatus::Passed | GateStatus::Waived)
+        {
+            blocking_gates.push((gate.kind, gate.status));
+        }
+        accepted_gates.push(gate);
+    }
+    Ok((accepted_gates, blocking_gates))
+}
+
 pub(super) async fn load_current_gates_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment_id: AssignmentId,
     current_attempt: &Attempt,
 ) -> Result<Vec<AgentGate>, StoreError> {
-    let mut gates = gates::load_gates_tx(transaction, assignment_id).await?;
+    let mut gates = load_gates_tx(transaction, assignment_id).await?;
     // Sealed verdicts authorize exactly the attempt recorded in history.
     // This also fails closed for corrections persisted by older runtimes.
     for gate in &mut gates {
         if GateKind::ATTEMPT_SCOPED.contains(&gate.kind)
             && gate.status.is_sealed()
-            && !gates::matches_verdict_tx(transaction, current_attempt.attempt_id, gate).await?
+            && !matches_verdict_tx(transaction, current_attempt.attempt_id, gate).await?
         {
             gate.status = GateStatus::Pending;
             gate.sealed_at = None;

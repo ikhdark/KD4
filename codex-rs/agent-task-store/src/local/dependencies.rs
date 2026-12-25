@@ -1,6 +1,8 @@
 //! Validate dependency admissions and their transitive authority in one snapshot.
 use super::*;
 use crate::DependencyState;
+use crate::local::gates::DependencyGates;
+use crate::local::gates::load_dependency_gates_tx;
 
 #[derive(Default)]
 struct DependencyGraphCache {
@@ -30,9 +32,6 @@ impl DependencyObservation {
         Self { access: RecordAccess::Settlement, ..Self::default() }
     }
 }
-
-/// Gates admitted with a dependency, and those that keep it from being cleared.
-type DependencyGates = (Vec<AgentGate>, Vec<(GateKind, GateStatus)>);
 
 async fn dependency_reaches_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -443,38 +442,6 @@ async fn validate_direct_dependencies_tx(
     } else {
         Err(StoreError::DependencyBlocked { blockers })
     }
-}
-
-async fn load_dependency_gates_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    dependency: AssignmentId,
-    attempt_id: AttemptId,
-) -> StoreResult<DependencyGates> {
-    let mut blocking_gates = Vec::new();
-    let mut accepted_gates = Vec::new();
-    for gate in gates::load_gates_tx(transaction, dependency).await? {
-        if gate.assignment_id != dependency {
-            return Err(StoreError::CorruptData(format!(
-                "gate identity does not match dependency {dependency}"
-            )));
-        }
-        if GateKind::ATTEMPT_SCOPED.contains(&gate.kind) {
-            // Pending review remains deliberately speculative. Only an
-            // explicit verdict bound to the current attempt fences it.
-            if gates::requires_main(&gate)
-                && gates::matches_verdict_tx(transaction, attempt_id, &gate).await?
-            {
-                blocking_gates.push((gate.kind, gate.status));
-            }
-            continue;
-        }
-        if !matches!(gate.status, GateStatus::Passed | GateStatus::Waived)
-        {
-            blocking_gates.push((gate.kind, gate.status));
-        }
-        accepted_gates.push(gate);
-    }
-    Ok((accepted_gates, blocking_gates))
 }
 
 fn dependency_state(status: AgentStatusClaim) -> DependencyState {

@@ -44,16 +44,7 @@ impl LocalAgentTaskStore {
                 "the original attempt must be sealed before amendment".to_string(),
             ));
         }
-        let changes_requested = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM gates WHERE assignment_id = ? AND kind = ? AND status = ?",
-        )
-        .bind(assignment_id.to_string())
-        .bind(encode(&GateKind::Review)?)
-        .bind(encode(&GateStatus::ChangesRequested)?)
-        .fetch_one(&mut *transaction)
-        .await?
-            != 0;
-        if !changes_requested {
+        if !gates::review_requests_changes_tx(&mut transaction, assignment_id).await? {
             return Err(StoreError::InvalidAssignment(
                 "a correction attempt requires a changes_requested review gate".to_string(),
             ));

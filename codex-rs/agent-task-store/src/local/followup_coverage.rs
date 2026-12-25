@@ -2,6 +2,7 @@
 //! qualifying worker seal are separate facts; never substitute the latest attempt.
 
 use super::*;
+use crate::local::gates::gate_matches_verdict_sql;
 
 pub struct FollowupCoverage<'a> {
     pub root_session_id: &'a str,
@@ -241,7 +242,7 @@ impl LocalAgentTaskStore {
         let mut seals = HashMap::new();
         let mut after: Option<String> = None;
         loop {
-            let rows = sqlx::query(
+            let rows = sqlx::query(concat!(
                 "SELECT f.turn_id, f.call_id, f.message_id, f.consumed_turn_id,
                         f.assignment_id, f.attempt_id
                  FROM followup_coverage f JOIN attempts a ON a.attempt_id = f.attempt_id
@@ -263,12 +264,9 @@ impl LocalAgentTaskStore {
                    AND NOT EXISTS (SELECT 1 FROM attempts newer WHERE newer.assignment_id = a.assignment_id
                                    AND newer.ordinal > a.ordinal)
                    AND NOT EXISTS (SELECT 1 FROM gates g WHERE g.assignment_id = a.assignment_id
-                                   AND (g.status NOT IN (?, ?) OR (g.kind IN (?, ?) AND NOT EXISTS (
-                                       SELECT 1 FROM gate_verdicts v
-                                       WHERE v.attempt_id = a.attempt_id AND v.kind = g.kind
-                                         AND v.assignment_id = g.assignment_id AND v.body_json = g.body_json))))
+                                   AND (g.status NOT IN (?, ?) OR (g.kind IN (?, ?) AND NOT ", gate_matches_verdict_sql!(), ")))
                  ORDER BY f.message_id LIMIT ?",
-            )
+            ))
             .bind(root_session_id)
             .bind(sender_thread_id)
             .bind(exact).bind(exact)
@@ -337,22 +335,16 @@ impl LocalAgentTaskStore {
     ) -> StoreResult<BTreeMap<String, FollowupStatus>> {
         let [review, verification] = GateKind::ATTEMPT_SCOPED;
         let [failed, changes_requested, violated] = GateStatus::REJECTED;
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             "SELECT f.coverage_id, f.assignment_id, f.attempt_id, f.message_id,
                     f.consumed_turn_id, f.reviewed, a.state,
                     CASE WHEN json_valid(s.body_json) THEN json_extract(s.body_json, '$.assignment_record_version') = ? ELSE 0 END AS retired,
                     EXISTS (SELECT 1 FROM gates g WHERE g.assignment_id = a.assignment_id
                             AND g.status IN (?, ?, ?)
-                            AND (g.kind NOT IN (?, ?) OR EXISTS (
-                                SELECT 1 FROM gate_verdicts v WHERE v.attempt_id = a.attempt_id
-                                  AND v.assignment_id = g.assignment_id AND v.kind = g.kind
-                                  AND v.body_json = g.body_json))) AS sealed_gate_rejected,
+                            AND (g.kind NOT IN (?, ?) OR ", gate_matches_verdict_sql!(), ")) AS sealed_gate_rejected,
                     (SELECT json_group_array(json(g.kind)) FROM gates g
                      WHERE g.assignment_id = a.assignment_id
-                       AND ((g.kind IN (?, ?) AND NOT EXISTS (
-                           SELECT 1 FROM gate_verdicts v WHERE v.attempt_id = a.attempt_id
-                              AND v.assignment_id = g.assignment_id AND v.kind = g.kind
-                              AND v.body_json = g.body_json)) OR g.status = ?)) AS pending_gates,
+                       AND ((g.kind IN (?, ?) AND NOT ", gate_matches_verdict_sql!(), ") OR g.status = ?)) AS pending_gates,
                     EXISTS (SELECT 1 FROM attempts newer WHERE newer.assignment_id = a.assignment_id
                             AND newer.ordinal > a.ordinal) AS superseded
              FROM followup_coverage f
@@ -363,7 +355,7 @@ impl LocalAgentTaskStore {
              LEFT JOIN attempts a ON a.attempt_id = f.attempt_id AND a.assignment_id = s.assignment_id
              WHERE f.root_session_id = ? AND f.sender_thread_id = ?
                AND f.coverage_id IN (SELECT value FROM json_each(?))",
-        )
+        ))
         .bind(RETIRED_ASSIGNMENT_RECORD_VERSION)
         .bind(encode(&failed)?)
         .bind(encode(&changes_requested)?)
