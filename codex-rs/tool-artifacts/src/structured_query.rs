@@ -223,6 +223,7 @@ impl Query {
                 include_str!("structured_query/record_framing.rs"),
                 include_str!("structured_query/row_decode.rs"),
                 include_str!("structured_query/top_rows.rs"),
+                include_str!("structured/rows.rs"),
             ))),
             "id":uuid::Uuid::now_v7().to_string(),
             "files":sources.len(), "bytes":bytes, "reduced_rows":matched,

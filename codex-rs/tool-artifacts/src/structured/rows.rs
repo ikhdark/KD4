@@ -14,7 +14,8 @@ use super::snapshot_rows::parse_snapshot_json;
 
 const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
 
-const MAX_ROW_BYTES: usize = 8 * 1024 * 1024;
+/// Applies to rows read through a selector and through a query alike.
+pub(crate) const MAX_ROW_BYTES: usize = 8 * 1024 * 1024;
 
 // These failures must never be handled as malformed rows, even in skip mode.
 pub(super) const ROW_READ_FAILURE: &str = "row read failed:";

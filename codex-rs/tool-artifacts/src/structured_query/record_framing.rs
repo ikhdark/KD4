@@ -8,10 +8,10 @@ use std::io::Take;
 use sha2::Digest;
 use sha2::Sha256;
 
-use super::MIB;
 use super::Result;
 use super::err;
 use crate::structured::Format;
+use crate::structured::MAX_ROW_BYTES;
 
 /// What one step over the source produced.
 pub(super) enum Step {
@@ -139,7 +139,7 @@ impl<'a> RecordFraming<'a> {
                     buf.push(b);
                 }
                 reader.consume(used);
-                if buf.len() > 8 * MIB {
+                if buf.len() > MAX_ROW_BYTES {
                     return Err("JSON row over 8 MiB".into());
                 }
                 if delimiter != 0 {
@@ -149,7 +149,7 @@ impl<'a> RecordFraming<'a> {
         } else {
             reader
                 .by_ref()
-                .take((8 * MIB + 1 + usize::from(*format == Format::Jsonl) - buf.len()) as u64)
+                .take((MAX_ROW_BYTES + 1 + usize::from(*format == Format::Jsonl) - buf.len()) as u64)
                 .read_until(b'\n', buf)
                 .map_err(err)?;
         }
@@ -159,7 +159,7 @@ impl<'a> RecordFraming<'a> {
         if *format == Format::Jsonl && buf.ends_with(b"\n") {
             row_bytes -= if buf.ends_with(b"\r\n") { 2 } else { 1 };
         }
-        if row_bytes > 8 * MIB {
+        if row_bytes > MAX_ROW_BYTES {
             return Err(format!("{name}:{record_line} row over 8 MiB"));
         }
         if *format != Format::Json {

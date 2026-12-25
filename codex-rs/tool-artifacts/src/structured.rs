@@ -23,6 +23,7 @@ pub use filter::Filter;
 pub use filter::Operator;
 pub(crate) use filter::matches;
 pub(crate) use filter::valid_pointer;
+pub(crate) use rows::MAX_ROW_BYTES;
 pub(super) use rows::row_read_failed;
 use rows::ROW_READ_FAILURE;
 use rows::Rows;
