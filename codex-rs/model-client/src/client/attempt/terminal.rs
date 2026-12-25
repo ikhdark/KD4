@@ -8,7 +8,6 @@ use codex_conversation::context::PromptContextMeasurement;
 use codex_otel::ModelAttemptOutcome;
 use codex_otel::ModelAttemptProviderBaseline;
 use codex_otel::ModelAttemptRequestKind;
-use codex_otel::ModelAttemptRetryReason;
 use codex_otel::ModelAttemptTelemetry;
 use codex_otel::ModelPromptContextCategoryTelemetry;
 use codex_otel::SessionTelemetry;
@@ -38,7 +37,6 @@ pub(in crate::client) struct ModelAttemptGuard {
     sampling_request_id: String,
     attempt_id: String,
     retry_index: u32,
-    retry_reason: ModelAttemptRetryReason,
     request_kind: ModelAttemptRequestKind,
     connection_reused: Option<bool>,
     measurements: ModelRequestMeasurements,
@@ -64,7 +62,6 @@ impl ModelAttemptGuard {
         session_telemetry: SessionTelemetry,
         identity: ResponseAttemptIdentity,
         retry_index: u32,
-        retry_reason: ModelAttemptRetryReason,
         request_kind: ModelAttemptRequestKind,
         connection_reused: Option<bool>,
         measurements: ModelRequestMeasurements,
@@ -81,7 +78,6 @@ impl ModelAttemptGuard {
             sampling_request_id: identity.sampling_request_id,
             attempt_id: identity.physical_attempt_id,
             retry_index,
-            retry_reason,
             request_kind,
             connection_reused,
             measurements,
@@ -320,7 +316,6 @@ impl ModelAttemptGuard {
                 sampling_request_id: self.sampling_request_id.clone(),
                 attempt_id: physical_identity.physical_attempt_id.clone(),
                 retry_index: self.retry_index,
-                retry_reason: self.retry_reason,
                 outcome,
                 request_kind: self.request_kind,
                 connection_reused: self.connection_reused,

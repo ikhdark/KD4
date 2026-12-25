@@ -8,26 +8,6 @@ pub use codex_protocol::timing::ModelAttemptOutcome;
 
 const MODEL_ATTEMPT_TRANSPORT: &str = "responses_websocket";
 
-/// Privacy-safe, completed measurements for one physical model request.
-///
-/// This is deliberately an allowlist: it contains no prompt-bearing values, endpoints, errors, or
-/// arbitrary attributes. Times are elapsed microseconds from the process-local attempt start; an
-/// `Instant` is never stored or serialized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModelAttemptRetryReason {
-    None,
-    Unauthorized,
-}
-
-impl ModelAttemptRetryReason {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Unauthorized => "unauthorized",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelAttemptRequestKind {
     Initial,
@@ -122,6 +102,11 @@ pub struct ModelToolSchemaTelemetry {
     pub selected_by_model: bool,
 }
 
+/// Privacy-safe, completed measurements for one physical model request.
+///
+/// This is deliberately an allowlist: it contains no prompt-bearing values, endpoints, errors, or
+/// arbitrary attributes. Times are elapsed microseconds from the process-local attempt start; an
+/// `Instant` is never stored or serialized.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelAttemptTelemetry {
     /// Details are optional enrichment, not another physical attempt receipt.
@@ -139,7 +124,6 @@ pub struct ModelAttemptTelemetry {
     /// Transport/auth retry ordinal only. Outer sampling recovery is a separate
     /// episode, not a continuation inferred from this counter.
     pub retry_index: u32,
-    pub retry_reason: ModelAttemptRetryReason,
     pub outcome: ModelAttemptOutcome,
     pub request_kind: ModelAttemptRequestKind,
     pub connection_reused: Option<bool>,

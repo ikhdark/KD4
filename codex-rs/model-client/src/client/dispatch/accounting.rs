@@ -9,7 +9,6 @@ use bytes::Bytes;
 use codex_api::ResponsesApiRequest;
 use codex_otel::ModelAttemptProviderBaseline;
 use codex_otel::ModelAttemptRequestKind;
-use codex_otel::ModelAttemptRetryReason;
 use codex_otel::SessionTelemetry;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -60,7 +59,6 @@ impl AttemptAccounting<'_> {
             self.request_session_telemetry.clone(),
             identity.clone(),
             0,
-            ModelAttemptRetryReason::None,
             self.request_kind,
             Some(self.connection_reused),
             measurements,
@@ -187,7 +185,6 @@ impl AttemptAccounting<'_> {
                 attempt_task_telemetry,
                 attempt_task_identity,
                 0,
-                ModelAttemptRetryReason::None,
                 request_kind,
                 Some(connection_reused),
                 measurements,

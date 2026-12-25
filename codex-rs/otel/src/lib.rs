@@ -19,7 +19,6 @@ pub use crate::config::validate_span_attributes;
 pub use crate::events::model_attempt::ModelAttemptOutcome;
 pub use crate::events::model_attempt::ModelAttemptProviderBaseline;
 pub use crate::events::model_attempt::ModelAttemptRequestKind;
-pub use crate::events::model_attempt::ModelAttemptRetryReason;
 pub use crate::events::model_attempt::ModelAttemptTelemetry;
 pub use crate::events::model_attempt::ModelContextComponentTelemetry;
 pub use crate::events::model_attempt::ModelPromptContextCategoryTelemetry;

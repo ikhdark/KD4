@@ -61,7 +61,6 @@ impl SessionTelemetry {
                 sampling_request_id = %record.sampling_request_id,
                 attempt_id = %record.attempt_id,
                 retry_index = record.retry_index,
-                retry_reason = record.retry_reason.as_str(),
                 outcome = record.outcome.as_str(),
                 request_kind = record.request_kind.as_str(),
                 transport = MODEL_ATTEMPT_TRANSPORT,
