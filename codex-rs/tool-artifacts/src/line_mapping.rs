@@ -128,7 +128,7 @@ pub async fn map_lines(
         ));
     }
     for hash in [before_sha256, after_sha256] {
-        if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if !codex_utils_string::is_sha256_hex(hash) {
             return Err(refused(
                 "before_sha256 and after_sha256 must be 64 hexadecimal digits",
             ));

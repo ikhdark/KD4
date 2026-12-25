@@ -67,7 +67,7 @@ use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
-use crate::digest_writer::is_sha256_hex;
+use codex_utils_string::is_sha256_hex;
 use crate::workspace::WorkspaceEvidenceIdentity;
 pub use output_text::canonical_textual_output_identity;
 pub use output_text::replace_model_visible_output_text;

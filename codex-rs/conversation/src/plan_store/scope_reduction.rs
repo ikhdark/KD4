@@ -36,7 +36,7 @@ impl PlanLineage {
         let receipt = ScopeReductionReceipt::deserialize(value).ok()?;
         (receipt.source.input_id.starts_with("msg_user_decision_")
             && receipt.question_id.strip_prefix(SCOPE_REDUCTION_QUESTION_PREFIX)
-                .is_some_and(crate::digest_writer::is_sha256_hex))
+                .is_some_and(codex_utils_string::is_sha256_hex))
             .then_some(value)
     }
 

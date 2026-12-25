@@ -383,11 +383,7 @@ pub(crate) fn verify_logical_payload_digest(
     };
     if actual_sha256 != expected_sha256
         || (metadata.complete && actual_sha256 != metadata.canonical_sha256)
-        || metadata.canonical_sha256.len() != 64
-        || !metadata
-            .canonical_sha256
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
+        || !codex_utils_string::is_sha256_hex(&metadata.canonical_sha256)
     {
         return Err(ReadToolOutputError::Corrupt(
             "artifact SHA identity does not match metadata".to_string(),

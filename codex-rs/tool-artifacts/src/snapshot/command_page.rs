@@ -120,8 +120,7 @@ pub async fn read_retained_command_output_page(
         }
         Err(_) => return Incomplete,
     };
-    if source_sha256.len() != 64
-        || !source_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+    if !codex_utils_string::is_sha256_hex(&source_sha256)
         || expected_sha256.is_some_and(|expected| expected != source_sha256)
         || bytes.len() as u64 != end.min(len) - offset
     {

@@ -44,6 +44,12 @@ pub fn normalize_newlines<'a>(
     std::borrow::Cow::Owned(normalized)
 }
 
+/// Whether `value` has the shape of a SHA-256 digest: 64 hexadecimal digits of
+/// either case. Every producer here writes lowercase.
+pub fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// Return the lowercase SHA-1 digest for `bytes`.
 pub fn sha1_hex(bytes: impl AsRef<[u8]>) -> String {
     hex::encode(Sha1::digest(bytes.as_ref()))

@@ -10,10 +10,6 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::handlers::wait_for_file::sharing_violation;
 use crate::tools::handlers::wait_for_tool_environment;
 
-pub(in crate::tools::handlers) fn is_sha256_hex(hash: &str) -> bool {
-    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 pub(in crate::tools::handlers) struct FileChecksum {
     pub(in crate::tools::handlers) path: String,
     pub(in crate::tools::handlers) environment_id: String,

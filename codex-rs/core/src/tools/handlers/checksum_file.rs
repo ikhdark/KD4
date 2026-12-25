@@ -25,7 +25,7 @@ pub(super) use source_checksum::ChecksumFailure;
 pub(super) use source_checksum::ChecksumFailureReason;
 pub(super) use source_checksum::FileChecksum;
 pub(super) use source_checksum::checksum_source;
-pub(super) use source_checksum::is_sha256_hex;
+pub(super) use codex_utils_string::is_sha256_hex;
 pub(super) use source_checksum::stream_source;
 
 pub(crate) struct ChecksumFileHandler;

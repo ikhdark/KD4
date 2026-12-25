@@ -82,8 +82,7 @@ impl PreparedCanonicalCommit {
         staged_segments: &[StagedLogicalSegment],
         limit: Option<u64>,
     ) -> Result<Self, String> {
-        if canonical.sha256.len() != 64
-            || !canonical.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        if !codex_utils_string::is_sha256_hex(&canonical.sha256)
             || !canonical.json_pointers.all_ranges_within(canonical.exact_bytes)
             || !canonical.sections.iter().all(|section| {
                 section.canonical_range.is_none_or(|range| {
