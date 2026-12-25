@@ -9,6 +9,21 @@ macro_rules! exec_reference_locator {
     };
 }
 
+// The status line of a running cell. The wait description quotes it.
+macro_rules! script_running {
+    () => {
+        "Script running with cell ID"
+    };
+}
+
+/// When a deliver cell may print nothing. The plan tool repeats it in its description.
+#[macro_export]
+macro_rules! empty_delivery_retry {
+    () => {
+        "After exact recovery, use an empty delivery retry only for an eligible retained answer."
+    };
+}
+
 mod batches;
 mod cell;
 mod edits;
@@ -20,6 +35,8 @@ mod tools;
 
 /// The compatibility locator indexes executable helpers and native contracts.
 pub const EXEC_REFERENCE_LOCATOR: &str = exec_reference_locator!();
+
+pub const SCRIPT_RUNNING: &str = script_running!();
 
 type WorkflowContract = fn() -> serde_json::Value;
 

@@ -36,7 +36,7 @@ pub(super) fn declared_workflows() -> serde_json::Value {
             "Await every check the answer depends on, including an existing plan; straightforward solo tasks need no plan. ",
             "Failed, unsettled or truncated work, pending evidence recovery and changed input refuse delivery and return the cell's output instead. ",
             "Native gates apply automatically, and unresolved plan obligations can still block the turn after cell delivery. ",
-            "After exact recovery, use an empty delivery retry only for an eligible retained answer."
+            empty_delivery_retry!(),
         ),
         "require_checks": "require_checks({name:actual===expected,...}) takes a nonempty object with a separately named boolean for each required fact; anything but true throws. Derive expectations from the contract or authoritative inputs, not guessed counts or formatting. The error's evidence.failed lists {name,outcome:'false'|'non_boolean'}: inspect those against retained evidence; do not weaken the criteria or replay completed work. A pass also lets a following set_plan_status in the same cell certify the checklist.",
         "boundary": "Declare dependencies, custom observation predicates and decision frontiers. Reports and successful calls alone do not satisfy the requested outcome."

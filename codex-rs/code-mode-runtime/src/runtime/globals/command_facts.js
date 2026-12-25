@@ -13,7 +13,7 @@ function commandNeedsDecision(receipt) {
       receipt.execution_state === ExecutionState.Exited && receipt.session_id != null &&
       receipt.session_capabilities?.polling === true && receipt.tool_failure == null &&
       receipt.exit_code != null && receipt.exit_code !== 0 &&
-      typeof receipt.error === "string" && receipt.error.startsWith("environment_crash: "))) return true;
+      typeof receipt.error === "string" && receipt.error.startsWith(EnvironmentCrashPrefix))) return true;
   // Root exit cannot settle uncertain tree shutdown. Polling the same
   // handle cannot retire that owner, even after both pipes reach EOF.
   if (shutdownStatus(receipt) === ExecShutdownStatus.ShutdownUncertain ||

@@ -25,7 +25,7 @@ function literalSites(path, text, literals) {
 // Returns [start, end, lines] rows in source order.
 function literalRanges(path, hash, text, literals, ranges) {
   const check = (ok, message) => { if (!ok) throw new Error(message); };
-  check(text.isWellFormed() && snapshotBytes(text) === hash, "stale original: " + path);
+  check(text.isWellFormed() && snapshotBytes(text) === hash, staleOriginal(path));
   const sites = literalSites(path, text, literals);
   const splice = (from, to, selected) => {
     let result = "", cursor = from;

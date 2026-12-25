@@ -5,6 +5,9 @@ use std::time::Duration;
 
 use crate::status::wire_status;
 
+/// Starts the diagnostic of a process that Windows ended abnormally.
+pub const ENVIRONMENT_CRASH_PREFIX: &str = "environment_crash: ";
+
 /// Silence window before a normal command can yield its live handle.
 pub const DEFAULT_COMMAND_STALL_TIMEOUT_MS: u64 = 60_000;
 

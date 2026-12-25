@@ -9,6 +9,8 @@ const exactPublication = patch =>
   Object.hasOwn(patch, "patch_input_unchanged") && patch.patch_input_unchanged === true;
 const exactCommit = patch => exactPublication(patch) && patch.outcome === PatchOutcome.Committed;
 
+const endpointExpected = "expected a workspace endpoint URI";
+
 function installPatchPlans({
   patchPath, patchHash, patchLimit, fileOptions, apply, exactTextAdd, checksum, acquirePatchSources,
   publishedPathKey,
@@ -144,7 +146,7 @@ function installPatchPlans({
             !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(object)))
           throw new TypeError("expected a native publication object");
         if (endpoint !== undefined && (typeof endpoint !== "string" || !endpoint || /[\r\n\0]/.test(endpoint)))
-          throw new TypeError("expected a workspace endpoint URI");
+          throw new TypeError(endpointExpected);
         return "*** Guard File: " + path + "\n*** Expect: " + revision +
           (object ? " object:" + object : "") +
           (endpoint ? " endpoint:" + endpoint : "") + "\n";
@@ -157,7 +159,7 @@ function installPatchPlans({
       const guards = Array.from(guard, row => {
         const bound = row?.length === 3;
         const [path, hash, endpoint] = tuple(row, bound ? 3 : 2);
-        if (bound && !endpoint) throw new TypeError("expected a workspace endpoint URI");
+        if (bound && !endpoint) throw new TypeError(endpointExpected);
         if (!(bound && hash === null) && !patchHash(hash))
           throw new TypeError("expected a full dependency source hash");
         draft.guard.push(bound ? [path, hash, endpoint] : [path, hash]);

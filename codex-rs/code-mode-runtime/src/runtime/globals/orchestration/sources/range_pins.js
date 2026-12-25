@@ -1,7 +1,7 @@
 function pinSourceRanges({check, draft, lines, batch}, key, requests) {
   // Check all preimages before producing any publishable range plan.
   // Nearby matches are advisory, never a substitute for a failed pin.
-  check(typeof key === "string" && key && load(key) === undefined, "expected a new draft key");
+  check(typeof key === "string" && key && load(key) === undefined, draftKeyExpected);
   const conflicts = [];
   let index = 0;
   const pinned = draft(requests, 5, (path, hash, start, expected, replacement) => {
@@ -33,7 +33,7 @@ function pinSourceRanges({check, draft, lines, batch}, key, requests) {
   // Keep the original proposed hashes, even when the snapshot differs.
   const saved = pinned.map(([path, , ...request]) => [path, ...request]);
   if (conflicts.length) {
-    check(load(key) === undefined, "draft key already taken");
+    check(load(key) === undefined, draftKeyTaken);
     store(key, saved);
     return {conflicts, draft_key:key};
   }

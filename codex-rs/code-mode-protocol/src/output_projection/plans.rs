@@ -1,5 +1,6 @@
 //! Owns the compact display of a plan receipt.
 
+use codex_protocol::plan_tool::INVENTORY_ID_PREFIX;
 use serde_json::Value;
 
 use crate::output_projection::encoded_json_len;
@@ -37,7 +38,7 @@ pub(super) fn plan_receipt(raw: &Value) -> Option<Value> {
         if let Some(pending) = projected.get_mut("pending").and_then(Value::as_object_mut) {
             for (id, detail) in pending {
                 let Some(fields) = detail.as_object_mut() else { continue };
-                let inventory = id.strip_prefix("inventory:")
+                let inventory = id.strip_prefix(INVENTORY_ID_PREFIX)
                     .filter(|key| fields.get("source").and_then(Value::as_str) == Some(*key))
                     .and_then(|key| raw["inventory"].get(key));
                 fields.retain(|key, value| {

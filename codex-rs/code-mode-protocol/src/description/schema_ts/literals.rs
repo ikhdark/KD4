@@ -7,6 +7,8 @@ use serde_json::Value as JsonValue;
 use super::RenderBudget;
 use super::Rendered;
 
+pub(super) const EMPTY_OBJECT: &str = "Record<string, never>";
+
 pub(super) fn render_bounded_literal(value: &JsonValue, budget: &mut RenderBudget) -> Rendered {
     bound_literal_traversal(value, budget)?;
     // Stop serialization before a large literal is copied, without reserving the
@@ -53,7 +55,7 @@ fn write_typescript_literal(value: &JsonValue, writer: &mut BoundedLiteralWriter
             writer.write_all(b"]")
         }
         JsonValue::Object(values) => {
-            if values.is_empty() { return writer.write_all(b"Record<string, never>"); }
+            if values.is_empty() { return writer.write_all(EMPTY_OBJECT.as_bytes()); }
             writer.write_all(b"{")?;
             for (index, (key, value)) in values.iter().enumerate() {
                 if index != 0 { writer.write_all(b",")?; }

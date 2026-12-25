@@ -1,8 +1,14 @@
 const previewLimitMessage = "preview exceeds 8 Mi UTF-16 units";
+function staleOriginal(path) {
+  return "stale original: " + path;
+}
+function staleGuardedOriginal(path) {
+  return staleOriginal(path) + "; reconcile the guarded revision before preview";
+}
 function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}, planBuilder) {
   const checkOriginal = (text, hash, path) => {
     if (!text.isWellFormed() || snapshotBytes(text) !== hash)
-      throw new Error("stale original: " + path + "; reconcile the guarded revision before preview");
+      throw new Error(staleGuardedOriginal(path));
   };
   // Never let a large or unavailable line index hide the count/overlap error.
   const locations = (before, path, offsets) => {
@@ -164,7 +170,7 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
           if (!initial || initial.git_source || initial.module_resolution)
             throw missingOriginal(path);
           if (initial.source_sha256 !== hash || sources.get(path) !== hash)
-            throw new Error("stale original: " + path + "; reconcile the guarded revision before preview");
+            throw new Error(staleGuardedOriginal(path));
           if (kind === "guard" || kind === "remove") checkOriginal(full_read_text(row), hash, path);
         }
         if (!kinds.has(path)) {
@@ -218,7 +224,7 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
       }
       for (const [path, source_sha256] of draft.remove) expected.push({path, source_sha256, text:null});
       const files = expected.map(({path, source_sha256, text}) => {
-        if (source_sha256 !== sources.get(path)) throw new Error("stale original: " + path);
+        if (source_sha256 !== sources.get(path)) throw new Error(staleOriginal(path));
         const preview_sha256 = text === null ? null : snapshotBytes(text);
         if (text !== null && (!text.isWellFormed() || !preview_sha256)) throw new Error("invalid or oversized preview: " + path);
         return {path, kind:kinds.get(path), before_sha256:source_sha256 ?? null, preview_sha256};

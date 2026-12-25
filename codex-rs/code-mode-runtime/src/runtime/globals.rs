@@ -251,8 +251,7 @@ fn set_global<'s>(
     name: &str,
     value: v8::Local<'s, v8::Value>,
 ) -> Result<(), String> {
-    let key = v8::String::new(scope, name)
-        .ok_or_else(|| format!("failed to allocate global `{name}`"))?;
+    let key = global_key(scope, name)?;
     if global.set(scope, key.into(), value) == Some(true) {
         Ok(())
     } else {
@@ -260,13 +259,20 @@ fn set_global<'s>(
     }
 }
 
+fn global_key<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+) -> Result<v8::Local<'s, v8::String>, String> {
+    v8::String::new(scope, name)
+        .ok_or_else(|| format!("failed to allocate global `{name}`"))
+}
+
 fn delete_global<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: v8::Local<'s, v8::Object>,
     name: &str,
 ) -> Result<(), String> {
-    let key = v8::String::new(scope, name)
-        .ok_or_else(|| format!("failed to allocate global `{name}`"))?;
+    let key = global_key(scope, name)?;
     if global.delete(scope, key.into()) == Some(true) {
         Ok(())
     } else {

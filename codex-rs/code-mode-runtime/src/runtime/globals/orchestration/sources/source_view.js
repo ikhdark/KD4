@@ -73,8 +73,7 @@ function installSourceView({fail, integer, isLineWindow}) {
           if (request.length === 4 && !isFocusFilter(filter))
             fail("show_source: query " + number + " for " + row.path + ": expected a line literal or RegExp", rows);
           if (start > last) {
-            skipped.push("query " + number + " for " + row.path + " not shown: starts at " + start +
-              " past EOF (" + last + " lines); verify the selected file and range");
+            skipped.push("query " + number + " for " + row.path + " not shown: " + startsPastEof(start, last));
             return;
           }
           query = [start, end === undefined ? last : end];

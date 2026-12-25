@@ -25,7 +25,11 @@ pub(super) fn guidance(has_nested_exec_command: bool) -> (&'static str, &'static
 
 pub(super) const COLLECTION: &str = r#"- `const done = await run_command(args)` launches a noninteractive command and collects it; `await await_command(r)` collects a live receipt r from exec_command or manage_process. Both return {terminal,exit_code,ok,success,output,...} and reject on an unexpected nonzero exit with the receipt in error.evidence. When the failure is the result to read, use exec_command, or await_command(r,{expected_exit_code}). output is display text: for exact data use done.stdout and done.stderr, and only if done.streams_complete is true. If a limit ends collection, resume the live handle; never restart the command. Limits and stdin: `/workflows/processes`."#;
 
-pub(super) const WAIT: &str = r#"Use it only after `exec` reported `Script running with cell ID ...`, and repeat until it returns the terminal result. New input or an agent message ends a wait without stopping the cell."#;
+pub(super) const WAIT: &str = concat!(
+    "Use it only after `exec` reported `",
+    script_running!(),
+    " ...`, and repeat until it returns the terminal result. New input or an agent message ends a wait without stopping the cell.",
+);
 
 pub(super) fn processes() -> serde_json::Value {
     serde_json::json!({

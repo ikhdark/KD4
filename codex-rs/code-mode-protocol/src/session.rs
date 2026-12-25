@@ -189,6 +189,9 @@ pub const RUNTIME_REPLACED_NOTICE: &str = "The Code Mode host process exited, so
 /// runtime corrected. The cell did run; the item names each literal.
 pub const REGEX_ESCAPES_CORRECTED_NOTICE: &str = "Regex escapes corrected before running: ";
 
+/// Starts the error text of a cell that ended on a rejection nothing handled.
+pub const UNHANDLED_REJECTION: &str = "Unhandled promise rejection: ";
+
 /// Creates code-mode sessions for Codex threads.
 ///
 /// Implementations may share a remote host process across all sessions created

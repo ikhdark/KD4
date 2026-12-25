@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use codex_code_mode_protocol::CodeModeToolKind;
 use codex_code_mode_protocol::EnabledToolMetadata;
+use codex_code_mode_protocol::TOOLS_DECLARATION_OPENING;
 use codex_code_mode_protocol::normalize_code_mode_identifier;
 use codex_protocol::ToolName;
 use serde_json::Value as JsonValue;
@@ -319,13 +320,13 @@ impl EnabledToolCatalog {
                     // Rewrite only the generated declaration, not tool prose or
                     // canonical identity. Unknown contract layouts fail closed.
                     // The declaration lives in the core; sections hold bare types.
-                    let needle = format!("declare const tools: {{ {}(", tool.global_name);
+                    let needle = format!("{TOOLS_DECLARATION_OPENING}{}(", tool.global_name);
                     let core = codex_code_mode_protocol::contract_core(&tool.description);
                     let sections = &tool.description[core.len()..];
                     if let Some((before, rest)) = core.rsplit_once(&needle)
                         && let Some((body, after)) = rest.rsplit_once(" };")
                     {
-                        tool.description = format!("{before}declare const tools: {{ {namespace}: {{ {member}({body} }} }};{after}{sections}").into();
+                        tool.description = format!("{before}{TOOLS_DECLARATION_OPENING}{namespace}: {{ {member}({body} }} }};{after}{sections}").into();
                         presentation = qualified;
                     }
                 }
@@ -333,11 +334,11 @@ impl EnabledToolCatalog {
             if presentation == tool.global_name
                 && let Some(short) = &short_aliases[index]
             {
-                let needle = format!("declare const tools: {{ {}(", tool.global_name);
+                let needle = format!("{TOOLS_DECLARATION_OPENING}{}(", tool.global_name);
                 let core = codex_code_mode_protocol::contract_core(&tool.description);
                 let sections = &tool.description[core.len()..];
                 if let Some((before, rest)) = core.rsplit_once(&needle) {
-                    tool.description = format!("{before}declare const tools: {{ {short}({rest}{sections}").into();
+                    tool.description = format!("{before}{TOOLS_DECLARATION_OPENING}{short}({rest}{sections}").into();
                     presentation = short.clone();
                 }
             }

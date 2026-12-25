@@ -6,6 +6,11 @@ use codex_protocol::tool_failure::ToolExecutionState;
 use codex_protocol::tool_failure::ToolFailureCode;
 use serde_json::Value;
 
+/// The command rejection of saved sessions. Nothing writes the metadata line any more.
+const EARLIER_ERROR_METADATA: &str = "\nTool error metadata: ";
+const EARLIER_REJECTION_REASON: &str = "\nReason: ";
+const EARLIER_REJECTION_USE: &str = "\nUse: ";
+
 /// Apply the same display-only retry-memory rule to an uncaught native error.
 /// The bridge's Error message/property and original tool receipt stay intact.
 pub fn model_visible_error_text(text: &str) -> Option<String> {
@@ -57,15 +62,15 @@ fn omit_repeated_powershell_reason(failure: &mut Value) -> bool {
         return false;
     }
     let Some(message) = failure["message"].as_str() else { return false };
-    let Some((reason, metadata)) = message.rsplit_once("\nTool error metadata: ") else { return false };
+    let Some((reason, metadata)) = message.rsplit_once(EARLIER_ERROR_METADATA) else { return false };
     let (metadata, suffix) = metadata.split_once('\n').unwrap_or((metadata, ""));
     let Ok(Value::Object(metadata)) = serde_json::from_str(metadata) else { return false };
     if metadata.len() != 2 || metadata["kind"] != "powershell_syntax"
         || !metadata["summary"].as_str().is_some_and(|summary| {
             !summary.is_empty()
-                && reason.split_once("\nReason: ").is_some_and(|(_, detail)| {
+                && reason.split_once(EARLIER_REJECTION_REASON).is_some_and(|(_, detail)| {
                     detail == summary || detail.strip_prefix(summary)
-                        .is_some_and(|rest| rest.starts_with("\nUse: "))
+                        .is_some_and(|rest| rest.starts_with(EARLIER_REJECTION_USE))
                 })
         })
     {

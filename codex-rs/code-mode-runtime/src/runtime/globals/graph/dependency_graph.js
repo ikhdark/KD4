@@ -3,6 +3,7 @@
 // Only this factory's failed maps and pending decision handoffs carry this
 // disposition. Caller-defined objects can have arbitrary node IDs and fields.
 const blockedGraphValues = new WeakSet();
+const postconditionFailed = "postcondition failed";
 (() => {
 const observeGraph = globalThis.__codex_graph_observation;
 const monotonicNow = globalThis.__codex_monotonic_now;
@@ -116,7 +117,7 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
       ((item.read_mode === ReadMode.NotFound && item.file_complete === false && item.selection_status === SelectionStatus.Failed) ||
         (item.status === PathStatus.NotFound && item.exists === false));
     const defaultRejection = (value) => {
-      let reason = "postcondition failed";
+      let reason = postconditionFailed;
       const accepts = (result) => {
         const item = resultReceipt(result);
         if (blockedGraphValues.has(item)) return false;
@@ -535,7 +536,7 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
         if (node.accept === resultsSucceeded) {
           reason = await defaultRejection(value);
         } else if ((await node.accept(value)) !== true) {
-          reason = "postcondition failed";
+          reason = postconditionFailed;
         }
         if (reason !== undefined) {
           results[id] = { status: BatchStatus.Rejected, value, reason };

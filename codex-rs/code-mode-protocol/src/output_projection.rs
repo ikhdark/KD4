@@ -25,6 +25,7 @@ pub use evidence_sequence::EVIDENCE_SEQUENCE_MAX_ROWS;
 pub use evidence_sequence::EVIDENCE_SEQUENCE_VALUES;
 pub use evidence_sequence::pack_evidence_sequence;
 pub use failure_history::model_visible_error_text;
+pub use patches::PATCH_VERIFICATION_FAILED;
 pub use failure_history::omit_first_attempt_history;
 pub use failure_history::omit_first_failure_history;
 pub use tool_names::is_command_launch_name;

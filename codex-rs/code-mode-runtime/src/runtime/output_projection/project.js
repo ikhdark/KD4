@@ -223,7 +223,7 @@ function project(value, original, projected, sourceFragments) {
               if (key.length > 512 || remaining < key.length * 6 + 32) { result.details_omitted = true; continue; }
               remaining -= key.length * 6 + 8;
               const field = descriptor(item, key);
-              result[key] = field && 'value' in field ? exact(field.value, depth + 1) : '[accessor omitted]';
+              result[key] = field && 'value' in field ? exact(field.value, depth + 1) : accessorOmitted;
             }
             if (keys(item).some(key => body.has(key))) result.body_omitted = true;
             return result;
@@ -233,7 +233,7 @@ function project(value, original, projected, sourceFragments) {
         const entries = names.filter(name => name !== 'length').slice(0, 256).map(name => {
           const field = descriptor(value, name);
           return {key: name.length > 512 ? '[node identity omitted]' : name,
-            value: field && 'value' in field ? exact(field.value) : '[accessor omitted]'};
+            value: field && 'value' in field ? exact(field.value) : accessorOmitted};
         });
         const preview = {bounded_helper_evidence: true, entries,
           omitted_entries: Math.max(0, names.filter(name => name !== 'length').length - entries.length)};

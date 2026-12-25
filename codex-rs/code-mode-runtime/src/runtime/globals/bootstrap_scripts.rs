@@ -56,7 +56,7 @@ static AGGREGATES: BootstrapScript =
 static GRAPH: BootstrapScript = BootstrapScript::new(
     concat!(
         "((classifyCommandExit, statuses) => {\n",
-        "const {BatchStatus, ExecutionState, ExecShutdownStatus, GroupWaitMode, SelectionStatus} = statuses;\n",
+        "const {BatchStatus, EnvironmentCrashPrefix, ExecutionState, ExecShutdownStatus, GroupWaitMode, SelectionStatus} = statuses;\n",
         include_str!("../selection.js"), "\n",
         include_str!("command_facts.js"), "\n",
         include_str!("graph/dependency_graph.js"), "\n",

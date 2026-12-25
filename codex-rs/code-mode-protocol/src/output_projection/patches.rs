@@ -13,7 +13,8 @@ const INVALID_REPLACE_REASON: &str =
 const PATCH_EXCERPT_OPENING: &str = "\nExpected patch excerpt (bounded;";
 const COMMITTED_SUMMARY_HEADER: &str = "Success. Updated the following files:\n";
 
-const VERIFICATION_PREFIX: &str = "apply_patch verification failed: ";
+/// Starts the text of a patch refused before any write.
+pub const PATCH_VERIFICATION_FAILED: &str = "apply_patch verification failed: ";
 
 fn refused_without_effects(raw: &Value) -> bool {
     raw["success"] == false && super::failure_without_effects(raw)
@@ -70,7 +71,7 @@ pub(super) fn patch_without_repeated_summary(raw: &Value) -> Option<Value> {
         projected.shift_remove("text");
     } else if refused_without_effects(raw)
         && let Some(diagnostic) = raw["text"].as_str()
-            .and_then(|text| text.strip_prefix(VERIFICATION_PREFIX))
+            .and_then(|text| text.strip_prefix(PATCH_VERIFICATION_FAILED))
     {
         let details = &raw["tool_failure"]["details"];
         let owner_diagnostic = details["owner_diagnostic"].as_str();
@@ -106,11 +107,11 @@ pub(super) fn reference_printed_patch_conflict_duplicates(raw: &Value, projected
         && projected.pointer(guard_report_path).and_then(Value::as_str) == Some(report)
         && let Some(text) = projected["text"].as_str()
         && let Some(suffix) = text
-            .strip_prefix(VERIFICATION_PREFIX)
+            .strip_prefix(PATCH_VERIFICATION_FAILED)
             .and_then(|body| body.strip_prefix(report))
     {
         let reference = serde_json::json!({
-            "prefix": VERIFICATION_PREFIX,
+            "prefix": PATCH_VERIFICATION_FAILED,
             "same_as": "tool_failure.details.revision_guard_diagnostic",
             "suffix": suffix,
         });

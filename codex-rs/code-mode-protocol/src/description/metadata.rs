@@ -29,6 +29,12 @@ const RAW_BYTE_RANGES_REFERENCE: &str =
 const INTERACT_ARGUMENTS: &str = "In the `arguments` of `manage_process` operation `interact`: ";
 const BUNDLE_HEADER: &str = "exec tool declarations:\n```ts\n";
 
+/// Introduces the grammar in the description of a freeform tool.
+pub const FREEFORM_FORMAT_OPENING: &str = "\n\nFreeform format: ";
+
+/// Opens the declaration of one tool. The runtime finds it to rename the tool.
+pub const TOOLS_DECLARATION_OPENING: &str = "declare const tools: { ";
+
 /// First words of the read_file paragraph served as its `raw_byte_ranges` section.
 pub const RAW_BYTE_RANGES_OPENING: &str = "For raw binary inspection ";
 
@@ -45,7 +51,7 @@ pub fn augment_tool_definition(mut definition: ToolDefinition) -> ToolDefinition
 }
 
 pub(super) fn append_single_declaration(target: &mut String, declaration: &str) {
-    let _ = write!(target, "declare const tools: {{ {declaration} }};\n```");
+    let _ = write!(target, "{TOOLS_DECLARATION_OPENING}{declaration} }};\n```");
 }
 
 struct RenderedToolTypes {
@@ -179,7 +185,7 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
     // Keep existing per-rule sections, but also expose the whole definition in
     // order; prose splitting otherwise separates rules and even the imports.
     if definition.kind == CodeModeToolKind::Freeform
-        && let Some((_, format)) = prose.rsplit_once("\n\nFreeform format: ")
+        && let Some((_, format)) = prose.rsplit_once(FREEFORM_FORMAT_OPENING)
         && let Some((_, grammar)) = format.split_once('\n')
         && !grammar.trim().is_empty()
     {

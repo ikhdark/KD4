@@ -6,6 +6,7 @@ use crate::description::identifiers::normalize_code_mode_identifier;
 use super::PositionOutput;
 use super::RenderBudget;
 use super::Rendered;
+use super::literals::EMPTY_OBJECT;
 use super::render_bounded_literal;
 use super::render_json_schema_to_typescript_inner;
 use super::render_schema_position;
@@ -390,7 +391,7 @@ pub(super) fn render_json_schema_object(
         }
     }
     if lines.is_empty() {
-        return Ok("Record<string, never>".to_string());
+        return Ok(EMPTY_OBJECT.to_string());
     }
     let closed = !has_patterns && additional == &JsonValue::Bool(false);
     // An intersection can widen the named shape; TypeScript cannot express

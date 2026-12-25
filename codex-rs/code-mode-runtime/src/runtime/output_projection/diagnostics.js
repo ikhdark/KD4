@@ -5,6 +5,7 @@
   // Only uncaught-graph recovery supplies an omission counter. Ordinary
   // canonical transport/storage remains strict and never silently drops data.
   let cloneWork;
+  const accessorOmitted = '[accessor omitted]';
   function canonicalError(error, display = false, omissions) {
     const active = new Set();
     const completed = new WeakMap();
@@ -342,7 +343,7 @@
             const displayValue = value === failure && key === 'message' && syntaxMessage !== undefined
               ? syntaxMessage : field.value;
             fields[key] = 'value' in field ? bounded(displayValue, depth + 1,
-              nativeError && key === 'results') : '[accessor omitted]';
+              nativeError && key === 'results') : accessorOmitted;
             if (settledNodes) remaining = available - (allowance - remaining);
           }
         } catch { fields[key] = errorEvidenceUnavailable; }

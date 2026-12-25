@@ -1,8 +1,11 @@
+const draftKeyExpected = "expected a new draft key";
+const draftKeyTaken = "draft key already taken";
+
 function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuilder) {
   Object.defineProperty(globalThis, "stage_patch_plan", {
     value: async function stage_patch_plan(key, options, priorKey) {
       if (typeof key !== "string" || !key || load(key) !== undefined)
-        throw new TypeError("expected a new draft key");
+        throw new TypeError(draftKeyExpected);
       let plan;
       if (priorKey === undefined) {
         plan = (await planBuilder.prepare(options)).draft;
@@ -22,7 +25,7 @@ function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuil
         if (!count) throw new TypeError("expected at least one appended edit");
         plan = (await planBuilder.prepare(combined)).draft;
       }
-      if (load(key) !== undefined) throw new Error("draft key already taken");
+      if (load(key) !== undefined) throw new Error(draftKeyTaken);
       store(key, plan);
       const claims = Object.create(null);
       for (const kind of ["update","replace","add","remove"]) {

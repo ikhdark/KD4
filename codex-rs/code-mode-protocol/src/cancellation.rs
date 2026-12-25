@@ -18,6 +18,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
+pub const ABORTED_BY_USER: &str = "aborted by user";
+
 /// Why a nested tool call's cancellation token was signalled.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
@@ -44,7 +46,7 @@ impl CancellationCause {
         match self {
             Self::TurnAborted {
                 reason: TurnAbortReason::Interrupted,
-            } => "aborted by user".to_string(),
+            } => ABORTED_BY_USER.to_string(),
             Self::TurnAborted { reason } => {
                 format!("cancelled: turn {}", turn_abort_reason_label(reason))
             }

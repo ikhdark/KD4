@@ -10,7 +10,7 @@ use codex_code_mode_protocol::PatchChangeKind;
 use codex_code_mode_protocol::PatchOutcome;
 use codex_code_mode_protocol::RetrievalAvailability;
 use codex_code_mode_protocol::command_outcome::{
-    DependencyCoverage, ExecObservationReason, ExecShutdownStatus, ExecutionState, GroupWaitMode,
+    DependencyCoverage, ENVIRONMENT_CRASH_PREFIX, ExecObservationReason, ExecShutdownStatus, ExecutionState, GroupWaitMode,
     GroupWaitStatus, NESTED_POLL_MARGIN, OUTPUT_FINALIZATION_RESERVE, ValidationReceiptStatus,
 };
 use codex_protocol::artifact::{
@@ -80,6 +80,7 @@ static VALUES: LazyLock<String> = LazyLock::new(|| {
     );
     values["GroupWaitStatuses"] = serde_json::json!(GroupWaitStatus::ALL);
     values["StructuralExtensions"] = serde_json::json!(StructuralExtension::ALL);
+    values["EnvironmentCrashPrefix"] = serde_json::json!(ENVIRONMENT_CRASH_PREFIX);
     values["CommandReturnMarginMs"] =
         serde_json::json!((OUTPUT_FINALIZATION_RESERVE + NESTED_POLL_MARGIN).as_millis());
     values["EvidenceSequenceLimits"] = serde_json::json!({

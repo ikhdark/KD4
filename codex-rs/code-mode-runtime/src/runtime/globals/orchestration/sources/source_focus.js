@@ -3,6 +3,10 @@ function focusRangeError(index, path) {
     ": expected [start,end,filter?] with positive ordered line numbers; use a literal or RegExp alone to search";
 }
 
+function startsPastEof(start, last) {
+  return "starts at " + start + " past EOF (" + last + " lines); verify the selected file and range";
+}
+
 function isFocusFilter(query) {
   return query instanceof RegExp || typeof query === "string" && query && !/[\r\n]/.test(query);
 }
@@ -32,8 +36,7 @@ function focusSource({integer, group, lines, check, isLineWindow, window, bytes}
         [start, end] = query;
         check((query.length === 2 || query.length === 3) && isLineWindow("lines", start, end),
           focusRangeError(answer.index, path));
-        check(start <= last, "query " + answer.index + " for " + path + " starts at " + start +
-          " past EOF (" + last + " lines); verify the selected file and range");
+        check(start <= last, "query " + answer.index + " for " + path + " " + startsPastEof(start, last));
       }
       if (end > last) {
         answer.requested_end = end;

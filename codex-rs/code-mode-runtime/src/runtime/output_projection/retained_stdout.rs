@@ -1,6 +1,8 @@
 //! Lossless display layouts for commands with a verified, retained output.
 
 use codex_code_mode_protocol::command_outcome::ExecutionState;
+use codex_protocol::git_eol_warning::WARNING_OPENING;
+use codex_protocol::git_eol_warning::split_warning;
 use serde_json::Value;
 
 /// Compact only the whole presentation of an exact retained command result.
@@ -59,7 +61,7 @@ pub(super) fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map
             || printed.contains_key("raw_output_artifact_id")
             || printed.contains_key("output_in_order_with_git_warnings")
             || printed.contains_key("output_in_order_with_numbered_lines")
-            || (warnings && !stderr.contains("warning: in the working copy of '"))
+            || (warnings && !stderr.contains(WARNING_OPENING))
             || (!warnings && stdout.replace("\r\n", "\n") != display)
         {
             return;
@@ -115,19 +117,12 @@ pub(super) fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map
 // Preserve literal nonmatches and exact separators. These layouts describe the
 // displayed text only: line numbers and offsets are not retained-log selectors.
 fn compact_display_runs(display: &str, warnings: bool) -> Option<Value> {
-    const PREFIX: &str = "warning: in the working copy of '";
-    const ENDINGS: [&str; 2] = [
-        "', LF will be replaced by CRLF the next time Git touches it\n",
-        "', CRLF will be replaced by LF the next time Git touches it\n",
-    ];
-
     // Key by exact warning direction or by exact path including the separator.
     fn split(line: &str, warnings: bool) -> Option<(&str, &str)> {
         if warnings {
-            let body = line.strip_prefix(PREFIX)?;
-            let suffix = ENDINGS.into_iter().find(|suffix| body.ends_with(suffix))?;
-            let path = body.strip_suffix(suffix)?;
-            return (!path.is_empty() && !path.contains('\r')).then_some((suffix, path));
+            let (path, _) = split_warning(line.strip_suffix('\n')?)?;
+            let suffix = &line[WARNING_OPENING.len() + path.len()..];
+            return (!path.contains('\r')).then_some((suffix, path));
         }
         let drive = line.as_bytes().first()?.is_ascii_alphabetic()
             && line.as_bytes().get(1) == Some(&b':');
@@ -163,7 +158,7 @@ fn compact_display_runs(display: &str, warnings: bool) -> Option<Value> {
             chunks.push(Value::String(std::mem::take(&mut plain)));
         }
         chunks.push(if warnings {
-            serde_json::json!({"before_path": PREFIX, "paths": values, "after_each_path": key})
+            serde_json::json!({"before_path": WARNING_OPENING, "paths": values, "after_each_path": key})
         } else {
             serde_json::json!({"prefix_each_line": key, "numbered_lines": values})
         });

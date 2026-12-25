@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use codex_code_mode_protocol::FunctionCallOutputContentItem;
+use codex_code_mode_protocol::UNHANDLED_REJECTION;
 use serde_json::Value as JsonValue;
 use tokio::sync::mpsc;
 
@@ -81,7 +82,7 @@ pub(super) fn finish_if_settled(
         let promise = v8::Local::new(scope, &unhandled);
         let reason = promise.result(scope);
         Some(format!(
-            "Unhandled promise rejection: {}",
+            "{UNHANDLED_REJECTION}{}",
             value_to_error_text(scope, reason)
         ))
     } else if scope
