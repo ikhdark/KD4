@@ -16,6 +16,7 @@ use crate::agent::task_coordinator::TypedFollowupAttempt;
 
 use super::session::SessionStorageOwnership;
 
+pub(crate) const TOOL_MESSAGE_ID_PREFIX: &str = "agent-message-";
 const RECEIVER_IDENTITY_CHANGED: &str = "durable mailbox receiver rollout identity changed";
 const HISTORY_BACKFILL_FAILED: &str = "mailbox history backfill failed; using receiver rollout";
 const MAILBOX_PATH_HAS_NO_PARENT: &str = "mailbox path has no parent";
@@ -557,7 +558,7 @@ fn read_snapshot(path: &Path) -> io::Result<MailboxSnapshot> {
     // Tool-triggered mail must carry the same exact attempt across reattach.
     // Host notifications and initial spawn mail do not use this tool ID namespace.
     if snapshot.typed_followups.keys().any(|id| !trigger_ids.contains(id))
-        || trigger_ids.iter().any(|id| id.as_str().starts_with("agent-message-")
+        || trigger_ids.iter().any(|id| id.as_str().starts_with(TOOL_MESSAGE_ID_PREFIX)
             && !snapshot.typed_followups.contains_key(*id))
         || snapshot.pending.iter().any(|mail| mail.id.as_ref().is_some_and(|id|
             snapshot.stale_followups.contains(id)))

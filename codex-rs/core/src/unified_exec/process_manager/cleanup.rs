@@ -15,6 +15,9 @@ use crate::unified_exec::process_manager::startup_cleanup::enqueue_pending_proce
 use crate::unified_exec::process_manager::startup_cleanup::run_pending_process_cleanup;
 use crate::unified_exec::process_manager::terminal_append::note_background_termination;
 
+pub(crate) const UNPUBLISHED_ACCOUNTING_FAILED: &str =
+    "unpublished process accounting owner failed";
+
 impl ProcessEntry {
     async fn finish_cleanup_accounting(&self) {
         if let Some(session) = self.session.upgrade() {
@@ -142,7 +145,7 @@ impl UnifiedExecProcessManager {
         match self.begin_unpublished_process_retirement(call_ids).await? {
             Some((_, accounting)) => accounting
                 .await
-                .map_err(|error| format!("unpublished process accounting owner failed: {error}")),
+                .map_err(|error| format!("{UNPUBLISHED_ACCOUNTING_FAILED}: {error}")),
             None => Ok(0),
         }
     }

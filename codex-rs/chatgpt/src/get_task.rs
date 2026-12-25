@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use crate::connectors::AUTH_UNAVAILABLE;
 use codex_backend_client::get_json_with_recovery;
 use codex_backend_client::task_details_url;
 use codex_core::config::Config;
@@ -17,7 +18,7 @@ pub(crate) async fn get_task(config: &Config, task_id: String) -> anyhow::Result
     let auth = auth_manager
         .auth()
         .await
-        .ok_or_else(|| anyhow::anyhow!("ChatGPT auth not available"))?;
+        .ok_or_else(|| anyhow::anyhow!(AUTH_UNAVAILABLE))?;
     let http_clients = create_client_pool(config.http_client_factory(), ClientRouteClass::Api);
     let details: GetTaskResponse = get_json_with_recovery(
         &url,
