@@ -60,17 +60,14 @@ pub(super) fn dependencies_for_command(
     if program == "grep" {
         return dependencies_for_grep(command, cwd, source_scope_complete);
     }
-    if matches!(program.as_str(), "ag" | "fd" | "find") {
-        // These programs do not share grep's operand grammar (find can even
-        // execute readers). Keep attribution, but do not certify this heuristic.
-        *source_scope_complete = false;
-    }
-    if !matches!(
-        program.as_str(),
-        "rg" | "ripgrep" | "ag" | "fd" | "find"
-    ) {
+    // A ripgrep argv never gets here: plain_command_source_dependencies reads
+    // it with ripgrep's own grammar.
+    if !matches!(program.as_str(), "ag" | "fd" | "find") {
         return BTreeSet::new();
     }
+    // These programs do not share grep's operand grammar (find can even
+    // execute readers). Keep attribution, but do not certify this heuristic.
+    *source_scope_complete = false;
 
     let files_mode = lower.iter().any(|arg| arg == "--files");
     let mut skipped_pattern = files_mode || matches!(program.as_str(), "fd" | "find");
@@ -297,12 +294,13 @@ fn dependencies_for_search_scopes(scopes: Vec<String>, cwd: &Path) -> BTreeSet<S
     }
     scopes
         .into_iter()
-        .map(|path| workspace_path(cwd, path))
-        .map(|path| {
-            let recursive = path.is_dir() || path.extension().is_none();
-            SourceDependencyV1::new(&path, recursive)
-        })
+        .map(|path| search_root_dependency(&workspace_path(cwd, path)))
         .collect()
+}
+
+/// A search root that may be a directory, even a missing one, covers its tree.
+fn search_root_dependency(path: &Path) -> SourceDependencyV1 {
+    SourceDependencyV1::new(path, path.is_dir() || path.extension().is_none())
 }
 
 fn dependencies_for_read_command(

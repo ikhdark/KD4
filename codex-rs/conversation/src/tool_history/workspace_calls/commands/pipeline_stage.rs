@@ -7,6 +7,7 @@ use super::command_basename;
 use super::dependencies_for_command;
 use super::file_dependencies;
 use super::powershell_operands::powershell_path_operands;
+use super::search_root_dependency;
 use super::super::SourceDependencyV1;
 
 pub(in crate::tool_history::workspace_calls) enum PlainCommandDependencies {
@@ -38,11 +39,8 @@ pub(in crate::tool_history::workspace_calls) fn plain_command_source_dependencie
                 PlainCommandDependencies::Scoped(
                     dependencies
                         .paths
-                        .into_iter()
-                        .map(|path| {
-                            let recursive = path.is_dir() || path.extension().is_none();
-                            SourceDependencyV1::new(&path, recursive)
-                        })
+                        .iter()
+                        .map(|path| search_root_dependency(path))
                         .collect(),
                 )
             }
