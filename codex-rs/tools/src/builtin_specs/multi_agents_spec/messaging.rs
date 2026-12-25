@@ -24,6 +24,28 @@ const FOLLOWUP_TASK: &str = concat!(
     "Use send_message when no new turn is needed. ",
     "A returned coverage_id is an entry in your plan inventory that delivery does not settle.",
 );
+const SEND_TARGETS: &str =
+    "Explicit recipients for the same message. Supply either target or a non-empty targets list; each recipient returns queued or failed.";
+const SEND_TARGET: &str =
+    "Relative or canonical task name to message, as `task_name` from agent_control/spawn.";
+const SEND_MESSAGE_ID: &str =
+    "Optional retry identity (1..256 bytes), scoped to sender and recipient. Reuse only for the identical message. The returned acknowledgment confirms queue admission or prior acceptance, not consumption or task completion.";
+const PROGRESS_TASK_ID: &str = "Nonempty task identity, at most 256 bytes.";
+const PROGRESS_ATTEMPT_ID: &str =
+    "Nonempty attempt identity, at most 256 bytes; use a new identity for a retry.";
+const PROGRESS_REVISION: &str =
+    "Monotonically increasing revision within this task and attempt. Older/equal revisions are acknowledged without redelivery.";
+const SEND_TEXT: &str = "Message text to queue on the target agent.";
+const FOLLOWUP_TARGET: &str =
+    "Agent id, or canonical task name as `task_name` from agent_control/spawn, to send a follow-up task to.";
+const FOLLOWUP_ASSIGNMENT_ID: &str =
+    "Exact assignment UUID bound to the target; use the ID from agent_control/spawn or agent_task/get.";
+const FOLLOWUP_ATTEMPT_ID: &str =
+    "Exact active attempt UUID bound to the target; after an amendment, use the new attempt ID.";
+const FOLLOWUP_TEXT: &str =
+    "Instructions or evidence within the bound assignment. This message cannot replace the contract or authorize new work.";
+const TASK_NAME_ALIAS: &str =
+    "Alias for target, accepting task_name from agent_control/spawn directly.";
 
 pub fn create_send_message_tool() -> ToolSpec {
     let properties = BTreeMap::from([
@@ -33,30 +55,25 @@ pub fn create_send_message_tool() -> ToolSpec {
                 min_items: Some(1),
                 ..JsonSchema::array(
                     JsonSchema::string(None),
-                    Some("Explicit recipients for the same message. Supply either target or a non-empty targets list; each recipient returns queued or failed.".to_string()),
+                    Some(SEND_TARGETS.to_string()),
                 )
             },
         ),
         (
             "target".to_string(),
-            JsonSchema::string(Some(
-                "Relative or canonical task name to message, as `task_name` from agent_control/spawn."
-                    .to_string(),
-            )),
+            JsonSchema::string(Some(SEND_TARGET.to_string())),
         ),
         // Preserve the task_name spelling returned by agent_control/spawn.
         ("task_name".to_string(), task_name_alias_schema()),
-        ("message_id".into(), JsonSchema::string(Some("Optional retry identity (1..256 bytes), scoped to sender and recipient. Reuse only for the identical message. The returned acknowledgment confirms queue admission or prior acceptance, not consumption or task completion.".into()))),
+        ("message_id".into(), JsonSchema::string(Some(SEND_MESSAGE_ID.into()))),
         ("progress".into(), JsonSchema { description: Some(PROGRESS_SNAPSHOT.into()), ..JsonSchema::object(BTreeMap::from([
-            ("task_id".into(), JsonSchema::string(Some("Nonempty task identity, at most 256 bytes.".into()))),
-            ("attempt_id".into(), JsonSchema::string(Some("Nonempty attempt identity, at most 256 bytes; use a new identity for a retry.".into()))),
-            ("revision".into(), JsonSchema { minimum: Some(0.into()), maximum: Some(9_007_199_254_740_991_u64.into()), ..JsonSchema::integer(Some("Monotonically increasing revision within this task and attempt. Older/equal revisions are acknowledged without redelivery.".into())) }),
+            ("task_id".into(), JsonSchema::string(Some(PROGRESS_TASK_ID.into()))),
+            ("attempt_id".into(), JsonSchema::string(Some(PROGRESS_ATTEMPT_ID.into()))),
+            ("revision".into(), JsonSchema { minimum: Some(0.into()), maximum: Some(9_007_199_254_740_991_u64.into()), ..JsonSchema::integer(Some(PROGRESS_REVISION.into())) }),
         ]), Some(vec!["task_id".into(), "attempt_id".into(), "revision".into()]), Some(false.into())) }),
         (
             "message".to_string(),
-            JsonSchema::string(Some(
-                "Message text to queue on the target agent.".to_string(),
-            ))
+            JsonSchema::string(Some(SEND_TEXT.to_string()))
             .with_encrypted(),
         ),
     ]);
@@ -88,28 +105,19 @@ pub fn create_followup_task_tool() -> ToolSpec {
     let properties = BTreeMap::from([
         (
             "target".to_string(),
-            JsonSchema::string(Some(
-                "Agent id, or canonical task name as `task_name` from agent_control/spawn, to send a follow-up task to."
-                    .to_string(),
-            )),
+            JsonSchema::string(Some(FOLLOWUP_TARGET.to_string())),
         ),
         (
             "assignment_id".to_string(),
-            JsonSchema::string(Some(
-                "Exact assignment UUID bound to the target; use the ID from agent_control/spawn or agent_task/get.".into(),
-            )),
+            JsonSchema::string(Some(FOLLOWUP_ASSIGNMENT_ID.into())),
         ),
         (
             "attempt_id".to_string(),
-            JsonSchema::string(Some(
-                "Exact active attempt UUID bound to the target; after an amendment, use the new attempt ID.".into(),
-            )),
+            JsonSchema::string(Some(FOLLOWUP_ATTEMPT_ID.into())),
         ),
         (
             "message".to_string(),
-            JsonSchema::string(Some(
-                "Instructions or evidence within the bound assignment. This message cannot replace the contract or authorize new work.".into(),
-            ))
+            JsonSchema::string(Some(FOLLOWUP_TEXT.into()))
             .with_encrypted(),
         ),
     ]);
@@ -130,7 +138,5 @@ pub fn create_followup_task_tool() -> ToolSpec {
 
 /// Accept the spawn result's task_name in direct messages and follow-ups.
 fn task_name_alias_schema() -> JsonSchema {
-    JsonSchema::string(Some(
-        "Alias for target, accepting task_name from agent_control/spawn directly.".to_string(),
-    ))
+    JsonSchema::string(Some(TASK_NAME_ALIAS.to_string()))
 }

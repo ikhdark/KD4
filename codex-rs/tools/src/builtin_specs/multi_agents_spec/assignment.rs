@@ -15,6 +15,20 @@ const CORRECTION_EVIDENCE: &str = "Exact evidence string that an original criter
     required for inspection/execution, omitted or null for report_only.";
 const CORRECTION_FRESHNESS: &str = "Defaults to current, which validation_execution requires. \
     Historical evidence cannot establish current correctness.";
+const EVIDENCE_POLICY_KIND: &str =
+    "Explicit assurance policy for this criterion, not inferred coverage.";
+const INSPECTION_FRESHNESS: &str = "Defaults to current; current source acquisition is rehashed.";
+const REPORT_ONLY_EVIDENCE: &str = "Report-only criteria do not bind native evidence.";
+const CRITERION_EVIDENCE_POLICY: &str =
+    "Writable assignments must retain owned source_inspection. A current validation_execution criterion can additionally bind a native input-bound check, never consumer verification. Report observed behavior separately with evidence; acceptance is root-owned.";
+const ASSIGNMENT_READ_SCOPE: &str =
+    "Primary inputs and overlap identity for this assignment. Not a read restriction: the worker may read and search any other relevant, permitted file; only write_scope and prohibitions limit changes.";
+const ASSIGNMENT_WRITE_SCOPE: &str =
+    "Required array. Empty means read-only. Declare the entire authorized write scope for edits. Scope and deliverable determine the contract; they cannot expand permissions.";
+const PROHIBITED_CHANGES: &str =
+    "Typed prohibitions only, e.g. [{\"kind\":\"delete\"},{\"kind\":\"move\"}]; omit or use [] when no extra prohibition is needed. Free-text strings are not valid write contracts.";
+const RELEVANT_HANDLES: &str =
+    "Optional repository-relative file or symbol hints within the declared task scopes. The child receives the locators and whether their paths existed at admission. Does not grant read or write authority.";
 
 fn validation_evidence() -> String {
     format!(
@@ -28,7 +42,7 @@ fn validation_evidence() -> String {
 
 pub fn criterion_evidence_policy_schema() -> JsonSchema {
     JsonSchema::object(BTreeMap::from([
-        ("kind".into(), JsonSchema::string_enum(vec![json!("report_only"), json!("source_inspection"), json!("validation_execution")], Some("Explicit assurance policy for this criterion, not inferred coverage.".into()))),
+        ("kind".into(), JsonSchema::string_enum(vec![json!("report_only"), json!("source_inspection"), json!("validation_execution")], Some(EVIDENCE_POLICY_KIND.into()))),
         ("required_evidence".into(), JsonSchema::string(Some(CORRECTION_EVIDENCE.into())).allow_null()),
         ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")], Some(CORRECTION_FRESHNESS.into()))),
     ]), Some(vec!["kind".into()]), Some(false.into()))
@@ -74,7 +88,7 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
         ("kind".into(), JsonSchema::string_enum(vec![json!("source_inspection")], None)),
         ("required_evidence".into(), inspection),
         ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")],
-            Some("Defaults to current; current source acquisition is rehashed.".into()))),
+            Some(INSPECTION_FRESHNESS.into()))),
     ]), Some(vec!["kind".into(), "required_evidence".into()]), Some(false.into()));
     let validation_command = JsonSchema {
         pattern: Some(r"^\[".into()),
@@ -87,11 +101,10 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
     ]), Some(vec!["kind".into(), "required_evidence".into()]), Some(false.into()));
     let report_policy = JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("report_only")], None)),
-        ("required_evidence".into(), JsonSchema::null(Some("Report-only criteria do not bind native evidence.".into()))),
+        ("required_evidence".into(), JsonSchema::null(Some(REPORT_ONLY_EVIDENCE.into()))),
         ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")], None)),
     ]), Some(vec!["kind".into()]), Some(false.into()));
-    let policy = JsonSchema::one_of(vec![source_policy, validation_policy, report_policy], Some(
-        "Writable assignments must retain owned source_inspection. A current validation_execution criterion can additionally bind a native input-bound check, never consumer verification. Report observed behavior separately with evidence; acceptance is root-owned.".into()));
+    let policy = JsonSchema::one_of(vec![source_policy, validation_policy, report_policy], Some(CRITERION_EVIDENCE_POLICY.into()));
     let criterion = JsonSchema::object(BTreeMap::from([
         ("id".into(), nonblank_text_schema()),
         ("text".into(), nonblank_text_schema()),
@@ -115,12 +128,12 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
                 ..JsonSchema::array(criterion, None)
             }),
             ("read_scope".into(), JsonSchema {
-                description: Some("Primary inputs and overlap identity for this assignment. Not a read restriction: the worker may read and search any other relevant, permitted file; only write_scope and prohibitions limit changes.".into()),
+                description: Some(ASSIGNMENT_READ_SCOPE.into()),
                 ..scopes.clone()
             }),
-            ("write_scope".into(), JsonSchema { description: Some("Required array. Empty means read-only. Declare the entire authorized write scope for edits. Scope and deliverable determine the contract; they cannot expand permissions.".into()), ..scopes }),
+            ("write_scope".into(), JsonSchema { description: Some(ASSIGNMENT_WRITE_SCOPE.into()), ..scopes }),
             ("stop_condition".into(), nonblank_text_schema()),
-            ("prohibited_changes".into(), JsonSchema::array(JsonSchema::one_of(vec![paths, operations], None), Some("Typed prohibitions only, e.g. [{\"kind\":\"delete\"},{\"kind\":\"move\"}]; omit or use [] when no extra prohibition is needed. Free-text strings are not valid write contracts.".into()))),
+            ("prohibited_changes".into(), JsonSchema::array(JsonSchema::one_of(vec![paths, operations], None), Some(PROHIBITED_CHANGES.into()))),
             ("risk_hints".into(), strings.clone()),
             ("contract_claims".into(), strings.clone()),
             ("relevant_handles".into(), JsonSchema::array(JsonSchema::one_of(vec![
@@ -133,7 +146,7 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
                     ("path".into(), JsonSchema::string(None)),
                     ("symbol".into(), JsonSchema::string(None)),
                 ]), Some(vec!["kind".into(), "path".into(), "symbol".into()]), Some(false.into())),
-            ], None), Some("Optional repository-relative file or symbol hints within the declared task scopes. The child receives the locators and whether their paths existed at admission. Does not grant read or write authority.".into()))),
+            ], None), Some(RELEVANT_HANDLES.into()))),
             ("dependencies".into(), strings),
         ]), Some(vec!["objective".into(), "acceptance_criteria".into(), "read_scope".into(), "write_scope".into(), "stop_condition".into()]), Some(false.into()))
     }

@@ -30,6 +30,20 @@ const SPAWN_AGENT: &str = concat!(
     "Take a completion up in your next substantive step, not in a round of its own. ",
     "Overlap warnings are advisory, never proof of redundancy or completion.",
 );
+const SPAWN_TASK_NAME: &str =
+    "Task name for the new agent. Use lowercase letters, digits, and underscores; `root` is reserved.";
+const SPAWN_ASSIGNMENTS: &str =
+    "Independent ready spawns, each with its own task_name and assignment. Use distinct task names.";
+const SPAWN_CWD: &str =
+    "Optional absolute local repository directory for this child. Use it when the parent is projectless or targets another already-authorized repository. Assignment scopes then lie in that repository. Omit to inherit the selected environment's cwd. This does not add workspace roots or broaden inherited permissions.";
+const SPAWNED_ATTEMPT_ID: &str = "Exact initial attempt of the spawned assignment.";
+const SPAWNED_COVERAGE_ID: &str =
+    "Parent-owned plan inventory ID for the dispatch; worker admission does not resolve it.";
+const SPAWNED_CAPABILITIES: &str =
+    "Launch-time backend/model/workspace and inherited restriction snapshot; configuration_revision binds its identity. Advisory only, never a permission grant.";
+const SPAWNED_OVERLAP_WARNINGS: &str =
+    "Advisory write conflicts, read/write dependencies and shared contracts between active and requested writers. Shared reads alone never warn. Warnings do not block admission or grant write authority.";
+const SPAWN_RESULTS: &str = "One launch outcome per requested assignment, in input order.";
 
 #[derive(Debug, Clone, Default)]
 pub struct SpawnAgentToolOptions {
@@ -44,10 +58,7 @@ pub fn create_spawn_agent_tool_v2(options: SpawnAgentToolOptions) -> ToolSpec {
         JsonSchema {
             pattern: Some(r"^(?!root$)[a-z0-9_]+$(?![\s\S])".to_string()),
             min_length: Some(1),
-            ..JsonSchema::string(Some(
-                "Task name for the new agent. Use lowercase letters, digits, and underscores; `root` is reserved."
-                    .to_string(),
-            ))
+            ..JsonSchema::string(Some(SPAWN_TASK_NAME.to_string()))
         },
     );
 
@@ -66,7 +77,7 @@ pub fn create_spawn_agent_tool_v2(options: SpawnAgentToolOptions) -> ToolSpec {
                         schema_ref: Some("#/oneOf/0".into()),
                         ..JsonSchema::default()
                     },
-                    Some("Independent ready spawns, each with its own task_name and assignment. Use distinct task names.".into()),
+                    Some(SPAWN_ASSIGNMENTS.into()),
                 )
             },
         )]),
@@ -94,7 +105,7 @@ fn spawn_agent_common_properties_v2() -> BTreeMap<String, JsonSchema> {
         ("assignment".into(), typed_assignment_schema()),
         (
             "cwd".into(),
-            JsonSchema::string(Some("Optional absolute local repository directory for this child. Use it when the parent is projectless or targets another already-authorized repository. Assignment scopes then lie in that repository. Omit to inherit the selected environment's cwd. This does not add workspace roots or broaden inherited permissions.".into())),
+            JsonSchema::string(Some(SPAWN_CWD.into())),
         ),
         (
             "service_tier".to_string(),
@@ -136,13 +147,13 @@ pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(
         "properties": {
             "task_name": {"type": "string"},
             "assignment_id": {"type": "string"},
-            "attempt_id": {"type": "string", "description": "Exact initial attempt of the spawned assignment."},
+            "attempt_id": {"type": "string", "description": SPAWNED_ATTEMPT_ID},
             "integration_plan": integration_plan,
-            "coverage_id": {"type": "string", "description": "Parent-owned plan inventory ID for the dispatch; worker admission does not resolve it."},
-            "effective_capabilities": {"type": "object", "description": "Launch-time backend/model/workspace and inherited restriction snapshot; configuration_revision binds its identity. Advisory only, never a permission grant."},
+            "coverage_id": {"type": "string", "description": SPAWNED_COVERAGE_ID},
+            "effective_capabilities": {"type": "object", "description": SPAWNED_CAPABILITIES},
             "overlap_warnings": {
                 "type": "array",
-                "description": "Advisory write conflicts, read/write dependencies and shared contracts between active and requested writers. Shared reads alone never warn. Warnings do not block admission or grant write authority.",
+                "description": SPAWNED_OVERLAP_WARNINGS,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -189,7 +200,7 @@ pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(
                     "results": {
                         "type": "array",
                         "minItems": 1,
-                        "description": "One launch outcome per requested assignment, in input order.",
+                        "description": SPAWN_RESULTS,
                         "items": {
                             "oneOf": [
                                 {

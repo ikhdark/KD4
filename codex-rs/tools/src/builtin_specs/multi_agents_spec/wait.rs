@@ -39,6 +39,45 @@ const WAIT_DEPENDENCIES: &str = concat!(
     "Report whether this worker's declared prerequisites are ready, not child completion. ",
     "The first call returns ready and blockers; pass typed_deltas[0].dependency_readiness.cursor as dependency_cursor to wait for a change.",
 );
+const WAIT_TIMEOUT_CORRECTION: &str =
+    "Use a value in the advertised range, omit timeout_ms for event-driven waiting, or use agent_team/list/agent_task/get for an immediate status snapshot.";
+const WAIT_ACCEPTANCE_CURSOR: &str =
+    "Last delivered typed_deltas[0].acceptance_readiness.cursor; requires acceptance. Duplicate or unrelated updates do not redeliver satisfaction.";
+const WAIT_DEPENDENCY_CURSOR: &str =
+    "Last delivered typed_deltas[0].dependency_readiness.cursor. Requires dependencies_only:true; duplicate/irrelevant notifications are folded internally. Omit for an immediate authoritative observation.";
+const WAIT_TARGETS: &str =
+    "Optional nonempty selected descendant task names or thread IDs. Duplicates are coalesced. Pins producer attempts at subscription; cannot combine with mailbox_only:true or cursor.";
+const WAIT_COMPLETION_MODE: &str =
+    "Requires targets. Default any returns one terminal producer; ready returns terminal producers found in the first productive scan; all waits for every selected producer. No mode accepts deliverables.";
+const WAIT_MAILBOX_ONLY: &str =
+    "Default false. True waits only for mailbox, deferred-result or new user input; no task-state scan, maintenance nudge or cursor advancement. Cancellation and explicit deadlines still apply.";
+const WAIT_CURSOR: &str =
+    "Omit to continue from the caller's automatically retained cursor. Set a cursor returned by agent_team/wait only to replay from that position.";
+const ACCEPTANCE_READINESS_CURSOR: &str =
+    "Pass as acceptance_cursor to wait for distinct satisfaction.";
+const DEPENDENCY_READINESS_REVISION: &str =
+    "Observation revision, not permission to reuse authority.";
+const DEPENDENCY_READINESS_CURSOR: &str = "Pass as dependency_cursor to wait for a change.";
+const WAIT_RESULT_MESSAGE: &str = "Brief wait summary without the agent's final content.";
+const WAIT_RESULT_TIMED_OUT: &str = "Whether the wait ended at its explicit or enclosing deadline.";
+const WAIT_RESULT_COMPLETION: &str =
+    "Selected-child result: reason completed/cancelled/timed_out, mode any/ready/all, terminal outcomes with optional whole receipt and exact attempt recovery, pending bindings (or unresolved_targets during setup), acceptance:not_evaluated. Completed is lifecycle only.";
+const WAIT_OUTCOME_RECEIPT: &str =
+    "Complete sealed producer receipt for this exact attempt when it fits the shared byte budget. Not current acceptance or a substitute for verification.";
+const WAIT_OUTCOME_RECEIPT_BATCH: &str =
+    "Optional complete batch of omitted sealed receipts on the first eligible outcome. Read /receipts, check delivery and match both assignment_id and attempt_id. Not acceptance.";
+const WAIT_OUTCOME_RECOVERY: &str =
+    "Recover the exact terminal attempt and its receipt when available, independent of the current attempt or acceptance state.";
+const WAIT_RESULT_CURSOR: &str =
+    "Durable wake position. Omit cursor on ordinary progress waits to continue automatically. Supply an explicit cursor only to replay from that position; readiness modes have their own cursors.";
+const WAIT_RESULT_DELTAS: &str =
+    "Ordinary progress deltas, or one readiness observation at index 0. Input or a deadline can wake the call before an observation.";
+const WAIT_RESULT_TRUNCATED: &str =
+    "Number of durable deltas omitted because of retention or page limits.";
+const WAIT_RESULT_NUDGED: &str =
+    "Stalled live assignments that received their one durable no-progress nudge.";
+const WAIT_RESULT_PREVIOUS_DELIVERY: &str =
+    "Recovery receipt for the previous automatic-cursor wait result; if that result was not received, use previous_delivery.artifact_id with read_tool_output and a root JSON pointer (empty string) or exact byte ranges; follow continuations.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,7 +129,7 @@ impl WaitAgentTimeoutOptions {
             failure.field_errors.push(codex_protocol::tool_failure::ToolFieldError {
                 path: "/timeout_ms".into(),
                 expected: format!("integer in {}..={}", self.min_timeout_ms, self.max_timeout_ms),
-                correction: "Use a value in the advertised range, omit timeout_ms for event-driven waiting, or use agent_team/list/agent_task/get for an immediate status snapshot.".into(),
+                correction: WAIT_TIMEOUT_CORRECTION.into(),
             });
             return Err(crate::FunctionCallError::structured(failure));
         }
@@ -107,6 +146,13 @@ pub fn create_wait_agent_tool_v2(options: WaitAgentTimeoutOptions) -> ToolSpec {
         parameters: wait_agent_tool_parameters_v2(options),
         output_schema: Some(wait_output_schema_v2().into()),
     })
+}
+
+fn wait_timeout_description(options: WaitAgentTimeoutOptions) -> String {
+    format!(
+        "Explicit caller deadline in milliseconds, from {} through {}; out-of-range values are rejected before waiting. Use agent_team/list or agent_task/get for an immediate status snapshot. Omit to keep waiting; the default {} ms interval is internal maintenance cadence only and does not return an unchanged result.",
+        options.min_timeout_ms, options.max_timeout_ms, options.default_timeout_ms,
+    )
 }
 
 fn wait_agent_tool_parameters_v2(options: WaitAgentTimeoutOptions) -> JsonSchema {
@@ -128,7 +174,7 @@ fn wait_agent_tool_parameters_v2(options: WaitAgentTimeoutOptions) -> JsonSchema
         ),
         (
             "acceptance_cursor".into(),
-            JsonSchema::string(Some("Last delivered typed_deltas[0].acceptance_readiness.cursor; requires acceptance. Duplicate or unrelated updates do not redeliver satisfaction.".into())),
+            JsonSchema::string(Some(WAIT_ACCEPTANCE_CURSOR.into())),
         ),
         (
             "dependencies_only".to_string(),
@@ -136,42 +182,34 @@ fn wait_agent_tool_parameters_v2(options: WaitAgentTimeoutOptions) -> JsonSchema
         ),
         (
             "dependency_cursor".to_string(),
-            JsonSchema::string(Some("Last delivered typed_deltas[0].dependency_readiness.cursor. Requires dependencies_only:true; duplicate/irrelevant notifications are folded internally. Omit for an immediate authoritative observation.".into())),
+            JsonSchema::string(Some(WAIT_DEPENDENCY_CURSOR.into())),
         ),
         (
             "targets".to_string(),
             JsonSchema {
                 min_items: Some(1),
-                ..JsonSchema::array(JsonSchema::string(None), Some("Optional nonempty selected descendant task names or thread IDs. Duplicates are coalesced. Pins producer attempts at subscription; cannot combine with mailbox_only:true or cursor.".into()))
+                ..JsonSchema::array(JsonSchema::string(None), Some(WAIT_TARGETS.into()))
             },
         ),
         (
             "completion_mode".to_string(),
-            JsonSchema::string_enum(CompletionMode::ALL.map(|mode| json!(mode)).into(), Some("Requires targets. Default any returns one terminal producer; ready returns terminal producers found in the first productive scan; all waits for every selected producer. No mode accepts deliverables.".into())),
+            JsonSchema::string_enum(CompletionMode::ALL.map(|mode| json!(mode)).into(), Some(WAIT_COMPLETION_MODE.into())),
         ),
         (
             "mailbox_only".to_string(),
-            JsonSchema::boolean(Some(
-                "Default false. True waits only for mailbox, deferred-result or new user input; no task-state scan, maintenance nudge or cursor advancement. Cancellation and explicit deadlines still apply.".to_string(),
-            )),
+            JsonSchema::boolean(Some(WAIT_MAILBOX_ONLY.to_string())),
         ),
         (
             "timeout_ms".to_string(),
             JsonSchema {
                 minimum: Some(options.min_timeout_ms.into()),
                 maximum: Some(options.max_timeout_ms.into()),
-                ..JsonSchema::integer(Some(format!(
-                    "Explicit caller deadline in milliseconds, from {} through {}; out-of-range values are rejected before waiting. Use agent_team/list or agent_task/get for an immediate status snapshot. Omit to keep waiting; the default {} ms interval is internal maintenance cadence only and does not return an unchanged result.",
-                    options.min_timeout_ms, options.max_timeout_ms, options.default_timeout_ms,
-                )))
+                ..JsonSchema::integer(Some(wait_timeout_description(options)))
             },
         ),
         (
             "cursor".to_string(),
-            JsonSchema::string(Some(
-                "Omit to continue from the caller's automatically retained cursor. Set a cursor returned by agent_team/wait only to replay from that position."
-                    .to_string(),
-            )),
+            JsonSchema::string(Some(WAIT_CURSOR.to_string())),
         ),
     ]);
 
@@ -257,7 +295,7 @@ pub(in crate::builtin_specs::multi_agents_spec) fn wait_output_schema_v2() -> Va
     let acceptance = wait_readiness_deltas_schema("acceptance_readiness", json!({
         "type": "object",
         "properties": {
-            "cursor": {"type": "string", "description": "Pass as acceptance_cursor to wait for distinct satisfaction."},
+            "cursor": {"type": "string", "description": ACCEPTANCE_READINESS_CURSOR},
             "satisfied": {"type": "boolean"},
             "observations": {
                 "type": "array",
@@ -290,8 +328,8 @@ pub(in crate::builtin_specs::multi_agents_spec) fn wait_output_schema_v2() -> Va
         "properties": {
             "assignment_id": {"type": "string"},
             "attempt_id": {"type": "string"},
-            "revision": {"type": "integer", "description": "Observation revision, not permission to reuse authority."},
-            "cursor": {"type": "string", "description": "Pass as dependency_cursor to wait for a change."},
+            "revision": {"type": "integer", "description": DEPENDENCY_READINESS_REVISION},
+            "cursor": {"type": "string", "description": DEPENDENCY_READINESS_CURSOR},
             "ready": {"type": "boolean"},
             "blockers": {"type": "array", "items": blocker}
         },
@@ -318,15 +356,15 @@ pub(in crate::builtin_specs::multi_agents_spec) fn wait_output_schema_v2() -> Va
         "properties": {
             "message": {
                 "type": "string",
-                "description": "Brief wait summary without the agent's final content."
+                "description": WAIT_RESULT_MESSAGE
             },
             "timed_out": {
                 "type": "boolean",
-                "description": "Whether the wait ended at its explicit or enclosing deadline."
+                "description": WAIT_RESULT_TIMED_OUT
             },
             "completion": {
                 "type": "object",
-                "description": "Selected-child result: reason completed/cancelled/timed_out, mode any/ready/all, terminal outcomes with optional whole receipt and exact attempt recovery, pending bindings (or unresolved_targets during setup), acceptance:not_evaluated. Completed is lifecycle only.",
+                "description": WAIT_RESULT_COMPLETION,
                 "properties": {
                     "reason": {"enum": [
                         ChildCompletionReason::Completed,
@@ -343,13 +381,13 @@ pub(in crate::builtin_specs::multi_agents_spec) fn wait_output_schema_v2() -> Va
                                 "attempt_id": {"type": "string"},
                                 "receipt": {
                                     "type": "object",
-                                    "description": "Complete sealed producer receipt for this exact attempt when it fits the shared byte budget. Not current acceptance or a substitute for verification.",
+                                    "description": WAIT_OUTCOME_RECEIPT,
                                     "additionalProperties": true
                                 },
                                 "receipt_available": {"type": "boolean"},
                                 "receipt_batch_recovery": {
                                     "type": "object",
-                                    "description": "Optional complete batch of omitted sealed receipts on the first eligible outcome. Read /receipts, check delivery and match both assignment_id and attempt_id. Not acceptance.",
+                                    "description": WAIT_OUTCOME_RECEIPT_BATCH,
                                     "properties": {
                                         "tool": {"const": "read_tool_output"},
                                         "arguments": report_recovery_arguments("/receipts"),
@@ -362,7 +400,7 @@ pub(in crate::builtin_specs::multi_agents_spec) fn wait_output_schema_v2() -> Va
                                 },
                                 "result_recovery": {
                                     "type": "object",
-                                    "description": "Recover the exact terminal attempt and its receipt when available, independent of the current attempt or acceptance state.",
+                                    "description": WAIT_OUTCOME_RECOVERY,
                                     "properties": {
                                         "tool": {"const": "agent_task"},
                                         "arguments": {
@@ -416,24 +454,24 @@ pub(in crate::builtin_specs::multi_agents_spec) fn wait_output_schema_v2() -> Va
             },
             "cursor": {
                 "type": ["string", "null"],
-                "description": "Durable wake position. Omit cursor on ordinary progress waits to continue automatically. Supply an explicit cursor only to replay from that position; readiness modes have their own cursors."
+                "description": WAIT_RESULT_CURSOR
             },
             "typed_deltas": {
-                "description": "Ordinary progress deltas, or one readiness observation at index 0. Input or a deadline can wake the call before an observation.",
+                "description": WAIT_RESULT_DELTAS,
                 "oneOf": [progress, acceptance, dependency]
             },
             "truncated_count": {
                 "type": "integer",
-                "description": "Number of durable deltas omitted because of retention or page limits."
+                "description": WAIT_RESULT_TRUNCATED
             },
             "nudged_assignment_ids": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Stalled live assignments that received their one durable no-progress nudge."
+                "description": WAIT_RESULT_NUDGED
             },
             "previous_delivery": {
                 "type": "object",
-                "description": "Recovery receipt for the previous automatic-cursor wait result; if that result was not received, use previous_delivery.artifact_id with read_tool_output and a root JSON pointer (empty string) or exact byte ranges; follow continuations.",
+                "description": WAIT_RESULT_PREVIOUS_DELIVERY,
                 "properties": {
                     "cursor": {"type": ["string", "null"]},
                     "artifact_id": {"type": "string"},
