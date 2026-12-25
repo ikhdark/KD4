@@ -2,7 +2,7 @@
 
 use super::PluginsConfigInput;
 use super::PluginsManager;
-use crate::loader::configured_curated_plugin_ids_from_codex_home;
+use crate::loader::configured_curated_plugin_ids;
 use crate::loader::refresh_curated_plugin_cache;
 use crate::loader::refresh_non_curated_plugin_cache_if_contents_changed_detailed;
 use crate::marketplace_policy::configured_plugins_from_stack;
@@ -91,6 +91,7 @@ impl PluginsManager {
         if !auth_manager.has_auth() {
             self.start_curated_repo_sync(
                 config.http_client_factory.clone(),
+                Arc::clone(&reload_config),
                 local_cache_refresh_notifier.clone(),
             );
         }
@@ -271,6 +272,7 @@ impl PluginsManager {
     fn start_curated_repo_sync(
         self: &Arc<Self>,
         http_client_factory: HttpClientFactory,
+        reload_config: ConfigLayerReload,
         on_effective_plugins_changed: Option<EffectivePluginsChangedNotifier>,
     ) {
         let manager = Arc::clone(self);
@@ -304,8 +306,26 @@ impl PluginsManager {
                 };
                 match sync_openai_plugins_repo(codex_home.as_path(), http_client_factory) {
                     Ok(curated_plugin_version) => {
-                        let configured_curated_plugin_ids =
-                            configured_curated_plugin_ids_from_codex_home(codex_home.as_path());
+                        let config_layer_stack = match reload_config() {
+                            Ok(config_layer_stack) => config_layer_stack,
+                            Err(err) => {
+                                // Without the layers the managed policy is unknown.
+                                manager.clear_caches_after_marketplace_source_refresh(
+                                    /*installed_plugin_cache_refreshed*/ false,
+                                    on_effective_plugins_changed.as_ref(),
+                                );
+                                release_failed_sync();
+                                warn!(
+                                    target: "codex_core_plugins::manager",
+                                    "failed to reload config for the curated plugin cache refresh: {err}"
+                                );
+                                return;
+                            }
+                        };
+                        let configured_curated_plugin_ids = configured_curated_plugin_ids(
+                            &config_layer_stack,
+                            manager.codex_home.as_path(),
+                        );
                         match refresh_curated_plugin_cache(
                             codex_home.as_path(),
                             &curated_plugin_version,

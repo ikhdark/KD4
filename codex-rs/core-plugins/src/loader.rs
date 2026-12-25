@@ -24,7 +24,7 @@ mod mcp_servers;
 mod remote_projection;
 mod tree_comparison;
 
-pub use crate::loader::curated_refresh::configured_curated_plugin_ids_from_codex_home;
+pub(crate) use crate::loader::curated_refresh::configured_curated_plugin_ids;
 pub use crate::loader::curated_refresh::curated_plugin_cache_version;
 pub use crate::loader::curated_refresh::refresh_curated_plugin_cache;
 pub(crate) use cache_refresh::refresh_non_curated_plugin_cache_from_marketplaces;

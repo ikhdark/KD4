@@ -2,10 +2,9 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
 
-use codex_config::types::PluginConfig;
+use codex_config::ConfigLayerStack;
 use codex_plugin::PluginId;
 use codex_plugin::PluginIdError;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -15,11 +14,10 @@ use crate::is_openai_curated_marketplace_name;
 use crate::loader::tree_comparison::installed_tree_matches;
 use crate::marketplace::MarketplacePluginSource;
 use crate::marketplace::load_marketplace_with_declared_names;
+use crate::marketplace_policy::configured_plugins_from_stack;
 use crate::startup_sync::curated_plugins_api_marketplace_path;
 use crate::startup_sync::curated_plugins_marketplace_path;
 use crate::store::PluginStore;
-
-const CONFIG_TOML_FILE: &str = "config.toml";
 
 pub fn refresh_curated_plugin_cache(
     codex_home: &Path,
@@ -152,50 +150,12 @@ pub fn curated_plugin_cache_version(plugin_version: &str) -> String {
     plugin_version.to_string()
 }
 
-fn configured_plugins_from_codex_home(
+/// The curated plugins that plugin loading would use for these layers.
+pub(crate) fn configured_curated_plugin_ids(
+    config_layer_stack: &ConfigLayerStack,
     codex_home: &Path,
-    read_error_message: &str,
-    parse_error_message: &str,
-) -> HashMap<String, PluginConfig> {
-    let config_path = codex_home.join(CONFIG_TOML_FILE);
-    let user_config = match fs::read_to_string(&config_path) {
-        Ok(user_config) => user_config,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
-        Err(err) => {
-            warn!(
-                target: "codex_core_plugins::loader",
-                path = %config_path.display(),
-                error = %err,
-                "{read_error_message}"
-            );
-            return HashMap::new();
-        }
-    };
-
-    let user_config = match toml::from_str::<toml::Value>(&user_config) {
-        Ok(user_config) => user_config,
-        Err(err) => {
-            warn!(
-                target: "codex_core_plugins::loader",
-                path = %config_path.display(),
-                error = %err,
-                "{parse_error_message}"
-            );
-            return HashMap::new();
-        }
-    };
-
-    crate::marketplace_policy::decode_configured_plugins(&user_config).unwrap_or_else(|err| {
-        warn!(target: "codex_core_plugins::loader", "invalid plugins config: {err}");
-        HashMap::new()
-    })
-}
-
-fn configured_plugin_ids(
-    configured_plugins: HashMap<String, PluginConfig>,
-    invalid_plugin_key_message: &str,
 ) -> Vec<PluginId> {
-    configured_plugins
+    let mut plugin_ids = configured_plugins_from_stack(config_layer_stack, codex_home)
         .into_keys()
         .filter_map(|plugin_key| match PluginId::parse(&plugin_key) {
             Ok(plugin_id) => Some(plugin_id),
@@ -204,32 +164,13 @@ fn configured_plugin_ids(
                     target: "codex_core_plugins::loader",
                     plugin_key,
                     error = %err,
-                    "{invalid_plugin_key_message}"
+                    "ignoring invalid configured plugin key during curated sync setup"
                 );
                 None
             }
         })
-        .collect()
-}
-
-fn curated_plugin_ids_from_config_keys(
-    configured_plugins: HashMap<String, PluginConfig>,
-) -> Vec<PluginId> {
-    let mut configured_curated_plugin_ids = configured_plugin_ids(
-        configured_plugins,
-        "ignoring invalid configured plugin key during curated sync setup",
-    )
-    .into_iter()
-    .filter(|plugin_id| is_openai_curated_marketplace_name(plugin_id.marketplace_name()))
-    .collect::<Vec<_>>();
-    configured_curated_plugin_ids.sort_unstable_by_key(PluginId::as_key);
-    configured_curated_plugin_ids
-}
-
-pub fn configured_curated_plugin_ids_from_codex_home(codex_home: &Path) -> Vec<PluginId> {
-    curated_plugin_ids_from_config_keys(configured_plugins_from_codex_home(
-        codex_home,
-        "failed to read user config while refreshing curated plugin cache",
-        "failed to parse user config while refreshing curated plugin cache",
-    ))
+        .filter(|plugin_id| is_openai_curated_marketplace_name(plugin_id.marketplace_name()))
+        .collect::<Vec<_>>();
+    plugin_ids.sort_unstable_by_key(PluginId::as_key);
+    plugin_ids
 }

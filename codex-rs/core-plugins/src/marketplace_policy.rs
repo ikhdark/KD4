@@ -31,7 +31,6 @@ use url::Host;
 use url::Url;
 pub use configured_plugins::allowed_configured_marketplace_names;
 pub(crate) use configured_plugins::configured_plugins_from_stack;
-pub(crate) use configured_plugins::decode_configured_plugins;
 pub(crate) use configured_plugins::project_effective_user_config;
 
 // Child modules log under this module's path, so existing log filters keep matching.

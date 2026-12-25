@@ -100,7 +100,7 @@ pub(crate) fn configured_plugins_from_stack(
     })
 }
 
-pub(crate) fn decode_configured_plugins(
+fn decode_configured_plugins(
     user_config: &toml::Value,
 ) -> Result<HashMap<String, PluginConfig>, toml::de::Error> {
     match user_config.get("plugins") {
