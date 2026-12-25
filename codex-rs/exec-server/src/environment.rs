@@ -20,7 +20,7 @@ impl EnvironmentManager {
         Self {
             environment: Arc::new(Environment {
                 approval_scope_id: Uuid::new_v4().to_string(),
-                filesystem: Arc::new(LocalFileSystem::unsandboxed()),
+                filesystem: Arc::new(LocalFileSystem::default()),
                 runtime_paths,
             }),
         }

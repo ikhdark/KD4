@@ -1,5 +1,9 @@
+//! Owns the operations of the local filesystem behind `ExecutorFileSystem`.
+
+use codex_file_system::FileSystemDiscoveryIdentity;
 use codex_file_system::ReadDirectoryPage;
 use codex_file_system::ReadDirectoryPageOptions;
+use codex_file_system::RegularFileRead;
 use codex_file_system::WalkDirectoryEntry;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
@@ -8,7 +12,7 @@ use tokio::io;
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 
-use super::DirectFileSystem;
+use super::LocalFileSystem;
 use super::LocalPatchParentsLease;
 use super::MAX_READ_FILE_BYTES;
 use super::check_file_system_cancelled;
@@ -17,6 +21,7 @@ use super::directory_page;
 use super::file_metadata;
 use super::file_too_large_error;
 use super::metadata_following_links;
+use super::mutations;
 use super::read_directory_sync;
 use super::read_file_payload_capped;
 use super::run_cancellable_file_system_task;
@@ -42,7 +47,7 @@ use crate::WalkOptions;
 use crate::WalkOutcome;
 use crate::regular_file;
 
-impl DirectFileSystem {
+impl LocalFileSystem {
     fn bounded_source<'a>(
         path: &'a PathUri,
         max_bytes: usize,
@@ -88,171 +93,13 @@ impl DirectFileSystem {
     async fn open_file_for_read(
         &self,
         path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
     ) -> FileSystemResult<tokio::fs::File> {
-        let _ = sandbox;
         let path = path.to_abs_path()?;
         regular_file::open(path.as_path()).await
     }
-
-    async fn canonicalize(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<PathUri> {
-        let _ = sandbox;
-        let path = path.to_abs_path()?;
-        let canonicalized =
-            AbsolutePathBuf::from_absolute_path(tokio::fs::canonicalize(path.as_path()).await?)?;
-        Ok(PathUri::from_abs_path(&canonicalized))
-    }
-
-    async fn read_file(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<Vec<u8>> {
-        let _ = sandbox;
-        self.read_file_capped(path, MAX_READ_FILE_BYTES as usize, None)
-            .await
-    }
-
-    pub(crate) async fn read_file_capped(
-        &self,
-        path: &PathUri,
-        max_bytes: usize,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<Vec<u8>> {
-        let _ = sandbox;
-        let max_bytes = (max_bytes as u64).min(MAX_READ_FILE_BYTES);
-        let path = path.to_abs_path()?;
-        let (file, metadata) = regular_file::open_with_metadata(path.as_path()).await?;
-        read_file_payload_capped(file, metadata.len(), max_bytes).await
-    }
-
-    async fn read_file_bounded(
-        &self,
-        path: &PathUri,
-        max_bytes: usize,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<Option<Vec<u8>>> {
-        let _ = sandbox;
-        let path = path.to_abs_path()?;
-        run_cancellable_file_system_task(move |cancel| {
-            read_bounded_file_sync(
-                || regular_file::open_sync(path.as_path()),
-                max_bytes,
-                &cancel,
-            )
-        })
-        .await
-    }
-
-    async fn read_file_bounded_confined(
-        &self,
-        path: &PathUri,
-        root: &PathUri,
-        max_bytes: usize,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<Option<Vec<u8>>> {
-        let _ = sandbox;
-        let path = path.to_abs_path()?;
-        let root = root.to_abs_path()?;
-        run_cancellable_file_system_task(move |cancel| {
-            check_file_system_cancelled(&cancel)?;
-            let canonical_root = std::fs::canonicalize(root.as_path())?;
-            let _capture = codex_file_system::guard_patch_read(path.as_path())?;
-            let canonical_path = std::fs::canonicalize(path.as_path())?;
-            if !canonical_path.starts_with(&canonical_root) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "file resolves outside the confined root",
-                ));
-            }
-            read_bounded_file_sync(
-                || {
-                    codex_file_system::open_confined_file_with_metadata(
-                        &canonical_root,
-                        &canonical_path,
-                    )
-                },
-                max_bytes,
-                &cancel,
-            )
-        })
-        .await
-    }
-
-    async fn read_file_stream(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<FileSystemReadStream> {
-        let file = self.open_file_for_read(path, sandbox).await?;
-        Ok(FileSystemReadStream::new(ReaderStream::with_capacity(
-            file,
-            FILE_READ_CHUNK_SIZE,
-        )))
-    }
-
-    async fn get_metadata(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<FileMetadata> {
-        let _ = sandbox;
-        let path = path.to_abs_path()?;
-        // One blocking task. A path that is not a link is its own target, so
-        // only links need a second, target-following query.
-        let (metadata, is_symlink) =
-            tokio::task::spawn_blocking(move || metadata_following_links(path.as_path()))
-        .await
-        .map_err(io::Error::other)??;
-        Ok(file_metadata(&metadata, is_symlink))
-    }
-
-    async fn read_directory(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<Vec<ReadDirectoryEntry>> {
-        let _ = sandbox;
-        let path = path.to_abs_path()?;
-        run_cancellable_file_system_task(move |cancel| {
-            read_directory_sync(path.as_path(), None, &cancel, true, directory_entry)
-        })
-        .await
-        .map(|outcome| outcome.entries)
-    }
-
-    async fn read_directory_bounded(
-        &self,
-        path: &PathUri,
-        max_entries: usize,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<ReadDirectoryOutcome> {
-        let _ = sandbox;
-        if max_entries == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "bounded directory read limit must be greater than zero",
-            ));
-        }
-        let path = path.to_abs_path()?;
-        run_cancellable_file_system_task(move |cancel| {
-            read_directory_sync(
-                path.as_path(),
-                Some(max_entries),
-                &cancel,
-                true,
-                directory_entry,
-            )
-        })
-        .await
-    }
 }
 
-impl ExecutorFileSystem for DirectFileSystem {
+impl ExecutorFileSystem for LocalFileSystem {
     fn create_patch_parents<'a>(
         &'a self,
         path: &'a PathUri,
@@ -272,13 +119,50 @@ impl ExecutorFileSystem for DirectFileSystem {
         })
     }
 
+    fn discovery_identity(&self) -> Option<FileSystemDiscoveryIdentity> {
+        Some(self.discovery_identity.clone())
+    }
+
+    fn read_regular_file<'a>(
+        &'a self,
+        path: &'a PathUri,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, RegularFileRead> {
+        Box::pin(async move {
+            let path = path.to_abs_path()?;
+            let opened = run_cancellable_file_system_task(move |cancel| {
+                let (metadata, _) = metadata_following_links(path.as_path())?;
+                if !metadata.is_file() {
+                    return Ok(None);
+                }
+                check_file_system_cancelled(&cancel)?;
+                Ok(Some(regular_file::open_sync(path.as_path())))
+            })
+            .await?;
+            let Some(opened) = opened else {
+                return Ok(RegularFileRead::NotRegular);
+            };
+            let result = match opened {
+                Ok((file, metadata)) => {
+                    read_file_payload_capped(
+                        tokio::fs::File::from_std(file),
+                        metadata.len(),
+                        MAX_READ_FILE_BYTES,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            Ok(RegularFileRead::Selected(result))
+        })
+    }
+
     fn read_directory_page<'a>(
         &'a self,
         path: &'a PathUri,
         options: ReadDirectoryPageOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryPage> {
-        let _ = sandbox;
         directory_page::read_directory_page(path, options)
     }
 
@@ -288,10 +172,9 @@ impl ExecutorFileSystem for DirectFileSystem {
         start: u64,
         len: usize,
         expected_revision: Option<&'a str>,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, codex_file_system::FileRangeRead> {
         Box::pin(async move {
-            let _ = sandbox;
             if !(1..=codex_file_system::FILE_RANGE_MAX_BYTES).contains(&len)
                 || start.checked_add(len as u64).is_none()
             {
@@ -313,10 +196,9 @@ impl ExecutorFileSystem for DirectFileSystem {
         &'a self,
         path: &'a PathUri,
         include_text_diagnostics: bool,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<codex_file_system::FileDigest>> {
         Box::pin(async move {
-            let _ = sandbox;
             let path = path.to_abs_path()?;
             run_cancellable_file_system_task(move |cancel| {
                 checksum_file_sync(path.as_path(), include_text_diagnostics, &cancel)
@@ -329,7 +211,7 @@ impl ExecutorFileSystem for DirectFileSystem {
         &'a self,
         path: &'a PathUri,
         options: WalkOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, WalkOutcome> {
         Box::pin(async move {
             // A no-follow walk pins its root chain once and holds it until the
@@ -342,30 +224,28 @@ impl ExecutorFileSystem for DirectFileSystem {
             } else {
                 pin_walk_root(path).await
             };
-            self.walk_via_directory_reads(path, options, sandbox).await
+            self.walk_via_directory_reads(path, options, None).await
         })
     }
 
-    /// Every request in one blocking task, in order, with the trait default's
-    /// per-request semantics (guarded metadata probes, stored-name lookup and
-    /// canonicalization); parent canonicalization is shared across candidates.
+    /// Every request in one blocking task, in order (guarded metadata probes,
+    /// stored-name lookup and canonicalization); parent canonicalization is
+    /// shared across candidates.
     fn lookup_batch<'a>(
         &'a self,
         requests: &'a [codex_file_system::FileSystemLookup],
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Vec<codex_file_system::FileSystemLookupResult>> {
-        let _ = sandbox;
         Box::pin(lookup_batch_direct(requests))
     }
 
-    /// The trait default's ordered probe sequence in one blocking task instead
-    /// of one guarded task per PATH x PATHEXT candidate.
+    /// The ordered probe sequence in one blocking task instead of one guarded
+    /// task per PATH x PATHEXT candidate.
     fn first_regular_file<'a>(
         &'a self,
         candidates: &'a [PathUri],
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<PathUri>> {
-        let _ = sandbox;
         Box::pin(async move {
             let candidates = candidates.to_vec();
             run_cancellable_file_system_task(move |cancel| {
@@ -375,26 +255,15 @@ impl ExecutorFileSystem for DirectFileSystem {
         })
     }
 
-    fn mutate_file_if_matches<'a>(
-        &'a self,
-        path: &'a PathUri,
-        expected: Option<Vec<u8>>,
-        replacement: Option<Vec<u8>>,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, codex_file_system::FileMutationOutcome> {
-        self.mutate_file_if_matches_with_retention(path, expected, replacement, codex_file_system::FileMutationRetention::None, sandbox)
-    }
-
     fn mutate_file_if_matches_with_retention<'a>(
         &'a self,
         path: &'a PathUri,
         expected: Option<Vec<u8>>,
         replacement: Option<Vec<u8>>,
         retention: codex_file_system::FileMutationRetention,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, codex_file_system::FileMutationOutcome> {
         Box::pin(async move {
-            let _ = sandbox;
             let path = path.to_abs_path()?;
             // Like ordinary writes, this owned worker must finish after caller
             // cancellation so publication/recovery can be reconciled truthfully.
@@ -432,10 +301,9 @@ impl ExecutorFileSystem for DirectFileSystem {
     fn directory_case_sensitive<'a>(
         &'a self,
         path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<bool>> {
         Box::pin(async move {
-            let _ = sandbox;
             let path = path.to_abs_path()?;
             run_cancellable_file_system_task(move |cancel| {
                 check_file_system_cancelled(&cancel)?;
@@ -448,12 +316,9 @@ impl ExecutorFileSystem for DirectFileSystem {
     fn gitignore_case_sensitive<'a>(
         &'a self,
         repository: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<bool>> {
         Box::pin(async move {
-            if sandbox.is_some() {
-                return Ok(None);
-            }
             codex_git_utils::repository_ignore_case(repository.to_path_buf()).await
                 .map(|ignore_case| Some(!ignore_case))
                 .map_err(std::io::Error::other)
@@ -463,28 +328,45 @@ impl ExecutorFileSystem for DirectFileSystem {
     fn canonicalize<'a>(
         &'a self,
         path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, PathUri> {
-        Box::pin(DirectFileSystem::canonicalize(self, path, sandbox))
+        Box::pin(async move {
+            let path = path.to_abs_path()?;
+            let canonicalized =
+                AbsolutePathBuf::from_absolute_path(tokio::fs::canonicalize(path.as_path()).await?)?;
+            Ok(PathUri::from_abs_path(&canonicalized))
+        })
     }
 
     fn read_file<'a>(
         &'a self,
         path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Vec<u8>> {
-        Box::pin(DirectFileSystem::read_file(self, path, sandbox))
+        Box::pin(async move {
+            let path = path.to_abs_path()?;
+            let (file, metadata) = regular_file::open_with_metadata(path.as_path()).await?;
+            read_file_payload_capped(file, metadata.len(), MAX_READ_FILE_BYTES).await
+        })
     }
 
     fn read_file_bounded<'a>(
         &'a self,
         path: &'a PathUri,
         max_bytes: usize,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<Vec<u8>>> {
-        Box::pin(DirectFileSystem::read_file_bounded(
-            self, path, max_bytes, sandbox,
-        ))
+        Box::pin(async move {
+            let path = path.to_abs_path()?;
+            run_cancellable_file_system_task(move |cancel| {
+                read_bounded_file_sync(
+                    || regular_file::open_sync(path.as_path()),
+                    max_bytes,
+                    &cancel,
+                )
+            })
+            .await
+        })
     }
 
     fn read_file_bounded_with_source<'a>(
@@ -510,28 +392,58 @@ impl ExecutorFileSystem for DirectFileSystem {
         path: &'a PathUri,
         root: &'a PathUri,
         max_bytes: usize,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<Vec<u8>>> {
-        Box::pin(DirectFileSystem::read_file_bounded_confined(
-            self, path, root, max_bytes, sandbox,
-        ))
+        Box::pin(async move {
+            let path = path.to_abs_path()?;
+            let root = root.to_abs_path()?;
+            run_cancellable_file_system_task(move |cancel| {
+                check_file_system_cancelled(&cancel)?;
+                let canonical_root = std::fs::canonicalize(root.as_path())?;
+                let _capture = codex_file_system::guard_patch_read(path.as_path())?;
+                let canonical_path = std::fs::canonicalize(path.as_path())?;
+                if !canonical_path.starts_with(&canonical_root) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "file resolves outside the confined root",
+                    ));
+                }
+                read_bounded_file_sync(
+                    || {
+                        codex_file_system::open_confined_file_with_metadata(
+                            &canonical_root,
+                            &canonical_path,
+                        )
+                    },
+                    max_bytes,
+                    &cancel,
+                )
+            })
+            .await
+        })
     }
 
     fn read_file_stream<'a>(
         &'a self,
         path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileSystemReadStream> {
-        Box::pin(DirectFileSystem::read_file_stream(self, path, sandbox))
+        Box::pin(async move {
+            let file = self.open_file_for_read(path).await?;
+            Ok(FileSystemReadStream::new(ReaderStream::with_capacity(
+                file,
+                FILE_READ_CHUNK_SIZE,
+            )))
+        })
     }
 
     fn read_file_metadata_stream<'a>(
         &'a self,
         path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileSystemReadStream> {
         Box::pin(async move {
-            let file = self.open_file_for_read(path, sandbox).await?;
+            let file = self.open_file_for_read(path).await?;
             if file.metadata().await?.len() > MAX_READ_FILE_BYTES {
                 return Err(file_too_large_error(MAX_READ_FILE_BYTES));
             }
@@ -546,50 +458,77 @@ impl ExecutorFileSystem for DirectFileSystem {
         &'a self,
         path: &'a PathUri,
         contents: Vec<u8>,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()> {
-        Box::pin(DirectFileSystem::write_file(self, path, contents, sandbox))
+        Box::pin(mutations::write_file(path, contents))
     }
 
     fn create_directory<'a>(
         &'a self,
         path: &'a PathUri,
         options: CreateDirectoryOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()> {
-        Box::pin(DirectFileSystem::create_directory(
-            self, path, options, sandbox,
-        ))
+        Box::pin(mutations::create_directory(path, options))
     }
 
     fn get_metadata<'a>(
         &'a self,
         path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileMetadata> {
-        Box::pin(DirectFileSystem::get_metadata(self, path, sandbox))
+        Box::pin(async move {
+            let path = path.to_abs_path()?;
+            // One blocking task. A path that is not a link is its own target, so
+            // only links need a second, target-following query.
+            let (metadata, is_symlink) =
+                tokio::task::spawn_blocking(move || metadata_following_links(path.as_path()))
+            .await
+            .map_err(io::Error::other)??;
+            Ok(file_metadata(&metadata, is_symlink))
+        })
     }
 
     fn read_directory<'a>(
         &'a self,
         path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Vec<ReadDirectoryEntry>> {
-        Box::pin(DirectFileSystem::read_directory(self, path, sandbox))
+        Box::pin(async move {
+            let path = path.to_abs_path()?;
+            run_cancellable_file_system_task(move |cancel| {
+                read_directory_sync(path.as_path(), None, &cancel, true, directory_entry)
+            })
+            .await
+            .map(|outcome| outcome.entries)
+        })
     }
 
     fn read_directory_bounded<'a>(
         &'a self,
         path: &'a PathUri,
         max_entries: usize,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome> {
-        Box::pin(DirectFileSystem::read_directory_bounded(
-            self,
-            path,
-            max_entries,
-            sandbox,
-        ))
+        Box::pin(async move {
+            if max_entries == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "bounded directory read limit must be greater than zero",
+                ));
+            }
+            let path = path.to_abs_path()?;
+            run_cancellable_file_system_task(move |cancel| {
+                read_directory_sync(
+                    path.as_path(),
+                    Some(max_entries),
+                    &cancel,
+                    true,
+                    directory_entry,
+                )
+            })
+            .await
+        })
     }
 
     fn read_directory_bounded_for_walk<'a>(
@@ -597,9 +536,9 @@ impl ExecutorFileSystem for DirectFileSystem {
         path: &'a PathUri,
         max_entries: usize,
         include_metadata: bool,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>> {
-        read_directory_for_walk(path, max_entries, include_metadata, sandbox, false)
+        read_directory_for_walk(path, max_entries, include_metadata, false)
     }
 
     fn read_directory_bounded_no_follow_for_walk<'a>(
@@ -607,18 +546,18 @@ impl ExecutorFileSystem for DirectFileSystem {
         path: &'a PathUri,
         max_entries: usize,
         include_metadata: bool,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>> {
-        read_directory_for_walk(path, max_entries, include_metadata, sandbox, true)
+        read_directory_for_walk(path, max_entries, include_metadata, true)
     }
 
     fn remove<'a>(
         &'a self,
         path: &'a PathUri,
         options: RemoveOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()> {
-        Box::pin(DirectFileSystem::remove(self, path, options, sandbox))
+        Box::pin(mutations::remove(path, options))
     }
 
     fn copy<'a>(
@@ -626,15 +565,9 @@ impl ExecutorFileSystem for DirectFileSystem {
         source_path: &'a PathUri,
         destination_path: &'a PathUri,
         options: CopyOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()> {
-        Box::pin(DirectFileSystem::copy(
-            self,
-            source_path,
-            destination_path,
-            options,
-            sandbox,
-        ))
+        Box::pin(mutations::copy(source_path, destination_path, options))
     }
 }
 
@@ -665,7 +598,7 @@ async fn lookup_batch_direct(
     .await
 }
 
-/// [`DirectFileSystem::canonicalize`] without its blocking-pool hop.
+/// [`LocalFileSystem::canonicalize`] without its blocking-pool hop.
 fn canonicalize_sync(path: &PathUri) -> io::Result<PathUri> {
     let path = path.to_abs_path()?;
     let canonical = AbsolutePathBuf::from_absolute_path(std::fs::canonicalize(path.as_path())?)?;
@@ -674,7 +607,7 @@ fn canonicalize_sync(path: &PathUri) -> io::Result<PathUri> {
 
 /// The first candidate that is a regular file, following links, in order;
 /// missing candidates are skipped and any other probe error stops the search.
-/// Same probes as [`DirectFileSystem::get_metadata`] per candidate, then the
+/// Same probes as [`LocalFileSystem::get_metadata`] per candidate, then the
 /// stored file-name case for a non-link match.
 fn first_regular_file_sync(
     candidates: &[PathUri],

@@ -18,7 +18,6 @@ pub use codex_file_system::FileSystemReadStream;
 pub use codex_file_system::FileSystemResult;
 pub use codex_file_system::FileSystemSandboxContext;
 pub use codex_file_system::MAX_WALK_RESPONSE_BYTES;
-pub use codex_file_system::PatchParentPreparation;
 pub use codex_file_system::PatchParentsLease;
 pub use codex_file_system::ReadDirectoryEntry;
 pub use codex_file_system::ReadDirectoryOutcome;

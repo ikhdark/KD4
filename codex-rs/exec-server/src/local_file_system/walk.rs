@@ -13,18 +13,15 @@ use super::read_directory_sync;
 use super::run_cancellable_file_system_task;
 use super::system_time_to_unix_ms;
 use crate::ExecutorFileSystemFuture;
-use crate::FileSystemSandboxContext;
 use crate::ReadDirectoryOutcome;
 
 pub(super) fn read_directory_for_walk<'a>(
     path: &'a PathUri,
     max_entries: usize,
     include_metadata: bool,
-    sandbox: Option<&'a FileSystemSandboxContext>,
     no_follow: bool,
 ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>> {
     Box::pin(async move {
-        let _ = sandbox;
         if max_entries == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

@@ -1,114 +1,100 @@
+//! Owns the operations that change the local disk.
+
 use codex_utils_path_uri::PathUri;
 use std::path::Path;
 use tokio::io;
 use tokio_util::sync::CancellationToken;
 
-use super::DirectFileSystem;
 use super::check_file_system_cancelled;
 use super::run_cancellable_file_system_task;
 use crate::CopyOptions;
 use crate::CreateDirectoryOptions;
 use crate::FileSystemResult;
-use crate::FileSystemSandboxContext;
 use crate::RemoveOptions;
 use std::path::PathBuf;
 
-impl DirectFileSystem {
-    pub(super) async fn write_file(
-        &self,
-        path: &PathUri,
-        contents: Vec<u8>,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<()> {
-        let _ = sandbox;
-        let path = path.to_abs_path()?;
-        tokio::task::spawn_blocking(move || {
-            let paths = codex_file_system::resolve_symlink_write_paths(path.as_path())?;
-            codex_file_system::write_bytes_atomically_without_sync(&paths.write_path, &contents)
-        })
-        .await
-        .map_err(io::Error::other)?
-    }
+pub(super) async fn write_file(
+    path: &PathUri,
+    contents: Vec<u8>,
+) -> FileSystemResult<()> {
+    let path = path.to_abs_path()?;
+    tokio::task::spawn_blocking(move || {
+        let paths = codex_file_system::resolve_symlink_write_paths(path.as_path())?;
+        codex_file_system::write_bytes_atomically_without_sync(&paths.write_path, &contents)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
 
-    pub(super) async fn create_directory(
-        &self,
-        path: &PathUri,
-        options: CreateDirectoryOptions,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<()> {
-        let _ = sandbox;
-        let path = path.to_abs_path()?;
-        if options.recursive {
-            tokio::fs::create_dir_all(path.as_path()).await?;
-        } else {
-            tokio::fs::create_dir(path.as_path()).await?;
+pub(super) async fn create_directory(
+    path: &PathUri,
+    options: CreateDirectoryOptions,
+) -> FileSystemResult<()> {
+    let path = path.to_abs_path()?;
+    if options.recursive {
+        tokio::fs::create_dir_all(path.as_path()).await?;
+    } else {
+        tokio::fs::create_dir(path.as_path()).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn remove(
+    path: &PathUri,
+    options: RemoveOptions,
+) -> FileSystemResult<()> {
+    let path = path.to_abs_path()?;
+    // Metadata and deletion share one worker handoff. Check cancellation
+    // again before the destructive step, as the old await boundary allowed.
+    run_cancellable_file_system_task(move |cancel| {
+        remove_sync(path.as_path(), options, || {
+            check_file_system_cancelled(&cancel)
+        })
+    })
+    .await
+}
+
+pub(super) async fn copy(
+    source_path: &PathUri,
+    destination_path: &PathUri,
+    options: CopyOptions,
+) -> FileSystemResult<()> {
+    let source_path = source_path.to_abs_path()?.into_path_buf();
+    let destination_path = destination_path.to_abs_path()?.into_path_buf();
+    run_cancellable_file_system_task(move |cancel| {
+        let metadata = std::fs::symlink_metadata(source_path.as_path())?;
+        let file_type = metadata.file_type();
+
+        if file_type.is_dir() {
+            if !options.recursive {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "fs/copy requires recursive: true when sourcePath is a directory",
+                ));
+            }
+            let source_root = std::fs::canonicalize(&source_path)?;
+            copy_dir_recursive(&source_path, &destination_path, &source_root, &cancel)?;
+            return Ok(());
         }
-        Ok(())
-    }
 
-    pub(super) async fn remove(
-        &self,
-        path: &PathUri,
-        options: RemoveOptions,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<()> {
-        let _ = sandbox;
-        let path = path.to_abs_path()?;
-        // Metadata and deletion share one worker handoff. Check cancellation
-        // again before the destructive step, as the old await boundary allowed.
-        run_cancellable_file_system_task(move |cancel| {
-            remove_sync(path.as_path(), options, || {
-                check_file_system_cancelled(&cancel)
-            })
-        })
-        .await
-    }
+        if file_type.is_symlink() {
+            check_file_system_cancelled(&cancel)?;
+            copy_symlink(source_path.as_path(), destination_path.as_path())?;
+            return Ok(());
+        }
 
-    pub(super) async fn copy(
-        &self,
-        source_path: &PathUri,
-        destination_path: &PathUri,
-        options: CopyOptions,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<()> {
-        let _ = sandbox;
-        let source_path = source_path.to_abs_path()?.into_path_buf();
-        let destination_path = destination_path.to_abs_path()?.into_path_buf();
-        run_cancellable_file_system_task(move |cancel| {
-            let metadata = std::fs::symlink_metadata(source_path.as_path())?;
-            let file_type = metadata.file_type();
+        if file_type.is_file() {
+            check_file_system_cancelled(&cancel)?;
+            std::fs::copy(source_path.as_path(), destination_path.as_path())?;
+            return Ok(());
+        }
 
-            if file_type.is_dir() {
-                if !options.recursive {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "fs/copy requires recursive: true when sourcePath is a directory",
-                    ));
-                }
-                let source_root = std::fs::canonicalize(&source_path)?;
-                copy_dir_recursive(&source_path, &destination_path, &source_root, &cancel)?;
-                return Ok(());
-            }
-
-            if file_type.is_symlink() {
-                check_file_system_cancelled(&cancel)?;
-                copy_symlink(source_path.as_path(), destination_path.as_path())?;
-                return Ok(());
-            }
-
-            if file_type.is_file() {
-                check_file_system_cancelled(&cancel)?;
-                std::fs::copy(source_path.as_path(), destination_path.as_path())?;
-                return Ok(());
-            }
-
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "fs/copy only supports regular files, directories, and symlinks",
-            ))
-        })
-        .await
-    }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "fs/copy only supports regular files, directories, and symlinks",
+        ))
+    })
+    .await
 }
 
 fn remove_sync(

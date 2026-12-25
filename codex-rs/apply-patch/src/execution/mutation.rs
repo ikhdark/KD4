@@ -327,11 +327,6 @@ pub(super) async fn write_file_with_missing_parent_retry(
                 .downcast_ref::<io::Error>()
                 .is_some_and(|err| err.kind() == io::ErrorKind::NotFound) =>
         {
-            if created_parents.prepared_before_publication {
-                return Err(err).with_context(|| format!(
-                    "Patch destination {path} became unavailable after parent preparation; refusing to acquire additional remote custody during file publication"
-                ));
-            }
             if let Some(parent) = path.parent() {
                 let lease = fs.create_patch_parents(&parent, sandbox).await.map_err(|error| {
                     if matches!(retention, codex_exec_server::FileMutationRetention::GuardedPublish(_))

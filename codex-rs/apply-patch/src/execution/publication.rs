@@ -89,10 +89,6 @@ pub(super) async fn apply_hunks_to_files(
     validate_revision_guards_interruptible(revision_guards, bound, cwd, fs, sandbox, is_cancelled).await?;
     approved.revalidate(fs, sandbox, is_cancelled).await?;
 
-    // Obtain remote parent custody before any hunk is published. A capacity
-    // refusal unwinds only directory leases, never a committed file prefix.
-    created_parents.prepare_remote(hunks, cwd, destinations, fs, sandbox, is_cancelled).await?;
-
     // A failed write may truncate its destination, but failures such as Windows
     // sharing violations leave it unchanged. Reconcile the known source before
     // discarding the exact committed prefix; never infer no mutation from the

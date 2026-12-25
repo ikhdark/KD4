@@ -13,7 +13,6 @@ use crate::ReadDirectoryPageOptions;
 use crate::walk::entry::WalkDirectoryEntry;
 use crate::walk::options::WalkOptions;
 use crate::WalkOutcome;
-use crate::validate_lookup_batch;
 use crate::walk;
 use bytes::Bytes;
 use codex_protocol::models::PermissionProfile;
@@ -59,21 +58,17 @@ pub type FileSystemResult<T> = io::Result<T>;
 pub type ExecutorFileSystemFuture<'a, T> =
     Pin<Box<dyn Future<Output = FileSystemResult<T>> + Send + 'a>>;
 
+/// The default of an operation that the backend must bring itself. It refuses, because an
+/// emulation would lose the guarantee of the operation.
+fn unsupported<'a, T: 'a>(refusal: &'static str) -> ExecutorFileSystemFuture<'a, T> {
+    Box::pin(async move { Err(io::Error::new(io::ErrorKind::Unsupported, refusal)) })
+}
+
 /// Executor-owned custody of directories that did not exist before a patch.
 /// Settlement on success keeps them; rollback may remove only the created
 /// directory identities that are still empty.
 pub trait PatchParentsLease: Send + Sync {
     fn settle(self: Box<Self>, rollback: bool) -> ExecutorFileSystemFuture<'static, ()>;
-}
-
-/// A backend with bounded remote custody prepares it before file publication.
-/// Only missing parents can acquire leases; the caller owns each returned
-/// lease immediately, including when a subsequent preparation fails.
-pub trait PatchParentPreparation: Send + Sync {
-    fn prepare_missing_parent<'a>(
-        &'a self,
-        path: &'a PathUri,
-    ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentsLease>>>;
 }
 
 /// Contents, or a read failure, from a path that was selected as a regular file.
@@ -133,33 +128,6 @@ impl Stream for FileSystemReadStream {
     }
 }
 
-async fn collect_bounded_read(
-    mut stream: FileSystemReadStream,
-    max_bytes: usize,
-) -> FileSystemResult<Option<Vec<u8>>> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
-            return Ok(None);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(Some(bytes))
-}
-
-/// Compatibility implementation for filesystems without a combined read operation.
-pub async fn read_regular_file_via_metadata<F: ExecutorFileSystem + ?Sized>(
-    fs: &F,
-    path: &PathUri,
-    sandbox: Option<&FileSystemSandboxContext>,
-) -> FileSystemResult<RegularFileRead> {
-    if !fs.get_metadata(path, sandbox).await?.is_file {
-        return Ok(RegularFileRead::NotRegular);
-    }
-    Ok(RegularFileRead::Selected(fs.read_file(path, sandbox).await))
-}
-
 /// Process-local identity of a filesystem authority. Keep a clone with any
 /// reusable discovery result, rather than retaining a bare address that could be reused.
 #[derive(Clone, Debug, Default)]
@@ -182,25 +150,13 @@ pub trait ExecutorFileSystem: Send + Sync {
         None
     }
 
-    /// Ordered independent results, including duplicates. Isolation backends
-    /// override this to use one helper/RPC, without changing probe ordering.
+    /// Ordered independent results, including duplicates.
     fn lookup_batch<'a>(
         &'a self,
-        requests: &'a [FileSystemLookup],
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _requests: &'a [FileSystemLookup],
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Vec<FileSystemLookupResult>> {
-        Box::pin(async move {
-            validate_lookup_batch(requests)?;
-            let mut results = Vec::with_capacity(requests.len());
-            for request in requests {
-                let result = match request {
-                    FileSystemLookup::Canonicalize { path } => self.canonicalize(path, sandbox).await.map(Some),
-                    FileSystemLookup::FirstRegularFile { candidates } => self.first_regular_file(candidates, sandbox).await,
-                };
-                results.push(FileSystemLookupResult::from_result(result));
-            }
-            Ok(results)
-        })
+        unsupported("batched path lookups are not supported by this filesystem")
     }
 
     /// Whether native paths name this Codex process's host filesystem. Foreign
@@ -250,10 +206,10 @@ pub trait ExecutorFileSystem: Send + Sync {
     /// entries are never read. Keep probe and selected-file errors separate.
     fn read_regular_file<'a>(
         &'a self,
-        path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _path: &'a PathUri,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, RegularFileRead> {
-        Box::pin(read_regular_file_via_metadata(self, path, sandbox))
+        unsupported("selected regular-file reads are not supported by this filesystem")
     }
 
     /// Reads a file as a stream of chunks no larger than [`FILE_READ_CHUNK_SIZE`].
@@ -263,20 +219,13 @@ pub trait ExecutorFileSystem: Send + Sync {
         sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileSystemReadStream>;
 
-    /// Metadata-only consumer stream with the same accepted size/sandbox policy
-    /// as `read_file`. Implementations may stream; the safe default preserves
-    /// custom collecting readers rather than bypassing their admission limits.
+    /// Metadata-only consumer stream with the same accepted size as `read_file`.
     fn read_file_metadata_stream<'a>(
         &'a self,
-        path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _path: &'a PathUri,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileSystemReadStream> {
-        Box::pin(async move {
-            let bytes = Bytes::from(self.read_file(path, sandbox).await?);
-            Ok(FileSystemReadStream::new(futures::stream::once(
-                std::future::ready(Ok(bytes)),
-            )))
-        })
+        unsupported("metadata-only file streams are not supported by this filesystem")
     }
 
     /// Read at most FILE_RANGE_MAX_BYTES at an absolute byte offset. The backend
@@ -286,19 +235,13 @@ pub trait ExecutorFileSystem: Send + Sync {
     /// the file or by returning an unversioned stream.
     fn read_file_range<'a>(
         &'a self,
-        path: &'a PathUri,
-        start: u64,
-        len: usize,
-        expected_revision: Option<&'a str>,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _path: &'a PathUri,
+        _start: u64,
+        _len: usize,
+        _expected_revision: Option<&'a str>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileRangeRead> {
-        Box::pin(async move {
-            let _ = (path, start, len, expected_revision, sandbox);
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "revision-bound byte ranges are not supported by this filesystem",
-            ))
-        })
+        unsupported("revision-bound byte ranges are not supported by this filesystem")
     }
 
     /// Hash every byte of one opened regular file with SHA-256 in a single
@@ -308,123 +251,58 @@ pub trait ExecutorFileSystem: Send + Sync {
     /// reads or by collecting the file.
     fn checksum_file<'a>(
         &'a self,
-        path: &'a PathUri,
-        include_text_diagnostics: bool,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _path: &'a PathUri,
+        _include_text_diagnostics: bool,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<FileDigest>> {
-        Box::pin(async move {
-            let _ = (path, include_text_diagnostics, sandbox);
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "streaming file checksums are not supported by this filesystem",
-            ))
-        })
+        unsupported("streaming file checksums are not supported by this filesystem")
     }
 
     /// The first candidate that is a regular file (following links), in order,
     /// spelled with its stored file-name case when the backend reports it.
     /// Missing candidates are skipped; any other probe error stops the search.
-    /// Backends with per-operation isolation costs must override this to probe
-    /// the whole list under one policy decision.
     fn first_regular_file<'a>(
         &'a self,
-        candidates: &'a [PathUri],
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _candidates: &'a [PathUri],
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<PathUri>> {
-        Box::pin(async move {
-            for candidate in candidates {
-                let probe = self.get_metadata(candidate, sandbox).await;
-                let Some(metadata) = crate::regular_file_candidate(candidate, probe)? else {
-                    continue;
-                };
-                let path = if metadata.is_symlink {
-                    candidate.clone()
-                } else {
-                    crate::stored_file_spelling(candidate, self.canonicalize(candidate, sandbox).await)
-                };
-                return Ok(Some(path));
-            }
-            Ok(None)
-        })
+        unsupported("regular-file probes are not supported by this filesystem")
     }
 
     /// Performs two bounded reads and returns at most `max_bytes` when they agree.
     ///
-    /// The default checks byte agreement, not atomicity or stable object identity.
     /// Returns `None` if the file exceeds the limit or two bounded reads do not
-    /// return identical bytes. Implementations that can also inspect native file
-    /// metadata or identity should override this method to reject replacements
-    /// and changes observed during either read.
+    /// return identical bytes. Replacements and changes observed during either
+    /// read are rejected.
     fn read_file_bounded<'a>(
         &'a self,
-        path: &'a PathUri,
-        max_bytes: usize,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _path: &'a PathUri,
+        _max_bytes: usize,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<Vec<u8>>> {
-        self.read_file_bounded_via_streams(path, max_bytes, sandbox)
+        unsupported("bounded file reads are not supported by this filesystem")
     }
 
     /// A bounded acquisition with optional opened-object provenance. Absence of
     /// that provenance must not be used to certify a canonical inspection target.
     fn read_file_bounded_with_source<'a>(
         &'a self,
-        path: &'a PathUri,
-        max_bytes: usize,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _path: &'a PathUri,
+        _max_bytes: usize,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<std::path::PathBuf>)>> {
-        Box::pin(async move {
-            Ok(self
-                .read_file_bounded(path, max_bytes, sandbox)
-                .await?
-                .map(|bytes| (bytes, None)))
-        })
+        unsupported("bounded file reads are not supported by this filesystem")
     }
 
     /// Stable snapshot with opened-source identity, rejecting links in every
     /// path component. Backends without pinned opens must not fall back.
     fn read_file_bounded_no_follow<'a>(
         &'a self,
-        path: &'a PathUri,
-        max_bytes: usize,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _path: &'a PathUri,
+        _max_bytes: usize,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<std::path::PathBuf>)>> {
-        Box::pin(async move {
-            let _ = (path, max_bytes, sandbox);
-            Err(io::Error::new(io::ErrorKind::Unsupported, "no-follow reads unsupported"))
-        })
-    }
-
-    /// Performs the default bounded read using two [`Self::read_file_stream`] passes.
-    ///
-    /// Overrides can use this when a backend lacks a native bounded read.
-    fn read_file_bounded_via_streams<'a>(
-        &'a self,
-        path: &'a PathUri,
-        max_bytes: usize,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, Option<Vec<u8>>> {
-        Box::pin(async move {
-            let Some(first) =
-                collect_bounded_read(self.read_file_stream(path, sandbox).await?, max_bytes)
-                    .await?
-            else {
-                return Ok(None);
-            };
-            let mut stream = self.read_file_stream(path, sandbox).await?;
-            let mut offset = 0usize;
-            let mut matches = true;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
-                if chunk.len() > max_bytes.saturating_sub(offset) {
-                    return Ok(None);
-                }
-                let end = offset + chunk.len();
-                matches &= first.get(offset..end) == Some(chunk.as_ref());
-                offset = end;
-                // Continue after a mismatch so later I/O errors are still surfaced.
-            }
-            Ok((matches && offset == first.len()).then_some(first))
-        })
+        unsupported("no-follow reads unsupported")
     }
 
     /// Reads a stable bounded snapshot while keeping every open beneath `root`.
@@ -433,18 +311,12 @@ pub trait ExecutorFileSystem: Send + Sync {
     /// opened-handle, or server-side confinement. The default fails closed.
     fn read_file_bounded_confined<'a>(
         &'a self,
-        path: &'a PathUri,
-        root: &'a PathUri,
-        max_bytes: usize,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _path: &'a PathUri,
+        _root: &'a PathUri,
+        _max_bytes: usize,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<Vec<u8>>> {
-        Box::pin(async move {
-            let _ = (path, root, max_bytes, sandbox);
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "confined bounded reads are not implemented by this filesystem",
-            ))
-        })
+        unsupported("confined bounded reads are not implemented by this filesystem")
     }
 
     /// Reads a file and decodes it as UTF-8 text.
@@ -528,57 +400,30 @@ pub trait ExecutorFileSystem: Send + Sync {
         replacement: Option<Vec<u8>>,
         sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileMutationOutcome> {
-        Box::pin(async move {
-            let _ = (path, expected, replacement, sandbox);
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "conditional file mutation is not supported by this filesystem",
-            ))
-        })
+        self.mutate_file_if_matches_with_retention(path, expected, replacement, FileMutationRetention::None, sandbox)
     }
 
-    /// Retained-object settlement must run in the same executor and sandbox as
-    /// deletion. Unsupported peers fail closed, never recreate from bytes.
+    /// Like [`Self::mutate_file_if_matches`], with a rule for the replaced or
+    /// deleted object. Never recreate a retained object from bytes.
     fn mutate_file_if_matches_with_retention<'a>(
         &'a self,
-        path: &'a PathUri,
-        expected: Option<Vec<u8>>,
-        replacement: Option<Vec<u8>>,
-        retention: FileMutationRetention,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, FileMutationOutcome> {
-        Box::pin(async move {
-            if retention == FileMutationRetention::None {
-                self.mutate_file_if_matches(path, expected, replacement, sandbox).await
-            } else {
-                Err(io::Error::new(io::ErrorKind::Unsupported, "retained file mutation is not supported by this filesystem"))
-            }
-        })
-    }
-
-    /// Open a connection-bound preparation when the backend needs all
-    /// parent custody admitted before file writes. Other backends keep
-    /// on-demand creation; this operation must not create directories.
-    fn begin_patch_parent_preparation<'a>(
-        &'a self,
+        _path: &'a PathUri,
+        _expected: Option<Vec<u8>>,
+        _replacement: Option<Vec<u8>>,
+        _retention: FileMutationRetention,
         _sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentPreparation>>> {
-        Box::pin(async { Ok(None) })
+    ) -> ExecutorFileSystemFuture<'a, FileMutationOutcome> {
+        unsupported("conditional file mutation is not supported by this filesystem")
     }
 
-    /// Ensure a patch destination's parent tree exists. Backends without
-    /// native directory custody retain their original create behavior and
-    /// return no rollback lease rather than guessing ownership.
+    /// Ensure a patch destination's parent tree exists. The lease owns the
+    /// directories that were created; there is none when nothing was missing.
     fn create_patch_parents<'a>(
         &'a self,
-        path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _path: &'a PathUri,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentsLease>>> {
-        Box::pin(async move {
-            self.create_directory(path, CreateDirectoryOptions { recursive: true }, sandbox)
-                .await?;
-            Ok(None)
-        })
+        unsupported("parent directory custody is not supported by this filesystem")
     }
 
     fn create_directory<'a>(
@@ -607,17 +452,11 @@ pub trait ExecutorFileSystem: Send + Sync {
     /// [`Self::read_directory`] would not enforce the producer-side bound.
     fn read_directory_bounded<'a>(
         &'a self,
-        path: &'a PathUri,
-        max_entries: usize,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _path: &'a PathUri,
+        _max_entries: usize,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome> {
-        Box::pin(async move {
-            let _ = (path, max_entries, sandbox);
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "bounded directory reads are not implemented by this filesystem",
-            ))
-        })
+        unsupported("bounded directory reads are not implemented by this filesystem")
     }
 
     /// Read one bounded page; never interpret its cursor as an operational path.
@@ -627,59 +466,31 @@ pub trait ExecutorFileSystem: Send + Sync {
         _options: ReadDirectoryPageOptions,
         _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryPage> {
-        Box::pin(async {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "directory paging is not implemented by this filesystem",
-            ))
-        })
+        unsupported("directory paging is not implemented by this filesystem")
     }
 
     /// Like [`Self::read_directory_bounded`], optionally retaining link-aware
-    /// metadata already obtained during enumeration. Backends without that
-    /// information retain the walker's bounded metadata-probe fallback.
+    /// metadata already obtained during enumeration.
     fn read_directory_bounded_for_walk<'a>(
         &'a self,
-        path: &'a PathUri,
-        max_entries: usize,
+        _path: &'a PathUri,
+        _max_entries: usize,
         _include_metadata: bool,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>> {
-        Box::pin(async move {
-            let batch = self
-                .read_directory_bounded(path, max_entries, sandbox)
-                .await?;
-            Ok(ReadDirectoryOutcome {
-                entries: batch
-                    .entries
-                    .into_iter()
-                    .map(|entry| WalkDirectoryEntry::Entry {
-                        file_name: entry.file_name,
-                        metadata: None,
-                    })
-                    .collect(),
-                entries_examined: batch.entries_examined,
-                limit_reached: batch.limit_reached,
-            })
-        })
+        unsupported("bounded directory reads are not implemented by this filesystem")
     }
 
     /// Bounded enumeration that pins the directory and its ancestors without
     /// following redirects. Unsupported backends must refuse, never lstat/read_dir.
     fn read_directory_bounded_no_follow_for_walk<'a>(
         &'a self,
-        path: &'a PathUri,
-        max_entries: usize,
-        include_metadata: bool,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _path: &'a PathUri,
+        _max_entries: usize,
+        _include_metadata: bool,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>> {
-        Box::pin(async move {
-            let _ = (path, max_entries, include_metadata, sandbox);
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "no-follow directory enumeration is not supported by this filesystem",
-            ))
-        })
+        unsupported("no-follow directory enumeration is not supported by this filesystem")
     }
 
     /// Recursively lists descendants, optionally following directory symlinks.
