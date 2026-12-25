@@ -7,7 +7,6 @@ use codex_protocol::artifact::{ClassificationKind, ReadMode, SelectionStatus, To
 use serde_json::Value;
 
 use super::exact_byte_selector_key;
-use super::receipts;
 use super::structured::compact_structured_row;
 use super::unique_indices;
 use super::unique_match;
@@ -185,7 +184,7 @@ pub(super) fn compact_printed_read(
     compact_printed_search_matches(object);
     if complete_read && tool.name == "read_file" {
         compact_original_readback_digest(object);
-        receipts::line_coverage(raw, object);
+        line_coverage(raw, object);
     }
     // Print exact aliases once, without changing native/direct receipts.
     // Only omit an alias when its matching primary field remains visible.

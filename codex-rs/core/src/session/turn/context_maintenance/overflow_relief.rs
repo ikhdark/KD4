@@ -122,20 +122,20 @@ pub(in crate::session::turn) async fn relieve_refused_request(
         EarlyCheckpoint::None
     } else {
         EarlyCheckpoint::of(
-            &mut *ahead, &sess, &turn_context, /*limit_reached*/ true,
+            &mut *ahead, sess, turn_context, /*limit_reached*/ true,
         ).await
     };
     let relief = match run_auto_compact(
-        &sess,
-        Arc::clone(&step_context),
+        sess,
+        Arc::clone(step_context),
         client_session,
-        Some(Arc::clone(&world_state)),
+        Some(Arc::clone(world_state)),
         CompactionReason::ContextLimit,
         CompactionPhase::MidTurn,
         !state.subagent_context_budget_reached,
         retire_consumed_outputs,
         early,
-        &cancellation_token,
+        cancellation_token,
     )
     .await
     {
@@ -151,7 +151,7 @@ pub(in crate::session::turn) async fn relieve_refused_request(
             if matches!(err, CodexErr::TurnAborted) {
                 return Err(err);
             }
-            sess.report_turn_codex_error(&turn_context, &err).await;
+            sess.report_turn_codex_error(turn_context, &err).await;
             return Ok(RefusedRequestRelief::EndTurn);
         }
     };
@@ -175,13 +175,13 @@ pub(in crate::session::turn) async fn relieve_refused_request(
     // Only an applied summary creates a compaction continuation.
     if relief == ContextPressureRelief::Compaction {
         if let Some(id) = state.unsampled_checkpoint.take() {
-            crate::session::workflow_checkpoint::rearm_lost_workflow_checkpoint(&sess, id).await;
+            crate::session::workflow_checkpoint::rearm_lost_workflow_checkpoint(sess, id).await;
         }
         state.pending_continuation_cause = Some(ContinuationCause::Compaction);
     }
     if relief.counts_as_context_pressure_event() {
         state.subagent_context_budget_reached |= observe_context_pressure_event(
-            &turn_context,
+            turn_context,
             logical_generation_budget,
         );
     }
@@ -213,16 +213,16 @@ pub(in crate::session::turn) async fn relieve_refused_checkpoint(
         return Ok(RefusedRequestRelief::EndTurn);
     }
     match run_auto_compact(
-        &sess,
-        Arc::clone(&step_context),
+        sess,
+        Arc::clone(step_context),
         client_session,
-        Some(Arc::clone(&world_state)),
+        Some(Arc::clone(world_state)),
         CompactionReason::ContextLimit,
         CompactionPhase::MidTurn,
         /*allow_remote*/ true,
         ConsumedOutputRetirement::Unavailable,
         EarlyCheckpoint::None,
-        &cancellation_token,
+        cancellation_token,
     )
     .await
     {
@@ -230,12 +230,12 @@ pub(in crate::session::turn) async fn relieve_refused_checkpoint(
         Err(err @ CodexErr::TurnAborted) => return Err(err),
         Err(err) => {
             info!(target: LOG_TARGET, "Compaction after a refused early checkpoint failed: {err:#}");
-            sess.report_turn_codex_error(&turn_context, &refusal).await;
+            sess.report_turn_codex_error(turn_context, &refusal).await;
             return Ok(RefusedRequestRelief::EndTurn);
         }
     }
     if let Some(id) = state.unsampled_checkpoint.take() {
-        crate::session::workflow_checkpoint::rearm_lost_workflow_checkpoint(&sess, id).await;
+        crate::session::workflow_checkpoint::rearm_lost_workflow_checkpoint(sess, id).await;
     }
     // A refused request for the final answer stays one.
     state.pending_generation_request = generation_request

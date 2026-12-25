@@ -403,7 +403,7 @@ impl PlanHandler {
                 // Reuse turn-local state; a later resolution must not discard an
                 // already finalized candidate before the terminal owner accepts it.
                 let _ = turn.extension_data.get_or_init(
-                    crate::stream_events_utils::DeferredFinalOutput::default,
+                    crate::output_item_completion::DeferredFinalOutput::default,
                 );
             }
             match update.effect {

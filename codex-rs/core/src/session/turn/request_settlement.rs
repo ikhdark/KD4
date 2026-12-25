@@ -20,7 +20,7 @@ use crate::session::turn_execution::SamplingRequestBaselines;
 use crate::session::turn_execution::SamplingRequestSettledState;
 use crate::session::turn_execution::SamplingRequestSignalCollector;
 use crate::session::turn_execution::TurnExecutionControl;
-use crate::stream_events_utils::FinalizedAssistantOutput;
+use crate::output_item_completion::FinalizedAssistantOutput;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::parallel::required_terminal::RequiredToolTerminal;
 
@@ -74,26 +74,26 @@ pub(super) async fn settle_request_evidence(
             || prior_delivery.is_some()
             || request_signals.has_native_completion_candidate();
         turn_execution.refresh_plan_for_settlement(
-            &sess, &turn_context, plan, completion_possible,
-        ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
+            sess, turn_context, plan, completion_possible,
+        ).or_cancel(cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
     } else {
         turn_execution.refresh_plan(plan);
     }
-    let fresh_failure = turn_execution.settle(&request_signals, &background_completions);
+    let fresh_failure = turn_execution.settle(request_signals, background_completions);
     turn_context.interventions.generation_completed(
         std::time::Instant::now(),
         assistant_output.as_ref().is_some_and(|output| !output.text.trim().is_empty()),
         fresh_failure,
     );
-    let rework_only = if fresh_failure || request_baselines.has_patch_effect(&settled_state) {
+    let rework_only = if fresh_failure || request_baselines.has_patch_effect(settled_state) {
         turn_diff_tracker.lock().await.settle_edit_audit(fresh_failure)
     } else {
         false
     };
     let (progress_kinds, progressed) = turn_execution.observe_progress(
-        &request_baselines,
-        &request_signals,
-        &settled_state,
+        request_baselines,
+        request_signals,
+        settled_state,
         rework_only,
     );
     if let Some((guard, changed)) = turn_execution.take_guard_notice_outcome() {
@@ -128,13 +128,13 @@ pub(super) async fn observe_sampled_output(
     cancellation_token: &CancellationToken,
 ) -> CodexResult<SampledOutput> {
     let terminal_feedback = sess
-        .settle_extension_terminal_intents(&turn_extension_data)
-        .or_cancel(&cancellation_token)
+        .settle_extension_terminal_intents(turn_extension_data)
+        .or_cancel(cancellation_token)
         .await
         .map_err(|_| CodexErr::TurnAborted)??;
     let has_terminal_feedback = !terminal_feedback.is_empty();
     for text in terminal_feedback {
-        record_developer_steering(&sess, &turn_context, "terminal_feedback", text).await?;
+        record_developer_steering(sess, turn_context, "terminal_feedback", text).await?;
     }
     let output_revision = turn_execution
         .baselines_with_tool_exposure_revision(
@@ -148,7 +148,7 @@ pub(super) async fn observe_sampled_output(
         final_message_candidate,
         output_revision,
         !tool_result_continuation,
-        no_prose_authorized(&turn_context),
+        no_prose_authorized(turn_context),
     );
     if let Some(evidence) = request_signals.completion_evidence_key() {
         state.completion_evidence = Some(evidence);

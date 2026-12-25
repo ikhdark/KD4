@@ -158,6 +158,7 @@ async fn handoff(
     Ok(Handoff::Resume)
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum BlockedPlanStop {
     Resume,
     Finish(TurnTaskResult),
@@ -190,11 +191,11 @@ pub(super) async fn stop_on_required_tool(
             && logical_generation_budget.has_regular_generation_capacity()
         {
             match handoff(
-                &sess, &turn_context, step_context.user_intent_epoch,
-                None, &cancellation_token,
+                sess, turn_context, step_context.user_intent_epoch,
+                None, cancellation_token,
             ).await? {
                 Handoff::Resume => {
-                    state.output_state.discard_held_answer(&turn_context, &mut state.last_agent_message);
+                    state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
                     state.pending_generation_request = None;
                     state.pending_continuation_cause = Some(ContinuationCause::PendingInput);
                     return Ok(BlockedPlanStop::Resume);
@@ -202,7 +203,7 @@ pub(super) async fn stop_on_required_tool(
                 Handoff::Stop(detail) => {
                     required_tool_terminal.message.push('\n');
                     required_tool_terminal.message.push_str(&detail);
-                    sess.send_event(&turn_context, EventMsg::Warning(WarningEvent {
+                    sess.send_event(turn_context, EventMsg::Warning(WarningEvent {
                         message: required_tool_terminal.message.clone(),
                     })).await;
                 }
@@ -216,7 +217,7 @@ pub(super) async fn stop_on_required_tool(
         if !blocked {
             let error = CodexErrorInfo::Other;
             sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone()).await;
-            sess.send_event(&turn_context, EventMsg::Error(ErrorEvent {
+            sess.send_event(turn_context, EventMsg::Error(ErrorEvent {
                 message: required_tool_terminal.message.clone(),
                 codex_error_info: Some(error),
             })).await;
@@ -251,9 +252,9 @@ pub(super) async fn stop_on_missing_prerequisite(
     // Consume a report at its own settlement, not after a later
     // generation or newly admitted input changes the turn.
     let blocked = turn_execution.take_blocked_prerequisite(
-        &step_context,
+        step_context,
         sess.input_queue.incorporated_user_intent_epoch(),
-    ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
+    ).or_cancel(cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
     if !has_pending_input
         && allows_ordinary_final_reconciliation()
         && let Some(blocked) = blocked
@@ -264,11 +265,11 @@ pub(super) async fn stop_on_missing_prerequisite(
         let mut terminal = blocked.terminal();
         if logical_generation_budget.has_regular_generation_capacity() {
             match handoff(
-                &sess, &turn_context, step_context.user_intent_epoch,
-                Some((blocked.plan_call_id(), blocked.question())), &cancellation_token,
+                sess, turn_context, step_context.user_intent_epoch,
+                Some((blocked.plan_call_id(), blocked.question())), cancellation_token,
             ).await? {
                 Handoff::Resume => {
-                    state.output_state.discard_held_answer(&turn_context, &mut state.last_agent_message);
+                    state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
                     state.pending_generation_request = None;
                     state.pending_continuation_cause = Some(ContinuationCause::PendingInput);
                     return Ok(BlockedPlanStop::Resume);
@@ -276,7 +277,7 @@ pub(super) async fn stop_on_missing_prerequisite(
                 Handoff::Stop(detail) => terminal.message = detail,
             }
         }
-        sess.send_event(&turn_context, EventMsg::Warning(WarningEvent {
+        sess.send_event(turn_context, EventMsg::Warning(WarningEvent {
             message: terminal.message.clone(),
         })).await;
         let mut assessment = turn_execution.obligation_stop_assessment(

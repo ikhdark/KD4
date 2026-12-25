@@ -2,6 +2,7 @@
 
 use serde_json::Value as JsonValue;
 
+#[allow(clippy::type_complexity)]
 pub(super) fn scan_added_lines(
     diagnostics: &mut Vec<JsonValue>,
     syntax_changes: std::collections::BTreeMap<

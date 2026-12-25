@@ -12,9 +12,9 @@ use super::admission::admission_only_artifact_is_profitable;
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn persist_canonical(
     essential_inline: &Value,
-    origin_call_id: &String,
-    codex_home: &std::path::PathBuf,
-    thread_id: &String,
+    origin_call_id: &str,
+    codex_home: &std::path::Path,
+    thread_id: &str,
     canonical: &CanonicalToolResult,
     canonical_artifact_required: bool,
     recovery_owner: Option<Arc<crate::session::Session>>,
@@ -23,8 +23,8 @@ pub(super) async fn persist_canonical(
     let lazy_inline_admission = materialization == ProjectionMaterialization::AdmissionOnly
         && !canonical_artifact_required
         && !admission_only_artifact_is_profitable(canonical);
-    let persisted_artifact =
-        if (materialization == ProjectionMaterialization::InlineCarrier && recovery_owner.is_none())
+    
+    if (materialization == ProjectionMaterialization::InlineCarrier && recovery_owner.is_none())
             || lazy_inline_admission {
             None
         } else {
@@ -34,7 +34,7 @@ pub(super) async fn persist_canonical(
                 .map(str::to_owned);
             let mut artifact_created = recovery_owner.is_some() || existing_artifact_id.is_none();
             let artifact = if let Some(owner) = recovery_owner {
-                owner.create_source_snapshot_artifact(origin_call_id.clone(), Arc::new(canonical.clone()), None).await
+                owner.create_source_snapshot_artifact(origin_call_id.to_owned(), Arc::new(canonical.clone()), None).await
             } else if let Some(artifact_id) = existing_artifact_id {
                 let attached = attach_canonical_output_artifact(codex_home, thread_id, &artifact_id, canonical)
                     .await;
@@ -79,6 +79,5 @@ pub(super) async fn persist_canonical(
         } else {
             None
         }
-    };
-    persisted_artifact
+    }
 }

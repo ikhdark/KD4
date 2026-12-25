@@ -18,7 +18,7 @@ pub(super) async fn choose_budget(
     invocation: &ToolInvocation,
     script_consumer: bool,
     turn: &Arc<crate::TurnContext>,
-    environment_id: &String,
+    environment_id: &str,
     explicit_selection: bool,
 ) -> (usize, bool, usize) {
     let output_budget = match &invocation.source {
@@ -46,7 +46,7 @@ pub(super) async fn choose_budget(
     }
     .min(RECOVERY_AGGREGATE_TOKEN_CEILING.saturating_sub(1_000));
     let default_preview = !explicit_selection
-        && !matches!(environment_id.as_str(), "host-context");
+        && !matches!(environment_id, "host-context");
     let selection_ceiling = if default_preview {
         if script_consumer {
             token_ceiling

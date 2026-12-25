@@ -30,7 +30,7 @@ pub(super) async fn open_client_session(
         sess.current_window_id().await,
         CodexResponsesRequestKind::Turn,
     );
-    let service_tier = service_tier_for_sampling(&sess, &turn_context).await;
+    let service_tier = service_tier_for_sampling(sess, turn_context).await;
     if let Some(startup_transport) = startup_transport {
         client_session
             .adopt_startup_preconnect(

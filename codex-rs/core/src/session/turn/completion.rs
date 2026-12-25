@@ -267,15 +267,15 @@ pub(super) async fn run_completion_checks(
     // The admitted modern terminal hooks settle before the
     // final-state proof and publication boundary.
     let completion_stop_report = run_completion_stop_hook(
-        &sess,
-        &turn_context,
+        sess,
+        turn_context,
         state.stop_hook_active,
         completion_message.clone(),
         candidate.is_some() || turn_context.extension_data
-            .get::<crate::stream_events_utils::DeferredFinalOutput>()
+            .get::<crate::output_item_completion::DeferredFinalOutput>()
             .is_some(),
-        &turn_diff_tracker,
-        &cancellation_token,
+        turn_diff_tracker,
+        cancellation_token,
     ).await?;
     let completion_mutation_revision =
         turn_diff_tracker.lock().await.current_mutation_revision();
@@ -288,8 +288,8 @@ pub(super) async fn run_completion_checks(
     {
         let plan = sess.services.plan_store.execution_snapshot().await;
         turn_execution.refresh_plan_for_settlement(
-            &sess, &turn_context, plan, true,
-        ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
+            sess, turn_context, plan, true,
+        ).or_cancel(cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
     }
     // An approved Stop command always records one unknown
     // mutation, even when it only reports a verdict. Its
@@ -325,10 +325,10 @@ pub(super) async fn run_completion_checks(
         delivery_scope.as_ref()
     };
     let assessment = Box::pin(assess_completion_state(
-        &sess,
-        &turn_context,
-        &turn_execution,
-        &turn_diff_tracker,
+        sess,
+        turn_context,
+        turn_execution,
+        turn_diff_tracker,
         completion_mutation_revision,
         &completion_stop_report,
         work_moved,
@@ -336,8 +336,8 @@ pub(super) async fn run_completion_checks(
             result.adapter == WaitOwnerAdapter::CodeModeDelivery.as_str()
         }).and(admitted),
         candidate.as_ref().and_then(|_| step_context.environments.primary()),
-        &cancellation_token,
-    )).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
+        cancellation_token,
+    )).or_cancel(cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
     state.completion_assessment = Some(assessment);
     Ok(CompletionChecks {
         completion_message,

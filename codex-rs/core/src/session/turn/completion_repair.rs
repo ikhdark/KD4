@@ -61,7 +61,7 @@ pub(super) async fn recover_pending_validation(
         && !state.validation_stop_recovery_attempted
         && turn_execution.has_pending_validation_for_stop()
         && turn_context.extension_data
-            .get::<crate::stream_events_utils::DeferredFinalOutput>()
+            .get::<crate::output_item_completion::DeferredFinalOutput>()
             .is_some()
         && !state.generation_budget_error_reported
         && logical_generation_budget.can_admit(/*terminal_requested*/ false);
@@ -73,8 +73,8 @@ pub(super) async fn recover_pending_validation(
     if recover_pending_validation {
         state.validation_stop_recovery_attempted = true;
         record_developer_steering(
-            &sess,
-            &turn_context,
+            sess,
+            turn_context,
             "final_answer_deferred",
             concat!(
                 "Final answer deferred: a validation check already launched in this turn has no terminal result. ",
@@ -83,9 +83,9 @@ pub(super) async fn recover_pending_validation(
                 "If the owner cannot deliver a terminal result, report the pending validation honestly.",
             ).to_string(),
         ).await?;
-        state.output_state.discard_held_answer(&turn_context, &mut state.last_agent_message);
+        state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
         state.pending_generation_request = Some(GenerationRequestDisposition::repair(
-            &turn_execution,
+            turn_execution,
             settled_state.mutation_revision,
             settled_state.tool_exposure_revision,
         ));
@@ -118,8 +118,8 @@ pub(super) async fn repair_rejected_schema(
                 && turn_context.claim_final_response_repair()
             {
                 record_developer_steering(
-                    &sess,
-                    &turn_context,
+                    sess,
+                    turn_context,
                     "schema_repair",
                     format!(
                         concat!(
@@ -133,7 +133,7 @@ pub(super) async fn repair_rejected_schema(
                     ),
                 ).await?;
                 state.pending_generation_request = Some(GenerationRequestDisposition::repair(
-                    &turn_execution,
+                    turn_execution,
                     settled_state.mutation_revision,
                     settled_state.tool_exposure_revision,
                 ).require_terminal_completion());
@@ -146,6 +146,7 @@ pub(super) async fn repair_rejected_schema(
     Ok(AnswerRepair::Proceed)
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum MissingAnswerRepair {
     Repair,
     Rejected(TurnTaskResult),
@@ -184,13 +185,13 @@ pub(super) async fn repair_missing_answer(
             // Missing delivery grants one tool-free answer, not a
             // new implementation or validation attempt.
             record_developer_steering(
-                &sess,
-                &turn_context,
+                sess,
+                turn_context,
                 "missing_answer_repair",
                 MISSING_ANSWER_REPAIR_DIRECTIVE.to_string(),
             ).await?;
             let repair = GenerationRequestDisposition::repair(
-                &turn_execution,
+                turn_execution,
                 repair_revision,
                 settled_state.tool_exposure_revision,
             ).require_terminal_completion();
@@ -215,6 +216,7 @@ pub(super) async fn repair_missing_answer(
     Ok(MissingAnswerRepair::Proceed)
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum StopHookRepair {
     Repair,
     Rejected(TurnTaskResult),
@@ -293,11 +295,11 @@ pub(super) async fn repair_after_stop_hook(
         .await
         {
             sess.record_response_item_and_emit_turn_item(
-                &turn_context,
+                turn_context,
                 hook_prompt_message,
             )
             .await?;
-            sess.note_steering(&turn_context, "hook_prompt", "stop_hook").await;
+            sess.note_steering(turn_context, "hook_prompt", "stop_hook").await;
             state.stop_hook_active = true;
             state.pending_generation_request = None;
             state.pending_continuation_cause = Some(ContinuationCause::StopHook);
@@ -318,8 +320,8 @@ pub(super) async fn repair_after_stop_hook(
     if completion_stop_report.should_stop {
         state.last_agent_message = None;
         emit_hook_stop_reason(
-            &sess,
-            &turn_context,
+            sess,
+            turn_context,
             "Stop",
             completion_stop_report.stop_reason.as_deref(),
         )

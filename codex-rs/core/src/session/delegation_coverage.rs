@@ -207,7 +207,7 @@ impl Session {
             })
         }).await.map_err(std::io::Error::other)??;
         let _ = turn.extension_data.get_or_init(
-            crate::stream_events_utils::DeferredFinalOutput::default,
+            crate::output_item_completion::DeferredFinalOutput::default,
         );
         Ok(coverage)
     }

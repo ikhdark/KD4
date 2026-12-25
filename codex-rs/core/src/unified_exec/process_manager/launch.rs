@@ -1,4 +1,4 @@
-//! Launching the native process for an admitted request. The approval part of open_session_with_sandbox leaves by the phase plan below.
+//! Launching the native process for an admitted request.
 
 use codex_command_analysis::command_search::rg_record_scope;
 use codex_protocol::error::CodexErr;

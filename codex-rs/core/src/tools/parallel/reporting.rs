@@ -1,4 +1,4 @@
-//! The conversation failure items of model-issued Code Mode calls (also receives a phase of model_admission.rs).
+//! The conversation failure items of model-issued Code Mode calls.
 
 use super::ToolCallRuntime;
 

@@ -27,7 +27,6 @@ mod list_processes;
 mod lookup_executable;
 pub(crate) mod mcp;
 mod mcp_resource;
-pub(crate) mod multi_agents_common;
 pub(crate) mod multi_agents_v2;
 pub(crate) mod native_tools;
 mod plan;

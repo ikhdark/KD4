@@ -5,7 +5,7 @@ use crate::agent::control::completion::ChildCompletionWait;
 use crate::agent::control::completion::CompletionReason;
 use crate::FunctionCallError;
 use crate::tools::context::{ToolOutput, ToolPayload};
-use crate::tools::handlers::multi_agents_common::{
+use crate::tools::handlers::multi_agents_v2::json_output::{
     tool_output_code_mode_result, tool_output_json_text, tool_output_response_item,
 };
 use codex_agent_task_store::AssignmentId;
@@ -256,7 +256,7 @@ impl ToolOutput for WaitAgentResult {
 
     fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
         let mut metadata =
-            crate::tools::handlers::multi_agents_common::tool_output_projection_metadata(
+            crate::tools::handlers::multi_agents_v2::json_output::tool_output_projection_metadata(
                 self, true,
             )?;
         if let Some(receipt) = &self.previous_delivery {

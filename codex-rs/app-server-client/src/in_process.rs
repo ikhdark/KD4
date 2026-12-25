@@ -1,4 +1,4 @@
-//! The in-process client facade (its worker loop is covered by a phase plan).
+//! The in-process client facade.
 
 mod events;
 mod start_args;

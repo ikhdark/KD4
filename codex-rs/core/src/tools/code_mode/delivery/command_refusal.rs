@@ -6,7 +6,8 @@ use serde_json::Value as JsonValue;
 use super::DeliveryRefusal;
 
 pub(super) fn refuse_for_commands(command_states: &[JsonValue]) -> Option<JsonValue> {
-    let command_refusal = command_states.iter().find_map(|state| {
+    
+    command_states.iter().find_map(|state| {
         // Absence of a running flag is not terminal proof. The command
         // owner must settle execution and deferred work affirmatively.
         let facts = CommandOutcome::from_receipt(state);
@@ -28,6 +29,5 @@ pub(super) fn refuse_for_commands(command_states: &[JsonValue]) -> Option<JsonVa
         };
         Some(serde_json::json!({"category":category, "session_id":state["session_id"],
             "execution_state":state["execution_state"], "exit_code":state["exit_code"]}))
-    });
-    command_refusal
+    })
 }

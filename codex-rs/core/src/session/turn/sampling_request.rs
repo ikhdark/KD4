@@ -71,7 +71,7 @@ pub(super) async fn dispatch_logical_request(
 ) -> CodexResult<(SamplingRequestResult, Arc<[ResponseItem]>)> {
     // Resolve once so checkpoint references and this request use
     // the same effective policy, including any explicit override.
-    let (base_instructions, embedded_policy_source) = request_policy(&turn_context).await;
+    let (base_instructions, embedded_policy_source) = request_policy(turn_context).await;
     let checkpoint_policy = match embedded_policy_source {
         Some(source) => source,
         None => &base_instructions.text,
@@ -137,7 +137,7 @@ pub(super) async fn dispatch_logical_request(
         *logical_generation_budget,
     )
     .await?;
-    sess.record_reasoning_effort_override(&turn_context).await?;
+    sess.record_reasoning_effort_override(turn_context).await?;
     // Keep this future lazy: the finalized router must record its source
     // notice before we snapshot and normalize history, so source changes
     // cannot discard a prematurely prepared snapshot.
@@ -151,8 +151,8 @@ pub(super) async fn dispatch_logical_request(
         let process_ids = turn_execution.pending_command_process_ids();
         if !process_ids.is_empty() {
             let receipts = collect_ready_commands_before_history(
-                &sess,
-                &turn_context,
+                sess,
+                turn_context,
                 process_ids,
             ).await?;
             if turn_execution.settle_pre_capture_commands(&receipts) {
@@ -162,22 +162,22 @@ pub(super) async fn dispatch_logical_request(
         }
         // Sweep only after ordered receipt custody and late collection.
         // This also covers a yielded cell without a subsequent tool relay.
-        let notices = crate::tools::source_changes::reconcile(&sess, &step_context).await;
+        let notices = crate::tools::source_changes::reconcile(sess, step_context).await;
         if !notices.is_empty() {
-            sess.record_conversation_items(&turn_context, &notices).await?;
+            sess.record_conversation_items(turn_context, &notices).await?;
         }
         // A new user message is answered before anything is repeated.
         if generation_id.ordinal != 0 && !generation_request.terminal_completion_only {
             crate::tools::reruns::repeat_changed(
-                &sess, &turn_context, &cancellation_token,
+                sess, turn_context, cancellation_token,
             ).await?;
         }
         request_context::record_sampling_interventions(
-            &sess,
-            &turn_context,
+            sess,
+            turn_context,
             recorded_input.accepted_context_input,
             generation_request.terminal_completion_only,
-            &turn_execution,
+            turn_execution,
         ).await?;
         let history_snapshot_guard = turn_context
             .turn_timing_state
@@ -194,7 +194,7 @@ pub(super) async fn dispatch_logical_request(
     .instrument(trace_span!(target: LOG_TARGET, "run_turn.prepare_sampling_request_input"))
     // A blocked history snapshot must not delay interruption until
     // the task owner's forced-abort timeout.
-    .or_cancel(&cancellation_token)
+    .or_cancel(cancellation_token)
     .map(|result| result.unwrap_or(Err(CodexErr::TurnAborted)));
 
     let responses_metadata = turn_context.turn_metadata_state.to_responses_metadata(
@@ -205,10 +205,10 @@ pub(super) async fn dispatch_logical_request(
     let pending_waiver = std::mem::take(&mut state.pending_soft_limit_waiver);
     state.soft_compaction_deferred |= pending_waiver;
     Box::pin(run_sampling_request(
-        Arc::clone(&sess),
-        Arc::clone(&step_context),
-        Arc::clone(&turn_extension_data),
-        Arc::clone(&turn_diff_tracker),
+        Arc::clone(sess),
+        Arc::clone(step_context),
+        Arc::clone(turn_extension_data),
+        Arc::clone(turn_diff_tracker),
         client_session,
         &responses_metadata,
         world_state,

@@ -81,7 +81,7 @@ impl ToolOutput for PartialResultOutput {
     json_output_methods!(GET_TOOL, Some(true));
 
     fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
-        crate::tools::handlers::multi_agents_common::tool_output_projection_metadata(self, true)
+        crate::tools::handlers::multi_agents_v2::json_output::tool_output_projection_metadata(self, true)
     }
 
     fn canonical_result(&self, _payload: &ToolPayload) -> Option<codex_tools::CanonicalToolResult> {

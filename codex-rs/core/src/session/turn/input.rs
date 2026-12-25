@@ -348,6 +348,7 @@ async fn inspect_inputs(
     })
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum InitialInput {
     Ready {
         /// What inspection accepted.
@@ -363,13 +364,13 @@ pub(super) async fn admit_initial_input(
     turn_context: &Arc<TurnContext>,
     input: Vec<TurnInput>,
 ) -> CodexResult<InitialInput> {
-    if run_pending_session_start_hooks(&sess, &turn_context).await {
-        return Ok(InitialInput::Finished(finish_stopped_session_start(&sess, &turn_context, input).await));
+    if run_pending_session_start_hooks(sess, turn_context).await {
+        return Ok(InitialInput::Finished(finish_stopped_session_start(sess, turn_context, input).await));
     }
     let state = sess.input_queue
         .turn_state_for_sub_id(&sess.active_turn, &turn_context.sub_id)
         .await;
-    let inspected = inspect_inputs(&sess, &turn_context, &input, state.as_deref()).await?;
+    let inspected = inspect_inputs(sess, turn_context, &input, state.as_deref()).await?;
     if let Some(state) = state {
         let replay = super::super::InFlightTurnInput::inspected(&inspected.items, &inspected.prompt_context);
         let mut state = state.lock().await;
@@ -380,11 +381,11 @@ pub(super) async fn admit_initial_input(
     let submitted = input;
     let input = inspected.items;
     if inspected.outcome.should_stop {
-        record_inspected_inputs(&sess, &turn_context, &input).await?;
+        record_inspected_inputs(sess, turn_context, &input).await?;
         return Ok(InitialInput::Finished(TurnTaskResult::default()));
     }
     if turn_context.extension_data.remove::<OpenedRemoteProject>().is_some() {
-        return finish_opened_remote_project(&sess, &turn_context, &input).await.map(InitialInput::Finished);
+        return finish_opened_remote_project(sess, turn_context, &input).await.map(InitialInput::Finished);
     }
     Ok(InitialInput::Ready { input, submitted })
 }

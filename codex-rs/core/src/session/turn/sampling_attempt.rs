@@ -57,14 +57,14 @@ use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::SamplingRequestSettledState;
 use crate::session_startup_prewarm::SessionStartupPrewarmResolution;
 use crate::state::SamplingAdmission;
-use crate::stream_events_utils::FinalizedAssistantOutput;
-use crate::stream_events_utils::HandleOutputCtx;
-use crate::stream_events_utils::InFlightToolResult;
-use crate::stream_events_utils::OrderedResponseItemRecorder;
-use crate::stream_events_utils::TurnItemContributorPolicy;
-use crate::stream_events_utils::handle_non_tool_response_item;
-use crate::stream_events_utils::handle_output_item_done;
-use crate::stream_events_utils::raw_assistant_output_text_from_item;
+use crate::output_item_completion::FinalizedAssistantOutput;
+use crate::output_item_completion::HandleOutputCtx;
+use crate::output_item_completion::InFlightToolResult;
+use crate::output_item_completion::OrderedResponseItemRecorder;
+use crate::output_item_completion::TurnItemContributorPolicy;
+use crate::output_item_completion::handle_non_tool_response_item;
+use crate::output_item_completion::handle_output_item_done;
+use crate::output_item_completion::raw_assistant_output_text_from_item;
 use crate::tool_history::ModelGenerationId;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::parallel::ToolCallRuntime;
@@ -611,7 +611,7 @@ pub(super) fn try_run_sampling_request<'a>(
                     {
                         let mut turn_item = turn_item;
                         let stream_item_to_client = !defer_streamed_turn_items_for_contributors
-                            && crate::stream_events_utils::deferred_final_output(
+                            && crate::output_item_completion::deferred_final_output(
                                 &turn_context, &turn_item,
                             ).is_none();
                         if stream_item_to_client

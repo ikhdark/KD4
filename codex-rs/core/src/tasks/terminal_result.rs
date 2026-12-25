@@ -14,7 +14,7 @@ pub(super) fn last_message_before_turn_error(
         .rev()
         .filter(|item| item.turn_id() == Some(turn_id))
         .find_map(|item| {
-            crate::stream_events_utils::last_assistant_message_from_item(item)
+            crate::output_item_completion::last_assistant_message_from_item(item)
         })?;
     let error = error.trim().trim_end_matches('.');
     Some(format!(

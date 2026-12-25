@@ -18,7 +18,7 @@ impl TurnTimingState {
         state: &std::sync::MutexGuard<'_, crate::turn_timing::TurnTimingStateInner>,
         resolved: &mut Value,
     ) -> Result<(), String> {
-        Ok(if let Some(rows) = resolved.get_mut("requests") {
+        if let Some(rows) = resolved.get_mut("requests") {
             let rows = rows.as_array_mut().filter(|rows| rows.len() <= 128)
                 .ok_or("measurements.requests must contain at most 128 annotations")?;
             let mut seen = BTreeSet::new();
@@ -79,6 +79,7 @@ impl TurnTimingState {
                 row["samplingRequestId"] = json!(if next { "next" } else { &id });
                 if next { row["afterRequestId"] = json!(id); }
             }
-        })
+        }
+        Ok(())
     }
 }

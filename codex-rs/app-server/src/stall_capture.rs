@@ -33,6 +33,7 @@ const OWNER_SOURCE_FNV1A64: u64 = owner_source_fingerprint(&[
     include_bytes!("connection/cleanup.rs"),
     include_bytes!("shutdown.rs"),
     include_bytes!("standalone.rs"),
+    include_bytes!("standalone/remote_status.rs"),
     include_bytes!("startup.rs"),
     include_bytes!("main.rs"),
     include_bytes!("stall_capture.rs"),

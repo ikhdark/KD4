@@ -478,7 +478,7 @@ pub(crate) fn run_turn<'a>(
             let hold_final_at_dispatch = ordinary_root || hold_stop_final || has_validation_receipts;
             if hold_final_at_dispatch {
                 let _ = turn_context.extension_data.get_or_init(
-                    crate::stream_events_utils::DeferredFinalOutput::default,
+                    crate::output_item_completion::DeferredFinalOutput::default,
                 );
             }
 

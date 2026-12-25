@@ -84,7 +84,8 @@ pub(super) async fn resolve_dependencies(
     let native_cwd = crate::tools::parallel::native_workspace_analysis_cwd(
         &invocation.step_context, &invocation.payload,
     );
-    let source_dependencies = resolve_projection_source_dependencies(
+    
+    resolve_projection_source_dependencies(
         &invocation.step_context.turn.turn_timing_state,
         source_dependencies_override.cloned(),
         precomputed_projection_source_dependencies(),
@@ -99,6 +100,5 @@ pub(super) async fn resolve_dependencies(
             )
         },
     )
-    .await;
-    source_dependencies
+    .await
 }

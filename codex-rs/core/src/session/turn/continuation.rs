@@ -262,7 +262,7 @@ pub(super) fn choose_generation_request(
 ) -> (GenerationRequestDisposition, Option<String>) {
     let mut generation_request = state.pending_generation_request.take().unwrap_or_else(|| {
         if prebuilt_step_context || recorded_input.instructions_changed {
-            turn_execution.initial_generation_request(&request_baselines)
+            turn_execution.initial_generation_request(request_baselines)
         } else {
             GenerationRequestDisposition {
                 purpose: match state.pending_continuation_cause {
@@ -372,7 +372,7 @@ pub(super) async fn settle_follow_up(
     needs_follow_up: bool,
     has_pending_input: bool,
     logical_generation_budget: &LogicalGenerationBudget,
-    progress_kinds: &Vec<TurnTimingProgressKind>,
+    progress_kinds: &[TurnTimingProgressKind],
     progressed: bool,
 ) -> SettledFollowUp {
     let SettledContinuation {
@@ -382,11 +382,11 @@ pub(super) async fn settle_follow_up(
         authoritative_wait_terminal_surface,
         mut next_generation_request,
     } = settle_continuation(
-        &turn_context,
+        turn_context,
         turn_execution,
-        &request_baselines,
-        &request_signals,
-        &settled_state,
+        request_baselines,
+        request_signals,
+        settled_state,
         carried_delivery,
         needs_follow_up,
         has_pending_input,
@@ -408,7 +408,7 @@ pub(super) async fn settle_follow_up(
         next_generation_request = None;
     }
     turn_context.turn_timing_state.record_generation_outcome(
-        progress_kinds.clone(),
+        progress_kinds.to_vec(),
         request_signals.structured_action_fingerprint(),
         request_signals.has_no_structured_actions(),
         !progressed,

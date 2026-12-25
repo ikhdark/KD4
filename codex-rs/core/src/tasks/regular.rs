@@ -151,7 +151,7 @@ impl SessionTask for RegularTask {
                             None
                         };
                         if published {
-                            crate::stream_events_utils::publish_deferred_final_output(
+                            crate::output_item_completion::publish_deferred_final_output(
                                 &sess, &ctx, message,
                             ).await;
                         }
@@ -187,7 +187,7 @@ impl SessionTask for RegularTask {
                     }
                     drop(validation_publication);
                     if !published {
-                        ctx.extension_data.remove::<crate::stream_events_utils::DeferredFinalOutput>();
+                        ctx.extension_data.remove::<crate::output_item_completion::DeferredFinalOutput>();
                         if !turn_result.defer_pending_input {
                             // The steering fence never drains the accepted input.
                             continuing_client_session = final_response_client_session;

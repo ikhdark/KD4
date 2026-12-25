@@ -2,7 +2,6 @@
 
 use serde_json::Value;
 
-use super::receipts;
 use crate::output_projection::encoded_json_len;
 use serde_json::Map;
 use serde_json::json;
@@ -55,7 +54,7 @@ pub(super) fn plan_receipt(raw: &Value) -> Option<Value> {
                 });
             }
         }
-        receipts::delegation_inventory(&mut projected);
+        delegation_inventory(&mut projected);
     }
     Some(Value::Object(projected))
 }

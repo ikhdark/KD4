@@ -83,7 +83,7 @@ pub use prompt_debug::build_prompt_input;
 mod sandbox_tags;
 pub mod sandboxing;
 mod session_startup_prewarm;
-mod stream_events_utils;
+mod output_item_completion;
 pub use codex_tool_artifacts::RetainedCommandOutputPage;
 pub use codex_tool_artifacts::image_generation_artifact_path;
 pub use codex_tool_artifacts::read_retained_command_output_page;

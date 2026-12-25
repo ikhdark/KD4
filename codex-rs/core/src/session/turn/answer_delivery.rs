@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use crate::session::turn_context::TurnContext;
-use crate::stream_events_utils::DeferredFinalOutput;
-use crate::stream_events_utils::FinalizedAssistantOutput;
+use crate::output_item_completion::DeferredFinalOutput;
+use crate::output_item_completion::FinalizedAssistantOutput;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_execution::TurnExecutionControl;
@@ -153,7 +153,7 @@ impl TurnOutputState {
 }
 
 pub(super) fn final_message_candidate_from_output(
-    output: crate::stream_events_utils::FinalizedAssistantOutput,
+    output: crate::output_item_completion::FinalizedAssistantOutput,
 ) -> Option<codex_protocol::protocol::AcceptedFinalMessage> {
     use codex_protocol::models::MessagePhase;
     use codex_protocol::protocol::AcceptedFinalMessageOrigin;
@@ -232,7 +232,7 @@ pub(super) async fn accept_completion(
     if let Some(diagnostic) =
         crate::tools::source_path_repair::completion::settle_completion(
             sess.as_ref(), turn_context.as_ref(),
-        ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?
+        ).or_cancel(cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?
     {
         tracing::debug!(target: LOG_TARGET, %diagnostic, "managed-patch evidence left open at completion");
     }

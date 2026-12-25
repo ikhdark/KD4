@@ -4,12 +4,13 @@ use serde_json::Value;
 
 use crate::selector::line_index::SelectorSource;
 
+#[allow(clippy::type_complexity)]
 pub(super) fn resolve_enclosing_items(
     source: &SelectorSource<'_>,
     metadata: &crate::LogicalArtifactMetadata,
     enclosing: bool,
     context_lines: usize,
-    indexed_matches: &Vec<(usize, usize)>,
+    indexed_matches: &[(usize, usize)],
 ) -> (bool, Vec<(usize, usize, usize, usize, Option<Value>)>) {
     let code_index = metadata.sections.iter().find(|section| section.id == "_code_index");
     let enrichment_available = !enclosing || match code_index {

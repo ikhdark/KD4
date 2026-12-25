@@ -115,7 +115,7 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
             client_session.effective_history().map(Arc::as_ref),
             cache_warm == Some(false),
             request_signals.cell_output_starved(),
-            &cancellation_token,
+            cancellation_token,
         )
         .await
     {
@@ -220,7 +220,7 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
     let early = if needs_follow_up
         && (compact_now || (next_delivery_proof.is_none() && !final_answer_next))
     {
-        EarlyCheckpoint::of(&mut *ahead, &sess, &turn_context, compact_now).await
+        EarlyCheckpoint::of(&mut *ahead, sess, turn_context, compact_now).await
     } else {
         EarlyCheckpoint::None
     };
@@ -233,10 +233,10 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
         )
         .await?;
         let relief = match run_auto_compact(
-            &sess,
-            Arc::clone(&step_context),
+            sess,
+            Arc::clone(step_context),
             client_session,
-            Some(Arc::clone(&world_state)),
+            Some(Arc::clone(world_state)),
             CompactionReason::ContextLimit,
             CompactionPhase::MidTurn,
             !state.subagent_context_budget_reached,
@@ -244,7 +244,7 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
                 projected_pressure: None,
             },
             early,
-            &cancellation_token,
+            cancellation_token,
         )
         .await
         {
@@ -262,7 +262,7 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
                 }
                 // `run_auto_compact` reports no failure itself; this
                 // boundary owns the turn's single terminal error.
-                sess.report_turn_codex_error(&turn_context, &err).await;
+                sess.report_turn_codex_error(turn_context, &err).await;
                 state.last_agent_message =
                     sampling_request_last_agent_message.or(state.last_agent_message.take());
                 state.defer_pending_input |= has_pending_input;
@@ -275,7 +275,7 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
         if relief.counts_as_context_pressure_event() {
             state.pending_continuation_cause = Some(ContinuationCause::Compaction);
             state.subagent_context_budget_reached |= observe_context_pressure_event(
-                &turn_context,
+                turn_context,
                 logical_generation_budget,
             );
             return Ok(PostSamplingRelief::NextRequest);

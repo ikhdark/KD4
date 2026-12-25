@@ -74,7 +74,7 @@ pub(super) async fn announce_held_delivery(
                 "If evidence is missing, facts changed, or interpretation is needed, continue normally; do not close obligations just to release the result.",
             )
         };
-        record_developer_steering(&sess, &turn_context, "delivery_held", notice.into()).await?;
+        record_developer_steering(sess, turn_context, "delivery_held", notice.into()).await?;
     }
     state.blocked_delivery = next_delivery_proof;
     Ok(())
@@ -130,12 +130,12 @@ pub(super) async fn reconcile_held_delivery(
         && !sampled_assistant_output
         && let Some(sealed) = turn_context.extension_data
             .get::<crate::agent::task_coordinator::AuthoredReceiptSealed>()
-        && Arc::ptr_eq(&request_hooks, &sess.hooks())
+        && Arc::ptr_eq(request_hooks, &sess.hooks())
     {
-        request_signals.offer_direct_receipt_handoff(&sealed, &request_hooks);
+        request_signals.offer_direct_receipt_handoff(&sealed, request_hooks);
     }
     let delivery_scope = if ordinary_root {
-        request_signals.settle_delivery_scope(&sess, &turn_context, &turn_diff_tracker).await
+        request_signals.settle_delivery_scope(sess, turn_context, turn_diff_tracker).await
     } else {
         None
     };
@@ -161,10 +161,10 @@ pub(super) async fn reconcile_held_delivery(
         && let Some(plan) = turn_execution.plan_snapshot()
         && plan.obligations.unresolved.is_empty()
         && plan.obligations.superseded == proof.superseded
-        && proof.scope.same_draft_scope(&request_baselines)
+        && proof.scope.same_draft_scope(request_baselines)
         && proof.scope.same_draft_scope(&settled_draft_scope())
         && request_signals.reconciled_only_plan_status(&plan.revision)
-        && proof.review.is_current(&sess, &turn_context, &turn_diff_tracker).await
+        && proof.review.is_current(sess, turn_context, turn_diff_tracker).await
     {
         Some(SamplingConvergenceDecision {
             continuation: ContinuationDisposition::SurfaceExistingResult,

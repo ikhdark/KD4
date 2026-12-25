@@ -12,7 +12,7 @@ pub(super) fn dependency_labels(
     packet: &Value,
     state: &std::sync::MutexGuard<'_, crate::turn_timing::TurnTimingStateInner>,
 ) -> Result<(), String> {
-    Ok(if let Some(rows) = packet.get("dependencyNodes") {
+    if let Some(rows) = packet.get("dependencyNodes") {
         let rows = rows.as_array().filter(|rows| rows.len() <= 128)
             .ok_or("dependencyNodes must contain at most 128 annotations")?;
         let known = state.model_requests.iter().map(|request| crate::turn_timing::generation_id(request.generation_index))
@@ -52,5 +52,6 @@ pub(super) fn dependency_labels(
                 }
             }
         }
-    })
+    }
+    Ok(())
 }

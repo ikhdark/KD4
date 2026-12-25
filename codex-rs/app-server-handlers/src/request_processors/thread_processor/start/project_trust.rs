@@ -22,7 +22,7 @@ pub(super) async fn trust_requested_project(
     policy_generation: &mut u64,
     config: &mut codex_core::config::Config,
 ) -> Result<(), JSONRPCErrorError> {
-    Ok(if requested_cwd.is_some()
+    if requested_cwd.is_some()
         && config.active_project.trust_level.is_none()
         && config.explicit_permissions_trust_project
     {
@@ -91,5 +91,6 @@ pub(super) async fn trust_requested_project(
             )
             .await
             .map_config_load_error()?;
-    })
+    }
+    Ok(())
 }

@@ -19,7 +19,7 @@ pub(super) fn retain_cited_inputs(
             }
         }
     }
-    Ok(if !pin.is_empty() {
+    if !pin.is_empty() {
         let inputs = scope_inputs.as_ref().ok_or(
             "pinning requires authentic accepted user input; no changes were made"
         )?;
@@ -40,5 +40,6 @@ pub(super) fn retain_cited_inputs(
             Arc::make_mut(lineage).retain_input(pinned.text, source.clone())
                 .map_err(|error| format!("could not identify pinned requirement: {error}"))?;
         }
-    })
+    }
+    Ok(())
 }

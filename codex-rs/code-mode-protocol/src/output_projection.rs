@@ -13,7 +13,6 @@ mod listings;
 mod patches;
 mod plans;
 mod reads;
-mod receipts;
 mod routine;
 mod structured;
 mod tool_names;
@@ -203,14 +202,14 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
         if committed_patch
             && let Some(printed) = projected.as_object_mut()
         {
-            receipts::change_columns(printed);
+            patches::change_columns(printed);
         }
     }
     if is_command_tool(tool)
         && let Some(object) = projected.as_object_mut()
     {
         compact_failed_action_echoes(raw, object);
-        receipts::pipe_origin(raw, object);
+        commands::pipe_origin(raw, object);
     }
     if let Some(table) = cutoffs {
         projected["unexplored"] = table;

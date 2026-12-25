@@ -11,7 +11,7 @@ impl TurnTimingSnapshot {
     pub(super) fn measurement_packet(
         &self,
         profile: &super::super::TurnTimingProfile,
-        model_requests: &Vec<TurnTimingModelRequest>,
+        model_requests: &[TurnTimingModelRequest],
         counters: &TurnTimingCounters,
     ) -> (Option<serde_json::Value>, Option<serde_json::Value>) {
         let scope = format!("native-turn:{}", model_requests.first()

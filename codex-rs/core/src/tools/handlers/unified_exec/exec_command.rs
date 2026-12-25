@@ -1,4 +1,4 @@
-//! Coordinates one exec_command call: handler registration plus the ordered launch. After the phase plan it only calls the children.
+//! Coordinates one exec_command call: handler registration plus the ordered launch.
 
 use std::path::Path;
 use std::sync::Arc;

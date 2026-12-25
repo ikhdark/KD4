@@ -112,7 +112,7 @@ pub(super) async fn reset_after_manual_compaction(
     state.pending_continuation_cause = Some(ContinuationCause::Compaction);
     state.unsampled_overflow_relief = Some(ContextPressureRelief::Compaction);
     if let Some(id) = state.unsampled_checkpoint.take() {
-        super::super::workflow_checkpoint::rearm_lost_workflow_checkpoint(&sess, id).await;
+        super::super::workflow_checkpoint::rearm_lost_workflow_checkpoint(sess, id).await;
     }
 }
 

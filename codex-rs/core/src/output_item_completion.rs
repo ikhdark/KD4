@@ -1,4 +1,4 @@
-//! Handling one completed model output item: route tool calls, record messages, reject malformed searches. Rename the file to output_item_completion.rs when applying, because the present name states no concern.
+//! Owns handling one completed model output item: route its tool call, record its message or refuse it.
 
 mod client_publication;
 mod mailbox_deferral;
@@ -45,7 +45,7 @@ pub(crate) use turn_items::last_assistant_message_from_item;
 use mailbox_deferral::completed_item_defers_mailbox_delivery_to_next_turn;
 
 // Child modules log under this module's path, so existing log filters keep matching.
-const LOG_TARGET: &str = module_path!();
+const LOG_TARGET: &str = "codex_core::stream_events_utils";
 
 fn tool_call_arguments_length(call: &ToolCall) -> usize {
     call.payload.log_payload().len()

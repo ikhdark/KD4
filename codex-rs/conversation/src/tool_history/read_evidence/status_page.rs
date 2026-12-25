@@ -258,6 +258,7 @@ impl ToolHistoryState {
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn render_page(
     paths: &[PathBuf],
     query: &ReadStatusQuery,

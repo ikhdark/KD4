@@ -283,7 +283,7 @@ impl ToolOutput for ListAgentsResult {
     json_output_methods!("list_agents", Some(true));
 
     fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
-        let mut metadata = crate::tools::handlers::multi_agents_common::tool_output_projection_metadata(self, true)?;
+        let mut metadata = crate::tools::handlers::multi_agents_v2::json_output::tool_output_projection_metadata(self, true)?;
         metadata.essential_inline["revision"] = json!(self.revision);
         metadata.essential_inline["unchanged"] = json!(self.unchanged);
         if let Some(recovery) = &self.task_text_recovery {

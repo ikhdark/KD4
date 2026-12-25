@@ -13,7 +13,7 @@ use crate::turn_timing::u128_to_u64_ms;
 pub(in crate::turn_timing) fn consume_tool_results(
     archive: &mut ArchiveProducer,
     state: &mut std::sync::MutexGuard<'_, TurnTimingStateInner>,
-    resumed_generation_id: &String,
+    resumed_generation_id: &str,
     previous_generation: Option<String>,
     sample: crate::turn_timing::ClockSample,
     lifecycle_context: codex_protocol::protocol::ToolLifecycleContext,
@@ -24,7 +24,7 @@ pub(in crate::turn_timing) fn consume_tool_results(
         .elapsed_since_start(sample.time.monotonic_ns)
         .map(u128_to_u64_ms)
     {
-        state.archive_record(archive, false, || ArchiveEvent::ModelResumed { at_ms: model_resumed_at_ms, context: lifecycle_context, generation_id: resumed_generation_id.clone(), dispatch_scoped: true });
+        state.archive_record(archive, false, || ArchiveEvent::ModelResumed { at_ms: model_resumed_at_ms, context: lifecycle_context, generation_id: resumed_generation_id.to_owned(), dispatch_scoped: true });
         for tool_call in state.tool_calls.iter_mut().rev() {
             if tool_call.model_resumed_at_ms.is_some() {
                 continue;
@@ -63,10 +63,10 @@ pub(in crate::turn_timing) fn consume_tool_results(
     if let Some(evidence) = state.activity_timeline.blocking.as_mut() {
         if let Some(previous) = previous_generation {
             dropped_dependencies.extend(blocking::record_dependency(evidence,
-                resumed_generation_id.clone(), previous, DependencyRelation::ContinuesGeneration));
+                resumed_generation_id.to_owned(), previous, DependencyRelation::ContinuesGeneration));
         }
         for execution_id in consumed_tools {
-            dropped_dependencies.extend(blocking::record_dependency(evidence, resumed_generation_id.clone(), execution_id, DependencyRelation::ConsumesToolResult));
+            dropped_dependencies.extend(blocking::record_dependency(evidence, resumed_generation_id.to_owned(), execution_id, DependencyRelation::ConsumesToolResult));
         }
         evidence.dropped_dependencies =
             evidence.dropped_dependencies.saturating_add(unrecorded_consumptions);

@@ -12,7 +12,7 @@ pub(super) fn recovery_labels(
     state: &std::sync::MutexGuard<'_, crate::turn_timing::TurnTimingStateInner>,
     resolved: &Value,
 ) -> Result<(), String> {
-    Ok(if let Some(recovery) = resolved.get("recovery") {
+    if let Some(recovery) = resolved.get("recovery") {
         if !recovery.is_object() { return Err("measurements.recovery must be an object".into()); }
         if recovery.get("necessity_complete").is_some_and(|value| !value.is_boolean()) {
             return Err("recovery.necessity_complete must be a boolean".into());
@@ -55,5 +55,6 @@ pub(super) fn recovery_labels(
                 }
             }
         }
-    })
+    }
+    Ok(())
 }

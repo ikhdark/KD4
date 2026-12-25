@@ -5,9 +5,9 @@ use super::super::*;
 pub(super) fn recommend_next_action(
     receipt: &Option<AgentReceipt>,
     mut actions: Vec<String>,
-    dependency_blockers: &Vec<DependencyBlocker>,
+    dependency_blockers: &[DependencyBlocker],
     applicable_receipt: Option<&AgentReceipt>,
-    criterion_assessments: &Vec<crate::CriterionAssessment>,
+    criterion_assessments: &[crate::CriterionAssessment],
 ) -> (Option<String>, Option<String>) {
     if receipt.as_ref().is_some_and(|receipt| receipt.status.is_success()) {
         if applicable_receipt.is_none() {

@@ -47,7 +47,7 @@ pub(super) fn extract_helper_evidence(
 
 pub(super) fn address_helper_evidence(
     output_loss: &Option<codex_code_mode::OutputLoss>,
-    content_items: &mut Vec<FunctionCallOutputContentItem>,
+    content_items: &mut [FunctionCallOutputContentItem],
     mut helper_failure: Option<JsonValue>,
     helper_evidence: Option<FunctionCallOutputContentItem>,
     diagnostic_index: Option<usize>,

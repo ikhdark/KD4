@@ -530,6 +530,7 @@ pub(super) fn planning_failure_with_timing(
     planning_failure(message)
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum PendingPlanCommit {
     Committed {
         pending_turn_plan: PendingTurnPlan,
@@ -553,13 +554,13 @@ pub(super) async fn commit_pending_turn_plan(
     let mut completed_model_transition = None;
     let pending_turn_plan_result = loop {
         let mut pending_turn_plan = match Box::pin(stabilize_pending_turn_plan(
-            &sess,
-            &turn_context,
-            &input,
+            sess,
+            turn_context,
+            input,
             client_session,
             &mut planning_iterations,
             &mut completed_model_transition,
-            &cancellation_token,
+            cancellation_token,
         ))
         .await
         {
@@ -606,7 +607,7 @@ pub(super) async fn commit_pending_turn_plan(
     let (pending_turn_plan, world_state, display_roots) = match pending_turn_plan_result {
         Ok(committed) => committed,
         Err(err) => {
-            return finish_pending_turn_planning_failure(&sess, &turn_context, &input, err)
+            return finish_pending_turn_planning_failure(sess, turn_context, input, err)
                 .await
                 .map(PendingPlanCommit::Finished);
         }

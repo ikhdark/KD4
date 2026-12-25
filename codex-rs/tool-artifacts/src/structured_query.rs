@@ -546,7 +546,11 @@ impl Query {
             .collect::<Result<Vec<_>>>()?;
         let evidence = json!({
             "feature":"structured_query.population",
-            "source_sha256":hex::encode(Sha256::digest(include_bytes!("structured_query.rs"))),
+            "source_sha256":hex::encode(Sha256::digest(concat!(
+                include_str!("structured_query.rs"),
+                include_str!("structured_query/predicate.rs"),
+                include_str!("structured_query/projection.rs"),
+            ))),
             "id":uuid::Uuid::now_v7().to_string(),
             "files":sources.len(), "bytes":bytes, "reduced_rows":matched,
             "status":codex_protocol::artifact::FeatureStatus::ExercisedButUnverified

@@ -13,7 +13,7 @@ pub(super) fn advance_step_revisions(
     lineage: &mut Arc<PlanLineage>,
     next: &UpdatePlanArgs,
 ) -> Result<(), String> {
-    Ok(if let Some(previous) = &current.plan {
+    if let Some(previous) = &current.plan {
         let previous_steps = previous
             .plan
             .iter()
@@ -40,5 +40,6 @@ pub(super) fn advance_step_revisions(
                 );
             }
         }
-    })
+    }
+    Ok(())
 }
