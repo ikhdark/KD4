@@ -197,8 +197,8 @@ impl UnifiedExecProcessManager {
             .admit_interaction(&request, locked_process, observation, cancellation, *observation_deadline)
             .await?
         {
-            Admission::Admitted(admitted) => admitted,
-            Admission::Answered(response) => return Ok(response),
+            Admission::Admitted(admitted) => *admitted,
+            Admission::Answered(response) => return Ok(*response),
         };
         let Some(ObservationWindow { start, deadline, mut wait }) =
             open_observation_window(&request, &admitted, input_operation).await

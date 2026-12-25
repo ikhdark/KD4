@@ -113,8 +113,8 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             let turn = &invocation.step_context.turn;
             let AcquiredSource { contents, origin, source_inspection, inspection_proof_error } =
                 match acquire_source(&invocation, &mut args).await? {
-                    Acquisition::Source(source) => source,
-                    Acquisition::Ranges(output) => return Ok(boxed_tool_output(output)),
+                    Acquisition::Source(source) => *source,
+                    Acquisition::Ranges(output) => return Ok(boxed_tool_output(*output)),
                 };
             if invocation.cancellation_token.is_cancelled() {
                 return Err(read_cancelled());

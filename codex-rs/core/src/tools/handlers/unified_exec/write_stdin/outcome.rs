@@ -85,7 +85,7 @@ pub(super) struct DispatchedInteraction<'a> {
 }
 
 pub(super) enum InteractionOutcome {
-    Response(ExecCommandToolOutput),
+    Response(Box<ExecCommandToolOutput>),
     /// The reply is complete; the process owner settles the rest.
     Finished(Box<dyn ToolOutput>),
 }
@@ -139,7 +139,7 @@ pub(super) async fn settle_outcome(
         other => other,
     };
     match response {
-        Ok(response) => Ok(InteractionOutcome::Response(response)),
+        Ok(response) => Ok(InteractionOutcome::Response(Box::new(response))),
         Err(err @ UnifiedExecError::StdinQueueTimeout) => {
             Err(stdin_failure(
                 session,

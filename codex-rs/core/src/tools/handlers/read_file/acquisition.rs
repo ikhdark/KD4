@@ -37,9 +37,9 @@ pub(super) struct AcquiredSource {
 }
 
 pub(super) enum Acquisition {
-    Source(AcquiredSource),
+    Source(Box<AcquiredSource>),
     /// A revision-bound range read is already a complete reply.
-    Ranges(JsonToolOutput),
+    Ranges(Box<JsonToolOutput>),
 }
 
 pub(super) async fn acquire_source(
@@ -67,10 +67,10 @@ pub(super) async fn acquire_source(
     } else {
         match read_environment_file(invocation, args, &mut source_inspection, &mut inspection_proof_error, &mut decoded_source, &mut module_resolution).await? {
             EnvironmentFileRead::Snapshot(snapshot) => snapshot,
-            EnvironmentFileRead::Ranges(output) => return Ok(Acquisition::Ranges(output)),
+            EnvironmentFileRead::Ranges(output) => return Ok(Acquisition::Ranges(Box::new(output))),
         }
     };
-    Ok(Acquisition::Source(AcquiredSource {
+    Ok(Acquisition::Source(Box::new(AcquiredSource {
         contents,
         origin: ReadOrigin {
             from_fixture: fixture.is_some(),
@@ -83,5 +83,5 @@ pub(super) async fn acquire_source(
         },
         source_inspection,
         inspection_proof_error,
-    }))
+    })))
 }

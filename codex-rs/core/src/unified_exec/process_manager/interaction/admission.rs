@@ -46,9 +46,15 @@ impl AdmittedInteraction {
 }
 
 pub(super) enum Admission {
-    Admitted(AdmittedInteraction),
+    Admitted(Box<AdmittedInteraction>),
     /// Nothing was dispatched: a not-admitted receipt or a finished process.
-    Answered(ExecCommandToolOutput),
+    Answered(Box<ExecCommandToolOutput>),
+}
+
+impl Admission {
+    fn answered(response: ExecCommandToolOutput) -> Self {
+        Self::Answered(Box::new(response))
+    }
 }
 
 impl UnifiedExecProcessManager {
@@ -85,7 +91,7 @@ impl UnifiedExecProcessManager {
                     return Err(error);
                 }
                 let store = self.process_store.lock().await;
-                return Self::finished_stdin_response(&store, request).unwrap_or(Err(error)).map(Admission::Answered);
+                return Self::finished_stdin_response(&store, request).unwrap_or(Err(error)).map(Admission::answered);
             }
         };
 
@@ -152,7 +158,7 @@ impl UnifiedExecProcessManager {
                 interaction_queue_wait_ms = queue_started_at.elapsed().as_millis(),
                 "unified exec interaction not admitted within the owner budget"
             );
-            return Ok(Admission::Answered(not_admitted()));
+            return Ok(Admission::answered(not_admitted()));
         };
         tracing::debug!(target: "codex_core::unified_exec::process_manager",
             process_id,
@@ -165,12 +171,12 @@ impl UnifiedExecProcessManager {
             let store = self.process_store.lock();
             let store = if input_operation {
                 let Some(store) = poll_stdin_before(Some(admission_deadline), cancellation, store).await else {
-                    return Ok(Admission::Answered(not_admitted()));
+                    return Ok(Admission::answered(not_admitted()));
                 };
                 store
             } else {
                 let Ok(store) = tokio::time::timeout_at(admission_deadline, store).await else {
-                    return Ok(Admission::Answered(not_admitted()));
+                    return Ok(Admission::answered(not_admitted()));
                 };
                 store
             };
@@ -182,7 +188,7 @@ impl UnifiedExecProcessManager {
                     return Err(UnifiedExecError::UnknownProcessId { process_id });
                 }
             } else if let Some(response) = Self::finished_stdin_response(&store, request) {
-                return response.map(Admission::Answered);
+                return response.map(Admission::answered);
             }
         }
         if request.acknowledge_only && prepared_handles.tty {
@@ -203,7 +209,7 @@ impl UnifiedExecProcessManager {
                 message: "process shutdown requested; input was not delivered",
             });
         }
-        Ok(Admission::Admitted(AdmittedInteraction {
+        Ok(Admission::Admitted(Box::new(AdmittedInteraction {
             _interaction_guard: interaction_guard,
             handoff,
             handles: prepared_handles,
@@ -211,6 +217,6 @@ impl UnifiedExecProcessManager {
             admission_deadline,
             max_yield,
             observation_bound,
-        }))
+        })))
     }
 }

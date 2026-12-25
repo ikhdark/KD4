@@ -336,7 +336,7 @@ impl WriteStdinHandler {
             failure_bound,
         };
         match settle_outcome(&interaction, response).await? {
-            InteractionOutcome::Response(response) => Ok(finish_receipt(&interaction, response).await),
+            InteractionOutcome::Response(response) => Ok(finish_receipt(&interaction, *response).await),
             InteractionOutcome::Finished(receipt) => Ok(receipt),
         }
     }
