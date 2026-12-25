@@ -56,6 +56,8 @@ pub(crate) use cycle::SamplingRequestAnalysis;
 pub(crate) use dispatch::SamplingToolCallRegistration;
 pub(crate) use generation_request::ContinuationDisposition;
 pub(crate) use generation_request::GenerationRequestDisposition;
+pub(crate) use stop_assessment::label_stale_validation_at_publication;
+pub(crate) use stop_assessment::warn_unverified_completion;
 pub(crate) use tool_outcomes::SamplingToolOutcomeKind;
 pub(crate) use tool_outcomes::validation_scope_signal;
 pub(crate) use wait_owner::AuthoritativeWaitDisposition;

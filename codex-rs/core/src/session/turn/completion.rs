@@ -17,6 +17,7 @@ use crate::session::candidate_review::DeliveryScope;
 use crate::session::step_context::StepContext;
 use crate::session::turn_execution::SamplingRequestSettledState;
 use crate::session::turn_execution::WaitOwnerAdapter;
+use crate::session::turn_execution::warn_unverified_completion;
 pub(super) use stop_hook::CompletionStopHookReport;
 pub(super) use stop_hook::completion_stop_hook_event;
 pub(super) use stop_hook::run_completion_stop_hook;
@@ -221,9 +222,7 @@ async fn assess_completion_state(
     if let Some(message) = completion_verification_warning(sess, execution, &assessment) {
         // A truthful limitation is allowed, but must not silently look like
         // verified task completion. Do not auto-loop on a genuine blocker.
-        sess.send_event(turn_context, EventMsg::Warning(WarningEvent { message }))
-            .await;
-        sess.note_steering(turn_context, "warning", "unverified_completion_warning").await;
+        warn_unverified_completion(sess, turn_context, message).await;
     }
     if !assessment.advisories.is_empty() {
         sess.send_event(

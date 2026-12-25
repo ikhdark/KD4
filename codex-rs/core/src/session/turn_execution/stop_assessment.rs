@@ -1,8 +1,65 @@
 //! Owns what a turn may claim about completion when it stops.
 
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::TurnCompletionAssessment;
+use codex_protocol::protocol::WarningEvent;
+
+use crate::plan_store::PlanExecutionSnapshot;
+use crate::session::session::Session;
+use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::TurnExecutionControl;
 use crate::task_disposition::TaskSettlement;
 use crate::tools::parallel::required_terminal::RequiredToolTerminal;
+
+/// Steering kind of the warning that an answer is not a verified completion.
+const UNVERIFIED_COMPLETION_WARNING: &str = "unverified_completion_warning";
+
+/// Tells the client that the answer it gets is not a verified completion.
+pub(crate) async fn warn_unverified_completion(
+    sess: &Session,
+    turn_context: &TurnContext,
+    message: String,
+) {
+    sess.send_event(turn_context, EventMsg::Warning(WarningEvent { message }))
+        .await;
+    sess.note_steering(turn_context, "warning", UNVERIFIED_COMPLETION_WARNING).await;
+}
+
+/// Labels an answer whose plan evidence went stale between its assessment and
+/// its publication, and returns the warning that is owed for it. Requirements
+/// that the assessment already named are not repeated. The caller holds the
+/// plan publication guard and has just checked `plan` again.
+pub(crate) fn label_stale_validation_at_publication(
+    completion_assessment: &mut Option<TurnCompletionAssessment>,
+    plan: &PlanExecutionSnapshot,
+) -> Option<String> {
+    // Validation that no longer matches the inputs is a label on the
+    // answer. Like open plan steps, it never withholds one.
+    let labelled = completion_assessment.as_ref()
+        .and_then(|assessment| assessment.task_disposition.as_ref())
+        .map_or(&[][..], |disposition| &disposition.unmet_obligations);
+    let gaps = plan.obligations.unresolved.iter()
+        .filter(|id| plan.stale_validation_ids.contains(*id) && !labelled.contains(id))
+        .map(|id| {
+            let reason = plan.stale_validation_reasons.get(id).copied()
+                .unwrap_or("receipt no longer matches the current inputs");
+            format!("Declared plan requirement {id} is unresolved at final publication: retained native validation receipt rejected: {reason}.")
+        })
+        .collect::<Vec<_>>();
+    if gaps.is_empty() {
+        return None;
+    }
+    let assessment = completion_assessment.get_or_insert_with(Default::default);
+    let disposition = TaskSettlement::HandoffWithGaps.record(
+        &mut assessment.task_disposition,
+        "live plan publication guard",
+    );
+    disposition.plan_revision = Some(plan.revision.clone());
+    disposition.unmet_obligations.clone_from(&plan.obligations.unresolved);
+    let message = gaps.join(" ");
+    assessment.verification_gaps.extend(gaps);
+    Some(message)
+}
 
 impl TurnExecutionControl {
     /// Retain known check failures and declared scope debt at the terminal boundary.

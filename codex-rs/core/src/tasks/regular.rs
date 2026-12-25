@@ -8,6 +8,8 @@ use crate::session::TurnInput;
 use crate::session::turn::LogicalGenerationBudget;
 use crate::session::turn::run_turn;
 use crate::session::turn_context::TurnContext;
+use crate::session::turn_execution::label_stale_validation_at_publication;
+use crate::session::turn_execution::warn_unverified_completion;
 use crate::state::TaskKind;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::ContentItem;
@@ -104,33 +106,11 @@ impl SessionTask for RegularTask {
                                     () = crate::session::turn_execution::observe_plan_validation(&sess, &ctx, &mut plan) => {}
                                 }
                             }
-                            // Validation that no longer matches the inputs is a label on the
-                            // answer. Like open plan steps, it never withholds one.
-                            let labelled = turn_result.completion_assessment.as_ref()
-                                .and_then(|assessment| assessment.task_disposition.as_ref())
-                                .map_or(&[][..], |disposition| &disposition.unmet_obligations);
-                            let gaps = plan.obligations.unresolved.iter()
-                                .filter(|id| plan.stale_validation_ids.contains(*id) && !labelled.contains(id))
-                                .map(|id| {
-                                    let reason = plan.stale_validation_reasons.get(id).copied()
-                                        .unwrap_or("receipt no longer matches the current inputs");
-                                    format!("Declared plan requirement {id} is unresolved at final publication: retained native validation receipt rejected: {reason}.")
-                                })
-                                .collect::<Vec<_>>();
-                            if !gaps.is_empty() {
-                                let assessment = turn_result.completion_assessment.get_or_insert_with(Default::default);
-                                let disposition = crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
-                                    &mut assessment.task_disposition,
-                                    "live plan publication guard",
-                                );
-                                disposition.plan_revision = Some(plan.revision.clone());
-                                disposition.unmet_obligations.clone_from(&plan.obligations.unresolved);
-                                let message = gaps.join(" ");
-                                assessment.verification_gaps.extend(gaps);
-                                sess.send_event(&ctx, codex_protocol::protocol::EventMsg::Warning(
-                                    codex_protocol::protocol::WarningEvent { message },
-                                )).await;
-                                sess.note_steering(&ctx, "warning", "unverified_completion_warning").await;
+                            if let Some(message) = label_stale_validation_at_publication(
+                                &mut turn_result.completion_assessment,
+                                &plan,
+                            ) {
+                                warn_unverified_completion(&sess, &ctx, message).await;
                             }
                             Some(publication)
                         } else {
