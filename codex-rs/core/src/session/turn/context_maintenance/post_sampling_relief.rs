@@ -89,12 +89,14 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
     // Admission also fences tools after a typed receipt is sealed
     // or when the regular-generation budget is exhausted. These
     // continuations need not already carry the terminal flag.
-    let next_request_is_tool_free = state.pending_generation_request
+    let terminal_request_next = state.pending_generation_request
         .as_ref()
         .is_some_and(|request| request.terminal_completion_only)
-        || authored_receipt_sealed()
+        // Admission will force the next request to report the
+        // budget boundary, even without a completed checklist.
         || (!has_pending_input
             && !logical_generation_budget.has_regular_generation_capacity());
+    let next_request_is_tool_free = terminal_request_next || authored_receipt_sealed();
     if token_status.is_none() && (needs_follow_up || tracing::enabled!(target: LOG_TARGET, tracing::Level::TRACE)) {
         token_status = Some(context_window_token_status(
             sess.as_ref(),
@@ -176,14 +178,8 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
 
     // The next request probably writes the final answer, which
     // should still see all that the window holds.
-    let final_answer_next = !has_pending_input
-        && (turn_execution.plan_completed()
-            || state.pending_generation_request
-                .as_ref()
-                .is_some_and(|request| request.terminal_completion_only)
-            // Admission will force the next request to report the
-            // budget boundary, even without a completed checklist.
-            || !logical_generation_budget.has_regular_generation_capacity());
+    let final_answer_next =
+        !has_pending_input && (turn_execution.plan_completed() || terminal_request_next);
     let defer_compaction = needs_follow_up
         && !has_pending_input
         && token_limit_reached
