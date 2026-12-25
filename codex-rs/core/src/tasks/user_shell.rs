@@ -240,7 +240,7 @@ pub(crate) async fn execute_user_shell_command(
         Err(UserShellExecError::Failed(err)) => {
             error!("user shell command failed: {err}");
             let output = failed_shell_output(
-                format!("execution error: {err}"),
+                crate::tools::events::execution_error(&err),
                 Duration::ZERO,
                 /*timed_out*/ false,
             );

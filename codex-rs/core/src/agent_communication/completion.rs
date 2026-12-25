@@ -16,6 +16,7 @@ use crate::agent::control::completion::{COMPLETE_ATTEMPT, PARTIAL_ATTEMPT};
 use crate::agent::status::AgentHandoff;
 use crate::context::InterAgentCompletionMessage;
 use crate::session::turn_execution::WaitOwnerAdapter;
+use crate::tool_history::CHILD_REPORT_ORIGIN_PREFIX;
 
 const COMPLETION_MESSAGE_MAX_TOKENS: usize = 4_000;
 pub(crate) const NO_AUTHORED_REPORT: &str = "No authored report was delivered.";
@@ -233,7 +234,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     // this, the existing recovery ledger silently ignores subsequent reads.
     control.register_child_report_artifact(
         parent_thread_id, artifact_id.to_string(),
-        format!("context:child_report:{sender}:{sender_thread_id}:{}", coverage.as_str()),
+        format!("{CHILD_REPORT_ORIGIN_PREFIX}{sender}:{sender_thread_id}:{}", coverage.as_str()),
         canonical.exact_bytes, canonical.sha256.clone(),
     ).await.map_err(|error| format!("Full child report tracking failed: {error}"))?;
     let mut communication =

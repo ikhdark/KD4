@@ -2,6 +2,7 @@ use crate::JsonSchema;
 use crate::ResponsesApiTool;
 use crate::ToolSpec;
 use codex_protocol::plan_tool::InventoryStatus;
+use codex_protocol::plan_tool::INVENTORY_ID_PREFIX;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::validation::ValidationTerminalStatus;
 use codex_protocol::validation::nonblank_text_schema_pattern;
@@ -109,7 +110,7 @@ const UPDATE_PLAN_DESCRIPTION: &str = concat!(
     "Pass undefined instead of resolveIds only for the checked completion of a simple checklist: require_checks passed earlier in the same cell, the review is clean and the checklist has a sole current input, which is then resolved too. ",
     "Inspect unresolved and candidate_review.gap in the receipt before the final answer. A gap prevents that automatic resolution; address it or report the limitation without claiming a clean review. ",
     "obligations is a summary object, not an array; iterate the unresolved IDs. ",
-    "After exact recovery, use an empty delivery retry only for an eligible retained answer.",
+    codex_code_mode_protocol::empty_delivery_retry!(),
 );
 
 const EXPECTED_REVISION: &str = concat!(
@@ -331,7 +332,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
                 ]),
                 ..JsonSchema::object(BTreeMap::from([
                     ("id".into(), JsonSchema {
-                        max_length: Some(128 + "inventory:".len() as u64),
+                        max_length: Some(128 + INVENTORY_ID_PREFIX.len() as u64),
                         description: Some(PLAN_DISPOSITION_ID_DESCRIPTION.into()),
                         ..inventory_id()
                     }),

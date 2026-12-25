@@ -322,7 +322,7 @@ impl PlanLineage {
     }
 }
 
-pub(super) const INVENTORY_ID_PREFIX: &str = "inventory:";
+pub(super) use codex_protocol::plan_tool::INVENTORY_ID_PREFIX;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

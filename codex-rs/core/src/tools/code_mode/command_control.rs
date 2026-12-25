@@ -1,6 +1,7 @@
 //! Nested command lifecycle controls and model-visible recovery receipts.
 
 mod visible_receipts;
+pub(crate) use visible_receipts::RUNNING_COMMAND_SESSION_ID;
 
 use codex_protocol::models::FunctionCallOutputContentItem;
 use serde_json::Value as JsonValue;

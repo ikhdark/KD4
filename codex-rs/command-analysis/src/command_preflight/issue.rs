@@ -92,13 +92,16 @@ impl CommandPreflightIssue {
     }
 }
 
+/// Names this issue in its advice; later search diagnostics look for it there.
+pub const RG_LITERAL_GLOB_PATH: &str = "rg_literal_glob_path";
+
 impl CommandPreflightIssueCode {
     pub(super) fn tool_error_kind(self) -> &'static str {
         match self {
             Self::CargoRegistryHome => "cargo_registry_home",
             Self::DirectArgvPowerShellCmdlet => "direct_argv_powershell_cmdlet",
             Self::KnownFlagTypo => "known_flag_typo",
-            Self::RgLiteralGlobPath => "rg_literal_glob_path",
+            Self::RgLiteralGlobPath => RG_LITERAL_GLOB_PATH,
             Self::RgRustModulePath => "rg_rust_module_path",
             Self::SqliteOrderBy => "sqlite_order_by",
             Self::PowerShellSyntax => "powershell_syntax",

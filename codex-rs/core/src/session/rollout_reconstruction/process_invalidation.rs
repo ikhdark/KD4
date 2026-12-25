@@ -28,7 +28,8 @@ fn recorded_native_command_process(
 pub(in crate::session) fn historical_process_ids(items: &[RolloutItem]) -> HashSet<u32> {
     fn text_ids(text: &str, ids: &mut HashSet<u32>) {
         for prefix in [
-            "Running command session_id: ",
+            // If this label ever changes, saved sessions still need the old one here.
+            crate::tools::code_mode::RUNNING_COMMAND_SESSION_ID,
             "\"session_id\"",
             "\"polled_session_id\"",
             "\"process_id\"",

@@ -151,6 +151,7 @@ mod init_error;
 mod inject;
 mod input_queue;
 mod mailbox_storage;
+pub(crate) use mailbox_storage::TOOL_MESSAGE_ID_PREFIX;
 mod mcp;
 mod mcp_runtime;
 mod model_usage;

@@ -72,6 +72,7 @@ pub(crate) use runtime::ToolCleanupPolicy;
 pub(crate) use runtime::ToolExecutionTiming;
 pub(crate) use runtime::ToolSemanticCapabilities;
 pub(crate) use runtime::ToolTelemetryTags;
+pub(crate) use runtime::rewritten_arguments_not_serialized;
 pub(crate) use schema_diagnostics::argument_schema_diagnostic;
 pub(crate) use schema_diagnostics::bounded_preflight_diagnostic;
 

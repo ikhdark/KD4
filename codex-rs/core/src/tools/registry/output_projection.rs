@@ -24,6 +24,7 @@ mod limits;
 
 use std::sync::Arc;
 use codex_protocol::models::ResponseInputItem;
+use crate::tool_history::AUTHORIZED_REQUEST_PREFIX;
 use codex_tools::CanonicalToolResult;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputProjectionFragment;
@@ -314,7 +315,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
     };
     let supersession_identity = invocation_sha256.map(|invocation_sha256| {
         format!(
-            "authorized-v1:{tool_name}:{invocation_sha256}:{}",
+            "{AUTHORIZED_REQUEST_PREFIX}{tool_name}:{invocation_sha256}:{}",
             canonical.sha256
         )
     });

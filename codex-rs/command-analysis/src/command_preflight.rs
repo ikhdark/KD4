@@ -34,6 +34,7 @@ pub use issue::CommandPreflightError;
 pub use issue::CommandPreflightIssueCode;
 pub use issue::CommandPreflightRejected;
 pub use issue::CommandPreflightRetry;
+pub use issue::RG_LITERAL_GLOB_PATH;
 use git_status::git_status_read_only_equivalent;
 use issue::CommandPreflightIssue;
 use issue::truncate;
@@ -172,7 +173,7 @@ pub async fn preflight_invocation_in_environment(
         && outcome
             .advisory
             .as_deref()
-            .is_some_and(|notice| notice.contains("rg_literal_glob_path"))
+            .is_some_and(|notice| notice.contains(RG_LITERAL_GLOB_PATH))
         && direct_shell_syntax(command) == Some(CommandSyntax::PowerShell)
     {
         let invocation = invocation.clone();

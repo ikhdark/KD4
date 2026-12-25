@@ -5,6 +5,7 @@ use serde_json::Map;
 use serde_json::Value;
 
 use crate::FunctionCallError;
+use crate::tools::registry::rewritten_arguments_not_serialized;
 use super::function_arguments::parse_arguments;
 
 pub(super) fn updated_hook_command(updated_input: &Value) -> Result<&str, FunctionCallError> {
@@ -26,11 +27,7 @@ fn rewrite_function_arguments(
         )));
     };
     rewrite(arguments);
-    serde_json::to_string(&arguments).map_err(|err| {
-        FunctionCallError::RespondToModel(format!(
-            "failed to serialize rewritten {tool_name} arguments: {err}"
-        ))
-    })
+    serde_json::to_string(&arguments).map_err(|err| rewritten_arguments_not_serialized(tool_name, &err))
 }
 
 pub(super) fn rewrite_function_command_invocation(

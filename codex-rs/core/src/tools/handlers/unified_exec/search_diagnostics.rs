@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::ExecCommandToolOutput;
 use codex_command_analysis::command_search::missing_rg_path_advisory_with_cancellation;
+use codex_command_analysis::command_preflight::RG_LITERAL_GLOB_PATH;
 
 fn hidden_directories_skipped(directories: impl std::fmt::Display) -> String {
     format!(
@@ -43,7 +44,7 @@ async fn attach_missing_rg_path_advisory(response: &mut ExecCommandToolOutput, c
             .repair_notice
             .as_deref()
             .is_some_and(|notice| {
-                notice.contains("rg_missing_path") || notice.contains("rg_literal_glob_path")
+                notice.contains("rg_missing_path") || notice.contains(RG_LITERAL_GLOB_PATH)
             })
         || !response
             .raw_output

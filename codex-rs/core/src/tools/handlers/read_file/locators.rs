@@ -5,6 +5,7 @@ use codex_tool_artifacts::source::structure::FileSelector;
 use super::MAX_FILE_BYTES;
 use super::ReadFileArgs;
 use crate::FunctionCallError;
+use crate::tool_history::UNSETTLED_TOOLS_LOCATOR_PREFIX;
 use crate::tools::command_output_artifact::ToolOutputSelector;
 use crate::tools::context::ToolInvocation;
 use crate::tools::handlers::wait_for_tool_environment;
@@ -28,7 +29,7 @@ pub(super) async fn read_host_locator(
             turn, args.resume_filter.as_ref(),
         ).await.map_err(FunctionCallError::RespondToModel)?;
         context_snapshot(&args.path, contents)
-    } else if let Some(offset) = args.path.strip_prefix("context:unsettled-tools/") {
+    } else if let Some(offset) = args.path.strip_prefix(UNSETTLED_TOOLS_LOCATOR_PREFIX) {
         let offset = offset.parse::<usize>().map_err(|_| {
             FunctionCallError::RespondToModel("invalid unsettled recovery offset".into())
         })?;

@@ -347,11 +347,7 @@ impl CoreToolRuntime for McpHandler {
     ) -> Result<ToolInvocation, FunctionCallError> {
         invocation.payload = match invocation.payload {
             ToolPayload::Function { .. } => ToolPayload::Function {
-                arguments: serde_json::to_string(&updated_input).map_err(|err| {
-                    FunctionCallError::RespondToModel(format!(
-                        "failed to serialize rewritten MCP arguments: {err}"
-                    ))
-                })?,
+                arguments: serde_json::to_string(&updated_input).map_err(|err| crate::tools::registry::rewritten_arguments_not_serialized("MCP", &err))?,
             },
             payload => {
                 return Err(FunctionCallError::RespondToModel(format!(

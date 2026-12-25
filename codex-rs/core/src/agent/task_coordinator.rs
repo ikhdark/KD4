@@ -35,6 +35,7 @@ pub(crate) use bindings::TypedFollowupAttempt;
 pub(crate) use launch_lease::TaskLaunchLease;
 pub(crate) use terminal::TerminalDispatchOwner;
 pub(crate) use terminal::terminal_completion_diagnostics;
+pub(crate) use terminal::turn_interrupted_boundary;
 use metrics::TaskMetricIndex;
 use terminal::TerminalDispatchRetry;
 

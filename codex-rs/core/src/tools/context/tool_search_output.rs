@@ -2,6 +2,7 @@
 
 use codex_protocol::models::ResponseInputItem;
 use codex_tools::CodeModeToolSearchStatus;
+use codex_tools::RESOLVE_OMITTED_TOOL_ARGUMENT;
 use codex_tools::ToolOutput;
 use codex_tools::ToolPayload;
 use codex_tools::code_mode_tool_search_result;
@@ -59,7 +60,7 @@ impl ToolOutput for ToolSearchOutput {
         );
         if !self.activated_omitted_tools.is_empty() {
             result["activated_omitted_tools"] = serde_json::json!(self.activated_omitted_tools);
-            result["resolution"] = serde_json::json!({"helper":"resolve_tool", "argument":"exact activated_omitted_tools name"});
+            result["resolution"] = serde_json::json!({"helper":"resolve_tool", "argument": RESOLVE_OMITTED_TOOL_ARGUMENT});
         }
         if !self.unactivated_matches.is_empty() {
             result["unactivated_matches"] = serde_json::json!(self.unactivated_matches);

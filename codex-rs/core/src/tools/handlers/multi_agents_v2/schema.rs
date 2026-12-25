@@ -48,5 +48,5 @@ pub(crate) fn function_arguments(payload: ToolPayload) -> Result<String, Functio
 }
 
 pub(super) fn unsupported_payload() -> FunctionCallError {
-    FunctionCallError::RespondToModel("collab handler received unsupported payload".to_string())
+    FunctionCallError::RespondToModel(crate::tools::handlers::unsupported_payload("collab"))
 }

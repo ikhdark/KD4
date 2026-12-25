@@ -34,6 +34,7 @@ use codex_utils_output_truncation::approx_token_count;
 use codex_utils_path_uri::PathUri;
 
 mod cleanup;
+pub(crate) use cleanup::UNPUBLISHED_ACCOUNTING_FAILED;
 mod completion;
 mod deadlines;
 mod environment;

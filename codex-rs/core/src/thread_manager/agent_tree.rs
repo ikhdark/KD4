@@ -1,6 +1,6 @@
 use super::*;
 
-pub(crate) const AGENT_GRAPH_UNAVAILABLE: &str = "durable agent graph backend unavailable";
+use crate::agent::control::AGENT_GRAPH_UNAVAILABLE;
 
 impl ThreadManagerState {
     /// List parent-child edges for currently loaded thread-spawn agents.

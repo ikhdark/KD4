@@ -10,6 +10,7 @@ use crate::agent::AgentControl;
 use crate::agent::task_coordinator::TypedFollowupAttempt;
 use crate::agent_communication::AgentCommunicationContext;
 use crate::agent_communication::AgentCommunicationKind;
+use crate::session::TOOL_MESSAGE_ID_PREFIX;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolCallSource;
 use codex_tools::builtin_specs::create_followup_task_tool;
@@ -336,7 +337,7 @@ async fn handle_message_string_tool(
     let identity = serde_json::to_vec(&(session.thread_id, receiver_thread_id,
         retry_identity)).map_err(|error|
         FunctionCallError::RespondToModel(format!("message identity serialization failed: {error}")))?;
-    let identity = format!("agent-message-{}", hex::encode(sha2::Sha256::digest(identity)));
+    let identity = format!("{TOOL_MESSAGE_ID_PREFIX}{}", hex::encode(sha2::Sha256::digest(identity)));
     communication.id = Some(codex_protocol::ResponseItemId::from_server(identity.clone()));
     communication.progress = progress;
     let control = &session.services.agent_control;

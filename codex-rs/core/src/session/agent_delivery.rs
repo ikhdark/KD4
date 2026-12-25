@@ -14,11 +14,6 @@ const PEER_MAIL_STILL_QUEUED: &str =
     "non-progress peer messages still queued; receiver use not established. Recover /pending_peer_mail in Full result recovery before integration.";
 const RECOVER_CHILD_OUTCOME: &str = "to recover the retained outcome; do not re-execute the child.";
 
-/// The completion a host records for an agent whose turn ended without its own result.
-pub(crate) fn interrupted_turn_boundary(turn_id: &str) -> String {
-    format!("Host terminal boundary for turn {turn_id}: turn interrupted; partial effects may remain.")
-}
-
 impl Session {
     pub(super) async fn terminal_dispatch_status(
         &self,
@@ -98,7 +93,7 @@ impl Session {
             if let Some(binding) = turn_context.agent_task_binding.get().and_then(Option::as_ref) {
                 if let Err(error) = task_coordinator
                     .record_host_completion_observation(binding, self.thread_id, &turn_context.sub_id,
-                        interrupted_turn_boundary(&turn_context.sub_id), None).await
+                        crate::agent::task_coordinator::turn_interrupted_boundary(&turn_context.sub_id), None).await
                 {
                     warn!(target: "codex_core::session", %error, "failed to retain interrupted host terminal boundary");
                     return false;

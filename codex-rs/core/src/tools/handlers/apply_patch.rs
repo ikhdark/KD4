@@ -54,6 +54,7 @@ use crate::tools::runtimes::apply_patch::ApplyPatchRequest;
 use crate::tools::runtimes::apply_patch::ApplyPatchRuntime;
 use crate::tools::sandboxing::ToolCtx;
 use codex_apply_patch::Hunk;
+use codex_code_mode::PATCH_VERIFICATION_FAILED;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 pub(super) use preview::PatchPreview;
@@ -501,7 +502,7 @@ impl ApplyPatchHandler {
                         &requested_hunks, turn_environment.cwd(), &parse_error,
                     );
                     Ok(ApplyPatchToolOutput::from_delta(
-                        format!("apply_patch verification failed: {parse_error}{read_note}{repeated_note}"), false,
+                        format!("{PATCH_VERIFICATION_FAILED}{parse_error}{read_note}{repeated_note}"), false,
                         &rejected, call_id.clone(), Some(turn_environment.environment_id.clone()),
                     ).with_retry(retry).with_patch_mismatch(mismatch)
                         .with_failure(crate::tools::runtimes::apply_patch::patch_failure(&parse_error))

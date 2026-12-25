@@ -43,6 +43,10 @@ const HISTORY_PERSISTENCE_FAILED: &str =
 
 const REJECTION_OUTPUT_MAX_TOKENS: usize = 900;
 
+pub(crate) fn execution_error(error: &impl std::fmt::Display) -> String {
+    format!("execution error: {error}")
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ToolEventCtx<'a> {
     patch_environment: Option<&'a crate::session::turn_context::TurnEnvironment>,
@@ -456,7 +460,7 @@ impl ToolEmitter {
                 (event, result)
             }
             Err(ToolError::Codex(err)) => {
-                let message = format!("execution error: {err}");
+                let message = execution_error(&err);
                 let message = self.bound_error_message(message);
                 let event = ToolEventStage::Failure(if matches!(self, Self::ApplyPatch { .. }) {
                     ToolEventFailure::PatchExecution {

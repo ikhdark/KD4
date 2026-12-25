@@ -2,6 +2,7 @@ use crate::ResponsesApiNamespaceTool;
 use crate::ToolName;
 use crate::ToolSpec;
 use codex_code_mode_protocol::CodeModeToolKind;
+use codex_code_mode_protocol::FREEFORM_FORMAT_OPENING;
 use codex_code_mode_protocol::ToolDefinition as CodeModeToolDefinition;
 use serde_json::Value as JsonValue;
 
@@ -210,7 +211,7 @@ fn code_mode_tool_definitions_for_spec(
                 name,
                 // Nested disclosure carries the freeform format in prose.
                 description: format!(
-                    "{}\n\nFreeform format: {} ({})\n{}",
+                    "{}{FREEFORM_FORMAT_OPENING}{} ({})\n{}",
                     tool.description, tool.format.r#type, tool.format.syntax, tool.format.definition
                 )
                 .into(),

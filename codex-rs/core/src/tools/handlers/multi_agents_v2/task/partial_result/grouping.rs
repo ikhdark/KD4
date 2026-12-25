@@ -35,9 +35,7 @@ struct GroupArgs {
 
 pub(super) async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
     let ToolPayload::Function { ref arguments } = invocation.payload else {
-        return Err(FunctionCallError::RespondToModel(format!(
-            "{GROUP_TOOL} requires function arguments"
-        )));
+        return Err(FunctionCallError::RespondToModel(crate::tools::handlers::function_arguments_required(GROUP_TOOL)));
     };
     let args: GroupArgs = parse_arguments(arguments)?;
     if args.results.is_empty() {

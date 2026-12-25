@@ -17,6 +17,7 @@ use crate::tools::registry::AnyToolResult;
 use crate::tools::router::ToolCall;
 use crate::tools::router::ToolRouter;
 use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
+use crate::unified_exec::process_manager::UNPUBLISHED_ACCOUNTING_FAILED;
 use live_operations::command_operations;
 use live_operations::observe_cancelled_process_before_deadline;
 use live_operations::outstanding_operations;
@@ -342,7 +343,7 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
                     match tokio::time::timeout_at(cleanup_until, accounting).await {
                         Ok(Ok(_)) => {}
                         Ok(Err(error)) => {
-                            let detail = format!("unpublished process accounting owner failed: {error}");
+                            let detail = format!("{UNPUBLISHED_ACCOUNTING_FAILED}: {error}");
                             effects.uncertain_effects.push(detail.clone());
                             recovery.push(CleanupDetail::ProcessCleanupAccountingFailed {
                                 detail, call_id: &call_id,

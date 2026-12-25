@@ -8,19 +8,19 @@ use super::CompactedUserMessage;
 use crate::agent::attempt_result::AgentAttemptResult;
 use crate::agent::control::completion::COMPLETE_ATTEMPT;
 use crate::agent::control::completion::PARTIAL_ATTEMPT;
+use crate::agent_communication::completion::RESULT_RECOVERY_LABEL;
+use crate::agent_communication::completion::TYPED_RECEIPT_LABEL;
 use crate::context::InterAgentCompletionMessage;
 use codex_conversation::context::FINAL_ANSWER_HEADER;
 
-pub(crate) const FULL_RESULT_RECOVERY: &str = "\nFull result recovery: ";
 const PARTIAL_HANDOFF: &str =
     "Partial handoff; recover the complete report and diagnostics before integration.";
-pub(crate) const RECEIPT_LINE: &str = "\nReceipt: agent_task(";
 
 /// Never feed an automatic handoff through line outlining: that can leave
 /// the exact-snapshot header above an incomplete seal. Keep recovery atomic.
 /// If even the locator cannot fit, history's omission receipt owns recovery.
 fn bounded_agent_text(text: &str, remaining: usize) -> String {
-    let Some((header, body)) = text.split_once(FULL_RESULT_RECOVERY)
+    let Some((header, body)) = text.split_once(RESULT_RECOVERY_LABEL)
         .filter(|(header, _)| header.starts_with(FINAL_ANSWER_HEADER))
     else {
         return truncate_text_to_token_ceiling(text, remaining);
@@ -29,9 +29,9 @@ fn bounded_agent_text(text: &str, remaining: usize) -> String {
         return String::new();
     };
     let mut partial = format!(
-        "{header}{FULL_RESULT_RECOVERY}{locator}\n{PARTIAL_HANDOFF}"
+        "{header}{RESULT_RECOVERY_LABEL}{locator}\n{PARTIAL_HANDOFF}"
     );
-    if header.contains(RECEIPT_LINE) {
+    if header.lines().skip(1).any(|line| line.starts_with(TYPED_RECEIPT_LABEL)) {
         partial.push('\n');
         partial.push_str(PARTIAL_ATTEMPT);
         // Independent terminal warnings can precede the seal. Do not

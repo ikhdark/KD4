@@ -3,6 +3,7 @@
 
 mod bounded_json;
 mod command_control;
+pub(crate) use command_control::RUNNING_COMMAND_SESSION_ID;
 mod command_state;
 mod delegate;
 mod delivery;
