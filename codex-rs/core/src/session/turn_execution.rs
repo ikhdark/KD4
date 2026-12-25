@@ -53,6 +53,7 @@ pub(crate) use code_mode_signals::CodeModeToolResult;
 pub(crate) use code_mode_signals::PendingOwnerDrainedContinuation;
 pub(crate) use crate::bounded_path_list::bounded_path_list;
 pub(crate) use cycle::SamplingRequestAnalysis;
+pub(crate) use dispatch::SamplingToolCallRegistration;
 pub(crate) use generation_request::ContinuationDisposition;
 pub(crate) use generation_request::GenerationRequestDisposition;
 pub(crate) use tool_outcomes::SamplingToolOutcomeKind;

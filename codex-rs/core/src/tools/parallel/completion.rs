@@ -6,6 +6,7 @@ use codex_protocol::tool_failure::ToolEffectsState;
 use codex_protocol::tool_failure::ToolExecutionState;
 use codex_tools::ToolOutputOutcome;
 use crate::FunctionCallError;
+use crate::tools::parallel::direct_settlement::ReturnedDirectCall;
 use crate::tools::parallel::required_terminal::RequiredToolTerminal;
 use crate::tools::context::ToolDispatchSettlement;
 use crate::tools::context::ToolDispatchState;
@@ -39,7 +40,7 @@ impl ToolCallCompletion {
 /// Use registry-owned settlement for this exact invocation, never the model-facing
 /// response or a synthetic cancellation. A successful carrier is only the cell
 /// observer's outcome; it does not attest to every nested execution or effect.
-pub(super) fn settles_interrupted_tool_call(
+fn settles_interrupted_tool_call(
     call: &ToolCall,
     settlement: Option<&ToolDispatchSettlement>,
     outcome: ToolOutputOutcome,
@@ -63,6 +64,38 @@ pub(super) fn settles_interrupted_tool_call(
                 )
         }
         None => outcome == ToolOutputOutcome::Success,
+    }
+}
+
+impl ReturnedDirectCall<'_> {
+    pub(super) fn result_settles_interruption(
+        &self,
+        result_settlement: Option<&ToolDispatchSettlement>,
+        outcome: ToolOutputOutcome,
+        signal: Option<&serde_json::Value>,
+    ) -> bool {
+        signal.as_ref().is_none_or(|signal| {
+            signal.get("post_tool_context_error").is_none()
+                && signal.get("required_accounting_error").is_none()
+        })
+            && settles_interrupted_tool_call(
+                &self.call,
+                result_settlement,
+                outcome,
+                !crate::tools::code_mode::is_orchestration_tool_name(&self.call.tool_name)
+                    || signal.as_ref().is_some_and(|signal| {
+                        signal[crate::tools::code_mode::INTERRUPTION_CHECKPOINT_SIGNAL] == true
+                    }),
+            )
+    }
+
+    pub(super) fn error_settles_interruption(&self, error_settlement: Option<&ToolDispatchSettlement>) -> bool {
+        settles_interrupted_tool_call(
+            &self.call,
+            error_settlement,
+            ToolOutputOutcome::Failure,
+            !crate::tools::code_mode::is_orchestration_tool_name(&self.call.tool_name),
+        )
     }
 }
 
