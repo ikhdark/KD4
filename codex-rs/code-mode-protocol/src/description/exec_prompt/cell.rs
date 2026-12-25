@@ -37,13 +37,51 @@ pub(super) fn declared_workflows() -> serde_json::Value {
         "scheduling": "Validate the full graph before work. Nonempty targets select only those IDs and their prerequisites. requires lists admitted tool names checked for that closure before dispatch, not permissions. resources:{read:[keys],write:[keys]} prevents conflicting graph-local overlap on shared string keys; not filesystem locks. estimated_ms affects priority only. Results keyed by ID include input_index, optional step_id and status/value. On node failure independent work settles, dependents are skipped, and error.results retains rows including reason and blocked_by where applicable. No retry or rollback.",
         "each": "await run_graph.each(items,(item,index)=>value,{concurrency}) returns settled rows in input order (1–256 items); inspect every status. Unlike run_graph, individual node failures do not reject the batch.",
         "frontier": "await run_graph.frontier(steps,decisions,{concurrency}) adds up to 32 decision leaves within the same 256-node limit. Each {id,reason,deps?,collect} depends only on step IDs. collect(inputs) returns evidence to request a decision or null to omit it, never undefined. Returns {state:'decision_required'|'settled',decisions:[{id,reason,evidence}],results}. Collection is not acceptance; inspect evidence. Graph failures reject with results including decision_reason on fulfilled decision leaves.",
+        "delivery": concat!(
+            "A first line // @exec: {\"deliver\": true} offers the cell's printed text as the final answer without another model call. ",
+            "Await every check the answer depends on, including an existing plan; straightforward solo tasks need no plan. ",
+            "Failed, unsettled or truncated work, pending evidence recovery and changed input refuse delivery and return the cell's output instead. ",
+            "Native gates apply automatically, and unresolved plan obligations can still block the turn after cell delivery. ",
+            "After exact recovery, use an empty delivery retry only for an eligible retained answer."
+        ),
+        "require_checks": "require_checks({name:actual===expected,...}) takes a nonempty object with a separately named boolean for each required fact; anything but true throws. Derive expectations from the contract or authoritative inputs, not guessed counts or formatting. The error's evidence.failed lists {name,outcome:'false'|'non_boolean'}: inspect those against retained evidence; do not weaken the criteria or replay completed work. A pass also lets a following set_plan_status in the same cell certify the checklist.",
         "boundary": "Declare dependencies, custom observation predicates and decision frontiers. Reports and successful calls alone do not satisfy the requested outcome."
     })
 }
 
 pub(super) fn cell_state() -> serde_json::Value {
     serde_json::json!({
-        "helpers": ["store", "load", "listKeys", "deleteStored", "notify", "image", "setTimeout", "clearTimeout"],
+        "helpers": ["store", "load", "listKeys", "deleteStored", "notify", "image", "setTimeout", "clearTimeout", "yield_control"],
+        "return": "A top-level return runs the cell as the body of an async function: it ends the cell, and a returned value other than undefined is printed. Static export does not compile in such a cell.",
+        "storage": concat!(
+            "store(key,value) and load(key) keep JSON-serializable values, native results included. A session holds up to 256 keys and 8 MiB, saved drafts included. ",
+            "Retain parsed inputs that fit and project later with load; for large inputs store compact source-bound indexes and recovery handles, not full output objects or only the loader script. ",
+            "Keep related fields in one value, overwrite a key when its value is superseded and retire stale copies with deleteStored(key). ",
+            "listKeys({after?,limit?}) returns .keys, aligned .entry_bytes, .next_after (pass it as after; null ends) and .usage. ",
+            "An uncaught quota error rolls back staged keys, not completed tools. ",
+            "On bulk failure, read_rows describes compact array entries in nested_result_recovery_directory; object entries keep their original shape."
+        ),
+        "integers": "Native JSON results hold integers outside JavaScript's safe range as BigInt, which does not mix with Number in arithmetic. JSON.stringify writes their exact digits (not with a property-list replacer); JSON.parse of that text rounds them. text(result) shows them as {\"$bigint\":\"...\"}.",
+        "persist": "By default stored values are runtime-local. First-line // @exec: {\"persist\":true} requests durable named state for this and subsequent cells, not live functions. To restore after restart request it in the first cell, before storing new values; check notices and listKeys().",
+        "settlement": concat!(
+            "Outstanding unawaited calls cause a cell error and cancellation, not rollback, and an uncaught rejection ends the cell. ",
+            "Earlier effects survive failure; recover receipts, never replay them. ",
+            "Prefer read_files for independent file reads and Promise.allSettled, not Promise.all, for other independent fallible calls; print the selected values or failure fields, not the whole results array. ",
+            "Run builds and other commands that may write outside such batches; admission may serialize them on a resource or the workspace."
+        ),
+        "failures": concat!(
+            "tool_failure (also on caught exceptions) has code, execution_state, effects, retry_safe, safe_next_actions and live_operations. ",
+            "A settled failure with no effects or live operations needs only its stated correction or disposition, not external recovery. ",
+            "execution_state:not_started means execution did not start; dispatch_state:not_admitted rules out dispatch of the requested action, not housekeeping effects or other work. Neither grants retry permission. ",
+            "Resume live work through its owner-issued handle. After an expired {timeout_ms}, check error.results?.completed?.value for a late receipt before recovery; do not replay its effects."
+        ),
+        "wait": concat!(
+            "exec buffers output while an awaited continuation runs, and returns a live cell for example after yield_control() or an input interruption. ",
+            "The separate wait tool buffers output until an explicit yield, input activity, final completion or termination, or 10 minutes without output, nested-call completion or notification completion. ",
+            "An idle handoff leaves the cell running; inspect before waiting again. ",
+            "New user steering, internal completions and agent messages with trigger_turn: true end a wait without terminating a valid cell. ",
+            "A pending explicit yield may precede a finished cell's retained terminal result: follow the live cell ID until wait returns the terminal result and closes it."
+        ),
         "boundary": "Store compact exact identities, not replay instructions. State is runtime-local by default; the persist pragma requests session durability for this and subsequent cells (committed JSON values, not live JS closures)."
     })
 }

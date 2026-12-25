@@ -11,6 +11,19 @@ pub(super) fn retained_output() -> serde_json::Value {
     serde_json::json!({
         "helpers": ["select_output", "recover_output", "recovery_directory", "save_selected_text"],
         "recovery_directory": "await recovery_directory(notice) selects nested_result_directory v1 from that cell artifact with select_output limits. Also accepts an intact directory object or its JSON text. Returns historical rows in original order; compact read_rows expand, object rows retain their fields; owner-relative artifact routes inherit the selected directory’s source_thread_id. For retained outcomes use select_output(outcome.recovery.arguments, {expected_sha256:outcome.canonical_sha256,expected_bytes:outcome.canonical_bytes}); pending or incomplete custody is not completion. Never replay producers.",
+        "select_output": concat!(
+            "await select_output({artifact_id, selectors, source_thread_id?, max_bytes?}, options?) selects and consumes retained output in the same cell; await select_output(receipt) takes only the advertised ranges of a drained complete command with a matching recovery recipe. ",
+            "Returns complete native selections directly and routes eligible authenticated snapshot byte remainders through recover_output. Missing or mismatched identity stops the operation. Results stay in initial.results and pages[].results. ",
+            "For ordered line windows from one authenticated artifact pass {preserve_line_windows:true, expected_sha256, expected_bytes} as options with the canonical hash and size; read .line_windows."
+        ),
+        "command_logs": concat!(
+            "The artifact_id of a settled command's complete, hashed log is r.output_reference.artifact_id. For readable partial or unhashed logs use native read_tool_output without inferring complete capture. ",
+            "For a single line or byte window select_output follows exact continuation pages; use the recovered command_log_text when present, otherwise the native pages. It is combined log text, not separate stdout. ",
+            "For a single search combine initial.results[0].value.hydrated_ranges with exact missing context in pages[].results by canonical byte range. Match pagination is separate: check search_exhausted and the search continuation. ",
+            "r.recovery.arguments gives advertised ranges; a preview or fallback may overlap prior output or omit other gaps. ",
+            "Request artifact_only_on_success:true only to receive a retained receipt instead of consuming inline streams. An oversized cell reports result_retained:true and outcome.recovery."
+        ),
+        "recover_output": "await recover_output(initial, {max_calls?, max_bytes?}) finishes an already retained native snapshot byte-selection receipt and returns {initial,pages,selection_complete}. It keeps the earlier acquisition checkpoint and follows only exact budget or page-limit remainders, never producers or arbitrary next actions. Defaults: 64 follow-up reads and 8 MiB of serialized receipts, including the initial receipt. Failures retain .evidence; no replay or permission grant.",
         "native": {"read_tool_output": ["arguments", "structured", "selection_receipt"]},
         "save_selected_text": "await save_selected_text(selection, path, index) (default index 0) saves one complete UTF-8 lines or bytes result (up to 1 MiB) from an unmodified native read_tool_output receipt with a complete retained artifact. Creates a new file and verifies exact bytes with revision-guarded raw readback. Returns {patch,source,readback} without rereading the artifact. On failure keep error.evidence; never replay an uncertain or committed write.",
         "boundary": "Use the original retained artifact and intended selectors, not a producer replay. Recover exact resumable pages only; preserve source identity and failures."

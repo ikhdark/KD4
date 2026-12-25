@@ -44,6 +44,7 @@ fn build_exec_helper_index() -> String {
             "batch_workflows": batches::batch_workflows(),
             "cell_state": cell::cell_state(),
             "prototypes": prototypes::prototypes(),
+            "tool_discovery": tools::tool_discovery(),
         }
     });
     format!("{index:#}\n")
