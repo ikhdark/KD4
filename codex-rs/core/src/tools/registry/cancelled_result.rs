@@ -56,6 +56,7 @@ impl AnyToolResult {
                 }
                 let mut value = serde_json::json!({"result":result,"cancelled_nested_calls":children});
                 if let Some(recovery) = inline.get("cell_failure_recovery")
+                    && recovery.get("inspect").is_some()
                     && !result.as_str().is_some_and(|text| text.contains(&recovery.to_string()))
                 {
                     // A clipped diagnostic cannot be the sole inspection route.

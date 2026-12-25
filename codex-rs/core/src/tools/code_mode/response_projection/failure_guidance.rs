@@ -7,6 +7,11 @@ use serde_json::Value as JsonValue;
 use crate::session::resume_inventory;
 use crate::tools::code_mode::command_state::command_owns_work;
 
+const NO_CALL_STARTED: &str = "No nested call started.";
+const NO_EFFECTS: &str = "Nested calls had no external effects.";
+const POSSIBLE_EFFECTS: &str = "Some nested calls may have taken effect; inspect them and resume only what is missing.";
+const UNCHANGED_AUTHORITY: &str = " Failure grants no benchmark rerun or scope expansion. Honor the latest user pause or stop.";
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum NestedEffects {
@@ -45,28 +50,26 @@ pub(super) fn next_step_after_failure(
         && all_nested_calls_without_effects
         && !store_commit_failed;
     if failed_before_any_call {
-        (serde_json::json!({
-            "nested_effects": NestedEffects::None,
-            "next_action": "correct_script_then_resubmit_only_intended_work",
-        }), "No nested calls started. Correct the script and resubmit only the intended work.")
+        (serde_json::json!({"nested_effects": NestedEffects::None}), NO_CALL_STARTED)
     } else if without_nested_effects {
-        (serde_json::json!({
-            "nested_effects": NestedEffects::None,
-            "next_action": "address_failure_and_continue_only_needed_work",
-        }), "Nested calls had no external effects. Address the reported failure only if needed; reuse successful results.")
+        (serde_json::json!({"nested_effects": NestedEffects::None}), NO_EFFECTS)
     } else {
         let mut recovery = serde_json::json!({
             "nested_effects": NestedEffects::Possible,
             "retry_safe": false,
-            "next_action": "inspect_retained_results_and_resume_only_unresolved_work",
             "inspect": resume_inventory::inspection(serde_json::json!({"parent_cell_id": continuation_owner_key})),
         });
         resume_inventory::include_session_inspections(&mut recovery, command_states.iter()
             .filter(|state| command_owns_work(state))
             .filter_map(|state| u32::try_from(state["session_id"].as_u64()?).ok())
             .chain(process_handles.iter().map(|&(id, _)| id)));
-        (recovery, "Inspect retained results and live handles. Resume only unresolved or failed work; preserve successes and never replay the cell.")
+        (recovery, POSSIBLE_EFFECTS)
     }
+}
+
+/// Without possible effects the sentence says all there is.
+fn needs_inspection(recovery: &JsonValue) -> bool {
+    recovery.get("inspect").is_some()
 }
 
 pub(super) fn append_failure_guidance(diagnostic: &mut Option<String>, recovery: &JsonValue, guidance: &str) {
@@ -75,7 +78,9 @@ pub(super) fn append_failure_guidance(diagnostic: &mut Option<String>, recovery:
         diagnostic.push_str("\n\n");
     }
     diagnostic.push_str(guidance);
-    diagnostic.push_str(" Failure grants no benchmark rerun or scope expansion. Honor the latest user pause or stop.");
-    // Keep the same actionable control in the canonical cell output.
-    diagnostic.push_str(&format!("\n{{\"cell_failure_recovery\":{recovery}}}"));
+    diagnostic.push_str(UNCHANGED_AUTHORITY);
+    if needs_inspection(recovery) {
+        // Keep the same actionable control in the canonical cell output.
+        diagnostic.push_str(&format!("\n{{\"cell_failure_recovery\":{recovery}}}"));
+    }
 }

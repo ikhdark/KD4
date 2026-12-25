@@ -160,7 +160,6 @@ impl CellRecoveryPages {
                 "max_bytes": self.max_bytes,
                 "cell_recovery": true,
                 "continuation": continuation,
-                "note": "Read these selectors on the same artifact with max_bytes and cell_recovery. Finish any native selector remainders before following this directory's continuation."
             });
             canonical.sections.push(ToolProjectionSection {
                 id,
@@ -235,16 +234,4 @@ fn cell_recovery_page_end(text: &str, start: usize, end: usize, page_tokens: usi
         let scaled = (length as u128 * page_tokens as u128 * 9 / (tokens as u128 * 10)) as usize;
         candidate = start + scaled.clamp(1, length - 1);
     }
-}
-
-pub(in crate::tools::registry::output_projection) fn cell_recovery_note(pages: usize, has_continuation: bool) -> String {
-    format!(
-        "One call with these arguments reads all {pages} omitted pages, not lines already \
-         shown; cell_recovery gives them room in that cell beyond its default output budget.{}",
-        if has_continuation {
-            " Then read `continuation` on the same artifact with max_bytes and cell_recovery; a section gives the next exact selectors."
-        } else {
-            ""
-        }
-    )
 }

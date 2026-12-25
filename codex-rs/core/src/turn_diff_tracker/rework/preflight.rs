@@ -8,9 +8,9 @@ use serde_json::json;
 use super::TrackedPath;
 use super::TurnDiffTracker;
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum ProposedEndpoint {
+pub(crate) enum ProposedEndpoint {
     PreimageChanged,
     PriorTurnEdit,
     PriorNetZero,
@@ -19,6 +19,14 @@ enum ProposedEndpoint {
     RevisesPriorChange,
     Unavailable,
     Unchanged,
+}
+
+impl ProposedEndpoint {
+    /// Someone else changed the file, or the patch undoes this turn's own work.
+    /// That a file was edited before is no news to the model that edited it.
+    pub(crate) fn may_be_unintended(self) -> bool {
+        matches!(self, Self::PreimageChanged | Self::ReversesLastWrite | Self::RestoresBaseline)
+    }
 }
 
 impl TurnDiffTracker {

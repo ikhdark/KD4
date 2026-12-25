@@ -103,20 +103,30 @@ pub struct ToolFailure {
     pub details: Option<Value>,
 }
 
+const PERMISSION_DENIED: &str = "Respect the denial; continue independent permitted work. Do not retry through another route or escalate without authorization.";
+const RETRYABLE: &str = "Retry only if retry_safe is true.";
+const TIMED_OUT: &str = "The wait ended, not the process: it may still run. Resume the live operation instead of starting it again.";
+const CANCELLED: &str = "Cancelled is not rolled back: check what already took effect.";
+const UNCERTAIN_EFFECTS: &str = "It may have taken effect: check the current state before anything else; do not replay the request.";
+
 impl ToolFailure {
     pub fn new(code: ToolFailureCode, message: impl Into<String>) -> Self {
+        // The code and the fields beside it already say the general part. Only
+        // what corrects a likely false conclusion gets a sentence here; a
+        // handler that knows the concrete next step adds its own.
         let action = match code {
-            ToolFailureCode::InvalidInput => "Correct the arguments using the advertised contract; inspect any earlier effects before submitting again.",
-            ToolFailureCode::InvalidSyntax => "Correct the syntax at the reported location using the advertised grammar; do not replay earlier operations.",
-            ToolFailureCode::StaleInput => "Recover the current source/revision or the originating operation receipt, then reconcile the request; do not replay stale input.",
-            ToolFailureCode::MissingAnchor => "Inspect the reported source region and reconcile the anchor and contiguous old lines; submit only the remaining intended changes.",
-            ToolFailureCode::AmbiguousAnchor => "Select the intended location with unique contiguous context or a current revision-bound range; do not guess among matches.",
-            ToolFailureCode::PermissionDenied => "Respect the denial; continue independent permitted work. Do not retry through another route or escalate without authorization.",
-            ToolFailureCode::RetryableFailure => "Inspect effect certainty and live operations before retrying; this code alone does not establish that another execution is safe or authorized.",
-            ToolFailureCode::TimedOut => "The observation deadline expired; this does not establish process exit or termination. Preserve captured output and unknown exit status, and resume any retained live operation before considering a retry.",
-            ToolFailureCode::Cancelled => "Cancellation is not rollback. Inspect retained results and live operations before retrying any unfinished work.",
-            ToolFailureCode::RequiredOperationBlocked => "The required operation is blocked; preserve completed work and resolve the reported blocker before continuing.",
-            ToolFailureCode::UncertainEffects | ToolFailureCode::Failed => "Inspect retained results and external state; do not automatically replay the request.",
+            ToolFailureCode::PermissionDenied => Some(PERMISSION_DENIED),
+            ToolFailureCode::RetryableFailure => Some(RETRYABLE),
+            ToolFailureCode::TimedOut => Some(TIMED_OUT),
+            ToolFailureCode::Cancelled => Some(CANCELLED),
+            ToolFailureCode::UncertainEffects => Some(UNCERTAIN_EFFECTS),
+            ToolFailureCode::InvalidInput
+            | ToolFailureCode::InvalidSyntax
+            | ToolFailureCode::StaleInput
+            | ToolFailureCode::MissingAnchor
+            | ToolFailureCode::AmbiguousAnchor
+            | ToolFailureCode::RequiredOperationBlocked
+            | ToolFailureCode::Failed => None,
         };
         Self {
             code,
@@ -125,7 +135,7 @@ impl ToolFailure {
             dispatch_state: None,
             effects: ToolEffectsState::Unknown,
             retry_safe: false,
-            safe_next_actions: vec![action.to_string()],
+            safe_next_actions: action.map(str::to_string).into_iter().collect(),
             live_operations: Vec::new(),
             field_errors: Vec::new(),
             details: None,
@@ -206,7 +216,7 @@ impl ToolFailure {
             ToolFailureCode::InvalidSyntax,
             format!("Arguments rejected before execution: {description} at line {line}, column {column}."),
         );
-        failure.safe_next_actions = vec![format!("{correction} Do not replay earlier operations.")];
+        failure.safe_next_actions = vec![correction.to_string()];
         failure.field_errors.push(ToolFieldError {
             path: String::new(),
             expected: "a valid JSON object".into(),

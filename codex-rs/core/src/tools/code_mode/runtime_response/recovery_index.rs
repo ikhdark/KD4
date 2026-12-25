@@ -92,7 +92,6 @@ pub(super) fn compact(directory: &mut Value) -> bool {
         "call_id_prefix":prefix,
         "columns":["call_id_suffix","tool_name","artifact_id","canonical_bytes","canonical_sha256","summary_or_null"],
         "failed":false,
-        "recovery":"Array entries are successful historical receipts. Join prefix + suffix for call_id. Use read_tool_output with that artifact_id and bytes [0,canonical_bytes); follow continuations. A recovered result packet is not necessarily the entire file."
     });
     for (index, row) in packed {
         directory["nested_result_recovery_directory"][index] = row;

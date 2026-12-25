@@ -74,7 +74,6 @@ pub(super) async fn push_recovery_directory(
     let mut directory = serde_json::json!({
         "nested_result_recovery_directory": directory,
         "omitted_inline_result_count": packet.omitted_nested_result_count,
-        "notice": "Inline diagnostics retain at most two results. Recover settled outcomes through this directory; do not rerun successful siblings. Artifact bytes are historical evidence, not fresh execution.",
     });
     let canonical_text = directory.to_string();
     retained.directory_identity = Some(recovery_index::DirectoryIdentity::new(&canonical_text));

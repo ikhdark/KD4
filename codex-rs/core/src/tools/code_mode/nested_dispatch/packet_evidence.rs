@@ -82,6 +82,8 @@ pub(super) fn describe(
     }
 }
 
+const UNOBSERVED_SETTLEMENT: &str = "The script's wait for this call was cancelled, so it saw only an error. This is the call's settled outcome.";
+
 pub(super) fn unobserved_settlement(
     cancellation: &NestedCancellation,
     nested_result: &CodeModeNestedResultEvidence,
@@ -98,7 +100,7 @@ pub(super) fn unobserved_settlement(
             "output": nested_result.output,
             "output_truncated": nested_result.output_truncated,
             "retry_safe": false,
-            "notice": "The script's wait for this call was cancelled, so it saw only an error. This is the owner's settled outcome: inspect it before retrying, and do not replay effects it reports.",
+            "notice": UNOBSERVED_SETTLEMENT,
         }});
         if let Some(controls) = overflow_controls {
             settlement["unobserved_nested_settlement"]["controls"] = controls;

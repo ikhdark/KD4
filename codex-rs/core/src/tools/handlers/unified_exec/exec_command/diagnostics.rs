@@ -61,23 +61,28 @@ pub(super) fn attach_command_failure_advisory(
     }
 }
 
+const LINES_COUNT_AT_COMMIT: &str = "git log -L counts lines at the starting commit (default HEAD), not in the working tree. Map the range with git diff -U0 HEAD -- <path>; added lines have no history.";
+const PATH_ABSENT_AT_COMMIT: &str = "This path does not exist at the starting commit (default HEAD). Find moved or split code with git grep -n -F -e <symbol> HEAD.";
+const PATTERN_MATCHED_AT_COMMIT: &str = "The pattern is matched at the starting commit (default HEAD), not against local edits. Find the lines with git grep -n -F -e <literal> HEAD -- <path> and use their numbers.";
+const NUMERIC_RANGE: &str = "Pass numbers as one argument after -L: start,end:path, counted at the starting commit (default HEAD); $ and /regex/+offset do not work there.";
+
 fn git_line_history_advisory(line: &str) -> Option<&'static str> {
     let reason = line.strip_prefix("fatal: ")?;
     if reason.starts_with("file ") && reason.contains(" has only ") {
         Some(
-            "git log -L uses line numbers at the starting commit (default HEAD), not the working tree. In the same checkout, map the requested range with git diff --no-ext-diff --no-textconv -U0 <commit> -- <path>. Use the old hunk coordinates for replacements; added lines have no prior history. Do not clamp to EOF.",
+            LINES_COUNT_AT_COMMIT,
         )
     } else if reason.starts_with("There is no path ") && reason.ends_with(" in the commit") {
         Some(
-            "git log -L needs a path present in the starting commit (default HEAD). Verify the checkout and path. For moved or split code, use git grep -n -F -e <symbol> <commit> -- <scope> to find the predecessor. Use only verified committed paths and lines.",
+            PATH_ABSENT_AT_COMMIT,
         )
     } else if reason.starts_with("-L parameter ") && reason.ends_with(": No match") {
         Some(
-            "git log -L searches the starting commit (default HEAD), not local edits. Locate the intended code with git grep -n -F -e <literal> <commit> -- <path> and use its verified numeric range instead of guessing another regex.",
+            PATTERN_MATCHED_AT_COMMIT,
         )
     } else if reason.starts_with("-L argument not 'start,end:file' or ':funcname:file':") {
         Some(
-            "git log -L does not accept $ as the end line or /regex/+offset as the start. Locate the lines in the starting commit (default HEAD) with git grep -n -F -e <literal> <commit> -- <path>. Pass the verified numeric range and path as one argument after -L (start,end:path).",
+            NUMERIC_RANGE,
         )
     } else {
         None

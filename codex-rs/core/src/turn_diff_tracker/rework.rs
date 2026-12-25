@@ -2,6 +2,7 @@
 //! advance the audit, authority and validation clocks.
 pub(super) mod history;
 mod preflight;
+pub(crate) use preflight::ProposedEndpoint;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -141,6 +142,9 @@ impl EditAudit {
     }
 }
 
+const EDIT_OVERLAP: &str = "Committed edit overlap or repetition: ";
+const EDIT_OVERLAP_CAUSE: &str = "Edited again without a new failure or instruction.";
+
 impl TurnDiffTracker {
     /// A recorded review re-arms an advisory without discarding span evidence,
     /// advancing the write clock or making a failed command count as progress.
@@ -189,12 +193,7 @@ impl TurnDiffTracker {
         let more = pending.len().saturating_sub(4);
         let tail = if more == 0 { String::new() } else { format!("; plus {more} more") };
         Some(format!(
-            concat!(
-                "Committed edit overlap or repetition: {}{}. No new command failure or instruction ",
-                "change was confirmed between the latest writes. Compare the whole operation with its ",
-                "intent and any new evidence. Fix the cause in one pass, remove your change, or ask the user.",
-            ),
-            details, tail,
+            "{EDIT_OVERLAP}{details}{tail}. {EDIT_OVERLAP_CAUSE}"
         ))
     }
 }

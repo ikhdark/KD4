@@ -204,6 +204,8 @@ pub(crate) struct CapabilityDenied {
     reason: String,
 }
 
+const CONTINUE_WITHIN_CAPABILITIES: &str = "Continue with native read/search or already-authorized scoped apply_patch; return the available evidence or a precise blocker.";
+
 impl CapabilityDenied {
     /// A refusal found by a runtime owner that re-checks the assignment after the
     /// router.
@@ -220,7 +222,7 @@ impl CapabilityDenied {
         );
         failure.details = Some(serde_json::json!({"denial_kind":"capability_denied"}));
         failure.safe_next_actions.push(
-            "Continue the assignment using native read/search or already-authorized scoped apply_patch; return the available evidence or a precise blocker. Do not retry the prohibited action through another route.".into(),
+            CONTINUE_WITHIN_CAPABILITIES.into(),
         );
         failure
     }

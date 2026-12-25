@@ -6,6 +6,13 @@ use crate::tools::code_mode::packet::CodeModePacketReceipt;
 use crate::tools::code_mode::packet_admission::MAX_LISTED_UNSETTLED_NESTED_CALLS;
 use crate::tools::code_mode::receipt_status::no_effects;
 
+const CELL_UNKNOWN: &str = "Cell state unknown; inspect its existing handles.";
+const CELL_ENDED: &str = "Cell ended; child processes may still run.";
+const CELL_RUNNING: &str = "Cell still running; resume it with wait.";
+const UNSETTLED_UNKNOWN: &str = "Unsettled at observation; the cell may still own these calls.";
+const UNSETTLED_EFFECTS: &str = "Not settled when the cell ended; calls not marked effects:none may have taken effect.";
+const UNSETTLED_READS: &str = "Read-only calls that had not returned; reissue only those still needed.";
+
 pub(super) fn push_call_transitions(
     packet: &CodeModePacketReceipt,
     observation_failed: bool,
@@ -13,27 +20,16 @@ pub(super) fn push_call_transitions(
     post_tool_use_feedback: &mut Vec<FunctionCallOutputContentItem>,
 ) {
     if !packet.nested_call_transitions.is_empty() {
-        let notice = if observation_failed {
-            "Cell state is unknown. Inspect the existing cell and operation handles; do not replay the cell."
-        } else if terminal
-            && packet.nested_call_transitions.iter().all(no_effects)
-        {
-            "These invocations had no external effects. Reuse retained results and address only work still needed."
-        } else {
-            macro_rules! dispatch_notice {
-                ($action:literal) => {
-                    concat!("Invocation state from the dispatch owner; terminal does not prove child-process exit or rollback. ", $action)
-                };
-            }
-            if terminal {
-                dispatch_notice!("The cell has ended. Inspect retained results and independently issued live handles; do not resume or replay the cell.")
-            } else {
-                dispatch_notice!("Resume this cell through its existing handle; do not relaunch its work.")
-            }
-        };
+        let mut transitions = serde_json::json!({"nested_call_transitions": packet.nested_call_transitions});
+        if observation_failed {
+            transitions["notice"] = CELL_UNKNOWN.into();
+        } else if !terminal {
+            transitions["notice"] = CELL_RUNNING.into();
+        } else if !packet.nested_call_transitions.iter().all(no_effects) {
+            transitions["notice"] = CELL_ENDED.into();
+        }
         post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
-            text: serde_json::json!({"nested_call_transitions": packet.nested_call_transitions,
-                "notice": notice}).to_string(),
+            text: transitions.to_string(),
         });
     }
 }
@@ -74,11 +70,11 @@ pub(super) fn push_unsettled_calls(
                     .collect::<Vec<_>>(),
                 "retry_safe": false,
                 "notice": if observation_failed {
-                    "These calls were unsettled at observation. The cell may still own them; inspect the existing handles before any further work. Do not replay the cell."
+                    UNSETTLED_UNKNOWN
                 } else if pending_effects_possible {
-                    "Some nested calls had not settled when the cell ended and may have effects. Inspect current state for calls not marked effects:none before retrying, and do not replay the cell."
+                    UNSETTLED_EFFECTS
                 } else {
-                    "These read-only calls had not returned when the cell ended. They had no external effects; reissue only reads still needed."
+                    UNSETTLED_READS
                 },
             }})
             .to_string(),

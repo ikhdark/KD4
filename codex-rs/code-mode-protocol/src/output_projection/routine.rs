@@ -213,7 +213,6 @@ impl RoutineSuccess {
                         "errors",
                         "truncated",
                         "unexplored",
-                        "continuation_policy",
                     ],
                 );
                 // A filtered scope stays visible.

@@ -313,6 +313,8 @@ pub(super) async fn handle_runtime_response(
     Ok((output, delivered_call_ids, delivery))
 }
 
+const RETENTION_PENDING: &str = "The terminal response is captured; its storage has not settled yet.";
+
 pub(super) fn attach_pending_retention(output: &mut FunctionToolOutput, cell_id: &CellId, call_id: &str) {
     if let Some(signal) = output.sampling_request_signal.as_mut().and_then(JsonValue::as_object_mut) {
         signal.remove(super::INTERRUPTION_CHECKPOINT_SIGNAL);
@@ -321,7 +323,7 @@ pub(super) fn attach_pending_retention(output: &mut FunctionToolOutput, cell_id:
         "status": super::nested_results::CanonicalRetention::Pending,
         "cell_id": cell_id.as_str(), "observation_call_id": call_id,
         "retry_safe": false,
-        "notice": "The terminal response is captured, but accepted canonical storage has not settled. Its existing writer still owns the evidence; do not replay external effects."
+        "notice": RETENTION_PENDING,
     }});
     output.essential_inline.insert(
         "canonical_retention".into(),

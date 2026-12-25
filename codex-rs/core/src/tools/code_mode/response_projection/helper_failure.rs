@@ -37,13 +37,16 @@ pub(super) fn extract_helper_evidence(
         *script_error = Some(receipt["diagnostic"].as_str().unwrap_or("dependency graph failed").to_owned());
         receipt["evidence_output_available"] = JsonValue::Bool(helper_evidence.is_some());
         receipt["notice"] = if receipt["attachment"] == "evidence" {
-            "Recover the helper attachment from the canonical cell-output artifact. Verify committed endpoints; do not replay writes.".into()
+            HELPER_ATTACHMENT.into()
         } else {
-            "All started nodes settled; do not replay completed work. Recover only needed node selectors from the canonical cell-output artifact; unavailable evidence is not permission to rerun effects.".into()
+            HELPER_NODES.into()
         };
     }
     (helper_failure, helper_evidence)
 }
+
+const HELPER_ATTACHMENT: &str = "The helper's evidence is in the canonical cell-output artifact. Verify committed endpoints.";
+const HELPER_NODES: &str = "All started nodes settled. Read only the node selectors you need from the canonical cell-output artifact.";
 
 pub(super) fn address_helper_evidence(
     output_loss: &Option<codex_code_mode::OutputLoss>,

@@ -2,6 +2,7 @@ mod export;
 mod render;
 mod patch;
 mod rework;
+pub(crate) use rework::ProposedEndpoint;
 
 use export::OwnedPatchOperation;
 pub(crate) use rework::history::SessionEditHistory;
@@ -18,7 +19,6 @@ use std::hash::Hasher;
 use std::path::Path;
 use std::path::PathBuf;
 
-use codex_conversation::context::WorkflowCheckpointActivity;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
 pub(crate) use codex_conversation::TURN_DIFF_LOCATOR;
@@ -181,6 +181,8 @@ impl Default for TurnDiffTracker {
         }
     }
 }
+
+const UNTRACKED_CHANGES: &str = "Check before saying that other files did not change.";
 
 impl TurnDiffTracker {
     pub fn new() -> Self {
@@ -448,42 +450,33 @@ impl TurnDiffTracker {
         }
         self.invalidation_reported = true;
         let status = if self.valid { "partial" } else { "unavailable" };
-        let message = format!(
+        self.pending_model_warning = Some(self.untracked_change_notice(status));
+        Some(format!(
             "The turn diff is {status} because command effects or workspace changes could not be tracked exactly. First cause: {}. Recent causes (bounded): {}. Do not claim that no files changed without fresh workspace verification.",
             self.first_invalidation_cause
                 .as_ref()
                 .unwrap_or(&serde_json::Value::Null),
             serde_json::Value::Array(self.invalidation_causes.clone()),
-        );
-        self.pending_model_warning = Some(message.clone());
-        Some(message)
+        ))
     }
 
-    /// Conservative preservation reminders without treating uncertainty as an edit.
-    pub(crate) fn workflow_checkpoint_activity(&self) -> WorkflowCheckpointActivity {
-        WorkflowCheckpointActivity {
-            file_edits_observed: self.observed_patch_mutation,
-            guidance_edits_observed: self
-                .baseline_by_path
-                .keys()
-                .chain(self.current_by_path.keys())
-                .any(|path| {
-                    path.path.components().any(|component| {
-                        component.as_os_str().to_str().is_some_and(|name| {
-                            ["prompts", "templates"].iter()
-                                .any(|candidate| name.eq_ignore_ascii_case(candidate))
-                        })
-                    }) || path.path
-                        .extension()
-                        .and_then(|extension| extension.to_str())
-                        .is_some_and(|extension| {
-                            ["md", "mdx", "rst", "txt"]
-                                .iter()
-                                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-                        })
-                }),
-            effects_unverified: !self.patch_tracking_complete() || self.unproven_command_revision != 0,
-        }
+    /// What the model needs of an invalidation: where, and what it must not conclude.
+    fn untracked_change_notice(&self, status: &str) -> String {
+        let mut paths = self.invalidation_causes.iter()
+            .flat_map(|cause| cause["paths"].as_array().into_iter().flatten().chain(cause.get("path")))
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>();
+        paths.sort_unstable();
+        paths.dedup();
+        let shown = paths.iter().take(8).map(|path| format!("{path:?}")).collect::<Vec<_>>().join(", ");
+        let place = if paths.is_empty() {
+            "some changes".to_string()
+        } else if paths.len() > 8 {
+            format!("{shown} and {} more", paths.len() - 8)
+        } else {
+            shown
+        };
+        format!("The turn diff is {status}: {place} changed outside tracked edits. {UNTRACKED_CHANGES}")
     }
 
     /// Deliver both notices once; an advisory must never hide an invalidation.

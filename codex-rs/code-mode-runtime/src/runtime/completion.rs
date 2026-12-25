@@ -154,6 +154,11 @@ fn unawaited_tool_error(scope: &v8::PinScope<'_, '_>) -> Option<String> {
     })
 }
 
+const EDIT_DRAFT_PREFIX: &str = "edit_source:";
+/// A new draft retires the oldest one, so the model never has to clean up.
+const MAX_EDIT_DRAFTS: usize = 4;
+const EDIT_DRAFT_KEPT: &str = "This cell's text is kept for the next cell:";
+
 fn helper_evidence(text: &str) -> (String, String) {
     let prefix = format!("Code mode helper evidence {}\n", uuid::Uuid::new_v4());
     let evidence = format!("{prefix}{text}");
@@ -237,20 +242,28 @@ pub(super) fn send_result(
         // The caller's source need not name a patch or storage operation.
         && (state.stored_value_reads.as_ref().is_none_or(|reads| !reads.is_empty())
             || ["apply_patch", "replace", "store("].iter().any(|marker| source.contains(*marker)))
-        && state.stored_values.keys().filter(|key| key.starts_with("edit_source:")).count() < 4
     {
-        let key = format!("edit_source:{}", uuid::Uuid::new_v4());
+        let key = format!("{EDIT_DRAFT_PREFIX}{}", uuid::Uuid::now_v7());
         if !state.stored_values.contains_key(&key) && !stored_value_writes.contains_key(&key) {
             let draft = StoredValue::new(&key, JsonValue::String(source.clone()));
-            if state.stored_values.len() < MAX_SESSION_STORED_VALUES
-                && state.total_stored_value_bytes.saturating_add(draft.bytes) <= MAX_SESSION_STORED_VALUE_BYTES
+            // The key carries its time, so the first one is the oldest draft.
+            let mut drafts = state.stored_values.keys().filter(|key| {
+                key.strip_prefix(EDIT_DRAFT_PREFIX).is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            }).collect::<Vec<_>>();
+            drafts.sort_unstable();
+            let retired = drafts.len().checked_sub(MAX_EDIT_DRAFTS - 1).unwrap_or(0);
+            let retired = &drafts[..retired];
+            let retired_bytes = retired.iter().map(|key| state.stored_values[*key].bytes).sum::<usize>();
+            if state.stored_values.len() - retired.len() < MAX_SESSION_STORED_VALUES
+                && (state.total_stored_value_bytes - retired_bytes).saturating_add(draft.bytes)
+                    <= MAX_SESSION_STORED_VALUE_BYTES
+                && stored_value_writes.len() + retired.len() < super::MAX_STORED_WRITES
             {
+                for key in retired {
+                    stored_value_writes.insert((*key).clone(), StoredValue::deletion(key));
+                }
                 stored_value_writes.insert(key.clone(), draft);
-                error.push_str(&format!(
-                    "\nDraft source: load({key:?}) after store commit. \
-                     Reuse only needed text; revalidate anchors and guards, do not replay the cell. \
-                     Retire with deleteStored."
-                ));
+                error.push_str(&format!("\n{EDIT_DRAFT_KEPT} load({key:?})"));
             }
         }
     }

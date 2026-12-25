@@ -42,14 +42,14 @@ pub(crate) fn patch_failure(error: &codex_apply_patch::ApplyPatchError) -> codex
         _ => mismatches.first()
             .map(|mismatch| mismatch_code(mismatch.kind)).unwrap_or(ToolFailureCode::InvalidInput),
     };
-    let (message, expected) = match code {
-        ToolFailureCode::InvalidSyntax => ("Patch syntax is invalid.", "the advertised patch grammar and valid range syntax"),
-        ToolFailureCode::StaleInput => ("Patch source revision is stale.", "the current source revision after reconciling intended changes"),
-        ToolFailureCode::MissingAnchor => ("Patch anchor or contiguous old lines were not found.", "an existing anchor followed immediately by the complete old lines"),
-        ToolFailureCode::AmbiguousAnchor => ("Patch anchor matches more than one location.", "one uniquely identified source location"),
-        ToolFailureCode::PermissionDenied => ("Patch filesystem access was denied.", "access permitted by the selected filesystem and host"),
-        ToolFailureCode::Failed => ("Patch filesystem operation failed.", "an available target through the selected filesystem owner"),
-        _ => ("Patch input does not match the source contract.", "valid paths and ordered, exact source preimages"),
+    let (message, expected, correction) = match code {
+        ToolFailureCode::InvalidSyntax => ("Patch syntax is invalid.", "the advertised patch grammar and valid range syntax", "Correct the syntax at the reported location."),
+        ToolFailureCode::StaleInput => ("Patch source revision is stale.", "the current source revision after reconciling intended changes", "Reread the file and rebuild the edit on its current revision."),
+        ToolFailureCode::MissingAnchor => ("Patch anchor or contiguous old lines were not found.", "an existing anchor followed immediately by the complete old lines", "Reread the reported region and use its exact current lines."),
+        ToolFailureCode::AmbiguousAnchor => ("Patch anchor matches more than one location.", "one uniquely identified source location", "Add surrounding lines until one place matches, or use a range on the current revision."),
+        ToolFailureCode::PermissionDenied => ("Patch filesystem access was denied.", "access permitted by the selected filesystem and host", "Continue permitted work; do not write through another route."),
+        ToolFailureCode::Failed => ("Patch filesystem operation failed.", "an available target through the selected filesystem owner", "Resolve the reported filesystem error first."),
+        _ => ("Patch input does not match the source contract.", "valid paths and ordered, exact source preimages", "Correct the paths or old lines."),
     };
     let mut failure = if matches!(error, ApplyPatchError::IoError(_)) {
         ToolFailure::new(code, message).with_completed_execution()
@@ -57,7 +57,7 @@ pub(crate) fn patch_failure(error: &codex_apply_patch::ApplyPatchError) -> codex
         ToolFailure::no_effects(code, message)
     };
     failure.field_errors.push(ToolFieldError {
-        path: String::new(), expected: expected.into(), correction: failure.safe_next_actions[0].clone(),
+        path: String::new(), expected: expected.into(), correction: correction.into(),
     });
     if !mismatches.is_empty() {
         // Preserve full typed evidence in the owner and manifest. Only

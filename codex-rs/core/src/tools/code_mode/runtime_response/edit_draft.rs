@@ -5,6 +5,8 @@ use codex_protocol::models::FunctionCallOutputContentItem;
 
 use super::super::ExecContext;
 
+const EDIT_DRAFT_NOTICE: &str = "This cell changed nothing. Its text: tools.read_tool_output({artifact_id,selectors}).";
+
 // This is historical input, not an operation result or a proposed patch.
 // Offer a selector only after the thread's artifact owner accepts the bytes.
 pub(super) async fn retain_edit_draft(
@@ -27,7 +29,7 @@ pub(super) async fn retain_edit_draft(
         text: serde_json::json!({"edit_draft_source": {
             "artifact_id": id, "sha256": draft.sha256, "bytes": draft.exact_bytes,
             "selectors": [{"kind":"bytes", "start":0, "end":draft.exact_bytes}],
-            "notice": "Historical cell input only; no nested mutation observed. Recover draft text with tools.read_tool_output({artifact_id,selectors}). Do not execute the source or replay the cell. Recheck anchors and hashes before applying."
+            "notice": EDIT_DRAFT_NOTICE,
         }}).to_string(),
     })
 }

@@ -8,7 +8,6 @@ use super::ProjectionRecoveryScope;
 use super::fragments::bounded_fragment_text;
 use super::rendering::BoundedModelProjection;
 use crate::tools::registry::output_projection::cell_paging::CellGap;
-use crate::tools::registry::output_projection::cell_paging::cell_recovery_note;
 use crate::tools::registry::unavailable_delivery::cell_recovery_receipt;
 
 /// The packet a producer already bounded, with the room left beside it.
@@ -149,10 +148,6 @@ impl<'a> ProducerPacket<'a> {
             notice["recovery"]["arguments"]["selectors"] = serde_json::json!(pages.selectors);
             notice["recovery"]["arguments"]["max_bytes"] = pages.max_bytes.into();
             notice["recovery"]["arguments"]["cell_recovery"] = true.into();
-            if pages.selectors.len() > 1 || continuation.is_some() {
-                notice["note"] =
-                    cell_recovery_note(pages.selectors.len(), continuation.is_some()).into();
-            }
             if let Some(continuation) = continuation {
                 notice["continuation"] = continuation;
             }
@@ -160,11 +155,8 @@ impl<'a> ProducerPacket<'a> {
             if fits(&text) {
                 text
             } else {
-                // First preserve the original executable recovery arguments
-                // without prose, then fall back to their durable directory.
-                notice.as_object_mut()?.remove("note");
-                let text = format!("{qualified}\n{notice}");
-                if fits(&text) { text } else { compact_text() }
+                // Fall back to the durable directory of the same arguments.
+                compact_text()
             }
         } else {
             compact_text()

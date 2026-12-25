@@ -274,7 +274,7 @@ impl ApplyPatchToolOutput {
             failure.safe_next_actions.insert(0, "Inspect the committed receipt and current files; additional changes may be unreported. Do not replay the patch.".into());
             ToolEffectsState::Unknown
         } else if cleanup {
-            failure.safe_next_actions.insert(0, "Inspect manifest[].cleanup_required and reconcile retained files before writing again. Do not replay the patch.".into());
+            failure.safe_next_actions.insert(0, "Inspect manifest[].cleanup_required and reconcile retained files before writing again.".into());
             ToolEffectsState::Reported
         } else if self.changes.is_empty() { ToolEffectsState::None } else {
             failure.safe_next_actions.insert(0, "Preserve the reported committed changes; reconcile and submit only the unfinished suffix.".into());

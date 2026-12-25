@@ -42,6 +42,7 @@ use repair_patch::append_edits;
 
 const FILE_LIMIT: usize = 64;
 const REPLACEMENT_LIMIT: usize = 256;
+pub(crate) const COVERAGE_INCOMPLETE: &str = "dependency_coverage_incomplete";
 const RECONCILIATION_CANCELLED: &str = "turn cancelled before reconciliation";
 
 /// Preserve the first loss of coverage independently of bounded display
@@ -57,6 +58,8 @@ impl CoverageGap {
 
 pub(super) struct Reconciliation {
     gap: Option<CoverageGap>,
+    /// The first thing the check of the written files found, unlike a bound of the scan before.
+    after_commit: Option<String>,
     completion: Option<completion::Preparation>,
     scan: Option<(PathBuf, inventory::Scan)>,
     diagnostics: Vec<String>,
@@ -110,6 +113,7 @@ impl Reconciliation {
         let managed = admission.is_some();
         let id = admission.as_ref().map(completion::Admission::id);
         let known_gap = self.gap.is_some();
+        let known_diagnostics = self.diagnostics.len();
         if let Some(admission) = admission {
             match admission.finish(ctx.session.as_ref(), delta, applied, &self.diagnostics).await {
                 Ok((diagnostics, gap)) => {
@@ -152,6 +156,10 @@ impl Reconciliation {
                 }
             }
         }
+        if may_have_mutated {
+            self.after_commit = self.diagnostics.get(known_diagnostics).cloned()
+                .or_else(|| self.gap.as_ref().filter(|_| !known_gap).map(|gap| gap.0.clone()));
+        }
         if !may_have_mutated {
             self.gap = None;
         } else if !known_gap && id.is_some() && let Some(gap) = &self.gap
@@ -193,10 +201,13 @@ impl Reconciliation {
     }
 
     pub(super) fn coverage_notice(&self) -> Option<serde_json::Value> {
-        self.gap.as_ref().map(|gap| serde_json::json!({
-            "kind": "dependency_coverage_incomplete",
-            "reason": gap,
-        }))
+        self.gap.as_ref().map(|gap| {
+            let mut notice = serde_json::json!({"kind": COVERAGE_INCOMPLETE, "reason": gap});
+            if let Some(found) = &self.after_commit {
+                notice["after_commit"] = found.as_str().into();
+            }
+            notice
+        })
     }
 }
 
@@ -213,6 +224,7 @@ pub(super) async fn prepare(
 ) -> (ApplyPatchAction, Reconciliation) {
     let mut state = Reconciliation {
         gap: None,
+        after_commit: None,
         completion: None,
         scan: None,
         diagnostics: Vec::new(),

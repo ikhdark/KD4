@@ -321,7 +321,6 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                     "effectiveLimit": stop.effective_limit, "partiallyExamined": stop.partially_examined,
                     "recovery": walk_recovery(stop.known_reason(), stop.effective_limit, stop.partially_examined),
                 })).collect::<Vec<_>>(),
-                "continuation_policy": "Cutoffs are re-examination scopes, not stable pages. A partially examined directory has no offset.",
                 "complete": complete,
             });
             if outcome.unexplored_omitted.is_some_and(|n| n > 0)
@@ -331,9 +330,6 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
             }
             if args.path_style == PathStyle::RootRelative {
                 value["path_style"] = json!("root_relative");
-            }
-            if outcome.truncated {
-                value["recovery_guidance"] = json!("Re-list unexamined subtrees separately; rebase root-relative filters. For a partially examined directory, raising a soft entry limit may help; retrying at a hard cap can repeat the same prefix. If bounds still prevent coverage, use an authorized streaming enumerator in the same environment (e.g. PowerShell Get-ChildItem -LiteralPath with -Force and no -Recurse, or find -maxdepth 1 -print0 where supported), then walk smaller subtrees. Preserve access rules and account for differences in hidden, ignore and symlink handling.");
             }
             if let Some(summary) = &outcome.summary {
                 value["summary"] = json!({

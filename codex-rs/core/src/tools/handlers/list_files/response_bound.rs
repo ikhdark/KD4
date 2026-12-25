@@ -45,7 +45,6 @@ pub(super) fn bounded_listing_json(value: &mut serde_json::Value) -> Result<Stri
         "partiallyExamined": true,
         "recovery": walk_recovery(Some(WalkStopReason::ResponseBytes), limit, true),
     }]);
-    value["recovery_guidance"] = json!("The rendered listing reached its byte limit. Re-list smaller subtrees or narrow the output; cutoffs do not provide a stable cursor.");
 
     let base_bytes = value.to_string().len();
     let Some(mut remaining) = limit.checked_sub(base_bytes) else {

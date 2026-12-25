@@ -10,6 +10,8 @@ use crate::tools::parallel::completion::ToolCallCompletion;
 use crate::tools::registry::AnyToolResult;
 use crate::tools::router::ToolCall;
 
+const NOT_REPEATED: &str = "Not executed: this call failed the same way before and nothing relevant changed since.";
+
 fn reused_failure_diagnosis(
     tool_name: &codex_tools::ToolName,
     failure_fingerprint: &str,
@@ -21,9 +23,7 @@ fn reused_failure_diagnosis(
         "executed": false,
         "outcome": ToolOutputOutcome::Skipped,
         "retry_condition": "changed_action_or_relevant_state",
-        "required_action": "change_route_or_state",
-        "reason": "Execution was suppressed because this action previously produced the same failure fingerprint against the observed unchanged state. This is reused failure evidence, not a new execution or a determination that the underlying failure is permanent.",
-        "next_action": "Do not repeat this call with unchanged arguments; change the action or relevant state before the next call.",
+        "reason": NOT_REPEATED,
     })
     .to_string()
 }
