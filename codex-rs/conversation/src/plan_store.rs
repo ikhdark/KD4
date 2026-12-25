@@ -382,7 +382,7 @@ impl PlanStore {
             None => PlanUpdateEffect::Initial,
             Some(previous) if previous == &next => PlanUpdateEffect::NoOp,
             Some(previous) if previous.plan == next.plan => PlanUpdateEffect::ExplanationOnly,
-            Some(previous) if same_structure(previous, &next) => PlanUpdateEffect::StatusOnly,
+            Some(previous) if same_steps(&previous.plan, next.plan.iter().map(|item| &item.step)) => PlanUpdateEffect::StatusOnly,
             Some(_) => PlanUpdateEffect::StructuralRevision,
         };
         if !effect.is_no_progress() {
@@ -409,17 +409,8 @@ impl PlanStore {
 
 }
 
-/// Whether two plans have the same steps in the same order, so that they differ
-/// at most in statuses or explanation.
-fn same_structure(left: &UpdatePlanArgs, right: &UpdatePlanArgs) -> bool {
-    left.plan.len() == right.plan.len()
-        && left
-            .plan
-            .iter()
-            .zip(&right.plan)
-            .all(|(left, right)| same_item_structure(left, right))
-}
-
-fn same_item_structure(left: &PlanItemArg, right: &PlanItemArg) -> bool {
-    left.step == right.step
+/// Whether the checklist keeps the same steps in the same order, so that it
+/// changes at most in statuses, continuations or explanation.
+fn same_steps<'a>(previous: &[PlanItemArg], next: impl Iterator<Item = &'a String>) -> bool {
+    previous.iter().map(|item| &item.step).eq(next)
 }

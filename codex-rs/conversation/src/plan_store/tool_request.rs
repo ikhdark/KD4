@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use codex_agent_task_store::VerifiedPlanWorkerProof;
 use codex_protocol::plan_tool::StepStatus;
+use codex_protocol::plan_tool::UpdatePlanArgs;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -15,6 +16,7 @@ use super::scope::PinnedRequirementArg;
 use super::scope::PlanInputReference;
 use super::scope::PlanScopeInputs;
 use crate::plan_store::PlanState;
+use crate::plan_store::same_steps;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -151,9 +153,7 @@ impl PlanToolArgs {
             || self.anchors_new_work(current)
             || !self.pin.is_empty() || !self.superseded.is_empty() || self.plan.as_ref().is_some_and(|plan| {
             (!self.scope_change_instructions.is_empty() || !self.scope_change_refs.is_empty())
-                && (previous.is_none_or(|old| old.plan.len() != plan.len()
-                    || old.plan.iter().zip(plan).any(|(old, new)| old.step != new.step))
-                    || plan.iter().any(|step| !step.continues.is_empty()))
+                && replaces_steps(previous, plan)
         })
     }
 
@@ -161,11 +161,11 @@ impl PlanToolArgs {
         self.anchor_work_input
             && (self.inventory.as_ref().is_some_and(|update| !update.required.is_empty())
                 || self.plan.as_ref().zip(current.plan.as_ref()).is_some_and(|(plan, old)| {
-                    old.plan.len() != plan.len()
+                    !same_steps(&old.plan, plan.iter().map(|item| &item.step))
                         || old.plan.iter().zip(plan).any(|(old, new)| {
                             // A row already carries its own lineage. A self-continuation
                             // in a retry or explicit resolve isn't a new work anchor.
-                            old.step != new.step || old.status != new.status
+                            old.status != new.status
                                 || (!new.continues.is_empty() && {
                                     let own_id = current.lineage.step_id(&old.step);
                                     new.continues.iter().any(|id| *id != own_id)
@@ -174,4 +174,11 @@ impl PlanToolArgs {
                         || !self.superseded.is_empty()
                 }))
     }
+}
+
+/// Whether a submitted plan changes the checklist structurally: its rows differ
+/// from the stored ones or carry obligations across.
+pub(in crate::plan_store) fn replaces_steps(previous: Option<&UpdatePlanArgs>, plan: &[PlanStepArg]) -> bool {
+    previous.is_none_or(|old| !same_steps(&old.plan, plan.iter().map(|item| &item.step)))
+        || plan.iter().any(|step| !step.continues.is_empty())
 }

@@ -4,6 +4,7 @@ mod step_revisions;
 
 use super::APPROVED_PLAN_ID_PREFIX;
 use crate::plan_store::removed_steps::account_for_removed_steps;
+use crate::plan_store::tool_request::replaces_steps;
 use super::mapped_requirement_ids;
 use super::PlanLineage;
 use super::PlanStore;
@@ -234,10 +235,7 @@ impl PlanStore {
                 );
             }
             PlanToolArgs::validate_full_plan_in_progress(&plan)?;
-            let structural = current.plan.as_ref().is_none_or(|previous| {
-                previous.plan.len() != plan.len()
-                    || previous.plan.iter().zip(&plan).any(|(old, new)| old.step != new.step)
-            }) || plan.iter().any(|step| !step.continues.is_empty()) || !superseded.is_empty();
+            let structural = replaces_steps(current.plan.as_ref(), &plan) || !superseded.is_empty();
             let explanation = if structural {
                 let mapped = if superseded.is_empty() && plan.iter().all(|step| step.continues.is_empty()) {
                     HashSet::new()
