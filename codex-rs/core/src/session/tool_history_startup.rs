@@ -1,6 +1,69 @@
 //! Owns bringing the completed-tool ledger into a starting session.
 
+use codex_conversation::tool_history::ToolHistoryLoadOutcome;
+
+use super::startup_warnings::StartupWarnings;
 use crate::session::*;
+
+/// Returns `None` when this start restores no completed-tool history.
+pub(super) async fn load_initial_tool_history(
+    config: &Config,
+    restores_initial_tool_history: bool,
+    tool_history_fork_source: Option<ThreadId>,
+    thread_id: ThreadId,
+) -> Option<ToolHistoryLoadOutcome> {
+    if !config.completed_tool_history_projection || !restores_initial_tool_history {
+        return None;
+    }
+    Some(if let Some(source_thread_id) = tool_history_fork_source {
+        crate::tool_history::load_tool_history_state_for_fork(
+            config.codex_home.as_path(),
+            &source_thread_id.to_string(),
+        )
+        .await
+    } else {
+        crate::tool_history::load_tool_history_state_for_initialization(
+            config.codex_home.as_path(),
+            &thread_id.to_string(),
+        )
+        .await
+    })
+}
+
+/// Installs the loaded ledger and returns whether this session may only read it.
+pub(super) fn install_initial_tool_history(
+    state: &mut SessionState,
+    initial_tool_history: Option<ToolHistoryLoadOutcome>,
+    tool_history_fork_source: Option<ThreadId>,
+    startup_warnings: &mut StartupWarnings,
+) -> bool {
+    let mut tool_history_read_only = false;
+    if let Some(tool_history) = initial_tool_history {
+        // Only a change this load made (checkpointed prefix, quarantined
+        // ledger) is recorded once; a source every load reports again
+        // (unsupported, unreadable, unretired) is delivered live only.
+        let one_shot = tool_history.warning_is_one_shot();
+        let (tool_history, ledger_warning) = tool_history.into_state_and_warning();
+        if let Some(mut message) = ledger_warning {
+            // A recurring warning means the unreadable, unsupported or
+            // unretired source is still in place. Never write a partial
+            // mirror over it, even if access changes during the session.
+            // A fork writes to its own ledger, not the warned-about parent.
+            tool_history_read_only = !one_shot && tool_history_fork_source.is_none();
+            if tool_history_read_only {
+                message.push_str(". Completed-tool history is read-only for this session.");
+            }
+            tracing::warn!(target: "codex_core::session::session", "{message}");
+            if one_shot {
+                startup_warnings.push_for_thread_state(message);
+            } else {
+                startup_warnings.push(message);
+            }
+        }
+        state.set_tool_history_state(tool_history);
+    }
+    tool_history_read_only
+}
 
 impl Session {
     pub(crate) async fn finalize_initial_tool_history_state(

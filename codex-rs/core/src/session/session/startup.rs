@@ -1,7 +1,13 @@
 //! Owns the ordered startup of a session, including its rollback.
 
+mod configured_event;
+mod job_custody;
+mod mcp_launch;
+mod telemetry;
+mod thread_identity;
+mod thread_persistence;
+
 use codex_extension_api::ExtensionDataInit;
-use codex_protocol::SessionId;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use tokio::sync::Semaphore;
 use tokio::sync::watch;
@@ -19,6 +25,19 @@ use super::storage_ownership::acquire_session_storage_ownership;
 use super::super::*;
 use super::super::input_queue::InputQueue;
 use super::tool_history_persistence::*;
+use super::super::startup_warnings::StartupWarnings;
+use super::super::tool_history_startup::install_initial_tool_history;
+use super::super::tool_history_startup::load_initial_tool_history;
+use configured_event::session_configured_event;
+use job_custody::observe_job_custody;
+use mcp_launch::load_auth_and_mcp;
+use mcp_launch::mcp_runtime_context;
+use telemetry::start_session_telemetry;
+use thread_identity::ThreadLineage;
+use thread_identity::resolve_session_id;
+use thread_identity::resolve_thread_lineage;
+use thread_persistence::adopt_opened_history;
+use thread_persistence::open_live_thread;
 
 /// Owns cancellation outside the unpublished session/task Arc cycle. Dropping
 /// construction leaves one explicit cleanup task, never unowned speculation.
@@ -91,39 +110,17 @@ impl Session {
             session_configuration.model.as_str(),
             OPENAI_PROVIDER_NAME,
         );
-        // Job Object custody phases join the runtime observations journal.
-        #[cfg(windows)]
-        codex_utils_pty::set_job_custody_sink(|record| {
-            let _ = codex_protocol::timing::observations::record(
-                "job_custody", "", "", &record.job.to_string(),
-                serde_json::json!({
-                    "phase": record.phase, "flags": record.flags, "query": record.queried,
-                    "active": record.active, "t_us": record.elapsed_us as u64,
-                    "dropped_before": record.dropped_before,
-                }),
-            );
-        });
-        let forked_from_id = session_configuration
-            .forked_from_thread_id
-            .or_else(|| initial_history.forked_from_id());
-        session_configuration.forked_from_thread_id = forked_from_id;
-        let tool_history_fork_source = matches!(&initial_history, InitialHistory::Forked(_))
-            .then_some(forked_from_id)
-            .flatten();
+        observe_job_custody();
+        let lineage = resolve_thread_lineage(&mut session_configuration, &initial_history);
+        let ThreadLineage {
+            thread_id,
+            tool_history_fork_source,
+            ..
+        } = lineage;
         let restores_initial_tool_history = matches!(
             &initial_history,
             InitialHistory::Resumed(_) | InitialHistory::Forked(_)
         );
-        let parent_thread_id = session_configuration
-            .parent_thread_id
-            .or_else(|| initial_history.get_resumed_parent_thread_id());
-        session_configuration.parent_thread_id = parent_thread_id;
-        let thread_id = match &initial_history {
-            InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => {
-                ThreadId::default()
-            }
-            InitialHistory::Resumed(resumed_history) => resumed_history.conversation_id,
-        };
         // One live canonical ledger owner, matching local rollout writer
         // admission. This also fences mutating startup recovery before loading.
         let mut phases = crate::StartupPhaseLog::start("session_init");
@@ -132,27 +129,12 @@ impl Session {
         phases.mark("storage_ownership");
         let creates_thread = !matches!(&initial_history, InitialHistory::Resumed(_));
         let startup_timing = StartupTimingState::new(thread_id.to_string());
-        let resumed_session_id = match &initial_history {
-            InitialHistory::Resumed(resumed) => {
-                resumed.history.iter().find_map(|item| match item {
-                    RolloutItem::SessionMeta(meta_line) => Some(meta_line.meta.session_id),
-                    _ => None,
-                })
-            }
-            InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => None,
-        };
-        // Legacy subagent rollouts synthesize session_id from their own thread id.
-        let resumed_session_id = resumed_session_id.filter(|session_id| {
-            !session_configuration.session_source.is_non_root_agent()
-                || *session_id != SessionId::from(thread_id)
-        });
-        let session_id = resumed_session_id.unwrap_or_else(|| {
-            if session_configuration.session_source.is_non_root_agent() {
-                agent_control.session_id()
-            } else {
-                SessionId::from(thread_id)
-            }
-        });
+        let session_id = resolve_session_id(
+            &initial_history,
+            &session_configuration.session_source,
+            &agent_control,
+            thread_id,
+        );
         let initial_auto_compact_window_ids = AutoCompactWindowIds::new_initial();
         let agent_control = agent_control.with_session_id(session_id);
         let selected_capability_roots =
@@ -175,55 +157,16 @@ impl Session {
         //
         // - initialize thread persistence with new or resumed session info
         // - load history metadata (skipped for subagents)
-        let thread_persistence_fut = async {
-            let (live_thread, resume_snapshot) = match &initial_history {
-                InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => {
-                    let params = CreateThreadParams {
-                        session_id,
-                        thread_id,
-                        extra_config: config.extra_config.clone(),
-                        forked_from_id,
-                        parent_thread_id,
-                        source: session_configuration.session_source.clone(),
-                        thread_source: session_configuration.thread_source.clone(),
-                        originator: session_configuration.originator.clone(),
-                        base_instructions: BaseInstructions {
-                            text: session_configuration.base_instructions.clone(),
-                        },
-                        dynamic_tools: session_configuration.dynamic_tools.clone(),
-                        selected_capability_roots: selected_capability_roots.clone(),
-                        initial_window_id: initial_auto_compact_window_ids
-                            .window_id
-                            .to_string(),
-                        metadata: ThreadPersistenceMetadata {
-                            cwd: Some(config.cwd.to_path_buf()),
-                        },
-                    };
-                    (LiveThread::create(Arc::clone(&thread_store), params).await?, None)
-                }
-                InitialHistory::Resumed(resumed_history) => {
-                    let params = ResumeThreadParams {
-                        thread_id: resumed_history.conversation_id,
-                        rollout_path: resumed_history.rollout_path.clone(),
-                        history: Some(resumed_history.history.clone()),
-                        include_archived: true,
-                        metadata: ThreadPersistenceMetadata {
-                            cwd: Some(config.cwd.to_path_buf()),
-                        },
-                    };
-                    let (thread, history) = LiveThread::resume_with_history(
-                        Arc::clone(&thread_store),
-                        params,
-                    )
-                    .await?;
-                    (thread, Some(history))
-                }
-            };
-            // The other joined branches may still be pending when this one
-            // completes. Keep persistence guarded while join! owns its result.
-            let guarded = LiveThreadInitGuard::new(live_thread);
-            Ok::<_, anyhow::Error>((guarded, resume_snapshot))
-        }
+        let thread_persistence_fut = open_live_thread(
+            &initial_history,
+            &thread_store,
+            &config,
+            &session_configuration,
+            session_id,
+            &lineage,
+            &selected_capability_roots,
+            &initial_auto_compact_window_ids,
+        )
         .instrument(info_span!(
             target: super::LOG_TARGET, "session_init.thread_persistence",
             otel.name = "session_init.thread_persistence",
@@ -233,56 +176,22 @@ impl Session {
             otel.name = "session_init.state_db",
         ));
 
-        let tool_history_fut = async {
-            if !config.completed_tool_history_projection || !restores_initial_tool_history {
-                return None;
-            }
-            Some(if let Some(source_thread_id) = tool_history_fork_source {
-                crate::tool_history::load_tool_history_state_for_fork(
-                    config.codex_home.as_path(),
-                    &source_thread_id.to_string(),
-                )
-                .await
-            } else {
-                crate::tool_history::load_tool_history_state_for_initialization(
-                    config.codex_home.as_path(),
-                    &thread_id.to_string(),
-                )
-                .await
-            })
-        };
+        let tool_history_fut = load_initial_tool_history(
+            &config,
+            restores_initial_tool_history,
+            tool_history_fork_source,
+            thread_id,
+        );
 
-        let auth_manager_clone = Arc::clone(&auth_manager);
-        let config_for_mcp = Arc::clone(&config);
-        let mcp_manager_for_mcp = Arc::clone(&mcp_manager);
-        let mcp_thread_init_for_startup = &mcp_thread_init;
-        let thread_extension_data_for_mcp = &thread_extension_data;
-        let mcp_originator = session_configuration.originator.clone();
-        let mcp_runtime_cwd = session_configuration.cwd().to_path_buf();
-        // Spawned agents cannot call MCP tools (DynamicExternal), so they start
-        // optional local stdio servers on first use when an identical server's
-        // catalog is already known in this process.
-        let mcp_runtime_context =
-            McpRuntimeContext::new(Arc::clone(&environment_manager), mcp_runtime_cwd)
-                .with_deferred_optional_stdio_startup(matches!(
-                    session_configuration.session_source,
-                    codex_protocol::protocol::SessionSource::SubAgent(_)
-                ));
-        let auth_and_mcp_fut = async move {
-            let (auth, mcp_projection) = tokio::join!(
-                auth_manager_clone.auth(),
-                mcp_manager_for_mcp.runtime_config_for_step(
-                    &config_for_mcp,
-                    mcp_thread_init_for_startup,
-                    thread_extension_data_for_mcp,
-                    &mcp_originator,
-                ),
-            );
-            let mcp_config = &mcp_projection.config;
-            let mcp_servers = codex_mcp::configured_mcp_servers(mcp_config);
-            let tool_plugin_provenance = codex_mcp::tool_plugin_provenance(mcp_config);
-            (auth, mcp_projection, mcp_servers, tool_plugin_provenance)
-        }
+        let mcp_runtime_context = mcp_runtime_context(&environment_manager, &session_configuration);
+        let auth_and_mcp_fut = load_auth_and_mcp(
+            &auth_manager,
+            &mcp_manager,
+            &config,
+            &mcp_thread_init,
+            &thread_extension_data,
+            &session_configuration.originator,
+        )
         .instrument(info_span!(
             target: super::LOG_TARGET, "session_init.auth_mcp",
             otel.name = "session_init.auth_mcp",
@@ -305,7 +214,7 @@ impl Session {
         let (
             (thread_persistence_result, initial_tool_history),
             state_db_ctx,
-            (auth, mcp_projection, mcp_servers, tool_plugin_provenance),
+            (auth, mcp_launch),
             config_validation,
         ) = tokio::join!(
             persistence_and_history_fut,
@@ -322,34 +231,7 @@ impl Session {
             error!(target: super::LOG_TARGET, "failed to initialize thread persistence: {e:#}");
             e
         })?;
-        if let (InitialHistory::Resumed(resumed), Some(history)) =
-            (&mut initial_history, resume_snapshot)
-        {
-            // Settings, ancestry and response pages were derived before writer
-            // admission. Compare the actual open prefix, not just its first header.
-            let prepared = Arc::clone(&resumed.history);
-            let history = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                const CHANGED: &str = "history changed while opening the resumed thread; retry resume";
-                anyhow::ensure!(prepared.len() == history.len(), "{CHANGED}");
-                for (before, opened) in prepared.iter().zip(history.iter()) {
-                    // Loader-generated gap notices have a fresh ID on every read.
-                    // Their contents, including payload integrity, still have to match.
-                    if let (
-                        RolloutItem::ResponseItem(left @ ResponseItem::Message { content: a, .. }),
-                        RolloutItem::ResponseItem(right @ ResponseItem::Message { content: b, .. }),
-                    ) = (before, opened)
-                        && codex_rollout::is_rollout_reconstruction_notice(left)
-                        && codex_rollout::is_rollout_reconstruction_notice(right)
-                    {
-                        anyhow::ensure!(serde_json::to_value(a)? == serde_json::to_value(b)?, "{CHANGED}");
-                    } else {
-                        anyhow::ensure!(serde_json::to_value(before)? == serde_json::to_value(opened)?, "{CHANGED}");
-                    }
-                }
-                Ok(history)
-            }).await??;
-            resumed.history = history;
-        }
+        adopt_opened_history(&mut initial_history, resume_snapshot).await?;
         let mut runtime_init = SessionRuntimeInitGuard::default();
         let session_result: anyhow::Result<Arc<Self>> = async {
             // Already settled by the join above. A rejected config lock fails
@@ -369,55 +251,16 @@ impl Session {
             )
             .await?;
             phases.mark("coordination");
-            let mut post_session_configured_events = Vec::<Event>::new();
-            // Warnings about this thread's own durable state belong in its rollout.
-            let mut thread_state_warning_events = Vec::<Event>::new();
+            let mut startup_warnings = StartupWarnings::default();
 
-            configuration::append_startup_config_warnings(&config, &mut post_session_configured_events);
-            let auth = auth.as_ref();
-            let auth_mode = auth.map(CodexAuth::auth_mode);
-            let account_id = auth.and_then(CodexAuth::get_account_id);
-            let account_email = auth.and_then(CodexAuth::get_account_email);
-            let originator = session_configuration.originator.clone();
-            let terminal_type = user_agent();
-            let session_model = session_configuration.model.clone();
-            let auth_env_telemetry = collect_auth_env_telemetry();
-            let mut session_telemetry = SessionTelemetry::new(
+            configuration::append_startup_config_warnings(&config, &mut startup_warnings.post_session_configured_events);
+            let session_telemetry = start_session_telemetry(
                 thread_id,
-                session_model.as_str(),
-                session_model.as_str(),
-                account_id.clone(),
-                account_email.clone(),
-                auth_mode,
-                originator.clone(),
-                config.otel.log_user_prompt,
-                terminal_type.clone(),
-                session_configuration.session_source.clone(),
-            )
-            .with_auth_env(auth_env_telemetry.to_otel_metadata());
-            if let Some(service_name) = session_configuration.metrics_service_name.as_deref() {
-                session_telemetry = session_telemetry.with_metrics_service_name(service_name);
-            }
-            config.features.emit_metrics(|feature, enabled| {
-                session_telemetry.counter(
-                    "codex.feature.state",
-                    /*inc*/ 1,
-                    &[("feature", feature), ("value", &enabled.to_string())],
-                );
-            });
-            session_telemetry.conversation_starts(
-                OPENAI_PROVIDER_NAME,
-                session_configuration.model_reasoning_effort.clone(),
-                config
-                    .model_reasoning_summary
-                    .unwrap_or(ReasoningSummaryConfig::Auto),
-                startup_model_info.resolved_context_window(),
-                startup_model_info.auto_compact_token_limit(),
-                config.permissions.approval_policy.value(),
-                config
-                    .permissions
-                    .legacy_sandbox_policy(session_configuration.cwd().as_path()),
-                mcp_servers.keys().map(String::as_str).collect(),
+                &config,
+                &session_configuration,
+                &startup_model_info,
+                auth.as_ref(),
+                &mcp_launch.mcp_servers,
             );
 
             phases.mark("warnings_telemetry");
@@ -486,35 +329,12 @@ impl Session {
             state
                 .history
                 .set_pressure_reasoning_retirement(config.pressure_reasoning_retirement);
-            let mut tool_history_read_only = false;
-            if let Some(tool_history) = initial_tool_history {
-                // Only a change this load made (checkpointed prefix, quarantined
-                // ledger) is recorded once; a source every load reports again
-                // (unsupported, unreadable, unretired) is delivered live only.
-                let one_shot = tool_history.warning_is_one_shot();
-                let (tool_history, ledger_warning) = tool_history.into_state_and_warning();
-                if let Some(mut message) = ledger_warning {
-                    // A recurring warning means the unreadable, unsupported or
-                    // unretired source is still in place. Never write a partial
-                    // mirror over it, even if access changes during the session.
-                    // A fork writes to its own ledger, not the warned-about parent.
-                    tool_history_read_only = !one_shot && tool_history_fork_source.is_none();
-                    if tool_history_read_only {
-                        message.push_str(". Completed-tool history is read-only for this session.");
-                    }
-                    tracing::warn!(target: super::LOG_TARGET, "{message}");
-                    let event = Event {
-                        id: INITIAL_SUBMIT_ID.to_owned(),
-                        msg: EventMsg::Warning(WarningEvent { message }),
-                    };
-                    if one_shot {
-                        thread_state_warning_events.push(event);
-                    } else {
-                        post_session_configured_events.push(event);
-                    }
-                }
-                state.set_tool_history_state(tool_history);
-            }
+            let tool_history_read_only = install_initial_tool_history(
+                &mut state,
+                initial_tool_history,
+                tool_history_fork_source,
+                &mut startup_warnings,
+            );
             // Local rollouts decide whether another thread can still read
             // its retained artifacts.
             crate::tools::command_output_artifact::spawn_unresumable_thread_artifact_reclaim(
@@ -527,22 +347,12 @@ impl Session {
                 .await;
             phases.mark("plugins");
             for warning in plugin_outcome.load_warnings() {
-                post_session_configured_events.push(Event {
-                    id: INITIAL_SUBMIT_ID.to_owned(),
-                    msg: EventMsg::Warning(WarningEvent {
-                        message: warning.clone(),
-                    }),
-                });
+                startup_warnings.push(warning.clone());
             }
             let hooks = hooks_result
                 .map_err(|err| anyhow::Error::new(err).context("hook discovery worker failed"))?;
             for warning in hooks.startup_warnings() {
-                post_session_configured_events.push(Event {
-                    id: INITIAL_SUBMIT_ID.to_owned(),
-                    msg: EventMsg::Warning(WarningEvent {
-                        message: warning.clone(),
-                    }),
-                });
+                startup_warnings.push(warning.clone());
             }
 
             let analytics_events_client = analytics_events_client.unwrap_or_else(|| {
@@ -754,83 +564,23 @@ impl Session {
             sess.input_queue.seed_mailbox_progress(std::mem::take(
                 &mut startup_rollout_facts.mailbox_progress,
             )).await;
-            let session_configured = Event {
-                id: INITIAL_SUBMIT_ID.to_owned(),
-                msg: EventMsg::SessionConfigured(SessionConfiguredEvent {
-                    session_id,
-                    thread_id,
-                    forked_from_id,
-                    parent_thread_id,
-                    thread_source: session_configuration.thread_source.clone(),
-                    thread_name: session_configuration.thread_name.clone(),
-                    model: session_configuration.model.clone(),
-                    model_provider_id: OPENAI_PROVIDER_ID.to_owned(),
-                    service_tier: session_configuration.service_tier.clone(),
-                    approval_policy: session_configuration.approval_policy.value(),
-                    permission_profile: session_configuration.permission_profile(),
-                    active_permission_profile: session_configuration.active_permission_profile(),
-                    cwd: session_configuration.cwd().clone(),
-                    reasoning_effort: session_reasoning_effort,
-                    initial_messages,
-                    rollout_path: Some(rollout_path),
-                }),
-            };
+            let session_configured = session_configured_event(
+                session_id,
+                &lineage,
+                &session_configuration,
+                session_reasoning_effort,
+                initial_messages,
+                rollout_path,
+            );
             // Startup metadata must be visible immediately without turning an otherwise
             // empty thread into a persisted rollout.
             sess.send_event_raw_without_materializing_rollout(session_configured)
                 .await;
-            // A completed-tool history ledger this load checkpointed or quarantined is a
-            // one-time change to this thread, so it keeps the existing persist-in-place path.
-            // Ledger states that every load reports again are delivered live only below.
-            for event in thread_state_warning_events {
-                sess.send_event_raw_without_materializing_rollout(event).await;
-            }
-            // Keep the process configuration observations without forcing a
-            // new rollout to materialize before its normal persistence boundary.
-            for event in post_session_configured_events {
-                sess.send_event_raw(event).await;
-            }
+            startup_warnings.send(&sess).await;
 
-            let mcp_startup_cancellation_token = {
-                let mut cancel_guard = sess.services.mcp_startup_cancellation_token.lock().await;
-                cancel_guard.cancel();
-                let cancel_token = CancellationToken::new();
-                *cancel_guard = cancel_token.clone();
-                cancel_token
-            };
-            let startup_route =
-                codex_mcp::ElicitationRequestRouter::default().startup_route(thread_id);
-            let mcp_connection_manager = McpConnectionManager::new(
-                &mcp_servers,
-                &session_configuration.approval_policy,
-                codex_mcp::McpStartupOrigin::from(INITIAL_SUBMIT_ID.to_owned())
-                    .with_diagnostics(sess.mcp_diagnostics()),
-                tx_event.clone(),
-                mcp_startup_cancellation_token,
-                session_configuration.permission_profile(),
-                mcp_runtime_context.clone(),
-                /*prefix_mcp_tool_names*/ true,
-                mcp_projection.config.client_elicitation_capability.clone(),
-                sess.services
-                    .supports_openai_form_elicitation
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                tool_plugin_provenance.with_workspace_access(sess.services.plugins_manager.workspace_access()),
-                Some(sess.mcp_elicitation_lifecycle()),
-                startup_route.router(),
-                /*previous_manager*/ None,
-            )
-            .instrument(info_span!(
-                target: super::LOG_TARGET, "session_init.mcp_manager_init",
-                otel.name = "session_init.mcp_manager_init",
-            ))
-            .await;
-            sess.services
-                .install_mcp_connection_manager(
-                    Arc::new(mcp_projection.config),
-                    mcp_projection.plugins_available,
-                    mcp_runtime_context,
-                    mcp_connection_manager,
-                )
+            // Held to the end of the startup, which owns these elicitations.
+            let _startup_route = mcp_launch
+                .install(&sess, &tx_event, &session_configuration, mcp_runtime_context)
                 .await?;
             phases.mark("session_configured_mcp");
             sess.schedule_startup_prewarm().await;
