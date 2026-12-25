@@ -447,8 +447,8 @@ impl OperationAttempt {
                 "outcome": self.outcome, "failure_code": self.failure_code,
                 "fingerprint": self.fingerprint,
             },
-            "grouping": "typed_failure_context_not_proven_shared_cause",
-            "state_coverage": "observed_revisions_only_external_changes_unknown",
+            "grouping": codex_protocol::operation_history::FAILURE_GROUPING,
+            "state_coverage": codex_protocol::operation_history::STATE_COVERAGE,
             "parameters_and_original_result": {"thread_id": self.thread_id,
                 "turn_id": self.turn_id, "call_id": self.call_id},
             "previous_attempt_count": input.map_or(0, |input| input.attempts),
@@ -471,7 +471,7 @@ impl OperationAttempt {
                 "restart_protection": attempt.persistence_unavailable.then_some("not_confirmed"),
             })),
             "recovery_reason": recovery_required.then_some("originating_owner_resolution_missing"),
-            "retry_policy": "memory_is_not_authorization_or_a_permanent_retry_ban; unresolved_effects_require_owner_recovery_regardless_of_observed_state; settled_no_effects_transient_failures_allow_reconsideration",
+            "retry_policy": codex_protocol::operation_history::RETRY_POLICY,
         });
         OperationAttemptAdvisory {
             delivery,

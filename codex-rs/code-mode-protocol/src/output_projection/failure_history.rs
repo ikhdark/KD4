@@ -1,5 +1,6 @@
 //! Owns which repeated failure facts a displayed result omits.
 
+use codex_protocol::operation_history;
 use codex_protocol::tool_failure::ToolEffectsState;
 use codex_protocol::tool_failure::ToolExecutionState;
 use codex_protocol::tool_failure::ToolFailureCode;
@@ -78,6 +79,9 @@ fn omit_repeated_powershell_reason(failure: &mut Value) -> bool {
     true
 }
 
+/// The policy of saved sessions. Nothing writes it any more.
+const EARLIER_RETRY_POLICY: &str = "memory_is_not_authorization_or_a_permanent_retry_ban; unchanged_uncertain_attempts_require_owner_recovery_first; changed_state_or_settled_no_effects_transient_failures_allow_reconsideration";
+
 /// Retry memory exists to surface earlier outcomes for identical input. A
 /// first attempt has none, so its advisory repeats only this call's identity
 /// and fixed policy text. Scripts and harness fingerprints keep the native field.
@@ -103,10 +107,10 @@ pub(super) fn first_attempt_history_is_redundant(object: &serde_json::Map<String
         return false;
     };
     match history.len() {
-        11 if policy == "memory_is_not_authorization_or_a_permanent_retry_ban; unchanged_uncertain_attempts_require_owner_recovery_first; changed_state_or_settled_no_effects_transient_failures_allow_reconsideration" => {}
+        11 if policy == EARLIER_RETRY_POLICY => {}
         13 if history.get("recovery_reason").is_some_and(Value::is_null)
             && history.get("persistence").and_then(Value::as_str) == Some(crate::ToolHistoryPersistence::Queued.as_str())
-            && policy == "memory_is_not_authorization_or_a_permanent_retry_ban; unresolved_effects_require_owner_recovery_regardless_of_observed_state; settled_no_effects_transient_failures_allow_reconsideration" => {}
+            && policy == operation_history::RETRY_POLICY => {}
         _ => return false,
     }
     let (Some(instance), Some(origin)) = (
@@ -121,8 +125,8 @@ pub(super) fn first_attempt_history_is_redundant(object: &serde_json::Map<String
         && exact_keys(origin, &["thread_id", "turn_id", "call_id"])
         && ["thread_id", "turn_id", "call_id"].into_iter().all(|key| origin[key] == instance[key])
         && history.get("version").and_then(Value::as_u64) == Some(1)
-        && history.get("grouping").and_then(Value::as_str) == Some("typed_failure_context_not_proven_shared_cause")
-        && history.get("state_coverage").and_then(Value::as_str) == Some("observed_revisions_only_external_changes_unknown")
+        && history.get("grouping").and_then(Value::as_str) == Some(operation_history::FAILURE_GROUPING)
+        && history.get("state_coverage").and_then(Value::as_str) == Some(operation_history::STATE_COVERAGE)
         && history.get("previous_attempt_count").and_then(Value::as_u64) == Some(0)
         && history.get("previous_unsuccessful_attempt_count").and_then(Value::as_u64) == Some(0)
         && history.get("unchanged_unsuccessful_attempt_count").and_then(Value::as_u64) == Some(0)

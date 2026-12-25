@@ -28,6 +28,7 @@ pub mod models;
 pub mod network_policy;
 pub mod num_format;
 pub mod openai_models;
+pub mod operation_history;
 pub mod parse_command;
 pub mod permissions;
 pub mod persisted_thread_settings;
