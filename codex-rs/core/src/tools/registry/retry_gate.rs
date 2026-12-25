@@ -1,6 +1,5 @@
 //! Owns what a dispatch does about its earlier unsuccessful attempts.
 
-use codex_extension_api::ToolCallOutcome;
 use codex_protocol::models::ResponseItem;
 
 use crate::FunctionCallError;
@@ -9,7 +8,6 @@ use crate::tools::context::ToolDispatchState;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::operation_history::OperationAttempt;
-use crate::tools::registry::terminal_accounting::notify_tool_finish_if_unclaimed;
 
 /// Refuses while an earlier attempt still needs recovery. Otherwise it leaves the
 /// retry memory in the conversation. A refusal has settled the dispatch already.
@@ -31,11 +29,7 @@ pub(super) async fn admit_retry(
     );
     if !declared_repeatable && let Some(failure) = attempt.recovery_preflight(&retry_memory) {
         let error = FunctionCallError::structured(failure);
-        let accounted = notify_tool_finish_if_unclaimed(
-            invocation, dispatch_state, &error,
-            ToolCallOutcome::Failed { handler_executed: false },
-        ).await;
-        let error = accounted.err().unwrap_or(error);
+        dispatch_state.try_complete();
         dispatch_state.record_settlement(retry_memory.delivery, Some(error.failure()), true);
         return Err(error);
     }
@@ -59,10 +53,7 @@ pub(super) async fn admit_retry(
             }],
         ).await {
             let error = FunctionCallError::Fatal(format!("Could not record retry memory: {error}"));
-            let _ = notify_tool_finish_if_unclaimed(
-                invocation, dispatch_state, &error,
-                ToolCallOutcome::Failed { handler_executed: false },
-            ).await;
+            dispatch_state.try_complete();
             return Err(error);
         }
         invocation.session.note_steering(&invocation.step_context.turn, "developer_message", "retry_memory").await;

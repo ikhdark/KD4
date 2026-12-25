@@ -28,7 +28,6 @@ pub(super) struct PostToolUseFeedbackOutput {
     pub(super) original: Box<dyn ToolOutput>,
     pub(super) model_visible: FunctionToolOutput,
     pub(super) context_error: Option<String>,
-    pub(super) accounting_error: Option<String>,
 }
 
 pub(super) async fn deliver_post_tool_use_outcome(
@@ -76,7 +75,6 @@ pub(super) async fn deliver_post_tool_use_outcome(
             ),
             model_visible: FunctionToolOutput::from_text(message.clone(), Some(true)),
             context_error: Some(message),
-            accounting_error: None,
         });
     }
     record_lifecycle_phase(invocation, LifecyclePhase::AdditionalContext, phase_started);
@@ -112,7 +110,6 @@ fn apply_post_tool_use_outcome(
             ),
             model_visible,
             context_error: None,
-            accounting_error: None,
         });
     }
     outcome.additional_contexts
@@ -120,7 +117,7 @@ fn apply_post_tool_use_outcome(
 
 impl ToolOutput for PostToolUseFeedbackOutput {
     fn tool_failure(&self) -> Option<codex_protocol::tool_failure::ToolFailure> {
-        if self.accounting_error.is_some() || self.context_error.is_some() {
+        if self.context_error.is_some() {
             None
         } else {
             self.original.tool_failure()
@@ -136,13 +133,11 @@ impl ToolOutput for PostToolUseFeedbackOutput {
     }
 
     fn code_mode_failure_is_error(&self) -> bool {
-        self.accounting_error.is_some() || self.original.code_mode_failure_is_error()
+        self.original.code_mode_failure_is_error()
     }
 
     fn model_delivery_notice(&self) -> Option<&str> {
-        self.accounting_error
-            .as_deref()
-            .or_else(|| self.original.model_delivery_notice())
+        self.original.model_delivery_notice()
     }
 
     fn log_preview(&self) -> String {
@@ -154,23 +149,15 @@ impl ToolOutput for PostToolUseFeedbackOutput {
     }
 
     fn success_for_logging(&self) -> bool {
-        self.accounting_error.is_none() && self.original.success_for_logging()
+        self.original.success_for_logging()
     }
 
     fn outcome_for_logging(&self) -> ToolOutputOutcome {
-        if self.accounting_error.is_some() {
-            ToolOutputOutcome::Failure
-        } else {
-            self.original.outcome_for_logging()
-        }
+        self.original.outcome_for_logging()
     }
 
     fn outcome_context(&self) -> codex_tools::ToolOutputOutcomeContext {
-        if self.accounting_error.is_some() {
-            codex_tools::ToolOutputOutcomeContext::new(ToolOutputOutcome::Failure)
-        } else {
-            self.original.outcome_context()
-        }
+        self.original.outcome_context()
     }
 
     fn requires_canonical_artifact(&self) -> bool {
@@ -181,10 +168,6 @@ impl ToolOutput for PostToolUseFeedbackOutput {
         let mut signal = self.original.sampling_request_signal();
         if let Some(error) = &self.context_error {
             signal.get_or_insert_with(|| serde_json::json!({}))["post_tool_context_error"] =
-                Value::String(error.clone());
-        }
-        if let Some(error) = &self.accounting_error {
-            signal.get_or_insert_with(|| serde_json::json!({}))["required_accounting_error"] =
                 Value::String(error.clone());
         }
         signal
@@ -236,11 +219,7 @@ impl ToolOutput for PostToolUseFeedbackOutput {
                 FunctionCallOutputBody::Text(text) => {
                     for item in &self.model_visible.body {
                         if let FunctionCallOutputContentItem::InputText { text: feedback } = item {
-                            text.push_str(if self.accounting_error.is_some() {
-                                "\n\nHost settlement: "
-                            } else {
-                                "\n\nPostToolUse feedback: "
-                            });
+                            text.push_str("\n\nPostToolUse feedback: ");
                             text.push_str(feedback);
                         }
                     }

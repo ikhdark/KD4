@@ -17,7 +17,6 @@ mod schema_diagnostics;
 mod handler_entry;
 mod invocation_identity;
 mod phase_timing;
-mod terminal_accounting;
 mod provider_read_offer;
 mod output_measurement;
 mod settled_history;
@@ -41,8 +40,6 @@ use crate::tools::context::ToolOutput;
 use crate::tools::flat_tool_name;
 use crate::tools::handlers::ParsedFunctionArguments;
 use crate::tools::handlers::with_parsed_function_arguments;
-use crate::tools::lifecycle::notify_tool_start;
-use codex_extension_api::ToolCallOutcome;
 use codex_tools::ToolName;
 use codex_tools::ToolOutputOutcome;
 use std::collections::HashMap;
@@ -89,10 +86,6 @@ pub(super) use catalog::ToolUnavailableReason;
 use handler_entry::handle_any_tool;
 use phase_timing::LifecyclePhase;
 use phase_timing::record_lifecycle_phase;
-use terminal_accounting::lifecycle_outcome;
-use terminal_accounting::notify_tool_finish_if_unclaimed;
-use terminal_accounting::settle_completed;
-use terminal_accounting::settle_terminal;
 
 // Child modules log under this module's path, so existing log filters keep matching.
 pub(super) const LOG_TARGET: &str = module_path!();
@@ -278,21 +271,9 @@ impl ToolRegistry {
             return Err(err);
         }
 
-        let phase_started = Instant::now();
-        let start_result = notify_tool_start(&invocation).await;
-        record_lifecycle_phase(&invocation, LifecyclePhase::NotifyStart, phase_started);
-        if let Err(error) = start_result {
-            notify_tool_finish_if_unclaimed(
-                &invocation,
-                dispatch_state.as_ref(),
-                &error,
-                ToolCallOutcome::Failed {
-                    handler_executed: false,
-                },
-            )
-            .await?;
-            return Err(error);
-        }
+        // Nothing observes the start any more. The phase stays as the metric's
+        // count of calls whose payload was accepted.
+        record_lifecycle_phase(&invocation, LifecyclePhase::NotifyStart, Instant::now());
 
         let hook_rewrote_input = self
             .reanalyze_rewritten_input(
@@ -319,30 +300,14 @@ impl ToolRegistry {
         {
             let error =
                 FunctionCallError::Fatal(format!("Could not record hook input context: {error}"));
-            // Start was already notified. Close the lifecycle like every other
-            // exit before the handler; the failure itself stays fatal.
-            let _ = notify_tool_finish_if_unclaimed(
-                &invocation,
-                dispatch_state.as_ref(),
-                &error,
-                ToolCallOutcome::Failed {
-                    handler_executed: false,
-                },
-            )
-            .await;
+            dispatch_state.try_complete();
             return Err(error);
         }
 
         // Prepared calls may have waited for workspace admission while another
         // tool's post hook stopped the turn. Do not enter their handler now.
         if let Err(error) = hooks::check_post_tool_stop(&invocation) {
-            notify_tool_finish_if_unclaimed(
-                &invocation,
-                dispatch_state.as_ref(),
-                &error,
-                ToolCallOutcome::Blocked,
-            )
-            .await?;
+            dispatch_state.try_complete();
             return Err(error);
         }
 
@@ -412,14 +377,13 @@ impl ToolRegistry {
 
         // A cooperative runtime can finish teardown after cancellation has
         // already claimed the terminal outcome. Do not continue into
-        // projection, persistence, or finish notification for that result.
+        // projection or persistence for that result.
         if dispatch_state.is_aborted() {
-            // Cancellation owns lifecycle publication, not the handler's value.
+            // Cancellation owns the terminal outcome, not the handler's value.
             // Return its typed result directly to the cleanup supervisor.
             return result;
         }
 
-        let lifecycle_outcome = lifecycle_outcome(&result);
         match result {
             Ok(result) => {
                 let mut result = deliver_model_projection(
@@ -436,11 +400,16 @@ impl ToolRegistry {
                 if dispatch_state.is_aborted() {
                     return Ok(result);
                 }
-                Ok(settle_completed(&invocation, &dispatch_state, lifecycle_outcome, result).await)
+                // If cancellation still wins here, it elected its own terminal
+                // state; the handler's typed result stays in custody.
+                dispatch_state.try_complete();
+                Ok(result)
             }
-            Err(err) => {
-                settle_terminal(invocation, dispatch_state, lifecycle_outcome, err).await
-            }
+            // A cancellation that won retains every handler's recovery information.
+            Err(err) if dispatch_state.try_complete() || dispatch_state.is_aborted() => Err(err),
+            Err(_) => Err(FunctionCallError::RespondToModel(
+                "tool cancelled after runtime cleanup".to_string(),
+            )),
         }
     }
 

@@ -76,7 +76,6 @@ impl ReturnedDirectCall<'_> {
     ) -> bool {
         signal.as_ref().is_none_or(|signal| {
             signal.get("post_tool_context_error").is_none()
-                && signal.get("required_accounting_error").is_none()
         })
             && settles_interrupted_tool_call(
                 &self.call,

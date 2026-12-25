@@ -15,7 +15,7 @@ pub(super) fn required_terminal(
 ) -> Option<(RequiredToolTerminalCause, String)> {
     let CallIdentity { exec, cell_id, call_id: nested_call_id, tool_name, .. } = identity;
     let post_context_failure = signal
-        .and_then(|signal| signal.get("post_tool_context_error").or_else(|| signal.get("required_accounting_error")))
+        .and_then(|signal| signal.get("post_tool_context_error"))
         .and_then(JsonValue::as_str)
         .map(|message| (RequiredToolTerminalCause::Failure, message.to_string()));
     if let Some((_, message)) = &post_context_failure {

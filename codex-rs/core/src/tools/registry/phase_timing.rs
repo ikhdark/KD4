@@ -18,7 +18,6 @@ pub(super) enum LifecyclePhase {
     PostHooks,
     AdditionalContext,
     Projection,
-    NotifyFinish,
 }
 
 pub(super) fn record_lifecycle_phase(invocation: &ToolInvocation, phase: LifecyclePhase, started: Instant) {
@@ -31,7 +30,6 @@ pub(super) fn record_lifecycle_phase(invocation: &ToolInvocation, phase: Lifecyc
         LifecyclePhase::PostHooks => "post_hooks",
         LifecyclePhase::AdditionalContext => "additional_context",
         LifecyclePhase::Projection => "projection",
-        LifecyclePhase::NotifyFinish => "notify_finish",
     };
     invocation
         .step_context
@@ -48,7 +46,6 @@ pub(super) fn record_lifecycle_phase(invocation: &ToolInvocation, phase: Lifecyc
         LifecyclePhase::Projection => record_output_projection(elapsed),
         LifecyclePhase::NotifyStart
         | LifecyclePhase::Handler
-        | LifecyclePhase::AdditionalContext
-        | LifecyclePhase::NotifyFinish => {}
+        | LifecyclePhase::AdditionalContext => {}
     }
 }

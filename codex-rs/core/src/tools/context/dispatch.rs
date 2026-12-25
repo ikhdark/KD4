@@ -50,14 +50,12 @@ enum ToolDispatchPhase {
     Completed = 2,
     AbortedBeforeAdmission = 3,
     AbortedAfterAdmission = 4,
-    AccountingUnconfirmed = 5,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum DispatchTerminal {
     Completed,
-    AccountingUnconfirmed,
     AbortedBeforeAdmission,
     AbortedAfterAdmission,
     RejectedBeforeDispatch,
@@ -88,8 +86,6 @@ impl DispatchObservation {
                 if bits & HANDLER_STARTED != 0 { Self::Running } else { Self::Admitted }
             }
             value if value == ToolDispatchPhase::Completed as u8 => Self::Terminal(DispatchTerminal::Completed),
-            value if value == ToolDispatchPhase::AccountingUnconfirmed as u8 =>
-                Self::Terminal(DispatchTerminal::AccountingUnconfirmed),
             value if value == ToolDispatchPhase::AbortedBeforeAdmission as u8 =>
                 Self::Terminal(DispatchTerminal::AbortedBeforeAdmission),
             value if value == ToolDispatchPhase::AbortedAfterAdmission as u8 =>
@@ -172,20 +168,10 @@ impl ToolDispatchState {
     }
 
     pub(crate) fn try_complete(&self) -> bool {
-        self.try_finish(ToolDispatchPhase::Completed)
-    }
-
-    /// The handler settled, but required accounting did not confirm completion.
-    /// This is terminal for cancellation without claiming ordinary completion.
-    pub(crate) fn try_accounting_unconfirmed(&self) -> bool {
-        self.try_finish(ToolDispatchPhase::AccountingUnconfirmed)
-    }
-
-    fn try_finish(&self, phase: ToolDispatchPhase) -> bool {
         self.state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current & !HANDLER_STARTED == ToolDispatchPhase::Admitted as u8)
-                    .then_some(phase as u8 | (current & HANDLER_STARTED))
+                    .then_some(ToolDispatchPhase::Completed as u8 | (current & HANDLER_STARTED))
             })
             .is_ok()
     }

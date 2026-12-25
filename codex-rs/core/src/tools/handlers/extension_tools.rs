@@ -16,6 +16,7 @@ use codex_tools::TurnItemEmitter;
 use crate::sandboxing::SandboxPermissions;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::apply_granted_turn_permissions_uri;
@@ -189,7 +190,7 @@ async fn to_extension_call(
             .model_info
             .truncation_policy
             .into(),
-        source: crate::tools::lifecycle::extension_tool_call_source(invocation.source.clone()),
+        source: extension_tool_call_source(invocation.source.clone()),
         conversation_history,
         turn_item_emitter: Arc::new(CoreTurnItemEmitter {
             session: Arc::downgrade(&invocation.session),
@@ -201,3 +202,20 @@ async fn to_extension_call(
     }
 }
 
+fn extension_tool_call_source(source: ToolCallSource) -> codex_tools::ToolCallSource {
+    match source {
+        ToolCallSource::Direct => codex_tools::ToolCallSource::Direct,
+        ToolCallSource::CodeMode {
+            cell_id,
+            parent_call_id,
+            runtime_tool_call_id,
+            nested_deadline,
+            ..
+        } => codex_tools::ToolCallSource::CodeMode {
+            cell_id,
+            parent_call_id,
+            runtime_tool_call_id,
+            nested_deadline,
+        },
+    }
+}

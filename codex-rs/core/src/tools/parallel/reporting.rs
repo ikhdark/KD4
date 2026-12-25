@@ -35,12 +35,8 @@ impl ReturnedDirectCall<'_> {
         let report = |message: &str| self.runtime.report_code_mode_failure(
             &self.semantic_tool_name, &self.call.call_id, owner_key, message,
         );
-        if let Some(signal) = signal {
-            for key in ["post_tool_context_error", "required_accounting_error"] {
-                if let Some(message) = signal[key].as_str() {
-                    report(message);
-                }
-            }
+        if let Some(message) = signal.and_then(|signal| signal["post_tool_context_error"].as_str()) {
+            report(message);
         }
         if response.result.model_delivery_unavailable() {
             report(crate::tools::registry::UNAVAILABLE_MODEL_PROJECTION);

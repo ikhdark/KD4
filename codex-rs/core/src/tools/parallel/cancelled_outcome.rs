@@ -7,7 +7,6 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::FunctionCallError;
 use crate::tools::context::AbortedToolOutput;
 use crate::tools::context::ToolInvocation;
-use crate::tools::lifecycle::notify_tool_aborted;
 use crate::tools::parallel::ToolCallRuntime;
 use crate::tools::parallel::cancellation::supervise_cancelled_dispatch_cleanup;
 use crate::tools::parallel::dispatch_supervisor::DispatchSupervisor;
@@ -95,8 +94,8 @@ impl DispatchSupervisor {
             hook_entered,
             cancelled_before_admission,
         );
-        // Required state/process cleanup has joined. Lifecycle observers
-        // do not extend the turn's durable-commit barrier.
+        // Required state/process cleanup has joined. What follows does not
+        // extend the turn's durable-commit barrier.
         drop(self.commit_guard.take());
         // Hook rewrites can happen before admission. The patch
         // owner retains the amended code until its single-use
@@ -126,14 +125,6 @@ impl DispatchSupervisor {
                 &self.abort_invocation,
                 &mut response,
             ),
-        )
-        .await;
-        notify_tool_aborted(
-            abort_session.as_ref(),
-            self.abort_invocation.step_context.turn.as_ref(),
-            self.call.call_id.as_str(),
-            &self.call.tool_name,
-            abort_source,
         )
         .await;
         // Only the abort owner, not a failed tool result or a

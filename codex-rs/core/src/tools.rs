@@ -9,7 +9,6 @@ pub(crate) use codex_tool_artifacts::exact_reuse;
 pub(crate) mod exposure;
 pub(crate) mod handlers;
 pub(crate) mod hook_names;
-pub(crate) mod lifecycle;
 pub(crate) mod operation_history;
 pub(crate) mod orchestrator;
 pub(crate) mod parallel;

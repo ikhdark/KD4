@@ -5,7 +5,6 @@ use crate::ContextContributor;
 use crate::McpServerContributor;
 use crate::ThreadLifecycleContributor;
 use crate::ToolContributor;
-use crate::ToolLifecycleContributor;
 
 /// Mutable registry used while hosts register typed runtime contributions.
 pub struct ExtensionRegistryBuilder<C: Sync> {
@@ -21,7 +20,6 @@ impl<C: Sync> Default for ExtensionRegistryBuilder<C> {
                 context_contributors: Vec::new(),
                 mcp_server_contributors: Vec::new(),
                 tool_contributors: Vec::new(),
-                tool_lifecycle_contributors: Vec::new(),
             },
         }
     }
@@ -61,11 +59,6 @@ impl<C: Sync> ExtensionRegistryBuilder<C> {
         self.registry.tool_contributors.push(contributor);
     }
 
-    /// Registers one tool-lifecycle contributor.
-    pub fn tool_lifecycle_contributor(&mut self, contributor: Arc<dyn ToolLifecycleContributor>) {
-        self.registry.tool_lifecycle_contributors.push(contributor);
-    }
-
     /// Finishes construction and returns the immutable registry.
     pub fn build(self) -> ExtensionRegistry<C> {
         self.registry
@@ -79,7 +72,6 @@ pub struct ExtensionRegistry<C: Sync> {
     context_contributors: Vec<Arc<dyn ContextContributor>>,
     mcp_server_contributors: Vec<Arc<dyn McpServerContributor<C>>>,
     tool_contributors: Vec<Arc<dyn ToolContributor>>,
-    tool_lifecycle_contributors: Vec<Arc<dyn ToolLifecycleContributor>>,
 }
 
 impl<C: Sync> ExtensionRegistry<C> {
@@ -106,11 +98,6 @@ impl<C: Sync> ExtensionRegistry<C> {
     /// Returns the registered native tool contributors.
     pub fn tool_contributors(&self) -> &[Arc<dyn ToolContributor>] {
         &self.tool_contributors
-    }
-
-    /// Returns the registered tool-lifecycle contributors.
-    pub fn tool_lifecycle_contributors(&self) -> &[Arc<dyn ToolLifecycleContributor>] {
-        &self.tool_lifecycle_contributors
     }
 }
 

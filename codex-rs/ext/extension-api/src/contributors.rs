@@ -11,7 +11,6 @@ mod context;
 mod mcp;
 mod prompt;
 mod thread_lifecycle;
-mod tool_lifecycle;
 mod turn_input;
 mod world_state;
 
@@ -24,11 +23,6 @@ pub use thread_lifecycle::ThreadIdleInput;
 pub use thread_lifecycle::ThreadResumeInput;
 pub use thread_lifecycle::ThreadStartInput;
 pub use thread_lifecycle::ThreadStopInput;
-pub use tool_lifecycle::ToolCallOutcome;
-pub use tool_lifecycle::ToolCallSource;
-pub use tool_lifecycle::ToolFinishInput;
-pub use tool_lifecycle::ToolLifecycleFuture;
-pub use tool_lifecycle::ToolStartInput;
 pub use turn_input::TurnInputEnvironment;
 pub use world_state::PreviousWorldStateSection;
 pub use world_state::RenderedWorldStateFragment;
@@ -236,27 +230,4 @@ pub trait ToolContributor: Send + Sync {
         session_store: &ExtensionData,
         thread_store: &ExtensionData,
     ) -> Vec<Arc<dyn ToolExecutor<ToolCall>>>;
-}
-
-/// Contributor for host-owned tool lifecycle gates.
-///
-/// Implementations should use these callbacks to observe tool execution without
-/// inspecting or rewriting tool input/output. Use `ToolContributor` for owning a
-/// tool implementation and hooks for policy that needs tool payloads.
-pub trait ToolLifecycleContributor: Send + Sync {
-    /// Required durable accounting runs before terminal completion is claimed.
-    /// Other finish callbacks are observations and must tolerate bounded delivery.
-    fn requires_finish_before_completion(&self) -> bool {
-        false
-    }
-
-    /// Called once the host has accepted a tool call for execution.
-    fn on_tool_start<'a>(&'a self, _input: ToolStartInput<'a>) -> ToolLifecycleFuture<'a> {
-        Box::pin(std::future::ready(()))
-    }
-
-    /// Called after the tool call returns, is blocked, fails, or is cancelled.
-    fn on_tool_finish<'a>(&'a self, _input: ToolFinishInput<'a>) -> ToolLifecycleFuture<'a> {
-        Box::pin(std::future::ready(()))
-    }
 }
