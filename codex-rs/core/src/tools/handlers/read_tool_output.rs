@@ -530,6 +530,7 @@ fn allow_cell_recovery(invocation: &ToolInvocation, args: &ReadToolOutputArgs, o
         && let ToolCallSource::CodeMode { cell_id, .. } = &invocation.source
     {
         let tokens = codex_utils_output_truncation::model_token_count(&output.value().to_string());
-        invocation.session.services.code_mode_service.raise_output_budget(cell_id, tokens);
+        invocation.session.services.code_mode_service
+            .raise_output_budget(&invocation.step_context.turn, cell_id, tokens);
     }
 }

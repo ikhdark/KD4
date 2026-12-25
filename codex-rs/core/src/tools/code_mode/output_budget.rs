@@ -61,8 +61,8 @@ impl CodeModeService {
     }
 
     /// Gives a `cell_recovery` read's `tokens` room beyond the cell's own
-    /// budget, up to the exec ceiling. Kept for the cell like a pragma.
-    pub(crate) fn raise_output_budget(&self, cell_id: &str, tokens: usize) {
+    /// budget, up to the turn's packet limit. Kept for the cell like a pragma.
+    pub(crate) fn raise_output_budget(&self, turn: &TurnContext, cell_id: &str, tokens: usize) {
         if let Some(metrics) = self.lock_packets()
             .cells
             .get_mut(cell_id)
@@ -71,10 +71,7 @@ impl CodeModeService {
                 .output_budget
                 .unwrap_or_default()
                 .max(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL);
-            metrics.output_budget = Some(
-                base.saturating_add(tokens)
-                    .min(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL),
-            );
+            metrics.output_budget = Some(base.saturating_add(tokens).min(packet_output_limit(turn)));
         }
     }
 
