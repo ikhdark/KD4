@@ -1,3 +1,4 @@
+pub use crate::protocol::common::CLIENT_METHOD_PARAM_TYPES;
 pub use crate::protocol::common::EXPERIMENTAL_CLIENT_METHOD_PARAM_TYPES;
 pub use crate::protocol::common::EXPERIMENTAL_CLIENT_METHOD_RESPONSE_TYPES;
 pub use crate::protocol::common::EXPERIMENTAL_CLIENT_METHODS;

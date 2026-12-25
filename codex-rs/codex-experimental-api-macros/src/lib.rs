@@ -56,7 +56,7 @@ fn derive_for_struct(
             }
         };
         if let Some(reason) = reason {
-            let expr = presence_expr_for_access(access, &field.ty);
+            let (expr, unused) = presence_for_access(access, &field.ty);
             checks.push(quote! {
                 if #expr {
                     return Some(#reason);
@@ -74,6 +74,7 @@ fn derive_for_struct(
                         type_name: #type_name_lit,
                         field_name: #field_name_lit,
                         reason: #reason,
+                        unused: crate::experimental_api::ExperimentalFieldUnused::#unused,
                     }
                 }
             });
@@ -183,20 +184,27 @@ fn snake_to_camel(s: &str) -> String {
     out
 }
 
-fn presence_expr_for_access(
+/// The check whether a field is used, with the `ExperimentalFieldUnused` variant that says
+/// the same for the schema.
+fn presence_for_access(
     access: proc_macro2::TokenStream,
     ty: &Type,
-) -> proc_macro2::TokenStream {
-    if option_inner(ty).is_some() {
-        return quote! { #access.is_some() };
+) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
+    if let Some(inner) = option_inner(ty) {
+        // The outer level of a double option says whether the field was sent.
+        let unused = if option_inner(inner).is_some() { quote!(AbsentOnly) } else { quote!(Null) };
+        return (quote! { #access.is_some() }, unused);
     }
-    if is_vec_like(ty) || is_map_like(ty) {
-        return quote! { !#access.is_empty() };
+    if is_vec_like(ty) {
+        return (quote! { !#access.is_empty() }, quote!(EmptyList));
+    }
+    if is_map_like(ty) {
+        return (quote! { !#access.is_empty() }, quote!(EmptyMap));
     }
     if is_bool(ty) {
-        return quote! { #access };
+        return (quote! { #access }, quote!(False));
     }
-    quote! { true }
+    (quote! { true }, quote!(Never))
 }
 
 fn option_inner(ty: &Type) -> Option<&Type> {

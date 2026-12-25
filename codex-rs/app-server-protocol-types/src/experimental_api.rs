@@ -8,6 +8,21 @@ pub trait ExperimentalApi {
     fn experimental_reason(&self) -> Option<&'static str>;
 }
 
+/// Which values of an experimental field count as not using it. The run-time check and the
+/// stable schema both follow this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExperimentalFieldUnused {
+    /// Absent or null.
+    Null,
+    /// Only absent; null is a value of its own.
+    AbsentOnly,
+    EmptyList,
+    EmptyMap,
+    False,
+    /// No value; the field cannot be left unused.
+    Never,
+}
+
 /// Describes an experimental field on a specific type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExperimentalField {
@@ -17,6 +32,7 @@ pub struct ExperimentalField {
     /// Convention: `<method>` for method-level gates or `<method>.<field>` for
     /// field-level gates.
     pub reason: &'static str,
+    pub unused: ExperimentalFieldUnused,
 }
 
 inventory::collect!(ExperimentalField);

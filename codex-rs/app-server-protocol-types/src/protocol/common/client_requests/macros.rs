@@ -365,6 +365,8 @@ macro_rules! client_request_definitions {
             )*
         ];
         #[doc(hidden)]
+        pub const CLIENT_METHOD_PARAM_TYPES: &[&str] = &[$(stringify!($params)),*];
+        #[doc(hidden)]
         pub const EXPERIMENTAL_CLIENT_METHOD_PARAM_TYPES: &[&str] = &[
             $(
                 experimental_type_entry!($(#[experimental($reason)])? $params),

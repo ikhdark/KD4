@@ -8,6 +8,8 @@ use codex_app_server_protocol_types as types;
 use serde_json::Map;
 use serde_json::Value;
 use std::collections::HashSet;
+use types::ExperimentalFieldUnused;
+use types::schema_support::CLIENT_METHOD_PARAM_TYPES;
 use types::schema_support::SERVER_NOTIFICATION_METADATA;
 
 const V1_CLIENT_REQUEST_METHODS: &[&str] =
@@ -42,34 +44,33 @@ fn filter_experimental_fields_in_root(
         if title != field.type_name {
             continue;
         }
-        remove_property_from_schema(schema, field.field_name);
+        withhold_experimental_field(schema, field);
     }
-    constrain_stable_request(&title, schema);
     describe_stable_sandbox(&title, schema);
 }
 
-// Removing an experimental key does not exclude it from an open object.
-// Mirror the runtime presence predicate, including explicit clear on list.
-fn constrain_stable_request(name: &str, schema: &mut Value) {
+fn withhold_experimental_field(schema: &mut Value, field: &types::ExperimentalField) {
+    remove_property_from_schema(schema, field.field_name);
+    // Removing an experimental key does not exclude it from an open object. In a request,
+    // allow only what the server accepts without the capability. In a reply the server
+    // leaves the field out itself.
+    if CLIENT_METHOD_PARAM_TYPES
+        .iter()
+        .any(|entry| definition_matches_type(entry, field.type_name))
+        && let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut)
+    {
+        properties.insert(field.field_name.into(), unused_field_schema(field.unused));
+    }
+}
+
+fn unused_field_schema(unused: ExperimentalFieldUnused) -> Value {
     use serde_json::json;
-    let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
-        return;
-    };
-    match name {
-        "ThreadStartParams" => {
-            properties.insert("dynamicTools".into(), json!({"type": "null"}));
-            properties.insert("projectId".into(), json!({"type": "null"}));
-        }
-        "ThreadMetadataUpdateParams" => {
-            properties.insert("projectId".into(), json!({"type": "null"}));
-        }
-        "ThreadListParams" => {
-            properties.insert("projectId".into(), Value::Bool(false));
-        }
-        "ThreadResumeParams" => {
-            properties.insert("dynamicToolExecutor".into(), json!({"const": false}));
-        }
-        _ => {}
+    match unused {
+        ExperimentalFieldUnused::Null => json!({"type": "null"}),
+        ExperimentalFieldUnused::EmptyList => json!({"type": "array", "maxItems": 0}),
+        ExperimentalFieldUnused::EmptyMap => json!({"type": "object", "maxProperties": 0}),
+        ExperimentalFieldUnused::False => json!({"const": false}),
+        ExperimentalFieldUnused::AbsentOnly | ExperimentalFieldUnused::Never => Value::Bool(false),
     }
 }
 
@@ -110,9 +111,8 @@ fn filter_experimental_fields_in_definitions_map(
             if !definition_matches_type(def_name, field.type_name) {
                 continue;
             }
-            remove_property_from_schema(def_schema, field.field_name);
+            withhold_experimental_field(def_schema, field);
         }
-        constrain_stable_request(def_name, def_schema);
         describe_stable_sandbox(def_name, def_schema);
     }
 }
