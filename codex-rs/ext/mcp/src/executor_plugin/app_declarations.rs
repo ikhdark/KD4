@@ -70,7 +70,6 @@ async fn read_app_config(
     let read = plugin.file_system().read_file_bounded(
         config_path,
         MAX_APP_CONFIG_BYTES,
-        /*sandbox*/ None,
     );
     let bytes = tokio::time::timeout(APP_CONFIG_READ_TIMEOUT, read)
         .await

@@ -66,7 +66,7 @@ pub(super) async fn load_project_layers(
 
     let codex_home_abs = AbsolutePathBuf::from_absolute_path(codex_home)?;
     let codex_home_normalized = fs
-        .canonicalize(&PathUri::from_abs_path(&codex_home_abs), None)
+        .canonicalize(&PathUri::from_abs_path(&codex_home_abs))
         .await
         .unwrap_or_else(|_| PathUri::from_abs_path(&codex_home_abs));
     let mut dirs = cwd
@@ -140,7 +140,7 @@ async fn load_project_layer(
     let dot_codex_abs = dir.join(".codex");
     let hooks_config_folder_override = trust_context.root_checkout_hooks_folder_for_dir(&dir);
     let dot_codex_uri = PathUri::from_abs_path(&dot_codex_abs);
-    let (local_exists, local_missing) = match fs.get_metadata(&dot_codex_uri, None).await {
+    let (local_exists, local_missing) = match fs.get_metadata(&dot_codex_uri).await {
         Ok(metadata) => (metadata.is_directory, false),
         Err(err) if err.kind() == io::ErrorKind::NotFound => (false, true),
         Err(err) if err.kind() == io::ErrorKind::NotADirectory => (false, false),
@@ -177,7 +177,7 @@ async fn load_project_layer(
     let dot_codex_normalized = if local_missing {
         dot_codex_uri
     } else {
-        fs.canonicalize(&dot_codex_uri, None)
+        fs.canonicalize(&dot_codex_uri)
             .await
             .unwrap_or(dot_codex_uri)
     };
@@ -200,7 +200,7 @@ async fn load_project_layer(
         None
     } else {
         let config_file_uri = PathUri::from_abs_path(&config_file);
-        match fs.read_file_text(&config_file_uri, /*sandbox*/ None).await {
+        match fs.read_file_text(&config_file_uri).await {
             Ok(contents) => Some(contents),
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => {

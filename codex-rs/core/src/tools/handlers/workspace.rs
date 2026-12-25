@@ -124,7 +124,7 @@ impl ToolExecutor<ToolInvocation> for WorkspaceHandler {
                         let root = codex_git_utils::get_git_repo_root(&cwd).unwrap_or(cwd);
                         let locator = PathBuf::from(key(&root));
                         let uri = PathUri::from_host_native_path(&root).map_err(|e| fail(e.to_string()))?;
-                        let root = fs.canonicalize(&uri, None).await.map_err(|e| fail(e.to_string()))?
+                        let root = fs.canonicalize(&uri).await.map_err(|e| fail(e.to_string()))?
                             .to_abs_path().map_err(|e| fail(e.to_string()))?;
                         let rows = sqlx::query_as::<_, (String, String, Option<String>)>(
                             "SELECT DISTINCT path,turn,endpoint FROM mutations WHERE owner=?",
@@ -173,7 +173,7 @@ impl ToolExecutor<ToolInvocation> for WorkspaceHandler {
                 };
                 for (path, recorded) in paths {
                     let requested = env.cwd().join(&path).map_err(|e| fail(e.to_string()))?;
-                    let identity = mutation_continuity_identity(fs.as_ref(), &requested, None)
+                    let identity = mutation_continuity_identity(fs.as_ref(), &requested)
                         .await.map_err(|e| fail(e.to_string()))?;
                     if recorded.as_ref().is_some_and(|expected| expected != &identity) {
                         let conflict = json!({"path":path,"reason":"workspace endpoint changed"});

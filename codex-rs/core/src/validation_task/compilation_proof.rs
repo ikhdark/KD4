@@ -123,9 +123,8 @@ pub(crate) async fn retain_compilation_success(
     if reference["capture_complete"] != true {
         return None;
     }
-    let sandbox = codex_file_system::FileSystemSandboxContext::default();
     let (current, _) = compilation_reuse_fingerprints(
-        environment.environment.get_filesystem().as_ref(), &sandbox, &paths,
+        environment.environment.get_filesystem().as_ref(), &paths,
     ).await;
     if !still_passed() {
         return None;
@@ -150,7 +149,7 @@ pub(crate) async fn retain_compilation_success(
         && !matches!(binding, codex_protocol::validation::NativeValidation::Syntax(_))
     {
         proof.verify_current(
-            &proof.argv, environment.native_cwd().as_path(), turn.config.cwd.as_path(), Some(&sandbox),
+            &proof.argv, environment.native_cwd().as_path(), turn.config.cwd.as_path(),
         ).await.ok()?;
         if !still_passed() { return None; }
     }

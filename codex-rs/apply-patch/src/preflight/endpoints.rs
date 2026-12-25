@@ -57,14 +57,13 @@ impl MutationEndpoints {
     pub(crate) async fn revalidate(
         &self,
         fs: &dyn ExecutorFileSystem,
-        sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
         is_cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), ApplyPatchError> {
         // Compare each spelling, not just the set of lease keys: aliases
         // can split, coalesce or swap while all file bytes stay identical.
         for (path, approved) in &self.resolved {
             crate::check_patch_cancelled(is_cancelled)?;
-            let current = resolve_endpoint_identity(fs, path, sandbox, approved.mutated).await
+            let current = resolve_endpoint_identity(fs, path, approved.mutated).await
                 .map_err(|error| lookup_error(path, self.bound.contains_key(path), error))?;
             if current.lease != approved.lease || current.continuity != approved.continuity {
                 return Err(stale_endpoint(path));
@@ -77,16 +76,15 @@ impl MutationEndpoints {
         &self,
         fs: &dyn ExecutorFileSystem,
         path: &PathUri,
-        sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
         created: &HashSet<PathUri>,
     ) -> Result<PathUri, ApplyPatchError> {
         let approved = self.resolved.get(path).ok_or_else(|| stale_endpoint(path))?;
-        let (ancestor, missing) = resolve_ancestor(fs, path, sandbox).await
+        let (ancestor, missing) = resolve_ancestor(fs, path).await
             .map_err(|error| lookup_error(path, self.bound.contains_key(path), error))?;
         let current = continuity_path(&ancestor, &missing)?;
         if current != approved.continuity
             && !(self.bound.is_empty() && fs.uses_host_native_paths()
-                && approved.matches_created_parents(&current, created, fs, sandbox).await)
+                && approved.matches_created_parents(&current, created, fs).await)
         {
             return Err(stale_endpoint(path));
         }
@@ -112,7 +110,6 @@ impl ResolvedEndpoint {
         current: &PathUri,
         created: &HashSet<PathUri>,
         fs: &dyn ExecutorFileSystem,
-        sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
     ) -> bool {
         if created.is_empty() || current.infer_path_convention() != Some(PathConvention::Windows)
             || current.basename() != self.continuity.basename()
@@ -131,7 +128,7 @@ impl ResolvedEndpoint {
             if expected_name != actual_name
                 && (!created.contains(&actual)
                     || windows_name_key(&expected_name) != windows_name_key(&actual_name)
-                    || !matches!(fs.directory_case_sensitive(&parent, sandbox).await, Ok(Some(false))))
+                    || !matches!(fs.directory_case_sensitive(&parent).await, Ok(Some(false))))
             {
                 return false;
             }
@@ -183,15 +180,14 @@ pub(crate) async fn bound_bytes(
     fs: &dyn ExecutorFileSystem,
     path: &PathUri,
     endpoint: &PathUri,
-    sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
 ) -> Result<Vec<u8>, ApplyPatchError> {
-    match fs.read_file_bounded_no_follow(path, codex_exec_server::MAX_READ_FILE_BYTES as usize, sandbox).await {
+    match fs.read_file_bounded_no_follow(path, codex_exec_server::MAX_READ_FILE_BYTES as usize).await {
         Ok(Some((bytes, Some(opened))))
             if PathUri::from_host_native_path(&opened).as_ref().ok() == Some(endpoint) => Ok(bytes),
         Ok(_) => Err(stale_endpoint(path)),
         Err(source) => {
             if is_path_conflict(&source)
-                || match fs.get_metadata(path, sandbox).await {
+                || match fs.get_metadata(path).await {
                     Ok(m) => !m.is_file || m.is_symlink,
                     Err(error) => is_path_conflict(&error),
                 }
@@ -209,13 +205,12 @@ pub(crate) async fn read_text(
     fs: &dyn ExecutorFileSystem,
     path: &PathUri,
     endpoint: Option<&PathUri>,
-    sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
 ) -> Result<String, ApplyPatchError> {
     if let Some(endpoint) = endpoint {
-        let bytes = bound_bytes(fs, path, endpoint, sandbox).await?;
+        let bytes = bound_bytes(fs, path, endpoint).await?;
         return String::from_utf8(bytes).map_err(|_| stale_endpoint(path));
     }
-    fs.read_file_text(path, sandbox).await.map_err(|source| ApplyPatchError::IoError(IoError {
+    fs.read_file_text(path).await.map_err(|source| ApplyPatchError::IoError(IoError {
         context: format!("Failed to read patch source {path}"), source,
     }))
 }
@@ -235,10 +230,9 @@ pub(crate) fn verify_revision(matches: bool, bound: bool, message: impl FnOnce()
 pub(crate) async fn checked_continuity_identity(
     fs: &dyn ExecutorFileSystem,
     path: &PathUri,
-    sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
     expected: Option<&PathUri>,
 ) -> Result<String, ApplyPatchError> {
-    let identity = mutation_continuity_identity(fs, path, sandbox).await
+    let identity = mutation_continuity_identity(fs, path).await
         .map_err(|error| lookup_error(path, expected.is_some(), error))?;
     if let Some(expected) = expected
         && (!fs.uses_host_native_paths() || identity != expected.as_str())
@@ -253,7 +247,6 @@ pub(crate) async fn resolve_mutation_endpoints(
     guards: &[crate::FileRevisionGuard],
     cwd: &PathUri,
     fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(MutationEndpoints, crate::PreflightConflicts), ApplyPatchError> {
     let mut conflicts = crate::PreflightConflicts::default();
@@ -310,7 +303,7 @@ pub(crate) async fn resolve_mutation_endpoints(
             let identity = match resolved.get(&path) {
                 Some(endpoint) => endpoint.lease.clone(),
                 None => {
-                    let endpoint = resolve_endpoint_identity(fs, &path, sandbox, /*mutated*/ true).await
+                    let endpoint = resolve_endpoint_identity(fs, &path, /*mutated*/ true).await
                         .map_err(|error| lookup_error(&path, bound.contains_key(&path), error))?;
                     if let Some(expected) = bound.get(&path)
                         && (!fs.uses_host_native_paths() || endpoint.continuity != *expected)
@@ -368,7 +361,7 @@ pub(crate) async fn resolve_mutation_endpoints(
         let endpoint = match resolved.entry(path.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                resolve_endpoint_identity(fs, &path, sandbox, /*mutated*/ false).await
+                resolve_endpoint_identity(fs, &path, /*mutated*/ false).await
                     .map_err(|error| lookup_error(&path, guard.endpoint.is_some(), error))?,
             ),
         };
@@ -395,9 +388,8 @@ pub(crate) async fn resolve_mutation_endpoints(
 pub async fn mutation_continuity_identity(
     fs: &dyn ExecutorFileSystem,
     path: &PathUri,
-    sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
 ) -> Result<String, ApplyPatchError> {
-    let (ancestor, missing) = resolve_ancestor(fs, path, sandbox).await?;
+    let (ancestor, missing) = resolve_ancestor(fs, path).await?;
     Ok(continuity_path(&ancestor, &missing)?.to_string())
 }
 
@@ -412,7 +404,6 @@ fn continuity_path(ancestor: &PathUri, missing: &[String]) -> Result<PathUri, Ap
 async fn resolve_ancestor(
     fs: &dyn ExecutorFileSystem,
     path: &PathUri,
-    sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
 ) -> Result<(PathUri, Vec<String>), ApplyPatchError> {
     let resolution_error = |source| {
         ApplyPatchError::IoError(IoError {
@@ -429,12 +420,12 @@ async fn resolve_ancestor(
     let mut candidate = path.clone();
     let mut missing_segments = Vec::new();
     let resolved = loop {
-        match fs.canonicalize(&candidate, sandbox).await {
+        match fs.canonicalize(&candidate).await {
             Ok(resolved) => break resolved,
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
                 // Canonicalization follows links. A present unresolved link is
                 // not a prospective lexical endpoint: publication follows it.
-                match fs.get_metadata(&candidate, sandbox).await {
+                match fs.get_metadata(&candidate).await {
                     Ok(metadata) if metadata.is_symlink => {
                         return Err(ApplyPatchError::IoError(IoError {
                             context: format!(
@@ -468,16 +459,15 @@ async fn resolve_ancestor(
 async fn resolve_endpoint_identity(
     fs: &dyn ExecutorFileSystem,
     path: &PathUri,
-    sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
     mutated: bool,
 ) -> Result<ResolvedEndpoint, ApplyPatchError> {
     // Both identities must describe one lookup, never two different
     // resolutions of a mutable symlink or junction.
-    let (mut resolved, missing_segments) = resolve_ancestor(fs, path, sandbox).await?;
+    let (mut resolved, missing_segments) = resolve_ancestor(fs, path).await?;
     let continuity = continuity_path(&resolved, &missing_segments)?;
     let windows = resolved.infer_path_convention() == Some(PathConvention::Windows);
     let sensitive = if windows && !missing_segments.is_empty() {
-        fs.directory_case_sensitive(&resolved, sandbox)
+        fs.directory_case_sensitive(&resolved)
             .await
             .ok()
             .flatten()

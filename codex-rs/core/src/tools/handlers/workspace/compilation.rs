@@ -3,7 +3,7 @@
 use crate::session::session::Session;
 use crate::session::turn_context::{TurnContext, TurnEnvironment};
 use crate::validation_task;
-use codex_exec_server::{ExecutorFileSystem, FileSystemSandboxContext};
+use codex_exec_server::ExecutorFileSystem;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use futures::TryStreamExt;
@@ -177,8 +177,7 @@ fn affected_inputs(
 async fn observe(fs: &dyn ExecutorFileSystem, path: &std::path::Path, remaining: &mut u64) -> Option<String> {
     let absolute = AbsolutePathBuf::try_from(path.to_path_buf()).ok()?;
     let uri = PathUri::from_abs_path(&absolute);
-    let sandbox = FileSystemSandboxContext::default();
-    let metadata = match fs.get_metadata(&uri, Some(&sandbox)).await {
+    let metadata = match fs.get_metadata(&uri).await {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some("missing".into()),
         Err(_) => return None,
@@ -186,7 +185,7 @@ async fn observe(fs: &dyn ExecutorFileSystem, path: &std::path::Path, remaining:
     if !metadata.is_file || metadata.size > (*remaining).min(8 * 1024 * 1024) { return None; }
     *remaining -= metadata.size;
     let limit = usize::try_from(metadata.size).ok()?;
-    let bytes = fs.read_file_bounded(&uri, limit, Some(&sandbox)).await.ok()??;
+    let bytes = fs.read_file_bounded(&uri, limit).await.ok()??;
     if bytes.len() != limit { return None; }
     tokio::task::spawn_blocking(move || crate::tool_history::sha256(&bytes)).await.ok()
 }

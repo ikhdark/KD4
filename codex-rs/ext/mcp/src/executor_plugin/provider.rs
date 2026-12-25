@@ -72,7 +72,7 @@ async fn load_from_file_system(
         })) => {
             (
                 file_system
-                    .read_file_text(path, /*sandbox*/ None)
+                    .read_file_text(path)
                     .await
                     .map_err(|source| ExecutorPluginMcpProviderError::ReadConfig {
                         plugin_id: plugin_id.to_string(),
@@ -96,7 +96,7 @@ async fn load_from_file_system(
                     source,
                 })?;
             let contents = match file_system
-                .read_file_text(&config_path, /*sandbox*/ None)
+                .read_file_text(&config_path)
                 .await
             {
                 Ok(contents) => contents,

@@ -3,7 +3,6 @@
 use codex_exec_server::WalkFilters;
 use codex_exec_server::WalkOptions;
 use codex_file_system::ExecutorFileSystem;
-use codex_file_system::FileSystemSandboxContext;
 use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
@@ -174,7 +173,6 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 (environment.cwd().clone(), path, environment.environment_id.clone(),
                     environment.environment.get_filesystem())
             };
-            let sandbox = FileSystemSandboxContext::default();
             let options = WalkOptions {
                 max_depth,
                 max_directories,
@@ -192,7 +190,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 _ = invocation.cancellation_token.cancelled() => {
                     return Err(FunctionCallError::RespondToModel("inspect_files/list cancelled".into()));
                 }
-                result = filesystem.walk(&path, options.clone(), Some(&sandbox)) => result,
+                result = filesystem.walk(&path, options.clone()) => result,
             };
             let outcome = match outcome {
                 Ok(outcome) => outcome,

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use aho_corasick::AhoCorasick;
-use codex_file_system::{ExecutorFileSystem, FILE_RANGE_MAX_BYTES, FileSystemSandboxContext};
+use codex_file_system::{ExecutorFileSystem, FILE_RANGE_MAX_BYTES};
 use codex_tools::CanonicalByteRange;
 use codex_utils_path_uri::PathUri;
 use tokio_util::sync::CancellationToken;
@@ -18,7 +18,6 @@ use crate::{
 pub(super) struct Reader<'a> {
     pub fs: &'a dyn ExecutorFileSystem,
     pub path: &'a PathUri,
-    pub sandbox: &'a FileSystemSandboxContext,
     pub cancellation_token: &'a CancellationToken,
     pub revision: Option<String>,
     pub size: Option<u64>,
@@ -29,7 +28,7 @@ impl Reader<'_> {
         let read = tokio::select! {
             biased;
             _ = self.cancellation_token.cancelled() => return Err("read_file cancelled".into()),
-            read = self.fs.read_file_range(self.path, start, len, self.revision.as_deref(), Some(self.sandbox)) =>
+            read = self.fs.read_file_range(self.path, start, len, self.revision.as_deref()) =>
                 read.map_err(|err| format!("unable to read byte range: {err}"))?,
         };
         let end = start.saturating_add(len as u64);

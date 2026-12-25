@@ -6,7 +6,6 @@ use codex_api::ImageGenerationRequest;
 use codex_api::ImageQuality;
 use codex_api::ImageUrl;
 use codex_exec_server::ExecutorFileSystem;
-use codex_exec_server::FileSystemSandboxContext;
 use codex_extension_api::ConversationHistoryRequirement;
 use codex_extension_api::FunctionCallError;
 use codex_extension_api::ToolCall;
@@ -116,16 +115,11 @@ pub(super) async fn request_for_call_args(
             }));
         }
         ImageReferences::Paths(paths) => {
-            let (cwd, file_system, sandbox) = match local_environment {
+            let (cwd, file_system) = match local_environment {
                 ToolEnvironment::Ready {
                     cwd,
                     file_system,
-                    file_system_sandbox_context,
-                } => Ok((
-                    cwd,
-                    file_system.as_ref(),
-                    file_system_sandbox_context.as_ref(),
-                )),
+                } => Ok((cwd, file_system.as_ref())),
                 ToolEnvironment::Starting => Err("was not ready when this action was sampled"),
                 ToolEnvironment::Failed => Err("failed to start"),
                 ToolEnvironment::Unavailable => Err("is unavailable"),
@@ -139,7 +133,7 @@ pub(super) async fn request_for_call_args(
             // closure that returns a borrowing future across the await.
             let mut pending = FuturesOrdered::new();
             for path in paths {
-                pending.push_back(image_url(path, cwd, file_system, sandbox));
+                pending.push_back(image_url(path, cwd, file_system));
             }
             pending.try_collect().await?
         }
@@ -273,7 +267,6 @@ async fn image_url(
     path: &str,
     cwd: &PathUri,
     file_system: &dyn ExecutorFileSystem,
-    sandbox: &FileSystemSandboxContext,
 ) -> Result<ImageUrl, FunctionCallError> {
     let path_uri = cwd.join(path).map_err(|error| {
         FunctionCallError::RespondToModel(format!(
@@ -281,7 +274,7 @@ async fn image_url(
         ))
     })?;
     let bytes = file_system
-        .read_file_bounded(&path_uri, MAX_PROMPT_IMAGE_SOURCE_BYTES, Some(sandbox))
+        .read_file_bounded(&path_uri, MAX_PROMPT_IMAGE_SOURCE_BYTES)
         .await
         .map_err(|error| {
             FunctionCallError::RespondToModel(format!(
@@ -292,7 +285,7 @@ async fn image_url(
             "referenced image at `{path}` changed while being read or exceeds the {MAX_PROMPT_IMAGE_SOURCE_BYTES} byte limit"
         )))?;
     // Decoder diagnostics may use a presentation path; filesystem admission must
-    // use the captured local executor's filesystem and sandbox.
+    // use the captured local executor's filesystem.
     let image_path = path_uri.to_path_buf();
     let image = process_image(move || {
         load_for_prompt_bytes(image_path.as_path(), bytes, PromptImageMode::Original)

@@ -133,7 +133,7 @@ async fn resolve_plugin_root(
 ) -> Result<Option<ResolvedPlugin>, ExecutorPluginProviderError> {
     let root_id = &selected_root.id;
     let root_metadata = file_system
-        .get_metadata(&plugin_root, /*sandbox*/ None)
+        .get_metadata(&plugin_root)
         .await
         .map_err(|source| ExecutorPluginProviderError::InspectRoot {
             root_id: root_id.clone(),
@@ -158,7 +158,7 @@ async fn resolve_plugin_root(
             }
         })?;
         match file_system
-            .get_metadata(&candidate_uri, /*sandbox*/ None)
+            .get_metadata(&candidate_uri)
             .await
         {
             Ok(metadata) if metadata.is_file => {
@@ -180,7 +180,7 @@ async fn resolve_plugin_root(
         return Ok(None);
     };
     let contents = file_system
-        .read_file_bounded(&manifest_uri, crate::manifest::MAX_MANIFEST_BYTES, /*sandbox*/ None)
+        .read_file_bounded(&manifest_uri, crate::manifest::MAX_MANIFEST_BYTES)
         .await
         .and_then(|bytes| bytes.ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "plugin manifest exceeds size limit or changed during read")

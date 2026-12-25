@@ -95,7 +95,7 @@ pub(super) async fn plan(
     }
     // Read through the user's spelling, not a symlink or junction target
     // discovered by canonicalization. Bind the bytes to the opened object.
-    let original = match fs.read_file_bounded_no_follow(requested, 8 << 20, None).await {
+    let original = match fs.read_file_bounded_no_follow(requested, 8 << 20).await {
         Ok(Some((bytes, Some(opened)))) => {
             let opened = PathUri::from_host_native_path(&opened)
                 .map_err(|e| json!(e.to_string()))?;
@@ -109,7 +109,7 @@ pub(super) async fn plan(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(json!(error.to_string())),
     };
-    if mutation_continuity_identity(fs, requested, None).await.as_deref().ok() != Some(endpoint.as_str()) {
+    if mutation_continuity_identity(fs, requested).await.as_deref().ok() != Some(endpoint.as_str()) {
         return Err(json!("workspace endpoint changed or unavailable"));
     }
     let mut current = original.clone();

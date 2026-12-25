@@ -102,7 +102,6 @@ pub(in crate::tools::handlers) async fn stream_source(
             }
         }
     })?;
-    let sandbox = codex_file_system::FileSystemSandboxContext::default();
     let filesystem = environment.environment.get_filesystem();
     let cancelled = || ChecksumFailure {
         reason: ChecksumFailureReason::Cancelled,
@@ -113,7 +112,7 @@ pub(in crate::tools::handlers) async fn stream_source(
     let digest = tokio::select! {
         biased;
         _ = invocation.cancellation_token.cancelled() => return Err(cancelled()),
-        result = filesystem.checksum_file(&path, include_text_diagnostics, Some(&sandbox)) => result,
+        result = filesystem.checksum_file(&path, include_text_diagnostics) => result,
     }
     .map_err(|err| ChecksumFailure {
         reason: match err.kind() {

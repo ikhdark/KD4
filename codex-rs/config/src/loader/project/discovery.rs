@@ -126,7 +126,7 @@ pub(super) async fn discovery_metadata(
     fs: &dyn ExecutorFileSystem,
     path: &AbsolutePathBuf,
 ) -> io::Result<Option<codex_file_system::FileMetadata>> {
-    match fs.get_metadata(&PathUri::from_abs_path(path), None).await {
+    match fs.get_metadata(&PathUri::from_abs_path(path)).await {
         Ok(metadata) => Ok(Some(metadata)),
         Err(err)
             if matches!(

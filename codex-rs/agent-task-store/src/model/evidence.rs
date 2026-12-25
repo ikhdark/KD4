@@ -84,10 +84,9 @@ impl NativeCommandResult {
 
     pub async fn verify_current(
         &self, argv: &[String], criterion_cwd: &std::path::Path, repository: &std::path::Path,
-        sandbox: Option<&codex_file_system::FileSystemSandboxContext>,
     ) -> Result<(), &'static str> {
         self.verify_current_in_observation(
-            argv, criterion_cwd, repository, sandbox, &mut NativeInputFingerprints::new(),
+            argv, criterion_cwd, repository, &mut NativeInputFingerprints::new(),
         ).await
     }
 
@@ -95,7 +94,6 @@ impl NativeCommandResult {
     /// caller never shares this across observations, roots, or sandboxes.
     pub(crate) async fn verify_current_in_observation(
         &self, argv: &[String], criterion_cwd: &std::path::Path, repository: &std::path::Path,
-        sandbox: Option<&codex_file_system::FileSystemSandboxContext>,
         fingerprints: &mut NativeInputFingerprints,
     ) -> Result<(), &'static str> {
         use codex_file_system::ExecutorFileSystem;
@@ -117,7 +115,7 @@ impl NativeCommandResult {
         if !matches!(codex_protocol::validation::NativeValidation::parse(argv),
             Some(codex_protocol::validation::NativeValidation::Syntax(_)))
         {
-            let named = Self::project_operands(argv, &fs, sandbox, repository.as_path()).await
+            let named = Self::project_operands(argv, &fs, repository.as_path()).await
                 .ok_or("project receipt input coverage is unavailable")?;
             if named.len() != self.input_fingerprints.len()
                 || named.iter().any(|path| !self.input_fingerprints.contains_key(path))
@@ -130,7 +128,7 @@ impl NativeCommandResult {
             let native = AbsolutePathBuf::from_absolute_path_checked(path)
                 .map_err(|_| "invalid bound input path")?;
             let uri = PathUri::from_abs_path(&native);
-            let canonical = fs.canonicalize(&uri, sandbox).await.ok()
+            let canonical = fs.canonicalize(&uri).await.ok()
                 .and_then(|value| value.to_abs_path().ok()).ok_or("bound input unavailable")?;
             if canonical != native || (path != binary && !canonical.as_path().starts_with(repository.as_path())) {
                 return Err("bound input no longer identifies the applicable repository or binary");
@@ -139,12 +137,12 @@ impl NativeCommandResult {
             let (fingerprint, bytes) = if let Some((fingerprint, bytes)) = fingerprints.get(path) {
                 (fingerprint.clone(), *bytes)
             } else {
-                if !fs.get_metadata(&uri, sandbox).await.is_ok_and(|meta| meta.is_file && meta.size <= limit) {
+                if !fs.get_metadata(&uri).await.is_ok_and(|meta| meta.is_file && meta.size <= limit) {
                     return Err("bound input unavailable or exceeds receipt verification bounds");
                 }
-                let digest = fs.checksum_file(&uri, false, sandbox).await.ok().flatten()
+                let digest = fs.checksum_file(&uri, false).await.ok().flatten()
                     .filter(|digest| digest.file_bytes <= limit).ok_or("bound input unavailable or changed while reading")?;
-                if fs.canonicalize(&uri, sandbox).await.ok().and_then(|value| value.to_abs_path().ok()).as_ref() != Some(&canonical) {
+                if fs.canonicalize(&uri).await.ok().and_then(|value| value.to_abs_path().ok()).as_ref() != Some(&canonical) {
                     return Err(Self::REVISION_MISMATCH);
                 }
                 let fingerprint = Self::input_fingerprint(&digest);

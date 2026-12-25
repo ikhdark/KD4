@@ -37,7 +37,7 @@ pub async fn get_git_repo_root_with_fs(
     cwd: &AbsolutePathBuf,
 ) -> Option<AbsolutePathBuf> {
     let cwd_uri = PathUri::from_abs_path(cwd);
-    let base = match fs.get_metadata(&cwd_uri, /*sandbox*/ None).await {
+    let base = match fs.get_metadata(&cwd_uri).await {
         Ok(metadata) if metadata.is_directory => cwd.clone(),
         _ => cwd.parent()?,
     };
@@ -46,7 +46,6 @@ pub async fn get_git_repo_root_with_fs(
         &base,
         vec![".git".to_string()],
         FindUpErrorPolicy::Ignore,
-        /*sandbox*/ None,
     )
     .await
     .ok()?

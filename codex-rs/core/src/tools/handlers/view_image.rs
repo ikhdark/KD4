@@ -201,11 +201,10 @@ impl ViewImageHandler {
             ))
         })?;
         let model_visible_path = path_uri.inferred_native_path_string();
-        let sandbox = codex_file_system::FileSystemSandboxContext::default();
         let fs = turn_environment.environment.get_filesystem();
 
         let metadata = fs
-            .get_metadata(&path_uri, Some(&sandbox))
+            .get_metadata(&path_uri)
             .await
             .map_err(|error| {
                 FunctionCallError::RespondToModel(format!(
@@ -225,7 +224,7 @@ impl ViewImageHandler {
             )));
         }
         let mut file_bytes = fs
-            .read_file_bounded(&path_uri, MAX_PROMPT_IMAGE_SOURCE_BYTES, Some(&sandbox))
+            .read_file_bounded(&path_uri, MAX_PROMPT_IMAGE_SOURCE_BYTES)
             .await
             .map_err(|error| {
                 FunctionCallError::RespondToModel(format!(

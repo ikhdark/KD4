@@ -25,7 +25,6 @@ use std::io;
 
 use anyhow::Result;
 use codex_exec_server::ExecutorFileSystem;
-use codex_exec_server::FileSystemSandboxContext;
 use codex_utils_path_uri::PathUri;
 use edit::mismatch::PATCH_MISMATCH_MAX_BYTES;
 use edit::mismatch::PATCH_MISMATCH_MAX_LINES;
@@ -93,10 +92,9 @@ pub async fn apply_verified_patch_with_cancellation(
     stdout: &mut impl std::io::Write,
     stderr: &mut impl std::io::Write,
     fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<AppliedPatchDelta, ApplyPatchFailure> {
-    apply_checked_patch_with_cancellation(action, stdout, stderr, fs, sandbox, is_cancelled, None).await
+    apply_checked_patch_with_cancellation(action, stdout, stderr, fs, is_cancelled, None).await
 }
 
 pub async fn apply_checked_patch_with_cancellation(
@@ -104,7 +102,6 @@ pub async fn apply_checked_patch_with_cancellation(
     stdout: &mut impl std::io::Write,
     stderr: &mut impl std::io::Write,
     fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
     policy: Option<PublicationPolicy>,
 ) -> Result<AppliedPatchDelta, ApplyPatchFailure> {
@@ -116,7 +113,7 @@ pub async fn apply_checked_patch_with_cancellation(
     }
     apply_hunks_with_verified_action(
         &action.prepared_hunks, &action.prepared_guards, &action.cwd,
-        stdout, stderr, fs, sandbox, is_cancelled, action, policy,
+        stdout, stderr, fs, is_cancelled, action, policy,
     ).await
 }
 

@@ -339,7 +339,7 @@ impl LocalAgentTaskStore {
             !requirement.starts_with("inspect:")
                 && crate::required_command_argv(requirement).as_ref() == Some(&evidence.argv))
         else { return Ok(None); };
-        if evidence.verify_current(&evidence.argv, &context.repo_root, &context.repo_root, None)
+        if evidence.verify_current(&evidence.argv, &context.repo_root, &context.repo_root)
             .await.is_err()
         {
             return Ok(None);

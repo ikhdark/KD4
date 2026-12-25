@@ -30,6 +30,8 @@ pub const FILE_READ_CHUNK_SIZE: usize = 1024 * 1024;
 /// Maximum payload of one revision-bound seek read (not a whole-file snapshot).
 pub const FILE_RANGE_MAX_BYTES: usize = 64 * 1024;
 
+/// The permissions that a configuration snapshot reports and hashes. No file
+/// operation takes them.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileSystemSandboxContext {
@@ -154,7 +156,6 @@ pub trait ExecutorFileSystem: Send + Sync {
     fn lookup_batch<'a>(
         &'a self,
         _requests: &'a [FileSystemLookup],
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Vec<FileSystemLookupResult>> {
         unsupported("batched path lookups are not supported by this filesystem")
     }
@@ -169,22 +170,17 @@ pub trait ExecutorFileSystem: Send + Sync {
     /// `None` means unknown, not insensitive. This observation is not permanent.
     fn directory_case_sensitive<'a>(
         &'a self,
-        path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
+        _path: &'a PathUri,
     ) -> ExecutorFileSystemFuture<'a, Option<bool>> {
-        Box::pin(async move {
-            let _ = (path, sandbox);
-            Ok(None)
-        })
+        Box::pin(async { Ok(None) })
     }
 
     /// Git's effective ignore matching policy for this repository, observed
-    /// by the selected executor. Backends unable to query Git under the
-    /// requested sandbox must return unknown rather than inspect the host.
+    /// by the selected executor. Backends unable to query Git return unknown
+    /// rather than inspect the host.
     fn gitignore_case_sensitive<'a>(
         &'a self,
         _repository: &'a PathUri,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<bool>> {
         Box::pin(async { Ok(None) })
     }
@@ -193,13 +189,11 @@ pub trait ExecutorFileSystem: Send + Sync {
     fn canonicalize<'a>(
         &'a self,
         path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, PathUri>;
 
     fn read_file<'a>(
         &'a self,
         path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Vec<u8>>;
 
     /// Inspects a path before reading it, following file symlinks. Non-regular
@@ -207,7 +201,6 @@ pub trait ExecutorFileSystem: Send + Sync {
     fn read_regular_file<'a>(
         &'a self,
         _path: &'a PathUri,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, RegularFileRead> {
         unsupported("selected regular-file reads are not supported by this filesystem")
     }
@@ -216,14 +209,12 @@ pub trait ExecutorFileSystem: Send + Sync {
     fn read_file_stream<'a>(
         &'a self,
         path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileSystemReadStream>;
 
     /// Metadata-only consumer stream with the same accepted size as `read_file`.
     fn read_file_metadata_stream<'a>(
         &'a self,
         _path: &'a PathUri,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileSystemReadStream> {
         unsupported("metadata-only file streams are not supported by this filesystem")
     }
@@ -239,7 +230,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         _start: u64,
         _len: usize,
         _expected_revision: Option<&'a str>,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileRangeRead> {
         unsupported("revision-bound byte ranges are not supported by this filesystem")
     }
@@ -253,7 +243,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         &'a self,
         _path: &'a PathUri,
         _include_text_diagnostics: bool,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<FileDigest>> {
         unsupported("streaming file checksums are not supported by this filesystem")
     }
@@ -264,7 +253,6 @@ pub trait ExecutorFileSystem: Send + Sync {
     fn first_regular_file<'a>(
         &'a self,
         _candidates: &'a [PathUri],
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<PathUri>> {
         unsupported("regular-file probes are not supported by this filesystem")
     }
@@ -278,7 +266,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         &'a self,
         _path: &'a PathUri,
         _max_bytes: usize,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<Vec<u8>>> {
         unsupported("bounded file reads are not supported by this filesystem")
     }
@@ -289,7 +276,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         &'a self,
         _path: &'a PathUri,
         _max_bytes: usize,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<std::path::PathBuf>)>> {
         unsupported("bounded file reads are not supported by this filesystem")
     }
@@ -300,7 +286,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         &'a self,
         _path: &'a PathUri,
         _max_bytes: usize,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<std::path::PathBuf>)>> {
         unsupported("no-follow reads unsupported")
     }
@@ -314,7 +299,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         _path: &'a PathUri,
         _root: &'a PathUri,
         _max_bytes: usize,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<Vec<u8>>> {
         unsupported("confined bounded reads are not implemented by this filesystem")
     }
@@ -323,10 +307,9 @@ pub trait ExecutorFileSystem: Send + Sync {
     fn read_file_text<'a>(
         &'a self,
         path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, String> {
         Box::pin(async move {
-            let bytes = self.read_file(path, sandbox).await?;
+            let bytes = self.read_file(path).await?;
             String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
         })
     }
@@ -343,13 +326,12 @@ pub trait ExecutorFileSystem: Send + Sync {
         &'a self,
         path: &'a PathUri,
         max_bytes: usize,
-        sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, String> {
         Box::pin(async move {
             if max_bytes == 0 {
                 return Ok(String::new());
             }
-            let mut stream = self.read_file_stream(path, sandbox).await?;
+            let mut stream = self.read_file_stream(path).await?;
             let mut bytes = Vec::new();
             let mut truncated = false;
             while let Some(chunk) = stream.next().await {
@@ -387,7 +369,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         &'a self,
         path: &'a PathUri,
         contents: Vec<u8>,
-        sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()>;
 
     /// Enforce the expected preimage at the mutation boundary, or refuse.
@@ -398,9 +379,8 @@ pub trait ExecutorFileSystem: Send + Sync {
         path: &'a PathUri,
         expected: Option<Vec<u8>>,
         replacement: Option<Vec<u8>>,
-        sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileMutationOutcome> {
-        self.mutate_file_if_matches_with_retention(path, expected, replacement, FileMutationRetention::None, sandbox)
+        self.mutate_file_if_matches_with_retention(path, expected, replacement, FileMutationRetention::None)
     }
 
     /// Like [`Self::mutate_file_if_matches`], with a rule for the replaced or
@@ -411,7 +391,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         _expected: Option<Vec<u8>>,
         _replacement: Option<Vec<u8>>,
         _retention: FileMutationRetention,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileMutationOutcome> {
         unsupported("conditional file mutation is not supported by this filesystem")
     }
@@ -421,7 +400,6 @@ pub trait ExecutorFileSystem: Send + Sync {
     fn create_patch_parents<'a>(
         &'a self,
         _path: &'a PathUri,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentsLease>>> {
         unsupported("parent directory custody is not supported by this filesystem")
     }
@@ -430,19 +408,16 @@ pub trait ExecutorFileSystem: Send + Sync {
         &'a self,
         path: &'a PathUri,
         create_directory_options: CreateDirectoryOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()>;
 
     fn get_metadata<'a>(
         &'a self,
         path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileMetadata>;
 
     fn read_directory<'a>(
         &'a self,
         path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Vec<ReadDirectoryEntry>>;
 
     /// Reads at most `max_entries` raw directory entries without first
@@ -454,7 +429,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         &'a self,
         _path: &'a PathUri,
         _max_entries: usize,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome> {
         unsupported("bounded directory reads are not implemented by this filesystem")
     }
@@ -464,7 +438,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         &'a self,
         _path: &'a PathUri,
         _options: ReadDirectoryPageOptions,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryPage> {
         unsupported("directory paging is not implemented by this filesystem")
     }
@@ -476,7 +449,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         _path: &'a PathUri,
         _max_entries: usize,
         _include_metadata: bool,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>> {
         unsupported("bounded directory reads are not implemented by this filesystem")
     }
@@ -488,7 +460,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         _path: &'a PathUri,
         _max_entries: usize,
         _include_metadata: bool,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>> {
         unsupported("no-follow directory enumeration is not supported by this filesystem")
     }
@@ -498,9 +469,8 @@ pub trait ExecutorFileSystem: Send + Sync {
         &'a self,
         path: &'a PathUri,
         options: WalkOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, WalkOutcome> {
-        self.walk_via_directory_reads(path, options, sandbox)
+        self.walk_via_directory_reads(path, options)
     }
 
     /// Performs a bounded walk using the primitive filesystem operations.
@@ -512,16 +482,14 @@ pub trait ExecutorFileSystem: Send + Sync {
         &'a self,
         path: &'a PathUri,
         options: WalkOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, WalkOutcome> {
-        Box::pin(walk::walk_via_directory_reads(self, path, options, sandbox))
+        Box::pin(walk::walk_via_directory_reads(self, path, options))
     }
 
     fn remove<'a>(
         &'a self,
         path: &'a PathUri,
         remove_options: RemoveOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()>;
 
     fn copy<'a>(
@@ -529,7 +497,6 @@ pub trait ExecutorFileSystem: Send + Sync {
         source_path: &'a PathUri,
         destination_path: &'a PathUri,
         copy_options: CopyOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()>;
 }
 

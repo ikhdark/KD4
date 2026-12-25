@@ -85,7 +85,6 @@ fn resolve(root: &PathUri, path: &PathUri) -> Option<(PathUri, String, &'static 
 pub(super) async fn preserves_pinned_upstream(
     action: &ApplyPatchAction,
     fs: &dyn ExecutorFileSystem,
-    sandbox: &codex_file_system::FileSystemSandboxContext,
 ) -> bool {
     let Some((path, ApplyPatchFileChange::Add { content })) = action.changes().iter().next() else {
         return false;
@@ -94,7 +93,7 @@ pub(super) async fn preserves_pinned_upstream(
     if !action.mutation_endpoints().all(|(requested, actual)| requested == actual) { return false; }
     let Some((archive, member, pin)) = action.cwd.ancestors().find_map(|root| resolve(&root, path))
         else { return false; };
-    let Ok(Some(bytes)) = fs.read_file_bounded(&archive, MAX_ARCHIVE_BYTES, Some(sandbox)).await
+    let Ok(Some(bytes)) = fs.read_file_bounded(&archive, MAX_ARCHIVE_BYTES).await
         else { return false; };
     let expected = content.as_bytes().to_vec();
     tokio::task::spawn_blocking(move || {

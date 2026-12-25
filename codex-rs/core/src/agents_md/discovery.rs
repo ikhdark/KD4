@@ -91,7 +91,6 @@ async fn agents_md_paths_with_metrics_and_markers(
         cwd,
         project_root_markers.to_vec(),
         FindUpErrorPolicy::Propagate,
-        /*sandbox*/ None,
     )
     .await?;
     let outcome = match reuse {
@@ -136,7 +135,7 @@ async fn agents_md_paths_with_metrics_and_markers(
                 let candidate =
                     AbsolutePathBuf::try_resolve_literal_path_against_base(name, &directory)?;
                 let candidate = PathUri::from_abs_path(&candidate);
-                match fs.get_metadata(&candidate, /*sandbox*/ None).await {
+                match fs.get_metadata(&candidate).await {
                     Ok(metadata) if metadata.is_file => {
                         return Ok(Some(ProjectDocCandidate {
                             path: candidate,

@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::io;
 
 use codex_exec_server::ExecutorFileSystem;
-use codex_exec_server::FileSystemSandboxContext;
 use codex_utils_path_uri::PathUri;
 use sha2::Digest;
 use sha2::Sha256;
@@ -81,7 +80,6 @@ pub(crate) async fn validate_revision_guards_interruptible(
     bound: &HashMap<PathUri, PathUri>,
     cwd: &PathUri,
     fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(), ApplyPatchError> {
     let mut failures = ConflictReport::default();
@@ -90,13 +88,13 @@ pub(crate) async fn validate_revision_guards_interruptible(
         let path = cwd.join(&guard.path.to_string_lossy())?;
         let endpoint = bound.get(&path);
         if endpoint.is_some() {
-            endpoints::checked_continuity_identity(fs, &path, sandbox, endpoint).await?;
+            endpoints::checked_continuity_identity(fs, &path, endpoint).await?;
         }
         let mut current_excerpt = String::new();
         let current = if guard.expected_sha256.is_some() {
             let read = match endpoint {
-                Some(endpoint) => Ok(endpoints::bound_bytes(fs, &path, endpoint, sandbox).await?),
-                None => fs.read_file(&path, sandbox).await,
+                Some(endpoint) => Ok(endpoints::bound_bytes(fs, &path, endpoint).await?),
+                None => fs.read_file(&path).await,
             };
             match read {
                 Ok(bytes) => {
@@ -117,7 +115,7 @@ pub(crate) async fn validate_revision_guards_interruptible(
                 })),
             }
         } else {
-            match fs.get_metadata(&path, sandbox).await {
+            match fs.get_metadata(&path).await {
                 Ok(_) => Some("present".to_string()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                 Err(error) if endpoint.is_some() && endpoints::is_path_conflict(&error) => {

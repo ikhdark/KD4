@@ -231,7 +231,7 @@ async fn matching_checkout_root(
         }
         let marker = AbsolutePathBuf::from_absolute_path(ancestor.join(".git")).ok()?;
         match fs
-            .get_metadata(&PathUri::from_abs_path(&marker), None)
+            .get_metadata(&PathUri::from_abs_path(&marker))
             .await
         {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -242,7 +242,7 @@ async fn matching_checkout_root(
         }
     }
     let marker = PathUri::from_abs_path(&checkout_root.join(".git"));
-    let Ok(metadata) = fs.get_metadata(&marker, /*sandbox*/ None).await else {
+    let Ok(metadata) = fs.get_metadata(&marker).await else {
         DiscoveryConsumer::Git.record(metrics, DiscoveryOutcome::GitMarkerUnavailable);
         return None;
     };

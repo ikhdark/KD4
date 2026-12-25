@@ -116,7 +116,7 @@ impl FsRequestProcessor {
         let path = PathUri::from_abs_path(&params.path);
         let bytes = self
             .file_system()
-            .read_file_bounded(&path, max_bytes, /*sandbox*/ None)
+            .read_file_bounded(&path, max_bytes)
             .await
             .inspect_err(|error| observe_fs_error(&mut observation, error))
             .map_err(map_fs_error)?
@@ -160,7 +160,6 @@ impl FsRequestProcessor {
                 params.start,
                 params.len,
                 params.expected_revision.as_deref(),
-                /*sandbox*/ None,
             )
             .await
             .inspect_err(|error| observe_fs_error(&mut observation, error))
@@ -193,7 +192,7 @@ impl FsRequestProcessor {
         }
         let path = PathUri::from_abs_path(&params.path);
         self.file_system()
-            .write_file(&path, bytes, /*sandbox*/ None)
+            .write_file(&path, bytes)
             .await
             .map_err(map_fs_error)?;
         Ok(FsWriteFileResponse {})
@@ -210,7 +209,6 @@ impl FsRequestProcessor {
                 CreateDirectoryOptions {
                     recursive: params.recursive.unwrap_or(true),
                 },
-                /*sandbox*/ None,
             )
             .await
             .map_err(map_fs_error)?;
@@ -226,7 +224,7 @@ impl FsRequestProcessor {
         let path = PathUri::from_abs_path(&params.path);
         let metadata = self
             .file_system()
-            .get_metadata(&path, /*sandbox*/ None)
+            .get_metadata(&path)
             .await
             .inspect_err(|error| observe_fs_error(&mut observation, error))
             .map_err(map_metadata_error)?;
@@ -265,7 +263,6 @@ impl FsRequestProcessor {
                         limit: pagination.limit.unwrap_or(DEFAULT_READ_DIRECTORY_PAGE_LIMIT),
                         cursor: pagination.cursor,
                     },
-                    /*sandbox*/ None,
                 )
                 .await
                 .inspect_err(|error| observe_fs_error(&mut observation, error))
@@ -287,7 +284,7 @@ impl FsRequestProcessor {
         // Requests without a cursor contract must never succeed with a prefix.
         let max_entries = FsReadDirectoryResponse::MAX_ENTRIES;
         let batch = file_system
-            .read_directory_bounded(&path, max_entries + 1, /*sandbox*/ None)
+            .read_directory_bounded(&path, max_entries + 1)
             .await
             .inspect_err(|error| observe_fs_error(&mut observation, error))
             .map_err(map_fs_error)?;
@@ -327,7 +324,6 @@ impl FsRequestProcessor {
                     recursive: params.recursive.unwrap_or(true),
                     force: params.force.unwrap_or(true),
                 },
-                /*sandbox*/ None,
             )
             .await
             .map_err(map_fs_error)?;
@@ -347,7 +343,6 @@ impl FsRequestProcessor {
                 CopyOptions {
                     recursive: params.recursive,
                 },
-                /*sandbox*/ None,
             )
             .await
             .map_err(map_fs_error)?;

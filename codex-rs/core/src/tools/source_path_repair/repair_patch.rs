@@ -48,7 +48,6 @@ pub(super) async fn append_edits(
     let root = checkout.root.as_path();
     let turn = &ctx.turn;
     let policy = turn.file_system_sandbox_policy();
-    let sandbox = codex_file_system::FileSystemSandboxContext::default();
     let permission_cwd = environment.native_cwd();
     let write_access = policy.prepare_access_with_cwd(permission_cwd.as_path());
     let fs = environment.environment.get_filesystem();
@@ -111,7 +110,7 @@ pub(super) async fn append_edits(
                 .parent()
                 .is_none_or(|parent| !write_access.can_write_path(parent.as_path()))
             || fs
-                .canonicalize(&target_uri, Some(&sandbox))
+                .canonicalize(&target_uri)
                 .await
                 .ok()
                 .as_ref()
@@ -184,7 +183,7 @@ pub(super) async fn append_edits(
     let args =
         codex_apply_patch::parse_patch(&combined).map_err(|_| REPAIR_ENCODING_FAILED)?;
     let verified =
-        codex_apply_patch::verify_apply_patch_args(args, &action.cwd, fs.as_ref(), Some(&sandbox))
+        codex_apply_patch::verify_apply_patch_args(args, &action.cwd, fs.as_ref())
             .await;
     let Ok(candidate) = verified else {
         return Err("repair guards or native patch verification did not match");

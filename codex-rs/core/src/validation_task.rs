@@ -56,17 +56,16 @@ pub(crate) async fn reserve_policy(
     if !declared && !classification.is_validation() {
         return Ok(None);
     }
-    let sandbox = codex_file_system::FileSystemSandboxContext::default();
     let before_observation = turn.full_suite_budget.compilation_edit_clock();
     let observed_at = std::time::SystemTime::now();
     let mut raw_inputs = None;
     let receipt_inputs = if classification == Class::TargetedCompilation
         && turn.file_system_sandbox_policy().has_full_disk_read_access()
     {
-        node_syntax_receipt_inputs(command, cwd, environment, fs, &sandbox).await
+        node_syntax_receipt_inputs(command, cwd, environment, fs).await
     } else { None };
     let revision = if let Some(named) = receipt_inputs {
-        let (fingerprints, bytes) = compilation_reuse_fingerprints(fs, &sandbox, &named).await;
+        let (fingerprints, bytes) = compilation_reuse_fingerprints(fs, &named).await;
         raw_inputs = Some(bytes);
         // A fresh command receipt still requires both named inputs. These
         // fingerprints do not close Node startup: an unset OPENSSL_CONF can
@@ -74,7 +73,8 @@ pub(crate) async fn reserve_policy(
         // behavior for an empty value is build-dependent. Never use this
         // binding to skip a Node command.
         let all_named_observed = named.iter().all(|path| fingerprints.contains_key(path));
-        let scope = serde_json::json!([environment_id, execution_scope, command, sandbox]).to_string();
+        // The last entry keeps the scope equal to the one that earlier builds recorded.
+        let scope = serde_json::json!([environment_id, execution_scope, command, {"permissions": {"type": "disabled"}}]).to_string();
         let revision = turn.full_suite_budget.compilation_revision(
             &scope, environment_id, &named, all_named_observed, fingerprints,
         );
@@ -182,11 +182,11 @@ pub(crate) async fn reserve_policy(
             && !matches!(binding, codex_protocol::validation::NativeValidation::Syntax(_))
             && turn.file_system_sandbox_policy().has_full_disk_read_access()
             && let Some(named) = codex_agent_task_store::NativeCommandResult::project_operands(
-                command, fs, Some(&sandbox), turn.config.cwd.as_path(),
+                command, fs, turn.config.cwd.as_path(),
             ).await
         {
             let named = named.into_iter().collect::<Vec<_>>();
-            let (hashes, _) = compilation_reuse_fingerprints(fs, &sandbox, &named).await;
+            let (hashes, _) = compilation_reuse_fingerprints(fs, &named).await;
             if hashes.len() == named.len() {
                 permit.bind_project_receipt(command, environment_id, before_observation, hashes);
             }

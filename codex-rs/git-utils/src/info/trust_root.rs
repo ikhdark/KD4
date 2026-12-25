@@ -27,7 +27,7 @@ pub async fn resolve_root_git_project_for_trust_from_checkout(
     let dot_git = repo_root.join(".git");
     let dot_git_uri = PathUri::from_abs_path(&dot_git);
     if fs
-        .get_metadata(&dot_git_uri, /*sandbox*/ None)
+        .get_metadata(&dot_git_uri)
         .await
         .ok()?
         .is_directory
@@ -36,7 +36,7 @@ pub async fn resolve_root_git_project_for_trust_from_checkout(
     }
 
     let git_dir_s = fs
-        .read_file_text(&dot_git_uri, /*sandbox*/ None)
+        .read_file_text(&dot_git_uri)
         .await
         .ok()?;
     let git_dir_rel = git_dir_s.trim().strip_prefix("gitdir:")?.trim();
@@ -56,16 +56,16 @@ pub async fn resolve_root_git_project_for_trust_from_checkout(
         return None;
     }
     for directory in [&git_dir_uri, &common_uri] {
-        if !fs.get_metadata(directory, None).await.ok()?.is_directory {
+        if !fs.get_metadata(directory).await.ok()?.is_directory {
             return None;
         }
     }
     // The path shape alone is not authority. Authenticate both the worktree
     // backlink and its common directory on the selected filesystem.
-    let backlink = fs.read_file_text(&git_dir_uri.join("gitdir").ok()?, None).await.ok()?;
+    let backlink = fs.read_file_text(&git_dir_uri.join("gitdir").ok()?).await.ok()?;
     let backlink = git_dir_uri.join(backlink.trim()).ok()?;
-    if fs.canonicalize(&backlink, None).await.ok()?
-        != fs.canonicalize(&dot_git_uri, None).await.ok()?
+    if fs.canonicalize(&backlink).await.ok()?
+        != fs.canonicalize(&dot_git_uri).await.ok()?
     {
         return None;
     }
@@ -74,15 +74,15 @@ pub async fn resolve_root_git_project_for_trust_from_checkout(
     // separately, while still accepting aliases of the whole checkout.
     let backlink_root = backlink.parent()?;
     let checkout_root = PathUri::from_abs_path(repo_root);
-    if fs.canonicalize(&backlink_root, None).await.ok()?
-        != fs.canonicalize(&checkout_root, None).await.ok()?
+    if fs.canonicalize(&backlink_root).await.ok()?
+        != fs.canonicalize(&checkout_root).await.ok()?
     {
         return None;
     }
-    let commondir = fs.read_file_text(&git_dir_uri.join("commondir").ok()?, None).await.ok()?;
+    let commondir = fs.read_file_text(&git_dir_uri.join("commondir").ok()?).await.ok()?;
     let commondir = git_dir_uri.join(commondir.trim()).ok()?;
-    if fs.canonicalize(&commondir, None).await.ok()?
-        != fs.canonicalize(&common_uri, None).await.ok()?
+    if fs.canonicalize(&commondir).await.ok()?
+        != fs.canonicalize(&common_uri).await.ok()?
     {
         return None;
     }

@@ -4,7 +4,6 @@ use std::io;
 use anyhow::Context;
 use codex_exec_server::ExecutorFileSystem;
 use codex_exec_server::FileMutationRetention;
-use codex_exec_server::FileSystemSandboxContext;
 use codex_utils_path_uri::PathUri;
 use sha2::Digest;
 use sha2::Sha256;
@@ -25,7 +24,6 @@ pub(super) async fn rollback_committed_changes(
     delta: &mut AppliedPatchDelta,
     retained_deletions: &mut RetainedDeletions,
     fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
     recovery_path: Option<&PathUri>,
     bound: bool,
 ) -> Vec<String> {
@@ -127,7 +125,7 @@ pub(super) async fn rollback_committed_changes(
             continue;
         }
         if !fs.uses_host_native_paths()
-            && endpoints::mutation_continuity_identity(fs, path, sandbox)
+            && endpoints::mutation_continuity_identity(fs, path)
                 .await.as_deref().ok() != Some(identity.as_str())
         {
             delta.exact = false;
@@ -166,7 +164,7 @@ pub(super) async fn rollback_committed_changes(
         // the committed postimage can exceed the executor snapshot limit.
         // Other backends still have to prove a non-link entry or absence.
         if !fs.uses_host_native_paths()
-            && match fs.get_metadata(path, sandbox).await {
+            && match fs.get_metadata(path).await {
                 Ok(metadata) => !metadata.is_file || metadata.is_symlink,
                 Err(error) => error.kind() != io::ErrorKind::NotFound,
             }
@@ -193,8 +191,7 @@ pub(super) async fn rollback_committed_changes(
                     match &endpoint {
                         Some(endpoint) => FileMutationRetention::GuardedRollback { endpoint: endpoint.clone(), object, original: Some(file.clone()) },
                         None => FileMutationRetention::RestoreDeleted(file.clone()),
-                    },
-                    sandbox, &mut delta.exact, &mut delta.manifest,
+                    }, &mut delta.exact, &mut delta.manifest,
                 ).await.map(|(receipt, _)| receipt)
             } else {
                 delta.exact = false;
@@ -207,8 +204,7 @@ pub(super) async fn rollback_committed_changes(
                 match &endpoint {
                     Some(endpoint) => FileMutationRetention::GuardedRollback { endpoint: endpoint.clone(), object, original: None },
                     None => FileMutationRetention::None,
-                },
-                sandbox, &mut delta.exact, &mut delta.manifest,
+                }, &mut delta.exact, &mut delta.manifest,
             ).await.map(|(receipt, _)| receipt)
         };
         match restored {
@@ -226,7 +222,7 @@ pub(super) async fn rollback_committed_changes(
                     delta.exact = false;
                     delta.manifest.uncertain(path);
                 } else {
-                    reconcile_failed_mutation(&error, path, expected, endpoint.as_ref(), fs, sandbox, &mut delta.exact, &mut delta.manifest).await;
+                    reconcile_failed_mutation(&error, path, expected, endpoint.as_ref(), fs, &mut delta.exact, &mut delta.manifest).await;
                 }
             }
         }
@@ -244,13 +240,11 @@ pub(super) async fn retain_deletion(
     path: &PathUri,
     content: &str,
     retention: FileMutationRetention,
-    sandbox: Option<&FileSystemSandboxContext>,
     delta: &mut AppliedPatchDelta,
     retained_deletions: &mut RetainedDeletions,
 ) -> anyhow::Result<()> {
     let (_, file) = conditional_mutation_with_retention(
-        fs, path, Some(content), None, retention,
-        sandbox, &mut delta.exact, &mut delta.manifest,
+        fs, path, Some(content), None, retention, &mut delta.exact, &mut delta.manifest,
     ).await?;
     let Some(file) = file else {
         delta.exact = false;
@@ -266,31 +260,28 @@ async fn remove_failure_was_side_effect_free(
     expected_content: Option<&str>,
     endpoint: Option<&PathUri>,
     fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
 ) -> bool {
     match expected_content {
-        Some(expected_content) => endpoints::read_text(fs, path, endpoint, sandbox)
+        Some(expected_content) => endpoints::read_text(fs, path, endpoint)
             .await
             .is_ok_and(|content| content == expected_content),
         None => fs
-            .get_metadata(path, sandbox)
+            .get_metadata(path)
             .await
             .is_err_and(|error| error.kind() == io::ErrorKind::NotFound),
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "Reconciliation checks the same binding, executor and delta as publication")]
 pub(super) async fn reconcile_failed_mutation(
     error: &anyhow::Error,
     path: &PathUri,
     expected: Option<&str>,
     endpoint: Option<&PathUri>,
     fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
     exact: &mut bool,
     manifest: &mut manifest::PatchManifest,
 ) {
-    let unchanged = remove_failure_was_side_effect_free(path, expected, endpoint, fs, sandbox).await;
+    let unchanged = remove_failure_was_side_effect_free(path, expected, endpoint, fs).await;
     *exact &= unchanged;
     if unchanged && !error.is::<PatchRecoveryRequired>() {
         manifest.confirm_no_write(path, expected);
@@ -313,13 +304,12 @@ pub(super) async fn write_file_with_missing_parent_retry(
     expected: Option<&str>,
     contents: Vec<u8>,
     retention: codex_exec_server::FileMutationRetention,
-    sandbox: Option<&FileSystemSandboxContext>,
     state: PatchWriteState<'_>,
 ) -> anyhow::Result<Option<AppliedPatchWriteReceipt>> {
     let PatchWriteState { delta, retained_deletions, created_parents } = state;
     let AppliedPatchDelta { exact, manifest, .. } = delta;
     let first = conditional_mutation_with_retention(
-        fs, path, expected, Some(contents.clone()), retention.clone(), sandbox, exact, manifest,
+        fs, path, expected, Some(contents.clone()), retention.clone(), exact, manifest,
     ).await;
     let result = match first {
         Err(err)
@@ -328,7 +318,7 @@ pub(super) async fn write_file_with_missing_parent_retry(
                 .is_some_and(|err| err.kind() == io::ErrorKind::NotFound) =>
         {
             if let Some(parent) = path.parent() {
-                let lease = fs.create_patch_parents(&parent, sandbox).await.map_err(|error| {
+                let lease = fs.create_patch_parents(&parent).await.map_err(|error| {
                     if matches!(retention, codex_exec_server::FileMutationRetention::GuardedPublish(_))
                         && codex_exec_server::is_guarded_path_mismatch(&error)
                     {
@@ -349,13 +339,13 @@ pub(super) async fn write_file_with_missing_parent_retry(
                 }
             }
             if !fs.uses_host_native_paths() {
-                let current = endpoints::mutation_continuity_identity(fs, path, sandbox).await?;
+                let current = endpoints::mutation_continuity_identity(fs, path).await?;
                 anyhow::ensure!(
                     delta.endpoint_identities.get(&path.to_path_buf()) == Some(&current),
                     "patch destination changed during parent creation: {path}"
                 );
             }
-            conditional_mutation_with_retention(fs, path, expected, Some(contents), retention, sandbox, exact, manifest)
+            conditional_mutation_with_retention(fs, path, expected, Some(contents), retention, exact, manifest)
                 .await
         }
         result => result,
@@ -383,14 +373,12 @@ pub(super) struct PatchNoWriteConflict {
     path: PathUri,
 }
 
-#[expect(clippy::too_many_arguments, reason = "Mutation settlement retains executor, sandbox and manifest ownership")]
 pub(super) async fn conditional_mutation_with_retention(
     fs: &dyn ExecutorFileSystem,
     path: &PathUri,
     expected: Option<&str>,
     replacement: Option<Vec<u8>>,
     retention: codex_exec_server::FileMutationRetention,
-    sandbox: Option<&FileSystemSandboxContext>,
     exact: &mut bool,
     manifest: &mut manifest::PatchManifest,
 ) -> anyhow::Result<(Option<AppliedPatchWriteReceipt>, Option<codex_exec_server::RetainedFile>)> {
@@ -416,7 +404,6 @@ pub(super) async fn conditional_mutation_with_retention(
             expected.map(|text| text.as_bytes().to_vec()),
             replacement,
             retention,
-            sandbox,
         )
         .await {
             Ok(outcome) => outcome,

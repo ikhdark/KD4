@@ -75,11 +75,10 @@ async fn save_image_generation_result(
         fs.create_directory(
             &PathUri::from_abs_path(&parent),
             CreateDirectoryOptions { recursive: true },
-            /*sandbox*/ None,
         )
         .await?;
     }
-    fs.write_file(&PathUri::from_abs_path(&path), bytes, /*sandbox*/ None)
+    fs.write_file(&PathUri::from_abs_path(&path), bytes)
         .await?;
     Ok(path)
 }

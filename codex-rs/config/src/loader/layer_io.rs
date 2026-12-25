@@ -66,7 +66,7 @@ pub(super) async fn read_config_from_path(
     strict_config: bool,
 ) -> io::Result<Option<(TomlValue, String)>> {
     let path_uri = PathUri::from_abs_path(path);
-    match fs.read_file_text(&path_uri, /*sandbox*/ None).await {
+    match fs.read_file_text(&path_uri).await {
         Ok(contents) => match toml::from_str::<TomlValue>(&contents) {
             Ok(value) => {
                 if strict_config {
@@ -181,7 +181,7 @@ pub(super) async fn load_config_toml_for_required_layer(
 ) -> io::Result<ConfigLayerEntry> {
     let toml_file_uri = PathUri::from_abs_path(toml_file);
     let mut raw_source = None;
-    let toml_value = match fs.read_file_text(&toml_file_uri, /*sandbox*/ None).await {
+    let toml_value = match fs.read_file_text(&toml_file_uri).await {
         Ok(contents) => {
             let config_parent = toml_file.as_path().parent().ok_or_else(|| {
                 io::Error::new(

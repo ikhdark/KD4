@@ -3,7 +3,6 @@ use std::io;
 use std::sync::Arc;
 
 use codex_exec_server::ExecutorFileSystem;
-use codex_exec_server::FileSystemSandboxContext;
 use codex_utils_path_uri::PathUri;
 use sha2::Digest;
 use sha2::Sha256;
@@ -39,7 +38,6 @@ pub(crate) async fn preflight_hunks_interruptible(
     previous_updates: &[Option<usize>],
     cwd: &PathUri,
     fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
     verified: Option<&[Option<AppliedPatch>]>,
     mut failures: PreflightConflicts,
@@ -73,7 +71,7 @@ pub(crate) async fn preflight_hunks_interruptible(
                         }
                     },
                     // A read failure applies to every chunk alike; report it once.
-                    None => match super::endpoints::read_text(fs, &path, endpoint, sandbox).await {
+                    None => match super::endpoints::read_text(fs, &path, endpoint).await {
                         Ok(contents) => Arc::from(contents),
                         Err(error) => {
                             failures.rejected.push(rejected_read(ordinal, &error));
@@ -208,7 +206,7 @@ pub(crate) async fn preflight_hunks_interruptible(
                 .await?;
                 failures.rejected.extend(rejected_source);
             }
-            Hunk::DeleteFile { .. } => match super::endpoints::read_text(fs, &path, endpoint, sandbox).await {
+            Hunk::DeleteFile { .. } => match super::endpoints::read_text(fs, &path, endpoint).await {
                 Ok(contents) => prepared.push(Some(AppliedPatch {
                     original_contents: Arc::from(contents),
                     new_contents: Arc::from(""),
@@ -220,7 +218,7 @@ pub(crate) async fn preflight_hunks_interruptible(
                 }
             },
             Hunk::AddFile { contents, .. } => {
-                match fs.get_metadata(&path, sandbox).await {
+                match fs.get_metadata(&path).await {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         // Add contents are immutable between verification and publication.
                         if verified.is_none() && rust_format::rust_path(hunk.path()) && rust_format::candidate(contents) {

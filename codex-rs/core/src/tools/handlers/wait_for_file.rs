@@ -6,7 +6,6 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use codex_file_system::ExecutorFileSystem;
-use codex_file_system::FileSystemSandboxContext;
 use codex_file_watcher::WaitOutcome;
 use codex_file_watcher::WatchPath;
 use codex_tools::JsonSchema;
@@ -68,10 +67,9 @@ struct Arguments {
 async fn revision(
     filesystem: &dyn ExecutorFileSystem,
     path: &PathUri,
-    sandbox: &FileSystemSandboxContext,
 ) -> io::Result<Option<String>> {
     match filesystem
-        .read_file_range(path, 0, 1, None, Some(sandbox))
+        .read_file_range(path, 0, 1, None)
         .await
     {
         Ok(read) if !read.revision.is_empty() => Ok(Some(read.revision)),
@@ -81,7 +79,7 @@ async fn revision(
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            match filesystem.get_metadata(path, Some(sandbox)).await {
+            match filesystem.get_metadata(path).await {
                 Ok(metadata) if metadata.is_directory => Err(io::Error::new(
                     io::ErrorKind::IsADirectory,
                     "changed requires a regular file; use exists or absent for directories",
@@ -99,9 +97,8 @@ async fn revision(
 async fn path_exists(
     filesystem: &dyn ExecutorFileSystem,
     path: &PathUri,
-    sandbox: &FileSystemSandboxContext,
 ) -> io::Result<bool> {
-    match filesystem.get_metadata(path, Some(sandbox)).await {
+    match filesystem.get_metadata(path).await {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
@@ -237,12 +234,11 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
                     .join(&args.path)
                     .map_err(|err| error(err.to_string()))?;
                 let native = path.to_abs_path().map_err(|err| error(err.to_string()))?;
-                let sandbox = codex_file_system::FileSystemSandboxContext::default();
                 // A busy file's baseline is its first readable observation;
                 // changes completed while it was unreadable are not reported.
                 let baseline = if matches!(args.condition, Condition::Changed) {
                     observe(
-                        || revision(filesystem.as_ref(), &path, &sandbox),
+                        || revision(filesystem.as_ref(), &path),
                         |err| transient(err, false),
                         &last_busy,
                     )
@@ -264,7 +260,7 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
                         match args.condition {
                             Condition::Changed => {
                                 let current = observe(
-                                    || revision(filesystem.as_ref(), &path, &sandbox),
+                                    || revision(filesystem.as_ref(), &path),
                                     |err| transient(err, baseline.is_some()),
                                     &last_busy,
                                 )
@@ -273,7 +269,7 @@ impl ToolExecutor<ToolInvocation> for WaitForFileHandler {
                             }
                             Condition::Exists | Condition::Absent => {
                                 let exists = observe(
-                                    || path_exists(filesystem.as_ref(), &path, &sandbox),
+                                    || path_exists(filesystem.as_ref(), &path),
                                     |err| transient(err, false),
                                     &last_busy,
                                 )

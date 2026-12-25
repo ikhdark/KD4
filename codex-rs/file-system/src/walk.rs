@@ -11,7 +11,6 @@ pub(super) mod response;
 
 use crate::ExecutorFileSystem;
 use crate::FileSystemResult;
-use crate::FileSystemSandboxContext;
 use crate::MAX_WALK_RESPONSE_BYTES;
 use crate::WalkEntryKind;
 use crate::walk::options::WalkOptions;
@@ -46,7 +45,6 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
     file_system: &F,
     root: &PathUri,
     options: WalkOptions,
-    sandbox: Option<&FileSystemSandboxContext>,
 ) -> FileSystemResult<WalkOutcome> {
     options.filters.validate()?;
     if options.max_directories == 0 || options.max_entries == 0 {
@@ -68,13 +66,13 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
     }
 
     let root_identity = if options.follow_directory_symlinks {
-        if !file_system.get_metadata(root, sandbox).await?.is_directory {
+        if !file_system.get_metadata(root).await?.is_directory {
             return Err(io::Error::new(
                 io::ErrorKind::NotADirectory,
                 "walk root is not a directory",
             ));
         }
-        file_system.canonicalize(root, sandbox).await?
+        file_system.canonicalize(root).await?
     } else {
         // The first guarded enumeration validates the root without a
         // target-following metadata query (including a root link's target).
@@ -147,11 +145,11 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
         // would either overrun this budget or need duplicate enumeration.
         let read = if options.follow_directory_symlinks {
             file_system
-                .read_directory_bounded_for_walk(&directory, remaining, read_metadata, sandbox)
+                .read_directory_bounded_for_walk(&directory, remaining, read_metadata)
                 .await
         } else {
             file_system
-                .read_directory_bounded_no_follow_for_walk(&directory, remaining, read_metadata, sandbox)
+                .read_directory_bounded_no_follow_for_walk(&directory, remaining, read_metadata)
                 .await
         };
         let batch = match read {
@@ -180,7 +178,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
         };
         // Do not inspect ignore files beneath an unvalidated root link.
         if options.apply_gitignore && gitignore.is_none() {
-            gitignore = Some(gitignore::WalkGitignore::new(file_system, root, sandbox).await?);
+            gitignore = Some(gitignore::WalkGitignore::new(file_system, root).await?);
         }
         entry_count += batch.entries_examined;
         if let Some(summary) = &mut outcome.summary {
@@ -190,7 +188,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
         let ignore_rules = match &mut gitignore {
             Some(gitignore) => {
                 let rules = match gitignore
-                    .enter_listed_directory(file_system, &directory, &batch, sandbox)
+                    .enter_listed_directory(file_system, &directory, &batch)
                     .await
                 {
                     Ok(rules) => rules,
@@ -259,7 +257,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
 
         let no_follow = !options.follow_directory_symlinks;
         let mut probes = futures::stream::iter(entries)
-            .map(|entry| probe_entry(file_system, &directory, entry, no_follow, read_metadata, sandbox))
+            .map(|entry| probe_entry(file_system, &directory, entry, no_follow, read_metadata))
             .buffered(MAX_CONCURRENT_WALK_METADATA);
         while let Some(ProbedEntry { file_name, name_is_lossless, result }) = probes.next().await {
             let (path, metadata) = match result {
@@ -380,7 +378,7 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                     continue;
                 }
                 let directory_identity = if options.follow_directory_symlinks {
-                    match file_system.canonicalize(&path, sandbox).await {
+                    match file_system.canonicalize(&path).await {
                         Ok(path) => path,
                         Err(error) => {
                             if !push_walk_error(

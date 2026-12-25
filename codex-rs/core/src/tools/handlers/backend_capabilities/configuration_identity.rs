@@ -25,7 +25,7 @@ pub(crate) async fn effective_snapshot(
     let work = async {
         if validate_workspace {
             let metadata = environment.environment.get_filesystem()
-                .get_metadata(cwd, Some(&sandbox)).await
+                .get_metadata(cwd).await
                 .map_err(|error| FunctionCallError::RespondToModel(format!("workspace preflight failed: {error}")))?;
             if !metadata.is_directory {
                 return Err(FunctionCallError::RespondToModel("workspace preflight requires an accessible directory".into()));

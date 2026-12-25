@@ -222,7 +222,6 @@ pub(super) async fn node_syntax_receipt_inputs(
     command: &[String], cwd: &codex_utils_path_uri::PathUri,
     environment: &std::collections::HashMap<String, String>,
     fs: &dyn codex_exec_server::ExecutorFileSystem,
-    sandbox: &codex_exec_server::FileSystemSandboxContext,
 ) -> Option<Vec<std::path::PathBuf>> {
     let (tool, source_path) = codex_agent_task_store::NativeCommandResult::closed_syntax_operands(command)?;
     if environment.iter().any(|(key, value)| !value.is_empty()
@@ -240,7 +239,7 @@ pub(super) async fn node_syntax_receipt_inputs(
     let tool = codex_utils_absolute_path::AbsolutePathBuf::try_from(tool.to_path_buf()).ok()?;
     for path in [&source, &tool] {
         let canonical = fs.canonicalize(
-            &codex_utils_path_uri::PathUri::from_abs_path(path), Some(sandbox),
+            &codex_utils_path_uri::PathUri::from_abs_path(path),
         ).await.ok()?.to_abs_path().ok()?;
         // The command still opens the original paths. Never fingerprint a
         // different canonical target and assume the launch followed that alias.
@@ -253,7 +252,6 @@ type InputHashes = std::collections::BTreeMap<std::path::PathBuf, String>;
 
 pub(super) async fn compilation_reuse_fingerprints(
     fs: &dyn codex_exec_server::ExecutorFileSystem,
-    sandbox: &codex_exec_server::FileSystemSandboxContext,
     paths: &[std::path::PathBuf],
 ) -> (InputHashes, InputHashes) {
     let mut result = std::collections::BTreeMap::new();
@@ -262,12 +260,12 @@ pub(super) async fn compilation_reuse_fingerprints(
     for path in paths.iter().take(256) {
         let Ok(absolute) = codex_utils_absolute_path::AbsolutePathBuf::try_from(path.clone()) else { continue; };
         let uri = codex_utils_path_uri::PathUri::from_abs_path(&absolute);
-        let Ok(metadata) = fs.get_metadata(&uri, Some(sandbox)).await else { continue; };
+        let Ok(metadata) = fs.get_metadata(&uri).await else { continue; };
         let limit = remaining.min(128 * 1024 * 1024);
         if !metadata.is_file || metadata.size > limit { continue; }
         // The existing filesystem owner checks opened-object and path revision
         // stability while streaming; no raw input bytes or native bypass here.
-        if let Ok(Some(digest)) = fs.checksum_file(&uri, false, Some(sandbox)).await
+        if let Ok(Some(digest)) = fs.checksum_file(&uri, false).await
             && digest.file_bytes <= limit
         {
             remaining -= digest.file_bytes;

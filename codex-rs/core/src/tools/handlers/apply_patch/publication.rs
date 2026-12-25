@@ -21,10 +21,9 @@ pub(crate) fn publication_refusal(
 pub(in crate::tools::handlers) async fn refuse_test_creation(
     action: &ApplyPatchAction,
     fs: &dyn ExecutorFileSystem,
-    sandbox: &codex_file_system::FileSystemSandboxContext,
 ) -> Result<(), FunctionCallError> {
     if let Err(reason) = action.check_publications(publication_refusal)
-        && !preserves_pinned_upstream(action, fs, sandbox).await
+        && !preserves_pinned_upstream(action, fs).await
     {
         return Err(FunctionCallError::RespondToModel(reason.into()));
     }

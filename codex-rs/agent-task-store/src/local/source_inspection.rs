@@ -264,7 +264,7 @@ async fn assess_selected_with_calls_tx(
                         let root = std::path::Path::new(root);
                         evidence.live = true;
                         let outcome = proof.verify_current_in_observation(
-                            &expected, root, root, None, &mut native_fingerprints,
+                            &expected, root, root, &mut native_fingerprints,
                         ).await;
                         evidence.fixed_gap |= outcome.is_err()
                             && (proof.argv != expected || proof.verify_source_operand_at(&expected, root).is_err());

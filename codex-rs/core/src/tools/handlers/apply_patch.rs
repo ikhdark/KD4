@@ -311,7 +311,6 @@ impl ApplyPatchHandler {
                 None
             };
             let fs = turn_environment.environment.get_filesystem();
-            let sandbox = codex_file_system::FileSystemSandboxContext::default();
             // Dependency tracking is advisory. A patch that no single checkout
             // owns is still an ordinary patch under the normal permission checks.
             let (checkout, untracked) = match crate::tools::source_path_repair::checkout_for_admission(
@@ -357,7 +356,7 @@ impl ApplyPatchHandler {
             }
             let failure_context = || serde_json::json!([
                 turn_environment.environment_id, turn_environment.owner_id(),
-                turn_environment.cwd(), sandbox,
+                turn_environment.cwd(),
             ]).to_string();
             // Ordinary cold successful patches do not render/hash a second
             // copy of their payload merely to populate a failure-only cache.
@@ -375,11 +374,11 @@ impl ApplyPatchHandler {
             if let Some(prior) = prior
                 && let Some(hunk) = args.hunks.first()
                 && let Ok(path) = hunk.resolve_path(turn_environment.cwd())
-                && fs.canonicalize(&path, Some(&sandbox)).await.ok()
+                && fs.canonicalize(&path).await.ok()
                     .is_some_and(|path| path.to_string() == prior.mismatch.canonical_path)
-                && fs.get_metadata(&path, Some(&sandbox)).await.ok()
+                && fs.get_metadata(&path).await.ok()
                     .is_some_and(|metadata| metadata.is_file && metadata.size <= 8 * 1024 * 1024)
-                && let Ok(Some(digest)) = fs.checksum_file(&path, false, Some(&sandbox)).await
+                && let Ok(Some(digest)) = fs.checksum_file(&path, false).await
                 && digest.file_bytes <= 8 * 1024 * 1024
                 && digest.sha256 == prior.mismatch.current_content_sha256
             {
@@ -394,7 +393,7 @@ impl ApplyPatchHandler {
                 Some(prior) => Err(
                     codex_apply_patch::ApplyPatchError::PatchContextMismatch(prior.mismatch)),
                 None => codex_apply_patch::verify_apply_patch_args(
-                    args, turn_environment.cwd(), fs.as_ref(), Some(&sandbox),
+                    args, turn_environment.cwd(), fs.as_ref(),
                 ).await,
             };
             match verified {
@@ -402,7 +401,7 @@ impl ApplyPatchHandler {
                     let (changes, reconciliation) = crate::tools::source_path_repair::prepare(
                         changes, &refusal_ctx, turn_environment, &cancellation_token, checkout, untracked,
                     ).await;
-                    refuse_test_creation(&changes, fs.as_ref(), &sandbox).await?;
+                    refuse_test_creation(&changes, fs.as_ref()).await?;
                     let (file_paths, effective_additional_permissions, file_system_sandbox_policy) =
                         effective_patch_permissions(
                             session.as_ref(),

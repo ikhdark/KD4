@@ -40,13 +40,12 @@ pub(crate) async fn obligation_source_bytes(
     if path.to_string() != expected_uri {
         return Err(std::io::Error::other("source path changed"));
     }
-    let sandbox = codex_file_system::FileSystemSandboxContext::default();
     let fs = environment.environment.get_filesystem();
     let limit = max_bytes.min(MAX_FILE_BYTES);
     if bind_opened {
-        fs.read_file_bounded_with_source(&path, limit, Some(&sandbox)).await
+        fs.read_file_bounded_with_source(&path, limit).await
     } else {
-        Ok(fs.read_file_bounded(&path, limit, Some(&sandbox)).await?
+        Ok(fs.read_file_bounded(&path, limit).await?
             .map(|bytes| (bytes, None)))
     }
 }
@@ -70,15 +69,14 @@ pub(crate) async fn current_file_fingerprint(
     let Ok(path) = environment.cwd().join(&args.path) else {
         return None;
     };
-    let sandbox = codex_file_system::FileSystemSandboxContext::default();
     let fs = environment.environment.get_filesystem();
     let bytes = if let Some(expected) = expected_source {
-        let (bytes, source) = fs.read_file_bounded_with_source(&path, MAX_FILE_BYTES, Some(&sandbox))
+        let (bytes, source) = fs.read_file_bounded_with_source(&path, MAX_FILE_BYTES)
             .await.ok()??;
         if source.as_deref() != Some(expected) { return None; }
         bytes
     } else {
-        fs.read_file_bounded(&path, MAX_FILE_BYTES, Some(&sandbox)).await.ok()??
+        fs.read_file_bounded(&path, MAX_FILE_BYTES).await.ok()??
     };
     tokio::task::spawn_blocking(move || (crate::tool_history::sha256(&bytes), bytes.len() as u64))
         .await.ok()

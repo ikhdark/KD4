@@ -13,13 +13,11 @@ use codex_tools::ToolSpec;
 use codex_tools::TurnItemEmissionFuture;
 use codex_tools::TurnItemEmitter;
 
-use codex_protocol::models::SandboxPermissions;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
-use crate::tools::handlers::apply_granted_turn_permissions_uri;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 
@@ -151,26 +149,9 @@ async fn to_extension_call(
     };
     let snapshot = &invocation.step_context.environments;
     let local_environment = if let Some(environment) = snapshot.primary() {
-        let additional_permissions = apply_granted_turn_permissions_uri(
-            invocation.session.as_ref(),
-            environment.environment.approval_scope_id(),
-            environment.cwd(),
-            SandboxPermissions::UseDefault,
-            /*additional_permissions*/ None,
-        )
-        .await
-        .additional_permissions_uri;
-        let file_system_sandbox_context = codex_file_system::FileSystemSandboxContext {
-            permissions: codex_sandboxing::policy_transforms::effective_permission_profile_uri(
-                &invocation.step_context.turn.permission_profile(),
-                additional_permissions.as_ref(),
-            ),
-            ..Default::default()
-        };
         ToolEnvironment::Ready {
             cwd: environment.cwd().clone(),
             file_system: environment.environment.get_filesystem(),
-            file_system_sandbox_context: Box::new(file_system_sandbox_context),
         }
     } else {
         match snapshot.starting() {

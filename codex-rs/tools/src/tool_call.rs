@@ -3,7 +3,6 @@ use crate::ToolName;
 use crate::ToolPayload;
 use codex_extension_items::ExtensionItem;
 use codex_file_system::ExecutorFileSystem;
-use codex_file_system::FileSystemSandboxContext;
 use codex_protocol::models::ResponseItem;
 use codex_utils_output_truncation::TruncationPolicy;
 use codex_utils_path_uri::PathUri;
@@ -57,7 +56,6 @@ pub enum ToolEnvironment {
         /// Native cwd of the captured local executor, encoded as a file URI.
         cwd: PathUri,
         file_system: Arc<dyn ExecutorFileSystem>,
-        file_system_sandbox_context: Box<FileSystemSandboxContext>,
     },
     Starting,
     Failed,

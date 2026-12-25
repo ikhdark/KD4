@@ -1,5 +1,5 @@
 //! Core authorization and exact-delivery adapter for revision-bound range reads.
-use codex_file_system::{ExecutorFileSystem, FILE_RANGE_MAX_BYTES, FileSystemSandboxContext};
+use codex_file_system::{ExecutorFileSystem, FILE_RANGE_MAX_BYTES};
 use codex_tools::JsonToolOutput;
 use codex_utils_path_uri::PathUri;
 use codex_tool_artifacts::source::ranges::RangeReadOptions;
@@ -13,7 +13,6 @@ pub(super) async fn read_ranges(
     args: &ReadFileArgs,
     fs: &dyn ExecutorFileSystem,
     path: &PathUri,
-    sandbox: &FileSystemSandboxContext,
     environment_id: &str,
 ) -> Result<JsonToolOutput, FunctionCallError> {
     let script = matches!(invocation.source, ToolCallSource::CodeMode { .. });
@@ -48,7 +47,7 @@ pub(super) async fn read_ranges(
             delivery_fits: (!script).then_some(&fits as &(dyn Fn(&serde_json::Value) -> bool + Sync)),
         },
         &invocation.cancellation_token,
-        fs, path, sandbox, environment_id,
+        fs, path, environment_id,
     ).await?;
     deliver(invocation, args, environment_id, output).await
 }

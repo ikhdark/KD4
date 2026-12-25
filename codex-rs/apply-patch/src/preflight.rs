@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::io;
 
 use codex_exec_server::ExecutorFileSystem;
-use codex_exec_server::FileSystemSandboxContext;
 use codex_utils_path_uri::PathUri;
 
 use crate::AppliedPatch;
@@ -39,7 +38,6 @@ pub async fn verify_apply_patch_args(
     args: ApplyPatchArgs,
     cwd: &PathUri,
     fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&codex_exec_server::FileSystemSandboxContext>,
 ) -> Result<ApplyPatchAction, ApplyPatchError> {
     let ApplyPatchArgs {
         patch,
@@ -48,10 +46,10 @@ pub async fn verify_apply_patch_args(
         ..
     } = args;
     let (endpoints, mut conflicts) =
-        resolve_mutation_endpoints(&hunks, &revision_guards, cwd, fs, sandbox, &|| false).await?;
+        resolve_mutation_endpoints(&hunks, &revision_guards, cwd, fs, &|| false).await?;
     let MutationEndpoints { previous_updates, bound, .. } = &endpoints;
     let validation = validate_revision_guards_interruptible(
-        &revision_guards, bound, cwd, fs, sandbox, &|| false,
+        &revision_guards, bound, cwd, fs, &|| false,
     ).await;
     if bound.is_empty() {
         conflicts.record_guards(validation)?;
@@ -61,15 +59,15 @@ pub async fn verify_apply_patch_args(
     // Preflight checks independent sources even if another endpoint collided.
     // A rejected plan can never yield a prepared action.
     let prepared = preflight_hunks_interruptible(
-        &hunks, previous_updates, cwd, fs, sandbox, &|| false, None, conflicts,
+        &hunks, previous_updates, cwd, fs, &|| false, None, conflicts,
         bound,
     ).await?;
     let destination_preimages =
-        capture_destination_preimages_interruptible(&hunks, bound, cwd, fs, sandbox, &|| false, Some(&prepared)).await?;
+        capture_destination_preimages_interruptible(&hunks, bound, cwd, fs, &|| false, Some(&prepared)).await?;
     validate_prepared_guards(
         &revision_guards, &endpoints, cwd, &hunks, &prepared, &destination_preimages, &|| false,
     )?;
-    validate_revision_guards_interruptible(&revision_guards, bound, cwd, fs, sandbox, &|| false).await?;
+    validate_revision_guards_interruptible(&revision_guards, bound, cwd, fs, &|| false).await?;
 
     let mut changes = HashMap::new();
     let mut updates = HashMap::new();
@@ -136,7 +134,7 @@ pub async fn verify_apply_patch_args(
             },
         );
     }
-    endpoints.revalidate(fs, sandbox, &|| false).await?;
+    endpoints.revalidate(fs, &|| false).await?;
     Ok(ApplyPatchAction {
         changes,
         endpoints,
@@ -156,7 +154,6 @@ pub(super) async fn capture_destination_preimages_interruptible(
     bound: &HashMap<PathUri, PathUri>,
     cwd: &PathUri,
     fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
     prepared: Option<&[Option<AppliedPatch>]>,
 ) -> Result<HashMap<PathUri, Option<String>>, ApplyPatchError> {
@@ -170,7 +167,7 @@ pub(super) async fn capture_destination_preimages_interruptible(
         // Bound plans only have create destinations. Presence itself is a
         // conflict; reading the bytes could follow a newly installed link.
         if bound.contains_key(&path) {
-            match fs.get_metadata(&path, sandbox).await {
+            match fs.get_metadata(&path).await {
                 Ok(_) => return Err(endpoints::stale_endpoint(&path)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     destinations.insert(path, None);
@@ -184,7 +181,7 @@ pub(super) async fn capture_destination_preimages_interruptible(
                 })),
             }
         }
-        let content = match fs.read_file_text(&path, sandbox).await {
+        let content = match fs.read_file_text(&path).await {
             Ok(content) => Some(content),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(source) => return Err(ApplyPatchError::IoError(IoError {

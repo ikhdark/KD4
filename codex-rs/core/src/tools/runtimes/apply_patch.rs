@@ -112,7 +112,6 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
                 &mut stdout,
                 &mut stderr,
                 fs.as_ref(),
-                None,
                 &|| req.cancellation_token.is_cancelled(),
                 Some(crate::tools::handlers::apply_patch::publication_refusal),
             )

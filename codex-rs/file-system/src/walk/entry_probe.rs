@@ -5,7 +5,6 @@ use std::io;
 use codex_utils_path_uri::PathUri;
 
 use crate::ExecutorFileSystem;
-use crate::FileSystemSandboxContext;
 use crate::walk::entry::NativeWalkDirectoryEntry;
 use crate::walk::entry::WalkDirectoryEntry;
 use crate::walk::entry::WalkEntryMetadata;
@@ -23,7 +22,6 @@ pub(super) async fn probe_entry<F: ExecutorFileSystem + ?Sized>(
     entry: WalkDirectoryEntry,
     no_follow: bool,
     read_metadata: bool,
-    sandbox: Option<&FileSystemSandboxContext>,
 ) -> ProbedEntry {
     let (file_name, name_is_lossless, mut retained_metadata, native_path) =
         match entry {
@@ -72,7 +70,7 @@ pub(super) async fn probe_entry<F: ExecutorFileSystem + ?Sized>(
                 Some(metadata) => Ok(metadata),
                 None if no_follow => Err(io::Error::other("entry classification unavailable from no-follow enumeration; no target probe performed")),
                 None => file_system
-                    .get_metadata(&path, sandbox)
+                    .get_metadata(&path)
                     .await
                     .map(|metadata| WalkEntryMetadata::from_probe(metadata, read_metadata)),
             };

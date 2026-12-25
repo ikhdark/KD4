@@ -37,7 +37,7 @@ impl Session {
                         .map_err(std::io::Error::other)?;
                         let uri = codex_utils_path_uri::PathUri::from(absolute);
                         let fs = codex_exec_server::LOCAL_FS.as_ref();
-                        let metadata = fs.get_metadata(&uri, None).await?;
+                        let metadata = fs.get_metadata(&uri).await?;
                         codex_utils_image::validate_image_source(metadata.is_file, metadata.size)?;
                         let units = u32::try_from(metadata.size.div_ceil(SOURCE_BUDGET_UNIT_BYTES))
                             .unwrap_or(source_budget_units)
@@ -47,7 +47,7 @@ impl Session {
                             .await
                             .map_err(std::io::Error::other)?;
                         let bytes = fs
-                            .read_file_bounded(&uri, metadata.size as usize, None)
+                            .read_file_bounded(&uri, metadata.size as usize)
                             .await?
                             .ok_or_else(|| {
                                 std::io::Error::new(

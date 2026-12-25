@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use codex_file_system::{ExecutorFileSystem, FileSystemSandboxContext, WalkEntryKind, WalkFilters, WalkOptions};
+use codex_file_system::{ExecutorFileSystem, WalkEntryKind, WalkFilters, WalkOptions};
 use codex_protocol::validation::NativeValidation;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
@@ -10,7 +10,7 @@ impl super::NativeCommandResult {
     /// Bind the complete declared project tree, not just a list of files that
     /// happened to exist on the first pass. A new source must invalidate proof.
     pub async fn project_operands(
-        argv: &[String], fs: &dyn ExecutorFileSystem, sandbox: Option<&FileSystemSandboxContext>,
+        argv: &[String], fs: &dyn ExecutorFileSystem,
         repository: &Path,
     ) -> Option<BTreeSet<PathBuf>> {
         let (manifest, generated, script) = match NativeValidation::parse(argv)? {
@@ -24,7 +24,7 @@ impl super::NativeCommandResult {
         }
         let root = AbsolutePathBuf::from_absolute_path_checked(root).ok()?;
         let uri = PathUri::from_abs_path(&root);
-        if fs.canonicalize(&uri, sandbox).await.ok()?.to_abs_path().ok()? != root { return None; }
+        if fs.canonicalize(&uri).await.ok()?.to_abs_path().ok()? != root { return None; }
         let filters = WalkFilters {
             exclude_directories: vec![".git".into(), generated.into()],
             ..Default::default()
@@ -33,7 +33,7 @@ impl super::NativeCommandResult {
             max_depth: 64, max_directories: 1024, max_entries: 1280,
             follow_directory_symlinks: false, summary_only: false, include_metadata: false,
             prune_hidden_directories: false, apply_gitignore: false, filters: filters.clone(),
-        }, sandbox).await.ok()?;
+        }).await.ok()?;
         if !walk.no_follow_enforced || !walk.all_entries_classified || walk.gitignore_applied || walk.applied_filters.as_ref() != Some(&filters)
             || walk.truncated || !walk.errors.is_empty() || !walk.unexplored.is_empty()
             || walk.unexplored_omitted.unwrap_or_default() != 0
@@ -55,7 +55,7 @@ impl super::NativeCommandResult {
         for path in &paths {
             let native = AbsolutePathBuf::from_absolute_path_checked(path).ok()?;
             let uri = PathUri::from_abs_path(&native);
-            if fs.canonicalize(&uri, sandbox).await.ok()?.to_abs_path().ok()? != native {
+            if fs.canonicalize(&uri).await.ok()?.to_abs_path().ok()? != native {
                 return None;
             }
         }

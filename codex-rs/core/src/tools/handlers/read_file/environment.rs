@@ -50,11 +50,10 @@ pub(super) async fn read_environment_file(
         .join(&args.path)
         .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))?;
     let turn = &invocation.step_context.turn;
-    let sandbox = codex_file_system::FileSystemSandboxContext::default();
     let fs = environment.environment.get_filesystem();
     crate::tools::parallel::wait_for_workspace_baseline().await;
     if args.if_file_revision.is_some() || args.encoding.is_some() {
-        return ranges::read_ranges(invocation, args, fs.as_ref(), &path, &sandbox,
+        return ranges::read_ranges(invocation, args, fs.as_ref(), &path,
             &environment.environment_id).await.map(EnvironmentFileRead::Ranges);
     }
     let decode = async |bytes| {
@@ -105,7 +104,7 @@ pub(super) async fn read_environment_file(
         {
             let uri = codex_utils_path_uri::PathUri::from_abs_path(&target);
             if let Ok(Some((bytes, Some(opened)))) =
-                fs.read_file_bounded_with_source(&uri, MAX_FILE_BYTES, Some(&sandbox)).await
+                fs.read_file_bounded_with_source(&uri, MAX_FILE_BYTES).await
                 && opened == route.canonical_path
                 && !invocation.cancellation_token.is_cancelled()
                 && resolve().await.ok().flatten().as_ref() == Some(&route)
@@ -129,9 +128,9 @@ pub(super) async fn read_environment_file(
     // on success; retain metadata only to explain failures as before.
     let result = if args.confined() || source_inspection.is_some() {
         let read = if args.confined() {
-            fs.read_file_bounded_no_follow(&path, MAX_FILE_BYTES, Some(&sandbox)).await
+            fs.read_file_bounded_no_follow(&path, MAX_FILE_BYTES).await
         } else {
-            fs.read_file_bounded_with_source(&path, MAX_FILE_BYTES, Some(&sandbox)).await
+            fs.read_file_bounded_with_source(&path, MAX_FILE_BYTES).await
         };
         read.map(|result| result.map(|(bytes, opened)| {
             if source_inspection.as_ref().is_some_and(|source|
@@ -143,7 +142,7 @@ pub(super) async fn read_environment_file(
             bytes
         }))
     } else {
-        fs.read_file_bounded(&path, MAX_FILE_BYTES, Some(&sandbox)).await
+        fs.read_file_bounded(&path, MAX_FILE_BYTES).await
     };
     // The read_file boundary settles ordinary I/O errors as completed reads
     // with no effects; preserve the specific missing-path receipt below.
@@ -287,7 +286,7 @@ pub(super) async fn read_environment_file(
                 }));
                 return Err(FunctionCallError::structured(error));
             }
-            let metadata = match fs.get_metadata(&path, Some(&sandbox)).await {
+            let metadata = match fs.get_metadata(&path).await {
                 Ok(metadata) => metadata,
                 Err(err) => {
                     let mut message = format!(
@@ -315,7 +314,6 @@ pub(super) async fn read_environment_file(
                             apply_gitignore: false,
                             filters: Default::default(),
                         },
-                        Some(&sandbox),
                     )
                     .await
                     .map_err(|err| diagnostic_error(format!("unable to list directory: {err}")))?;
@@ -343,7 +341,7 @@ pub(super) async fn read_environment_file(
                 // Never turn permission/I/O failures into another read route.
                 if failure.is_ok() {
                     if args.selectors.is_none() {
-                        let prefix = fs.read_file_range(&path, 0, 256, None, Some(&sandbox))
+                        let prefix = fs.read_file_range(&path, 0, 256, None)
                             .await.map_err(|err| diagnostic_error(format!("unable to inspect file prefix: {err}")))?;
                         if invocation.cancellation_token.is_cancelled() {
                             return Err(super::read_cancelled());
@@ -365,7 +363,7 @@ pub(super) async fn read_environment_file(
                         return unsupported_text_output(invocation, args, &path, &environment.environment_id,
                             (prefix.file_bytes, prefix.bytes.len(), Some(&prefix.revision)), classification, (None, None)).await;
                     }
-                    return ranges::read_ranges(invocation, args, fs.as_ref(), &path, &sandbox,
+                    return ranges::read_ranges(invocation, args, fs.as_ref(), &path,
                         &environment.environment_id).await.map(EnvironmentFileRead::Ranges);
                 }
                 return Err(diagnostic_error(format!("file exceeds the {MAX_FILE_MIB} MiB snapshot limit; use bounded byte selectors")));

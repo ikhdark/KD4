@@ -9,7 +9,6 @@ use ignore::gitignore::Gitignore;
 use ignore::gitignore::GitignoreBuilder;
 
 use crate::ExecutorFileSystem;
-use crate::FileSystemSandboxContext;
 use crate::ReadDirectoryOutcome;
 use crate::walk::entry::WalkDirectoryEntry;
 
@@ -80,12 +79,11 @@ impl WalkGitignore {
     pub(crate) async fn is_repository_root<F: ExecutorFileSystem + ?Sized>(
         file_system: &F,
         directory: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
     ) -> io::Result<bool> {
         let marker = directory
             .join(".git")
             .map_err(|error| ignore_error(directory, error))?;
-        match file_system.get_metadata(&marker, sandbox).await {
+        match file_system.get_metadata(&marker).await {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(probe_error(&marker, error)),
@@ -95,7 +93,6 @@ impl WalkGitignore {
     pub(crate) async fn new<F: ExecutorFileSystem + ?Sized>(
         file_system: &F,
         root: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
     ) -> io::Result<Self> {
         let mut ancestors = Vec::new();
         let mut in_repository = false;
@@ -104,7 +101,7 @@ impl WalkGitignore {
                 return Err(ignore_error(root, "ancestor limit exceeded"));
             }
             let repository_root =
-                Self::is_repository_root(file_system, &directory, sandbox).await?;
+                Self::is_repository_root(file_system, &directory).await?;
             ancestors.push(directory);
             if repository_root {
                 in_repository = true;
@@ -127,7 +124,6 @@ impl WalkGitignore {
                         &directory,
                         depth == 0,
                         /*ignore_file_possible*/ true,
-                        sandbox,
                     )
                     .await?;
             }
@@ -147,7 +143,6 @@ impl WalkGitignore {
         file_system: &F,
         directory: &PathUri,
         batch: &ReadDirectoryOutcome<WalkDirectoryEntry>,
-        sandbox: Option<&FileSystemSandboxContext>,
     ) -> io::Result<Option<Arc<WalkIgnoreRules>>> {
         // An incomplete listing cannot prove either marker absent.
         let incomplete_listing = batch.limit_reached
@@ -161,7 +156,7 @@ impl WalkGitignore {
             Ok(true)
         } else if marker.is_some() || incomplete_listing {
             Self::is_repository_root(
-                file_system, directory, sandbox,
+                file_system, directory,
             ).await
         } else {
             Ok(false)
@@ -177,7 +172,6 @@ impl WalkGitignore {
                     directory,
                     repository_root,
                     ignore_file_possible,
-                    sandbox,
                 )
                 .await,
             Err(error) => Err(error),
@@ -194,7 +188,6 @@ impl WalkGitignore {
         directory: &PathUri,
         repository_root: bool,
         ignore_file_possible: bool,
-        sandbox: Option<&FileSystemSandboxContext>,
     ) -> io::Result<Option<Arc<WalkIgnoreRules>>> {
         if let Some(rules) = self.directories.get(directory) {
             return Ok(rules.rules.clone());
@@ -215,7 +208,7 @@ impl WalkGitignore {
         let bytes = if ignore_file_possible {
             let limit = MAX_IGNORE_FILE_BYTES.min(self.remaining_bytes);
             match file_system
-                .read_file_bounded_confined(&path, directory, limit, sandbox)
+                .read_file_bounded_confined(&path, directory, limit)
                 .await
             {
                 Ok(Some(bytes)) => Some(bytes),
@@ -236,7 +229,7 @@ impl WalkGitignore {
             let git_case = match self.repository_case.get(&repository) {
                 Some(case) => *case,
                 None => {
-                    let result = file_system.gitignore_case_sensitive(&repository, sandbox).await;
+                    let result = file_system.gitignore_case_sensitive(&repository).await;
                     let case = match result {
                         Ok(Some(case)) => Some(case),
                         uncertain => {
@@ -256,7 +249,7 @@ impl WalkGitignore {
             };
             let case_sensitive = match git_case {
                 Some(case) => case,
-                None => file_system.directory_case_sensitive(directory, sandbox).await
+                None => file_system.directory_case_sensitive(directory).await
                     .map_err(|error| probe_error(directory, error))?
                     .unwrap_or(true),
             };

@@ -12,7 +12,6 @@ pub const UNCHANGED_SUMMARY: &str = "Success. unchanged: no file bytes were writ
 use anyhow::Context;
 use anyhow::Result;
 use codex_exec_server::ExecutorFileSystem;
-use codex_exec_server::FileSystemSandboxContext;
 use codex_utils_path_uri::PathUri;
 
 use crate::AppliedPatchDelta;
@@ -40,7 +39,7 @@ use created_parents::CreatedParentJournal;
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Patch application threads output sinks, filesystem, sandbox, and cancellation"
+    reason = "Patch application threads output sinks, filesystem, and cancellation"
 )]
 pub(super) async fn apply_hunks_with_verified_action(
     hunks: &[Hunk],
@@ -49,7 +48,6 @@ pub(super) async fn apply_hunks_with_verified_action(
     stdout: &mut impl std::io::Write,
     stderr: &mut impl std::io::Write,
     fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
     action: &ApplyPatchAction,
     policy: Option<crate::PublicationPolicy>,
@@ -67,21 +65,21 @@ pub(super) async fn apply_hunks_with_verified_action(
         }
         let endpoints::MutationEndpoints { previous_updates, bound, .. } = &action.endpoints;
         _transaction = transaction::acquire(&action.endpoints, fs, is_cancelled).await?;
-        action.endpoints.revalidate(fs, sandbox, is_cancelled).await?;
-        validate_revision_guards_interruptible(revision_guards, bound, cwd, fs, sandbox, is_cancelled).await?;
-        let destinations = capture_destination_preimages_interruptible(hunks, bound, cwd, fs, sandbox, is_cancelled, None).await?;
+        action.endpoints.revalidate(fs, is_cancelled).await?;
+        validate_revision_guards_interruptible(revision_guards, bound, cwd, fs, is_cancelled).await?;
+        let destinations = capture_destination_preimages_interruptible(hunks, bound, cwd, fs, is_cancelled, None).await?;
         let guarded = !bound.is_empty();
         endpoints::verify_revision(destinations == action.destination_preimages, guarded,
             || "patch destination changed after verification; no files were changed".into())?;
         let prepared = preflight_hunks_interruptible(
-            hunks, previous_updates, cwd, fs, sandbox, is_cancelled, Some(&action.prepared),
+            hunks, previous_updates, cwd, fs, is_cancelled, Some(&action.prepared),
             PreflightConflicts::default(), bound,
         ).await?;
         for (path, change) in action.changes() {
             check_patch_cancelled(is_cancelled)?;
             if let ApplyPatchFileChange::Delete { content } = change {
                 endpoints::verify_revision(
-                    endpoints::read_text(fs, path, bound.get(path), sandbox).await? == *content,
+                    endpoints::read_text(fs, path, bound.get(path)).await? == *content,
                     guarded, || format!("delete source changed after verification; refusing to delete {path}"),
                 )?;
                 let index = hunks.iter().position(|hunk| hunk.resolve_path(cwd).ok().as_ref() == Some(path))
@@ -97,7 +95,7 @@ pub(super) async fn apply_hunks_with_verified_action(
             action.check_candidates(&prepared, policy, true).map_err(anyhow::Error::msg)?;
         }
         apply_hunks_to_files(
-            hunks, revision_guards, cwd, fs, sandbox, &mut delta, &mut retained_deletions,
+            hunks, revision_guards, cwd, fs, &mut delta, &mut retained_deletions,
             &mut created_parents, prepared, &destinations, &action.endpoints, is_cancelled,
         ).await
     }
@@ -134,7 +132,6 @@ pub(super) async fn apply_hunks_with_verified_action(
                             Some(content.into_bytes()),
                             None,
                             codex_exec_server::FileMutationRetention::DiscardDeleted(file),
-                            sandbox,
                         ).await,
                         None => Err(io::Error::other("missing retained publication endpoint")),
                     };
@@ -203,7 +200,7 @@ pub(super) async fn apply_hunks_with_verified_action(
                 .map(|recovery| &recovery.path);
             let mut rollback_errors =
                 rollback_committed_changes(
-                    &mut delta, &mut retained_deletions, fs, sandbox, recovery_path,
+                    &mut delta, &mut retained_deletions, fs, recovery_path,
                     endpoints::has_binding(revision_guards),
                 ).await;
             delta.manifest.finish_rollback();

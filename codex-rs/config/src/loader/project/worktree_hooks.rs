@@ -44,7 +44,7 @@ pub(super) async fn merge_root_checkout_project_hooks(
     let hooks_config_file = hooks_config_folder.join(CONFIG_TOML_FILE);
     let hooks_config_file_uri = PathUri::from_abs_path(&hooks_config_file);
     let root_hooks = match fs
-        .read_file_text(&hooks_config_file_uri, /*sandbox*/ None)
+        .read_file_text(&hooks_config_file_uri)
         .await
     {
         Ok(contents) => {

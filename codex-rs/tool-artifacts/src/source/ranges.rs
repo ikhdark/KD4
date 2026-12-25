@@ -2,7 +2,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use codex_file_system::ExecutorFileSystem;
-use codex_file_system::FileSystemSandboxContext;
 use codex_utils_path_uri::PathUri;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -111,7 +110,6 @@ pub async fn read_ranges(
     cancellation_token: &CancellationToken,
     fs: &dyn ExecutorFileSystem,
     path: &PathUri,
-    sandbox: &FileSystemSandboxContext,
     environment_id: &str,
 ) -> Result<serde_json::Value, FunctionCallError> {
     // This owner only observes source bytes, including on cancellation or a
@@ -130,7 +128,7 @@ pub async fn read_ranges(
         return Err(error("if_source_hash requires a whole-file snapshot (at most 8 MiB); use if_file_revision for large-file byte pages.".into()));
     }
     let mut reader = scan::Reader {
-        fs, path, sandbox, cancellation_token,
+        fs, path, cancellation_token,
         revision: args.if_file_revision.map(str::to_owned), size: None,
     };
     if selectors.iter().any(|s| !matches!(s, FileSelector::Exact(ToolOutputSelector::Bytes { .. }))) {

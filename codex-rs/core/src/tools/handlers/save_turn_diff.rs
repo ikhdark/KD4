@@ -195,7 +195,6 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
                     None => format!("{name}.{}", args.extension.unwrap_or_default().as_str()),
                 })
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
-            let sandbox = codex_file_system::FileSystemSandboxContext::default();
             let filesystem = environment.environment.get_filesystem();
             let native_path = path.inferred_native_path_string();
             let save_error = |error: std::io::Error| {
@@ -205,13 +204,12 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
                 .create_directory(
                     &directory,
                     CreateDirectoryOptions { recursive: true },
-                    Some(&sandbox),
                 )
                 .await
                 .map_err(save_error)?;
             let mut cleanup_required = None;
             match filesystem
-                .mutate_file_if_matches(&path, None, Some(diff.as_bytes().to_vec()), Some(&sandbox))
+                .mutate_file_if_matches(&path, None, Some(diff.as_bytes().to_vec()))
                 .await
                 .map_err(save_error)?
             {

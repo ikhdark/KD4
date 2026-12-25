@@ -38,7 +38,6 @@ use crate::FILE_READ_CHUNK_SIZE;
 use crate::FileMetadata;
 use crate::FileSystemReadStream;
 use crate::FileSystemResult;
-use crate::FileSystemSandboxContext;
 use crate::PatchParentsLease;
 use crate::ReadDirectoryEntry;
 use crate::ReadDirectoryOutcome;
@@ -103,7 +102,6 @@ impl ExecutorFileSystem for LocalFileSystem {
     fn create_patch_parents<'a>(
         &'a self,
         path: &'a PathUri,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentsLease>>> {
         Box::pin(async move {
             let path = path.to_abs_path()?;
@@ -126,7 +124,6 @@ impl ExecutorFileSystem for LocalFileSystem {
     fn read_regular_file<'a>(
         &'a self,
         path: &'a PathUri,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, RegularFileRead> {
         Box::pin(async move {
             let path = path.to_abs_path()?;
@@ -161,7 +158,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         &'a self,
         path: &'a PathUri,
         options: ReadDirectoryPageOptions,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryPage> {
         directory_page::read_directory_page(path, options)
     }
@@ -172,7 +168,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         start: u64,
         len: usize,
         expected_revision: Option<&'a str>,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, codex_file_system::FileRangeRead> {
         Box::pin(async move {
             if !(1..=codex_file_system::FILE_RANGE_MAX_BYTES).contains(&len)
@@ -196,7 +191,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         &'a self,
         path: &'a PathUri,
         include_text_diagnostics: bool,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<codex_file_system::FileDigest>> {
         Box::pin(async move {
             let path = path.to_abs_path()?;
@@ -211,7 +205,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         &'a self,
         path: &'a PathUri,
         options: WalkOptions,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, WalkOutcome> {
         Box::pin(async move {
             // A no-follow walk pins its root chain once and holds it until the
@@ -224,7 +217,7 @@ impl ExecutorFileSystem for LocalFileSystem {
             } else {
                 pin_walk_root(path).await
             };
-            self.walk_via_directory_reads(path, options, None).await
+            self.walk_via_directory_reads(path, options).await
         })
     }
 
@@ -234,7 +227,6 @@ impl ExecutorFileSystem for LocalFileSystem {
     fn lookup_batch<'a>(
         &'a self,
         requests: &'a [codex_file_system::FileSystemLookup],
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Vec<codex_file_system::FileSystemLookupResult>> {
         Box::pin(lookup_batch_direct(requests))
     }
@@ -244,7 +236,6 @@ impl ExecutorFileSystem for LocalFileSystem {
     fn first_regular_file<'a>(
         &'a self,
         candidates: &'a [PathUri],
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<PathUri>> {
         Box::pin(async move {
             let candidates = candidates.to_vec();
@@ -261,7 +252,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         expected: Option<Vec<u8>>,
         replacement: Option<Vec<u8>>,
         retention: codex_file_system::FileMutationRetention,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, codex_file_system::FileMutationOutcome> {
         Box::pin(async move {
             let path = path.to_abs_path()?;
@@ -301,7 +291,6 @@ impl ExecutorFileSystem for LocalFileSystem {
     fn directory_case_sensitive<'a>(
         &'a self,
         path: &'a PathUri,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<bool>> {
         Box::pin(async move {
             let path = path.to_abs_path()?;
@@ -316,7 +305,6 @@ impl ExecutorFileSystem for LocalFileSystem {
     fn gitignore_case_sensitive<'a>(
         &'a self,
         repository: &'a PathUri,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<bool>> {
         Box::pin(async move {
             codex_git_utils::repository_ignore_case(repository.to_path_buf()).await
@@ -328,7 +316,6 @@ impl ExecutorFileSystem for LocalFileSystem {
     fn canonicalize<'a>(
         &'a self,
         path: &'a PathUri,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, PathUri> {
         Box::pin(async move {
             let path = path.to_abs_path()?;
@@ -341,7 +328,6 @@ impl ExecutorFileSystem for LocalFileSystem {
     fn read_file<'a>(
         &'a self,
         path: &'a PathUri,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Vec<u8>> {
         Box::pin(async move {
             let path = path.to_abs_path()?;
@@ -354,7 +340,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         &'a self,
         path: &'a PathUri,
         max_bytes: usize,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<Vec<u8>>> {
         Box::pin(async move {
             let path = path.to_abs_path()?;
@@ -373,7 +358,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         &'a self,
         path: &'a PathUri,
         max_bytes: usize,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<PathBuf>)>> {
         Self::bounded_source(path, max_bytes, regular_file::open_sync, super::snapshot::ReopenPolicy::Snapshot)
     }
@@ -382,7 +366,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         &'a self,
         path: &'a PathUri,
         max_bytes: usize,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<PathBuf>)>> {
         Self::bounded_source(path, max_bytes, codex_file_system::open_guarded_file_no_follow, super::snapshot::ReopenPolicy::Guarded)
     }
@@ -392,7 +375,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         path: &'a PathUri,
         root: &'a PathUri,
         max_bytes: usize,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Option<Vec<u8>>> {
         Box::pin(async move {
             let path = path.to_abs_path()?;
@@ -426,7 +408,6 @@ impl ExecutorFileSystem for LocalFileSystem {
     fn read_file_stream<'a>(
         &'a self,
         path: &'a PathUri,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileSystemReadStream> {
         Box::pin(async move {
             let file = self.open_file_for_read(path).await?;
@@ -440,7 +421,6 @@ impl ExecutorFileSystem for LocalFileSystem {
     fn read_file_metadata_stream<'a>(
         &'a self,
         path: &'a PathUri,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileSystemReadStream> {
         Box::pin(async move {
             let file = self.open_file_for_read(path).await?;
@@ -458,7 +438,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         &'a self,
         path: &'a PathUri,
         contents: Vec<u8>,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()> {
         Box::pin(mutations::write_file(path, contents))
     }
@@ -467,7 +446,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         &'a self,
         path: &'a PathUri,
         options: CreateDirectoryOptions,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()> {
         Box::pin(mutations::create_directory(path, options))
     }
@@ -475,7 +453,6 @@ impl ExecutorFileSystem for LocalFileSystem {
     fn get_metadata<'a>(
         &'a self,
         path: &'a PathUri,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileMetadata> {
         Box::pin(async move {
             let path = path.to_abs_path()?;
@@ -492,7 +469,6 @@ impl ExecutorFileSystem for LocalFileSystem {
     fn read_directory<'a>(
         &'a self,
         path: &'a PathUri,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Vec<ReadDirectoryEntry>> {
         Box::pin(async move {
             let path = path.to_abs_path()?;
@@ -508,7 +484,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         &'a self,
         path: &'a PathUri,
         max_entries: usize,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome> {
         Box::pin(async move {
             if max_entries == 0 {
@@ -536,7 +511,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         path: &'a PathUri,
         max_entries: usize,
         include_metadata: bool,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>> {
         read_directory_for_walk(path, max_entries, include_metadata, false)
     }
@@ -546,7 +520,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         path: &'a PathUri,
         max_entries: usize,
         include_metadata: bool,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>> {
         read_directory_for_walk(path, max_entries, include_metadata, true)
     }
@@ -555,7 +528,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         &'a self,
         path: &'a PathUri,
         options: RemoveOptions,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()> {
         Box::pin(mutations::remove(path, options))
     }
@@ -565,7 +537,6 @@ impl ExecutorFileSystem for LocalFileSystem {
         source_path: &'a PathUri,
         destination_path: &'a PathUri,
         options: CopyOptions,
-        _sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()> {
         Box::pin(mutations::copy(source_path, destination_path, options))
     }

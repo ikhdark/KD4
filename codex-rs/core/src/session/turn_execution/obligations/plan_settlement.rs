@@ -28,8 +28,7 @@ pub(crate) async fn verify_plan_validation_receipt(
     let Some(environment) = turn.environments.primary() else {
         return Err("local execution environment unavailable");
     };
-    let sandbox = codex_file_system::FileSystemSandboxContext::default();
-    proof.verify_current(argv, environment.native_cwd().as_path(), turn.config.cwd.as_path(), Some(&sandbox)).await
+    proof.verify_current(argv, environment.native_cwd().as_path(), turn.config.cwd.as_path()).await
 }
 
 impl crate::session::Session {

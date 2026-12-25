@@ -5,7 +5,6 @@ use codex_file_system::ExecutorFileSystem;
 use codex_file_system::ExecutorFileSystemFuture;
 use codex_file_system::FileMetadata;
 use codex_file_system::FileSystemReadStream;
-use codex_file_system::FileSystemSandboxContext;
 use codex_file_system::ReadDirectoryEntry;
 use codex_file_system::ReadDirectoryOutcome;
 use codex_file_system::RemoveOptions;
@@ -28,7 +27,6 @@ impl ExecutorFileSystem for FixtureListing {
         path: &'a PathUri,
         max_entries: usize,
         include_metadata: bool,
-        _: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>> {
         Box::pin(async move {
             let native = path.inferred_native_path_string();
@@ -84,7 +82,6 @@ impl ExecutorFileSystem for FixtureListing {
     fn canonicalize<'a>(
         &'a self,
         _: &'a PathUri,
-        _: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, PathUri> {
         unsupported()
     }
@@ -92,7 +89,6 @@ impl ExecutorFileSystem for FixtureListing {
     fn read_file<'a>(
         &'a self,
         _: &'a PathUri,
-        _: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Vec<u8>> {
         unsupported()
     }
@@ -100,7 +96,6 @@ impl ExecutorFileSystem for FixtureListing {
     fn read_file_stream<'a>(
         &'a self,
         _: &'a PathUri,
-        _: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileSystemReadStream> {
         unsupported()
     }
@@ -109,7 +104,6 @@ impl ExecutorFileSystem for FixtureListing {
         &'a self,
         _: &'a PathUri,
         _: Vec<u8>,
-        _: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()> {
         unsupported()
     }
@@ -118,7 +112,6 @@ impl ExecutorFileSystem for FixtureListing {
         &'a self,
         _: &'a PathUri,
         _: CreateDirectoryOptions,
-        _: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()> {
         unsupported()
     }
@@ -126,7 +119,6 @@ impl ExecutorFileSystem for FixtureListing {
     fn get_metadata<'a>(
         &'a self,
         _: &'a PathUri,
-        _: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, FileMetadata> {
         unsupported()
     }
@@ -134,7 +126,6 @@ impl ExecutorFileSystem for FixtureListing {
     fn read_directory<'a>(
         &'a self,
         _: &'a PathUri,
-        _: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, Vec<ReadDirectoryEntry>> {
         unsupported()
     }
@@ -143,7 +134,6 @@ impl ExecutorFileSystem for FixtureListing {
         &'a self,
         _: &'a PathUri,
         _: RemoveOptions,
-        _: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()> {
         unsupported()
     }
@@ -153,7 +143,6 @@ impl ExecutorFileSystem for FixtureListing {
         _: &'a PathUri,
         _: &'a PathUri,
         _: CopyOptions,
-        _: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()> {
         unsupported()
     }

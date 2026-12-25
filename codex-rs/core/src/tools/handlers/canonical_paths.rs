@@ -96,7 +96,6 @@ impl ToolExecutor<ToolInvocation> for CanonicalPathsHandler {
             .ok_or_else(|| {
                 error("canonical_paths requires a selected execution environment".into())
             })?;
-            let sandbox = codex_file_system::FileSystemSandboxContext::default();
             let filesystem = environment.environment.get_filesystem();
             let cancelled =
                 || error("canonical_paths cancelled; no inspection results returned".into());
@@ -109,7 +108,7 @@ impl ToolExecutor<ToolInvocation> for CanonicalPathsHandler {
                 match tokio::select! {
                     biased;
                     _ = invocation.cancellation_token.cancelled() => return Err(cancelled()),
-                    result = filesystem.lookup_batch(&requests, Some(&sandbox)) => result,
+                    result = filesystem.lookup_batch(&requests) => result,
                 } {
                     Ok(results) if results.len() == requests.len() => results,
                     Ok(_) => return Err(error("path lookup batch result count mismatch".into())),

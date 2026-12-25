@@ -249,7 +249,7 @@ pub(super) async fn read_project_doc(
     candidate: &ProjectDocCandidate,
     max_bytes: usize,
 ) -> io::Result<Option<ProjectDocRead>> {
-    let mut stream = match fs.read_file_stream(&candidate.path, /*sandbox*/ None).await {
+    let mut stream = match fs.read_file_stream(&candidate.path).await {
         Ok(stream) => stream,
         Err(err) => return Err(err),
     };

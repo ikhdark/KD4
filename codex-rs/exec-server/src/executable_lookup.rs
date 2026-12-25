@@ -219,10 +219,10 @@ pub(crate) async fn lookup_executable(
         "candidate paths exceed 4 MiB",
     )?;
     if params.all_matches {
-        return lookup_all(filesystem, params, plan).await;
+        return lookup_all(filesystem, plan).await;
     }
     let path = filesystem
-        .first_regular_file(&plan.candidates, params.sandbox.as_ref())
+        .first_regular_file(&plan.candidates)
         .await
         .map_err(|error| {
             io::Error::new(error.kind(), format!("{error}; availability is unknown"))
@@ -237,7 +237,6 @@ pub(crate) async fn lookup_executable(
 
 async fn lookup_all(
     filesystem: &dyn ExecutorFileSystem,
-    params: &LookupExecutableParams,
     plan: LookupPlan,
 ) -> io::Result<LookupExecutableResponse> {
     use codex_file_system::{FileSystemLookup, FileSystemLookupResult};
@@ -257,7 +256,7 @@ async fn lookup_all(
     let mut match_bytes = 0usize;
     for batch in requests.chunks(32) {
         let observed = filesystem
-            .lookup_batch(batch, params.sandbox.as_ref())
+            .lookup_batch(batch)
             .await
             .map_err(|error| unknown(&error.to_string()))?;
         if observed.len() != batch.len() {
@@ -321,7 +320,7 @@ pub(crate) async fn lookup_executables(
         }
     }
     if !requests.is_empty() {
-        let observed = match filesystem.lookup_batch(&requests, params.sandbox.as_ref()).await {
+        let observed = match filesystem.lookup_batch(&requests).await {
             Ok(observed) if observed.len() == requests.len() => observed,
             Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "lookup batch result count mismatch")),
             // A helper/transport failure (even NotFound) says nothing about
