@@ -53,6 +53,7 @@ pub use item_identity::provider_context_item_id_needs_normalization;
 pub use replayed::replayed_system_item;
 pub use replayed::retire_replayed_instructions;
 pub use slots::StableContextKind;
+pub use turn_contribution::turn_contribution_open_tag;
 pub use turn_contribution::turn_contribution_removal;
 pub use turn_contribution::turn_contribution_text;
 pub(crate) use replayed::is_empty_replayed_context;

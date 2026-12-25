@@ -8,6 +8,12 @@ use super::item_identity::is_trusted_stable_context_item;
 use codex_context_fragments::user_context::Markers;
 use crate::stable_context::classification::marked;
 
+// The contribution envelope as older builds saved it around skill instructions.
+// Independent of today's wording: a new wording must not lose these records.
+const SAVED_SKILLS_CONTRIBUTION_OPEN: &str = "<turn_context_contribution index=\"";
+const SAVED_SKILLS_CONTRIBUTION_PREAMBLE: &str = "\">\nCurrent contribution for this source; replaces earlier values with the same index.\n";
+const SAVED_SKILLS_CONTRIBUTION_CLOSE: &str = "\n</turn_context_contribution>";
+
 fn all_retired_text(content: &[ContentItem], retired: fn(&str) -> bool) -> bool {
     !content.is_empty()
         && content.iter().all(|part| {
@@ -113,14 +119,14 @@ pub(in crate::stable_context) fn retired_developer_notice(text: &str) -> bool {
     }
     // The skills extension supplied a developer capability. Match exactly
     // one host-rendered contribution, not a quote in another source's body.
-    let Some(rest) = text.strip_prefix("<turn_context_contribution index=\"") else {
+    let Some(rest) = text.strip_prefix(SAVED_SKILLS_CONTRIBUTION_OPEN) else {
         return false;
     };
-    let Some((index, body)) = rest.split_once("\">\nCurrent contribution for this source; replaces earlier values with the same index.\n") else {
+    let Some((index, body)) = rest.split_once(SAVED_SKILLS_CONTRIBUTION_PREAMBLE) else {
         return false;
     };
     index.parse::<usize>().is_ok_and(|n| n.to_string() == index)
-        && body.strip_suffix("\n</turn_context_contribution>").is_some_and(|body| {
+        && body.strip_suffix(SAVED_SKILLS_CONTRIBUTION_CLOSE).is_some_and(|body| {
             body.starts_with("<extension_skills_instructions>")
                 && body.ends_with("</extension_skills_instructions>")
         })

@@ -29,6 +29,8 @@ use crate::context::PersonalitySpecInstructions;
 use crate::context::UserInstructions;
 use crate::context::desktop_instructions;
 use crate::context::world_state::EnvironmentTimeState;
+use crate::stable_context::turn_contribution;
+use crate::stable_context::turn_contribution::parse_turn_contribution;
 pub(super) use crate::stable_context::replayed::retired_developer_notice;
 pub(super) use crate::stable_context::replayed::retired_instructions;
 pub(super) use crate::stable_context::replayed::retired_plugin_hint;
@@ -114,17 +116,8 @@ pub(super) fn classify_stable_text(role: &str, text: &str) -> Option<StableTextC
     }
 
     if matches!(role, "developer" | "user")
-        && let Some(rest) = text.strip_prefix("<turn_context_contribution index=\"")
-        && let Some((index, suffix)) = rest.split_once('"')
-        && let Ok(index) = index.parse::<usize>()
+        && let Some((index, payload)) = parse_turn_contribution(text)
     {
-        let payload = if suffix == " state=\"removed\" />" {
-            StablePayload::Removed
-        } else if suffix.starts_with(">\n") && suffix.ends_with("\n</turn_context_contribution>") {
-            StablePayload::Inline
-        } else {
-            return None;
-        };
         return Some(StableTextClassification {
             slot: StableContextSlot::TurnContribution(index),
             payload,
@@ -232,7 +225,7 @@ pub(super) fn known_open_marker_kind(text: &str) -> Option<StableContextKind> {
             (user_context::ENVIRONMENT_TIME.0, StableContextKind::Environment),
             (REPOSITORY_OBSERVATION.0, StableContextKind::RepositoryObservation),
             ("<configured_developer_instructions", StableContextKind::DeveloperInstructions),
-            ("<turn_context_contribution", StableContextKind::TurnContribution),
+            (turn_contribution::OPEN_MARKER, StableContextKind::TurnContribution),
             ("<multi_agent_usage_hint", StableContextKind::MultiAgentUsageHint),
         ])
         .find_map(|(marker, kind)| text.starts_with(marker).then_some(kind))

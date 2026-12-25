@@ -33,7 +33,7 @@ pub(super) fn retained_contributions(
         else {
             continue;
         };
-        let marker = format!("<turn_context_contribution index=\"{index}\">");
+        let marker = crate::stable_context::turn_contribution_open_tag(index);
         let retained = retained_history
             .raw_items()
             .iter()
