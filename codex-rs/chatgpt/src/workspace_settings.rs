@@ -3,12 +3,12 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use codex_backend_client::backend_request_url;
+use codex_backend_client::get_json_with_recovery;
 use codex_core::config::Config;
+use codex_http_client::ClientRouteClass;
 use codex_login::CodexAuth;
+use codex_login::default_client::create_client_pool;
 use serde::Deserialize;
-
-use crate::chatgpt_client::chatgpt_get_request;
-use crate::chatgpt_client::chatgpt_http_clients;
 
 mod cache;
 
@@ -52,12 +52,12 @@ async fn fetch_codex_plugins_enabled(
     account_id: &str,
 ) -> anyhow::Result<bool> {
     let encoded_account_id = encode_path_segment(account_id);
-    let http_clients = chatgpt_http_clients(config);
+    let http_clients = create_client_pool(config.http_client_factory(), ClientRouteClass::Api);
     let url = backend_request_url(
         &config.chatgpt_base_url,
         &format!("/accounts/{encoded_account_id}/settings"),
     )?;
-    let settings: WorkspaceSettingsResponse = chatgpt_get_request(
+    let settings: WorkspaceSettingsResponse = get_json_with_recovery(
         &url,
         auth,
         None,

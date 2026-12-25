@@ -1,18 +1,18 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::chatgpt_client::chatgpt_get_request;
-use crate::chatgpt_client::chatgpt_http_clients;
-
 use codex_backend_client::backend_request_url;
+use codex_backend_client::get_json_with_recovery;
 use codex_connectors::AppInfo;
 use codex_connectors::ConnectorDirectoryCacheContext;
 use codex_connectors::DirectoryListResponse;
 use codex_connectors::merge::merge_plugin_connectors;
 use codex_core::config::Config;
 use codex_core_plugins::chatgpt_account_scope;
+use codex_http_client::ClientRouteClass;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
+use codex_login::default_client::create_client_pool;
 use codex_plugin::AppConnectorId;
 
 const DIRECTORY_CONNECTORS_TIMEOUT: Duration = Duration::from_secs(60);
@@ -42,7 +42,7 @@ pub async fn list_connector_directory(
         .auth()
         .await
         .ok_or_else(|| anyhow::anyhow!("ChatGPT auth not available"))?;
-    let http_clients = chatgpt_http_clients(config);
+    let http_clients = create_client_pool(config.http_client_factory(), ClientRouteClass::Api);
     let chatgpt_base_url = config.chatgpt_base_url.clone();
     let cache_context = connector_directory_cache_context(config, &auth);
     let connectors = codex_connectors::list_connector_directory(
@@ -54,7 +54,7 @@ pub async fn list_connector_directory(
             let chatgpt_base_url = chatgpt_base_url.clone();
             async move {
                 let url = backend_request_url(&chatgpt_base_url, &path)?;
-                chatgpt_get_request::<DirectoryListResponse>(
+                get_json_with_recovery::<DirectoryListResponse>(
                     &url,
                     &auth,
                     Some(&auth_manager),

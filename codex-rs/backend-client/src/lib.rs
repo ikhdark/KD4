@@ -13,6 +13,7 @@ pub use client::RequestError;
 pub use client::ThreadUsage;
 pub use client::ThreadUsageBreakdownGroup;
 pub use client::backend_request_url;
+pub use client::get_json_with_recovery;
 pub use client::task_details_url;
 pub use client::profile::AccountProfile;
 pub use client::profile::ProfileIdentity;

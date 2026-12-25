@@ -1,10 +1,9 @@
-use codex_core::config::Config;
-use codex_http_client::ClientRouteClass;
+//! Owns a signed-in GET that recovers from a rejected login within one deadline.
+
 use codex_http_client::ERROR_BODY_TIMEOUT;
 use codex_http_client::RouteAwareClientPool;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
-use codex_login::default_client::create_client_pool;
 
 use anyhow::Context;
 use serde::de::DeserializeOwned;
@@ -19,7 +18,9 @@ const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 
 /// One read budget includes transport, credential recovery, retries and body collection.
 /// If no auth manager owns the caller's snapshot, issue just the original request.
-pub(crate) async fn chatgpt_get_request<T: DeserializeOwned>(
+/// A result fetched for an account that was replaced meanwhile is refused.
+/// Only for reads: the request can be sent more than once.
+pub async fn get_json_with_recovery<T: DeserializeOwned>(
     url: &str,
     auth: &CodexAuth,
     auth_manager: Option<&Arc<AuthManager>>,
@@ -103,7 +104,7 @@ pub(crate) async fn chatgpt_get_request<T: DeserializeOwned>(
             }
         };
         drop(response);
-        if codex_model_provider::is_http_authentication_failure(
+        if codex_api::is_http_authentication_failure(
             status,
             Some(&headers),
             Some(&String::from_utf8_lossy(&body)),
@@ -137,8 +138,3 @@ pub(crate) async fn chatgpt_get_request<T: DeserializeOwned>(
         );
     }
 }
-
-pub(crate) fn chatgpt_http_clients(config: &Config) -> RouteAwareClientPool {
-    create_client_pool(config.http_client_factory(), ClientRouteClass::Api)
-}
-

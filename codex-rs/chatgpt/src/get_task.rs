@@ -1,11 +1,11 @@
 use std::time::Duration;
 
+use codex_backend_client::get_json_with_recovery;
 use codex_backend_client::task_details_url;
 use codex_core::config::Config;
+use codex_http_client::ClientRouteClass;
 use codex_login::AuthManager;
-
-use crate::chatgpt_client::chatgpt_get_request;
-use crate::chatgpt_client::chatgpt_http_clients;
+use codex_login::default_client::create_client_pool;
 
 /// Task details as modeled for `codex cloud`, so `codex apply` finds the same diff.
 pub use codex_backend_client::CodeTaskDetailsResponse as GetTaskResponse;
@@ -18,8 +18,8 @@ pub(crate) async fn get_task(config: &Config, task_id: String) -> anyhow::Result
         .auth()
         .await
         .ok_or_else(|| anyhow::anyhow!("ChatGPT auth not available"))?;
-    let http_clients = chatgpt_http_clients(config);
-    let details: GetTaskResponse = chatgpt_get_request(
+    let http_clients = create_client_pool(config.http_client_factory(), ClientRouteClass::Api);
+    let details: GetTaskResponse = get_json_with_recovery(
         &url,
         &auth,
         Some(&auth_manager),

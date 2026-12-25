@@ -1130,6 +1130,7 @@ dependencies = [
  "http",
  "serde",
  "serde_json",
+ "tokio",
  "url",
 ]
 
@@ -1169,11 +1170,9 @@ dependencies = [
  "codex-git-utils",
  "codex-http-client",
  "codex-login",
- "codex-model-provider",
  "codex-plugin",
  "codex-utils-cli",
  "serde",
- "serde_json",
  "tokio",
  "tracing",
 ]
