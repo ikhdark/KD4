@@ -1,53 +1,38 @@
 use crate::request_processors::outcome::{PhaseOutcome, finish_phase};
 use super::ParsedThreadId;
 use super::ThreadRequestProcessor;
-use super::pages::build_thread_resume_initial_turns_page;
-use super::pages::normalize_thread_turns_status;
-use super::pages::omit_initial_turn_timing;
-use super::persisted_settings::persisted_permission_profile_for_config;
+use super::persisted_settings::ReconstructedConfig;
 use super::persisted_settings::persisted_settings_fallback;
-use super::persisted_settings::persisted_settings_override_mask;
-use super::persisted_settings::seed_persisted_approval_policy;
 use super::request_phase_observation;
 use super::resume_live::RunningThreadResumeResult;
-use super::resume_source::prepare_resume_response_history;
+use super::resume_publication::ResumedThread;
+use super::resume_source::parent_not_loaded_error;
 use super::resume_source::resume_parent_dependency;
+use super::resume_view::ResumeView;
 use super::should_finalize_failed_thread_setup;
-use super::thread_invalid_request;
 use super::verify_prepared_thread_identity;
-use codex_app_server_protocol_types::ThreadErrorReason;
-use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_protocol::persisted_thread_settings::reduce_persisted_thread_settings;
 use crate::request_processors::AbsolutePathBuf;
 use crate::request_processors::Arc;
 use crate::request_processors::CodexErr;
 use crate::request_processors::CodexThread;
 use crate::request_processors::ConnectionRequestId;
-use crate::request_processors::EnsureConversationListenerResult;
-use crate::request_processors::InitialHistory;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::NewThread;
 use crate::request_processors::Result;
-use crate::request_processors::SessionConfiguredEvent;
 use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadResumeParams;
-use crate::request_processors::ThreadResumeResponse;
-use crate::request_processors::ThreadStatus;
 use crate::request_processors::config_errors::ConfigLoadResultExt;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::request_processors::is_config_generation_changed;
 use crate::request_processors::resolve_runtime_workspace_roots;
-use crate::request_processors::send_thread_token_usage_update_to_connection;
-use crate::request_processors::set_thread_status_and_interrupt_stale_turns;
-use crate::request_processors::thread_access::set_app_server_client_info;
-use crate::request_processors::thread_response_active_permission_profile;
 use crate::request_processors::warn;
 
 const MAX_THREAD_RESUME_CONFIG_ATTEMPTS: usize = 3;
 
 impl ThreadRequestProcessor {
-    async fn rollback_failed_resumed_thread(
+    pub(super) async fn rollback_failed_resumed_thread(
         &self,
         thread_id: ThreadId,
         thread: &Arc<CodexThread>,
@@ -258,7 +243,7 @@ impl ThreadRequestProcessor {
             .map(AbsolutePathBuf::to_path_buf)
             .or_else(|| thread_history.session_cwd());
         let runtime_workspace_roots = runtime_workspace_roots.map(resolve_runtime_workspace_roots);
-        let mut typesafe_overrides = self.build_thread_config_overrides(
+        let typesafe_overrides = self.build_thread_config_overrides(
             model,
             service_tier,
             cwd,
@@ -269,62 +254,23 @@ impl ThreadRequestProcessor {
             developer_instructions,
             personality,
         );
-        let explicit_overrides = persisted_settings_override_mask(
-            request_overrides.as_ref(),
-            &typesafe_overrides,
-            &self.config_manager.current_cli_overrides(),
-        );
-        seed_persisted_approval_policy(
-            &mut typesafe_overrides,
-            &reduced_settings,
-            &explicit_overrides,
-        );
-
-        // Derive a Config using the same logic as new conversation, honoring overrides if provided.
-        let config_phase = request_phase_observation(diagnostic_operation, "thread_resume_config_resolution");
-        let policy_generation = self.config_manager.policy_generation();
-        let config = self
-            .config_manager
-            .load_for_cwd_with_persisted_permissions(
+        let ReconstructedConfig {
+            config,
+            policy_generation,
+            explicit_overrides,
+        } = self
+            .load_reconstructed_config(
                 request_overrides,
                 typesafe_overrides,
+                &reduced_settings,
                 history_cwd,
-                persisted_permission_profile_for_config(&reduced_settings, &explicit_overrides),
+                diagnostic_operation,
             )
-            .await
-            .map_config_load_error();
-        finish_phase(config_phase, PhaseOutcome::Loaded.for_result(&config));
-        let config = config?;
+            .await?;
 
         let response_history_build = request_phase_observation(diagnostic_operation, "thread_resume_history_projection");
-        let project_history = |thread_history| {
-            let page = initial_turns_page.clone();
-            tokio::task::spawn_blocking(move || {
-                let prepared = prepare_resume_response_history(thread_history, include_turns, page.as_ref())?;
-                let paged_usage = if !include_turns && page.is_some() {
-                    crate::request_processors::token_usage_replay::snapshot_without_turns(
-                        prepared.0.get_rollout_items(),
-                    )
-                } else {
-                    None
-                };
-                Ok::<_, JSONRPCErrorError>((prepared, paged_usage))
-            })
-        };
-        let prepared = if include_turns
-            || initial_turns_page.is_some()
-            || matches!(&thread_history, InitialHistory::Forked(_))
-        {
-            project_history(thread_history)
-            .await
-            .map_err(|error| internal_error(format!("thread resume history projection failed: {error}")))
-            .and_then(std::convert::identity)
-        } else {
-            prepare_resume_response_history(thread_history, include_turns, None)
-                .map(|prepared| (prepared, None))
-        };
-        let ((thread_history, mut response_history, mut prepared_initial_turns_page), mut paged_usage) =
-            match prepared {
+        let (thread_history, view) =
+            match ResumeView::prepare(thread_history, include_turns, initial_turns_page).await {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     self.outgoing.send_error(request_id, error).await;
@@ -442,199 +388,22 @@ impl ThreadRequestProcessor {
                     }
                     return Ok(());
                 }
-                if let Err(err) = set_app_server_client_info(
-                    codex_thread.as_ref(),
-                    app_server_client_name,
-                    app_server_client_version,
-                )
-                .await
-                {
-                    self.rollback_failed_resumed_thread(
-                        thread_id,
-                        &codex_thread,
-                        was_already_running,
-                    )
-                    .await;
-                    self.outgoing.send_error(request_id, err).await;
-                    return Ok(());
-                }
-                let instruction_sources = codex_thread.legacy_instruction_sources().await;
-                let SessionConfiguredEvent { rollout_path, .. } = session_configured;
-                match self
-                    .ensure_conversation_listener(thread_id, request_id.connection_id, false)
-                    .await
-                {
-                    Ok(EnsureConversationListenerResult::Attached) => {}
-                    Ok(EnsureConversationListenerResult::ConnectionClosed) => {
-                        crate::request_processors::thread_lifecycle::supervise_unsubscribed_thread(
-                            self.listener_task_context(), thread_id, Arc::clone(&codex_thread),
-                        ).await?;
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        self.rollback_failed_resumed_thread(
-                            thread_id,
-                            &codex_thread,
-                            was_already_running,
-                        )
-                        .await;
-                        self.outgoing.send_error(request_id, error).await;
-                        return Ok(());
-                    }
-                }
-
-                let response_projection = request_phase_observation(diagnostic_operation, "thread_resume_response_projection");
-                let response_thread = async {
-                    // The writer validated the prepared prefix before activation.
-                    // Recovery may then have appended turns, items or terminal
-                    // events. Refresh the page, its cursor and usage together.
-                    if resume_source_thread.is_some()
-                        && (include_turns || initial_turns_page.is_some())
-                        && let Some(history) = codex_thread.history_after_startup_recovery()
-                            .await.map_err(|error| format!("could not read recovered history: {error}"))?
-                    {
-                        let recovered = InitialHistory::Resumed(crate::request_processors::ResumedHistory {
-                            conversation_id: thread_id,
-                            history: Arc::new(history.items),
-                            rollout_path: rollout_path.clone(),
-                            diagnostic_origins: history.diagnostic_origins,
-                        });
-                        let ((_, response, page), usage) = project_history(recovered)
-                            .await
-                            .map_err(|error| format!("recovered history projection failed: {error}"))?
-                            .map_err(|error| error.message)?;
-                        response_history = response;
-                        prepared_initial_turns_page = page;
-                        paged_usage = usage;
-                    }
-                    self.load_thread_from_resume_source_or_send_internal(
-                        thread_id,
-                        codex_thread.as_ref(),
-                        &mut response_history,
-                        rollout_path.as_deref(),
-                        resume_source_thread,
-                        include_turns,
-                    ).await
-                }.await;
-                finish_phase(response_projection, PhaseOutcome::Loaded.for_result(&response_thread));
-                let (mut thread, token_usage_snapshot) = match response_thread {
-                    Ok(thread) => thread,
-                    Err(message) => {
-                        self.rollback_failed_resumed_thread(
-                            thread_id,
-                            &codex_thread,
-                            was_already_running,
-                        )
-                        .await;
-                        self.outgoing
-                            .send_error(request_id, internal_error(message))
-                            .await;
-                        return Ok(());
-                    }
-                };
-                thread.thread_source = codex_thread.config_snapshot().await.thread_source;
-
-                set_thread_status_and_interrupt_stale_turns(
-                    &mut thread,
-                    ThreadStatus::Idle,
-                    /*live_turn_id*/ None,
-                );
-                self.thread_watch_manager.upsert_thread(&thread).await;
-                let config_snapshot = codex_thread.config_snapshot().await;
-                let active_permission_profile = thread_response_active_permission_profile(
-                    config_snapshot.active_permission_profile,
-                );
-                let permission_profile = config_snapshot.permission_profile.clone();
-                let initial_turns_page = if let Some(mut page) = prepared_initial_turns_page {
-                    normalize_thread_turns_status(&mut page.data, None);
-                    Some(page)
-                } else if let Some(params) = initial_turns_page.as_ref() {
-                    // Page-only resumes are prepared with the integrity-checked
-                    // snapshot. Full resumes can page their normalized turns.
-                    match build_thread_resume_initial_turns_page(&thread.turns, params) {
-                        Ok(page) => Some(page),
-                        Err(error) => {
-                            self.rollback_failed_resumed_thread(
-                                thread_id,
-                                &codex_thread,
-                                was_already_running,
-                            )
-                            .await;
-                            self.outgoing.send_error(request_id, error).await;
-                            return Ok(());
-                        }
-                    }
-                } else {
-                    None
-                };
-                let thread_originator = config_snapshot.originator.clone();
-                let response = ThreadResumeResponse {
-                    thread,
-                    model: session_configured.model,
-                    model_provider: OPENAI_PROVIDER_ID.to_string(),
-                    service_tier: session_configured.service_tier,
-                    cwd: session_configured.cwd,
-                    runtime_workspace_roots: config_snapshot.workspace_roots,
-                    instruction_sources,
-                    approval_policy: session_configured.approval_policy.into(),
-                    approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
-                    sandbox: None,
-                    permission_profile,
-                    active_permission_profile,
-                    reasoning_effort: session_configured.reasoning_effort,
-                    initial_turns_page: initial_turns_page.map(omit_initial_turn_timing),
-                };
-
-                let connection_id = request_id.connection_id;
-                if dynamic_tool_executor
-                    && !self.outgoing.register_dynamic_tool_owner(thread_id, connection_id).await
-                {
-                    return Ok(());
-                }
-                // Setup is now committed. Keep the exact thread's delivery
-                // ownership through the response, usage and idle finalization.
-                let delivery = _thread_list_state_permit
-                    .finish_with_delivery(&self.thread_list_state_permit, thread_id);
-                let processor = self.clone();
-                self.background_tasks
-                    .spawn(async move {
-                        let (_resume_identity, _delivery) = (_thread_list_state_permit, delivery);
-                        processor
-                            .outgoing
-                            .send_response_with_thread_originator(
-                                request_id,
-                                response,
-                                thread_originator,
-                            )
-                            .await;
-                        if let Some(token_usage_snapshot) = token_usage_snapshot.or(paged_usage) {
-                            // The client needs restored usage before it starts another turn.
-                            // Sending after the response preserves JSON-RPC request ordering while
-                            // still filling the status line before the next turn lifecycle begins.
-                            send_thread_token_usage_update_to_connection(
-                                &processor.outgoing,
-                                connection_id,
-                                thread_id,
-                                token_usage_snapshot,
-                            )
-                            .await;
-                        }
-                        codex_thread.emit_thread_idle_lifecycle_if_idle().await;
-                    })
-                    .await
-                    .map_err(|error| {
-                        internal_error(format!("resume finalization failed: {error}"))
-                    })?;
+                self.publish_resumed_thread(ResumedThread {
+                    request_id,
+                    thread_id,
+                    codex_thread,
+                    session_configured,
+                    resume_source_thread,
+                    view,
+                    app_server_client: (app_server_client_name, app_server_client_version),
+                    dynamic_tool_executor,
+                    thread_list_state_permit: _thread_list_state_permit,
+                    diagnostic_operation,
+                })
+                .await?;
             }
             Err(err @ CodexErr::ResumeParentNotLoaded(parent_id)) => {
-                let mut error = thread_invalid_request(
-                    format!("error resuming thread: {err}"),
-                    ThreadErrorReason::ParentNotLoaded,
-                );
-                if let Some(serde_json::Value::Object(data)) = error.data.as_mut() {
-                    data.insert("parentThreadId".to_string(), serde_json::json!(parent_id));
-                }
-                return Err(error);
+                return Err(parent_not_loaded_error(&err, parent_id));
             }
             Err(err) => {
                 let error = internal_error(format!("error resuming thread: {err}"));

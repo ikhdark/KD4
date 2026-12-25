@@ -1,10 +1,19 @@
+use super::ThreadRequestProcessor;
+use super::request_phase_observation;
 use codex_core::config::PermissionProfileSnapshot;
 use codex_protocol::persisted_thread_settings::PersistedThreadSettings;
 use codex_protocol::persisted_thread_settings::PersistedThreadSettingsOverrideMask;
 use crate::request_processors::AbsolutePathBuf;
+use crate::request_processors::Config;
 use crate::request_processors::ConfigOverrides;
 use crate::request_processors::HashMap;
+use crate::request_processors::JSONRPCErrorError;
+use crate::request_processors::PathBuf;
+use crate::request_processors::Result;
 use crate::request_processors::StoredThread;
+use crate::request_processors::config_errors::ConfigLoadResultExt;
+use crate::request_processors::outcome::PhaseOutcome;
+use crate::request_processors::outcome::finish_phase;
 
 pub(super) fn persisted_settings_fallback(stored_thread: &StoredThread) -> PersistedThreadSettings {
     PersistedThreadSettings {
@@ -40,7 +49,7 @@ fn raw_override_contains(
     })
 }
 
-pub(super) fn persisted_settings_override_mask(
+fn persisted_settings_override_mask(
     request_overrides: Option<&HashMap<String, serde_json::Value>>,
     typesafe_overrides: &ConfigOverrides,
     cli_overrides: &[(String, codex_config::TomlValue)],
@@ -73,7 +82,7 @@ pub(super) fn persisted_settings_override_mask(
 
 /// Config loading validates approval requirements before reconstruction. Seed it
 /// from saved state only when the current invocation did not override approval.
-pub(super) fn seed_persisted_approval_policy(
+fn seed_persisted_approval_policy(
     typesafe_overrides: &mut ConfigOverrides,
     settings: &PersistedThreadSettings,
     explicit_overrides: &PersistedThreadSettingsOverrideMask,
@@ -89,7 +98,7 @@ pub(super) fn seed_persisted_approval_policy(
 /// invocation selected permissions explicitly. The persisted name and its
 /// policy were captured together; do not resolve the name against today's
 /// config. Session reconstruction still applies the complete saved state.
-pub(super) fn persisted_permission_profile_for_config(
+fn persisted_permission_profile_for_config(
     settings: &PersistedThreadSettings,
     explicit_overrides: &PersistedThreadSettingsOverrideMask,
 ) -> Option<PermissionProfileSnapshot> {
@@ -107,4 +116,55 @@ pub(super) fn persisted_permission_profile_for_config(
         }
         None => PermissionProfileSnapshot::legacy(permission_profile),
     })
+}
+
+pub(super) struct ReconstructedConfig {
+    pub(super) config: Config,
+    /// The policy the config was loaded under; validate it before and after activation.
+    pub(super) policy_generation: u64,
+    pub(super) explicit_overrides: PersistedThreadSettingsOverrideMask,
+}
+
+impl ThreadRequestProcessor {
+    /// Only a resume passes `diagnostic_operation`; a fork does not time this phase.
+    pub(super) async fn load_reconstructed_config(
+        &self,
+        request_overrides: Option<HashMap<String, serde_json::Value>>,
+        mut typesafe_overrides: ConfigOverrides,
+        reduced_settings: &PersistedThreadSettings,
+        history_cwd: Option<PathBuf>,
+        diagnostic_operation: Option<&str>,
+    ) -> Result<ReconstructedConfig, JSONRPCErrorError> {
+        let explicit_overrides = persisted_settings_override_mask(
+            request_overrides.as_ref(),
+            &typesafe_overrides,
+            &self.config_manager.current_cli_overrides(),
+        );
+        seed_persisted_approval_policy(
+            &mut typesafe_overrides,
+            reduced_settings,
+            &explicit_overrides,
+        );
+
+        // Derive a Config using the same logic as new conversation, honoring overrides if provided.
+        let config_phase = request_phase_observation(diagnostic_operation, "thread_resume_config_resolution");
+        let policy_generation = self.config_manager.policy_generation();
+        let config = self
+            .config_manager
+            .load_for_cwd_with_persisted_permissions(
+                request_overrides,
+                typesafe_overrides,
+                history_cwd,
+                persisted_permission_profile_for_config(reduced_settings, &explicit_overrides),
+            )
+            .await
+            .map_config_load_error();
+        finish_phase(config_phase, PhaseOutcome::Loaded.for_result(&config));
+        let config = config?;
+        Ok(ReconstructedConfig {
+            config,
+            policy_generation,
+            explicit_overrides,
+        })
+    }
 }

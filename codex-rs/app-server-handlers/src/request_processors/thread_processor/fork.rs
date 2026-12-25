@@ -1,10 +1,8 @@
 use super::ParsedThreadId;
 use super::ThreadRequestProcessor;
 use super::core_thread_write_error;
-use super::persisted_settings::persisted_permission_profile_for_config;
+use super::persisted_settings::ReconstructedConfig;
 use super::persisted_settings::persisted_settings_fallback;
-use super::persisted_settings::persisted_settings_override_mask;
-use super::persisted_settings::seed_persisted_approval_policy;
 use super::projection::set_thread_name_from_title;
 use super::should_finalize_failed_thread_setup;
 use super::verify_prepared_thread_identity;
@@ -127,7 +125,7 @@ impl ThreadRequestProcessor {
 
         let request_overrides = cli_overrides;
         let runtime_workspace_roots = runtime_workspace_roots.map(resolve_runtime_workspace_roots);
-        let mut typesafe_overrides = self.build_thread_config_overrides(
+        let typesafe_overrides = self.build_thread_config_overrides(
             model,
             service_tier,
             cwd,
@@ -138,28 +136,19 @@ impl ThreadRequestProcessor {
             developer_instructions,
             /*personality*/ None,
         );
-        let explicit_overrides = persisted_settings_override_mask(
-            request_overrides.as_ref(),
-            &typesafe_overrides,
-            &self.config_manager.current_cli_overrides(),
-        );
-        seed_persisted_approval_policy(
-            &mut typesafe_overrides,
-            &reduced_settings,
-            &explicit_overrides,
-        );
-        // Derive a Config using the same logic as new conversation, honoring overrides if provided.
-        let policy_generation = self.config_manager.policy_generation();
-        let config = self
-            .config_manager
-            .load_for_cwd_with_persisted_permissions(
+        let ReconstructedConfig {
+            config,
+            policy_generation,
+            explicit_overrides,
+        } = self
+            .load_reconstructed_config(
                 request_overrides,
                 typesafe_overrides,
+                &reduced_settings,
                 history_cwd,
-                persisted_permission_profile_for_config(&reduced_settings, &explicit_overrides),
+                /*diagnostic_operation*/ None,
             )
-            .await
-            .map_config_load_error()?;
+            .await?;
 
         // Preparation can overlap unrelated mutations. Revalidate the source
         // and inherited project under publication admission before activation.

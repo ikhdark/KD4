@@ -11,6 +11,7 @@ use super::unsupported_thread_store_operation;
 use codex_app_server_protocol_types::ThreadErrorData;
 use codex_app_server_protocol_types::ThreadErrorReason;
 use crate::request_processors::Arc;
+use crate::request_processors::CodexErr;
 use crate::request_processors::CodexThread;
 use crate::request_processors::InitialHistory;
 use crate::request_processors::JSONRPCErrorError;
@@ -516,4 +517,16 @@ pub(super) fn resume_parent_dependency(error: &JSONRPCErrorError) -> Option<Thre
         return None;
     }
     ThreadId::from_string(data.get("parentThreadId")?.as_str()?).ok()
+}
+
+/// `resume_parent_dependency` reads the parent back from this error.
+pub(super) fn parent_not_loaded_error(err: &CodexErr, parent_id: ThreadId) -> JSONRPCErrorError {
+    let mut error = thread_invalid_request(
+        format!("error resuming thread: {err}"),
+        ThreadErrorReason::ParentNotLoaded,
+    );
+    if let Some(serde_json::Value::Object(data)) = error.data.as_mut() {
+        data.insert("parentThreadId".to_string(), serde_json::json!(parent_id));
+    }
+    error
 }
