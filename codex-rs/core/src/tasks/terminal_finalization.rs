@@ -405,7 +405,7 @@ impl Session {
             .clear_pending_for_turn_state(finalization.turn_state.as_ref())
             .await;
         let restart_for_terminal_outcome =
-            matches!(finalization.outcome, TurnTerminalOutcome::Aborted(TurnAbortReason::Interrupted))
+            finalization.abort_reason == Some(TurnAbortReason::Interrupted)
                 || finalization.outcome.left_input_for_next_turn();
         self.publish_terminal_outcome(
             finalization,
