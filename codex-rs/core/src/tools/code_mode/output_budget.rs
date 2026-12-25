@@ -52,4 +52,17 @@ impl CodeModeService {
         let admission = self.lock_packets();
         admission.metrics(cell_id).and_then(|metrics| metrics.output_budget)
     }
+
+    /// How many tokens of the cell one nested result may take.
+    pub(super) fn nested_result_budget(&self, cell_id: &str) -> usize {
+        // Earlier prints must not erase a later command's JavaScript result. The
+        // outer projection bounds and retains the combined printed output; shrinking
+        // the tool result here can discard small, unspilled output before it reaches
+        // that boundary. Keep the cell-sized per-result cap and envelope reserve.
+        self.output_budget(cell_id)
+            .unwrap_or(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
+            .min(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
+            * 4
+            / 5
+    }
 }

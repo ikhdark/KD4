@@ -1,11 +1,15 @@
 //! Owns storing the full result of a nested call.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use codex_code_mode::CellId;
 use codex_code_mode::command_outcome::CommandOutcome;
 use codex_protocol::artifact::script_pages::MAX_INLINE_RUNTIME_RESULT_BYTES;
 use codex_protocol::tool_failure::ToolExecutionState;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ToolName;
+use codex_tools::ToolOutputOutcome;
 use futures::FutureExt;
 use serde_json::Value as JsonValue;
 
@@ -13,7 +17,9 @@ use super::compaction::is_complete_structured_read;
 use super::compaction::is_complete_text_read;
 use super::preview::bounded_failed_nested_text;
 use super::super::ExecContext;
+use super::super::operation_evidence;
 use super::super::packet_admission::InlineResult;
+use crate::tool_history::SourceDependencyV1;
 
 pub(super) const INLINE_RECOVERY_BYTES: u64 = 2 * 1024;
 
@@ -254,6 +260,198 @@ pub(in crate::tools::code_mode) async fn settle_packet_recovery(
                 message: format!("Settled retained result for closed Code Mode cell {cell_id}: {settlement}. Do not replay effects."),
             })).await;
     }
+}
+
+/// A returned result, with the bounded preview and the artifact its owner made.
+pub(in crate::tools::code_mode) struct SettledResult<'a> {
+    pub(in crate::tools::code_mode) result_value: JsonValue,
+    pub(in crate::tools::code_mode) result_bytes: usize,
+    pub(in crate::tools::code_mode) nested_failed: bool,
+    pub(in crate::tools::code_mode) retained_output: &'a str,
+    pub(in crate::tools::code_mode) output_truncated: bool,
+    pub(in crate::tools::code_mode) outcome: ToolOutputOutcome,
+    pub(in crate::tools::code_mode) retained_artifact: Option<(String, String, u64)>,
+    pub(in crate::tools::code_mode) source_dependencies: Option<&'a BTreeSet<SourceDependencyV1>>,
+    pub(in crate::tools::code_mode) native_read_without_hooks: bool,
+}
+
+pub(in crate::tools::code_mode) struct StoredResult {
+    pub(in crate::tools::code_mode) result_value: Arc<JsonValue>,
+    /// Stands in for a result that is too large for the transport.
+    pub(in crate::tools::code_mode) large_result_receipt: Option<JsonValue>,
+    pub(in crate::tools::code_mode) oversized: bool,
+    pub(in crate::tools::code_mode) exact_operation_result: Option<operation_evidence::ExactResultArtifact>,
+    /// Storage work that the operation receipt must follow.
+    pub(in crate::tools::code_mode) preceding: Option<futures::future::BoxFuture<'static, ()>>,
+}
+
+pub(in crate::tools::code_mode) async fn retain_settled_result(
+    identity: operation_evidence::CallIdentity<'_>,
+    packet_ordinal: usize,
+    dispatch_state: &crate::tools::context::ToolDispatchState,
+    settled: SettledResult<'_>,
+) -> StoredResult {
+    let operation_evidence::CallIdentity {
+        exec, cell_id, call_id: nested_call_id, parent_call_id: parent_tool_call_id, tool_name, native_name, ..
+    } = identity;
+    let SettledResult {
+        mut result_value, result_bytes, nested_failed, retained_output, output_truncated,
+        outcome, retained_artifact, source_dependencies, native_read_without_hooks,
+    } = settled;
+    // Source evidence may outlive the packet; retain its independent pin when
+    // it cannot use a compact native read receipt or a small inline observation.
+    let compact_source_read =
+        native_name == Some("read_file") && result_value["source_sha256"].is_string();
+    let source_parent = parent_tool_call_id
+        .filter(|_| source_dependencies.is_some_and(|dependencies| !dependencies.is_empty()));
+    let needs_source_pin = source_parent.is_some()
+        && result_bytes > 4_096
+        && !compact_source_read;
+    let oversized = result_bytes > MAX_INLINE_RUNTIME_RESULT_BYTES;
+    // Oversized failures need the original structured envelope, not a
+    // producer artifact that may contain only stdout or a different view.
+    let mut recovery_artifact = retained_artifact.filter(|_| !(nested_failed && oversized));
+    let inline_recovery = recovery_artifact.is_none() && !needs_source_pin
+        && exec.session.services.code_mode_service.try_record_inline_packet_recovery(
+            cell_id,
+            packet_ordinal,
+            InlineResult::Script { value: &mut result_value, bytes: result_bytes },
+            || serde_json::json!({
+                "call_id":nested_call_id, "tool_name":tool_name.to_string(),
+                "native_artifact_read":native_read_without_hooks,
+                "failed":nested_failed, "outcome":{"result":null},
+            }),
+        );
+    let defer_retention = recovery_artifact.is_none() && !inline_recovery;
+    // Publish the capability before handing storage to an independent owner.
+    // It remains usable after the runtime cell and packet state are retired.
+    let retention_id = defer_retention.then(crate::tools::command_output_artifact::ToolOutputArtifactId::new);
+    // Only the exact post-wrapper JSON persisted by this call may be shared
+    // with the operation archive. Producer artifacts may contain a different
+    // projection or raw stdout despite being valid script recovery sources.
+    let exact_operation_result: Option<operation_evidence::ExactResultArtifact> =
+        (defer_retention && result_bytes >= operation_evidence::MAX_INLINE_RECEIPT_BYTES)
+            .then(|| Arc::new(std::sync::OnceLock::new()));
+    let retention_owner = retention_id.map(|id| {
+        crate::tools::command_output_artifact::reserve_canonical_retention(
+            &exec.turn.config.codex_home, &exec.session.thread_id.to_string(), id,
+        )
+    });
+    // Reserve a transport-safe representation before the remote bridge tries
+    // encoding. Raw result bytes remain canonical; transport never reruns the
+    // producer or converts its completed success into a frame-size failure.
+    let pending_id = retention_id.map(|id| id.to_string());
+    let large_result_receipt = oversized.then(|| {
+        let artifact = match recovery_artifact.as_ref() {
+            Some((id, sha256, bytes)) => serde_json::json!({
+                "artifact_id":id, "canonical_sha256":sha256, "canonical_bytes":bytes,
+                "canonical_retention":CanonicalRetention::Complete,
+                "recovery":byte_recovery(Some(id), *bytes),
+            }),
+            None => pending_reference(
+                pending_id.as_deref(), result_bytes as u64, RecoveryView::Transport,
+            ),
+        };
+        serde_json::json!({"result_retained":true,"call_id":nested_call_id,
+            "completed":outcome == ToolOutputOutcome::Success,
+            "failed":nested_failed, "outcome":artifact,
+            "notice":"The raw result is retained, not inline. Recover it with bounded read_tool_output selections; do not replay the tool."})
+    });
+    if let Some(id) = pending_id {
+        exec.session.services.code_mode_service.record_packet_recovery(cell_id, packet_ordinal,
+            serde_json::json!({"call_id":nested_call_id,"tool_name":tool_name.to_string(),
+                "outcome":pending_reference(
+                    Some(&id), result_bytes as u64, RecoveryView::Packet,
+                )}));
+    }
+    let result_value = Arc::new(result_value);
+    let retention = (!inline_recovery || source_parent.is_some()).then(|| {
+        let dispatch_aborted = dispatch_state.is_aborted();
+        let exec = exec.clone();
+        let cell_id = cell_id.clone();
+        let nested_call_id = nested_call_id.to_owned();
+        let source_parent = source_parent.map(str::to_owned);
+        let tool_name = tool_name.clone();
+        let result_value = result_value.clone();
+        let retained_output = retained_output.to_owned();
+        let exact_operation_result = exact_operation_result.clone();
+        async move {
+            if let Some(id) = retention_id {
+                let canonical = codex_tools::CanonicalToolResult::json_bytes(&result_value);
+                let artifact =
+                    crate::tools::command_output_artifact::create_canonical_output_artifact_with_id(
+                        &exec.turn.config.codex_home,
+                        &exec.session.thread_id.to_string(),
+                        &canonical,
+                        id,
+                    )
+                    .await;
+                if let Some(owner) = retention_owner {
+                    owner.settle(&artifact);
+                }
+                if artifact.complete
+                    && let Some(id) = artifact.artifact_id()
+                {
+                    exec.session
+                        .register_tool_artifact_origin(
+                            id.clone(),
+                            nested_call_id.clone(),
+                            canonical.exact_bytes,
+                            canonical.sha256.clone(),
+                        )
+                        .await;
+                    let exact = (id, canonical.sha256, canonical.exact_bytes);
+                    if let Some(slot) = exact_operation_result {
+                        let _ = slot.set(exact.clone());
+                    }
+                    recovery_artifact = Some(exact);
+                }
+            }
+            if !inline_recovery {
+                let recovery = if let Some((id, sha256, bytes)) = &recovery_artifact {
+                    artifact_reference(id, sha256, *bytes)
+                } else {
+                    retention_failure(&retained_output, output_truncated)
+                };
+                let settlement = serde_json::json!({"call_id":nested_call_id,"tool_name":tool_name.to_string(),
+                        "failed":nested_failed,
+                        "outcome":recovery});
+                settle_packet_recovery(
+                    &exec, &cell_id, packet_ordinal, settlement, dispatch_aborted,
+                ).await;
+            }
+            if let Some(parent_call_id) = source_parent {
+                let evidence_output = if result_bytes <= 4_096 {
+                    Some(result_value.to_string())
+                } else if compact_source_read {
+                    Some(crate::tool_history::compact_read_evidence(&result_value).to_string())
+                } else {
+                    recovery_artifact.as_ref().map(|(id, _, bytes)| serde_json::json!({
+                        "artifact_id":id, "historical_source":true, "recovery_tool":"read_tool_output",
+                        "selectors":[{"kind":"bytes","start":0,"end":bytes}],
+                    }).to_string())
+                };
+                if let Some(output) = evidence_output {
+                    exec.session
+                        .register_code_mode_nested_evidence(
+                            parent_call_id,
+                            nested_call_id.clone(),
+                            output,
+                        )
+                        .await;
+                }
+            }
+        }
+    });
+    let preceding = if defer_retention {
+        retention.map(FutureExt::boxed)
+    } else {
+        if let Some(retention) = retention {
+            retention.await;
+        }
+        None
+    };
+    StoredResult { result_value, large_result_receipt, oversized, exact_operation_result, preceding }
 }
 
 pub(in crate::tools::code_mode) fn retain_failed_dispatch_result(

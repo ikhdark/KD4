@@ -175,9 +175,38 @@ pub(in crate::tools::code_mode) fn deliver_result(
     Ok(script_result)
 }
 
+/// What JavaScript receives once storage of the settled result is arranged.
+pub(in crate::tools::code_mode) fn settled_script_value(
+    large_result_receipt: Option<JsonValue>,
+    result_value: &JsonValue,
+    nested_call_id: &str,
+    packet_ordinal: usize,
+    native_name: Option<&str>,
+    patch_input_unchanged: bool,
+) -> JsonValue {
+    let mut script_result = large_result_receipt.unwrap_or_else(|| {
+        let value = result_value.clone();
+        if native_name.is_some_and(codex_code_mode::is_command_name) {
+            script_visible_nested_result(value, nested_call_id, packet_ordinal)
+        } else {
+            value
+        }
+    });
+    // Helpers may use a publication for readback or a compensating
+    // mutation only when it belongs to their exact request. Keep the
+    // executed receipt and operation history intact on a hook rewrite.
+    if native_name == Some("apply_patch")
+        && script_result["historical_receipt"] != true
+        && script_result["manifest"].is_array()
+    {
+        script_result["patch_input_unchanged"] = JsonValue::Bool(patch_input_unchanged);
+    }
+    script_result
+}
+
 /// Remove nondeterministic diagnostics, not lifecycle or recovery controls.
 /// The unprojected result has already been retained for session diagnostics.
-pub(in crate::tools::code_mode) fn script_visible_nested_result(
+fn script_visible_nested_result(
     mut value: JsonValue,
     call_id: &str,
     position: usize,

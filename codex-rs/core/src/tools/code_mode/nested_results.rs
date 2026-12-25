@@ -29,14 +29,13 @@ pub(super) use preview::bounded_failed_nested_text;
 pub(super) use preview::bounded_serialized_json;
 pub(super) use preview::retained_nested_output;
 pub(super) use retention::CanonicalRetention;
-pub(super) use retention::RecoveryView;
+pub(super) use retention::SettledResult;
+pub(super) use retention::StoredResult;
 pub(super) use retention::artifact_reference;
 pub(super) use retention::byte_recovery;
-pub(super) use retention::pending_reference;
 pub(super) use retention::retain_bulk_settled_result;
 pub(super) use retention::retain_failed_dispatch_result;
-pub(super) use retention::retention_failure;
-pub(super) use retention::settle_packet_recovery;
+pub(super) use retention::retain_settled_result;
 use preview::ceil_char_boundary;
 use preview::floor_char_boundary;
 use retention::INLINE_RECOVERY_BYTES;
@@ -66,8 +65,6 @@ pub(super) fn nested_result_content_items(
         })
         .collect()
 }
-
-pub(super) use codex_protocol::artifact::script_pages::MAX_INLINE_RUNTIME_RESULT_BYTES;
 
 // Presentation only: never use this projection for a JavaScript tool return.
 fn model_visible_nested_result(tool: &ToolName, value: JsonValue) -> JsonValue {
