@@ -15,21 +15,31 @@ pub(crate) async fn emit_status_affecting_turn_error(
     kind: &'static str,
     message: impl Into<String>,
 ) {
-    let error = CodexErrorInfo::Other;
-    sess.emit_turn_error_lifecycle(turn_context, error.clone())
+    sess.publish_turn_error(turn_context, CodexErrorInfo::Other, message.into())
         .await;
-    sess.send_event(
-        turn_context,
-        EventMsg::Error(ErrorEvent {
-            message: message.into(),
-            codex_error_info: Some(error),
-        }),
-    )
-    .await;
     sess.note_steering(turn_context, "error", kind).await;
 }
 
 impl Session {
+    /// Extensions learn of the error before clients do.
+    pub(in crate::session) async fn publish_turn_error(
+        &self,
+        turn_context: &TurnContext,
+        error: CodexErrorInfo,
+        message: String,
+    ) {
+        self.emit_turn_error_lifecycle(turn_context, error.clone())
+            .await;
+        self.send_event(
+            turn_context,
+            EventMsg::Error(ErrorEvent {
+                message,
+                codex_error_info: Some(error),
+            }),
+        )
+        .await;
+    }
+
     /// Record a terminal CodexErr before the app-server completion notification is reduced.
     pub(crate) fn track_turn_codex_error(&self, turn_context: &TurnContext, error: &CodexErr) {
         self.services
@@ -45,7 +55,11 @@ impl Session {
     /// cancellation. Explicitly tailored user-facing errors remain separate.
     pub(in crate::session) async fn report_turn_codex_error(&self, turn_context: &TurnContext, error: &CodexErr) {
         self.track_turn_codex_error(turn_context, error);
-        self.emit_turn_error_lifecycle(turn_context, error.to_codex_protocol_error()).await;
-        self.send_event(turn_context, EventMsg::Error(error.to_error_event(None))).await;
+        self.publish_turn_error(
+            turn_context,
+            error.to_codex_protocol_error(),
+            error.to_error_event(None).message,
+        )
+        .await;
     }
 }

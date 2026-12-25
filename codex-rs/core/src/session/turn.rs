@@ -68,8 +68,6 @@ use std::sync::Arc;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::CodexErrorInfo;
-use codex_protocol::protocol::ErrorEvent;
-use codex_protocol::protocol::EventMsg;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
@@ -927,15 +925,13 @@ pub(crate) fn run_turn<'a>(
                     // destroy valid siblings or make a retry/resume see different
                     // canonical evidence by guessing which image was rejected.
                     sess.track_turn_codex_error(turn_context.as_ref(), &codex_error);
-                    let error = CodexErrorInfo::BadRequest;
-                    sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone())
-                        .await;
-                    let event = EventMsg::Error(ErrorEvent {
-                        message: "The provider rejected an image but did not identify which one. No images were removed. Please review the attached images before retrying."
+                    sess.publish_turn_error(
+                        &turn_context,
+                        CodexErrorInfo::BadRequest,
+                        "The provider rejected an image but did not identify which one. No images were removed. Please review the attached images before retrying."
                             .to_string(),
-                        codex_error_info: Some(error),
-                    });
-                    sess.send_event(&turn_context, event).await;
+                    )
+                    .await;
                     break;
                 }
                 Err(e) => {

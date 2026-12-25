@@ -12,7 +12,6 @@ use tokio_util::sync::CancellationToken;
 use codex_async_utils::OrCancelExt;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::CodexErrorInfo;
-use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::WarningEvent;
 
@@ -215,12 +214,9 @@ pub(super) async fn stop_on_required_tool(
                 settled_state.mutation_revision, &required_tool_terminal,
             ));
         if !blocked {
-            let error = CodexErrorInfo::Other;
-            sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone()).await;
-            sess.send_event(turn_context, EventMsg::Error(ErrorEvent {
-                message: required_tool_terminal.message.clone(),
-                codex_error_info: Some(error),
-            })).await;
+            sess.publish_turn_error(
+                turn_context, CodexErrorInfo::Other, required_tool_terminal.message.clone(),
+            ).await;
         }
         return Ok(BlockedPlanStop::Finish(TurnTaskResult {
             stop_cause: None,
