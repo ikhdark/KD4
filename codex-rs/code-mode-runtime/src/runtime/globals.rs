@@ -144,6 +144,9 @@ pub(super) fn install_globals<'s>(
     install_console_shim(scope, global)?;
     prepared.text_encoding.run(scope)
         .ok_or_else(|| "failed to install text encoding helpers".to_string())?;
+    // Before the helpers capture JSON.stringify and compare it by identity.
+    prepared.json_stringify.run(scope)
+        .ok_or_else(|| "failed to install exact JSON integers".to_string())?;
     let observe_aggregate = helper_function(scope, "__codex_aggregate_observation",
         super::observation_callbacks::aggregate_observation_callback)?;
     set_global(scope, global, "__codex_aggregate_observation", observe_aggregate.into())?;

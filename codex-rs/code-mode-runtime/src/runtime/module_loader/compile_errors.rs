@@ -1,6 +1,8 @@
 //! Owns the diagnosis of a cell that does not compile.
 
+use super::ILLEGAL_RETURN;
 use super::INVALID_REGEX;
+use super::MAIN_MODULE;
 use super::script_origin;
 
 /// Verify a local diagnostic with the same parser, not a bracket counter
@@ -35,7 +37,7 @@ pub(super) fn missing_closer(
         let tc = std::pin::pin!(v8::TryCatch::new(scope));
         let mut tc = tc.init();
         let candidate = v8::String::new_from_two_byte(&tc, &units, v8::NewStringType::Normal)?;
-        let origin = script_origin(&mut tc, "exec_main.mjs").ok()?;
+        let origin = script_origin(&mut tc, MAIN_MODULE, 0).ok()?;
         let mut candidate = v8::script_compiler::Source::new(candidate, Some(&origin));
         if v8::script_compiler::compile_module(&tc, &mut candidate).is_some()
             && found.replace(closing).is_some()
@@ -47,8 +49,8 @@ pub(super) fn missing_closer(
 }
 
 pub(super) fn compile_error_hint(message: &str) -> Option<&'static str> {
-    if message == "SyntaxError: Illegal return statement" {
-        return Some("This cell is an ES module. Use if/else to guard the remaining work, or return inside an awaited async function.");
+    if message == ILLEGAL_RETURN {
+        return Some("This cell is an ES module and does not compile as a function body either. Use if/else to guard the remaining work, or return inside an awaited async function.");
     }
     // Literals with one possible reading have already compiled. Explain the rest
     // from V8's diagnostic without rewriting or re-evaluating the cell.

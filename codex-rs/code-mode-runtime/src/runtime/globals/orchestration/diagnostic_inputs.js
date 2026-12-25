@@ -41,7 +41,7 @@ function schema_fixture(root, {string = ""} = {}) {
             finally { stack.delete(ref); }
         }
         if (keys.length === 1 && keys[0] === "const")
-            return JSON.parse(JSON.stringify(charge(node.const)));
+            return JSON.parse(reparsedJson(charge(node.const)));
         if (node.type === "object" && keys.every(k => ["type","properties","required","additionalProperties"].includes(k))) {
             const {properties = {}, required = [], additionalProperties = true} = node;
             if (!record(properties) || typeof additionalProperties !== "boolean" ||

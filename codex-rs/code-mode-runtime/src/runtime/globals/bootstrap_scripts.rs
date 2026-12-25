@@ -47,6 +47,9 @@ impl BootstrapScript {
 static TEXT_ENCODING: BootstrapScript =
     BootstrapScript::new(include_str!("text_encoding.js"), "text encoding helpers");
 
+static JSON_STRINGIFY: BootstrapScript =
+    BootstrapScript::new(include_str!("json_stringify.js"), "exact JSON integers");
+
 static AGGREGATES: BootstrapScript =
     BootstrapScript::new(include_str!("promise_aggregates.js"), "promise aggregate provenance");
 
@@ -129,6 +132,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
 pub(in crate::runtime) struct PreparedHelpers<'s> {
     pub(super) statuses: v8::Local<'s, v8::Value>,
     pub(super) text_encoding: v8::Local<'s, v8::Script>,
+    pub(super) json_stringify: v8::Local<'s, v8::Script>,
     pub(super) aggregates: v8::Local<'s, v8::Script>,
     pub(super) graph: v8::Local<'s, v8::Script>,
     pub(super) orchestration: v8::Local<'s, v8::Script>,
@@ -141,6 +145,7 @@ pub(in crate::runtime) fn prepare_helpers<'s>(
     Ok(PreparedHelpers {
         statuses,
         text_encoding: TEXT_ENCODING.prepare(scope)?,
+        json_stringify: JSON_STRINGIFY.prepare(scope)?,
         aggregates: AGGREGATES.prepare(scope)?,
         graph: GRAPH.prepare(scope)?,
         orchestration: ORCHESTRATION.prepare(scope)?,

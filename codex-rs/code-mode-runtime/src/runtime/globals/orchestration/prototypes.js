@@ -140,7 +140,7 @@ $id=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($data))
   expose("run_workflow",async(name,inputs,runId)=>{
     const definition=load(key(name)), k=key(name)+":"+key(runId);
     typed(definition.inputs, inputs);
-    const identity=JSON.stringify({definition,inputs});
+    const identity=reparsedJson({definition,inputs});
     inputs=JSON.parse(identity).inputs;
     const state=load(k) ?? {identity,receipts:{}};
     if (state.identity!==identity || active.has(k)) throw Error("different or busy run; use a fresh run ID");

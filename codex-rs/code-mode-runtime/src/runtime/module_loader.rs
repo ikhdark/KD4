@@ -16,7 +16,9 @@ use compile_errors::missing_closer;
 // Child modules log under this module's path, so existing log filters keep matching.
 pub(super) const LOG_TARGET: &str = module_path!();
 
+const MAIN_MODULE: &str = "exec_main.mjs";
 const INVALID_REGEX: &str = "SyntaxError: Invalid regular expression: ";
+const ILLEGAL_RETURN: &str = "SyntaxError: Illegal return statement";
 
 pub(super) fn evaluate_main_module(
     scope: &mut v8::PinScope<'_, '_>,
@@ -26,11 +28,17 @@ pub(super) fn evaluate_main_module(
     let mut tc = tc.init();
     let source = v8::String::new(&tc, source_text)
         .ok_or_else(|| "failed to allocate exec source".to_string())?;
-    let origin = script_origin(&mut tc, "exec_main.mjs")?;
+    let origin = script_origin(&mut tc, MAIN_MODULE, 0)?;
     let mut source = v8::script_compiler::Source::new(source, Some(&origin));
     let mut module = v8::script_compiler::compile_module(&tc, &mut source);
     if module.is_none() {
         module = compile_with_single_escapes(&mut tc, source_text);
+        if module.is_none()
+            && let Some(exception) = tc.exception()
+            && value_to_error_text(&mut tc, exception).lines().next() == Some(ILLEGAL_RETURN)
+        {
+            module = compile_as_function_body(&mut tc, source_text);
+        }
         if module.is_some() {
             // The rejected text is no longer this cell's program or its error.
             tc.reset();
@@ -111,7 +119,7 @@ fn compile_with_single_escapes<'s>(
         let tc = std::pin::pin!(v8::TryCatch::new(scope));
         let mut tc = tc.init();
         let candidate = v8::String::new_from_two_byte(&tc, &source, v8::NewStringType::Normal)?;
-        let origin = script_origin(&mut tc, "exec_main.mjs").ok()?;
+        let origin = script_origin(&mut tc, MAIN_MODULE, 0).ok()?;
         let mut candidate = v8::script_compiler::Source::new(candidate, Some(&origin));
         if let Some(module) = v8::script_compiler::compile_module(&tc, &mut candidate) {
             let state = tc.get_slot_mut::<RuntimeState>()?;
@@ -142,6 +150,24 @@ fn compile_with_single_escapes<'s>(
     None
 }
 
+/// Compile a cell rejected for a top-level `return` as the body of an awaited
+/// function. Nothing has run. The function opens on the first
+/// source line, so later errors keep the cell's own lines and columns. A
+/// returned value has no other reader, so it is printed instead of lost.
+fn compile_as_function_body<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source_text: &str,
+) -> Option<v8::Local<'s, v8::Module>> {
+    const OPEN: &str = "const __codex_cell = [async () => {";
+    const CLOSE: &str = "\n}], __codex_returned = await __codex_cell[0](); if (__codex_returned !== undefined) text(__codex_returned);";
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let mut tc = tc.init();
+    let wrapped = v8::String::new(&tc, &format!("{OPEN}{source_text}{CLOSE}"))?;
+    let origin = script_origin(&mut tc, MAIN_MODULE, -(OPEN.len() as i32)).ok()?;
+    let mut wrapped = v8::script_compiler::Source::new(wrapped, Some(&origin));
+    v8::script_compiler::compile_module(&tc, &mut wrapped)
+}
+
 pub(super) fn exit_requested(scope: &v8::PinScope<'_, '_>) -> bool {
     scope
         .get_slot::<RuntimeState>()
@@ -152,6 +178,7 @@ pub(super) fn exit_requested(scope: &v8::PinScope<'_, '_>) -> bool {
 fn script_origin<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     resource_name_: &str,
+    first_line_column: i32,
 ) -> Result<v8::ScriptOrigin<'s>, String> {
     let resource_name = v8::String::new(scope, resource_name_)
         .ok_or_else(|| "failed to allocate script origin".to_string())?;
@@ -161,7 +188,7 @@ fn script_origin<'s>(
         scope,
         resource_name.into(),
         0,
-        0,
+        first_line_column,
         true,
         0,
         Some(source_map_url.into()),

@@ -243,7 +243,7 @@ const __codex_paginate_search = (search) => {
     });
     // Copy the complete effective request before any native await, including
     // pattern identities and ordered globs. Later caller mutation cannot rebind it.
-    const request = JSON.parse(JSON.stringify({ pattern, options: {
+    const request = JSON.parse(reparsedJson({ pattern, options: {
       path: typeof (options.path ?? ".") === "string" ? [options.path ?? "."] : options.path,
       glob: typeof (options.glob ?? []) === "string" ? [options.glob] : options.glob ?? [],
       ignore_case: !semantics.case_sensitive, fixed: semantics.fixed,

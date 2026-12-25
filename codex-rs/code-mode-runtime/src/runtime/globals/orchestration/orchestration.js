@@ -7,6 +7,14 @@ function capability(name) {
   return tool;
 }
 
+// JSON text of caller data that a helper parses again. Parsing would round a BigInt, so refuse it.
+function reparsedJson(value) {
+  return JSON.stringify(value, (_key, item) => {
+    if (typeof item === "bigint") throw new TypeError("a BigInt cannot be copied through JSON without rounding");
+    return item;
+  });
+}
+
 (() => {
   const fail = (message, evidence) => {
     const error = new Error(message);

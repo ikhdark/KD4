@@ -64,7 +64,7 @@
       if (detail === "ranges") {
         if (!Array.isArray(selectors) || !selectors.length)
           throw new TypeError("ranges requires native read_file selectors");
-        selectors = JSON.parse(JSON.stringify(selectors));
+        selectors = JSON.parse(reparsedJson(selectors));
       } else if (selectors !== undefined) {
         throw new TypeError("selectors is only valid for ranges");
       }
