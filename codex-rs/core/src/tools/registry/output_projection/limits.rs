@@ -31,9 +31,8 @@ pub(super) async fn resolve_limits(
     // A cell's producer limit is a soft text request. Recovery controls
     // also need the same configured/context ceiling as the exec or wait.
     let cell_token_limit = if force_inline_carrier || admit_code_mode_output {
-        let maximum = codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
-        let configured = invocation.step_context.turn.config.tool_output_token_limit.unwrap_or(maximum);
-        Some(invocation.step_context.model_output_token_limit(&invocation.session, maximum.min(configured)).await)
+        let maximum = crate::tools::code_mode::packet_output_limit(&invocation.step_context.turn);
+        Some(invocation.step_context.model_output_token_limit(&invocation.session, maximum).await)
     } else {
         None
     };
