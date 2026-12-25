@@ -50,6 +50,63 @@ impl RetirementRewriteCost {
     }
 }
 
+/// Where a replacement for the default, oldest-first batch may start.
+#[derive(Clone, Copy)]
+pub(super) enum LaterCut {
+    AfterFirstCall,
+    LatestSuffix,
+}
+
+impl LaterCut {
+    /// In the order they are tried.
+    pub(super) const CANDIDATES: [Self; 2] = [Self::AfterFirstCall, Self::LatestSuffix];
+}
+
+/// Proposes later cuts than the default batch, within its size. Each trigger
+/// prices a proposal and decides whether to take it.
+pub(super) struct LaterCutSearch<'a> {
+    history: &'a ContextManager,
+    kept_generations: usize,
+    first_call: String,
+    max_calls: usize,
+}
+
+impl<'a> LaterCutSearch<'a> {
+    /// `batch` is the default selection and is not empty.
+    pub(super) fn new(history: &'a ContextManager, kept_generations: usize, batch: &[String]) -> Self {
+        Self {
+            history,
+            kept_generations,
+            first_call: batch[0].clone(),
+            max_calls: batch.len(),
+        }
+    }
+
+    /// The outputs, their estimated saving and the selection evidence of a cut
+    /// that differs from `current` and saves at least `minimum_tokens`.
+    pub(super) fn propose(
+        &self,
+        cut: LaterCut,
+        target_tokens: u64,
+        minimum_tokens: u64,
+        current: &[String],
+    ) -> Option<(Vec<String>, u64, serde_json::Value)> {
+        let (ids, estimate, decisions) = match cut {
+            LaterCut::AfterFirstCall => self.history.pressure_retirement_later_cut(
+                self.kept_generations, target_tokens, &self.first_call, self.max_calls,
+            ),
+            LaterCut::LatestSuffix => self.history.pressure_retirement_suffix(
+                self.kept_generations, target_tokens, &self.first_call, self.max_calls,
+            ),
+        };
+        (!ids.is_empty()
+            && ids != current
+            && estimate >= minimum_tokens
+            && ids.len() <= self.max_calls)
+            .then_some((ids, estimate, decisions))
+    }
+}
+
 /// Discounting a retirement marks context usage as estimated. The next active
 /// check then prices the whole rewritten history, not the provider's previous
 /// total minus local savings. Keep that check in addition to the trigger.

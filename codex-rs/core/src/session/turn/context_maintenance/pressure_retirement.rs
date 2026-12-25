@@ -11,6 +11,8 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
 use super::CONTEXT_PRESSURE_KEPT_GENERATIONS;
+use super::LaterCut;
+use super::LaterCutSearch;
 use super::ProjectedPromptPressure;
 use super::RetirementAttemptObservation;
 use super::RetirementOutcome;
@@ -225,24 +227,16 @@ pub(super) async fn retire_consumed_tool_outputs_for_context_pressure(
         && !cancellation_token.is_cancelled()
     {
         let mut best_cost = RetirementRewriteCost::measure(&candidate, &baseline_rewrite, turn_context);
-        let first_call = call_ids[0].clone();
-        let max_calls = call_ids.len();
-        for latest_suffix in [false, true] {
+        let later_cuts = LaterCutSearch::new(&candidate, kept_generations, &call_ids);
+        for cut in LaterCut::CANDIDATES {
             if cancellation_token.is_cancelled() {
                 return false;
             }
-            let (ids, estimate, decisions) = if latest_suffix {
-                candidate.pressure_retirement_suffix(
-                    kept_generations, trial_target, &first_call, max_calls,
-                )
-            } else {
-                candidate.pressure_retirement_later_cut(
-                    kept_generations, trial_target, &first_call, max_calls,
-                )
-            };
-            if ids.is_empty() || ids == call_ids || ids.len() > max_calls || estimate < trial_target {
+            let Some((ids, estimate, decisions)) =
+                later_cuts.propose(cut, trial_target, trial_target, &call_ids)
+            else {
                 continue;
-            }
+            };
             let previous_cut = observation.supporting_state.as_object_mut()
                 .and_then(|state| state.remove("later_cut"));
             let baseline_decisions = std::mem::replace(&mut observation.output_decisions, decisions);

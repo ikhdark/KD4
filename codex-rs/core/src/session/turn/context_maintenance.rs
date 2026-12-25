@@ -44,6 +44,8 @@ pub(super) use soft_limit_deferral::SoftLimitWaiver;
 pub(super) use soft_limit_deferral::can_defer_compaction_once;
 use retirement_observation::RetirementAttemptObservation;
 use retirement_observation::RetirementOutcome;
+use retirement_pricing::LaterCut;
+use retirement_pricing::LaterCutSearch;
 use retirement_pricing::RetirementRewriteCost;
 use retirement_pricing::project_retirement_checkpoint;
 use retirement_pricing::retirement_target;

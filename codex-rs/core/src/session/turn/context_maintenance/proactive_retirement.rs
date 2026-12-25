@@ -13,6 +13,8 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
 use super::CONTEXT_PRESSURE_KEPT_GENERATIONS;
+use super::LaterCut;
+use super::LaterCutSearch;
 use super::RetirementAttemptObservation;
 use super::RetirementOutcome;
 use super::RetirementRewriteCost;
@@ -177,26 +179,22 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
     // Only try a later cut once the default batch is ready to publish.
     // Compare the pin projections: evicted arguments and reasoning retirement
     // can move the first divergent item earlier than the first replaced result.
-    let first_call = call_ids[0].clone();
-    let max_calls = call_ids.len();
+    let later_cuts = LaterCutSearch::new(&history, CONTEXT_PRESSURE_KEPT_GENERATIONS, &call_ids);
     let mut call_ids = call_ids;
     let mut selected_estimate = saved;
-    for latest_suffix in [false, true] {
+    for cut in LaterCut::CANDIDATES {
         if cancellation_token.is_cancelled() {
             return false;
         }
-        let (ids, estimate, decisions) = if latest_suffix {
-            history.pressure_retirement_suffix(
-                CONTEXT_PRESSURE_KEPT_GENERATIONS, selected_estimate.max(excess), &first_call, max_calls,
-            )
-        } else {
-            history.pressure_retirement_later_cut(
-                CONTEXT_PRESSURE_KEPT_GENERATIONS, excess, &first_call, max_calls,
-            )
+        let target_tokens = match cut {
+            LaterCut::AfterFirstCall => excess,
+            LaterCut::LatestSuffix => selected_estimate.max(excess),
         };
-        if ids.is_empty() || ids == call_ids || estimate < excess || ids.len() > max_calls {
+        let Some((ids, estimate, decisions)) =
+            later_cuts.propose(cut, target_tokens, excess, &call_ids)
+        else {
             continue;
-        }
+        };
         let cost = |ids: &[String]| {
             let checkpoint = crate::tool_history::pressure_retirement_checkpoint(
                 ids,
