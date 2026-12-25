@@ -190,6 +190,54 @@ impl SessionPreparedRouterCache {
     }
 }
 
+/// Reuses the router of the previous request while its exposure still holds.
+pub(super) async fn choose_request_router(
+    sess: &Session,
+    step_context: &Arc<StepContext>,
+    cached_router: Option<Arc<ToolRouter>>,
+    terminal_completion_only: bool,
+    cancellation_token: &CancellationToken,
+) -> CodexResult<Arc<ToolRouter>> {
+    let turn_context = step_context.turn.as_ref();
+    let router = match cached_router {
+        Some(router) if terminal_completion_only => {
+            // Preserve the last schema surface for the terminal answer.
+            // Dispatch still rejects any invalid model-emitted tool call.
+            turn_context.turn_timing_state.record_tool_router_reuse();
+            router
+        }
+        Some(router)
+            if finalized_router_matches_current_exposure(
+                sess,
+                step_context,
+                router.as_ref(),
+            )
+            .await =>
+        {
+            turn_context.turn_timing_state.record_tool_router_reuse();
+            router
+        }
+        Some(_) => {
+            turn_context.turn_timing_state.record_tool_router_rebuild();
+            built_tools(
+                sess,
+                step_context,
+                cancellation_token,
+            )
+            .await?
+        }
+        None => {
+            built_tools(
+                sess,
+                step_context,
+                cancellation_token,
+            )
+            .await?
+        }
+    };
+    Ok(router)
+}
+
 pub(super) async fn built_tools_for_pending_turn(
     sess: &Session,
     step_context: &Arc<StepContext>,

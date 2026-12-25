@@ -1,3 +1,5 @@
+//! Owns repeating one logical sampling request until an attempt settles it.
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -44,6 +46,7 @@ use super::request_scaffold::build_projected_prompt_from_scaffold;
 use super::sampling_attempt::SamplingAttemptProgress;
 use super::sampling_attempt::try_run_sampling_request;
 use super::tool_surface::built_tools;
+use super::tool_surface::choose_request_router;
 use super::tool_surface::finalized_router_matches_current_exposure;
 
 fn enforce_terminal_prompt_contract(
@@ -99,42 +102,14 @@ pub(super) fn run_sampling_request<'a>(
             .turn_timing_state
             .begin_local_phase(TurnLocalPhase::RouterBuild);
         let cached_router = prebuilt_router.take();
-        let mut router = match cached_router {
-            Some(router) if terminal_completion_only => {
-                // Preserve the last schema surface for the terminal answer.
-                // Dispatch still rejects any invalid model-emitted tool call.
-                turn_context.turn_timing_state.record_tool_router_reuse();
-                router
-            }
-            Some(router)
-                if finalized_router_matches_current_exposure(
-                    sess.as_ref(),
-                    step_context.as_ref(),
-                    router.as_ref(),
-                )
-                .await =>
-            {
-                turn_context.turn_timing_state.record_tool_router_reuse();
-                router
-            }
-            Some(_) => {
-                turn_context.turn_timing_state.record_tool_router_rebuild();
-                built_tools(
-                    sess.as_ref(),
-                    &step_context,
-                    &cancellation_token,
-                )
-                .await?
-            }
-            None => {
-                built_tools(
-                    sess.as_ref(),
-                    &step_context,
-                    &cancellation_token,
-                )
-                .await?
-            }
-        };
+        let mut router = choose_request_router(
+            sess.as_ref(),
+            &step_context,
+            cached_router,
+            terminal_completion_only,
+            &cancellation_token,
+        )
+        .await?;
         step_context
             .set_tool_router(Arc::clone(&router))
             .map_err(|_| {
