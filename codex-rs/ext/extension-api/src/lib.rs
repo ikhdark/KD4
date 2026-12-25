@@ -41,7 +41,6 @@ pub use contributors::ThreadLifecycleContributor;
 pub use contributors::ThreadResumeInput;
 pub use contributors::ThreadStartInput;
 pub use contributors::ThreadStopInput;
-pub use contributors::TokenUsageContributor;
 pub use contributors::ToolCallOutcome;
 pub use contributors::ToolCallSource;
 pub use contributors::ToolContributor;

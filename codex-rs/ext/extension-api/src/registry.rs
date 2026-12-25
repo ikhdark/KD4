@@ -4,7 +4,6 @@ use crate::ConfigContributor;
 use crate::ContextContributor;
 use crate::McpServerContributor;
 use crate::ThreadLifecycleContributor;
-use crate::TokenUsageContributor;
 use crate::ToolContributor;
 use crate::ToolLifecycleContributor;
 use crate::TurnInputContributor;
@@ -23,7 +22,6 @@ impl<C: Sync> Default for ExtensionRegistryBuilder<C> {
                 thread_lifecycle_contributors: Vec::new(),
                 turn_lifecycle_contributors: Vec::new(),
                 config_contributors: Vec::new(),
-                token_usage_contributors: Vec::new(),
                 context_contributors: Vec::new(),
                 mcp_server_contributors: Vec::new(),
                 turn_input_contributors: Vec::new(),
@@ -57,11 +55,6 @@ impl<C: Sync> ExtensionRegistryBuilder<C> {
     /// Registers one config contributor.
     pub fn config_contributor(&mut self, contributor: Arc<dyn ConfigContributor<C>>) {
         self.registry.config_contributors.push(contributor);
-    }
-
-    /// Registers one token-usage contributor.
-    pub fn token_usage_contributor(&mut self, contributor: Arc<dyn TokenUsageContributor>) {
-        self.registry.token_usage_contributors.push(contributor);
     }
 
     /// Registers one prompt contributor.
@@ -105,7 +98,6 @@ pub struct ExtensionRegistry<C: Sync> {
     thread_lifecycle_contributors: Vec<Arc<dyn ThreadLifecycleContributor<C>>>,
     turn_lifecycle_contributors: Vec<Arc<dyn TurnLifecycleContributor>>,
     config_contributors: Vec<Arc<dyn ConfigContributor<C>>>,
-    token_usage_contributors: Vec<Arc<dyn TokenUsageContributor>>,
     context_contributors: Vec<Arc<dyn ContextContributor>>,
     mcp_server_contributors: Vec<Arc<dyn McpServerContributor<C>>>,
     turn_input_contributors: Vec<Arc<dyn TurnInputContributor>>,
@@ -128,11 +120,6 @@ impl<C: Sync> ExtensionRegistry<C> {
     /// Returns the registered config contributors.
     pub fn config_contributors(&self) -> &[Arc<dyn ConfigContributor<C>>] {
         &self.config_contributors
-    }
-
-    /// Returns the registered token-usage contributors.
-    pub fn token_usage_contributors(&self) -> &[Arc<dyn TokenUsageContributor>] {
-        &self.token_usage_contributors
     }
 
     /// Returns the registered prompt contributors.

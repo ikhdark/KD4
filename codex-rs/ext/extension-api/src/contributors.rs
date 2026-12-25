@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use codex_context_fragments::ContextualUserFragment;
 use codex_protocol::items::TurnItem;
-use codex_protocol::protocol::TokenUsageInfo;
 use codex_tools::ToolCall;
 use codex_tools::ToolExecutor;
 
@@ -259,24 +258,6 @@ pub trait ConfigContributor<C>: Send + Sync {
         _previous_config: &C,
         _new_config: &C,
     ) {
-    }
-}
-
-/// Contributor for token usage checkpoints reported by the model provider.
-///
-/// Implementations should keep this callback cheap. The host calls it after
-/// updating cached token usage and before emitting the corresponding client
-/// token-count notification.
-pub trait TokenUsageContributor: Send + Sync {
-    /// Called each time the host records token usage from a model response.
-    fn on_token_usage<'a>(
-        &'a self,
-        _session_store: &'a ExtensionData,
-        _thread_store: &'a ExtensionData,
-        _turn_store: &'a ExtensionData,
-        _token_usage: &'a TokenUsageInfo,
-    ) -> ExtensionFuture<'a, ()> {
-        empty_contribution((self, _session_store, _thread_store, _turn_store, _token_usage))
     }
 }
 

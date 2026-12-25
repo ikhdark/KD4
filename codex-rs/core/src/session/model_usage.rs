@@ -294,7 +294,7 @@ impl Session {
                     &turn_context.model_info.slug, token_usage, basis.local_tokens,
                 )
             });
-            let token_info = {
+            {
                 let mut state = self.state.lock().await;
                 // Claim only after acquiring the accounting owner lock.
                 if !turn_context
@@ -354,25 +354,11 @@ impl Session {
                     info.total_token_usage.add_assign(token_usage);
                     commit_non_context_usage(&mut state, info, Some(token_usage));
                 }
-                state.published_token_info()
-            };
-            // Settle counts before extension callbacks can suspend or be cancelled.
+            }
             self.record_task_model_usage(turn_context, token_usage, 1);
             turn_context
                 .turn_timing_state
                 .mark_model_responses_accounted(1);
-            if let Some(token_info) = token_info.as_ref() {
-                for contributor in self.services.extensions.token_usage_contributors() {
-                    contributor
-                        .on_token_usage(
-                            &self.services.session_extension_data,
-                            &self.services.thread_extension_data,
-                            turn_context.extension_data.as_ref(),
-                            token_info,
-                        )
-                        .await;
-                }
-            }
         } else {
             self.record_missing_model_usage(turn_context, &turn_context.turn_timing_state, 1, true).await;
             if update_context {
