@@ -29,6 +29,7 @@ use readback::exact_absence;
 use readback::is_windows_reparse;
 use readback::observe;
 
+pub(crate) use probes::Probe;
 pub(crate) use probes::begin_probe;
 
 use codex_verification::reconciliation::{Contract, Revision as Hash};

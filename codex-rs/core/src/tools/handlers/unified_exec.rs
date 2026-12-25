@@ -21,7 +21,6 @@ use failure_output::preserve_durability_failure_output;
 use failure_output::retain_nested_failure_output;
 pub(crate) use arguments::ExecCommandArgs;
 pub(crate) use arguments::validate_exec_command_arguments;
-pub(crate) use resolved_command::get_command;
 pub(super) use observation_window::DEFAULT_WRITE_STDIN_YIELD_TIME_MS;
 pub(super) use observation_window::NESTED_EXEC_YIELD_TIME_MS;
 pub(super) use observation_window::NESTED_NONINTERACTIVE_EXEC_YIELD_TIME_MS;

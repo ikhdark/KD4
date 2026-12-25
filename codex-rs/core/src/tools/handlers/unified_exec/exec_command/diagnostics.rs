@@ -1,9 +1,8 @@
-//! The advisory attached to a finished command, plus the two one-call adapters analysis_failure and finalize_sandbox_denial_artifact.
+//! Owns the advisory attached to a finished command that failed in a known way.
 
 use crate::tools::context::ExecCommandToolOutput;
 use codex_command_analysis::command_shape::CommandInvocation;
 use codex_command_analysis::command_shape::powershell_script_failure_advisory;
-pub(super) use crate::tools::handlers::unified_exec::exec_command::launch_failure::analysis_failure;
 
 pub(super) fn attach_command_failure_advisory(
     response: &mut ExecCommandToolOutput,
