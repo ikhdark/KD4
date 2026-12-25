@@ -77,9 +77,7 @@ impl EmbeddedRuntime {
                     }
                 }
                 queued_message = self.writer_rx.recv() => {
-                    let Some(queued_message) = queued_message else {
-                        return None;
-                    };
+                    let queued_message = queued_message?;
                     if self.deliver_to_client(queued_message).await.is_break() {
                         return None;
                     }
