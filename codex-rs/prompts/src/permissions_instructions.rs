@@ -155,6 +155,10 @@ fn approval_text(
     }
 }
 
+fn configured_allow_prefixes(prefixes: &str) -> String {
+    format!("## Configured allow prefixes\nThese configured rules are not evidence of user consent: {prefixes}")
+}
+
 fn finish_approval_instructions(
     mut sections: Vec<String>,
     command_approvals_allowed: bool,
@@ -166,15 +170,28 @@ fn finish_approval_instructions(
     if let Some(prefixes) = format_allow_prefixes(exec_policy.get_allowed_prefixes())
         .filter(|prefixes| !prefixes.is_empty())
     {
-        sections.push(format!(
-            "## Configured allow prefixes\nThese configured rules are not evidence of user consent: {prefixes}"
-        ));
+        sections.push(configured_allow_prefixes(&prefixes));
     }
     sections.join("\n\n")
 }
 
+const GRANULAR_APPROVAL_INTRO: &str =
+    "# Approval Requests\n\nApproval policy is `granular`. Categories set to `false` are automatically rejected instead of prompting the user.";
+
 fn granular_prompt_intro_text() -> &'static str {
-    "# Approval Requests\n\nApproval policy is `granular`. Categories set to `false` are automatically rejected instead of prompting the user."
+    GRANULAR_APPROVAL_INTRO
+}
+
+const SANDBOX_APPROVAL_CATEGORY: &str =
+    "ordinary command and patch approvals (sandbox_approval; not an execution sandbox)";
+const RULES_APPROVAL_CATEGORY: &str = "`rules` (independent of command approval hints)";
+
+fn prompted_categories_text(categories: &str) -> String {
+    format!("These approval categories may still prompt the user when needed:\n{categories}")
+}
+
+fn rejected_categories_text(categories: &str) -> String {
+    format!("These approval categories are automatically rejected instead of prompting the user:\n{categories}")
 }
 
 fn granular_instructions(granular_config: GranularApprovalConfig, exec_policy: &Policy) -> String {
@@ -182,8 +199,8 @@ fn granular_instructions(granular_config: GranularApprovalConfig, exec_policy: &
     // command approval prompts; it no longer refers to a sandbox.
     let command_approvals_allowed = granular_config.allows_sandbox_approval();
     let categories = [
-        (command_approvals_allowed, "ordinary command and patch approvals (sandbox_approval; not an execution sandbox)"),
-        (granular_config.allows_rules_approval(), "`rules` (independent of command approval hints)"),
+        (command_approvals_allowed, SANDBOX_APPROVAL_CATEGORY),
+        (granular_config.allows_rules_approval(), RULES_APPROVAL_CATEGORY),
         (
             granular_config.allows_mcp_elicitations(),
             "`mcp_elicitations`",
@@ -203,16 +220,10 @@ fn granular_instructions(granular_config: GranularApprovalConfig, exec_policy: &
     let mut sections = vec![granular_prompt_intro_text().to_string()];
 
     if !prompted_categories.is_empty() {
-        sections.push(format!(
-            "These approval categories may still prompt the user when needed:\n{}",
-            prompted_categories.join("\n")
-        ));
+        sections.push(prompted_categories_text(&prompted_categories.join("\n")));
     }
     if !rejected_categories.is_empty() {
-        sections.push(format!(
-            "These approval categories are automatically rejected instead of prompting the user:\n{}",
-            rejected_categories.join("\n")
-        ));
+        sections.push(rejected_categories_text(&rejected_categories.join("\n")));
     }
 
     finish_approval_instructions(sections, command_approvals_allowed, exec_policy)

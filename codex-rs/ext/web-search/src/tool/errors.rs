@@ -19,11 +19,20 @@ pub(super) fn cancelled_error() -> FunctionCallError {
     FunctionCallError::RespondToModel(WEB_SEARCH_CANCELLED_MESSAGE.to_string())
 }
 
+const PROVIDER_KEY_MISSING: &str =
+    "A required provider API key is missing. Restore the configured credential before retrying.";
+const PROVIDER_LOGIN_EXPIRED: &str =
+    "The provider login can no longer be refreshed. Sign in again before retrying.";
+const PROVIDER_REQUEST_INVALID: &str =
+    "The provider configuration could not construct a valid request. Correct it before retrying.";
+const PROVIDER_CREDENTIALS_INACCESSIBLE: &str =
+    "Provider credentials or their runtime could not be accessed. Check credential availability if the problem persists.";
+
 pub(super) fn provider_setup_error(error: CodexErr) -> FunctionCallError {
     let message = match error {
         CodexErr::TurnAborted | CodexErr::Interrupted => return cancelled_error(),
         CodexErr::EnvVar(_) => {
-            "A required provider API key is missing. Restore the configured credential before retrying."
+            PROVIDER_KEY_MISSING
         }
         CodexErr::RefreshTokenFailed(error)
             if matches!(
@@ -33,13 +42,13 @@ pub(super) fn provider_setup_error(error: CodexErr) -> FunctionCallError {
                     | RefreshTokenFailedReason::Revoked
             ) =>
         {
-            "The provider login can no longer be refreshed. Sign in again before retrying."
+            PROVIDER_LOGIN_EXPIRED
         }
         CodexErr::RequestBuild(_) => {
-            "The provider configuration could not construct a valid request. Correct it before retrying."
+            PROVIDER_REQUEST_INVALID
         }
         CodexErr::Io(_) | CodexErr::RefreshTokenFailed(_) => {
-            "Provider credentials or their runtime could not be accessed. Check credential availability if the problem persists."
+            PROVIDER_CREDENTIALS_INACCESSIBLE
         }
         CodexErr::UnsupportedOperation(_) => {
             "The current provider or authentication state could not be used for web search."
@@ -48,6 +57,11 @@ pub(super) fn provider_setup_error(error: CodexErr) -> FunctionCallError {
     };
     setup_error(message)
 }
+
+const PROXY_CONFIG_INVALID: &str =
+    "The selected outbound proxy configuration is invalid. Correct it before retrying.";
+const CA_BUNDLE_INVALID: &str =
+    "The configured CA bundle is unavailable or invalid. Correct it before retrying.";
 
 pub(super) fn http_setup_error(error: RouteAwareRequestError) -> FunctionCallError {
     use BuildCustomCaTransportError as CaError;
@@ -63,14 +77,14 @@ pub(super) fn http_setup_error(error: RouteAwareRequestError) -> FunctionCallErr
             "The outbound network route could not be resolved."
         }
         RouteAwareRequestError::Route(PoolError::Build(BuildError::InvalidProxyConfig { .. })) => {
-            "The selected outbound proxy configuration is invalid. Correct it before retrying."
+            PROXY_CONFIG_INVALID
         }
         RouteAwareRequestError::Route(PoolError::Build(BuildError::CustomCa(
             CaError::ReadCaFile { .. }
             | CaError::InvalidCaFile { .. }
             | CaError::RegisterCertificate { .. }
             | CaError::RegisterRustlsCertificate { .. },
-        ))) => "The configured CA bundle is unavailable or invalid. Correct it before retrying.",
+        ))) => CA_BUNDLE_INVALID,
         RouteAwareRequestError::Route(PoolError::Build(BuildError::CustomCa(
             CaError::BuildClientWithCustomCa { .. },
         ))) => "The HTTP client could not be built with the configured CA bundle.",
@@ -84,24 +98,46 @@ pub(super) fn http_setup_error(error: RouteAwareRequestError) -> FunctionCallErr
     setup_error(message)
 }
 
-fn setup_error(reason: &str) -> FunctionCallError {
-    FunctionCallError::RespondToModel(format!("Web search was not dispatched. {reason}"))
+fn not_dispatched(reason: &str) -> String {
+    format!("Web search was not dispatched. {reason}")
 }
+
+fn setup_error(reason: &str) -> FunctionCallError {
+    FunctionCallError::RespondToModel(not_dispatched(reason))
+}
+
+const TIMED_OUT_BEFORE_DISPATCH: &str = "Web search timed out before dispatch. No evidence was retrieved.";
 
 pub(super) fn search_deadline_error() -> FunctionCallError {
     FunctionCallError::RespondToModel(
-        "Web search timed out before dispatch. No evidence was retrieved.".to_string(),
+        TIMED_OUT_BEFORE_DISPATCH.to_string(),
     )
 }
 
 const SEARCH_CONTEXT_ERROR: &str = "Web search exceeded its context limit. Shorten the explicit commands or reduce recent conversation history, which is attached automatically and is not a command field.";
 const SEARCH_POLICY_ERROR: &str = "Web search was blocked by policy. Do not retry the same operation.";
 
-fn replay_stopped(reason: &str) -> FunctionCallError {
-    FunctionCallError::RespondToModel(format!(
-        "{reason} Automatic replay was stopped to avoid duplicating the operation."
-    ))
+fn replay_stopped_message(reason: &str) -> String {
+    format!("{reason} Automatic replay was stopped to avoid duplicating the operation.")
 }
+
+fn replay_stopped(reason: &str) -> FunctionCallError {
+    FunctionCallError::RespondToModel(replay_stopped_message(reason))
+}
+
+const RESPONSE_NOT_DECODED: &str =
+    "Web search received a response, but decoding did not finish within the operation deadline.";
+const RESPONSE_INCOMPLETE: &str = "Web search may have run, but no complete response was received.";
+const SEARCH_ACCESS_DENIED: &str =
+    "Web search access was denied. User authentication or permissions must be repaired before retrying.";
+const SEARCH_BACKEND_UNAVAILABLE: &str =
+    "The Codex live web backend (alpha/search) is unavailable at the ChatGPT Codex endpoint. No evidence was retrieved.";
+const SEARCH_PAYLOAD_TOO_LARGE: &str =
+    "Web search rejected the request because its payload was too large. Shorten the commands or reduce recent conversation history, which is attached automatically.";
+const SEARCH_QUOTA_EXHAUSTED: &str =
+    "Web search is unavailable for this account's current quota or plan. User action is required before retrying.";
+const SEARCH_RESPONSE_INVALID: &str =
+    "Web search failed to obtain a valid service response. No evidence was retrieved; retry only if the evidence is still needed.";
 
 pub(super) fn search_error(error: &ApiError) -> FunctionCallError {
     let message = match error {
@@ -112,30 +148,30 @@ pub(super) fn search_error(error: &ApiError) -> FunctionCallError {
             if code == ApiError::SEARCH_DECODE_DEADLINE_CODE =>
         {
             return replay_stopped(
-                "Web search received a response, but decoding did not finish within the operation deadline.",
+                RESPONSE_NOT_DECODED,
             );
         }
         ApiError::ProviderFailure { code: Some(code), .. }
             if code == ApiError::DISPATCH_OUTCOME_UNKNOWN_CODE =>
         {
             return replay_stopped(
-                "Web search may have run, but no complete response was received.",
+                RESPONSE_INCOMPLETE,
             );
         }
         ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
             if matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) =>
         {
-            "Web search access was denied. User authentication or permissions must be repaired before retrying."
+            SEARCH_ACCESS_DENIED
         }
         ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
             if *status == StatusCode::NOT_FOUND =>
         {
-            "The Codex live web backend (alpha/search) is unavailable at the ChatGPT Codex endpoint. No evidence was retrieved."
+            SEARCH_BACKEND_UNAVAILABLE
         }
         ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
             if *status == StatusCode::PAYLOAD_TOO_LARGE =>
         {
-            "Web search rejected the request because its payload was too large. Shorten the commands or reduce recent conversation history, which is attached automatically."
+            SEARCH_PAYLOAD_TOO_LARGE
         }
         ApiError::Api { status, message } if is_request_rejection(*status) => {
             return FunctionCallError::RespondToModel(request_rejection(Some(message)));
@@ -155,14 +191,14 @@ pub(super) fn search_error(error: &ApiError) -> FunctionCallError {
         }
         ApiError::ContextWindowExceeded => SEARCH_CONTEXT_ERROR,
         ApiError::QuotaExceeded | ApiError::UsageNotIncluded => {
-            "Web search is unavailable for this account's current quota or plan. User action is required before retrying."
+            SEARCH_QUOTA_EXHAUSTED
         }
         ApiError::CyberPolicy { .. } => SEARCH_POLICY_ERROR,
         ApiError::RateLimit(_) | ApiError::ServerOverloaded { .. } | ApiError::Retryable { .. } => {
             return temporary_search_error(search_retry_after(error));
         }
         _ => {
-            "Web search failed to obtain a valid service response. No evidence was retrieved; retry only if the evidence is still needed."
+            SEARCH_RESPONSE_INVALID
         }
     };
     FunctionCallError::RespondToModel(message.to_string())
@@ -275,6 +311,12 @@ fn request_rejection(diagnostic: Option<&str>) -> String {
     rejection_message(field, reason)
 }
 
+const REDUCE_HISTORY: &str =
+    "Recent conversation history is attached automatically, separately from the explicit commands; reduce that history before retrying.";
+const FIELD_SUPPLIED_BY_RUNTIME: &str =
+    "That field is supplied by the web-search runtime, not by the explicit commands.";
+const CORRECT_THE_COMMANDS: &str = "Correct the commands or reduce the request before retrying.";
+
 fn rejection_message(field: Option<&str>, reason: Option<&str>) -> String {
     let reason = match (field, reason) {
         (Some(field), Some(reason)) => format!(" in `{field}` ({reason})"),
@@ -283,11 +325,11 @@ fn rejection_message(field: Option<&str>, reason: Option<&str>) -> String {
         (None, None) => String::new(),
     };
     let next_step = match field {
-        Some("input") => "Recent conversation history is attached automatically, separately from the explicit commands; reduce that history before retrying.",
+        Some("input") => REDUCE_HISTORY,
         Some("settings" | "model" | "max_output_tokens") => {
-            "That field is supplied by the web-search runtime, not by the explicit commands."
+            FIELD_SUPPLIED_BY_RUNTIME
         }
-        _ => "Correct the commands or reduce the request before retrying.",
+        _ => CORRECT_THE_COMMANDS,
     };
     format!("Web search rejected the request{reason}. {next_step}")
 }

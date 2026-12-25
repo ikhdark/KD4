@@ -193,6 +193,10 @@ impl ConfigContributor<Config> for ImageGenerationExtension {
     }
 }
 
+fn image_workflow_hint() -> String {
+    format!("Before image work, read and follow the complete raster workflow via `read_file(path=\"{}\")`. Use the built-in image tool by default; CLI only on explicit request or informed fallback consent. Never ask for secrets in chat.", codex_conversation::context::IMAGE_WORKFLOW_LOCATOR)
+}
+
 impl ContextContributor for ImageGenerationExtension {
     fn contribute_thread_context<'a>(
         &'a self,
@@ -204,10 +208,7 @@ impl ContextContributor for ImageGenerationExtension {
                 return Vec::new();
             }
             // The CLI route must be discoverable even when the native tool is not exposed.
-            vec![PromptFragment::developer_capability(format!(
-                "Before image work, read and follow the complete raster workflow via `read_file(path=\"{}\")`. Use the built-in image tool by default; CLI only on explicit request or informed fallback consent. Never ask for secrets in chat.",
-                codex_conversation::context::IMAGE_WORKFLOW_LOCATOR
-            ))]
+            vec![PromptFragment::developer_capability(image_workflow_hint())]
         })
     }
 }

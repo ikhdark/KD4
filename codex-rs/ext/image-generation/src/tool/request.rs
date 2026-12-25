@@ -50,15 +50,30 @@ enum ImageReferences<'a> {
     Recent(usize),
 }
 
+const ONE_IMAGE_SELECTOR: &str =
+    "provide only one of `referenced_image_paths` or `num_last_images_to_include`";
+
+fn too_many_image_paths() -> String {
+    format!(
+        "`referenced_image_paths` must contain at most {MAX_EDIT_IMAGES} paths. \
+        Ask the user to select fewer images or agree to split the request."
+    )
+}
+
+fn recent_image_count_out_of_range() -> String {
+    format!(
+        "`num_last_images_to_include` must be between 1 and {MAX_EDIT_IMAGES}. \
+        Use readable paths for all targets or ask the user to reattach, select fewer, \
+        or agree to split the request."
+    )
+}
+
 impl ImagegenArgs {
     fn references(&self) -> Result<ImageReferences<'_>, FunctionCallError> {
         // Keep null and empty path arrays equivalent to an omitted selector.
         let paths = self.referenced_image_paths.as_deref().unwrap_or_default();
         if paths.len() > MAX_EDIT_IMAGES {
-            return Err(FunctionCallError::RespondToModel(format!(
-                "`referenced_image_paths` must contain at most {MAX_EDIT_IMAGES} paths. \
-                 Ask the user to select fewer images or agree to split the request."
-            )));
+            return Err(FunctionCallError::RespondToModel(too_many_image_paths()));
         }
         match (paths.is_empty(), self.num_last_images_to_include) {
             (true, None) => Ok(ImageReferences::None),
@@ -66,13 +81,9 @@ impl ImagegenArgs {
             (true, Some(count)) if (1..=MAX_EDIT_IMAGES).contains(&count) => {
                 Ok(ImageReferences::Recent(count))
             }
-            (true, Some(_)) => Err(FunctionCallError::RespondToModel(format!(
-                "`num_last_images_to_include` must be between 1 and {MAX_EDIT_IMAGES}. \
-                 Use readable paths for all targets or ask the user to reattach, select fewer, \
-                 or agree to split the request."
-            ))),
+            (true, Some(_)) => Err(FunctionCallError::RespondToModel(recent_image_count_out_of_range())),
             (false, Some(_)) => Err(FunctionCallError::RespondToModel(
-                "provide only one of `referenced_image_paths` or `num_last_images_to_include`"
+                ONE_IMAGE_SELECTOR
                     .to_string(),
             )),
         }
@@ -96,6 +107,18 @@ pub(super) fn image_history_requirement(payload: &ToolPayload) -> ConversationHi
 pub(super) enum ImageRequest {
     Generate(ImageGenerationRequest),
     Edit(ImageEditRequest),
+}
+
+fn image_paths_unreadable(reason: &str) -> String {
+    format!("Referenced image paths cannot be read: the local execution environment {reason}. No provider request was sent.")
+}
+
+fn recent_images_missing(count: usize, available: usize) -> String {
+    format!(
+        "requested the last {count} conversation images, but only {available} were available \
+        since the latest compaction checkpoint (or session start). Use readable \
+        paths for all targets or ask the user to reattach the missing images."
+    )
 }
 
 pub(super) async fn request_for_call_args(
@@ -125,9 +148,7 @@ pub(super) async fn request_for_call_args(
                 ToolEnvironment::Unavailable => Err("is unavailable"),
             }
             .map_err(|reason| {
-                FunctionCallError::RespondToModel(format!(
-                    "Referenced image paths cannot be read: the local execution environment {reason}. No provider request was sent."
-                ))
+                FunctionCallError::RespondToModel(image_paths_unreadable(reason))
             })?;
             // references() bounds this queue. Keep argument order without carrying a
             // closure that returns a borrowing future across the await.
@@ -143,12 +164,7 @@ pub(super) async fn request_for_call_args(
             // suffix has known chronology; unavailable references require reattachment.
             let images = recent_images(history, count);
             if images.len() != count {
-                return Err(FunctionCallError::RespondToModel(format!(
-                    "requested the last {count} conversation images, but only {} were available \
-                     since the latest compaction checkpoint (or session start). Use readable \
-                     paths for all targets or ask the user to reattach the missing images.",
-                    images.len()
-                )));
+                return Err(FunctionCallError::RespondToModel(recent_images_missing(count, images.len())));
             }
             images
         }
@@ -310,6 +326,25 @@ pub(super) fn parse_args(call: &ToolCall) -> Result<ImagegenArgs, FunctionCallEr
         .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))
 }
 
+fn imagegen_description() -> String {
+    format!(
+        "Generate or edit images directly unless the user requests another workflow. \
+        Do not reconfirm unless required inputs are unavailable. Omit both selectors for \
+        text-only generation; references for a new composition also use the edit endpoint. \
+        Inspect unseen local images with `view_image`. Use `referenced_image_paths` when \
+        all targets have paths readable by the local executor (relative to the captured cwd). \
+        Otherwise use the smallest `num_last_images_to_include` covering all targets since \
+        the latest compaction checkpoint, or since session start if there is no checkpoint. \
+        Include recent images only if every selected image is authorized for this request. \
+        Use one selector, up to {MAX_EDIT_IMAGES} images, without dropping targets. \
+        If no selector fits, explain why and ask to reattach, narrow, or agree to split. \
+        In Code Mode use `generatedImage(result)`. For preview-only requests, let the image \
+        stand alone; otherwise finish saving, integration, and verification and report \
+        final paths. Authorized local post-processing, including chroma-key removal for \
+        transparency, is allowed; preserve the generated original."
+    )
+}
+
 /// Builds the namespace function schema exposed to the model.
 pub(super) fn imagegen_tool_spec() -> ToolSpec {
     // The backend reserves this name and requires its original wire schema.
@@ -333,22 +368,7 @@ pub(super) fn imagegen_tool_spec() -> ToolSpec {
         description: default_namespace_description(IMAGE_GEN_NAMESPACE),
         tools: vec![ResponsesApiNamespaceTool::Function(ResponsesApiTool {
             name: IMAGEGEN_TOOL_NAME.to_string(),
-            description: format!(
-                "Generate or edit images directly unless the user requests another workflow. \
-                 Do not reconfirm unless required inputs are unavailable. Omit both selectors for \
-                 text-only generation; references for a new composition also use the edit endpoint. \
-                 Inspect unseen local images with `view_image`. Use `referenced_image_paths` when \
-                 all targets have paths readable by the local executor (relative to the captured cwd). \
-                 Otherwise use the smallest `num_last_images_to_include` covering all targets since \
-                 the latest compaction checkpoint, or since session start if there is no checkpoint. \
-                 Include recent images only if every selected image is authorized for this request. \
-                 Use one selector, up to {MAX_EDIT_IMAGES} images, without dropping targets. \
-                 If no selector fits, explain why and ask to reattach, narrow, or agree to split. \
-                 In Code Mode use `generatedImage(result)`. For preview-only requests, let the image \
-                 stand alone; otherwise finish saving, integration, and verification and report \
-                 final paths. Authorized local post-processing, including chroma-key removal for \
-                 transparency, is allowed; preserve the generated original."
-            ),
+            description: imagegen_description(),
             strict: false,
             parameters: parse_tool_input_schema(&input_schema)
                 .unwrap_or_else(|err| panic!("imagegen input schema should parse: {err}")),

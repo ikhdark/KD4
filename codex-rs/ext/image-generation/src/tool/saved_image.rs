@@ -14,6 +14,15 @@ use super::bounded_image_phase;
 
 pub(super) const IMAGE_SAVE_TIMEOUT: Duration = Duration::from_secs(30);
 
+const IMAGE_SAVED: &str =
+    "The generated image was saved on the local filesystem. If the saved path is not readable, use conversation-image selection for subsequent edits.";
+const IMAGE_SAVE_FAILED: &str =
+    "The image was generated successfully, but saving it on the Codex host failed. The returned image remains available; use conversation-image selection to edit it without regenerating it.";
+const IMAGE_SAVE_UNSETTLED: &str =
+    "The image was generated, but the host save did not settle; no saved path was confirmed. The returned image remains available.";
+const IMAGE_SAVING_NOT_CONFIGURED: &str =
+    "The image was generated successfully. Local saving is not configured; the returned image remains available through conversation-image selection.";
+
 pub(super) async fn persist_generated_image(
     fs: &dyn ExecutorFileSystem,
     save_root: Option<&AbsolutePathBuf>,
@@ -32,7 +41,7 @@ pub(super) async fn persist_generated_image(
             {
                 Ok(Ok(path)) => (
                     Some(path),
-                    "The generated image was saved on the local filesystem. If the saved path is not readable, use conversation-image selection for subsequent edits.",
+                    IMAGE_SAVED,
                 ),
                 Ok(Err(error)) => {
                     let output_path = image_generation_artifact_path(save_root, thread_id, call_id);
@@ -44,21 +53,21 @@ pub(super) async fn persist_generated_image(
                     );
                     (
                         None,
-                        "The image was generated successfully, but saving it on the Codex host failed. The returned image remains available; use conversation-image selection to edit it without regenerating it.",
+                        IMAGE_SAVE_FAILED,
                     )
                 }
                 Err(_) => {
                     tracing::warn!(target: super::LOG_TARGET, %call_id, "generated image save did not settle before its deadline");
                     (
                         None,
-                        "The image was generated, but the host save did not settle; no saved path was confirmed. The returned image remains available.",
+                        IMAGE_SAVE_UNSETTLED,
                     )
                 }
             }
         }
         None => (
             None,
-            "The image was generated successfully. Local saving is not configured; the returned image remains available through conversation-image selection.",
+            IMAGE_SAVING_NOT_CONFIGURED,
         ),
     }
 }

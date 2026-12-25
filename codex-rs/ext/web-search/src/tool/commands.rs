@@ -15,6 +15,13 @@ pub(super) fn parse_commands(call: &ToolCall) -> Result<SearchCommands, Function
         .map_err(|err| FunctionCallError::RespondToModel(err.to_string()))
 }
 
+const OPERATION_REQUIRED: &str =
+    "web.run requires at least one operation; response_length alone is not an operation";
+const TOO_MANY_SEARCH_QUERIES: &str = "search_query accepts at most four queries";
+const FOUR_QUERIES_NEED_LONGER_RESPONSE: &str = "four search queries require response_length medium or long";
+const PAGE_REFERENCE_REQUIRED: &str =
+    "page operations require a nonblank ref_id (a returned reference or URL)";
+
 pub(super) fn validate_commands(commands: &SearchCommands) -> Result<(), FunctionCallError> {
     let invalid = |message: &str| FunctionCallError::RespondToModel(message.to_string());
     let counts = [
@@ -31,11 +38,11 @@ pub(super) fn validate_commands(commands: &SearchCommands) -> Result<(), Functio
     ];
     if counts.iter().all(|count| *count == 0) {
         return Err(invalid(
-            "web.run requires at least one operation; response_length alone is not an operation",
+            OPERATION_REQUIRED,
         ));
     }
     if counts[0] > 4 {
-        return Err(invalid("search_query accepts at most four queries"));
+        return Err(invalid(TOO_MANY_SEARCH_QUERIES));
     }
     if counts[0] == 4
         && !matches!(
@@ -44,7 +51,7 @@ pub(super) fn validate_commands(commands: &SearchCommands) -> Result<(), Functio
         )
     {
         return Err(invalid(
-            "four search queries require response_length medium or long",
+            FOUR_QUERIES_NEED_LONGER_RESPONSE,
         ));
     }
     // Empty query text is accepted. Page references may be opaque but not blank.
@@ -67,7 +74,7 @@ pub(super) fn validate_commands(commands: &SearchCommands) -> Result<(), Functio
         .any(|reference| reference.trim().is_empty())
     {
         return Err(invalid(
-            "page operations require a nonblank ref_id (a returned reference or URL)",
+            PAGE_REFERENCE_REQUIRED,
         ));
     }
     Ok(())

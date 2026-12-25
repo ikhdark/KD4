@@ -135,6 +135,9 @@ impl<F: Future + Send + 'static> Drop for ImageCompletion<F> {
     }
 }
 
+const STOPPED_AFTER_PROVIDER_RESPONSE: &str =
+    "Stopped waiting after the image provider responded. Local image delivery may still finish; do not regenerate automatically.";
+
 /// Only local continuation work enters this guard; it never owns a provider request.
 async fn run_image_completion<T: Send + 'static>(
     call_id: String,
@@ -158,7 +161,7 @@ async fn run_image_completion<T: Send + 'static>(
             () = cancellation => {
                 // Keep the exact pending save/publication; the Drop guard takes over.
                 return Err(FunctionCallError::RespondToModel(
-                    "Stopped waiting after the image provider responded. Local image delivery may still finish; do not regenerate automatically.".into(),
+                    STOPPED_AFTER_PROVIDER_RESPONSE.into(),
                 ));
             }
         }
@@ -424,6 +427,9 @@ impl ImageGenerationTool {
     }
 }
 
+const COMPLETION_NOTICE_UNSETTLED: &str =
+    "\nThe image is returned here, but its separate completion notification did not settle before the deadline. Do not regenerate automatically.";
+
 async fn complete_image_generation(
     call_id: &str,
     emitter: &dyn TurnItemEmitter,
@@ -483,7 +489,7 @@ async fn complete_image_generation(
         output_hint.push_str(&hint);
     }
     if !published {
-        output_hint.push_str("\nThe image is returned here, but its separate completion notification did not settle before the deadline. Do not regenerate automatically.");
+        output_hint.push_str(COMPLETION_NOTICE_UNSETTLED);
     }
     Ok(Box::new(GeneratedImageOutput {
         result,
