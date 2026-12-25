@@ -101,7 +101,7 @@ use client_critical_path::ClientCriticalPhaseTiming;
 use clock::ClockSample;
 use clock::NANOS_PER_MILLISECOND;
 use clock::SystemTurnClock;
-use clock::add_saturating;
+pub(crate) use clock::add_saturating;
 use clock::duration_from_nanos;
 use clock::u128_to_i64_ms;
 use clock::u128_to_u64_ms;

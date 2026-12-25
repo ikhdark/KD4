@@ -3,8 +3,9 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
+
+use crate::turn_timing::add_saturating;
+use crate::turn_timing::now_unix_timestamp_ms;
 
 mod connection_observation;
 mod phase_log;
@@ -644,23 +645,4 @@ impl StartupTimingInner {
     fn invalid_transition(&mut self) {
         self.invalid_transition_count = self.invalid_transition_count.saturating_add(1);
     }
-}
-
-fn add_saturating(target: &mut u128, elapsed_ns: u128, saturation_count: &mut u32) {
-    let (value, saturated) = target.overflowing_add(elapsed_ns);
-    if saturated {
-        *target = u128::MAX;
-        *saturation_count = saturation_count.saturating_add(1);
-    } else {
-        *target = value;
-    }
-}
-
-fn now_unix_timestamp_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(i64::MAX)
 }

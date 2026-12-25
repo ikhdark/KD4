@@ -34,7 +34,7 @@ impl SystemTurnClock {
     }
 }
 
-pub(super) fn add_saturating(target: &mut u128, value: u128, saturation_count: &mut u32) {
+pub(crate) fn add_saturating(target: &mut u128, value: u128, saturation_count: &mut u32) {
     if target.checked_add(value).is_none() {
         *saturation_count = saturation_count.saturating_add(1);
     }
