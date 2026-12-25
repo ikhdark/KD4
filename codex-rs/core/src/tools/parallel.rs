@@ -62,8 +62,6 @@ use crate::tools::context::ToolPayload;
 use crate::tools::registry::AnyToolResult;
 use crate::tools::router::ToolCallSource;
 use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
-use codex_code_mode::CancellationCause;
-use codex_protocol::protocol::TurnAbortReason;
 use tracing::Instrument;
 
 use cancellation::CancelledDispatchCleanupPolicy;
@@ -87,15 +85,6 @@ pub(crate) const TOOL_RUNTIME_CLEANUP_DEADLINE: Duration = Duration::from_secs(3
 
 pub(crate) fn workspace_admission_error(error: tokio::task::JoinError) -> String {
     format!("workspace admission analysis failed: {error}")
-}
-
-pub(super) fn is_ordinary_turn_interruption(cause: Option<CancellationCause>) -> bool {
-    matches!(
-        cause,
-        Some(CancellationCause::TurnAborted {
-            reason: TurnAbortReason::Interrupted,
-        })
-    )
 }
 
 /// Refusal text for a tool call the model emitted during a tool-free terminal

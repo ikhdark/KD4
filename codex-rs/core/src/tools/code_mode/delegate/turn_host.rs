@@ -11,7 +11,6 @@ use crate::tools::code_mode::ExecContext;
 use crate::tools::code_mode::PUBLIC_TOOL_NAME;
 use crate::tools::code_mode::call_nested_tool;
 use crate::tools::parallel::ToolCallRuntime;
-use crate::tools::parallel::is_ordinary_turn_interruption;
 
 pub(super) struct CoreTurnHost {
     pub(super) exec: ExecContext,
@@ -51,7 +50,7 @@ impl CoreTurnHost {
             }
         };
         if timeout_cancellation.is_cancelled()
-            && is_ordinary_turn_interruption(timeout_cancellation.cause())
+            && timeout_cancellation.cause().is_some_and(|cause| cause.is_user_interrupt())
         {
             // An interrupted adapter can finish solely to settle owned work.
             // Only the broker knows if that response was actually handed off.

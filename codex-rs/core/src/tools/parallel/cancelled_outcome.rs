@@ -11,7 +11,6 @@ use crate::tools::lifecycle::notify_tool_aborted;
 use crate::tools::parallel::ToolCallRuntime;
 use crate::tools::parallel::cancellation::supervise_cancelled_dispatch_cleanup;
 use crate::tools::parallel::dispatch_supervisor::DispatchSupervisor;
-use crate::tools::parallel::is_ordinary_turn_interruption;
 use crate::tools::parallel::workspace_hooks::TOOL_HOOK_CLOSED;
 use crate::tools::parallel::workspace_hooks::TOOL_HOOK_ENTERED;
 use crate::tools::registry::AnyToolResult;
@@ -34,7 +33,7 @@ impl DispatchSupervisor {
             TOOL_HOOK_CLOSED, std::sync::atomic::Ordering::AcqRel,
         ) & TOOL_HOOK_ENTERED != 0;
         let interrupted =
-            is_ordinary_turn_interruption(abort_source.cancellation_cause());
+            abort_source.cancellation_cause().is_some_and(|cause| cause.is_user_interrupt());
         let journal_nested_cancellation = self.dispatch_state
             .cancelled_nested_attempt(abort_source.cancellation_cause()).is_some();
         if !journal_nested_cancellation {

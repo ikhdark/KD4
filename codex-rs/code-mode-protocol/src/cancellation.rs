@@ -31,6 +31,11 @@ pub enum CancellationCause {
 }
 
 impl CancellationCause {
+    /// An ordinary user interrupt, not another way for the turn to end.
+    pub fn is_user_interrupt(&self) -> bool {
+        matches!(self, Self::TurnAborted { reason: TurnAbortReason::Interrupted })
+    }
+
     /// Model-facing description of who stopped the call.
     ///
     /// A user interrupt keeps its existing wording; the other origins say what

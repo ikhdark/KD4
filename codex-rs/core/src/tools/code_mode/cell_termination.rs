@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use codex_protocol::protocol::TurnAbortReason;
 use tracing::warn;
 
 use crate::tools::code_mode::ExecContext;
@@ -31,14 +30,7 @@ pub(in crate::tools::code_mode) async fn terminate_interrupted_cell(
         .turn
         .cancellation_cause
         .get()
-        .filter(|cause| {
-            matches!(
-                cause,
-                codex_code_mode::CancellationCause::TurnAborted {
-                    reason: TurnAbortReason::Interrupted,
-                }
-            )
-        })
+        .filter(|cause| cause.is_user_interrupt())
         .cloned();
     observe_cell_termination(exec, cell_id, interrupt_cause, None).await
 }
