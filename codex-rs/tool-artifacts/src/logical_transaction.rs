@@ -10,6 +10,7 @@ use crate::{
     configure_no_follow_open, logical_metadata_path, logical_segment_path, logical_transaction_path,
     metadata_is_reparse_point, sync_parent_directory,
 };
+use crate::artifact_family::FamilyMember;
 use crate::artifact_family::remove_logical_artifact_files;
 use crate::canonical::metadata::{MAX_CANONICAL_METADATA_BYTES, METADATA_TOO_LARGE};
 #[cfg(windows)]
@@ -142,7 +143,7 @@ pub(super) fn reconcile_logical_artifact_transaction(path: &Path) -> std::io::Re
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 let is_segment =
-                    name == format!("{stem}.log") || name.starts_with(&format!("{stem}.segment-"));
+                    matches!(FamilyMember::of(stem, &name), Some(FamilyMember::Log | FamilyMember::Segment));
                 if is_segment && !retained.contains(&candidate) {
                     #[cfg(windows)]
                     let _cache_mutation = immutable_snapshot_cache::shared().mutating_if_present(&candidate);
@@ -165,7 +166,7 @@ pub(super) fn reconcile_logical_artifact_transaction(path: &Path) -> std::io::Re
                 let entry = entry?;
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with(&format!("{stem}.segment-")) {
+                if FamilyMember::of(stem, &name) == Some(FamilyMember::Segment) {
                     let candidate = entry.path();
                     #[cfg(windows)]
                     let _cache_mutation = immutable_snapshot_cache::shared().mutating_if_present(&candidate);

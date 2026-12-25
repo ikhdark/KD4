@@ -1,10 +1,10 @@
-//! Artifact-family discovery, protection markers and physical removal.
+//! Artifact-family discovery, protection markers and physical removal. Owns which file names belong to a family.
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
 use crate::{
-    ACTIVE_TOOL_HISTORY_PROTECTION_EXTENSION,
+    ArtifactProtection,
     DURABLE_RECEIPT_PROTECTION_EXTENSION, ToolOutputArtifactId,
     logical_metadata_path, logical_transaction_path,
     retire_pending_artifact_sync,
@@ -18,14 +18,49 @@ pub(super) use crate::protection_marker::artifact_is_protected_blocking;
 pub(super) use crate::protection_marker::open_protection_marker;
 pub(super) use crate::protection_marker::protection_marker_matches;
 
+pub(super) const LOG_SUFFIX: &str = ".log";
+pub(super) const METADATA_SUFFIX: &str = ".meta.json";
+pub(super) const SEGMENT_INFIX: &str = ".segment-";
+pub(super) const STATUS_SUFFIX: &str = ".status";
+
+/// What one file is to the artifact family whose stem is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FamilyMember {
+    Log,
+    Metadata,
+    /// Any segment suffix, including a stray one that is no index.
+    Segment,
+    Protection,
+    /// Diagnostic only; survives the eviction of its family.
+    Status,
+}
+
+impl FamilyMember {
+    pub(super) fn of(stem: &str, name: &str) -> Option<Self> {
+        match name.strip_prefix(stem)? {
+            LOG_SUFFIX => Some(Self::Log),
+            METADATA_SUFFIX => Some(Self::Metadata),
+            STATUS_SUFFIX => Some(Self::Status),
+            suffix if suffix.starts_with(SEGMENT_INFIX) => Some(Self::Segment),
+            suffix => ArtifactProtection::from_extension(suffix.strip_prefix('.'))
+                .map(|_| Self::Protection),
+        }
+    }
+
+    /// Whether retention quotas charge the file.
+    fn is_charged(self) -> bool {
+        matches!(self, Self::Log | Self::Metadata | Self::Segment)
+    }
+}
+
 pub(super) fn logical_artifact_stem(name: &str) -> Option<&str> {
-    if let Some(stem) = name.strip_suffix(".log") {
+    if let Some(stem) = name.strip_suffix(LOG_SUFFIX) {
         return Some(stem);
     }
-    if let Some(stem) = name.strip_suffix(".meta.json") {
+    if let Some(stem) = name.strip_suffix(METADATA_SUFFIX) {
         return Some(stem);
     }
-    let (stem, segment) = name.rsplit_once(".segment-")?;
+    let (stem, segment) = name.rsplit_once(SEGMENT_INFIX)?;
     (!stem.is_empty() && !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit()))
         .then_some(stem)
 }
@@ -118,7 +153,7 @@ impl EvictionFamilyInventory {
             let Some(name) = name.to_str() else { return Ok(None); };
             // Only extra segments require discovery. A large directory full
             // of small protected receipts should not fill the inventory.
-            if let Some((stem, _)) = name.split_once(".segment-") {
+            if let Some((stem, _)) = name.split_once(SEGMENT_INFIX) {
                 let path = entry.path();
                 charge = charge.saturating_add(256 + 2 * path.as_os_str().len() + stem.len());
                 if charge > 1024 * 1024 {
@@ -213,21 +248,10 @@ fn visit_windows_artifact_family(
 fn logical_artifact_family_members(path: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
     let Some(directory) = path.parent() else { return Ok(Vec::new()); };
     let stem = path.file_stem().and_then(|value| value.to_str()).unwrap_or_default();
-    let base = format!("{stem}.log");
-    let meta = format!("{stem}.meta.json");
-    let segments = format!("{stem}.segment-");
-    let history = format!("{stem}.{ACTIVE_TOOL_HISTORY_PROTECTION_EXTENSION}");
-    let receipt = format!("{stem}.{DURABLE_RECEIPT_PROTECTION_EXTENSION}");
-    let status = format!("{stem}.status");
     let mut members = Vec::new();
     let mut observe = |name: &std::ffi::OsStr| {
-        let observed = name.to_string_lossy();
-        if observed == status {
-            members.push((directory.join(name), false));
-        } else if observed == base || observed == meta || observed == history || observed == receipt
-            || observed.starts_with(segments.as_str())
-        {
-            members.push((directory.join(name), true));
+        if let Some(member) = FamilyMember::of(stem, &name.to_string_lossy()) {
+            members.push((directory.join(name), member != FamilyMember::Status));
         }
     };
     #[cfg(windows)]
@@ -301,12 +325,8 @@ pub(super) fn logical_artifact_disk_bytes(path: &Path) -> std::io::Result<u64> {
         .and_then(|value| value.to_str())
         .unwrap_or_default();
     let mut bytes = 0_u64;
-    let base_name = format!("{stem}.log");
-    let metadata_name = format!("{stem}.meta.json");
-    let segment_prefix = format!("{stem}.segment-");
     let counted = |name: &std::ffi::OsStr| {
-        let name = name.to_string_lossy();
-        name == base_name || name == metadata_name || name.starts_with(segment_prefix.as_str())
+        FamilyMember::of(stem, &name.to_string_lossy()).is_some_and(FamilyMember::is_charged)
     };
     let mut charge = |len| -> std::io::Result<()> {
         bytes = bytes.checked_add(len).ok_or_else(|| {

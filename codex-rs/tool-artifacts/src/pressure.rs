@@ -3,6 +3,9 @@
 mod allocation;
 mod eviction_receipts;
 
+use super::artifact_family::LOG_SUFFIX;
+use super::artifact_family::SEGMENT_INFIX;
+use super::artifact_family::STATUS_SUFFIX;
 use super::lock_retention_registry;
 use super::logical_artifact_stem;
 use super::metadata_is_reparse_point;
@@ -36,10 +39,11 @@ fn storage_member(name: &str) -> Option<(&str, bool)> {
     let receipt = name.strip_suffix(super::DURABLE_RECEIPT_PROTECTION_EXTENSION)
         .and_then(|prefix| prefix.strip_suffix('.'));
     let stem = logical_artifact_stem(name)
-        .or_else(|| name.strip_suffix(".active-tool-history"))
-        .or_else(|| name.strip_suffix(".status"))
+        .or_else(|| name.strip_suffix(super::ACTIVE_TOOL_HISTORY_PROTECTION_EXTENSION)
+            .and_then(|prefix| prefix.strip_suffix('.')))
+        .or_else(|| name.strip_suffix(STATUS_SUFFIX))
         .or(receipt)?;
-    let payload = receipt.is_none() && (name.ends_with(".log") || name.contains(".segment-"));
+    let payload = receipt.is_none() && (name.ends_with(LOG_SUFFIX) || name.contains(SEGMENT_INFIX));
     Some((stem, payload))
 }
 

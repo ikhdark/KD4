@@ -12,7 +12,7 @@ use crate::{
     run_blocking_artifact_io, sync_parent_directory,
 };
 use crate::artifact_family::{
-    active_tool_history_protection_path, artifact_is_protected_blocking, open_protection_marker,
+    LOG_SUFFIX, METADATA_SUFFIX, SEGMENT_INFIX, active_tool_history_protection_path, artifact_is_protected_blocking, open_protection_marker,
     protection_marker_matches,
 };
 use crate::retention::index::{
@@ -348,9 +348,9 @@ pub async fn prune_active_tool_history_artifact_protection(
                     let name = entry.file_name();
                     let Some(name) = name.to_str() else { continue };
                     // Use the original family prefix, including stray segment suffixes.
-                    let Some(stem) = name.split_once(".segment-").map(|(stem, _)| stem)
-                        .or_else(|| name.strip_suffix(".log"))
-                        .or_else(|| name.strip_suffix(".meta.json"))
+                    let Some(stem) = name.split_once(SEGMENT_INFIX).map(|(stem, _)| stem)
+                        .or_else(|| name.strip_suffix(LOG_SUFFIX))
+                        .or_else(|| name.strip_suffix(METADATA_SUFFIX))
                     else { continue };
                     let Some(bytes) = sizes.get_mut(stem) else { continue };
                     let len = entry.metadata()
