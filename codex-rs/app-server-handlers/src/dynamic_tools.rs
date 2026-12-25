@@ -1,13 +1,19 @@
+use codex_app_server_protocol_types::DynamicToolCallParams;
 use codex_app_server_protocol_types::DynamicToolCallResponse;
+use codex_app_server_protocol_types::ServerRequestPayload;
 use codex_core::CodexThread;
+use codex_protocol::ThreadId;
 use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem as CoreDynamicToolCallOutputContentItem;
 use codex_protocol::dynamic_tools::DynamicToolOutcome;
 use codex_protocol::dynamic_tools::DynamicToolResponse as CoreDynamicToolResponse;
+use codex_protocol::items::TurnItem as CoreTurnItem;
+use codex_protocol::protocol::ItemStartedEvent;
 use codex_protocol::protocol::Op;
 use std::sync::Arc;
 use tracing::error;
 
 use crate::outgoing_message::PendingClientRequest;
+use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 use crate::server_request_error::is_turn_transition_server_request_error;
 
 const UNKNOWN_REPLY_GUIDANCE: &str = concat!(
@@ -15,7 +21,47 @@ const UNKNOWN_REPLY_GUIDANCE: &str = concat!(
     "Check the operation's state before retrying.",
 );
 
-pub(crate) async fn on_call_response(
+/// The request a client must answer for this item, if the client runs its tool.
+pub(crate) fn dynamic_tool_call_params(
+    event: &ItemStartedEvent,
+    conversation_id: ThreadId,
+) -> Option<DynamicToolCallParams> {
+    match &event.item {
+        CoreTurnItem::DynamicToolCall(item)
+            if item.namespace.as_deref() == Some("codex.internal")
+                && item.tool == "code_mode_cell" =>
+        {
+            None
+        }
+        CoreTurnItem::DynamicToolCall(item) => Some(DynamicToolCallParams {
+            thread_id: conversation_id.to_string(),
+            turn_id: event.turn_id.clone(),
+            call_id: item.id.clone(),
+            namespace: item.namespace.clone(),
+            tool: item.tool.clone(),
+            arguments: item.arguments.clone(),
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) async fn request_dynamic_tool_call(
+    params: DynamicToolCallParams,
+    conversation: Arc<CodexThread>,
+    outgoing: &ThreadScopedOutgoingMessageSender,
+) {
+    let turn_id = params.turn_id.clone();
+    let call_id = params.call_id.clone();
+    let (_pending_request_id, rx) = outgoing
+        .send_request(ServerRequestPayload::DynamicToolCall(params))
+        .await;
+    tokio::spawn(async move {
+        on_call_response(turn_id, call_id, rx, conversation)
+            .await;
+    });
+}
+
+async fn on_call_response(
     turn_id: String,
     call_id: String,
     receiver: PendingClientRequest,

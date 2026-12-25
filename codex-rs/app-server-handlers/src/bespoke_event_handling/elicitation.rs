@@ -8,7 +8,9 @@ use codex_app_server_protocol_types::McpServerElicitationRequestResponse;
 use codex_app_server_protocol_types::RequestId;
 use codex_app_server_protocol_types::ServerRequestPayload;
 use codex_core::CodexThread;
+use codex_protocol::ThreadId;
 use codex_protocol::approvals::ElicitationReplyFailure;
+use codex_protocol::approvals::ElicitationRequestEvent;
 use codex_protocol::protocol::Op;
 use tokio::sync::Mutex;
 use tokio::sync::oneshot;
@@ -16,10 +18,13 @@ use tracing::error;
 
 use crate::bespoke_event_handling::client_responses::finish_client_request;
 use crate::outgoing_message::ClientRequestResult;
+use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 use crate::outgoing_message::client_request_unavailable;
 use crate::server_request_error::is_turn_transition_server_request_error;
 use crate::thread_state::ThreadState;
+use crate::thread_state::resolve_server_request_on_thread_listener;
 use crate::thread_status::ThreadWatchActiveGuard;
+use crate::thread_status::ThreadWatchManager;
 
 /// Service initialization forms through the same typed client request/response
 /// mapping before a thread/listener exists. Dropping the operation retires its
@@ -88,7 +93,7 @@ pub(crate) async fn with_startup_mcp_elicitation<F: std::future::Future>(
     .await
 }
 
-pub(in crate::bespoke_event_handling) async fn on_mcp_server_elicitation_response(
+async fn on_mcp_server_elicitation_response(
     server_name: String,
     request_id: codex_protocol::mcp::RequestId,
     pending_request_id: Option<RequestId>,
@@ -126,7 +131,7 @@ pub(in crate::bespoke_event_handling) async fn on_mcp_server_elicitation_respons
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::bespoke_event_handling) enum McpElicitationResponseMode {
+enum McpElicitationResponseMode {
     ToolApproval,
     Form,
     Url,
@@ -187,7 +192,7 @@ impl McpElicitationResponseMode {
     }
 }
 
-pub(in crate::bespoke_event_handling) fn mcp_server_elicitation_response_from_client_result(
+fn mcp_server_elicitation_response_from_client_result(
     response: std::result::Result<ClientRequestResult, oneshot::error::RecvError>,
     mode: McpElicitationResponseMode,
 ) -> Result<McpServerElicitationRequestResponse, ElicitationReplyFailure> {
@@ -230,4 +235,100 @@ pub(in crate::bespoke_event_handling) fn mcp_server_elicitation_response_from_cl
             meta: None,
         }))
     }
+}
+
+pub(in crate::bespoke_event_handling) async fn request_elicitation(
+    request: ElicitationRequestEvent,
+    conversation_id: ThreadId,
+    conversation: Arc<CodexThread>,
+    outgoing: ThreadScopedOutgoingMessageSender,
+    thread_state: Arc<Mutex<ThreadState>>,
+    thread_watch_manager: &ThreadWatchManager,
+) {
+    let lifetime = conversation.mcp_elicitation_lifetime(&request.server_name, &request.id);
+    if lifetime.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return;
+    }
+    let permission_guard = thread_watch_manager
+        .note_permission_requested(&conversation_id.to_string())
+        .await;
+    let turn_id = match request.turn_id.clone() {
+        Some(turn_id) => Some(turn_id),
+        None => {
+            let state = thread_state.lock().await;
+            state.active_turn_id().map(str::to_owned)
+        }
+    };
+    let server_name = request.server_name.clone();
+    let response_mode = McpElicitationResponseMode::from(&request.request);
+    let request_body = match request.request.try_into() {
+        Ok(request_body) => request_body,
+        Err(err) => {
+            error!(
+                target: "codex_app_server_handlers::bespoke_event_handling",
+                error = %err,
+                server_name,
+                request_id = ?request.id,
+                "failed to parse typed MCP elicitation schema"
+            );
+            if let Err(err) = conversation
+                .submit(Op::ResolveElicitation {
+                    server_name: request.server_name,
+                    request_id: request.id,
+                    decision: codex_protocol::approvals::ElicitationAction::Cancel,
+                    content: None,
+                    meta: None,
+                    failure: None,
+                })
+                .await
+            {
+                error!(target: "codex_app_server_handlers::bespoke_event_handling", "failed to submit ResolveElicitation: {err}");
+            }
+            return;
+        }
+    };
+    let params = McpServerElicitationRequestParams {
+        thread_id: conversation_id.to_string(),
+        turn_id,
+        server_name: request.server_name.clone(),
+        request: request_body,
+    };
+    let (pending_request_id, rx) = outgoing
+        .send_request(ServerRequestPayload::McpServerElicitationRequest(params))
+        .await;
+    tokio::spawn(async move {
+        let result = tokio::select! {
+            biased;
+            () = async {
+                match lifetime {
+                    Some(lifetime) => lifetime.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(pending_request_id) = pending_request_id {
+                    outgoing.cancel_request_sync(&pending_request_id);
+                    if let Err(error) = resolve_server_request_on_thread_listener(
+                        &thread_state,
+                        pending_request_id,
+                    ).await {
+                        error!(target: "codex_app_server_handlers::bespoke_event_handling", ?error, "failed to retire a cancelled MCP elicitation");
+                    }
+                }
+                return;
+            }
+            result = rx => result,
+        };
+        let response =
+            mcp_server_elicitation_response_from_client_result(result, response_mode);
+        on_mcp_server_elicitation_response(
+            request.server_name,
+            request.id,
+            pending_request_id,
+            response,
+            conversation,
+            thread_state,
+            permission_guard,
+        )
+        .await;
+    });
 }

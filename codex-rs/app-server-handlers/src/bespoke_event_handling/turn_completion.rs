@@ -20,6 +20,7 @@ use tokio::sync::Mutex;
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 use crate::thread_state::ThreadState;
 use crate::thread_state::TurnSummary;
+use crate::thread_status::ThreadWatchManager;
 
 struct TurnCompletionMetadata {
     status: TurnStatus,
@@ -75,7 +76,7 @@ async fn find_and_remove_turn_summary(
     state.take_turn_summary(turn_id)
 }
 
-pub(in crate::bespoke_event_handling) async fn handle_turn_complete(
+async fn handle_turn_complete(
     conversation_id: ThreadId,
     event_turn_id: String,
     turn_complete_event: TurnCompleteEvent,
@@ -109,7 +110,7 @@ pub(in crate::bespoke_event_handling) async fn handle_turn_complete(
     .await
 }
 
-pub(in crate::bespoke_event_handling) async fn handle_turn_interrupted(
+async fn handle_turn_interrupted(
     conversation_id: ThreadId,
     event_turn_id: String,
     turn_aborted_event: TurnAbortedEvent,
@@ -142,7 +143,7 @@ pub(in crate::bespoke_event_handling) async fn handle_turn_interrupted(
     .await
 }
 
-pub(in crate::bespoke_event_handling) async fn respond_to_pending_interrupts(
+async fn respond_to_pending_interrupts(
     thread_state: &Arc<Mutex<ThreadState>>,
     outgoing: &ThreadScopedOutgoingMessageSender,
     turn_id: &str,
@@ -167,6 +168,94 @@ pub(in crate::bespoke_event_handling) async fn respond_to_pending_interrupts(
         }
         outgoing
             .send_response_before(request_id, TurnInterruptResponse {}, deadline)
+            .await;
+    }
+}
+
+pub(in crate::bespoke_event_handling) async fn settle_completed_turn(
+    turn_complete_event: TurnCompleteEvent,
+    event_turn_id: String,
+    conversation_id: ThreadId,
+    outgoing: &ThreadScopedOutgoingMessageSender,
+    thread_state: &Arc<Mutex<ThreadState>>,
+    thread_watch_manager: &ThreadWatchManager,
+    queue_pause_error: Option<&JSONRPCErrorError>,
+) {
+    let (is_current, turn_failed) = {
+        let state = thread_state.lock().await;
+        (
+            state.is_current_summary_turn(&event_turn_id),
+            turn_complete_event.error.is_some()
+                || state
+                    .turn_summary_for(&event_turn_id)
+                    .is_some_and(|summary| summary.last_error.is_some()),
+        )
+    };
+    if is_current {
+        outgoing.abort_pending_server_requests().await;
+    }
+    respond_to_pending_interrupts(
+        thread_state,
+        outgoing,
+        &event_turn_id,
+        queue_pause_error,
+    )
+    .await;
+    handle_turn_complete(
+        conversation_id,
+        event_turn_id,
+        turn_complete_event,
+        outgoing,
+        thread_state,
+    )
+    .await;
+    // Zero running turns now implies terminal dispatch has registered
+    // its physical-write receipts. Host shutdown settles those before
+    // closing established transports.
+    if is_current {
+        thread_watch_manager
+            .note_turn_completed(&conversation_id.to_string(), turn_failed)
+            .await;
+    }
+}
+
+/// If this is a TurnAborted, reply to any pending interrupt requests.
+pub(in crate::bespoke_event_handling) async fn settle_aborted_turn(
+    turn_aborted_event: TurnAbortedEvent,
+    event_turn_id: String,
+    conversation_id: ThreadId,
+    outgoing: &ThreadScopedOutgoingMessageSender,
+    thread_state: &Arc<Mutex<ThreadState>>,
+    thread_watch_manager: &ThreadWatchManager,
+    queue_pause_error: Option<&JSONRPCErrorError>,
+) {
+    let is_current = thread_state
+        .lock()
+        .await
+        .is_current_summary_turn(&event_turn_id);
+    let reason = turn_aborted_event.reason.clone();
+    if is_current {
+        outgoing.abort_pending_server_requests().await;
+    }
+    respond_to_pending_interrupts(
+        thread_state,
+        outgoing,
+        &event_turn_id,
+        queue_pause_error,
+    )
+    .await;
+    handle_turn_interrupted(
+        conversation_id,
+        event_turn_id,
+        turn_aborted_event,
+        outgoing,
+        thread_state,
+    )
+    .await;
+    // Preserve the same terminal-receipt barrier as normal completion.
+    if is_current {
+        thread_watch_manager
+            .note_turn_aborted(&conversation_id.to_string(), &reason)
             .await;
     }
 }

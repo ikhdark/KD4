@@ -1,13 +1,11 @@
-//! In-progress turn notices: diff, plan, raw item, token count, error.
+//! In-progress turn notices: diff, plan, raw item, token count.
 
 use codex_app_server_protocol_types::AccountRateLimitsUpdatedNotification;
-use codex_app_server_protocol_types::ErrorNotification;
 use codex_app_server_protocol_types::RawResponseItemCompletedNotification;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ThreadTokenUsage;
 use codex_app_server_protocol_types::ThreadTokenUsageUpdatedNotification;
 use codex_app_server_protocol_types::TurnDiffUpdatedNotification;
-use codex_app_server_protocol_types::TurnError;
 use codex_app_server_protocol_types::TurnPlanStep;
 use codex_app_server_protocol_types::TurnPlanUpdatedNotification;
 use codex_protocol::ThreadId;
@@ -16,7 +14,6 @@ use codex_protocol::protocol::TokenCountEvent;
 use codex_protocol::protocol::TurnDiffEvent;
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 use crate::thread_state::ThreadState;
-use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub(super) async fn handle_turn_diff(
@@ -102,29 +99,4 @@ pub(super) async fn handle_token_count_event(
             ))
             .await;
     }
-}
-
-async fn handle_error(turn_id: &str, error: TurnError, thread_state: &Arc<Mutex<ThreadState>>) {
-    let mut state = thread_state.lock().await;
-    if let Some(summary) = state.turn_summary_for_mut(turn_id) {
-        summary.last_error = Some(error);
-    }
-}
-
-pub(super) async fn handle_error_notification(
-    conversation_id: ThreadId,
-    event_turn_id: &str,
-    error: TurnError,
-    outgoing: &ThreadScopedOutgoingMessageSender,
-    thread_state: &Arc<Mutex<ThreadState>>,
-) {
-    handle_error(event_turn_id, error.clone(), thread_state).await;
-    outgoing
-        .send_server_notification(ServerNotification::Error(ErrorNotification {
-            error,
-            will_retry: false,
-            thread_id: conversation_id.to_string(),
-            turn_id: event_turn_id.to_string(),
-        }))
-        .await;
 }

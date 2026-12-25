@@ -2,13 +2,20 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use codex_app_server_protocol_types::RequestId;
+use codex_app_server_protocol_types::ServerRequestPayload;
+use codex_app_server_protocol_types::ToolRequestUserInputOption;
+use codex_app_server_protocol_types::ToolRequestUserInputParams;
+use codex_app_server_protocol_types::ToolRequestUserInputQuestion;
 use codex_app_server_protocol_types::ToolRequestUserInputResponse;
 use codex_core::CodexThread;
+use codex_protocol::ThreadId;
 use codex_protocol::protocol::Op;
 use codex_protocol::request_user_input::RequestUserInputAnswer as CoreRequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputDisposition;
+use codex_protocol::request_user_input::RequestUserInputEvent;
 use codex_protocol::request_user_input::RequestUserInputQuestion;
 use codex_protocol::request_user_input::RequestUserInputResponse as CoreRequestUserInputResponse;
 use tokio::sync::Mutex;
@@ -17,11 +24,13 @@ use tracing::error;
 
 use crate::bespoke_event_handling::client_responses::finish_client_request;
 use crate::outgoing_message::ClientRequestResult;
+use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 use crate::server_request_error::is_turn_transition_server_request_error;
 use crate::thread_state::ThreadState;
 use crate::thread_status::ThreadWatchActiveGuard;
+use crate::thread_status::ThreadWatchManager;
 
-pub(in crate::bespoke_event_handling) fn recommended_user_input_response(
+fn recommended_user_input_response(
     questions: &[RequestUserInputQuestion],
 ) -> Option<CoreRequestUserInputResponse> {
     if questions.is_empty() {
@@ -58,7 +67,7 @@ pub(in crate::bespoke_event_handling) fn recommended_user_input_response(
     })
 }
 
-pub(in crate::bespoke_event_handling) async fn on_request_user_input_response(
+async fn on_request_user_input_response(
     event_turn_id: String,
     call_id: String,
     pending_request_id: Option<RequestId>,
@@ -94,7 +103,7 @@ fn interrupted_request_user_input_response() -> CoreRequestUserInputResponse {
     }
 }
 
-pub(in crate::bespoke_event_handling) fn request_user_input_response_from_client_result(
+fn request_user_input_response_from_client_result(
     response: std::result::Result<ClientRequestResult, oneshot::error::RecvError>,
 ) -> Option<CoreRequestUserInputResponse> {
     match response {
@@ -134,4 +143,107 @@ pub(in crate::bespoke_event_handling) fn request_user_input_response_from_client
             Some(interrupted_request_user_input_response())
         }
     }
+}
+
+pub(in crate::bespoke_event_handling) async fn request_user_input(
+    request: RequestUserInputEvent,
+    conversation_id: ThreadId,
+    conversation: Arc<CodexThread>,
+    outgoing: ThreadScopedOutgoingMessageSender,
+    thread_state: Arc<Mutex<ThreadState>>,
+    thread_watch_manager: &ThreadWatchManager,
+) {
+    let fallback = request
+        .artifact_picker_timeout_ms
+        .or(request.auto_resolution_ms)
+        .and_then(|ms| {
+            recommended_user_input_response(&request.questions)
+                .map(|response| (Duration::from_millis(ms), response))
+        });
+    let user_input_guard = thread_watch_manager
+        .note_user_input_requested(&conversation_id.to_string())
+        .await;
+    let questions = request
+        .questions
+        .into_iter()
+        .map(|question| ToolRequestUserInputQuestion {
+            id: question.id,
+            header: question.header,
+            question: question.question,
+            is_other: question.is_other,
+            is_secret: question.is_secret,
+            options: question.options.map(|options| {
+                options
+                    .into_iter()
+                    .map(|option| ToolRequestUserInputOption {
+                        label: option.label,
+                        description: option.description,
+                    })
+                    .collect()
+            }),
+        })
+        .collect();
+    let call_id = request.call_id.clone();
+    let request_turn_id = request.turn_id.clone();
+    let params = ToolRequestUserInputParams {
+        thread_id: conversation_id.to_string(),
+        turn_id: request.turn_id,
+        item_id: request.call_id,
+        questions,
+        is_blocking: true,
+        // The server owns the deadline; clients must not race it with
+        // their own timeout or send defaults as human answers.
+        auto_resolution_ms: None,
+    };
+    let picker_deadline = request
+        .artifact_picker_timeout_ms
+        .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+    let (pending_request_id, mut rx) = match picker_deadline {
+        Some(deadline) => outgoing.send_artifact_picker(params, deadline).await,
+        None => {
+            outgoing
+                .send_request(ServerRequestPayload::ToolRequestUserInput(params))
+                .await
+        }
+    };
+    tokio::spawn(async move {
+        let timeout = match (picker_deadline, fallback) {
+            (Some(deadline), fallback) => Some((
+                deadline,
+                fallback.map_or_else(
+                    || CoreRequestUserInputResponse {
+                        answers: HashMap::new(),
+                        interrupted: false,
+                        disposition: Some(RequestUserInputDisposition::TimedOut),
+                    },
+                    |(_, response)| response,
+                ),
+            )),
+            (None, Some((wait, response))) => {
+                Some((tokio::time::Instant::now() + wait, response))
+            }
+            (None, None) => None,
+        };
+        let response = match (timeout, pending_request_id.as_ref()) {
+            (Some((deadline, fallback)), Some(id)) => {
+                match tokio::time::timeout_at(deadline, &mut rx).await {
+                    Ok(result) => request_user_input_response_from_client_result(result),
+                    Err(_) if outgoing.cancel_request_sync(id) => Some(fallback),
+                    // A reply or cancellation already owns the callback.
+                    Err(_) => request_user_input_response_from_client_result(rx.await),
+                }
+            }
+            _ => request_user_input_response_from_client_result(rx.await),
+        };
+        on_request_user_input_response(
+            request_turn_id,
+            call_id,
+            pending_request_id,
+            response,
+            conversation,
+            thread_state,
+            user_input_guard,
+        )
+        .await;
+    });
 }
