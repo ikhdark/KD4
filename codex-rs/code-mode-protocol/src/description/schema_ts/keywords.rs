@@ -1,3 +1,4 @@
+use codex_protocol::validation::NONBLANK_TEXT_SCHEMA_PATTERN;
 use serde_json::Value as JsonValue;
 use std::collections::HashSet;
 
@@ -76,6 +77,10 @@ pub(super) fn annotate_schema_constraints(
     let mut annotations = Vec::new();
     for &keyword in STRING_KEYWORDS {
         if let Some(value) = map.get(keyword) {
+            if keyword == "pattern" && value.as_str() == Some(NONBLANK_TEXT_SCHEMA_PATTERN) {
+                annotations.push("nonblank".to_string());
+                continue;
+            }
             let value = sanitize_comment(&render_bounded_literal(value, budget)?);
             annotations.push(format!("{keyword}: {value}"));
         }

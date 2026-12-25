@@ -23,12 +23,17 @@ pub enum ValidationMode {
 
 // Match Rust's char::is_whitespace without relying on JSON Schema engines'
 // differing interpretations of \s (notably U+0085 and U+FEFF).
-const SCHEMA_WHITESPACE: &str =
-    r"\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000";
+macro_rules! schema_whitespace {
+    () => { r"\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000" };
+}
+const SCHEMA_WHITESPACE: &str = schema_whitespace!();
 
 /// JSON Schema pattern for values that must not be blank after str::trim.
+/// TypeScript declarations print it as `nonblank`.
+pub const NONBLANK_TEXT_SCHEMA_PATTERN: &str = concat!("[^", schema_whitespace!(), "]");
+
 pub fn nonblank_text_schema_pattern() -> String {
-    format!("[^{SCHEMA_WHITESPACE}]")
+    NONBLANK_TEXT_SCHEMA_PATTERN.to_owned()
 }
 
 pub fn nonblank_text_schema(generator: &mut SchemaGenerator) -> Schema {
