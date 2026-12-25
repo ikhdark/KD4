@@ -7,7 +7,6 @@ use codex_tool_artifacts::remint_tool_history_artifact_for_thread;
 
 use crate::tool_history::ArtifactOrigin;
 use crate::tool_history::ToolHistoryState;
-use crate::tool_history::operation_archive;
 
 pub async fn remint_tool_history_state_for_fork(
     codex_home: &std::path::Path,
@@ -15,9 +14,11 @@ pub async fn remint_tool_history_state_for_fork(
     target_thread_id: &str,
     mut state: ToolHistoryState,
 ) -> Result<(ToolHistoryState, usize), String> {
-    state = operation_archive::copy_operation_attempt_archive(
-        codex_home, source_thread_id, target_thread_id, state,
-    ).await?;
+    state.shorten_operation_attempts();
+    // The locators name a file of the source thread.
+    for attempts in state.operation_attempts.values_mut() {
+        attempts.drop_archive_locators();
+    }
     let workspace_evidence = state.workspace_evidence;
     let mut code_mode_nested_evidence = state.code_mode_nested_evidence;
     let mut reminted_identities = BTreeSet::<(String, u64, String)>::new();

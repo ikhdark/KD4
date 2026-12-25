@@ -4,7 +4,6 @@ mod artifact_pins;
 mod checkpoint_pins;
 mod fork_remint;
 mod mutations;
-mod operation_archive;
 mod output_text;
 mod persistence;
 mod phase_checkpoint;
@@ -24,7 +23,6 @@ pub use checkpoint_pins::projection::ToolHistorySubstitution;
 pub use checkpoint_pins::projection::substitutions_match_items;
 pub use checkpoint_pins::projection::substitutions_overlap_items;
 pub use mutations::ToolHistoryMutation;
-pub use operation_archive::archive_operation_attempt;
 
 pub use persistence::ToolHistoryJournalWriter;
 pub use persistence::ToolHistoryLoadOutcome;
@@ -58,7 +56,6 @@ use checkpoint_pins::CheckpointPins;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::Arc;
 
 use codex_protocol::models::ResponseItem;
@@ -322,23 +319,11 @@ impl ToolHistoryState {
         )
     }
 
-    /// Private owner API: restore one exact attempt, without giving the model
-    /// access to persisted invocation parameters via a tool-output artifact.
-    pub async fn read_operation_attempt_original(
-        &self,
-        codex_home: &Path,
-        storage_thread_id: &str,
-        origin_thread_id: &str,
-        call_id: &str,
-    ) -> Result<Option<crate::operation_history::OperationAttempt>, String> {
-        let mut matches = self.operation_attempts.values().flat_map(crate::operation_history::OperationAttempts::iter)
-            .filter(|attempt| attempt.thread_id == origin_thread_id && attempt.call_id == call_id);
-        let Some(attempt) = matches.next() else { return Ok(None) };
-        if matches.next().is_some() {
-            return Err("ambiguous operation attempt origin".into());
+    /// Shortens the large operation attempts that an older build left complete.
+    fn shorten_operation_attempts(&mut self) {
+        for (operation, attempts) in &mut self.operation_attempts {
+            attempts.shorten(operation);
         }
-        operation_archive::read_operation_attempt_original(codex_home, storage_thread_id, attempt.clone())
-            .await.map(Some)
     }
 
     fn is_persisted_empty(&self) -> bool {

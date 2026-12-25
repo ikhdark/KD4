@@ -83,17 +83,11 @@ impl Session {
 
     pub(crate) async fn record_operation_attempt(
         &self,
-        attempt: crate::tools::operation_history::OperationAttempt,
+        mut attempt: crate::tools::operation_history::OperationAttempt,
     ) -> serde_json::Value {
         let owner_effects = attempt.owner_effects();
         let owner_continuation_count = attempt.owner_continuation_count();
-        let codex_home = self.codex_home().await;
-        let owner = self._storage_ownership.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref().map(|owner| Arc::clone(owner) as Arc<dyn Send + Sync>);
-        let attempt = crate::tool_history::archive_operation_attempt(
-            codex_home.as_path(), &self.thread_id.to_string(), attempt, owner,
-        ).await;
+        attempt.shorten_if_large();
         let mut mutation = crate::tool_history::ToolHistoryMutation::RecordOperationAttempt {
             attempt: Box::new(attempt),
         };

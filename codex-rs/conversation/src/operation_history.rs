@@ -52,6 +52,7 @@ pub struct OperationAttempt {
     original_failure: Option<ToolFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_failure_preview: Option<Value>,
+    /// Only in records of older builds. See [`ArchivedOperationAttempt`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archived_original: Option<ArchivedOperationAttempt>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -82,18 +83,14 @@ struct ProcessResolution {
     exit_code: i32,
 }
 
-/// Private tool-history storage, not a model-visible tool-output handle.
+/// Where an older build kept the full form of a shortened record, in a file of its own
+/// that nothing reads. The value must survive a round trip unchanged, because the
+/// checksum of a journal record covers it.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct ArchivedOperationAttempt {
-    pub offset: u64,
-    pub bytes: u64,
-    pub sha256: String,
-}
-
-impl ArchivedOperationAttempt {
-    pub(crate) fn end(&self) -> Option<u64> {
-        self.offset.checked_add(self.bytes)
-    }
+struct ArchivedOperationAttempt {
+    offset: u64,
+    bytes: u64,
+    sha256: String,
 }
 
 impl OperationAttempt {
@@ -101,18 +98,25 @@ impl OperationAttempt {
         self.source["parent_call_id"].as_str().unwrap_or(&self.call_id)
     }
 
-    pub(crate) fn archived_original(&self) -> Option<&ArchivedOperationAttempt> {
-        self.archived_original.as_ref()
+    /// A shortened record that had a failure keeps its preview. The locator of an older
+    /// build marks a shortened record as well.
+    fn is_shortened(&self) -> bool {
+        self.owner_failure_preview.is_some() || self.archived_original.is_some()
     }
 
-    pub(crate) fn needs_archive(&self) -> bool {
+    fn needs_shortening(&self) -> bool {
         const INLINE_OPERATION_ATTEMPT_BYTES: usize = 1024;
-        self.archived_original.is_none()
+        !self.is_shortened()
+            && (self.parameters.is_some() || self.original_failure.is_some())
             && serde_json::to_writer(Remaining(INLINE_OPERATION_ATTEMPT_BYTES), self).is_err()
     }
 
-    pub(crate) fn archive(&mut self, original: ArchivedOperationAttempt) {
-        self.archived_original = Some(original);
+    /// Reduces a large record to what retry advice needs. The rollout has the exact call
+    /// and its output.
+    pub fn shorten_if_large(&mut self) {
+        if !self.needs_shortening() {
+            return;
+        }
         self.parameters = None;
         // Replay needs typed execution/effect state and exact owner
         // continuations, not the complete provider diagnostic.
@@ -220,7 +224,7 @@ impl OperationAttempt {
 
     pub fn owner_effects(&self) -> Option<codex_protocol::tool_failure::ToolEffectsState> {
         self.original_failure.as_ref().map(|failure| failure.effects).or_else(|| {
-            // Archiving a settled failure releases its full diagnostic, not
+            // Shortening a settled failure releases its full diagnostic, not
             // the owner's effect classification retained in the preview.
             let effects = self.owner_failure_preview.as_ref()?.get("effects")?;
             serde_json::from_value(effects.clone()).ok()
@@ -324,7 +328,7 @@ impl OperationAttempt {
 }
 
 /// The dispatch owner keeps exact continuation arguments separate from the
-/// bounded model-facing view. Only the archive persists the original failure.
+/// bounded model-facing view. Only the rollout keeps the complete original failure.
 pub struct OperationAttemptAdvisory {
     pub delivery: Value,
     pending_recovery: Option<Arc<OperationAttempt>>,

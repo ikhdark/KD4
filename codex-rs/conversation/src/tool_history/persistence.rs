@@ -19,7 +19,6 @@ use serde::Serialize;
 
 use super::ToolHistoryMutation;
 use super::ToolHistoryState;
-use super::operation_archive::validate_operation_archive_extent;
 use super::sha256;
 use replay::read_checkpoint_sequences;
 use replay::replay_tool_history_journal;
@@ -29,9 +28,6 @@ pub use load::load_tool_history_state_for_initialization;
 use quarantine::corrupt_ledger_quarantine_path;
 use quarantine::rename_tool_history_for_quarantine;
 use journal_tail::repair_torn_tail;
-
-// Child modules log under this module's path, so existing log filters keep matching.
-const LOG_TARGET: &str = module_path!();
 
 const JOURNAL_VERSION: u8 = 2;
 const LEDGER_VERSION: u8 = 2;
@@ -128,7 +124,6 @@ pub async fn persist_tool_history_state_with_writer(
     state: Arc<ToolHistoryState>,
     writer: Arc<std::sync::Mutex<ToolHistoryJournalWriter>>,
 ) -> Result<(), String> {
-    validate_operation_archive_extent(codex_home, thread_id, &state).await?;
     codex_tool_artifacts::sync_tool_output_artifacts(codex_home, thread_id)
         .await
         .map_err(|error| format!("failed to sync checkpoint artifacts: {error}"))?;

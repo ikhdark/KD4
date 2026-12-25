@@ -10,8 +10,6 @@ use super::replay::load_tool_history_snapshot;
 use crate::tool_history::persistence::repair::repair_failure;
 use crate::tool_history::persistence::repair::repair_tool_history_snapshot;
 use super::super::ToolHistoryState;
-use super::super::operation_archive::migrate_operation_attempts;
-use super::super::operation_archive::validate_operation_archive_extent;
 
 #[derive(Debug)]
 pub enum ToolHistoryLoadOutcome {
@@ -131,7 +129,13 @@ async fn load_tool_history_state(
             let journal_path = journal_path.clone();
             move || {
                 let mut recovery = None;
-                let outcome = load_tool_history_snapshot(path, journal_path, repair, &mut recovery);
+                let mut outcome = load_tool_history_snapshot(path, journal_path, repair, &mut recovery);
+                if repair
+                    && let ToolHistoryLoadOutcome::Loaded(state)
+                    | ToolHistoryLoadOutcome::RecoveredJournalPrefix { state, .. } = &mut outcome
+                {
+                    state.shorten_operation_attempts();
+                }
                 (outcome, recovery)
             }
         })
@@ -149,29 +153,12 @@ async fn load_tool_history_state(
             ToolHistoryLoadOutcome::Loaded(state)
             | ToolHistoryLoadOutcome::RecoveredJournalPrefix { state, .. } => {
                 hydrate_legacy_artifact_directories(codex_home, thread_id, state).await;
-                if repair && state.operation_attempts.iter().any(|(operation, attempts)| {
-                    attempts.needs_migration(operation)
-                }) {
-                    let original = state.clone();
-                    let home = codex_home.to_path_buf();
-                    let id = thread_id.to_owned();
-                    match tokio::task::spawn_blocking(move || migrate_operation_attempts(&home, &id, original)).await {
-                        Ok(Ok(migrated)) => *state = migrated,
-                        Ok(Err(error)) => tracing::warn!(target: super::LOG_TARGET, %error, "retaining inline legacy operation attempts"),
-                        Err(error) => tracing::warn!(target: super::LOG_TARGET, %error, "legacy operation attempt migration interrupted"),
-                    }
-                }
             }
             _ => {}
         }
         let Some(source) = recovery else {
             return outcome;
         };
-        if let ToolHistoryLoadOutcome::RecoveredJournalPrefix { state, .. } = &outcome
-            && let Err(error) = validate_operation_archive_extent(codex_home, thread_id, state).await
-        {
-            return repair_failure(outcome, error);
-        }
         if let ToolHistoryRecoverySource::JournalPrefix { .. } = &source
             && let Err(error) =
                 codex_tool_artifacts::sync_tool_output_artifacts(codex_home, thread_id).await

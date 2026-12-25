@@ -45,9 +45,9 @@ impl AttemptPages {
         &self.pages[position / ATTEMPT_PAGE_SIZE][position % ATTEMPT_PAGE_SIZE]
     }
 
-    fn release_archived_recovery(&mut self, position: usize) {
+    fn release_shortened_recovery(&mut self, position: usize) {
         let attempt = self.get(position);
-        if attempt.archived_original.is_some() && attempt.original_failure.is_some() {
+        if attempt.is_shortened() && attempt.original_failure.is_some() {
             let page = Arc::make_mut(&mut self.pages[position / ATTEMPT_PAGE_SIZE]);
             Arc::make_mut(&mut page[position % ATTEMPT_PAGE_SIZE]).original_failure = None;
         }
@@ -113,36 +113,34 @@ impl OperationAttempts {
             .map(|position| self.0.attempts.get(position).as_ref())
     }
 
-    pub(crate) fn needs_migration(&self, operation: &str) -> bool {
-        if self.iter().any(|attempt| attempt.needs_archive()) {
+    fn needs_shortening(&self, operation: &str) -> bool {
+        if self.iter().any(|attempt| attempt.needs_shortening()) {
             return true;
         }
-        // The migration pass also clears archived exact failures that no
-        // longer own recovery. Do not skip that existing cleanup.
-        let mut archived_recovery = self.iter().enumerate().filter_map(|(index, attempt)| {
-            (attempt.archived_original.is_some() && attempt.original_failure.is_some())
-                .then_some(index)
+        // Shortening also clears exact failures that no longer own recovery.
+        let mut shortened_recovery = self.iter().enumerate().filter_map(|(index, attempt)| {
+            (attempt.is_shortened() && attempt.original_failure.is_some()).then_some(index)
         });
-        let Some(first) = archived_recovery.next() else {
+        let Some(first) = shortened_recovery.next() else {
             return false;
         };
         let pending = self.0.index(operation).pending_positions();
-        !pending.contains(&first) || archived_recovery.any(|index| !pending.contains(&index))
+        !pending.contains(&first) || shortened_recovery.any(|index| !pending.contains(&index))
     }
 
-    pub(crate) fn try_archive(
-        &mut self,
-        operation: &str,
-        mut archive_original: impl FnMut(&mut OperationAttempt) -> Result<(), String>,
-    ) -> Result<(), String> {
+    /// Shortens the large records that an older build left complete.
+    pub(crate) fn shorten(&mut self, operation: &str) {
+        if !self.needs_shortening(operation) {
+            return;
+        }
         for page in &mut Arc::make_mut(&mut self.0).attempts.pages {
             let oversized = page.iter().enumerate()
-                .filter_map(|(index, attempt)| attempt.needs_archive().then_some(index))
+                .filter_map(|(index, attempt)| attempt.needs_shortening().then_some(index))
                 .collect::<Vec<_>>();
             if !oversized.is_empty() {
                 let page = Arc::make_mut(page);
                 for position in oversized {
-                    archive_original(Arc::make_mut(&mut page[position]))?;
+                    Arc::make_mut(&mut page[position]).shorten_if_large();
                 }
             }
         }
@@ -150,10 +148,23 @@ impl OperationAttempts {
         let archive = Arc::make_mut(&mut self.0);
         for position in 0..archive.attempts.len {
             if !pending.contains(&position) {
-                archive.attempts.release_archived_recovery(position);
+                archive.attempts.release_shortened_recovery(position);
             }
         }
-        Ok(())
+    }
+
+    /// Forgets where an older build kept full records, in a file that another thread owns.
+    pub(crate) fn drop_archive_locators(&mut self) {
+        if self.iter().all(|attempt| attempt.archived_original.is_none()) {
+            return;
+        }
+        for page in &mut Arc::make_mut(&mut self.0).attempts.pages {
+            for attempt in Arc::make_mut(page) {
+                if attempt.archived_original.is_some() {
+                    Arc::make_mut(attempt).archived_original = None;
+                }
+            }
+        }
     }
 
     pub(crate) fn record(&mut self, attempt: &OperationAttempt) -> bool {
@@ -166,7 +177,7 @@ impl OperationAttempts {
         };
         index.insert_identity(attempt);
         if let Some(resolved) = index.record_input(attempt, archive.attempts.len) {
-            archive.attempts.release_archived_recovery(resolved);
+            archive.attempts.release_shortened_recovery(resolved);
         }
         archive.attempts.push(Arc::new(attempt.clone()));
         true
@@ -223,7 +234,7 @@ impl OperationAttempts {
                     collector_call_id: continuation.call_id.clone(),
                     exit_code: receipt.exit_code,
                 });
-            archive.attempts.release_archived_recovery(position);
+            archive.attempts.release_shortened_recovery(position);
         }
     }
 
@@ -431,7 +442,7 @@ impl OperationAttempt {
         let recovery_required = pending_recovery.is_some();
         // All these records have the same exact strategy and parameters. Surface
         // its latest relevant failure and occurrence count, not an ever-growing
-        // transcript. Every original instance remains in the history journal.
+        // transcript. Every instance remains in the ledger.
         let same_state_failure = state.and_then(|state| state.latest_unsuccessful);
         let last_failure = pending_recovery.or(same_state_failure)
             .or_else(|| input.and_then(|input| input.latest_unsuccessful))
