@@ -101,6 +101,21 @@ impl AgentControl {
         .await
     }
 
+    /// Whether this send error proves that the message was not delivered. Lists
+    /// only errors raised before the message is stored: a dead receiver may
+    /// instead have lost the acknowledgement, and an I/O failure can follow
+    /// the write.
+    pub(crate) fn send_error_precedes_delivery(error: &CodexErr) -> bool {
+        matches!(
+            error,
+            CodexErr::InvalidRequest(_)
+                | CodexErr::ThreadNotFound(_)
+                | CodexErr::AgentLimitReached { .. }
+                | CodexErr::UnsupportedOperation(_)
+                | CodexErr::ResumeParentNotLoaded(_)
+        )
+    }
+
     pub(crate) async fn register_child_report_artifact(
         &self,
         parent_thread_id: ThreadId,

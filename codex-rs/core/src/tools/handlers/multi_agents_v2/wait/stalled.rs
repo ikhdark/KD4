@@ -4,6 +4,7 @@ use super::AgentPath;
 use super::AgentStatus;
 use super::InterAgentCommunication;
 use super::communication_from_plaintext_message;
+use crate::agent::AgentControl;
 use crate::agent::control::is_strict_descendant;
 use crate::agent::status::is_final;
 use crate::agent::task_coordinator::TerminalRecovery;
@@ -180,8 +181,6 @@ async fn deliver_stalled_nudge(
     author: AgentPath,
     no_progress_before: chrono::DateTime<chrono::Utc>,
 ) -> bool {
-    use codex_protocol::error::CodexErr;
-
     let control = &session.services.agent_control;
     let coordinator = control.task_coordinator();
     let Ok(receiver) = control.ensure_agent_known(thread_id) else {
@@ -239,8 +238,7 @@ async fn deliver_stalled_nudge(
         thread_id, communication, context, Some(attempt),
     ).await {
         Ok(_) => true,
-        Err(CodexErr::InvalidRequest(_) | CodexErr::ThreadNotFound(_)
-            | CodexErr::AgentLimitReached { .. } | CodexErr::ResumeParentNotLoaded(_)) => {
+        Err(error) if AgentControl::send_error_precedes_delivery(&error) => {
             // Known refusal: nothing reached the receiver's mailbox.
             release().await;
             false

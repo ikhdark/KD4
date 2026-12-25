@@ -6,6 +6,7 @@ mod ancestor_policy;
 mod batch_outcome;
 
 use super::*;
+use crate::agent::AgentControl;
 use crate::agent::task_coordinator::TypedFollowupAttempt;
 use crate::agent_communication::AgentCommunicationContext;
 use crate::agent_communication::AgentCommunicationKind;
@@ -436,13 +437,8 @@ async fn handle_message_string_tool(
         ).await {
             Ok(_) => None,
             Err(err) => {
-                // Queue validation, routing and execution reservation precede
-                // installation. A dead receiver may instead have lost the ACK,
-                // and an I/O failure can follow installation without parent sync.
                 let invalid = matches!(&err, CodexErr::InvalidRequest(_));
-                let not_admitted = invalid || matches!(&err,
-                    CodexErr::ThreadNotFound(_) | CodexErr::AgentLimitReached { .. }
-                    | CodexErr::UnsupportedOperation(_));
+                let not_admitted = AgentControl::send_error_precedes_delivery(&err);
                 let error = collab_agent_error(receiver_thread_id, err);
                 if invalid && mode == MessageDeliveryMode::QueueOnly {
                     return Err(message_refusal(ToolFailureCode::InvalidInput, error.to_string()).into());
