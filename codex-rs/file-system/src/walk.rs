@@ -1,6 +1,9 @@
 //! Bounded directory traversal through the selected executor's primitives.
 
 pub(crate) mod entry;
+mod entry_delivery;
+mod entry_match;
+mod entry_probe;
 pub(super) mod filters;
 pub(super) mod gitignore;
 pub(crate) mod options;
@@ -10,15 +13,15 @@ use crate::ExecutorFileSystem;
 use crate::FileSystemResult;
 use crate::FileSystemSandboxContext;
 use crate::MAX_WALK_RESPONSE_BYTES;
-use crate::walk::entry::NativeWalkDirectoryEntry;
-use crate::walk::entry::WalkDirectoryEntry;
-use crate::WalkEntry;
 use crate::WalkEntryKind;
-use crate::walk::entry::WalkEntryMetadata;
 use crate::walk::options::WalkOptions;
 use crate::WalkOutcome;
 use crate::WalkSummary;
-use filters::PreparedWalkFilters;
+use entry_delivery::EntryDelivery;
+use entry_match::EntryMatcher;
+use entry_match::EntryVerdict;
+use entry_probe::ProbedEntry;
+use entry_probe::probe_entry;
 use response::WalkResponseBudget;
 use response::WalkSkip;
 use response::WalkStopReason;
@@ -31,6 +34,7 @@ use futures::StreamExt;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::io;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 const MAX_WALK_DEPTH: usize = 64;
@@ -111,7 +115,6 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
     let mut directory_count = 1usize;
     let mut entry_count = 0usize;
     let mut response_budget = WalkResponseBudget::new(&outcome, root)?;
-    let mut returned_entries = 0usize;
     // Include patterns ask for matching files only: directories are traversed
     // for coverage but not returned, and max_entries bounds returned matches
     // rather than misses. The hard maximum still bounds raw examination, so a
@@ -122,9 +125,8 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
     } else {
         (options.max_entries, WalkStopReason::EntryLimit)
     };
-    let filters = PreparedWalkFilters::new(&options.filters);
-    let mut name_chars = Vec::new();
-    let mut path_chars = Vec::new();
+    let mut matcher = EntryMatcher::new(&options);
+    let mut delivery = EntryDelivery::new(&options, matching_files_only);
     let read_metadata = options.include_metadata || options.summary_only;
 
     while let Some((directory, depth, relative_directory, ancestry)) = queue.pop_front() {
@@ -187,40 +189,10 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
         }
         let ignore_rules = match &mut gitignore {
             Some(gitignore) => {
-                // An incomplete listing cannot prove either marker absent.
-                let incomplete_listing = batch.limit_reached
-                    || batch.entries.iter().any(|entry| matches!(entry, WalkDirectoryEntry::Error { .. }));
-                let marker = batch
-                    .entries
-                    .iter()
-                    .find(|entry| entry.sort_name().eq_ignore_ascii_case(".git"))
-                    .map(WalkDirectoryEntry::sort_name);
-                let repository_root = if marker == Some(".git") {
-                    Ok(true)
-                } else if marker.is_some() || incomplete_listing {
-                    gitignore::WalkGitignore::is_repository_root(
-                        file_system, &directory, sandbox,
-                    ).await
-                } else {
-                    Ok(false)
-                };
-                let ignore_file_possible = incomplete_listing
-                    || batch.entries.iter().any(|entry| {
-                        entry.sort_name().eq_ignore_ascii_case(".gitignore")
-                    });
-                let rules = match repository_root {
-                    Ok(repository_root) => gitignore
-                        .enter_directory(
-                            file_system,
-                            &directory,
-                            repository_root,
-                            ignore_file_possible,
-                            sandbox,
-                        )
-                        .await,
-                    Err(error) => Err(error),
-                };
-                let rules = match rules {
+                let rules = match gitignore
+                    .enter_listed_directory(file_system, &directory, &batch, sandbox)
+                    .await
+                {
                     Ok(rules) => rules,
                     Err(error) if &directory == root => return Err(error),
                     Err(error) => {
@@ -287,64 +259,9 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
 
         let no_follow = !options.follow_directory_symlinks;
         let mut probes = futures::stream::iter(entries)
-            .map(|entry| {
-                let directory = &directory;
-                async move {
-                    let (file_name, name_is_lossless, mut retained_metadata, native_path) =
-                        match entry {
-                            WalkDirectoryEntry::Entry {
-                                file_name,
-                                metadata,
-                            } => (file_name, true, metadata, None),
-                            WalkDirectoryEntry::NativeEntry(entry) => {
-                                let NativeWalkDirectoryEntry {
-                                    path,
-                                    file_name,
-                                    name_is_lossless,
-                                    metadata,
-                                } = *entry;
-                                (file_name, name_is_lossless, metadata, Some(path))
-                            }
-                            WalkDirectoryEntry::Error { path, message } => {
-                                return (String::new(), false, Ok((path, Err(io::Error::other(message)))));
-                            }
-                            WalkDirectoryEntry::UnrepresentableName { escaped_name } => {
-                                return (
-                                    String::new(),
-                                    false,
-                                    Err(io::Error::new(
-                                        io::ErrorKind::InvalidData,
-                                        format!(
-                                            "unrepresentable native entry name: {escaped_name}"
-                                        ),
-                                    )),
-                                );
-                            }
-                        };
-                    let path = match native_path {
-                        Some(path) => Ok(path),
-                        None => directory.join(&file_name).map_err(|error| {
-                            io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
-                        }),
-                    };
-                    match path {
-                        Ok(path) => {
-                            let metadata = match retained_metadata.take() {
-                                Some(metadata) => Ok(metadata),
-                                None if no_follow => Err(io::Error::other("entry classification unavailable from no-follow enumeration; no target probe performed")),
-                                None => file_system
-                                    .get_metadata(&path, sandbox)
-                                    .await
-                                    .map(|metadata| WalkEntryMetadata::from_probe(metadata, read_metadata)),
-                            };
-                            (file_name, name_is_lossless, Ok((path, metadata)))
-                        }
-                        Err(error) => (file_name, name_is_lossless, Err(error)),
-                    }
-                }
-            })
+            .map(|entry| probe_entry(file_system, &directory, entry, no_follow, read_metadata, sandbox))
             .buffered(MAX_CONCURRENT_WALK_METADATA);
-        while let Some((file_name, name_is_lossless, result)) = probes.next().await {
+        while let Some(ProbedEntry { file_name, name_is_lossless, result }) = probes.next().await {
             let (path, metadata) = match result {
                 Ok(path) => path,
                 Err(error) => {
@@ -398,20 +315,6 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                 record_walk_skip(&mut outcome, WalkSkip::NonFileOrDirectory);
                 continue;
             };
-            // File filters cannot prune directories needed for coverage. Only
-            // reject a non-Unicode label when this entry actually needs a text
-            // match; never apply a Unicode pattern to its replacement label.
-            let needs_text_match = match kind {
-                WalkEntryKind::File => {
-                    options.filters.has_file_includes()
-                        || !options.filters.exclude.is_empty()
-                        || !options.filters.exclude_paths.is_empty()
-                }
-                WalkEntryKind::Directory => {
-                    !options.filters.exclude_directories.is_empty()
-                        || !options.filters.exclude_directory_paths.is_empty()
-                }
-            };
             let relative_path = relative_directory.as_ref().and_then(|parent| {
                 name_is_lossless.then(|| {
                     if parent.is_empty() {
@@ -421,162 +324,51 @@ pub(super) async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                     }
                 })
             });
-            let needs_path_match = match kind {
-                WalkEntryKind::File => {
-                    !options.filters.include_paths.is_empty()
-                        || !options.filters.exclude_paths.is_empty()
-                }
-                WalkEntryKind::Directory => !options.filters.exclude_directory_paths.is_empty(),
-            };
-            // A literal ASCII suffix in a basename include is a necessary
-            // condition even for an opaque native name. Skip proven misses
-            // without spending the response budget on errors; retain diagnostics
-            // for names that might match or still need a path/gitignore match.
-            if kind == WalkEntryKind::File
-                && !name_is_lossless
-                && !options.apply_gitignore
-                && !options.filters.include.is_empty()
-                && options.filters.include_paths.is_empty()
-                && path.to_abs_path().is_ok_and(|native| {
-                    native.as_path().file_name().is_some_and(|name| {
-                        options.filters.include.iter().all(|pattern| {
-                            let suffix = pattern.rsplit(['*', '?']).next().unwrap_or_default();
-                            !suffix.is_empty()
-                                && suffix.is_ascii()
-                                && !name.as_encoded_bytes().ends_with(suffix.as_bytes())
-                        })
-                    })
-                })
-            {
-                record_walk_skip(&mut outcome, WalkSkip::PatternFilter);
-                continue;
-            }
-            if (!name_is_lossless && (needs_text_match || options.apply_gitignore))
-                || (needs_path_match && relative_path.is_none())
-            {
-                let message = format!("cannot apply text filters to native entry {path}");
-                if !push_walk_error(&mut outcome, &mut response_budget, path, message) {
-                    return Ok(finish_stopped_walk(
-                        outcome,
-                        &mut response_budget,
-                        root,
-                        queue,
-                        directory.clone(),
-                        true,
-                        RESPONSE_BYTES_STOP,
-                    ));
-                }
-                continue;
-            }
-            if ignore_rules
-                .as_ref()
-                .is_some_and(|rules| rules.is_ignored(&path, kind == WalkEntryKind::Directory))
-            {
-                outcome.gitignored_entries += 1;
-                record_walk_skip(&mut outcome, WalkSkip::Gitignored);
-                continue;
-            }
-            if needs_text_match {
-                name_chars.clear();
-                name_chars.extend(file_name.chars());
-                path_chars.clear();
-                if needs_path_match && let Some(relative_path) = &relative_path {
-                    path_chars.extend(relative_path.chars());
-                }
-                let path_segments = if needs_path_match {
-                    path_chars.split(|c| *c == '/').collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                };
-                if (kind == WalkEntryKind::File
-                    && !filters.includes_file(&name_chars, &path_segments))
-                    || (kind == WalkEntryKind::Directory
-                        && filters.excludes_directory(&name_chars, &path_segments))
-                {
+            match matcher.judge(
+                &path,
+                kind,
+                (&file_name, name_is_lossless),
+                relative_path.as_deref(),
+                ignore_rules.as_deref(),
+            ) {
+                EntryVerdict::Included => {}
+                EntryVerdict::Excluded => {
                     record_walk_skip(&mut outcome, WalkSkip::PatternFilter);
                     continue;
                 }
+                EntryVerdict::Gitignored => {
+                    outcome.gitignored_entries += 1;
+                    record_walk_skip(&mut outcome, WalkSkip::Gitignored);
+                    continue;
+                }
+                EntryVerdict::Unmatchable => {
+                    let message = format!("cannot apply text filters to native entry {path}");
+                    if !push_walk_error(&mut outcome, &mut response_budget, path, message) {
+                        return Ok(finish_stopped_walk(
+                            outcome,
+                            &mut response_budget,
+                            root,
+                            queue,
+                            directory.clone(),
+                            true,
+                            RESPONSE_BYTES_STOP,
+                        ));
+                    }
+                    continue;
+                }
             }
-            // Directories that include patterns do not return are still
-            // traversed below.
-            if kind == WalkEntryKind::File || !matching_files_only {
-                // Misses never reach this budget. Stop at the first match it
-                // cannot hold, leaving this directory partially examined.
-                if matching_files_only && returned_entries == options.max_entries {
-                    return Ok(finish_stopped_walk(
-                        outcome,
-                        &mut response_budget,
-                        root,
-                        queue,
-                        directory.clone(),
-                        true,
-                        (WalkStopReason::EntryLimit, options.max_entries),
-                    ));
-                }
-                if let Some(summary) = &mut outcome.summary
-                    && kind == WalkEntryKind::File
-                {
-                    summary.files += 1;
-                    if let Some(details) = &metadata.details {
-                        summary.file_bytes = summary
-                            .file_bytes
-                            .checked_add(details.size)
-                            .ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "aggregate file byte total exceeds u64",
-                                )
-                            })?;
-                    } else if !push_walk_diagnostic(
-                        &mut outcome,
-                        &mut response_budget,
-                        path.clone(),
-                        "file size unavailable from enumeration; byte total is partial".into(),
-                    ) {
-                        return Ok(finish_stopped_walk(
-                            outcome,
-                            &mut response_budget,
-                            root,
-                            queue,
-                            directory.clone(),
-                            true,
-                            RESPONSE_BYTES_STOP,
-                        ));
-                    }
-                }
-                returned_entries += 1;
-                let details = if options.include_metadata {
-                    metadata.details
-                } else {
-                    None
-                };
-                let metadata_error = (options.include_metadata
-                    && !options.summary_only
-                    && details.is_none())
-                .then(|| {
-                    "entry metadata unavailable from enumeration; no additional probe performed"
-                        .to_string()
-                });
-                if !options.summary_only {
-                    let entry = WalkEntry {
-                        path: path.clone(),
-                        kind,
-                        metadata: details,
-                        metadata_error,
-                    };
-                    if !response_budget.try_push(&entry) {
-                        return Ok(finish_stopped_walk(
-                            outcome,
-                            &mut response_budget,
-                            root,
-                            queue,
-                            directory.clone(),
-                            true,
-                            RESPONSE_BYTES_STOP,
-                        ));
-                    }
-                    outcome.entries.push(entry);
-                }
+            if let ControlFlow::Break(limit) =
+                delivery.deliver(&mut outcome, &mut response_budget, &path, kind, metadata)?
+            {
+                return Ok(finish_stopped_walk(
+                    outcome,
+                    &mut response_budget,
+                    root,
+                    queue,
+                    directory.clone(),
+                    true,
+                    limit,
+                ));
             }
 
             if kind == WalkEntryKind::Directory {

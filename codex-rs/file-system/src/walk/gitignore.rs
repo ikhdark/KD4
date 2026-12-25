@@ -10,6 +10,8 @@ use ignore::gitignore::GitignoreBuilder;
 
 use crate::ExecutorFileSystem;
 use crate::FileSystemSandboxContext;
+use crate::ReadDirectoryOutcome;
+use crate::walk::entry::WalkDirectoryEntry;
 
 const MAX_ANCESTORS: usize = 64;
 const MAX_IGNORE_FILE_BYTES: usize = 256 * 1024;
@@ -136,6 +138,50 @@ impl WalkGitignore {
     /// Tolerated rule-file defects observed since the previous call.
     pub(crate) fn take_problems(&mut self) -> Vec<(PathUri, String)> {
         std::mem::take(&mut self.problems)
+    }
+
+    /// Enter a directory that the walk listed. The listing says which markers
+    /// can be missing without another read.
+    pub(crate) async fn enter_listed_directory<F: ExecutorFileSystem + ?Sized>(
+        &mut self,
+        file_system: &F,
+        directory: &PathUri,
+        batch: &ReadDirectoryOutcome<WalkDirectoryEntry>,
+        sandbox: Option<&FileSystemSandboxContext>,
+    ) -> io::Result<Option<Arc<WalkIgnoreRules>>> {
+        // An incomplete listing cannot prove either marker absent.
+        let incomplete_listing = batch.limit_reached
+            || batch.entries.iter().any(|entry| matches!(entry, WalkDirectoryEntry::Error { .. }));
+        let marker = batch
+            .entries
+            .iter()
+            .find(|entry| entry.sort_name().eq_ignore_ascii_case(".git"))
+            .map(WalkDirectoryEntry::sort_name);
+        let repository_root = if marker == Some(".git") {
+            Ok(true)
+        } else if marker.is_some() || incomplete_listing {
+            Self::is_repository_root(
+                file_system, directory, sandbox,
+            ).await
+        } else {
+            Ok(false)
+        };
+        let ignore_file_possible = incomplete_listing
+            || batch.entries.iter().any(|entry| {
+                entry.sort_name().eq_ignore_ascii_case(".gitignore")
+            });
+        match repository_root {
+            Ok(repository_root) => self
+                .enter_directory(
+                    file_system,
+                    directory,
+                    repository_root,
+                    ignore_file_possible,
+                    sandbox,
+                )
+                .await,
+            Err(error) => Err(error),
+        }
     }
 
     /// `repository_root` marks a nested repository (`.git` in its listing):
