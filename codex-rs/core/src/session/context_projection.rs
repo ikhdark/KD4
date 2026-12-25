@@ -1,11 +1,20 @@
+//! Owns the order of the messages that make up a full context.
+
+mod developer_guidance;
+mod fragment_identity;
+mod world_state_messages;
+
 use super::*;
-use super::context_contributors::*;
+use super::context_contributors::collection::ContributedContext;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ContextFragmentDigest;
 use crate::context::ContextualUserFragment;
 use crate::context::world_state::WorldStateSnapshot;
-use sha2::Digest;
-use sha2::Sha256;
+use developer_guidance::DeveloperGuidance;
+use developer_guidance::developer_guidance;
+use fragment_identity::fingerprint_fragments;
+use world_state_messages::WorldStateMessages;
+use world_state_messages::render_world_state;
 
 impl Session {
     pub(super) async fn build_context_candidate(
@@ -17,12 +26,7 @@ impl Session {
         represented_digests: Option<&[ContextFragmentDigest]>,
         staged_world_state: Option<&WorldStateSnapshot>,
     ) -> InitialContextBuild {
-        let mut developer_sections = Vec::<String>::with_capacity(8);
         let mut contextual_user_sections = Vec::<String>::with_capacity(2);
-        // Settings and world state have typed baselines and dedicated diff protocols. Fragment
-        // receipts intentionally cover only unstructured prompt material that cannot otherwise be
-        // compared safely.
-        let mut stable_developer_sections = Vec::<String>::with_capacity(4);
         let stable_contextual_user_sections = Vec::<String>::with_capacity(2);
         let (previous_turn_settings, session_source, retractable) = {
             let state = self.state.lock().await;
@@ -42,57 +46,10 @@ impl Session {
             .into_iter()
             .collect::<Vec<_>>();
 
-        let projected_instructions = turn_context
-            .developer_instructions
-            .as_deref()
-            .map(crate::context::desktop_instructions::project);
-        let configured_developer_instructions =
-            crate::stable_context::configured_developer_instructions_sections(
-                projected_instructions
-                    .as_deref()
-                    .filter(|instructions| !instructions.is_empty()),
-            );
-
-        // A lone removal marker is injected only when history still shows the slot
-        // present; otherwise it retracts nothing. Fragment digests still include
-        // it, which keeps change detection on later turns exact.
-        if !crate::stable_context::is_redundant_retraction(
-            &configured_developer_instructions,
-            &retractable,
-        ) {
-            developer_sections.extend(configured_developer_instructions.iter().cloned());
-        }
-        stable_developer_sections.extend(configured_developer_instructions.iter().cloned());
-
-        // No root-orchestration developer block: every clause it carried is
-        // already stated once by the base instructions (batching and dependency
-        // sequencing, shared-state serialization, resuming yielded commands,
-        // caller updates without unrelated refactors, validation reuse, scoped
-        // clippy) or by the exec tool description that the model reads while
-        // authoring the call. A second, differently worded copy at a different
-        // authority level is work the model has to redo every generation.
-        if self.features.enabled(Feature::Personality) {
-            let rendered_personality = turn_context
-                .personality
-                .and_then(|personality| {
-                    crate::context_manager::updates::render_personality(turn_context, personality)
-                });
-            // Catalog text can change under the same model slug and personality.
-            // Track effective text, not a one-time reset, in the accepted receipt.
-            stable_developer_sections.extend(rendered_personality.iter().cloned());
-            if let Some(personality_message) = rendered_personality.or_else(|| {
-                crate::context_manager::updates::build_personality_update_item(
-                    represented_context,
-                    turn_context,
-                    true,
-                )
-            }) {
-                developer_sections.push(personality_message);
-            }
-        }
-        let mut extension_context_budget = ModelContextBudget::default();
-        let mut contributions = Vec::new();
-        let mut unavailable_items = Vec::new();
+        let DeveloperGuidance {
+            mut developer_sections,
+            stable_developer_sections,
+        } = developer_guidance(self, turn_context, represented_context, &retractable);
         let retained_history = self.clone_history().await;
         let disabled_builtin_items = crate::stable_context::disabled_builtin_retractions(
             retained_history.raw_items(),
@@ -100,157 +57,17 @@ impl Session {
             turn_context.config.include_environment_context,
             self.features.enabled(Feature::Personality),
         );
-        let fallback_digests = if represented_digests.is_none() {
-            self.current_fragment_digests().await
-        } else {
-            None
-        };
-        let retention_digests = represented_digests.or(fallback_digests.as_deref());
-        let mut retained_contributions = Vec::new();
-        let thread = self.poll_context_contributors(None, estimate);
-        let turn = self.poll_context_contributors(Some(turn_context), estimate);
-        let (thread, turn) = if estimate {
-            // Estimates are read-only by contract; poll both deadlines together.
-            // Contribution methods can share mutable extension state and retain
-            // their historical thread-before-turn ordering below.
-            tokio::join!(thread, turn)
-        } else {
-            (thread.await, turn.await)
-        };
-        for (scope, batches) in [(ContributionScope::Thread, thread), (ContributionScope::Turn, turn)] {
-            let scope_label = scope.as_str();
-            for (producer, batch) in batches.into_iter().enumerate() {
-                let prefix = format!("turn-contributor:{scope_label}:{producer}:");
-                let Some(batch) = batch else {
-                    let retained_before = retained_contributions.len();
-                    for digest in retention_digests
-                        .into_iter()
-                        .flatten()
-                        .filter(|digest| digest.key.starts_with(&prefix))
-                    {
-                        let Some(index) = digest
-                            .key
-                            .rsplit(':')
-                            .next()
-                            .and_then(|index| index.parse::<usize>().ok())
-                        else {
-                            continue;
-                        };
-                        let marker = format!("<turn_context_contribution index=\"{index}\">");
-                        let retained = retained_history
-                            .raw_items()
-                            .iter()
-                            .rev()
-                            .filter(|item| {
-                                crate::stable_context::is_trusted_stable_context_item(item)
-                                    && (scope == ContributionScope::Thread
-                                        || item.turn_id() == Some(turn_context.sub_id.as_str()))
-                            })
-                            .find_map(|item| {
-                                let ResponseItem::Message { role, content, .. } = item else {
-                                    return None;
-                                };
-                                let slot = match role.as_str() {
-                                    "developer" => PromptSlot::SeparateDeveloper,
-                                    "user" => PromptSlot::ContextualUser,
-                                    _ => return None,
-                                };
-                                content.iter().find_map(|part| match part {
-                                    codex_protocol::models::ContentItem::InputText { text }
-                                        if text.starts_with(&marker)
-                                            && digest_context_fragments(
-                                                &Self::build_context_contribution_items_from_rendered_fragments(
-                                                    vec![(slot, text.clone())],
-                                                ),
-                                            )[0].digest == digest.digest =>
-                                    {
-                                        Some((slot, text.clone()))
-                                    }
-                                    _ => None,
-                                })
-                            });
-                        let (slot, text) = retained.unwrap_or_else(|| (PromptSlot::SeparateDeveloper,
-                            crate::stable_context::turn_contribution_text(index,
-                                "Source temporarily unavailable and its prior body is no longer retained. This is not successful deletion; do not infer the missing instructions.")));
-                        retained_contributions.push((digest.key.clone(), slot, text));
-                    }
-                    if retained_contributions.len() == retained_before {
-                        unavailable_items.push((PromptSlot::SeparateDeveloper, format!(
-                            "Context contributor {scope_label}:{producer} is temporarily unavailable, not authoritatively empty. No accepted same-scope contribution is retained."
-                        )));
-                    }
-                    continue;
-                };
-                for (fragment_index, fragment) in batch.into_iter().enumerate() {
-                    // Pair registration and source-local positions before admission.
-                    let index = context_contribution_index(producer, fragment_index, scope);
-                    contributions.push((format!("{prefix}{index}"), index, fragment));
-                }
-            }
-        }
-        contributions
-            .sort_by_key(|(_, _, fragment)| fragment.slot() != PromptSlot::DeveloperPolicy);
-        for (_, slot, text) in &retained_contributions {
-            // These messages carry forward prior context even if it no longer
-            // fits, but their full cost reduces admission for new material.
-            let charge =
-                rendered_context_contribution_bytes(*slot, text.clone(), &turn_context.sub_id);
-            if !extension_context_budget.try_take_bytes(charge) {
-                extension_context_budget = ModelContextBudget::new(0);
-            }
-        }
-        let mut rendered_turn_context_fragments = retained_contributions;
-        for (key, index, fragment) in contributions {
-            let policy = fragment.slot() == PromptSlot::DeveloperPolicy;
-            let admitted = take_prompt_fragment_with_identity(
-                fragment.clone(),
-                &mut extension_context_budget,
-                &turn_context.sub_id,
-                Some(index),
-            );
-            let admitted = if admitted.is_none()
-                && (policy
-                    || retention_digests
-                        .into_iter()
-                        .flatten()
-                        .any(|digest| digest.key == key))
-            {
-                let recovery = if estimate {
-                    "Exact recovery is established at admission.".to_string()
-                } else {
-                    match self.retain_context_source(if policy { "extension_policy" } else { "extension_context" }, serde_json::json!([
-                        {"role":if fragment.slot() == PromptSlot::ContextualUser { "user" } else { "developer" },
-                         "producer":key, "text":fragment.text()}
-                    ])).await {
-                        Ok(recovery) => recovery.to_string(),
-                        Err(error) => format!("Recovery unavailable: {error}"),
-                    }
-                };
-                let notice = if policy {
-                    format!(
-                        "Required policy INCOMPLETE: no policy excerpt was admitted. Do not proceed with actions requiring it until recovered in full. {recovery}"
-                    )
-                } else {
-                    format!(
-                        "Context contribution INCOMPLETE: the producer still returned this source, but its body exceeded the admission budget. This is not a source removal. Recover it before relying on its contents. {recovery}"
-                    )
-                };
-                Some((
-                    if fragment.slot() == PromptSlot::ContextualUser {
-                        PromptSlot::ContextualUser
-                    } else {
-                        PromptSlot::SeparateDeveloper
-                    },
-                    crate::stable_context::turn_contribution_text(index, &notice),
-                ))
-            } else {
-                admitted
-            };
-            let Some((slot, text)) = admitted else {
-                continue;
-            };
-            rendered_turn_context_fragments.push((key, slot, text));
-        }
+        let ContributedContext {
+            rendered_turn_context_fragments,
+            unavailable_items,
+        } = self
+            .collect_context_contributions(
+                turn_context,
+                estimate,
+                represented_digests,
+                &retained_history,
+            )
+            .await;
         // Opaque extension contributions never share a message with typed stable
         // permissions/capabilities. Keep conservative stable classification intact.
         let multi_agent_v2_usage_hint_text = (turn::agent_surface_stage(self, turn_context)
@@ -300,40 +117,12 @@ impl Session {
                         turn_context.cwd(),
                     )
                 });
-        let mut fragment_digests = digest_context_fragments(&stable_items);
-        fragment_digests.push(ContextFragmentDigest {
-            key: "builtin-inclusion".into(),
-            digest: hex::encode(Sha256::digest([
-                u8::from(turn_context.config.include_permissions_instructions),
-                u8::from(turn_context.config.include_environment_context),
-            ])),
-        });
-        if let Some(permissions) = rendered_permissions.as_ref()
-            && let Some(item) = crate::context_manager::updates::build_developer_update_item(vec![
-                permissions.clone(),
-            ])
-        {
-            let mut digest = digest_context_fragments(&[item]).remove(0);
-            digest.key = "rendered-permissions".to_string();
-            fragment_digests.push(digest);
-        }
-        fragment_digests.extend(
-            rendered_turn_context_fragments
-                .iter()
-                .map(|(key, slot, text)| {
-                    let item = Self::build_context_contribution_items_from_rendered_fragments(
-                        vec![(*slot, text.clone())],
-                    );
-                    let mut digest = digest_context_fragments(&item).remove(0);
-                    digest.key = key.clone();
-                    digest
-                }),
+        let fragment_digests = fingerprint_fragments(
+            &stable_items,
+            turn_context,
+            rendered_permissions.as_ref(),
+            &rendered_turn_context_fragments,
         );
-        // A timeout is not an authoritative empty snapshot. Keep the exact
-        // earlier source identities so it cannot revoke or rename its neighbors.
-        // Only exact same-scope retained bodies count as delivered; a digest alone
-        // must never assert that an absent instruction survived replacement.
-        fragment_digests.sort_by(|a, b| a.key.cmp(&b.key));
         let mut turn_context_items = Self::build_context_contribution_items_from_rendered_fragments(
             rendered_turn_context_fragments
                 .into_iter()
@@ -381,59 +170,19 @@ impl Session {
             developer_sections.insert(0, permissions);
         }
 
-        // A stable guidance change still appends to the retained history; it
-        // does not bootstrap world state again. Only the cold or replacement
-        // path needs an independent full render.
-        let accepted_world_state = represented_context
-            .is_some()
-            .then(|| retained_history.world_state_baseline())
-            .flatten();
-        let (world_state_fragments, delivered_world_state_snapshot, world_state_delta_items) =
-            if let Some(previous) = staged_world_state.or(accepted_world_state.as_ref()) {
-                let (fragments, snapshot) = world_state.render_history_diff_with_snapshot(
-                    Some(previous),
-                    retained_history.raw_items(),
-                );
-                (
-                    Vec::new(),
-                    snapshot,
-                    crate::context_manager::updates::merge_contextual_fragments(fragments),
-                )
-            } else {
-                let (fragments, snapshot) =
-                    world_state.render_full_with_snapshot(retained_history.raw_items());
-                (fragments, snapshot, Vec::new())
-            };
-        use crate::context::world_state::{
-            AgentsMdState, AppsInstructionsState, EnvironmentTimeState, PluginsInstructionsState,
-            WorldStateSection,
-        };
-        let mut world_state_items = Vec::new();
-        let mut environment_time = Vec::new();
-        for (section, fragment) in world_state_fragments {
-            // Only known guidance belongs in the reusable startup messages.
-            // The AGENTS.md producer can also emit live developer observations,
-            // which are distinct from its user-role instruction body.
-            let sections = match (section, fragment.role()) {
-                (AgentsMdState::ID, "user") => &mut contextual_user_sections,
-                (AppsInstructionsState::ID | PluginsInstructionsState::ID, "developer") => {
-                    &mut developer_sections
-                }
-                (EnvironmentTimeState::ID, "user") => &mut environment_time,
-                _ => {
-                    // Preserve the order and authority of admitted observations,
-                    // including extension withdrawals before lower-role replacements.
-                    world_state_items.push(fragment.into_boxed_response_item());
-                    continue;
-                }
-            };
-            if let ResponseItem::Message { content, .. } = fragment.into_boxed_response_item() {
-                sections.extend(content.into_iter().filter_map(|part| match part {
-                    codex_protocol::models::ContentItem::InputText { text } => Some(text),
-                    _ => None,
-                }));
-            }
-        }
+        let WorldStateMessages {
+            world_state_items,
+            environment_time,
+            world_state_delta_items,
+            delivered_world_state_snapshot,
+        } = render_world_state(
+            represented_context.is_some(),
+            staged_world_state,
+            world_state,
+            &retained_history,
+            &mut contextual_user_sections,
+            &mut developer_sections,
+        );
 
         let mut items = Vec::with_capacity(6 + world_state_items.len());
         if let Some(developer_message) =

@@ -1,6 +1,15 @@
+//! Owns polling the context contributors and rendering their fragments.
+
 use super::*;
 use codex_extension_api::PromptFragment;
 use codex_extension_api::TurnContextContributionInput;
+
+mod admission;
+pub(super) mod collection;
+mod retention;
+
+/// The fragment's identity across turns, its place in the prompt, and its text.
+pub(super) type RenderedFragment = (String, PromptSlot, String);
 
 const CONTEXT_FRAGMENT_DIGEST_DOMAIN: &[u8] = b"codex.context-fragment.v1";
 
