@@ -7,6 +7,8 @@ use super::DEFINITION_TABLE_KEYS;
 use super::DefinitionTraversal;
 use super::SchemaResourceDialect;
 use super::for_each_schema_child;
+use super::traversal::NAMED_SCHEMA_TABLE_KEYS;
+use super::traversal::SINGLE_SCHEMA_KEYS;
 
 /// Address schema positions, not arbitrary data nested in literal values.
 fn for_each_addressed_schema_child<'a>(
@@ -15,7 +17,7 @@ fn for_each_addressed_schema_child<'a>(
     include_definitions: bool,
     visitor: &mut impl FnMut(&'a JsonValue, String, bool),
 ) {
-    for table in ["properties", "$defs", "definitions"] {
+    for table in NAMED_SCHEMA_TABLE_KEYS {
         let definition = table != "properties";
         if (!definition || include_definitions)
             && let Some(entries) = map.get(table).and_then(JsonValue::as_object)
@@ -26,7 +28,7 @@ fn for_each_addressed_schema_child<'a>(
             }
         }
     }
-    for key in ["items", "additionalProperties"] {
+    for key in SINGLE_SCHEMA_KEYS {
         if let Some(child) = map.get(key) {
             visitor(child, format!("{path}/{key}"), false);
         }
@@ -226,7 +228,7 @@ fn remove_unreachable_definitions(value: &mut JsonValue, path: &str, reachable: 
     let Some(map) = value.as_object_mut() else {
         return;
     };
-    for table in ["properties", "$defs", "definitions"] {
+    for table in NAMED_SCHEMA_TABLE_KEYS {
         let definition = table != "properties";
         if let Some(entries) = map.get_mut(table).and_then(JsonValue::as_object_mut) {
             entries.retain(|name, schema| {
@@ -243,7 +245,7 @@ fn remove_unreachable_definitions(value: &mut JsonValue, path: &str, reachable: 
             }
         }
     }
-    for key in ["items", "additionalProperties"] {
+    for key in SINGLE_SCHEMA_KEYS {
         if let Some(child) = map.get_mut(key) {
             remove_unreachable_definitions(child, &format!("{path}/{key}"), reachable);
         }

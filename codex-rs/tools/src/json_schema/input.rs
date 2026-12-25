@@ -13,6 +13,8 @@ use super::SchemaResourceDialect;
 use super::UNSUPPORTED_ASSERTION_KEYS;
 use super::exact_u64_cardinality;
 use super::for_each_schema_child;
+use super::traversal::NAMED_SCHEMA_TABLE_KEYS;
+use super::traversal::SINGLE_SCHEMA_KEYS;
 use super::references::prune_unreachable_definitions;
 use super::references::validate_local_schema_pointers;
 use super::schema_type_from_str;
@@ -99,7 +101,7 @@ fn validate_schema_nodes(value: &JsonValue, path: &str, features: &mut SchemaFea
                 )));
             }
         }
-        for key in ["properties", "$defs", "definitions"] {
+        for key in NAMED_SCHEMA_TABLE_KEYS {
             if let Some(entries) = map.get(key).and_then(JsonValue::as_object) {
                 for (name, child) in entries {
                     let name = name.replace('~', "~0").replace('/', "~1");
@@ -107,7 +109,7 @@ fn validate_schema_nodes(value: &JsonValue, path: &str, features: &mut SchemaFea
                 }
             }
         }
-        for key in ["items", "additionalProperties", "anyOf", "oneOf", "allOf"] {
+        for key in SINGLE_SCHEMA_KEYS.into_iter().chain(COMPOSITION_SCHEMA_KEYS) {
             if let Some(child) = map.get(key) {
                 validate_schema_nodes(child, &format!("{path}/{key}"), features)?;
             }

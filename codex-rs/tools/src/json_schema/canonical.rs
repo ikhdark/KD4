@@ -7,6 +7,9 @@ use serde_json::Value as JsonValue;
 
 use super::JsonSchemaType;
 use super::schema_type_from_str;
+use super::traversal::CONTENT_SCHEMA_KEY;
+use super::traversal::VOCABULARY_CHILD_KEYS;
+use super::traversal::VOCABULARY_TABLE_KEYS;
 
 pub(crate) fn canonical_json(mut value: JsonValue) -> JsonValue {
     value.sort_all_objects();
@@ -93,45 +96,19 @@ fn normalize_schema_keywords(value: &mut JsonValue) {
         }
         if let Some(JsonValue::Object(entries)) = map.get_mut("dependencies") {
             for dependency in entries.values_mut() {
-                match dependency {
-                    JsonValue::Array(_) => normalize_set_keyword(dependency, /*is_type*/ false),
-                    JsonValue::Object(_) => {
-                        normalize_schema_keywords(dependency);
-                    }
-                    _ => {}
-                }
+                normalize_set_keyword(dependency, /*is_type*/ false);
             }
         }
-        for keyword in [
-            "properties",
-            "patternProperties",
-            "$defs",
-            "definitions",
-            "dependentSchemas",
-        ] {
+        for keyword in VOCABULARY_TABLE_KEYS {
             if let Some(JsonValue::Object(children)) = map.get_mut(keyword) {
                 for child in children.values_mut() {
                     normalize_schema_keywords(child);
                 }
             }
         }
-        for keyword in [
-            "items",
-            "prefixItems",
-            "additionalProperties",
-            "additionalItems",
-            "anyOf",
-            "oneOf",
-            "allOf",
-            "not",
-            "if",
-            "then",
-            "else",
-            "contains",
-            "propertyNames",
-            "unevaluatedProperties",
-            "unevaluatedItems",
-        ] {
+        // A schema inside contentSchema keeps its producer's order: normalizing
+        // it would change the bytes of tool schemas that are already in prompts.
+        for keyword in VOCABULARY_CHILD_KEYS.into_iter().filter(|key| *key != CONTENT_SCHEMA_KEY) {
             if let Some(child) = map.get_mut(keyword) {
                 if let JsonValue::Array(children) = child {
                     for child in children {

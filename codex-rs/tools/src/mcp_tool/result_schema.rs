@@ -4,6 +4,8 @@ use serde_json::Value as JsonValue;
 use serde_json::json;
 
 use crate::json_schema::SchemaResourceDialect;
+use crate::json_schema::VOCABULARY_CHILD_KEYS;
+use crate::json_schema::VOCABULARY_TABLE_KEYS;
 use crate::json_schema::local_schema_pointer;
 
 pub fn mcp_call_tool_result_output_schema(mut structured_content_schema: JsonValue) -> JsonValue {
@@ -76,34 +78,6 @@ pub fn mcp_call_tool_result_output_schema(mut structured_content_schema: JsonVal
     schema
 }
 
-const MCP_SCHEMA_TABLE_KEYS: &[&str] = &[
-    "properties",
-    "patternProperties",
-    "$defs",
-    "definitions",
-    "dependentSchemas",
-    "dependencies",
-];
-
-const MCP_SCHEMA_CHILD_KEYS: &[&str] = &[
-    "items",
-    "prefixItems",
-    "additionalItems",
-    "additionalProperties",
-    "unevaluatedItems",
-    "unevaluatedProperties",
-    "contains",
-    "propertyNames",
-    "contentSchema",
-    "not",
-    "if",
-    "then",
-    "else",
-    "allOf",
-    "anyOf",
-    "oneOf",
-];
-
 fn rebase_legacy_payload_pointers(
     schema: &mut serde_json::Map<String, JsonValue>,
     dialect: SchemaResourceDialect,
@@ -117,14 +91,14 @@ fn rebase_legacy_payload_pointers(
             *reference = json!(format!("#/allOf/0{fragment}"));
         }
     }
-    for &key in MCP_SCHEMA_TABLE_KEYS {
+    for key in VOCABULARY_TABLE_KEYS {
         if let Some(children) = schema.get_mut(key).and_then(JsonValue::as_object_mut) {
             for child in children.values_mut() {
                 rebase_legacy_child_pointers(child, dialect);
             }
         }
     }
-    for &key in MCP_SCHEMA_CHILD_KEYS {
+    for key in VOCABULARY_CHILD_KEYS {
         if let Some(child) = schema.get_mut(key) {
             if let Some(children) = child.as_array_mut() {
                 for child in children {
@@ -182,7 +156,7 @@ fn has_payload_local_reference(
     {
         return true;
     }
-    for &key in MCP_SCHEMA_TABLE_KEYS {
+    for key in VOCABULARY_TABLE_KEYS {
         if schema
             .get(key)
             .and_then(JsonValue::as_object)
@@ -195,7 +169,7 @@ fn has_payload_local_reference(
             return true;
         }
     }
-    for &key in MCP_SCHEMA_CHILD_KEYS {
+    for key in VOCABULARY_CHILD_KEYS {
         if schema.get(key).is_some_and(|child| match child {
             JsonValue::Array(children) => children
                 .iter()

@@ -13,6 +13,8 @@ use super::exact_u64_cardinality;
 use super::for_each_schema_child;
 use super::parse_owned_tool_input_schema;
 use super::parse_tool_input_schema;
+use super::traversal::NAMED_SCHEMA_TABLE_KEYS;
+use super::traversal::SINGLE_SCHEMA_KEYS;
 
 /// MCP presentation may be a permissive approximation: its runtime validates
 /// the original provider schema before dispatch. Other tool owners stay strict.
@@ -136,7 +138,7 @@ fn project_mcp_schema(
             map.insert("anyOf".into(), branches);
         }
     }
-    for key in ["properties", "$defs", "definitions"] {
+    for key in NAMED_SCHEMA_TABLE_KEYS {
         if let Some(JsonValue::Object(children)) = map.get_mut(key) {
             for child in children.values_mut() {
                 project_mcp_schema(child, definitions, dialect);
@@ -146,7 +148,7 @@ fn project_mcp_schema(
     if map.get("items").is_some_and(JsonValue::is_array) {
         map.insert("items".into(), json!({}));
     }
-    for key in ["items", "additionalProperties"] {
+    for key in SINGLE_SCHEMA_KEYS {
         if let Some(child) = map.get_mut(key) {
             // additionalProperties:false is representable and must stay closed.
             if key != "additionalProperties" || !child.is_boolean() {

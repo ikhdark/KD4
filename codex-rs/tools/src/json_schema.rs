@@ -19,6 +19,8 @@ pub(crate) use input::parse_owned_tool_input_schema;
 pub use input::parse_tool_input_schema;
 pub(crate) use mcp_projection::parse_mcp_input_schema;
 pub(crate) use references::local_schema_pointer;
+pub(crate) use traversal::VOCABULARY_CHILD_KEYS;
+pub(crate) use traversal::VOCABULARY_TABLE_KEYS;
 pub(crate) use canonical::canonical_json;
 pub(crate) use canonical::canonical_schema;
 pub(crate) use dialect::SchemaResourceDialect;

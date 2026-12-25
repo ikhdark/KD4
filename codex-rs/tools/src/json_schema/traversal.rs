@@ -2,6 +2,45 @@
 
 use serde_json::Value as JsonValue;
 
+/// Every keyword whose value maps names to schemas. Entries of `dependencies`
+/// can also be arrays of property names.
+pub(crate) const VOCABULARY_TABLE_KEYS: [&str; 6] = [
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+    "dependencies",
+];
+
+/// Every keyword whose value is a schema or an array of schemas.
+pub(crate) const VOCABULARY_CHILD_KEYS: [&str; 16] = [
+    "items",
+    "prefixItems",
+    "additionalItems",
+    "additionalProperties",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "contains",
+    "propertyNames",
+    CONTENT_SCHEMA_KEY,
+    "not",
+    "if",
+    "then",
+    "else",
+    "allOf",
+    "anyOf",
+    "oneOf",
+];
+
+pub(super) const CONTENT_SCHEMA_KEY: &str = "contentSchema";
+
+// The keys below are the subset that tool input schemas can represent.
+
+pub(super) const NAMED_SCHEMA_TABLE_KEYS: [&str; 3] = ["properties", "$defs", "definitions"];
+
+pub(super) const SINGLE_SCHEMA_KEYS: [&str; 2] = ["items", "additionalProperties"];
+
 pub(super) const DEFINITION_TABLE_KEYS: [&str; 2] = ["$defs", "definitions"];
 
 const SCHEMA_CHILD_KEYS: [&str; 4] = ["items", "anyOf", "oneOf", "allOf"];
