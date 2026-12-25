@@ -575,7 +575,7 @@ impl Session {
 
             // Held to the end of the startup, which owns these elicitations.
             let _startup_route = mcp_launch
-                .install(&sess, &tx_event, &session_configuration, mcp_runtime_context)
+                .install(&sess, &session_configuration, mcp_runtime_context)
                 .await?;
             phases.mark("session_configured_mcp");
             sess.schedule_startup_prewarm().await;

@@ -285,6 +285,44 @@ impl Session {
             .resolve_selected_capability_roots(&self.services.selected_capability_roots)
     }
 
+    /// Every connection manager of this session is built here, so none can lack
+    /// the session's diagnostics, elicitation or workspace access. Publishing it
+    /// and replacing the session's cancellation token stay with the caller.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::session) async fn connect_mcp_servers(
+        &self,
+        mcp_servers: &HashMap<String, codex_config::McpServerConfig>,
+        mcp_config: &McpConfig,
+        approval_policy: &codex_config::Constrained<AskForApproval>,
+        permission_profile: codex_protocol::models::PermissionProfile,
+        origin: McpStartupOrigin,
+        startup_cancellation: CancellationToken,
+        runtime_context: McpRuntimeContext,
+        elicitation_router: codex_mcp::ElicitationRequestRouter,
+        previous_manager: Option<&McpConnectionManager>,
+    ) -> McpConnectionManager {
+        McpConnectionManager::new(
+            mcp_servers,
+            approval_policy,
+            origin.with_diagnostics(self.mcp_diagnostics()),
+            self.get_tx_event(),
+            startup_cancellation,
+            permission_profile,
+            runtime_context,
+            mcp_config.prefix_mcp_tool_names,
+            mcp_config.client_elicitation_capability.clone(),
+            self.services
+                .supports_openai_form_elicitation
+                .load(std::sync::atomic::Ordering::Relaxed),
+            codex_mcp::tool_plugin_provenance(mcp_config)
+                .with_workspace_access(self.services.plugins_manager.workspace_access()),
+            Some(self.mcp_elicitation_lifecycle()),
+            elicitation_router,
+            previous_manager,
+        )
+        .await
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "the projection lock must serialize the final compare-and-publish state transition"
@@ -312,7 +350,6 @@ impl Session {
             plugins_available,
         } = mcp_projection;
         let mcp_config = Arc::new(mcp_config);
-        let tool_plugin_provenance = codex_mcp::tool_plugin_provenance(&mcp_config);
         let mcp_servers = codex_mcp::configured_mcp_servers(&mcp_config);
         let current_runtime = self.services.latest_mcp_runtime();
         if !Arc::ptr_eq(&current_runtime, &expected_runtime) {
@@ -337,22 +374,14 @@ impl Session {
                 }
             }
         });
-        let refreshed_manager = McpConnectionManager::new(
+        let refreshed_manager = self.connect_mcp_servers(
             &mcp_servers,
+            &mcp_config,
             binding.approval_policy,
-            McpStartupOrigin::new(binding.sub_id.to_string(), request.and_then(|(item, _)| item.refresh_id()))
-                .with_diagnostics(self.mcp_diagnostics()),
-            self.get_tx_event(),
-            mcp_startup_cancellation_token.clone(),
             (*binding.permission_profile).clone(),
+            McpStartupOrigin::new(binding.sub_id.to_string(), request.and_then(|(item, _)| item.refresh_id())),
+            mcp_startup_cancellation_token.clone(),
             mcp_runtime_context.clone(),
-            mcp_config.prefix_mcp_tool_names,
-            mcp_config.client_elicitation_capability.clone(),
-            self.services
-                .supports_openai_form_elicitation
-                .load(std::sync::atomic::Ordering::Relaxed),
-            tool_plugin_provenance.with_workspace_access(self.services.plugins_manager.workspace_access()),
-            Some(self.mcp_elicitation_lifecycle()),
             expected_runtime.manager().elicitation_router(),
             Some(expected_runtime.manager()),
         )
