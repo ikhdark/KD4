@@ -21,6 +21,10 @@ pub enum SourceHashRefError {
 }
 
 impl SourceHashRef {
+    /// Precedes the hexadecimal digits wherever a patch names a source hash.
+    pub const SCHEME: &'static str = "sha256:";
+    /// [`SCHEME`](Self::SCHEME) as the last field of a chunk descriptor.
+    pub(crate) const FIELD: &'static str = " sha256:";
     /// Required spelling, shared by every diagnostic.
     pub const FORM: &'static str = "sha256:<hex prefix of the whole-file raw source_sha256: at least 12 characters, up to all 64>";
 

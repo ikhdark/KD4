@@ -60,6 +60,18 @@ pub struct PreflightEndpointFailure {
     pub observed: Option<PatchByteIdentity>,
 }
 
+fn stale_revision(
+    form: &str,
+    path: impl std::fmt::Display,
+    expected: &SourceHashRef,
+    current: &str,
+) -> String {
+    format!(
+        "{form} revision guard failed for {path}: expected {expected}, current {current}. \
+        Re-read and reconcile before submitting a fresh patch."
+    )
+}
+
 impl ApplyPatchError {
     pub(crate) fn stale_chunk_revision(
         form: &str,
@@ -67,11 +79,7 @@ impl ApplyPatchError {
         expected: &SourceHashRef,
         current: &str,
     ) -> Self {
-        Self::RevisionGuardMismatch(format!(
-            "{form} revision guard failed for {}: expected {expected}, current {current}. \
-             Re-read and reconcile before submitting a fresh patch.",
-            path.inferred_native_path_string()
-        ))
+        Self::RevisionGuardMismatch(stale_revision(form, path.inferred_native_path_string(), expected, current))
     }
 
     pub fn primary_error(&self) -> &Self {

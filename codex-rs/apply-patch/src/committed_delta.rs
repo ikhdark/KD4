@@ -26,6 +26,13 @@ pub struct AppliedPatchDelta {
     pub(crate) manifest: manifest::PatchManifest,
 }
 
+const FAILED_AFTER_CHANGES: &str = "Patch failed after applying these changes:\n";
+const CHANGES_MAY_BE_UNLISTED: &str = "Additional filesystem changes may not be listed.\n";
+const RESOLVE_CLEANUP_FIRST: &str =
+    "Resolve the retained cleanup before any further writes; do not replay the patch.\n";
+const INSPECT_BEFORE_RETRY: &str =
+    "Inspect the current files before retrying the remaining changes; do not retry the whole patch.\n";
+
 impl AppliedPatchDelta {
     pub(super) fn new(changes: Vec<AppliedPatchChange>, exact: bool) -> Self {
         Self { changes, exact, endpoint_identities: HashMap::new(), preimage_modes: HashMap::new(), manifest: Default::default() }
@@ -117,7 +124,7 @@ impl AppliedPatchDelta {
         }
         let mut summary = String::new();
         if !self.is_empty() {
-            summary.push_str("Patch failed after applying these changes:\n");
+            summary.push_str(FAILED_AFTER_CHANGES);
         }
         for cleanup in self.manifest.cleanup() {
             let _ = writeln!(summary, "Cleanup required at {}: {}", cleanup.retained_path, cleanup.message);
@@ -141,12 +148,12 @@ impl AppliedPatchDelta {
             }
         }
         if !self.is_exact() {
-            summary.push_str("Additional filesystem changes may not be listed.\n");
+            summary.push_str(CHANGES_MAY_BE_UNLISTED);
         }
         if self.has_cleanup() {
-            summary.push_str("Resolve the retained cleanup before any further writes; do not replay the patch.\n");
+            summary.push_str(RESOLVE_CLEANUP_FIRST);
         } else {
-            summary.push_str("Inspect the current files before retrying the remaining changes; do not retry the whole patch.\n");
+            summary.push_str(INSPECT_BEFORE_RETRY);
         }
         summary
     }

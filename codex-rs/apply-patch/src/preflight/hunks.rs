@@ -237,10 +237,7 @@ pub(crate) async fn preflight_hunks_interruptible(
                     }
                     Ok(_) => {
                         failures.rejected.push(PreflightEndpointFailure { hunk_index: ordinal, destination: false, observed: None });
-                        let message = format!(
-                            "Add File is create-only; {} already exists. Use Update File with a current codex-range source hash. No files were changed.",
-                            path.inferred_native_path_string(),
-                        );
+                        let message = format!("{}. No files were changed.", occupied_addition(&path));
                         let error = if endpoint.is_some() {
                             ApplyPatchError::RevisionGuardMismatch(message)
                         } else {
@@ -307,6 +304,19 @@ fn final_update_roots(hunks: &[Hunk], previous_updates: &[Option<usize>]) -> Vec
     final_updates
 }
 
+/// Add File never overwrites. Preflight and publication each end the sentence
+/// with what matters at that point.
+pub(crate) fn occupied_addition(path: &codex_utils_path_uri::PathUri) -> String {
+    format!(
+        "Add File is create-only; {} already exists. Use Update File with a current codex-range source hash",
+        path.inferred_native_path_string(),
+    )
+}
+
+fn edits_result_of_hunk_note(previous_hunk: usize) -> String {
+    format!("\nThis hunk edits the result of hunk {previous_hunk} for the same file; the current lines and hash describe that result.")
+}
+
 /// Labels a mismatch in a hunk that edits an earlier hunk's result, which
 /// exists only in memory, so its lines and hash are not read as the file's.
 fn mark_chained_mismatch(error: &mut ApplyPatchError, previous_update: Option<usize>) {
@@ -314,10 +324,7 @@ fn mark_chained_mismatch(error: &mut ApplyPatchError, previous_update: Option<us
         (previous_update, error)
     {
         mismatch.edits_result_of_hunk = Some(previous + 1);
-        mismatch.message.push_str(&format!(
-            "\nThis hunk edits the result of hunk {} for the same file; the current lines and hash describe that result.",
-            previous + 1
-        ));
+        mismatch.message.push_str(&edits_result_of_hunk_note(previous + 1));
     }
 }
 
@@ -381,6 +388,10 @@ pub(super) async fn validate_move_destination(
     Ok(before)
 }
 
+fn candidate_json_invalid(path: impl std::fmt::Display, error: impl std::fmt::Display) -> String {
+    format!("{path} was valid JSON before this patch; candidate is invalid: {error}. No files were changed.")
+}
+
 fn candidate_regression(
     path: &std::path::Path,
     source: &str,
@@ -394,10 +405,7 @@ fn candidate_regression(
         return rust_format::regression(path, source, candidate, cancelled);
     }
     invalid_json_candidate(path, source, candidate).map(|error| {
-        ApplyPatchError::ComputeReplacements(format!(
-            "{} was valid JSON before this patch; candidate is invalid: {}. No files were changed.",
-            path.display(), json_edit::bounded_json_error(&error)
-        ))
+        ApplyPatchError::ComputeReplacements(candidate_json_invalid(path.display(), json_edit::bounded_json_error(&error)))
     })
 }
 

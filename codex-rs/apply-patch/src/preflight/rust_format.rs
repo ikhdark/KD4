@@ -31,6 +31,19 @@ struct Finding<'a> {
     semicolon: Point,
 }
 
+fn semicolon_inside_macro(
+    path: impl std::fmt::Display,
+    row: usize,
+    column: usize,
+    target: impl std::fmt::Display,
+    macro_row: usize,
+) -> String {
+    format!(
+        "{path}:{row}:{column}: new top-level semicolon inside {target}! arguments (macro starts on candidate line {macro_row}). \
+        Check the insertion site; place a standalone statement outside the invocation. No files were changed."
+    )
+}
+
 /// Only compare complete candidates. Count identical old invocations so moving
 /// one or changing lines above it does not make it a new failure.
 pub(super) fn regression(
@@ -61,15 +74,7 @@ pub(super) fn regression(
             *count -= 1;
             continue;
         }
-        return Some(ApplyPatchError::ComputeReplacements(format!(
-            "{}:{}:{}: new top-level semicolon inside {}! arguments (macro starts on candidate line {}). \
-             Check the insertion site; place a standalone statement outside the invocation. No files were changed.",
-            path.display(),
-            finding.semicolon.row + 1,
-            finding.semicolon.column + 1,
-            finding.target,
-            finding.start.row + 1,
-        )));
+        return Some(ApplyPatchError::ComputeReplacements(semicolon_inside_macro(path.display(), finding.semicolon.row + 1, finding.semicolon.column + 1, finding.target, finding.start.row + 1)));
     }
     None
 }

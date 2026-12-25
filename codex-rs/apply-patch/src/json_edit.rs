@@ -14,6 +14,9 @@ use crate::ApplyPatchError;
 use crate::SourceHashRef;
 use crate::UpdateFileChunk;
 use crate::UpdateLineKind;
+use crate::parser::CHANGE_CONTEXT_MARKER;
+use crate::parser::JSON_FORM;
+use crate::parser::form_arguments;
 use codex_utils_path_uri::PathUri;
 use lexical_tree::Node;
 use lexical_tree::indexed_node;
@@ -69,7 +72,13 @@ pub(crate) fn is_json_chunk(chunk: &UpdateFileChunk) -> bool {
     chunk
         .change_context
         .as_deref()
-        .is_some_and(|context| context == "codex-json" || context.starts_with("codex-json "))
+        .is_some_and(|context| context == JSON_FORM || form_arguments(context, JSON_FORM).is_some())
+}
+
+const ONE_JSON_CHUNK: &str = "use exactly one codex-json chunk; do not mix JSON and textual chunks";
+
+fn json_source_changed(path: impl std::fmt::Display, current: &str) -> String {
+    format!("{path}: codex-json source hash changed (current sha256:{current}); re-read and reconcile before editing")
 }
 
 pub(crate) fn apply(
@@ -85,22 +94,50 @@ pub(crate) fn apply(
         ))
     };
     let [chunk] = chunks else {
-        return Err(invalid("use exactly one codex-json chunk; do not mix JSON and textual chunks".into()));
+        return Err(invalid(ONE_JSON_CHUNK.into()));
     };
     let hash = chunk
         .change_context
         .as_deref()
-        .and_then(|context| context.strip_prefix("codex-json sha256:"))
-        .ok_or_else(|| invalid(format!("expected @@ codex-json {}", SourceHashRef::FORM)))?;
-    let hash = SourceHashRef::parse(hash).map_err(|error| invalid(format!("codex-json: {error}")))?;
+        .and_then(|context| form_arguments(context, JSON_FORM)?.strip_prefix(SourceHashRef::SCHEME))
+        .ok_or_else(|| invalid(format!("expected {CHANGE_CONTEXT_MARKER}{JSON_FORM} {}", SourceHashRef::FORM)))?;
+    let hash = SourceHashRef::parse(hash).map_err(|error| invalid(format!("{JSON_FORM}: {error}")))?;
     if !hash.matches(current) {
-        return Err(ApplyPatchError::RevisionGuardMismatch(format!(
-            "{}: codex-json source hash changed (current sha256:{current}); re-read and reconcile before editing",
-            path.inferred_native_path_string(),
-        )));
+        return Err(ApplyPatchError::RevisionGuardMismatch(json_source_changed(path.inferred_native_path_string(), current)));
     }
     apply_operations(source, chunk, newline).map_err(invalid)
 }
+
+const EDIT_INDEX_UNAVAILABLE: &str = "JSON edit index unavailable";
+
+fn invalid_operations(error: String) -> String {
+    format!("invalid JSON operations: {error}")
+}
+
+fn invalid_document(error: String) -> String {
+    format!("invalid JSON document: {error}")
+}
+
+fn invalid_candidate(error: String) -> String {
+    format!("invalid JSON candidate: {error}")
+}
+
+fn document_too_large() -> String {
+    format!("JSON structured editing supports documents up to {} MiB", MAX_DOCUMENT_BYTES / (1024 * 1024))
+}
+
+fn edit_work_exceeded() -> String {
+    format!(
+        "codex-json edits exceed the {} MiB aggregate document-work limit",
+        MAX_EDIT_WORK_BYTES / (1024 * 1024),
+    )
+}
+
+const JSON_CHUNK_FORM: &str = "codex-json requires only + lines containing a nonempty JSON operation array";
+const JSON_OPERATION_ARRAY_REQUIRED: &str = "codex-json requires a JSON operation array";
+const JSON_OPERATIONS_MUST_BE_OBJECTS: &str = "codex-json operations must be JSON objects";
+const JSON_OPERATION_NAMES_MUST_BE_STRINGS: &str = "codex-json operation names must be strings";
+const JSON_OPERATIONS_REQUIRED: &str = "codex-json operation array must not be empty";
 
 fn apply_operations(source: &str, chunk: &UpdateFileChunk, newline: &str) -> Result<String, String> {
     if !chunk.old_lines.is_empty()
@@ -112,22 +149,22 @@ fn apply_operations(source: &str, chunk: &UpdateFileChunk, newline: &str) -> Res
             .any(|kind| *kind != UpdateLineKind::Add)
     {
         return Err(
-            "codex-json requires only + lines containing a nonempty JSON operation array".into(),
+            JSON_CHUNK_FORM.into(),
         );
     }
     let payload = chunk.new_lines.join(newline);
     let (_, operations_tree) =
-        parse(&payload, 0, MAX_NODES).map_err(|error| format!("invalid JSON operations: {error}"))?;
+        parse(&payload, 0, MAX_NODES).map_err(invalid_operations)?;
     // Serde also accepts positional arrays for derived structs. Only
     // named operation objects are part of the structured patch grammar.
     let Some(entries) = operations_tree.children.as_ref().filter(|_| !operations_tree.object) else {
-        return Err("codex-json requires a JSON operation array".into());
+        return Err(JSON_OPERATION_ARRAY_REQUIRED.into());
     };
     if entries.len() > MAX_OPERATIONS {
         return Err(format!("codex-json supports at most {MAX_OPERATIONS} operations"));
     }
     if entries.iter().any(|entry| !entry.value.object) {
-        return Err("codex-json operations must be JSON objects".into());
+        return Err(JSON_OPERATIONS_MUST_BE_OBJECTS.into());
     }
     // Serde's externally tagged enum representation also accepts
     // {"add":null}; an operation name must instead be a string.
@@ -136,17 +173,17 @@ fn apply_operations(source: &str, chunk: &UpdateFileChunk, newline: &str) -> Res
             member.key.as_deref() == Some("op") && member.value.object
         })
     }) {
-        return Err("codex-json operation names must be strings".into());
+        return Err(JSON_OPERATION_NAMES_MUST_BE_STRINGS.into());
     }
     drop(operations_tree);
     let operations: Vec<Operation> = serde_json::from_str(&payload)
-        .map_err(|error| format!("invalid JSON operations: {}", bounded_json_error(&error)))?;
+        .map_err(|error| invalid_operations(bounded_json_error(&error)))?;
     if operations.is_empty() {
-        return Err("codex-json operation array must not be empty".into());
+        return Err(JSON_OPERATIONS_REQUIRED.into());
     }
 
     let (root_start, mut root) =
-        parse(source, 0, MAX_NODES).map_err(|error| format!("invalid JSON document: {error}"))?;
+        parse(source, 0, MAX_NODES).map_err(invalid_document)?;
     let mut result = source.to_owned();
     let mut remaining_work = MAX_EDIT_WORK_BYTES;
     for (index, operation) in operations.iter().enumerate() {
@@ -154,15 +191,15 @@ fn apply_operations(source: &str, chunk: &UpdateFileChunk, newline: &str) -> Res
             .map_err(|error| format!("JSON operation {}: {error}", index + 1))?;
         let new_len = result.len() - edit.range.len() + edit.replacement.len();
         if new_len > MAX_DOCUMENT_BYTES {
-            return Err("invalid JSON candidate: JSON structured editing supports documents up to 8 MiB".into());
+            return Err(invalid_candidate(document_too_large()));
         }
         // Conservatively charge a document-sized unit for the string edit,
         // pointer search, sibling offset updates, and parsing a dirty subtree.
         remaining_work = remaining_work
             .checked_sub(result.len().max(new_len))
-            .ok_or("codex-json edits exceed the 256 MiB aggregate document-work limit")?;
+            .ok_or_else(edit_work_exceeded)?;
         let new_end = edit.subtree.end - edit.range.len() + edit.replacement.len();
-        let previous = indexed_node(&root, &edit.path).ok_or("JSON edit index unavailable")?;
+        let previous = indexed_node(&root, &edit.path).ok_or(EDIT_INDEX_UNAVAILABLE)?;
         let unaffected_nodes = root.nodes - previous.nodes;
         result.replace_range(edit.range, &edit.replacement);
         let (_, replacement) = parse(
@@ -172,13 +209,13 @@ fn apply_operations(source: &str, chunk: &UpdateFileChunk, newline: &str) -> Res
         )
         .map_err(|error| {
             if index + 1 == operations.len() {
-                format!("invalid JSON candidate: {error}")
+                invalid_candidate(error)
             } else {
-                format!("invalid JSON document: {error}")
+                invalid_document(error)
             }
         })?;
         replace_indexed_node(&mut root, &edit.path, replacement)
-            .ok_or("JSON edit index unavailable")?;
+            .ok_or(EDIT_INDEX_UNAVAILABLE)?;
     }
     // The original tree and every re-indexed subtree were checked for decoded
     // duplicate keys; verify the complete final document's JSON framing too.
@@ -213,13 +250,15 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
     Box::<RawValue>::deserialize(deserializer).map(Some)
 }
 
+const POINTER_FORM: &str = "JSON pointer must be empty or start with /";
+
 fn pointer(path: &str) -> Result<Vec<Cow<'_, str>>, String> {
     if path.is_empty() {
         return Ok(Vec::new());
     }
     let path = path
         .strip_prefix('/')
-        .ok_or("JSON pointer must be empty or start with /")?;
+        .ok_or(POINTER_FORM)?;
     // Count at most one component beyond the deepest possible target before
     // allocating decoded tokens. Escaped slashes are not component separators.
     let tokens: Vec<_> = path.split('/').take(MAX_DEPTH + 1).collect();
@@ -228,6 +267,8 @@ fn pointer(path: &str) -> Result<Vec<Cow<'_, str>>, String> {
     }
     tokens.into_iter().map(decode_pointer_token).collect()
 }
+
+const POINTER_ESCAPES: &str = "invalid JSON pointer escape; use ~0 or ~1";
 
 fn decode_pointer_token(token: &str) -> Result<Cow<'_, str>, String> {
     if !token.contains('~') {
@@ -240,7 +281,7 @@ fn decode_pointer_token(token: &str) -> Result<Cow<'_, str>, String> {
             match chars.next() {
                 Some('0') => '~',
                 Some('1') => '/',
-                _ => return Err("invalid JSON pointer escape; use ~0 or ~1".into()),
+                _ => return Err(POINTER_ESCAPES.into()),
             }
         } else {
             ch
@@ -248,6 +289,8 @@ fn decode_pointer_token(token: &str) -> Result<Cow<'_, str>, String> {
     }
     Ok(Cow::Owned(decoded))
 }
+
+const ARRAY_INDEX_FORM: &str = "array index must be canonical unsigned decimal (or - for add)";
 
 fn array_index(token: &str, len: usize, add: bool) -> Result<usize, String> {
     if add && token == "-" {
@@ -257,7 +300,7 @@ fn array_index(token: &str, len: usize, add: bool) -> Result<usize, String> {
         || (token.len() > 1 && token.starts_with('0'))
         || !token.bytes().all(|byte| byte.is_ascii_digit())
     {
-        return Err("array index must be canonical unsigned decimal (or - for add)".into());
+        return Err(ARRAY_INDEX_FORM.into());
     }
     let index: usize = token.parse().map_err(|_| "array index is too large")?;
     if index > len || (!add && index == len) {
@@ -275,6 +318,9 @@ struct Edit {
     subtree: Range<usize>,
 }
 
+const REMOVE_TAKES_NO_VALUE: &str = "remove must omit value";
+const ADD_AND_REPLACE_NEED_VALUE: &str = "add and replace require value (which may be null)";
+
 fn edit(
     source: &str,
     root_start: usize,
@@ -285,8 +331,8 @@ fn edit(
         (OperationKind::Add, Some(value)) => (Some(value.get()), true),
         (OperationKind::Replace, Some(value)) => (Some(value.get()), false),
         (OperationKind::Remove, None) => (None, false),
-        (OperationKind::Remove, Some(_)) => return Err("remove must omit value".into()),
-        _ => return Err("add and replace require value (which may be null)".into()),
+        (OperationKind::Remove, Some(_)) => return Err(REMOVE_TAKES_NO_VALUE.into()),
+        _ => return Err(ADD_AND_REPLACE_NEED_VALUE.into()),
     };
     let tokens = pointer(&operation.path)?;
     let Some((last, parents)) = tokens.split_last() else {

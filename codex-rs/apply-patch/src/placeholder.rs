@@ -17,6 +17,8 @@ struct AdvisoryEndpoint<'a> {
     overwritten: Option<&'a str>,
 }
 
+const REVIEW_PLACEHOLDER: &str = "review if this change requires a complete implementation.";
+
 /// Inspect the net committed change, not patch text. Failed and rolled-back
 /// hunks are not candidates. This advisory never affects the receipt.
 pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
@@ -189,7 +191,7 @@ pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
                     // increase without guessing which occurrence is new.
                     let _ = writeln!(
                         out,
-                        "Patch advisory: introduced placeholder {marker} ({added} additional occurrence(s)) in {}; review if this change requires a complete implementation.",
+                        "Patch advisory: introduced placeholder {marker} ({added} additional occurrence(s)) in {}; {REVIEW_PLACEHOLDER}",
                         path.display()
                     );
                     remaining_notices -= 1;
@@ -209,14 +211,14 @@ pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
                         Some((removed, _)) if removed > 0 => {
                             let _ = writeln!(
                                 out,
-                                "Patch advisory: placeholder {marker} at {}:{line} may have moved or been introduced; review if this change requires a complete implementation.",
+                                "Patch advisory: placeholder {marker} at {}:{line} may have moved or been introduced; {REVIEW_PLACEHOLDER}",
                                 path.display()
                             );
                         }
                         _ => {
                             let _ = writeln!(
                                 out,
-                                "Patch advisory: introduced placeholder {marker} at {}:{line}; review if this change requires a complete implementation.",
+                                "Patch advisory: introduced placeholder {marker} at {}:{line}; {REVIEW_PLACEHOLDER}",
                                 path.display()
                             );
                         }

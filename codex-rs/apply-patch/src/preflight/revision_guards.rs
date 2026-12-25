@@ -28,6 +28,10 @@ fn revision_matches(guard: &FileRevisionGuard, current: Option<&str>) -> bool {
     }
 }
 
+fn prepared_preimage_guard_failed(path: impl std::fmt::Display, expected: &str, actual: &str) -> String {
+    format!("Revision guard failed for {path}: expected {expected}, prepared preimage {actual}. No files were changed.")
+}
+
 /// Live checks before and after preparation can both see A while the actual
 /// preimage is B. Bind guards to that snapshot too, including aliased spellings.
 /// Only the root of an update chain observes the physical file.
@@ -62,15 +66,14 @@ pub(crate) fn validate_prepared_guards(
         };
         let hash = before.map(|text| hex::encode(Sha256::digest(text.as_bytes())));
         if !revision_matches(guard, hash.as_deref()) {
-            return Err(ApplyPatchError::RevisionGuardMismatch(format!(
-                "Revision guard failed for {}: expected {}, prepared preimage {}. No files were changed.",
-                path.inferred_native_path_string(),
-                guard.expected_sha256.as_ref().map_or("absent", SourceHashRef::as_str),
-                hash.as_deref().unwrap_or("absent"),
-            )));
+            return Err(ApplyPatchError::RevisionGuardMismatch(prepared_preimage_guard_failed(path.inferred_native_path_string(), guard.expected_sha256.as_ref().map_or("absent", SourceHashRef::as_str), hash.as_deref().unwrap_or("absent"))));
         }
     }
     Ok(())
+}
+
+fn reread_guard_files(failures: impl std::fmt::Display) -> String {
+    format!("{failures}\nNo files were changed. Re-read changed guard files and reconcile the patch before submitting fresh revisions.")
 }
 
 /// Check exact raw-byte revisions, including files that the patch only reads.
@@ -147,10 +150,7 @@ pub(crate) async fn validate_revision_guards_interruptible(
         }
     }
     if !failures.text.is_empty() {
-        return Err(ApplyPatchError::RevisionGuardMismatch(format!(
-            "{}\nNo files were changed. Re-read changed guard files and reconcile the patch before submitting fresh revisions.",
-            failures.finish(),
-        )));
+        return Err(ApplyPatchError::RevisionGuardMismatch(reread_guard_files(failures.finish())));
     }
     Ok(())
 }

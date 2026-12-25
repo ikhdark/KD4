@@ -2,7 +2,15 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use crate::parser::ADD_FILE_MARKER;
+use crate::parser::ANCHOR_FORM;
 use crate::parser::BEGIN_PATCH_MARKER;
+use crate::parser::COUNTED_REPLACE_FORM;
+use crate::parser::EXACT_ANCHOR_FORM;
+use crate::parser::EXACT_TEXT_MARKER;
+use crate::parser::GUARD_ENDPOINT_FIELD;
+use crate::parser::GUARD_OBJECT_FIELD;
+use crate::parser::JSON_FORM;
+use crate::parser::RANGE_FORM;
 use crate::parser::CHANGE_CONTEXT_MARKER;
 use crate::parser::DELETE_FILE_MARKER;
 use crate::parser::EMPTY_CHANGE_CONTEXT_MARKER;
@@ -98,24 +106,35 @@ impl UpdateFileChunk {
     }
 }
 
+fn unexpected_update_line_message(line: impl std::fmt::Display) -> String {
+    format!("Unexpected line found in update hunk: '{line}'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)")
+}
+
 fn unexpected_update_line(line: &str, line_number: usize) -> ParseError {
     InvalidHunkError {
-        message: format!(
-            "Unexpected line found in update hunk: '{}'. Every line should start with ' ' (context line), '+' (added line), or '-' (removed line)",
-            diagnostic_excerpt(line)
-        ),
+        message: unexpected_update_line_message(diagnostic_excerpt(line)),
         line_number,
     }
 }
 
+fn expected_context_marker_message(line: impl std::fmt::Display) -> String {
+    format!("Expected update hunk to start with a @@ context marker, got: '{line}'")
+}
+
 fn expected_context_marker(line: &str, line_number: usize) -> ParseError {
     InvalidHunkError {
-        message: format!(
-            "Expected update hunk to start with a @@ context marker, got: '{}'",
-            diagnostic_excerpt(line)
-        ),
+        message: expected_context_marker_message(diagnostic_excerpt(line)),
         line_number,
     }
+}
+
+const GUARDS_PRECEDE_HUNKS: &str = "Revision guards must name a file before any file hunks";
+fn guard_needs_expect() -> String {
+    format!("Guard File must be followed by {EXPECT_MARKER}{} or {EXPECT_MARKER}absent", SourceHashRef::FORM)
+}
+
+fn guard_revision_form() -> String {
+    format!("Revision guard requires {} or absent", SourceHashRef::FORM)
 }
 
 impl StreamingPatchParser {
@@ -154,7 +173,7 @@ impl StreamingPatchParser {
     fn handle_hunk_headers_and_end_patch(&mut self, trimmed: &str) -> Result<bool, ParseError> {
         if let Some(path) = trimmed.strip_prefix(GUARD_FILE_MARKER) {
             if !matches!(self.state.mode, StreamingParserMode::StartedPatch) || path.is_empty() {
-                return Err(InvalidPatchError("Revision guards must name a file before any file hunks".into()));
+                return Err(InvalidPatchError(GUARDS_PRECEDE_HUNKS.into()));
             }
             self.state.pending_guard = Some(PathBuf::from(path));
             self.state.mode = StreamingParserMode::GuardFile;
@@ -287,8 +306,8 @@ impl StreamingPatchParser {
             }
             StreamingParserMode::GuardFile => {
                 let expected = trimmed.strip_prefix(EXPECT_MARKER).ok_or_else(||
-                    InvalidPatchError(format!("Guard File must be followed by *** Expect: {} or *** Expect: absent", SourceHashRef::FORM)))?;
-                let (expected, endpoint) = match expected.split_once(" endpoint:") {
+                    InvalidPatchError(guard_needs_expect()))?;
+                let (expected, endpoint) = match expected.split_once(GUARD_ENDPOINT_FIELD) {
                     Some((revision, uri)) => {
                         let endpoint = codex_utils_path_uri::PathUri::parse(uri)
                             .map_err(|e| InvalidPatchError(format!("Invalid guard endpoint: {e}")))?;
@@ -296,8 +315,8 @@ impl StreamingPatchParser {
                     }
                     None => (expected, None),
                 };
-                let (expected, object) = match expected.split_once(" object:") {
-                    Some((hash, key)) if endpoint.is_some() && hash.starts_with("sha256:")
+                let (expected, object) = match expected.split_once(GUARD_OBJECT_FIELD) {
+                    Some((hash, key)) if endpoint.is_some() && hash.starts_with(SourceHashRef::SCHEME)
                         && matches!(key.len(), 40 | 64) && key.bytes().all(|b| b.is_ascii_hexdigit()) =>
                         (hash, Some(key.to_owned())),
                     Some(_) => return Err(InvalidPatchError("invalid publication object guard".into())),
@@ -305,10 +324,10 @@ impl StreamingPatchParser {
                 };
                 let expected_sha256 = if expected == "absent" {
                     None
-                } else if let Some(hash) = expected.strip_prefix("sha256:") {
+                } else if let Some(hash) = expected.strip_prefix(SourceHashRef::SCHEME) {
                     Some(SourceHashRef::parse(hash).map_err(|error| InvalidPatchError(format!("Revision guard: {error}, or absent")))?)
                 } else {
-                    return Err(InvalidPatchError(format!("Revision guard requires {} or absent", SourceHashRef::FORM)));
+                    return Err(InvalidPatchError(guard_revision_form()));
                 };
                 let path = self.state.pending_guard.take().ok_or_else(||
                     InvalidPatchError("Revision guard is missing its path".into()))?;
@@ -325,7 +344,7 @@ impl StreamingPatchParser {
                 if matches!(self.state.mode, StreamingParserMode::AddFile)
                     && let Some(AddFile { contents, .. }) = self.state.hunks.last_mut()
                 {
-                    if let Some(encoded) = line.strip_prefix("@@ codex-text ")
+                    if let Some(encoded) = line.strip_prefix(EXACT_TEXT_MARKER)
                         && contents.is_empty()
                     {
                         *contents = serde_json::from_str::<String>(encoded).map_err(|err| {
@@ -345,7 +364,7 @@ impl StreamingPatchParser {
                 }
                 Err(InvalidHunkError {
                     message: format!(
-                        "'{}' is not a valid hunk header. Valid hunk headers: '*** Add File: {{path}}', '*** Delete File: {{path}}', '*** Update File: {{path}}'",
+                        "'{}' is not a valid hunk header. Valid hunk headers: '{ADD_FILE_MARKER}{{path}}', '{DELETE_FILE_MARKER}{{path}}', '{UPDATE_FILE_MARKER}{{path}}'",
                         diagnostic_excerpt(trimmed)
                     ),
                     line_number: self.line_number,
@@ -393,8 +412,8 @@ impl StreamingPatchParser {
                         // Descriptor padding is insignificant, but an ordinary
                         // anchor's trailing whitespace can select its exact site.
                         let change_context = match change_context.trim_end().split(' ').next() {
-                            Some("codex-range" | "codex-replace" | "codex-anchor"
-                                | "codex-anchor-exact" | "codex-json") => change_context.trim_end(),
+                            Some(RANGE_FORM | COUNTED_REPLACE_FORM | ANCHOR_FORM
+                                | EXACT_ANCHOR_FORM | JSON_FORM) => change_context.trim_end(),
                             _ => change_context,
                         };
                         chunks.push(UpdateFileChunk::empty(Some(change_context.to_owned())));
@@ -404,7 +423,7 @@ impl StreamingPatchParser {
                     if update_line == EOF_MARKER {
                         let Some(chunk) = chunks.last_mut().filter(|chunk| chunk.has_lines()) else {
                             return Err(InvalidHunkError {
-                                message: "'*** End of File' requires a preceding nonempty update chunk".to_string(),
+                                message: format!("'{EOF_MARKER}' requires a preceding nonempty update chunk"),
                                 line_number: self.line_number,
                             });
                         };

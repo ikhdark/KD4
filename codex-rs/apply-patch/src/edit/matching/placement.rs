@@ -12,6 +12,8 @@ use crate::edit::mismatch::located_patch_mismatch;
 use crate::edit::mismatch::patch_context_mismatch;
 use crate::parser;
 
+const INVALID_LINE_PROVENANCE: &str = "invalid patch line provenance";
+
 fn chunk_edit_operations(chunk: &UpdateFileChunk, pattern: &[String]) -> Result<Vec<similar::DiffOp>, ApplyPatchError> {
     use crate::parser::UpdateLineKind;
     if chunk.line_kinds.is_empty() {
@@ -26,7 +28,7 @@ fn chunk_edit_operations(chunk: &UpdateFileChunk, pattern: &[String]) -> Result<
                 if let Some((old_index, new_index)) = group.take() {
                     let (old_len, new_len) = (old - old_index, new - new_index);
                     if old > pattern.len() || new > chunk.new_lines.len() {
-                        return Err(ApplyPatchError::ComputeReplacements("invalid patch line provenance".into()));
+                        return Err(ApplyPatchError::ComputeReplacements(INVALID_LINE_PROVENANCE.into()));
                     }
                     operations.push(match (old_len, new_len) {
                         (0, _) => similar::DiffOp::Insert { old_index, new_index, new_len },
@@ -41,9 +43,42 @@ fn chunk_edit_operations(chunk: &UpdateFileChunk, pattern: &[String]) -> Result<
         }
     }
     if old != chunk.old_lines.len() + 1 || new != chunk.new_lines.len() + 1 {
-        return Err(ApplyPatchError::ComputeReplacements("invalid patch line provenance".into()));
+        return Err(ApplyPatchError::ComputeReplacements(INVALID_LINE_PROVENANCE.into()));
     }
     Ok(operations)
+}
+
+const RANGE_OUT_OF_BOUNDS: &str =
+    "codex-range bounds must name an inclusive region within the current source";
+const RANGE_HASH_CHANGED: &str = "codex-range source hash changed; reconcile current source before editing";
+const EOF_RANGE_MUST_END_AT_EOF: &str = "EOF-marked codex-range must end at the final source line";
+const RANGES_MUST_BE_ORDERED: &str =
+    "codex-range overlaps or precedes an earlier chunk; ranges must be ordered and nonoverlapping";
+const RANGE_OLD_LINES_DIFFER: &str =
+    "codex-range old lines do not match the requested region; no relocation was attempted";
+
+fn malformed_range() -> String {
+    format!("Malformed codex-range handle; expected START:END or additions-only after:N followed by {}", SourceHashRef::FORM)
+}
+
+fn indentation_differs(line: usize, path: impl std::fmt::Display) -> String {
+    format!("Indentation differs on removed line {line} in {path}; use the exact indentation in the current source excerpt.")
+}
+
+fn removed_line_differs(line: usize, path: impl std::fmt::Display) -> String {
+    format!("Removed line {line} differs from current source in {path}; normalization is only allowed for unchanged context. Reconcile the exact current bytes before retrying.")
+}
+
+fn overlapping_relocation(
+    path: impl std::fmt::Display,
+    line_index: usize,
+    claim_start: usize,
+    claim_end: usize,
+    other_chunk: usize,
+    other_start: usize,
+    other_end: usize,
+) -> String {
+    format!("Failed to find expected lines in {path} after line {line_index}, where the previous chunk matched; their only earlier match, lines {claim_start}-{claim_end}, overlaps chunk {other_chunk} at lines {other_start}-{other_end}. Merge the two chunks into one chunk listed in file order.")
 }
 
 impl ChunkMatcher<'_, '_> {
@@ -67,18 +102,18 @@ impl ChunkMatcher<'_, '_> {
         let malformed = || {
             invalid(
                 PatchContextMismatchKind::MalformedRange,
-                &format!("Malformed codex-range handle; expected START:END or additions-only after:N followed by {}", SourceHashRef::FORM),
+                &malformed_range(),
                 None,
             )
         };
         let out_of_bounds = |excerpt| {
             invalid(
                 PatchContextMismatchKind::RangeOutOfBounds,
-                "codex-range bounds must name an inclusive region within the current source",
+                RANGE_OUT_OF_BOUNDS,
                 excerpt,
             )
         };
-        let (range, hash) = handle.split_once(" sha256:").ok_or_else(malformed)?;
+        let (range, hash) = handle.split_once(SourceHashRef::FIELD).ok_or_else(malformed)?;
         let (start, end) = range.split_once(':').ok_or_else(malformed)?;
         let end = end.parse::<usize>().map_err(|_| malformed())?;
         let hash = SourceHashRef::parse(hash).map_err(|error| {
@@ -107,14 +142,14 @@ impl ChunkMatcher<'_, '_> {
         if !hash.matches(self.source_hash()) {
             return Err(invalid(
                 PatchContextMismatchKind::StaleRange,
-                "codex-range source hash changed; reconcile current source before editing",
+                RANGE_HASH_CHANGED,
                 excerpt(),
             ));
         }
         if chunk.is_end_of_file && end != original_lines.len() {
             return Err(invalid(
                 PatchContextMismatchKind::RangeOutOfBounds,
-                "EOF-marked codex-range must end at the final source line",
+                EOF_RANGE_MUST_END_AT_EOF,
                 excerpt(),
             ));
         }
@@ -124,14 +159,14 @@ impl ChunkMatcher<'_, '_> {
         if start < cursor.line_index {
             return Err(invalid(
                 PatchContextMismatchKind::RangeOrderMismatch,
-                "codex-range overlaps or precedes an earlier chunk; ranges must be ordered and nonoverlapping",
+                RANGES_MUST_BE_ORDERED,
                 excerpt(),
             ));
         }
         if !chunk.old_lines.is_empty() && chunk.old_lines != original_lines[start..end] {
             return Err(invalid(
                 PatchContextMismatchKind::RangeOldLinesMismatch,
-                "codex-range old lines do not match the requested region; no relocation was attempted",
+                RANGE_OLD_LINES_DIFFER,
                 excerpt(),
             ));
         }
@@ -235,10 +270,7 @@ impl ChunkMatcher<'_, '_> {
                             self.source(),
                             chunk_index + 1,
                             PatchContextMismatchKind::IndentationMismatch,
-                            format!(
-                                "Indentation differs on removed line {} in {path}; use the exact indentation in the current source excerpt.",
-                                line + 1
-                            ),
+                            indentation_differs(line + 1, path),
                             bounded_source_excerpt(lines, line, line + 1),
                         ));
                     }
@@ -248,10 +280,7 @@ impl ChunkMatcher<'_, '_> {
                             self.source(),
                             chunk_index + 1,
                             PatchContextMismatchKind::RemovedLineMismatch,
-                            format!(
-                                "Removed line {} differs from current source in {path}; normalization is only allowed for unchanged context. Reconcile the exact current bytes before retrying.",
-                                line + 1
-                            ),
+                            removed_line_differs(line + 1, path),
                             bounded_source_excerpt(lines, line, line + 1),
                         ));
                     }
@@ -286,14 +315,7 @@ impl ChunkMatcher<'_, '_> {
             self.source(),
             chunk_index + 1,
             PatchContextMismatchKind::ExpectedLinesNotFound,
-            format!(
-                "Failed to find expected lines in {path} after line {line_index}, where the previous chunk matched; their only earlier match, lines {}-{}, overlaps chunk {} at lines {}-{}. Merge the two chunks into one chunk listed in file order.",
-                claim.start + 1,
-                claim.end,
-                other.chunk_ordinal,
-                other.start + 1,
-                other.end,
-            ),
+            overlapping_relocation(path, line_index, claim.start + 1, claim.end, other.chunk_ordinal, other.start + 1, other.end),
             bounded_source_excerpt(self.original_lines, claim.start, claim.end),
         )
     }

@@ -179,8 +179,8 @@ pub(super) async fn apply_hunks_with_verified_action(
                 for cleanup in entry.cleanup_required {
                     let _ = writeln!(
                         stderr,
-                        "Mutation committed at {}; cleanup required at {}: {}. Do not replay the write.",
-                        entry.path, cleanup.retained_path, cleanup.message
+                        "{}",
+                        committed_with_cleanup(&entry.path, &cleanup.retained_path, &cleanup.message)
                     );
                 }
             }
@@ -282,6 +282,10 @@ fn print_committed_summary(
         }
     }
     Ok(())
+}
+
+fn committed_with_cleanup(path: &str, retained_path: &str, message: &str) -> String {
+    format!("Mutation committed at {path}; cleanup required at {retained_path}: {message}. Do not replay the write.")
 }
 
 pub(super) fn print_summary_header(out: &mut impl std::io::Write) -> std::io::Result<()> {

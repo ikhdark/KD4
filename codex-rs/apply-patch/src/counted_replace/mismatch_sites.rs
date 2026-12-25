@@ -48,6 +48,11 @@ impl StaleLocations {
     }
 }
 
+const POSTIMAGE_OBSERVED: &str = "old absent; requested text observed (author, intent and commit unknown)";
+const PREIMAGE_COUNT_ONLY: &str = "preimage count matches only";
+const STALE_SITES_HEADING: &str =
+    "\nStale guard; exact non-overlapping sites (1-based line:0-based bytes, end exclusive); no retry:";
+
 // Guard failures are coalesced, but locations belong to individual literals.
 // Run once on disk chunks after the independent checks, so diagnostic work
 // cannot suppress an existing conflict or change the matching budget.
@@ -152,13 +157,13 @@ pub(crate) fn stale_sites(
             continue;
         }
         let kind = if postimage {
-            "old absent; requested text observed (author, intent and commit unknown)"
+            POSTIMAGE_OBSERVED
         } else {
-            "preimage count matches only"
+            PREIMAGE_COUNT_ONLY
         };
         let mut row = String::new();
         if detail.rows.is_empty() {
-            row.push_str("\nStale guard; exact non-overlapping sites (1-based line:0-based bytes, end exclusive); no retry:");
+            row.push_str(STALE_SITES_HEADING);
         }
         if first {
             row.push_str(&format!("\nHunk {hunk} observed_sha256:{current}"));
@@ -213,6 +218,8 @@ fn site_context(source: &str, start: usize, line: usize) -> String {
     context
 }
 
+const CRLF_SOURCE_LF_SEARCH: &str = " The source uses CRLF line endings; the search string uses LF.";
+
 /// Name the rejected search string and where it stops matching, so the
 /// correction is one chunk instead of a fresh read of the whole file.
 /// Diagnostic only: it never selects or widens a match.
@@ -248,7 +255,8 @@ pub(super) fn count_mismatch_detail(
             }
         }
         return Ok(format!(
-            ". Search string starts {head:?}; occurrences begin at source lines {}{}; nearby context for {}/{} sites: {}",
+            "{}; occurrences begin at source lines {}{}; nearby context for {}/{} sites: {}",
+            short(),
             lines.join(", "),
             if observed > lines.len() { ", ..." } else { "" },
             contexts.len(),
@@ -277,7 +285,7 @@ pub(super) fn count_mismatch_detail(
     }
     let matched = boundaries[low];
     if matched == 0 {
-        return Ok(format!(". Search string starts {head:?}; not even its first character occurs in the source"));
+        return Ok(format!("{}; not even its first character occurs in the source", short()));
     }
     work.check_cancelled()?;
     // Locate the matching prefix, count lines and check the source's newline style.
@@ -290,12 +298,13 @@ pub(super) fn count_mismatch_detail(
     let end = start + matched;
     let line = source[..end].matches('\n').count() + 1;
     let line_endings = if source.contains("\r\n") && !needle.contains("\r\n") && needle.contains('\n') {
-        " The source uses CRLF line endings; the search string uses LF."
+        CRLF_SOURCE_LF_SEARCH
     } else {
         ""
     };
     Ok(format!(
-        ". Search string starts {head:?}; its first {matched} of {} bytes match the source up to line {line}, where the patch expects {:?} but the source continues {:?}.{line_endings}",
+        "{}; its first {matched} of {} bytes match the source up to line {line}, where the patch expects {:?} but the source continues {:?}.{line_endings}",
+        short(),
         needle.len(),
         excerpt(&needle[matched..]),
         excerpt(&source[end..]),

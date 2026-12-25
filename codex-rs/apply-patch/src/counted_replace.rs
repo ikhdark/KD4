@@ -14,12 +14,13 @@ use crate::UpdateFileChunk;
 use crate::UpdateLineKind;
 use crate::check_patch_cancelled;
 use crate::json_edit::bounded_json_error;
+use crate::parser::COUNTED_REPLACE_FORM;
+use crate::parser::form_arguments;
 use codex_utils_path_uri::PathUri;
 pub(crate) use mismatch_sites::StaleLocations;
 pub(crate) use mismatch_sites::stale_sites;
 use mismatch_sites::count_mismatch_detail;
 
-pub(crate) const PREFIX: &str = "codex-replace ";
 const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_OPERATIONS: usize = 1024;
 const BASE_SEARCH_BYTES: usize = 256 * 1024 * 1024;
@@ -34,6 +35,10 @@ pub(crate) struct SearchWork<'a> {
     is_cancelled: &'a (dyn Fn() -> bool + Sync),
     counts: HashMap<Arc<str>, usize>,
     reported_guards: HashSet<String>,
+}
+
+fn search_work_exceeded(limit: usize) -> String {
+    format!("aggregate literal search exceeds the {limit}-byte work limit; split the edit into smaller patches with fresh guards")
 }
 
 impl<'a> SearchWork<'a> {
@@ -78,23 +83,22 @@ impl<'a> SearchWork<'a> {
         self.check_cancelled()?;
         if !self.try_spend(bytes) {
             self.exhausted = true;
-            return Err(invalid(&format!(
-                "aggregate literal search exceeds the {}-byte work limit; split the edit into smaller patches with fresh guards",
-                self.limit
-            )));
+            return Err(invalid(&search_work_exceeded(self.limit)));
         }
         Ok(())
     }
 }
 
+const CHUNKS_MUST_BE_COUNT_GUARDED: &str = "every chunk must be count-guarded; do not mix with line hunks";
+
 fn parse_descriptor(chunk: &UpdateFileChunk) -> Result<(usize, SourceHashRef), String> {
     let descriptor = chunk
         .change_context
         .as_deref()
-        .and_then(|context| context.strip_prefix(PREFIX))
-        .ok_or("every chunk must be count-guarded; do not mix with line hunks")?;
+        .and_then(|context| form_arguments(context, COUNTED_REPLACE_FORM))
+        .ok_or(CHUNKS_MUST_BE_COUNT_GUARDED)?;
     let (count, hash) = descriptor
-        .split_once(" sha256:")
+        .split_once(SourceHashRef::FIELD)
         .ok_or_else(|| format!("expected COUNT {}", SourceHashRef::FORM))?;
     if count.is_empty() || !count.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("expected a nonnegative occurrence count".into());
@@ -148,6 +152,30 @@ impl crate::ApplyPatchAction {
     }
 }
 
+const LITERAL_PAIR_FORM: &str =
+    "expected one -JSON-string followed by one +JSON-string, without context or End of File markers";
+const EMPTY_SEARCH_STRING: &str = "the search string must not be empty";
+
+fn replacement_too_large(output_bytes: usize, output_limit: usize) -> String {
+    format!(
+        "replacement output would require {output_bytes} bytes, exceeding its {output_limit}-byte limit ({} MiB or the existing file size, whichever is larger)",
+        MAX_OUTPUT_BYTES / (1024 * 1024),
+    )
+}
+
+fn too_many_replacements() -> String {
+    format!("at most {MAX_OPERATIONS} replacements per update; split the edit into smaller patches with fresh guards")
+}
+
+fn count_mismatch(
+    path: impl std::fmt::Display,
+    expected: usize,
+    observed: usize,
+    detail: impl std::fmt::Display,
+) -> String {
+    format!("codex-replace count mismatch for {path}: expected {expected} exact non-overlapping occurrences, found {observed}{detail}")
+}
+
 /// Derive an exact byte-preserving candidate; publication stays with the patch
 /// owner, including whole-patch preflight, conditional writes and rollback.
 pub(crate) fn edit(
@@ -168,9 +196,7 @@ pub(crate) fn edit(
     let overflow = || invalid("replacement output size overflows");
     if chunks.len() > MAX_OPERATIONS {
         work.exhausted = true;
-        return Err(invalid(&format!(
-            "at most {MAX_OPERATIONS} replacements per update; split the edit into smaller patches with fresh guards"
-        )));
+        return Err(invalid(&too_many_replacements()));
     }
     let mut replacements = Vec::new();
     let mut removed_bytes = 0usize;
@@ -180,11 +206,11 @@ pub(crate) fn edit(
         let (expected, hash) = parse_descriptor(chunk).map_err(|reason| invalid(&reason))?;
         if !hash.matches(current) {
             work.reported_guards.insert(hash.as_str().to_owned());
-            return Err(ApplyPatchError::stale_chunk_revision("codex-replace", path, &hash, current));
+            return Err(ApplyPatchError::stale_chunk_revision(COUNTED_REPLACE_FORM, path, &hash, current));
         }
         if !is_literal_pair(chunk) {
             return Err(invalid(
-                "expected one -JSON-string followed by one +JSON-string, without context or End of File markers",
+                LITERAL_PAIR_FORM,
             ));
         }
         let bad_string = |line, error: serde_json::Error| {
@@ -199,7 +225,7 @@ pub(crate) fn edit(
         let replacement: String = serde_json::from_str(&chunk.new_lines[0])
             .map_err(|error| bad_string("added", error))?;
         if needle.is_empty() {
-            return Err(invalid("the search string must not be empty"));
+            return Err(invalid(EMPTY_SEARCH_STRING));
         }
         let (needle, observed) = if let Some((key, count)) = work.counts.get_key_value(needle.as_str()) {
             (Arc::clone(key), *count)
@@ -216,11 +242,7 @@ pub(crate) fn edit(
         };
         if observed != expected {
             let detail = count_mismatch_detail(source, &needle, observed, work)?;
-            return Err(ApplyPatchError::ComputeReplacements(format!(
-                "codex-replace count mismatch for {}: expected {expected} exact non-overlapping occurrences, found {observed}{}",
-                path.inferred_native_path_string(),
-                detail
-            )));
+            return Err(ApplyPatchError::ComputeReplacements(count_mismatch(path.inferred_native_path_string(), expected, observed, detail)));
         }
         if observed != 0 {
             // The match iterator is non-overlapping, so one chunk's matched
@@ -247,9 +269,7 @@ pub(crate) fn edit(
         .ok_or_else(overflow)?;
     let output_limit = MAX_OUTPUT_BYTES.max(source.len());
     if output_bytes > output_limit {
-        return Err(invalid(&format!(
-            "replacement output would require {output_bytes} bytes, exceeding its {output_limit}-byte limit (64 MiB or the existing file size, whichever is larger)"
-        )));
+        return Err(invalid(&replacement_too_large(output_bytes, output_limit)));
     }
 
     match replacements.as_slice() {

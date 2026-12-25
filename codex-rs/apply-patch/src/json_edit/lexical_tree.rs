@@ -32,7 +32,7 @@ impl Entry {
 
 pub(super) fn parse(source: &str, depth: usize, node_limit: usize) -> Result<(usize, Node), String> {
     if source.len() > MAX_DOCUMENT_BYTES {
-        return Err("JSON structured editing supports documents up to 8 MiB".into());
+        return Err(super::document_too_large());
     }
     // RawValue validates JSON syntax without normalizing numbers or strings.
     // Walk its delimiters once to capture offsets; only object keys need

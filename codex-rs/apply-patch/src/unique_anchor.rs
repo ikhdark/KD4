@@ -5,14 +5,16 @@ use crate::SourceHashRef;
 use crate::UpdateFileChunk;
 use crate::UpdateLineKind;
 use crate::json_edit::bounded_json_error;
+use crate::parser::ANCHOR_FORM;
+use crate::parser::CHANGE_CONTEXT_MARKER;
+use crate::parser::EXACT_ANCHOR_FORM;
+use crate::parser::form_arguments;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 
-const EXACT: &str = "codex-anchor-exact";
-
 pub(crate) fn is_exact_chunk(chunk: &UpdateFileChunk) -> bool {
     chunk.change_context.as_deref().is_some_and(|context| {
-        context == EXACT || context.starts_with("codex-anchor-exact ")
+        context == EXACT_ANCHOR_FORM || form_arguments(context, EXACT_ANCHOR_FORM).is_some()
     })
 }
 
@@ -20,7 +22,23 @@ pub(crate) fn is_anchor_chunk(chunk: &UpdateFileChunk) -> bool {
     is_exact_chunk(chunk) || chunk
         .change_context
         .as_deref()
-        .is_some_and(|context| context == "codex-anchor" || context.starts_with("codex-anchor "))
+        .is_some_and(|context| context == ANCHOR_FORM || form_arguments(context, ANCHOR_FORM).is_some())
+}
+
+const EXACT_ANCHOR_FIELDS: &str = "before, expected, after, and replacement";
+const ANCHOR_FIELDS: &str = "before, after, and replacement";
+const EXPECTED_INTERIOR_REQUIRED: &str = "expected interior must be nonempty";
+const ANCHORS_REQUIRED: &str = "before and after anchors must be nonempty";
+const ANCHORS_OUT_OF_ORDER: &str =
+    "anchors are reversed or overlapping; before must end at or before after starts";
+const EXPECTED_INTERIOR_CHANGED: &str = "bytes between the anchors no longer match the expected interior";
+
+fn one_anchor_chunk(form: &str) -> String {
+    format!("use exactly one {form} chunk per file; do not mix with other chunks")
+}
+
+fn anchor_line_form(fields: &str) -> String {
+    format!("expected one + line containing a JSON object with {fields} strings")
 }
 
 pub(crate) fn edit<'a>(
@@ -31,7 +49,7 @@ pub(crate) fn edit<'a>(
     materialize: bool,
 ) -> Result<Option<String>, ApplyPatchError> {
     let exact = chunks.iter().any(is_exact_chunk);
-    let form = if exact { EXACT } else { "codex-anchor" };
+    let form = if exact { EXACT_ANCHOR_FORM } else { ANCHOR_FORM };
     let invalid = |message: &str| {
         ApplyPatchError::ComputeReplacements(format!(
             "Invalid {form} in {}: {message}",
@@ -39,20 +57,18 @@ pub(crate) fn edit<'a>(
         ))
     };
     let [chunk] = chunks else {
-        return Err(invalid(&format!(
-            "use exactly one {form} chunk per file; do not mix with other chunks",
-        )));
+        return Err(invalid(&one_anchor_chunk(form)));
     };
     if exact {
-        if chunk.change_context.as_deref() != Some(EXACT) {
-            return Err(invalid("expected @@ codex-anchor-exact with no arguments"));
+        if chunk.change_context.as_deref() != Some(EXACT_ANCHOR_FORM) {
+            return Err(invalid(&format!("expected {CHANGE_CONTEXT_MARKER}{EXACT_ANCHOR_FORM} with no arguments")));
         }
     } else {
         let hash = chunk
             .change_context
             .as_deref()
-            .and_then(|context| context.strip_prefix("codex-anchor sha256:"))
-            .ok_or_else(|| invalid(&format!("expected @@ codex-anchor {}", SourceHashRef::FORM)))?;
+            .and_then(|context| form_arguments(context, ANCHOR_FORM)?.strip_prefix(SourceHashRef::SCHEME))
+            .ok_or_else(|| invalid(&format!("expected {CHANGE_CONTEXT_MARKER}{ANCHOR_FORM} {}", SourceHashRef::FORM)))?;
         let hash = SourceHashRef::parse(hash).map_err(|error| invalid(&error.to_string()))?;
         let current = current_sha256();
         if !hash.matches(current) {
@@ -60,9 +76,9 @@ pub(crate) fn edit<'a>(
         }
     }
     let fields = if exact {
-        "before, expected, after, and replacement"
+        EXACT_ANCHOR_FIELDS
     } else {
-        "before, after, and replacement"
+        ANCHOR_FIELDS
     };
     if !chunk.old_lines.is_empty()
         || chunk.new_lines.len() != 1
@@ -73,9 +89,7 @@ pub(crate) fn edit<'a>(
             .iter()
             .any(|kind| *kind != UpdateLineKind::Add)
     {
-        return Err(invalid(&format!(
-            "expected one + line containing a JSON object with {fields} strings"
-        )));
+        return Err(invalid(&anchor_line_form(fields)));
     }
     let bad_fields = |error| {
         invalid(&format!(
@@ -87,7 +101,7 @@ pub(crate) fn edit<'a>(
         let ExactAnchorReplacement { before, expected, after, replacement } =
             serde_json::from_str(&chunk.new_lines[0]).map_err(bad_fields)?;
         if expected.is_empty() {
-            return Err(invalid("expected interior must be nonempty"));
+            return Err(invalid(EXPECTED_INTERIOR_REQUIRED));
         }
         (AnchorReplacement { before, after, replacement }, Some(expected))
     } else {
@@ -96,7 +110,7 @@ pub(crate) fn edit<'a>(
     let site_conflict = |message: &str| {
         if exact {
             ApplyPatchError::RevisionGuardMismatch(format!(
-                "{EXACT} target guard failed for {}: {message}",
+                "{EXACT_ANCHOR_FORM} target guard failed for {}: {message}",
                 path.inferred_native_path_string()
             ))
         } else {
@@ -104,7 +118,7 @@ pub(crate) fn edit<'a>(
         }
     };
     if edit.before.is_empty() || edit.after.is_empty() {
-        return Err(invalid("before and after anchors must be nonempty"));
+        return Err(invalid(ANCHORS_REQUIRED));
     }
     let unique = |anchor: &str, name: &str| -> Result<usize, ApplyPatchError> {
         let start = source
@@ -121,11 +135,11 @@ pub(crate) fn edit<'a>(
     let end = unique(&edit.after, "after")?;
     if start > end {
         return Err(site_conflict(
-            "anchors are reversed or overlapping; before must end at or before after starts",
+            ANCHORS_OUT_OF_ORDER,
         ));
     }
     if expected.as_deref().is_some_and(|expected| source.get(start..end) != Some(expected)) {
-        return Err(site_conflict("bytes between the anchors no longer match the expected interior"));
+        return Err(site_conflict(EXPECTED_INTERIOR_CHANGED));
     }
     // Retain both anchors and every other byte outside the selected interior,
     // including BOM, mixed line endings and the final-newline state.

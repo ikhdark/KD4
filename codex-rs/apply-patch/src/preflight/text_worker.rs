@@ -6,7 +6,7 @@ use codex_utils_path_uri::PathUri;
 use crate::ApplyPatchError;
 use crate::UpdateFileChunk;
 use crate::check_patch_cancelled;
-use crate::counted_replace;
+use crate::parser;
 use crate::json_edit;
 
 async fn patch_cancellation(is_cancelled: &(dyn Fn() -> bool + Sync)) -> ApplyPatchError {
@@ -48,7 +48,7 @@ where
                 || chunk
                     .change_context
                     .as_deref()
-                    .is_some_and(|context| context.starts_with(counted_replace::PREFIX))
+                    .is_some_and(|context| parser::form_arguments(context, parser::COUNTED_REPLACE_FORM).is_some())
             {
                 return true;
             }

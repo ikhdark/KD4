@@ -9,8 +9,11 @@ use crate::ApplyPatchError;
 use crate::PatchCandidateLocation;
 use crate::PatchContextMismatchKind;
 use crate::edit::materialize_line_edits;
+use crate::SourceHashRef;
 use crate::edit::mismatch::bounded_source_excerpt;
 use crate::edit::mismatch::located_patch_mismatch;
+use crate::parser::CHANGE_CONTEXT_MARKER;
+use crate::parser::RANGE_FORM;
 use crate::seek_sequence;
 
 /// Candidate sites tried when an unanchored search is ambiguous. Each costs one
@@ -20,6 +23,42 @@ const DISAMBIGUATION_CANDIDATE_LIMIT: usize = 8;
 const AMBIGUITY_REPORT_LIMIT: usize = 16;
 /// Candidates rendered with a revision-bound anchor and source excerpt.
 const AMBIGUITY_EXCERPT_LIMIT: usize = 4;
+
+const NO_CONSISTENT_CANDIDATE: &str =
+    " No candidate lets this chunk and the rest of this hunk apply; check each excerpt.";
+const RECONCILE_ONE_CANDIDATE: &str =
+    " Reconcile one candidate against current source. Where a full revision-bound range is shown, preserve unchanged context within it:";
+
+fn ambiguous_match(
+    strictness: impl std::fmt::Display,
+    line_list: impl std::fmt::Display,
+    path: impl std::fmt::Display,
+) -> String {
+    format!("Ambiguous {strictness} match at lines {line_list}; add more context to select one location in {path}.")
+}
+
+fn out_of_order_match(
+    subject: &str,
+    path: impl std::fmt::Display,
+    after: impl std::fmt::Display,
+    verb: &str,
+    line_list: impl std::fmt::Display,
+    strictness: impl std::fmt::Display,
+) -> String {
+    format!("Failed to find {subject} in {path} after line {after}, where the previous chunk matched; earlier in the file {verb} at lines {line_list} ({strictness} match). A chunk listed out of file order must match one location; add more context to select one location.")
+}
+
+fn consistent_candidates(noun: &str, lines: impl std::fmt::Display, verb: &str) -> String {
+    format!(" Only {noun} {lines} {verb} this chunk and the rest of this hunk apply.")
+}
+
+fn anchor_location_only(line: usize) -> String {
+    format!("\nTextual anchor at line {line} (location only; the expected body does not follow):\n")
+}
+
+fn candidates_without_excerpts(omitted: usize) -> String {
+    format!("\n[{omitted} more candidates are listed above without excerpts]")
+}
 
 impl<'a> ChunkMatcher<'a, '_> {
     /// An unanchored search matched several sites. Each candidate is tried with
@@ -176,36 +215,28 @@ impl<'a> ChunkMatcher<'a, '_> {
         let listed = &candidates[..candidates.len().min(AMBIGUITY_REPORT_LIMIT)];
         let line_list = line_number_list(listed, truncated);
         let mut message = match ambiguity.out_of_order_after {
-            None => format!(
-                "Ambiguous {strictness} match at lines {line_list}; add more context to select one location in {path}."
-            ),
+            None => ambiguous_match(strictness, line_list, path),
             Some(after) => {
                 let (subject, verb) = if ambiguity.context {
                     ("the textual anchor", "it matches")
                 } else {
                     ("expected lines", "they match")
                 };
-                format!(
-                    "Failed to find {subject} in {path} after line {after}, where the previous chunk matched; earlier in the file {verb} at lines {line_list} ({strictness} match). A chunk listed out of file order must match one location; add more context to select one location."
-                )
+                out_of_order_match(subject, path, after, verb, line_list, strictness)
             }
         };
         match consistent {
             Some([]) => message.push_str(
-                " No candidate lets this chunk and the rest of this hunk apply; check each excerpt.",
+                NO_CONSISTENT_CANDIDATE,
             ),
             Some(consistent) if consistent.len() < candidates.len() => {
                 let verb = if consistent.len() == 1 { "lets" } else { "let" };
-                message.push_str(&format!(
-                    " Only {} {} {verb} this chunk and the rest of this hunk apply.",
-                    if consistent.len() == 1 { "line" } else { "lines" },
-                    line_number_list(consistent, /*truncated*/ false),
-                ));
+                message.push_str(&consistent_candidates(if consistent.len() == 1 { "line" } else { "lines" }, line_number_list(consistent, /*truncated*/ false), verb));
             }
             _ => {}
         }
         message.push_str(
-            " Reconcile one candidate against current source. Where a full revision-bound range is shown, preserve unchanged context within it:",
+            RECONCILE_ONE_CANDIDATE,
         );
         // Render the candidates consistent with the rest of the hunk first.
         let mut rendered = consistent
@@ -230,13 +261,10 @@ impl<'a> ChunkMatcher<'a, '_> {
         };
         for &start in rendered.iter().take(AMBIGUITY_EXCERPT_LIMIT) {
             let end = if let Some(end) = range_end(start) {
-                message.push_str(&format!("\n@@ codex-range {}:{end} sha256:{hash}\n", start + 1));
+                message.push_str(&format!("\n{CHANGE_CONTEXT_MARKER}{RANGE_FORM} {}:{end}{}{hash}\n", start + 1, SourceHashRef::FIELD));
                 end
             } else {
-                message.push_str(&format!(
-                    "\nTextual anchor at line {} (location only; the expected body does not follow):\n",
-                    start + 1
-                ));
+                message.push_str(&anchor_location_only(start + 1));
                 start + 1
             };
             if let Some((_, _, excerpt)) = bounded_source_excerpt(lines, start, end) {
@@ -244,10 +272,7 @@ impl<'a> ChunkMatcher<'a, '_> {
             }
         }
         if rendered.len() > AMBIGUITY_EXCERPT_LIMIT {
-            message.push_str(&format!(
-                "\n[{} more candidates are listed above without excerpts]",
-                rendered.len() - AMBIGUITY_EXCERPT_LIMIT
-            ));
+            message.push_str(&candidates_without_excerpts(rendered.len() - AMBIGUITY_EXCERPT_LIMIT));
         }
         let first = rendered.first().copied().unwrap_or_default();
         let mut error = located_patch_mismatch(

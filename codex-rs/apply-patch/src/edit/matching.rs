@@ -225,6 +225,14 @@ struct ChunkMatcher<'a, 'src> {
     chunks: &'a [UpdateFileChunk],
 }
 
+const ALREADY_FOLLOWS_ANCHOR: &str =
+    "The exact replacement already follows this unique anchor. No edit is needed at this site unless a different result was intended.";
+const ANCHOR_BODY_MUST_FOLLOW: &str = "Include intervening source as context or use a current codex-range.";
+
+fn not_following_anchor_message(path: impl std::fmt::Display, position: usize, guidance: &str) -> String {
+    format!("Expected lines must immediately follow the textual anchor in {path} at line {position}; no later sibling was searched. {guidance}")
+}
+
 impl<'a> ChunkMatcher<'a, '_> {
     fn source_hash(&self) -> &str {
         self.source.source_hash()
@@ -265,7 +273,7 @@ impl<'a> ChunkMatcher<'a, '_> {
         if let Some(handle) = chunk
             .change_context
             .as_deref()
-            .and_then(|s| s.strip_prefix("codex-range "))
+            .and_then(|s| parser::form_arguments(s, parser::RANGE_FORM))
         {
             self.match_range(chunk_index, handle, cursor)?;
             return Ok(ChunkFlow::Next);
@@ -518,17 +526,15 @@ impl<'a> ChunkMatcher<'a, '_> {
             && (!chunk.is_end_of_file || new_end == lines.len())
             && lines.iter().filter(|&&line| Some(line) == anchor).take(2).count() == 1;
         let guidance = if postimage_present {
-            "The exact replacement already follows this unique anchor. No edit is needed at this site unless a different result was intended."
+            ALREADY_FOLLOWS_ANCHOR
         } else {
-            "Include intervening source as context or use a current codex-range."
+            ANCHOR_BODY_MUST_FOLLOW
         };
         located_patch_mismatch(
             self.source(),
             chunk_index + 1,
             PatchContextMismatchKind::ExpectedLinesNotFound,
-            format!(
-                "Expected lines must immediately follow the textual anchor in {path} at line {position}; no later sibling was searched. {guidance}"
-            ),
+            not_following_anchor_message(path, position, guidance),
             bounded_source_excerpt(
                 lines,
                 position.saturating_sub(1),

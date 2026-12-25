@@ -11,6 +11,7 @@ use sha2::Sha256;
 use crate::ApplyPatchError;
 use crate::UpdateFileChunk;
 use crate::counted_replace;
+use crate::parser;
 use crate::json_edit;
 use crate::unique_anchor;
 use matching::compute_replacements_with_hash;
@@ -95,7 +96,7 @@ impl<'a> PreparedSource<'a> {
             // U+FEFF at the start of a later selected range is file data,
             // not permission to remove the BOM from a separate first edit.
             chunk.change_context.as_deref()
-                .and_then(|context| context.strip_prefix("codex-range "))
+                .and_then(|context| parser::form_arguments(context, parser::RANGE_FORM))
                 .and_then(|handle| handle.split_once(':'))
                 .is_none_or(|(start, _)| start.parse::<usize>() == Ok(1))
         });
@@ -120,6 +121,10 @@ pub(super) fn new_contents_from_prepared(
         .map(|candidate| candidate.unwrap_or_else(|| unreachable!("requested a materialized patch candidate")))
 }
 
+fn leading_source_excerpt(current: &str) -> String {
+    format!("\nCurrent excerpt (bounded, from line 1):\n{current}")
+}
+
 fn edit_from_prepared(
     path: &PathUri,
     source: &PreparedSource<'_>,
@@ -139,7 +144,7 @@ fn edit_from_prepared(
             let expected = bounded_expected_lines(chunks.iter().flat_map(|chunk|
                 chunk.old_lines.iter().map(String::as_str)));
             let current = bounded_expected_lines(original_contents.lines());
-            let _ = write!(message, "\nFile: {path} (source sha256: {hash})\nExpected patch excerpt (bounded; may be empty for hash-only edits):\n{expected}\nCurrent excerpt (bounded, from line 1):\n{current}");
+            let _ = write!(message, "\nFile: {path} (source sha256: {hash})\nExpected patch excerpt (bounded; may be empty for hash-only edits):\n{expected}{}", leading_source_excerpt(&current));
         }
         error
     };
@@ -157,7 +162,7 @@ fn edit_from_prepared(
     }
 
     if chunks.iter().any(|chunk| chunk.change_context.as_deref()
-        .is_some_and(|context| context.starts_with(counted_replace::PREFIX)))
+        .is_some_and(|context| parser::form_arguments(context, parser::COUNTED_REPLACE_FORM).is_some()))
     {
         return counted_replace::edit(
             path, original_contents, source.source_hash(), chunks, materialize,
@@ -170,7 +175,7 @@ fn edit_from_prepared(
             match error {
                 ApplyPatchError::RevisionGuardMismatch(mut message) => {
                     let current = bounded_expected_lines(original_contents.lines());
-                    let _ = write!(message, "\nCurrent excerpt (bounded, from line 1):\n{current}");
+                    let _ = write!(message, "{}", leading_source_excerpt(&current));
                     ApplyPatchError::RevisionGuardMismatch(message)
                 }
                 error => explain_rejection(error),

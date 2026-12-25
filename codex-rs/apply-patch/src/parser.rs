@@ -16,17 +16,34 @@ use crate::SourceHashRef;
 use crate::streaming_parser::PatchParts;
 use crate::streaming_parser::StreamingPatchParser;
 
-pub(crate) const BEGIN_PATCH_MARKER: &str = "*** Begin Patch";
-pub(crate) const END_PATCH_MARKER: &str = "*** End Patch";
-pub(crate) const ADD_FILE_MARKER: &str = "*** Add File: ";
-pub(crate) const DELETE_FILE_MARKER: &str = "*** Delete File: ";
-pub(crate) const UPDATE_FILE_MARKER: &str = "*** Update File: ";
-pub(crate) const MOVE_TO_MARKER: &str = "*** Move to: ";
-pub(crate) const GUARD_FILE_MARKER: &str = "*** Guard File: ";
-pub(crate) const EXPECT_MARKER: &str = "*** Expect: ";
-pub(crate) const EOF_MARKER: &str = "*** End of File";
-pub(crate) const CHANGE_CONTEXT_MARKER: &str = "@@ ";
-pub(crate) const EMPTY_CHANGE_CONTEXT_MARKER: &str = "@@";
+pub const BEGIN_PATCH_MARKER: &str = "*** Begin Patch";
+pub const END_PATCH_MARKER: &str = "*** End Patch";
+pub const ADD_FILE_MARKER: &str = "*** Add File: ";
+pub const DELETE_FILE_MARKER: &str = "*** Delete File: ";
+pub const UPDATE_FILE_MARKER: &str = "*** Update File: ";
+pub const MOVE_TO_MARKER: &str = "*** Move to: ";
+pub const GUARD_FILE_MARKER: &str = "*** Guard File: ";
+/// Separate the fields of an `Expect:` line after the revision.
+pub const GUARD_OBJECT_FIELD: &str = " object:";
+pub const GUARD_ENDPOINT_FIELD: &str = " endpoint:";
+pub const EXPECT_MARKER: &str = "*** Expect: ";
+pub const EOF_MARKER: &str = "*** End of File";
+pub const CHANGE_CONTEXT_MARKER: &str = "@@ ";
+pub const EMPTY_CHANGE_CONTEXT_MARKER: &str = "@@";
+/// Opens the one-line exact body of an Add File hunk.
+pub const EXACT_TEXT_MARKER: &str = "@@ codex-text ";
+
+/// The descriptor names that may follow `@@ ` in an Update File hunk.
+pub(crate) const RANGE_FORM: &str = "codex-range";
+pub const COUNTED_REPLACE_FORM: &str = "codex-replace";
+pub(crate) const ANCHOR_FORM: &str = "codex-anchor";
+pub(crate) const EXACT_ANCHOR_FORM: &str = "codex-anchor-exact";
+pub(crate) const JSON_FORM: &str = "codex-json";
+
+/// What follows `form` in a chunk's context when the chunk uses that form.
+pub(crate) fn form_arguments<'a>(context: &'a str, form: &str) -> Option<&'a str> {
+    context.strip_prefix(form)?.strip_prefix(' ')
+}
 
 /// Shared bound for stdin, argument, and in-process patch inputs.
 pub(crate) const MAX_PATCH_INPUT_BYTES: usize = 64 * 1024 * 1024;

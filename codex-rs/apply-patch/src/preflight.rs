@@ -24,6 +24,7 @@ use crate::IoError;
 use crate::check_patch_cancelled;
 use endpoints::MutationEndpoints;
 use endpoints::resolve_mutation_endpoints;
+pub(super) use hunks::occupied_addition;
 pub(super) use hunks::preflight_hunks_interruptible;
 pub(crate) use conflict_report::PreflightConflicts;
 pub(crate) use rebased_sites::update_roots;
@@ -34,6 +35,10 @@ pub(super) use revision_guards::validate_prepared_guards;
 pub(super) use revision_guards::validate_revision_guards_interruptible;
 
 /// Verify a parsed patch against the selected filesystem and prepare its changes.
+fn not_prepared(path: &codex_utils_path_uri::PathUri) -> String {
+    format!("patch preflight did not prepare {}", path.inferred_native_path_string())
+}
+
 pub async fn verify_apply_patch_args(
     args: ApplyPatchArgs,
     cwd: &PathUri,
@@ -95,10 +100,7 @@ pub async fn verify_apply_patch_args(
                 } else {
                     path = hunks[first].resolve_path(cwd)?;
                     prepared[first].as_ref().ok_or_else(|| {
-                        ApplyPatchError::ComputeReplacements(format!(
-                            "patch preflight did not prepare {}",
-                            path.inferred_native_path_string()
-                        ))
+                        ApplyPatchError::ComputeReplacements(not_prepared(&path))
                     })?
                 };
                 // Select the initial and final snapshots directly: the last
@@ -111,10 +113,7 @@ pub async fn verify_apply_patch_args(
                 continue;
             }
             (Hunk::DeleteFile { .. } | Hunk::UpdateFile { .. }, None) => {
-                return Err(ApplyPatchError::ComputeReplacements(format!(
-                    "patch preflight did not prepare {}",
-                    path.inferred_native_path_string()
-                )));
+                return Err(ApplyPatchError::ComputeReplacements(not_prepared(&path)));
             }
         };
         changes.insert(path, change);

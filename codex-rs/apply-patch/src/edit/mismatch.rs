@@ -14,6 +14,7 @@ use crate::PatchCandidateLocation;
 use crate::PatchContextMismatch;
 use crate::PatchContextMismatchKind;
 use crate::SourceHashRef;
+use crate::parser;
 use crate::UpdateFileChunk;
 use crate::seek_sequence;
 pub(super) use closest_region::bounded_patch_mismatch_region;
@@ -76,7 +77,7 @@ pub(super) fn located_patch_mismatch(
     let expected_excerpt = chunk.map(|chunk| {
         if kind == PatchContextMismatchKind::ContextNotFound || chunk.old_lines.is_empty() {
             bounded_expected_lines(chunk.change_context.iter()
-                .filter(|context| !context.starts_with("codex-range ")).map(String::as_str))
+                .filter(|context| parser::form_arguments(context, parser::RANGE_FORM).is_none()).map(String::as_str))
         } else { bounded_expected_lines(chunk.old_lines.iter().map(String::as_str)) }
     }).unwrap_or_default();
     let Some(hunk_ordinal) = source.hunk_ordinal else {
@@ -93,8 +94,8 @@ pub(super) fn located_patch_mismatch(
         .get_or_init(|| hex::encode(Sha256::digest(source.original_contents.as_bytes())))
         .clone();
     let expected_source_sha256 = chunk.and_then(|chunk| chunk.change_context.as_deref())
-        .and_then(|context| context.strip_prefix("codex-range "))
-        .and_then(|handle| handle.split_once(" sha256:").map(|(_, hash)| hash))
+        .and_then(|context| parser::form_arguments(context, parser::RANGE_FORM))
+        .and_then(|handle| handle.split_once(SourceHashRef::FIELD).map(|(_, hash)| hash))
         // As supplied (a prefix or the full hash); `current_content_sha256` is the full one.
         .and_then(|hash| SourceHashRef::parse(hash).ok())
         .map(|hash| hash.to_string());

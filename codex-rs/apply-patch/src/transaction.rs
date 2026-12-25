@@ -242,10 +242,13 @@ fn check_cancelled(cancelled: bool) -> io::Result<()> {
     }
 }
 
+const ENDPOINT_BUSY: &str =
+    "apply_patch: an endpoint is busy in another patch process. No files were changed by this attempt; retry after its owner finishes.";
+
 fn endpoint_busy() -> io::Error {
     io::Error::new(
         io::ErrorKind::WouldBlock,
-        "apply_patch: an endpoint is busy in another patch process. No files were changed by this attempt; retry after its owner finishes.",
+        ENDPOINT_BUSY,
     )
 }
 

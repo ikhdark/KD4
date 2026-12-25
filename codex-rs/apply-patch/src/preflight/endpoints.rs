@@ -242,6 +242,22 @@ pub(crate) async fn checked_continuity_identity(
     Ok(identity)
 }
 
+const EXACT_ANCHOR_NEEDS_LOCAL_LEASES: &str =
+    "codex-anchor-exact requires an in-place update on a local filesystem with patch endpoint leases";
+const INVERSION_NEEDS_ENDPOINT_GUARDS: &str =
+    "workspace inversion requires an endpoint guard for each in-place edit";
+const SAME_MOVE_ENDPOINT: &str = "move source and destination identify the same path; ";
+
+fn endpoint_mutated_twice(
+    same_move: &str,
+    path: impl std::fmt::Display,
+    hunk: usize,
+    previous_path: impl std::fmt::Display,
+    previous_hunk: usize,
+) -> String {
+    format!("{same_move}path '{path}' (hunk {hunk}) is mutated more than once in the same patch; it identifies the same endpoint as '{previous_path}' (hunk {previous_hunk}). Combine edits into one Update File hunk, including edits to a move destination.")
+}
+
 pub(crate) async fn resolve_mutation_endpoints(
     hunks: &[Hunk],
     guards: &[crate::FileRevisionGuard],
@@ -275,14 +291,14 @@ pub(crate) async fn resolve_mutation_endpoints(
                 || matches!(hunk, Hunk::UpdateFile { move_path: Some(_), .. }))
         {
             return Err(ParseError::InvalidPatchError(
-                "codex-anchor-exact requires an in-place update on a local filesystem with patch endpoint leases".into(),
+                EXACT_ANCHOR_NEEDS_LOCAL_LEASES.into(),
             ).into());
         }
         let source_path = hunk.resolve_path(cwd)?;
         let move_path = hunk.resolve_move_path(cwd)?;
         if !bound.is_empty() && (!bound.contains_key(&source_path) || move_path.is_some()) {
             return Err(ParseError::InvalidPatchError(
-                "workspace inversion requires an endpoint guard for each in-place edit".into(),
+                INVERSION_NEEDS_ENDPOINT_GUARDS.into(),
             ).into());
         }
         let in_place = matches!(
@@ -296,7 +312,7 @@ pub(crate) async fn resolve_mutation_endpoints(
         let snapshot_guarded = matches!(hunk, Hunk::UpdateFile { chunks, .. }
             if chunks.iter().any(|chunk| crate::unique_anchor::is_anchor_chunk(chunk)
                 || chunk.change_context.as_deref()
-                .is_some_and(|context| context.starts_with(crate::counted_replace::PREFIX))));
+                .is_some_and(|context| crate::parser::form_arguments(context, crate::parser::COUNTED_REPLACE_FORM).is_some())));
         for (position, path) in std::iter::once(source_path).chain(move_path).enumerate() {
             let destination = position != 0;
             crate::check_patch_cancelled(is_cancelled)?;
@@ -328,16 +344,11 @@ pub(crate) async fn resolve_mutation_endpoints(
                     continue;
                 }
                 let same_move = if previous_hunk == hunk_index + 1 {
-                    "move source and destination identify the same path; "
+                    SAME_MOVE_ENDPOINT
                 } else {
                     ""
                 };
-                conflicts.push(ParseError::InvalidPatchError(format!(
-                    "{same_move}path '{}' (hunk {}) is mutated more than once in the same patch; it identifies the same endpoint as '{}' (hunk {previous_hunk}). Combine edits into one Update File hunk, including edits to a move destination.",
-                    path.inferred_native_path_string(),
-                    hunk_index + 1,
-                    previous_path.inferred_native_path_string(),
-                )).into(), false);
+                conflicts.push(ParseError::InvalidPatchError(endpoint_mutated_twice(same_move, path.inferred_native_path_string(), hunk_index + 1, previous_path.inferred_native_path_string(), previous_hunk)).into(), false);
                 for (index, is_destination) in [(previous_hunk - 1, previous_destination), (hunk_index, destination)] {
                     conflicts.rejected.push(crate::PreflightEndpointFailure {
                         hunk_index: index, destination: is_destination, observed: None,

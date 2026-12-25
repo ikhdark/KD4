@@ -18,6 +18,10 @@ use crate::AppliedPatchWriteReceipt;
 use crate::manifest;
 use crate::preflight::endpoints;
 
+fn retained_original_object(path: impl std::fmt::Display, retained_path: impl std::fmt::Display) -> String {
+    format!("original object for {path} retained at {retained_path}; do not overwrite competing edits")
+}
+
 /// Undo only bytes still owned by this patch. Do not overwrite an intervening
 /// edit or guess at originals that could not be captured as text.
 pub(super) async fn rollback_committed_changes(
@@ -229,7 +233,7 @@ pub(super) async fn rollback_committed_changes(
     }
     for (path, files) in retained_deletions.iter() {
         for (file, _) in files {
-        errors.push(format!("original object for {path} retained at {}; do not overwrite competing edits", file.path.display()));
+        errors.push(retained_original_object(path, file.path.display()));
         }
     }
     errors

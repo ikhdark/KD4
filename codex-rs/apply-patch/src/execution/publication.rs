@@ -10,6 +10,7 @@ use codex_exec_server::FileMetadata;
 use codex_utils_path_uri::PathUri;
 
 use super::CreatedParentJournal;
+use crate::preflight::occupied_addition;
 use super::RetainedDeletions;
 use super::mutation::PatchNoWriteConflict;
 use super::mutation::PatchWriteState;
@@ -132,8 +133,8 @@ pub(super) async fn apply_hunks_to_files(
                     .context("addition destination was not prepared")?.clone();
                 anyhow::ensure!(
                     overwritten_content.is_none(),
-                    "Add File is create-only; {} already exists. Use Update File with a current codex-range source hash for a whole-file replacement.",
-                    path_uri.inferred_native_path_string(),
+                    "{} for a whole-file replacement.",
+                    occupied_addition(&path_uri),
                 );
                 let write_receipt = try_write!(
                     write_file_with_missing_parent_retry(

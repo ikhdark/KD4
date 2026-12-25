@@ -10,8 +10,8 @@ use crate::ApplyPatchAction;
 use crate::ApplyPatchFileChange;
 use crate::Hunk;
 use crate::UpdateFileChunk;
-use crate::counted_replace;
 use crate::edit::PreparedSource;
+use crate::parser;
 use crate::json_edit;
 use crate::seek_sequence;
 use crate::unique_anchor;
@@ -77,13 +77,16 @@ pub(crate) fn ensure_rebased_updates_keep_their_sites(
             .or_else(|| chunk_without_unique_site(&approved.original_contents, chunks))
         {
             anyhow::bail!(
-                "{} changed after verification, and chunk {chunk} of hunk {} does not identify exactly one location on both revisions; no files were changed. Re-read the current source and regenerate the patch.",
-                path.inferred_native_path_string(),
-                index + 1
+                "{}",
+                site_not_unique_on_both(path.inferred_native_path_string(), chunk, index + 1)
             );
         }
     }
     Ok(())
+}
+
+fn site_not_unique_on_both(path: impl std::fmt::Display, chunk: usize, hunk: usize) -> String {
+    format!("{path} changed after verification, and chunk {chunk} of hunk {hunk} does not identify exactly one location on both revisions; no files were changed. Re-read the current source and regenerate the patch.")
 }
 
 /// The 1-based ordinal of the first textual chunk whose site, its `@@` anchor
@@ -98,8 +101,8 @@ fn chunk_without_unique_site(source: &str, chunks: &[UpdateFileChunk]) -> Option
             let context = chunk.change_context.as_ref();
             if json_edit::is_json_chunk(chunk)
                 || unique_anchor::is_anchor_chunk(chunk)
-                || context.is_some_and(|context| context.starts_with("codex-range ")
-                || context.starts_with(counted_replace::PREFIX)) {
+                || context.is_some_and(|context| parser::form_arguments(context, parser::RANGE_FORM).is_some()
+                || parser::form_arguments(context, parser::COUNTED_REPLACE_FORM).is_some()) {
                 return false;
             }
             let site = context
