@@ -8,7 +8,6 @@ use codex_protocol::protocol::RolloutItem;
 use codex_rollout::ensure_rollout_source_integrity;
 
 use super::LiveThread;
-use crate::ThreadStore;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 

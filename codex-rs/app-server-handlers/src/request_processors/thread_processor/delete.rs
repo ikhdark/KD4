@@ -4,7 +4,6 @@ use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use tracing::Instrument;
 use super::SUBTREE_PREFLIGHT_CONCURRENCY;
-use super::unsupported_thread_store_operation;
 use crate::request_processors::ClientResponsePayload;
 use crate::request_processors::ConnectionRequestId;
 use crate::request_processors::JSONRPCErrorError;
@@ -17,7 +16,6 @@ use crate::request_processors::ThreadDeleteResponse;
 use crate::request_processors::ThreadDeletedNotification;
 use crate::request_processors::ThreadId;
 use super::ThreadRequestProcessor;
-use crate::request_processors::ThreadStore;
 use crate::request_processors::ThreadStoreError;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
@@ -341,9 +339,6 @@ fn thread_store_delete_error(err: ThreadStoreError) -> JSONRPCErrorError {
             invalid_request(format!("thread not found: {thread_id}"))
         }
         ThreadStoreError::InvalidRequest { message } => invalid_request(message),
-        ThreadStoreError::Unsupported { operation } => {
-            unsupported_thread_store_operation(operation)
-        }
         err => internal_error(format!("failed to delete thread: {err}")),
     }
 }

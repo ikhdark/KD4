@@ -2,7 +2,6 @@ use super::SUBTREE_PREFLIGHT_CONCURRENCY;
 use super::ThreadRequestProcessor;
 use super::projection::thread_from_stored_thread;
 use super::thread_invalid_request;
-use super::unsupported_thread_store_operation;
 use codex_app_server_protocol_types::ThreadErrorReason;
 use crate::request_processors::ClientResponsePayload;
 use crate::request_processors::ConnectionRequestId;
@@ -15,7 +14,6 @@ use crate::request_processors::ThreadArchiveParams;
 use crate::request_processors::ThreadArchiveResponse;
 use crate::request_processors::ThreadArchivedNotification;
 use crate::request_processors::ThreadId;
-use crate::request_processors::ThreadStore;
 use crate::request_processors::ThreadStoreError;
 use crate::request_processors::ThreadUnarchiveParams;
 use crate::request_processors::ThreadUnarchiveResponse;
@@ -306,9 +304,6 @@ fn thread_store_archive_error(operation: &str, err: ThreadStoreError) -> JSONRPC
             ThreadErrorReason::NotFound,
         ),
         ThreadStoreError::InvalidRequest { message } => invalid_request(message),
-        ThreadStoreError::Unsupported {
-            operation: unsupported_operation,
-        } => unsupported_thread_store_operation(unsupported_operation),
         err => internal_error(format!("failed to {operation} session: {err}")),
     }
 }

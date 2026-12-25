@@ -10,23 +10,12 @@ use crate::request_processors::RolloutItem;
 use crate::request_processors::StoreReadThreadParams;
 use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadState;
-use crate::request_processors::ThreadStore;
 use crate::request_processors::ThreadStoreError;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
 use crate::thread_state::PreparedTurnIndex;
-use tokio::sync::OnceCell;
-
-const MAX_FALLBACK_HISTORY_PROJECTIONS: usize = 8;
 
 pub(super) type HistoryProjection = Arc<Mutex<ThreadState>>;
-type SharedHistoryProjection = Arc<OnceCell<HistoryProjection>>;
-
-pub(super) struct FallbackHistoryProjection {
-    pub(super) thread_id: ThreadId,
-    revision: u64,
-    pub(super) projection: SharedHistoryProjection,
-}
 
 #[derive(Clone, Copy)]
 pub(super) enum HistoryPageKind {
@@ -68,12 +57,7 @@ impl ThreadRequestProcessor {
     ) -> Result<P, JSONRPCErrorError> {
         let (thread_state, listener_generation) = match existing {
             Some((state, generation)) => (state, Some(generation)),
-            None => {
-                let state = self.versioned_history_projection(thread_id, kind)
-                    .await?
-                    .unwrap_or_default();
-                (state, None)
-            }
+            None => (HistoryProjection::default(), None),
         };
         let page = |state: &ThreadState| {
             read(state).map_err(|()| invalid_request(match kind {
@@ -123,79 +107,6 @@ impl ThreadRequestProcessor {
             .map_err(|error| internal_error(format!("thread history projection failed: {error}")))
     }
 
-    // Only stores that can name immutable history generations may share
-    // fallback projections across requests. In-flight pages own their chosen
-    // snapshot; new pages re-read the revision before using any cached index.
-    async fn versioned_history_projection(
-        &self,
-        thread_id: ThreadId,
-        kind: HistoryPageKind,
-    ) -> Result<Option<HistoryProjection>, JSONRPCErrorError> {
-        let Ok(Some(revision)) = self.thread_store.history_revision(thread_id).await else {
-            // Preserve the underlying read's error classification and live
-            // fallback when revision discovery is unavailable.
-            return Ok(None);
-        };
-        self.history_projection_at_revision(thread_id, kind, revision)
-            .await
-            .map(Some)
-    }
-
-    pub(super) async fn history_projection_at_revision(
-        &self,
-        thread_id: ThreadId,
-        kind: HistoryPageKind,
-        revision: u64,
-    ) -> Result<HistoryProjection, JSONRPCErrorError> {
-        let (projection, evicted) = {
-            let mut cache = self.fallback_history_projections.lock().await;
-            if let Some(position) = cache
-                .iter()
-                .position(|entry| entry.thread_id == thread_id && entry.revision == revision)
-            {
-                let Some(entry) = cache.remove(position) else {
-                    unreachable!("located cache entry");
-                };
-                let projection = Arc::clone(&entry.projection);
-                cache.push_back(entry);
-                (projection, None)
-            } else {
-                let projection = SharedHistoryProjection::default();
-                let evicted = if cache.len() >= MAX_FALLBACK_HISTORY_PROJECTIONS {
-                    cache.pop_front()
-                } else {
-                    None
-                };
-                cache.push_back(FallbackHistoryProjection {
-                    thread_id,
-                    revision,
-                    projection: Arc::clone(&projection),
-                });
-                (projection, evicted)
-            }
-        };
-        // A large evicted projection need not be destroyed under cache admission.
-        drop(evicted);
-        let projection = projection
-            .get_or_try_init(|| async {
-                let prepared = self.prepare_history_index(thread_id, kind).await?;
-                if self.thread_store.history_revision(thread_id).await.ok().flatten()
-                    != Some(revision)
-                {
-                    return Err(history_changed());
-                }
-                let mut state = ThreadState::default();
-                let seed_generation = state.turn_index_history_generation();
-                let index = prepared.map_err(|error| internal_error(error.to_string()))?;
-                state
-                    .try_seed_prepared_turn_index(Ok(index), seed_generation)
-                    .map_err(|()| history_changed())?;
-                Ok::<_, JSONRPCErrorError>(Arc::new(Mutex::new(state)))
-            })
-            .await?;
-        Ok(Arc::clone(projection))
-    }
-
     async fn load_thread_list_history(
         &self,
         thread_id: ThreadId,
@@ -228,9 +139,6 @@ impl ThreadRequestProcessor {
             }
             Err(ThreadStoreError::InvalidRequest { message }) => {
                 return Err(ThreadReadViewError::InvalidRequest(message));
-            }
-            Err(ThreadStoreError::Unsupported { operation }) => {
-                return Err(ThreadReadViewError::Unsupported(operation));
             }
             Err(err) => {
                 return Err(ThreadReadViewError::Internal(format!(
@@ -286,7 +194,6 @@ pub(super) fn thread_list_history_load_error(
         ThreadStoreError::InvalidRequest { message } => {
             ThreadReadViewError::InvalidRequest(message)
         }
-        ThreadStoreError::Unsupported { operation } => ThreadReadViewError::Unsupported(operation),
         err => ThreadReadViewError::Internal(format!(
             "failed to load thread history for thread {thread_id}: {err}"
         )),

@@ -20,7 +20,6 @@ use crate::request_processors::ThreadNameUpdatedNotification;
 use crate::request_processors::ThreadProjectUpdatedNotification;
 use crate::request_processors::ThreadSetNameParams;
 use crate::request_processors::ThreadSetNameResponse;
-use crate::request_processors::ThreadStore;
 use crate::request_processors::ThreadStoreError;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
@@ -193,9 +192,6 @@ impl ThreadRequestProcessor {
                                     .is_ok_and(|thread| thread.is_running()) => None,
                             Err(ThreadStoreError::ThreadNotFound { .. }) => {
                                 return Err(invalid_request(format!("thread not found: {thread_id}")));
-                            }
-                            Err(ThreadStoreError::Unsupported { operation }) => {
-                                return Err(unsupported_thread_store_operation(operation));
                             }
                             Err(err) => return Err(internal_error(format!("failed to read thread metadata: {err}"))),
                         })

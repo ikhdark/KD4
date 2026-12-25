@@ -52,11 +52,6 @@ pub(super) struct LocalThreadProjectionEntry {
     last_unloaded_read: StdMutex<Option<Instant>>,
 }
 
-struct ProjectedItem {
-    item: ThreadItem,
-    ordinal: u64,
-}
-
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct ProjectedItemKey {
     turn_id: String,
@@ -66,7 +61,7 @@ struct ProjectedItemKey {
 #[derive(Default)]
 struct ProjectedTurn {
     metadata: Option<ThreadHistoryTurnChange>,
-    items: Vec<ProjectedItem>,
+    items: Vec<ThreadItem>,
     item_indexes: HashMap<String, usize>,
 }
 
@@ -80,7 +75,6 @@ pub(super) struct LocalThreadProjection {
     turns: HashMap<String, ProjectedTurn>,
     item_order: Vec<ProjectedItemKey>,
     item_positions: HashMap<ProjectedItemKey, usize>,
-    next_item_ordinal: u64,
     pending_items: Vec<RolloutItem>,
 }
 
@@ -96,7 +90,6 @@ impl Default for LocalThreadProjection {
             turns: HashMap::new(),
             item_order: Vec::new(),
             item_positions: HashMap::new(),
-            next_item_ordinal: 0,
             pending_items: Vec::new(),
         }
     }
@@ -160,8 +153,7 @@ impl LocalThreadProjection {
         }
 
         // New turn positions follow the reducer's turn creation order, even
-        // when a turn has no items. Keep item changes in first-change order
-        // so new item ordinals stay stable.
+        // when a turn has no items.
         for change in changes.changed_turns {
             let turn_id = change.turn_id.clone();
             self.ensure_turn(turn_id.as_str());
@@ -187,20 +179,15 @@ impl LocalThreadProjection {
                 let item = turn.items.get_mut(index).ok_or_else(|| {
                     projection_invariant_error("projected item index is out of bounds")
                 })?;
-                item.item = change.item;
+                *item = change.item;
             } else {
-                let ordinal = self.next_item_ordinal;
-                self.next_item_ordinal = self.next_item_ordinal.saturating_add(1);
                 {
                     let turn = self.turns.get_mut(&turn_id).ok_or_else(|| {
                         projection_invariant_error("projected turn was not inserted")
                     })?;
                     let index = turn.items.len();
                     turn.item_indexes.insert(item_key.clone(), index);
-                    turn.items.push(ProjectedItem {
-                        item: change.item,
-                        ordinal,
-                    });
+                    turn.items.push(change.item);
                 }
                 let turn_position = self.turn_positions[&turn_id];
                 if let Some(first) = &mut rebuild_from_turn {
@@ -211,7 +198,7 @@ impl LocalThreadProjection {
                     .is_some_and(|last| self.turn_positions[&last.turn_id] > turn_position)
                 {
                     // Keep the append fast path, but rebuild a late batch's
-                    // affected suffix only once, after assigning item ordinals.
+                    // affected suffix only once.
                     rebuild_from_turn = Some(turn_position);
                 } else {
                     let key = ProjectedItemKey {
@@ -259,7 +246,7 @@ impl LocalThreadProjection {
             for item in turn.items.iter().skip(already_indexed) {
                 let key = ProjectedItemKey {
                     turn_id: turn_id.clone(),
-                    item_id: item.item.id().to_string(),
+                    item_id: item.id().to_string(),
                 };
                 self.item_positions
                     .insert(key.clone(), self.item_order.len());

@@ -3,7 +3,6 @@
 use tracing::warn;
 
 use crate::StoredThreadHistory;
-use crate::ThreadStore;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::UpdateThreadMetadataParams;

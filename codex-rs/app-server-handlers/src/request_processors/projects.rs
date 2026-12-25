@@ -34,7 +34,6 @@ use codex_thread_store::ProjectSortKey as StoreProjectSortKey;
 use codex_thread_store::SortDirection as StoreSortDirection;
 use codex_thread_store::StoredProject;
 use codex_thread_store::StoredProjectRoot;
-use codex_thread_store::ThreadStore;
 use codex_thread_store::ThreadStoreError;
 use codex_thread_store::UpdateProjectParams as StoreUpdateProjectParams;
 use tokio::sync::OwnedRwLockWriteGuard;

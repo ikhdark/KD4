@@ -104,16 +104,6 @@ impl ThreadRequestProcessor {
         // The durable commit permanently fences this ID before handing its
         // physical owner to the post-commit retirement task. It can disappear,
         // but no replacement can be installed.
-        let mut evicted = Vec::new();
-        self.fallback_history_projections.lock().await.retain(|entry| {
-            if entry.thread_id == thread_id {
-                evicted.push(Arc::clone(&entry.projection));
-                false
-            } else {
-                true
-            }
-        });
-        drop(evicted);
         if let Some(thread) = self.thread_manager.committed_thread_cleanup_owner(thread_id).await {
             if !retry_owned_thread_retirement(thread_id, || {
                 self.retire_subtree_thread_runtime(thread_id, &thread, /*deleted*/ true)

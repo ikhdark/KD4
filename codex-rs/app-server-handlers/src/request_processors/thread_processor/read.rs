@@ -4,7 +4,6 @@ use super::projection::build_thread_from_loaded_snapshot;
 use super::projection::is_spawned_subagent;
 use super::projection::thread_from_stored_thread;
 use super::thread_invalid_request;
-use super::unsupported_thread_store_operation;
 use codex_app_server_protocol_types::ThreadErrorReason;
 use crate::request_processors::AgentStatus;
 use crate::request_processors::Arc;
@@ -26,7 +25,6 @@ use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadReadParams;
 use crate::request_processors::ThreadReadResponse;
 use crate::request_processors::ThreadState;
-use crate::request_processors::ThreadStore;
 use crate::request_processors::ThreadStoreError;
 use crate::request_processors::Turn;
 use crate::request_processors::TurnItemsView;
@@ -183,9 +181,6 @@ impl ThreadRequestProcessor {
             Err(ThreadStoreError::InvalidRequest { message }) => {
                 Err(ThreadReadViewError::InvalidRequest(message))
             }
-            Err(ThreadStoreError::Unsupported { operation }) => {
-                Err(ThreadReadViewError::Unsupported(operation))
-            }
             Err(err) => Err(ThreadReadViewError::Internal(format!(
                 "failed to read thread: {err}"
             ))),
@@ -322,7 +317,6 @@ pub(super) enum ThreadReadViewError {
         message: String,
         reason: ThreadErrorReason,
     },
-    Unsupported(&'static str),
     Internal(String),
 }
 
@@ -341,9 +335,6 @@ pub(super) fn thread_read_view_error(err: ThreadReadViewError) -> JSONRPCErrorEr
         ThreadReadViewError::InvalidRequest(message) => invalid_request(message),
         ThreadReadViewError::ClassifiedInvalidRequest { message, reason } => {
             thread_invalid_request(message, reason)
-        }
-        ThreadReadViewError::Unsupported(operation) => {
-            unsupported_thread_store_operation(operation)
         }
         ThreadReadViewError::Internal(message) => internal_error(message),
     }
@@ -373,7 +364,6 @@ fn thread_read_history_load_error(
         ThreadStoreError::InvalidRequest { message } => {
             ThreadReadViewError::InvalidRequest(message)
         }
-        ThreadStoreError::Unsupported { operation } => ThreadReadViewError::Unsupported(operation),
         err => ThreadReadViewError::Internal(format!(
             "failed to load thread history for thread {thread_id}: {err}"
         )),
@@ -385,9 +375,6 @@ fn conversation_summary_thread_id_read_error(
     err: ThreadStoreError,
 ) -> JSONRPCErrorError {
     match err {
-        ThreadStoreError::Unsupported { operation } => {
-            unsupported_thread_store_operation(operation)
-        }
         ThreadStoreError::ThreadNotFound { thread_id } if thread_id == conversation_id => {
             conversation_summary_not_found_error(conversation_id)
         }
@@ -414,9 +401,6 @@ fn conversation_summary_rollout_path_read_error(
             thread_invalid_request(err.to_string(), ThreadErrorReason::NotMaterialized)
         }
         ThreadStoreError::InvalidRequest { message } => invalid_request(message),
-        ThreadStoreError::Unsupported { operation } => {
-            unsupported_thread_store_operation(operation)
-        }
         err => internal_error(format!(
             "failed to load conversation summary from {}: {}",
             path.display(),

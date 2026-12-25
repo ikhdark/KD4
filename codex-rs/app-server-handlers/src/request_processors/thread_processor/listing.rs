@@ -31,7 +31,6 @@ use crate::request_processors::ThreadSearchResponse;
 use crate::request_processors::ThreadSearchResult;
 use crate::request_processors::ThreadSortKey;
 use crate::request_processors::ThreadSourceKind;
-use crate::request_processors::ThreadStore;
 use crate::request_processors::ThreadStoreError;
 use crate::request_processors::compute_source_filters;
 use crate::request_processors::internal_error;
@@ -476,9 +475,6 @@ impl ThreadRequestProcessor {
 fn thread_store_list_error(err: ThreadStoreError) -> JSONRPCErrorError {
     match err {
         ThreadStoreError::InvalidRequest { message } => invalid_request(message),
-        ThreadStoreError::Unsupported { operation } => {
-            unsupported_thread_store_operation(operation)
-        }
         err => internal_error(format!("failed to list threads: {err}")),
     }
 }

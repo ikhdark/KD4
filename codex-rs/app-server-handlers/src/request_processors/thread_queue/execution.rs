@@ -22,7 +22,6 @@ use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::RequestId;
 use crate::request_processors::Result;
 use crate::request_processors::ThreadId;
-use crate::request_processors::ThreadStore;
 use crate::request_processors::TurnStartParams;
 use crate::request_processors::invalid_params;
 use crate::request_processors::invalid_request;

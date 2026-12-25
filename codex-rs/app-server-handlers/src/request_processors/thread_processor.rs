@@ -32,7 +32,6 @@ pub(super) use self::pages::omit_initial_turn_timing;
 pub(crate) use self::projection::apply_live_subagent_model;
 pub(super) use self::projection::preview_from_rollout_items;
 
-use self::history_store::FallbackHistoryProjection;
 use self::projection::set_thread_name_from_title;
 
 use super::AbsolutePathBuf;
@@ -47,7 +46,6 @@ use super::ConnectionRequestId;
 use super::Duration;
 use super::JSONRPCErrorError;
 use super::LogDbLayer;
-use super::Mutex;
 use super::Op;
 use super::OutgoingMessageSender;
 use super::PathBuf;
@@ -69,7 +67,6 @@ use super::ThreadListState;
 use super::ThreadManager;
 use super::ThreadQueueRequestProcessor;
 use super::ThreadStateManager;
-use super::ThreadStore;
 use codex_thread_store::LocalThreadStore;
 use super::ThreadWatchManager;
 use super::Uuid;
@@ -83,7 +80,6 @@ use crate::error_code::method_not_found;
 use crate::thread_state::OutOfBandElicitationLeaseKey;
 use codex_app_server_protocol_types::ThreadErrorData;
 use codex_app_server_protocol_types::ThreadErrorReason;
-use std::collections::VecDeque;
 use thread_identity::ParsedThreadId;
 use thread_identity::verify_prepared_thread_identity;
 
@@ -118,7 +114,6 @@ pub(crate) struct ThreadRequestProcessor {
     pub(crate) background_tasks: TaskTracker,
     pub(super) initial_config_warnings: Arc<Vec<ConfigWarningNotification>>,
     pub(crate) thread_queue_processor: Option<ThreadQueueRequestProcessor>,
-    fallback_history_projections: Arc<Mutex<VecDeque<FallbackHistoryProjection>>>,
 }
 
 impl ThreadRequestProcessor {
@@ -155,7 +150,6 @@ impl ThreadRequestProcessor {
             background_tasks,
             initial_config_warnings: Arc::new(initial_config_warnings),
             thread_queue_processor: None,
-            fallback_history_projections: Arc::default(),
         }
     }
 

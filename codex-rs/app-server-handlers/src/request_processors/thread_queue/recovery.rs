@@ -14,7 +14,6 @@ use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::Result;
 use crate::request_processors::RolloutItem;
 use crate::request_processors::ThreadId;
-use crate::request_processors::ThreadStore;
 use crate::request_processors::internal_error;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

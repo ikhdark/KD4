@@ -32,7 +32,6 @@ use super::thread_index::stored_thread_from_index;
 use crate::ReadThreadParams;
 use crate::StoredThread;
 use crate::ThreadMetadataPatch;
-use crate::ThreadStore;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::UpdateThreadMetadataParams;

@@ -40,7 +40,6 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::WarningEvent;
 use codex_thread_store::ReadThreadParams;
-use codex_thread_store::ThreadStore;
 use tracing::instrument;
 
 use crate::session::TurnInput;

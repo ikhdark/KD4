@@ -7,7 +7,6 @@ use super::projection::apply_live_subagent_model;
 use super::projection::build_thread_from_snapshot;
 use super::projection::thread_from_stored_thread;
 use super::thread_invalid_request;
-use super::unsupported_thread_store_operation;
 use codex_app_server_protocol_types::ThreadErrorData;
 use codex_app_server_protocol_types::ThreadErrorReason;
 use crate::request_processors::Arc;
@@ -26,7 +25,6 @@ use crate::request_processors::StoredThread;
 use crate::request_processors::Thread;
 use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadResumeInitialTurnsPageParams;
-use crate::request_processors::ThreadStore;
 use crate::request_processors::ThreadStoreError;
 use crate::request_processors::Turn;
 use crate::request_processors::internal_error;
@@ -496,9 +494,6 @@ impl ThreadRequestProcessor {
 fn thread_store_resume_read_error(err: ThreadStoreError) -> JSONRPCErrorError {
     match err {
         ThreadStoreError::InvalidRequest { message } => invalid_request(message),
-        ThreadStoreError::Unsupported { operation } => {
-            unsupported_thread_store_operation(operation)
-        }
         ThreadStoreError::ThreadNotFound { thread_id } => thread_invalid_request(
             format!("no rollout found for thread id {thread_id}"),
             ThreadErrorReason::NotFound,

@@ -13,7 +13,6 @@ use tracing::warn;
 
 use super::LiveThread;
 use super::terminal_events::TerminalAppendGuard;
-use crate::ThreadStore;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::types::ThreadGitInfoOrigin;

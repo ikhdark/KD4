@@ -11,7 +11,6 @@ use crate::request_processors::TurnStatus;
 use crate::request_processors::internal_error;
 use crate::thread_state::IndexedTurnPage;
 use crate::thread_state::clone_turn_with_items_view;
-use codex_app_server_protocol_projection::turn_summary_item_indices;
 use codex_thread_store::HistoryPageCursors;
 
 pub(in crate::request_processors) fn omit_initial_turn_timing(
@@ -90,33 +89,6 @@ pub(super) fn build_thread_resume_initial_turns_page_from_history(
         .map_err(|error| internal_error(error.to_string()))?;
     // The cold resume owner normalizes all prepared pages before publication.
     finish_turns_page(turns, has_more).map(Into::into)
-}
-
-pub(super) fn apply_thread_turns_items_view(turns: &mut [Turn], items_view: TurnItemsView) {
-    for turn in turns {
-        if items_view != TurnItemsView::Full {
-            turn.timing = None;
-        }
-        match items_view {
-            TurnItemsView::NotLoaded => {
-                turn.items.clear();
-            }
-            TurnItemsView::Summary => {
-                let (user_index, agent_index) = turn_summary_item_indices(&turn.items, |item| item);
-                let (mut user, mut agent) = (None, None);
-                for (index, item) in std::mem::take(&mut turn.items).into_iter().enumerate() {
-                    if Some(index) == user_index {
-                        user = Some(item);
-                    } else if Some(index) == agent_index {
-                        agent = Some(item);
-                    }
-                }
-                turn.items = user.into_iter().chain(agent).collect();
-            }
-            TurnItemsView::Full => {}
-        }
-        turn.items_view = items_view;
-    }
 }
 
 

@@ -58,7 +58,6 @@ use codex_thread_store::LocalThreadStore;
 use codex_thread_store::LocalThreadStoreConfig;
 use codex_thread_store::StoredThread;
 use codex_thread_store::ThreadMetadataPatch;
-use codex_thread_store::ThreadStore;
 use codex_thread_store::ThreadStoreError;
 use codex_thread_store::UpdateThreadMetadataParams;
 use std::collections::HashMap;

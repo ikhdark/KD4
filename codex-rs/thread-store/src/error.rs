@@ -10,7 +10,7 @@ pub(crate) fn thread_store_io_error(err: std::io::Error) -> ThreadStoreError {
     }
 }
 
-/// Error type shared by thread-store implementations.
+/// Why a thread-store operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ThreadStoreError {
     /// The requested thread does not exist in this store.
@@ -43,7 +43,7 @@ pub enum ThreadStoreError {
         message: String,
     },
 
-    /// The store implementation does not support this operation yet.
+    /// The operation needs the state database, and this store has none.
     #[error("thread-store unsupported operation: {operation}")]
     Unsupported {
         /// Stable operation name for callers that need to map unsupported operations.

@@ -354,13 +354,6 @@ impl LocalThreadStore {
         }
     }
 
-    async fn load_history(
-        &self,
-        params: LoadThreadHistoryParams,
-    ) -> ThreadStoreResult<StoredThreadHistory> {
-        self.load_history_with_payload_versions(params, None).await
-    }
-
     async fn load_history_with_payload_versions(
         &self,
         params: LoadThreadHistoryParams,

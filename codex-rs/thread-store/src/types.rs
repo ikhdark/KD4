@@ -38,11 +38,6 @@ pub use metadata_patch::UpdateThreadMetadataParams;
 pub use turn_pages::ItemPage;
 pub use turn_pages::ListItemsParams;
 pub use turn_pages::ListTurnsParams;
-pub use turn_pages::StoredThreadItem;
-pub use turn_pages::StoredTurn;
-pub use turn_pages::StoredTurnError;
-pub use turn_pages::StoredTurnItemsView;
-pub use turn_pages::StoredTurnStatus;
 pub use turn_pages::TurnPage;
 
 mod optional_option {

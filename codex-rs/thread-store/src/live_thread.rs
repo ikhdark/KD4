@@ -25,7 +25,6 @@ use crate::ResumeThreadParams;
 use crate::StoredThread;
 use crate::StoredThreadHistory;
 use crate::ThreadMetadataPatch;
-use crate::ThreadStore;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::UpdateThreadMetadataParams;
@@ -285,14 +284,12 @@ impl LiveThread {
         &self,
         include_archived: bool,
     ) -> ThreadStoreResult<StoredThreadHistory> {
-        ThreadStore::load_history(
-            self.thread_store.as_ref(),
-            LoadThreadHistoryParams {
+        self.thread_store
+            .load_history(LoadThreadHistoryParams {
                 thread_id: self.thread_id,
                 include_archived,
-            },
-        )
-        .await
+            })
+            .await
     }
 
     pub async fn read_thread(

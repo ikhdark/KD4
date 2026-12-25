@@ -13,7 +13,6 @@ use codex_protocol::protocol::ResumedHistory;
 use codex_thread_store::ReadThreadParams;
 use codex_thread_store::StoredThread;
 use codex_thread_store::StoredThreadHistory;
-use codex_thread_store::ThreadStore;
 use codex_thread_store::ThreadStoreError;
 
 use super::ThreadManager;

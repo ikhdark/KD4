@@ -24,7 +24,6 @@ use crate::request_processors::StoreThreadMetadataPatch;
 use crate::request_processors::ThreadForkParams;
 use crate::request_processors::ThreadForkResponse;
 use crate::request_processors::ThreadId;
-use crate::request_processors::ThreadStore;
 use crate::request_processors::config_errors::ConfigLoadResultExt;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;

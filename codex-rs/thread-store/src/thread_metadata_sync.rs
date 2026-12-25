@@ -30,7 +30,7 @@ const THREAD_UPDATED_AT_TOUCH_INTERVAL: Duration = Duration::from_secs(5);
 ///
 /// Stores receive raw rollout items plus explicit metadata patches. This helper
 /// keeps append-derived metadata observation in the live layer without owning persistence-policy
-/// filtering or making `append_items` infer metadata inside a `ThreadStore` implementation.
+/// filtering or making the append operations of `LocalThreadStore` infer metadata.
 pub(crate) struct ThreadMetadataSync {
     pub(crate) history_observation_uncertain: bool,
     // An ambiguous append needs one ordering fence, independently of the

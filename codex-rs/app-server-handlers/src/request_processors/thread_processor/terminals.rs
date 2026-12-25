@@ -13,8 +13,6 @@ use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::Op;
 use crate::request_processors::Result;
 use crate::request_processors::SortDirection;
-use crate::request_processors::StoreListItemsParams;
-use crate::request_processors::StoreSortDirection;
 use crate::request_processors::ThreadBackgroundTerminal;
 use crate::request_processors::ThreadBackgroundTerminalsCleanParams;
 use crate::request_processors::ThreadBackgroundTerminalsCleanResponse;
@@ -26,7 +24,6 @@ use crate::request_processors::ThreadId;
 use crate::request_processors::ThreadItemsListParams;
 use crate::request_processors::ThreadShellCommandParams;
 use crate::request_processors::ThreadShellCommandResponse;
-use crate::request_processors::ThreadStore;
 use crate::request_processors::ThreadStoreError;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
@@ -235,36 +232,6 @@ impl ThreadRequestProcessor {
                 .await
             {
                 Ok(artifact_id) => return Ok(artifact_id),
-                Err(ThreadStoreError::Unsupported { .. }) => {
-                    // A revision can be supplied by a store with a native item
-                    // projection. Only use reconstruction if that authoritative
-                    // projection itself is unsupported.
-                    if registered.is_none()
-                        && let Ok(Some(revision)) = self.thread_store.history_revision(thread_id).await
-                        && matches!(
-                            self.thread_store
-                                .list_items(StoreListItemsParams {
-                                    thread_id,
-                                    turn_id: Some(turn_id.to_owned()),
-                                    include_archived: true,
-                                    cursor: None,
-                                    page_size: 1,
-                                    sort_direction: StoreSortDirection::Desc,
-                                })
-                                .await,
-                            Err(ThreadStoreError::Unsupported { .. })
-                        )
-                    {
-                        let projection = self
-                            .history_projection_at_revision(thread_id, HistoryPageKind::Items, revision)
-                            .await?;
-                        return Ok(projection
-                            .lock()
-                            .await
-                            .command_output_artifact_id(turn_id, item_id)
-                            .map(str::to_owned));
-                    }
-                }
                 // A live writer without a persisted rollout still needs the
                 // same materialization/error handling as thread/items/list.
                 Err(ThreadStoreError::ThreadNotFound { thread_id: missing })

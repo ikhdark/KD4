@@ -30,7 +30,6 @@ use crate::request_processors::StartThreadOptions;
 use crate::request_processors::StoreThreadMetadataPatch;
 use crate::request_processors::ThreadStartParams;
 use crate::request_processors::ThreadStartResponse;
-use crate::request_processors::ThreadStore;
 use crate::request_processors::ThreadStoreError;
 use crate::request_processors::W3cTraceContext;
 use crate::request_processors::config_errors::ConfigLoadResultExt;
