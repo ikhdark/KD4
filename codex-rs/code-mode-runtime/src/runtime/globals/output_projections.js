@@ -1,6 +1,7 @@
 ((savesEvidenceTokens, buildEvidenceLayout, resolveNativeTool, statuses) => {
   "use strict";
   const {ExecutionState, ExecShutdownStatus, RetrievalAvailability} = statuses;
+  const {MinValues, MaxValues, MinColumns, MaxColumns, MaxRows} = statuses.EvidenceSequenceLimits;
   const sha256 = s => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
   const nativeText = r => r?.file_complete === true && r.results?.length === 1 &&
     typeof r.results[0].text === "string" && r.results[0].complete !== false && sha256(r.source_sha256)
@@ -391,7 +392,7 @@
 
   const isEvidenceId = value => Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
   function packEvidenceSequence(values) {
-    if (!Array.isArray(values) || values.length < 4 || values.length > 8192) return values;
+    if (!Array.isArray(values) || values.length < MinValues || values.length > MaxValues) return values;
     const plain = evidenceJson(values);
     if (plain === null) return values;
     const layout = buildEvidenceLayout(plain);
@@ -409,13 +410,13 @@
     if (packet === null || typeof packet !== "object")
       throw new TypeError(invalidEvidenceSequence);
     if (Object.keys(packet).length === 1 && Array.isArray(packet.ranges) &&
-        packet.ranges.length > 0 && packet.ranges.length <= 8192) {
+        packet.ranges.length > 0 && packet.ranges.length <= MaxValues) {
       const values = [];
       for (const pair of packet.ranges) {
         if (!Array.isArray(pair) || pair.length !== 2 ||
             !isEvidenceId(pair[0]) || !isEvidenceId(pair[1]) ||
             pair[0] > pair[1] || (values.length && pair[0] <= values.at(-1)) ||
-            pair[1] - pair[0] >= 8192 - values.length)
+            pair[1] - pair[0] >= MaxValues - values.length)
           throw new TypeError("Invalid packed evidence range");
         for (let offset = 0; offset <= pair[1] - pair[0]; offset++) values.push(pair[0] + offset);
       }
@@ -423,8 +424,8 @@
     }
     const {columns, rows} = packet;
     if (Object.keys(packet).length === 2 && Array.isArray(columns) && Array.isArray(rows) &&
-        columns.length >= 2 && columns.length <= 32 && new Set(columns).size === columns.length &&
-        [...columns].every(key => typeof key === "string") && rows.length <= 512 &&
+        columns.length >= MinColumns && columns.length <= MaxColumns && new Set(columns).size === columns.length &&
+        [...columns].every(key => typeof key === "string") && rows.length <= MaxRows &&
         [...rows].every(row => Array.isArray(row) && row.length === columns.length &&
           Object.keys(row).length === row.length && [...row].every(cell => cell !== undefined))) {
       return rows.map(row => Object.fromEntries(columns.map((key, i) => [key, row[i]])));

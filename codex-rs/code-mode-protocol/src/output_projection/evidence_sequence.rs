@@ -1,11 +1,18 @@
-//! Owns the compact encoding of an evidence sequence.
+//! Owns the compact encoding of an evidence sequence and its size limits.
+
+use std::ops::RangeInclusive;
 
 use serde_json::Value;
+
+// Code Mode's encoder and decoder read these limits from the host.
+pub const EVIDENCE_SEQUENCE_VALUES: RangeInclusive<usize> = 4..=8192;
+pub const EVIDENCE_SEQUENCE_COLUMNS: RangeInclusive<usize> = 2..=32;
+pub const EVIDENCE_SEQUENCE_MAX_ROWS: usize = 512;
 
 /// The two display encodings used by Code Mode's packEvidenceSequence.
 /// Callers choose whether to send this projection and account for its framing.
 pub fn pack_evidence_sequence(values: &[Value]) -> Option<Value> {
-    if !(4..=8192).contains(&values.len()) {
+    if !EVIDENCE_SEQUENCE_VALUES.contains(&values.len()) {
         return None;
     }
     if values.iter().all(Value::is_number) {
@@ -28,11 +35,11 @@ pub fn pack_evidence_sequence(values: &[Value]) -> Option<Value> {
         }
         return Some(serde_json::json!({"ranges": ranges}));
     }
-    if values.len() > 512 {
+    if values.len() > EVIDENCE_SEQUENCE_MAX_ROWS {
         return None;
     }
     let columns: Vec<_> = values.first()?.as_object()?.keys().collect();
-    if !(2..=32).contains(&columns.len()) {
+    if !EVIDENCE_SEQUENCE_COLUMNS.contains(&columns.len()) {
         return None;
     }
     let rows = values.iter().map(|row| {

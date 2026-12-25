@@ -3,6 +3,9 @@
 
 use std::sync::LazyLock;
 
+use codex_code_mode_protocol::EVIDENCE_SEQUENCE_COLUMNS;
+use codex_code_mode_protocol::EVIDENCE_SEQUENCE_MAX_ROWS;
+use codex_code_mode_protocol::EVIDENCE_SEQUENCE_VALUES;
 use codex_code_mode_protocol::PatchChangeKind;
 use codex_code_mode_protocol::PatchOutcome;
 use codex_code_mode_protocol::RetrievalAvailability;
@@ -79,6 +82,13 @@ static VALUES: LazyLock<String> = LazyLock::new(|| {
     values["StructuralExtensions"] = serde_json::json!(StructuralExtension::ALL);
     values["CommandReturnMarginMs"] =
         serde_json::json!((OUTPUT_FINALIZATION_RESERVE + NESTED_POLL_MARGIN).as_millis());
+    values["EvidenceSequenceLimits"] = serde_json::json!({
+        "MinValues": EVIDENCE_SEQUENCE_VALUES.start(),
+        "MaxValues": EVIDENCE_SEQUENCE_VALUES.end(),
+        "MinColumns": EVIDENCE_SEQUENCE_COLUMNS.start(),
+        "MaxColumns": EVIDENCE_SEQUENCE_COLUMNS.end(),
+        "MaxRows": EVIDENCE_SEQUENCE_MAX_ROWS,
+    });
     values.to_string()
 });
 
