@@ -35,7 +35,7 @@ impl CloudConfigBundleService {
         message: &str,
         progress: &mut FetchProgress,
     ) -> Result<UnauthorizedRecoveryAction, CloudConfigBundleLoadError> {
-        if auth_recovery.has_next() {
+        while auth_recovery.has_next() {
             tracing::warn!(
                 target: super::LOG_TARGET, attempt,
                 max_attempts = CLOUD_CONFIG_BUNDLE_MAX_ATTEMPTS,
@@ -65,6 +65,8 @@ impl CloudConfigBundleService {
             })?;
             *auth_recovery = completed_recovery;
             match recovery {
+                // The reload found the credential that was just refused.
+                Ok(step) if step.auth_state_changed() == Some(false) && auth_recovery.has_next() => {}
                 Ok(_) => {
                     let refreshed_auth = self.load_auth().await?;
                     self.validate_current()?;
