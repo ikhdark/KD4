@@ -20,6 +20,8 @@ use crate::inspection::bounded_warnings;
 use crate::inspection::repository_root;
 use crate::operations::GitCommandControl;
 
+const MARKER_SIZE_UNREADABLE: &str = "Cannot read conflict-marker-size attributes; see marker_size_error";
+
 const CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
 const MARKER_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 const MARKER_RESULT_BUDGET: usize = MAX_INSPECTION_ENTRIES;
@@ -175,7 +177,7 @@ pub async fn inspect_conflicts(
                 Err(_) => {
                     let mut scan = ConflictMarkerScan::new(ConflictMarkerScanStatus::Unreadable, 7);
                     scan.error = Some(
-                        "Cannot read conflict-marker-size attributes; see marker_size_error".into(),
+                        MARKER_SIZE_UNREADABLE.into(),
                     );
                     scan
                 }

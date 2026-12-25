@@ -9,6 +9,8 @@ use crate::walk::entry::NativeWalkDirectoryEntry;
 use crate::walk::entry::WalkDirectoryEntry;
 use crate::walk::entry::WalkEntryMetadata;
 
+const ENTRY_KIND_UNAVAILABLE: &str = "entry classification unavailable from no-follow enumeration; no target probe performed";
+
 pub(super) struct ProbedEntry {
     pub(super) file_name: String,
     pub(super) name_is_lossless: bool,
@@ -68,7 +70,7 @@ pub(super) async fn probe_entry<F: ExecutorFileSystem + ?Sized>(
         Ok(path) => {
             let metadata = match retained_metadata.take() {
                 Some(metadata) => Ok(metadata),
-                None if no_follow => Err(io::Error::other("entry classification unavailable from no-follow enumeration; no target probe performed")),
+                None if no_follow => Err(io::Error::other(ENTRY_KIND_UNAVAILABLE)),
                 None => file_system
                     .get_metadata(&path)
                     .await

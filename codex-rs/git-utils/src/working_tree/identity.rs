@@ -10,6 +10,8 @@ use crate::historical::{git_diagnostic, read_git, read_git_command, valid_oid};
 use crate::inspection::repository_root;
 use crate::operations::GitCommandControl;
 
+const INVALID_EMBEDDED_HEAD: &str = "invalid embedded repository HEAD";
+
 pub(super) fn validate_observed_name(name: &str) -> Result<(), String> {
     // Git output already uses '/' on Windows. Never reinterpret a native
     // separator, drive/stream name or traversal as another candidate.
@@ -83,10 +85,10 @@ pub(super) fn nested_checkout_identity(
     )?;
     if head.status.success() {
         let oid = std::str::from_utf8(&head.stdout)
-            .map_err(|_| "invalid embedded repository HEAD")?
+            .map_err(|_| INVALID_EMBEDDED_HEAD)?
             .trim();
         if !valid_oid(oid) {
-            return Err("invalid embedded repository HEAD".into());
+            return Err(INVALID_EMBEDDED_HEAD.into());
         }
         return Ok(format!("embedded_repository:head:{oid}"));
     }
@@ -143,7 +145,7 @@ pub(super) fn file_identity(
             Err(_) => {}
         }
     }
-    let parent = path.parent().ok_or("invalid working-tree path")?;
+    let parent = path.parent().ok_or(super::INVALID_WORKING_TREE_PATH)?;
     let _directories = match codex_file_system::lock_directory_chain(parent) {
         Ok(directories) => directories,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(FileIdentity::Missing),
@@ -186,10 +188,7 @@ pub(super) fn file_identity(
         return Ok(FileIdentity::NonRegular("directory".into()));
     }
     if !metadata.is_file() {
-        return Err(format!(
-            "unsupported non-file working-tree path {}; narrow paths",
-            path.display()
-        ));
+        return Err(unsupported_path_kind(path));
     }
     let file =
         codex_file_system::open_regular_file_no_follow(path).map_err(|error| error.to_string())?;
@@ -211,10 +210,7 @@ fn hash_regular_file(
     let limit = (*budget).min(8 * 1024 * 1024);
     let metadata = file.metadata().map_err(|error| error.to_string())?;
     if metadata.len() > limit {
-        return Err(format!(
-            "working-tree capture exceeds 8 MiB/file or 64 MiB total at {}; narrow paths",
-            path.display()
-        ));
+        return Err(capture_too_large(path));
     }
     let mut bytes = Vec::new();
     let read = file.take(limit + 1).read_to_end(&mut bytes);
@@ -229,4 +225,12 @@ fn hash_regular_file(
         hash: hex(Sha256::digest(&bytes)),
         executable: crate::historical::worktree_is_executable(&metadata),
     })
+}
+
+fn unsupported_path_kind(path: &Path) -> String {
+    format!("unsupported non-file working-tree path {}; narrow paths", path.display())
+}
+
+fn capture_too_large(path: &Path) -> String {
+    format!("working-tree capture exceeds 8 MiB/file or 64 MiB total at {}; narrow paths", path.display())
 }

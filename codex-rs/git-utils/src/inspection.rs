@@ -43,6 +43,9 @@ pub(crate) use windows_argv::check_inspection_argv;
 pub(crate) use windows_argv::windows_argument_units;
 use endpoints::resolve_endpoints;
 
+const STALE_DIFF_COORDINATES: &str = "stale_diff_coordinates: captured diff identity no longer matches; obtain new hunks before retrieving source";
+const FILTER_POLICY: &str = "external_diff_and_textconv_disabled; configured_clean_and_process_filters_disabled; git_builtin_normalization";
+
 const CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_WARNING_BYTES: usize = 2 * 1024;
 pub const MAX_PATCH_BYTES: usize = 128 * 1024;
@@ -386,7 +389,7 @@ fn capture_diff(
         .and_then(|source| source.if_diff_sha256.as_ref())
         .is_some_and(|expected| !expected.eq_ignore_ascii_case(&diff_sha256))
     {
-        return Err("stale_diff_coordinates: captured diff identity no longer matches; obtain new hunks before retrieving source".into());
+        return Err(STALE_DIFF_COORDINATES.into());
     }
     let source_ranges = source_ranges
         .as_ref()
@@ -407,7 +410,7 @@ fn capture_diff(
         paths,
         unmatched_paths,
         git_args: args,
-        filter_policy: "external_diff_and_textconv_disabled; configured_clean_and_process_filters_disabled; git_builtin_normalization",
+        filter_policy: FILTER_POLICY,
         untracked_included: false,
         coherent_snapshot_verified: comparison == DiffComparison::Revisions,
         total_files,

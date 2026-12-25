@@ -14,6 +14,14 @@ use crate::operations::read::spawn_git_read;
 use crate::operations::read::strip_git_line_ending;
 use crate::operations::GitCommandControl;
 
+const NO_GENERATED_DECLARATION: &str = "No explicit generated declaration or recognized header observed";
+const NO_BUILD_OUTPUT_DECLARATION: &str = "No explicit build-output declaration or Cargo cache marker observed";
+const INDEX_MEMBERSHIP: &str = "Exact path membership in the live index; directories themselves are not index entries";
+const NO_IGNORE_RULE: &str = "No matching ignore rule (including Git global/info excludes)";
+const MARKERS_NOT_FOLLOWED: &str = "Content markers are not followed through symlinks/junctions";
+const CARGO_CACHE_MARKER: &str = "Cargo-created build/cache directory marker; not inferred from a directory name";
+const CLASSIFICATION_STOPPED: &str = "Path classification cancelled or exceeded its 30-second deadline; no repository writes were requested";
+
 const CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
 const HEADER_LIMIT: u64 = 8192;
 
@@ -117,10 +125,10 @@ fn capture(
             tracked: PathLabel::unknown("Index observation unavailable"),
             ignored: PathLabel::unknown("Ignore-rule observation unavailable"),
             generated: PathLabel::unknown(
-                "No explicit generated declaration or recognized header observed",
+                NO_GENERATED_DECLARATION,
             ),
             build_output: PathLabel::unknown(
-                "No explicit build-output declaration or Cargo cache marker observed",
+                NO_BUILD_OUTPUT_DECLARATION,
             ),
             tracked_descendants: None,
             errors: Vec::new(),
@@ -173,7 +181,7 @@ fn capture(
                         .count(),
                 );
                 record.tracked.observe(index.contains(&record.path), "git ls-files --cached -z",
-                    "Exact path membership in the live index; directories themselves are not index entries");
+                    INDEX_MEMBERSHIP);
             }
             Err(_) => record
                 .errors
@@ -191,7 +199,7 @@ fn capture(
                             format!("{}:{}", fields[0], fields[1])
                         },
                         if pattern.is_empty() {
-                            "No matching ignore rule (including Git global/info excludes)".into()
+                            NO_IGNORE_RULE.into()
                         } else {
                             format!("Winning pattern: {pattern}; evaluated even for tracked paths")
                         },
@@ -421,7 +429,7 @@ fn read_prefix(path: &Path) -> Result<Option<String>, String> {
 }
 
 fn check_control(control: &GitCommandControl) -> Result<(), String> {
-    control.check().map_err(|_| "Path classification cancelled or exceeded its 30-second deadline; no repository writes were requested".into())
+    control.check().map_err(|_| CLASSIFICATION_STOPPED.into())
 }
 
 fn inspect_markers(
@@ -436,7 +444,7 @@ fn inspect_markers(
         current.push(component);
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.is_symlink() => {
-                return Err("Content markers are not followed through symlinks/junctions".into());
+                return Err(MARKERS_NOT_FOLLOWED.into());
             }
             Ok(metadata) if metadata.is_dir() => ancestors.push(current.clone()),
             Ok(_) => {}
@@ -507,7 +515,7 @@ fn inspect_markers(
             record.build_output.observe(
                 true,
                 tag.display().to_string(),
-                "Cargo-created build/cache directory marker; not inferred from a directory name",
+                CARGO_CACHE_MARKER,
             );
             break;
         }

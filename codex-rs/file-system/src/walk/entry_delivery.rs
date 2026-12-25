@@ -15,6 +15,9 @@ use crate::walk::response::WalkResponseBudget;
 use crate::walk::response::WalkStopReason;
 use crate::walk::response::push_walk_diagnostic;
 
+const FILE_SIZE_UNAVAILABLE: &str = "file size unavailable from enumeration; byte total is partial";
+const ENTRY_METADATA_UNAVAILABLE: &str = "entry metadata unavailable from enumeration; no additional probe performed";
+
 pub(super) struct EntryDelivery<'o> {
     options: &'o WalkOptions,
     matching_files_only: bool,
@@ -62,7 +65,7 @@ impl<'o> EntryDelivery<'o> {
                     outcome,
                     response_budget,
                     path.clone(),
-                    "file size unavailable from enumeration; byte total is partial".into(),
+                    FILE_SIZE_UNAVAILABLE.into(),
                 ) {
                     return Ok(ControlFlow::Break(RESPONSE_BYTES_STOP));
                 }
@@ -77,8 +80,7 @@ impl<'o> EntryDelivery<'o> {
                 && !options.summary_only
                 && details.is_none())
             .then(|| {
-                "entry metadata unavailable from enumeration; no additional probe performed"
-                    .to_string()
+                ENTRY_METADATA_UNAVAILABLE.to_string()
             });
             if !options.summary_only {
                 let entry = WalkEntry {

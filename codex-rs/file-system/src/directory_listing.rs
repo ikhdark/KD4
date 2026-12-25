@@ -35,10 +35,7 @@ impl ReadDirectoryPageOptions {
         if self.cursor.as_ref().is_some_and(|cursor| {
             cursor.is_empty() || cursor.len() > MAX_READ_DIRECTORY_PAGE_CURSOR_BYTES
         }) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid directory page cursor",
-            ));
+            return Err(invalid_directory_page_cursor());
         }
         Ok(())
     }
@@ -62,4 +59,8 @@ pub struct ReadDirectoryOutcome<T = ReadDirectoryEntry> {
     /// This is conservative: it may be true when the directory contains
     /// exactly `entries_examined` entries.
     pub limit_reached: bool,
+}
+
+pub fn invalid_directory_page_cursor() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "invalid directory page cursor")
 }

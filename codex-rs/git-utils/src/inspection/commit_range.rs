@@ -15,6 +15,11 @@ use crate::operations::read::read_git_lossy;
 use crate::operations::read::spawn_git_read;
 use crate::revision::valid_oid;
 
+const RANGE_SELECTION: &str = "base..head: reachable from head, excluding commits reachable from base; no path filtering";
+const ALL_PARENTS: &str = "follow all parents; include each merge once";
+const FIRST_PARENT_ONLY: &str = "follow only first parents at merges; include merge commits once";
+const RANGE_STATISTICS_SCOPE: &str = "endpoint trees only; never a sum of per-commit statistics; paths restrict only endpoint_diff";
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RangeTraversal {
@@ -74,7 +79,7 @@ pub async fn summarize_commit_range(
         }
         let merge_bases = String::from_utf8(merge.stdout).map_err(|_| "invalid merge bases")?
             .split_whitespace().map(str::to_string).collect::<Vec<_>>();
-        if merge_bases.iter().any(|oid| !valid_oid(oid)) { return Err("invalid merge-base identity".into()); }
+        if merge_bases.iter().any(|oid| !valid_oid(oid)) { return Err(super::endpoints::INVALID_MERGE_BASE.into()); }
         let ancestry = |oid: &str| if merge_bases.iter().any(|base| base == oid) { Some(true) } else if history_complete { Some(false) } else { None };
         let base_is_ancestor = ancestry(base);
         let head_is_ancestor = ancestry(head);
@@ -107,18 +112,18 @@ pub async fn summarize_commit_range(
             let mut parent_oids = parents.split_whitespace().map(str::to_string).collect::<Vec<_>>();
             if !history_complete && parent_oids.is_empty() {
                 // The pretty log hides parents at a shallow boundary.
-                parent_oids = raw_parents.get(commit_oid).ok_or("missing raw boundary commit")?.clone();
+                parent_oids = raw_parents.get(commit_oid).ok_or(crate::revision::RAW_BOUNDARY_COMMIT_MISSING)?.clone();
             }
             if !valid_oid(commit_oid) || parent_oids.iter().any(|oid| !valid_oid(oid)) { return Err("invalid commit identity".into()); }
             commits.push(RangeCommit { commit_oid: commit_oid.into(), is_merge: parent_oids.len() > 1, parent_oids, subject: subject.into() });
         }
         if commits.len() != total_commits.min(max_commits) { return Err("Git commit count/list mismatch".into()); }
         Ok(CommitRangeSummary { endpoint_diff, traversal,
-            selection: "base..head: reachable from head, excluding commits reachable from base; no path filtering",
-            merge_handling: match traversal { RangeTraversal::AllParents => "follow all parents; include each merge once", RangeTraversal::FirstParent => "follow only first parents at merges; include merge commits once" },
+            selection: RANGE_SELECTION,
+            merge_handling: match traversal { RangeTraversal::AllParents => ALL_PARENTS, RangeTraversal::FirstParent => FIRST_PARENT_ONLY },
             merge_bases, base_is_ancestor, head_is_ancestor, history_complete,
             total_commits, commits_truncated: total_commits > commits.len(), commits,
-            statistics_scope: "endpoint trees only; never a sum of per-commit statistics; paths restrict only endpoint_diff",
+            statistics_scope: RANGE_STATISTICS_SCOPE,
         })
     })
     .await

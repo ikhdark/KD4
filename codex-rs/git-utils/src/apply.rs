@@ -29,6 +29,8 @@ pub use patch_paths::unescape_c_bytes;
 use temporary_index::prepare_temporary_index;
 use apply_output::parse_git_apply_output;
 
+const GITLINK_UNSUPPORTED: &str = "gitlink patches are not supported by worktree-only apply";
+
 /// Parameters for invoking [`apply_git_patch_async`].
 #[derive(Debug, Clone)]
 pub struct ApplyGitRequest {
@@ -76,7 +78,7 @@ fn apply_git_patch_inner(req: &ApplyGitRequest, control: &GitCommandControl) -> 
     if patch_has_gitlink_mode(&req.diff) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "gitlink patches are not supported by worktree-only apply",
+            GITLINK_UNSUPPORTED,
         ));
     }
 

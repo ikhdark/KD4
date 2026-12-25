@@ -109,7 +109,7 @@ fn materialize_worktree_in_temporary_index(
     if !gitlinks.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "gitlink patches are not supported by worktree-only apply",
+            super::GITLINK_UNSUPPORTED,
         ));
     }
     let mut selected_stage_zero = Vec::new();

@@ -14,6 +14,8 @@ use crate::inspection::private_index_copy;
 use crate::inspection::repository_root;
 use crate::operations::GitCommandControl;
 
+const FILTERS_SUPPRESSED: &str = "Configured clean/process filter settings were suppressed. For paths using those filters, the worktree column is not filter-normalized and can differ from ordinary Git status (including clean versus modified).";
+
 #[derive(Clone, Serialize)]
 pub struct GitStatusEntry {
     /// Destination/current path. Porcelain -z reports it before the source.
@@ -136,7 +138,7 @@ async fn capture_status(
             warnings: bounded_warnings(&output.stderr),
         };
         if filters_suppressed {
-            result.push_warning("Configured clean/process filter settings were suppressed. For paths using those filters, the worktree column is not filter-normalized and can differ from ordinary Git status (including clean versus modified).");
+            result.push_warning(FILTERS_SUPPRESSED);
         }
         visit_status(&output.stdout, |xy, path, original_path| {
             result.total_files += 1;

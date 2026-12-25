@@ -56,6 +56,13 @@ fn has_executable_leaf(name: &str) -> bool {
     true
 }
 
+const LOOKUP_COUNT_MISMATCH: &str = "lookup batch result count mismatch";
+const AMBIGUOUS_EXECUTABLE_PATH: &str = "drive-relative and rooted-without-drive executable paths are ambiguous; use an absolute or cwd-relative path";
+
+fn availability_unknown(error: impl std::fmt::Display) -> String {
+    format!("{error}; availability is unknown")
+}
+
 pub fn executable_lookup_name_error(name: &str) -> Option<String> {
     (name.is_empty()
         || name.len() > MAX_LOOKUP_NAME_BYTES
@@ -92,7 +99,7 @@ fn prepare_lookup(
     let program = Path::new(name);
     if is_ambiguous_executable_path(name) {
         return Err(invalid(
-            "drive-relative and rooted-without-drive executable paths are ambiguous; use an absolute or cwd-relative path",
+            AMBIGUOUS_EXECUTABLE_PATH,
         ));
     }
     let pathext =
@@ -222,12 +229,12 @@ pub(crate) async fn lookup_executable(
         .first_regular_file(&plan.candidates)
         .await
         .map_err(|error| {
-            io::Error::new(error.kind(), format!("{error}; availability is unknown"))
+            io::Error::new(error.kind(), availability_unknown(&error))
         })?;
     if path.is_none()
         && let Some(unresolved) = plan.incomplete
     {
-        return Err(io::Error::other(format!("{unresolved}; availability is unknown")));
+        return Err(io::Error::other(availability_unknown(unresolved)));
     }
     Ok(LookupExecutableResponse { path, matches: None })
 }
@@ -257,7 +264,7 @@ async fn lookup_all(
             .await
             .map_err(|error| unknown(&error.to_string()))?;
         if observed.len() != batch.len() {
-            return Err(unknown("lookup batch result count mismatch"));
+            return Err(unknown(LOOKUP_COUNT_MISMATCH));
         }
         for outcome in observed {
             match outcome {
@@ -319,7 +326,7 @@ pub(crate) async fn lookup_executables(
     if !requests.is_empty() {
         let observed = match filesystem.lookup_batch(&requests).await {
             Ok(observed) if observed.len() == requests.len() => observed,
-            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "lookup batch result count mismatch")),
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, LOOKUP_COUNT_MISMATCH)),
             // A helper/transport failure (even NotFound) says nothing about
             // any target's existence. Only per-probe outcomes classify paths.
             Err(error) => vec![FileSystemLookupResult::Unknown { error: error.to_string() }; requests.len()],

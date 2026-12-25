@@ -8,6 +8,8 @@ use super::native_file_identity;
 use crate::FILE_READ_CHUNK_SIZE;
 use crate::regular_file;
 
+const REVISION_CHANGED_BETWEEN_PAGES: &str = "file revision changed between byte-range pages; discard the old continuation and start a new read";
+
 /// No persistent handles or retained file bytes: each page reopens under its
 /// caller's policy, compares the revision, and reads only the bounded range.
 /// Default sharing never blocks other processes' writers or deleters, so a
@@ -27,7 +29,7 @@ pub(super) fn read_file_range_sync(
     let revision = file_range_revision(&file, &metadata)?;
     if expected.is_some_and(|expected| expected != revision) {
         return Err(io::Error::other(
-            "file revision changed between byte-range pages; discard the old continuation and start a new read",
+            REVISION_CHANGED_BETWEEN_PAGES,
         ));
     }
     if start > metadata.len() {

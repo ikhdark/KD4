@@ -46,6 +46,8 @@ use crate::WalkOptions;
 use crate::WalkOutcome;
 use crate::regular_file;
 
+const SOURCE_CHANGED: &str = "opened source changed during acquisition";
+
 impl LocalFileSystem {
     fn bounded_source<'a>(
         path: &'a PathUri,
@@ -66,12 +68,12 @@ impl LocalFileSystem {
                         if source.as_ref().is_some_and(|first| first != &opened) {
                             // Ordinary inspection must not fall back to an unbound range read.
                             if matches!(policy, super::snapshot::ReopenPolicy::Snapshot) {
-                                return Err(io::Error::other("opened source changed during acquisition"));
+                                return Err(io::Error::other(SOURCE_CHANGED));
                             }
                             changed_name = true;
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidInput,
-                                "opened source changed during acquisition",
+                                SOURCE_CHANGED,
                             ));
                         }
                         source = Some(opened);
@@ -385,10 +387,7 @@ impl ExecutorFileSystem for LocalFileSystem {
                 let _capture = codex_file_system::guard_patch_read(path.as_path())?;
                 let canonical_path = std::fs::canonicalize(path.as_path())?;
                 if !canonical_path.starts_with(&canonical_root) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "file resolves outside the confined root",
-                    ));
+                    return Err(codex_file_system::outside_root_error());
                 }
                 read_bounded_file_sync(
                     || {
@@ -489,7 +488,7 @@ impl ExecutorFileSystem for LocalFileSystem {
             if max_entries == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "bounded directory read limit must be greater than zero",
+                    super::walk::ZERO_ENTRY_LIMIT,
                 ));
             }
             let path = path.to_abs_path()?;

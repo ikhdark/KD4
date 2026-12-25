@@ -6,6 +6,9 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 
+const CAPTURE_IN_PROGRESS: &str = "native patch capture is in progress; retry after its owner finishes";
+const READ_DURING_CAPTURE: &str = "native patch capture is in progress; this read does not establish that the file is absent";
+
 thread_local! {
     /// Canonical parent spellings reused inside one [`with_guard_memo`] scope.
     static CANONICAL_PARENT_MEMO: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, PathBuf>>> =
@@ -119,7 +122,7 @@ fn acquire_patch_capture(file: File) -> io::Result<File> {
         if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "native patch capture is in progress; retry after its owner finishes",
+                CAPTURE_IN_PROGRESS,
             )
         } else {
             error
@@ -156,7 +159,7 @@ fn lock_shared(file: File) -> io::Result<File> {
         if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "native patch capture is in progress; this read does not establish that the file is absent",
+                READ_DURING_CAPTURE,
             )
         } else {
             error

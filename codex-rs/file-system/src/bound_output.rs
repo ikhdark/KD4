@@ -19,6 +19,8 @@ use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA;
 use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 
+const OUTPUT_NOT_NAMED: &str = "output must name a file";
+
 fn invalid_output(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
@@ -38,7 +40,7 @@ impl BoundOutput {
         let bytes = path.as_os_str().as_encoded_bytes();
         let leaf = bytes.rsplit(|b| *b == b'/' || *b == b'\\').next();
         if matches!(leaf, None | Some(b"" | b"." | b"..")) {
-            return Err(invalid_output("output must name a file"));
+            return Err(invalid_output(OUTPUT_NOT_NAMED));
         }
         if bytes.eq_ignore_ascii_case(b"NUL") {
             return Ok(Self::stream(open_null_output()?));
@@ -112,7 +114,7 @@ fn open_device(device: &std::ffi::OsStr, path: &Path) -> io::Result<File> {
 fn output_parent(path: &Path) -> io::Result<&Path> {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| invalid_output("output must name a file"))
+        .ok_or_else(|| invalid_output(OUTPUT_NOT_NAMED))
 }
 
 fn open_output_file(path: &Path) -> io::Result<File> {

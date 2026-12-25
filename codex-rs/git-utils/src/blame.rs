@@ -18,11 +18,24 @@ use crate::operations::read::spawn_git_read;
 use crate::operations::read::strip_git_line_ending;
 use crate::revision::valid_oid;
 use crate::inspection::repository_root;
+use crate::historical::PATH_MISSING_AT_COMMIT;
 use crate::operations::GitCommandControl;
+use crate::revision::RAW_BOUNDARY_COMMIT_MISSING;
+use crate::working_tree::INVALID_WORKING_TREE_PATH;
 
 pub const MAX_BLAME_LINES: usize = 200;
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BLAME_BYTES: usize = 1024 * 1024;
+
+const NOT_A_REGULAR_FILE: &str = "blame requires a regular file, not a tree, symlink or submodule";
+const NOT_A_WORKING_TREE_FILE: &str = "working-tree blame requires a regular file inside the repository";
+const SNAPSHOT_PATH_NOT_UTF8: &str = "snapshot path is not UTF-8";
+const INVALID_INDEX_ENTRY: &str = "invalid Git index entry";
+const MERGE_IN_PROGRESS: &str = "working-tree attribution is unavailable while a merge is in progress (MERGE_HEAD exists); use committed attribution";
+const PATH_NOT_ATTRIBUTABLE: &str = "path is neither tracked at the baseline commit or in the index nor exactly an untracked file of this repository (check case, symlinked directories and submodules)";
+const HISTORY_INCOMPLETE: &str = "history stops at a boundary with unavailable parents; boundary commit IDs are observations, not definitive origins";
+const ATTRIBUTES_PREVENT_ATTRIBUTION: &str = "working-tree attribution is unavailable for files with filter, working-tree-encoding or ident attributes; use committed attribution";
+const NORMALIZATION_CHANGED: &str = "working-tree blame normalization inputs changed during capture; retry or use committed attribution";
 
 #[derive(Clone, Copy, serde::Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -161,7 +174,7 @@ fn capture_blame(
             || fields[1] != "blob"
             || !valid_oid(fields[2])
         {
-            return Err("blame requires a regular file, not a tree, symlink or submodule".into());
+            return Err(NOT_A_REGULAR_FILE.into());
         }
         Some(fields[2].to_string())
     };
@@ -186,7 +199,7 @@ fn capture_blame(
             .try_exists()
             .map_err(|error| error.to_string())?
         {
-            return Err("working-tree attribution is unavailable while a merge is in progress (MERGE_HEAD exists); use committed attribution".into());
+            return Err(MERGE_IN_PROGRESS.into());
         }
     }
     // --contents is fed a captured private file, never a live path or a filter.
@@ -197,13 +210,13 @@ fn capture_blame(
         let canonical_root = root.canonicalize().map_err(|error| error.to_string())?;
         let canonical_path = path.canonicalize().map_err(|error| error.to_string())?;
         let Ok(inside) = canonical_path.strip_prefix(&canonical_root) else {
-            return Err("working-tree blame requires a regular file inside the repository".into());
+            return Err(NOT_A_WORKING_TREE_FILE.into());
         };
         if !std::fs::symlink_metadata(&path)
             .map_err(|error| error.to_string())?
             .is_file()
         {
-            return Err("working-tree blame requires a regular file inside the repository".into());
+            return Err(NOT_A_WORKING_TREE_FILE.into());
         }
         if !tracked {
             // Untracked bytes have no history to follow. Require the exact
@@ -213,13 +226,13 @@ fn capture_blame(
             let exact = inside
                 .iter()
                 .eq(result.path.split('/').map(std::ffi::OsStr::new));
-            let parent = path.parent().ok_or("invalid working-tree path")?;
+            let parent = path.parent().ok_or(INVALID_WORKING_TREE_PATH)?;
             let owner = read_git(parent, &["rev-parse", "--show-toplevel"], 32 * 1024, control)?;
             let owner = PathBuf::from(strip_git_line_ending(&owner))
                 .canonicalize()
                 .map_err(|error| error.to_string())?;
             if !exact || owner != canonical_root {
-                return Err("path is neither tracked at the baseline commit or in the index nor exactly an untracked file of this repository (check case, symlinked directories and submodules)".into());
+                return Err(PATH_NOT_ATTRIBUTABLE.into());
             }
         }
         let file = codex_file_system::open_regular_file_no_follow(&canonical_root.join(&result.path))
@@ -233,7 +246,7 @@ fn capture_blame(
         }
         let mut temp = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
         temp.write_all(&bytes).map_err(|error| error.to_string())?;
-        let name = temp.path().to_str().ok_or("snapshot path is not UTF-8")?;
+        let name = temp.path().to_str().ok_or(SNAPSHOT_PATH_NOT_UTF8)?;
         let has_cr = bytes.contains(&b'\r');
         let oid = working_blob_oid(
             &root,
@@ -250,7 +263,7 @@ fn capture_blame(
     } else {
         let blob = blob
             .as_deref()
-            .ok_or("path is missing at the resolved commit")?;
+            .ok_or(PATH_MISSING_AT_COMMIT)?;
         let size = run(&["cat-file", "-s", blob], 1024)?
             .trim()
             .parse::<usize>()
@@ -305,7 +318,7 @@ fn capture_blame(
                 snapshot
                     .path()
                     .to_str()
-                    .ok_or("snapshot path is not UTF-8")?,
+                    .ok_or(SNAPSHOT_PATH_NOT_UTF8)?,
             ]);
         }
         args.extend([&commit, "--", &result.path]);
@@ -349,7 +362,7 @@ fn capture_blame(
             next = group.range.end + 1;
             if group.boundary
                 && let Some(oid) = &group.commit_oid
-                && !boundaries.get(oid).ok_or("missing raw boundary commit")?.is_empty()
+                && !boundaries.get(oid).ok_or(RAW_BOUNDARY_COMMIT_MISSING)?.is_empty()
             {
                 group.attribution = BlameAttribution::UnavailableHistory;
             }
@@ -364,7 +377,7 @@ fn capture_blame(
         .iter()
         .any(|group| matches!(group.attribution, BlameAttribution::UnavailableHistory));
     if !result.history_complete {
-        result.unavailable_reason = Some("history stops at a boundary with unavailable parents; boundary commit IDs are observations, not definitive origins".into());
+        result.unavailable_reason = Some(HISTORY_INCOMPLETE.into());
     }
     Ok(())
 }
@@ -408,7 +421,7 @@ impl WorkingNormalization {
             if matches!(triple[1], "filter" | "working-tree-encoding" | "ident")
                 && !matches!(triple[2], "unspecified" | "unset")
             {
-                return Err("working-tree attribution is unavailable for files with filter, working-tree-encoding or ident attributes; use committed attribution".into());
+                return Err(ATTRIBUTES_PREVENT_ATTRIBUTION.into());
             }
         }
 
@@ -424,7 +437,7 @@ impl WorkingNormalization {
         args.extend(attribute_files.iter().map(String::as_str));
         let index_entries = read_git(root, &args, MAX_BLAME_BYTES, control)?;
         for entry in index_entries.split_terminator('\0') {
-            let (_, name) = entry.split_once('\t').ok_or("invalid Git index entry")?;
+            let (_, name) = entry.split_once('\t').ok_or(INVALID_INDEX_ENTRY)?;
             if !attribute_files.iter().any(|file| file == name) {
                 continue;
             }
@@ -434,7 +447,7 @@ impl WorkingNormalization {
                 .and_then(|file| file.metadata())
                 .is_ok_and(|metadata| metadata.len() < 100 * 1024 * 1024);
             if !readable {
-                return Err(format!("working-tree attribution is unavailable while {name} is in the index but missing or unreadable in the working tree; use committed attribution"));
+                return Err(attribute_file_unreadable(name));
             }
         }
 
@@ -470,10 +483,10 @@ impl WorkingNormalization {
     fn is_indexed_regular(&self, path: &str) -> Result<bool, String> {
         let mut indexed = false;
         for entry in self.index_entries.split_terminator('\0') {
-            let (header, name) = entry.split_once('\t').ok_or("invalid Git index entry")?;
+            let (header, name) = entry.split_once('\t').ok_or(INVALID_INDEX_ENTRY)?;
             if name == path {
                 if !header.starts_with("100644 ") && !header.starts_with("100755 ") {
-                    return Err("blame requires a regular file, not a tree, symlink or submodule".into());
+                    return Err(NOT_A_REGULAR_FILE.into());
                 }
                 indexed = true;
             }
@@ -483,7 +496,7 @@ impl WorkingNormalization {
 
     fn revalidate(&self, root: &Path, path: &str, control: &GitCommandControl) -> Result<(), String> {
         if Self::capture(root, path, control)? != *self {
-            return Err("working-tree blame normalization inputs changed during capture; retry or use committed attribution".into());
+            return Err(NORMALIZATION_CHANGED.into());
         }
         Ok(())
     }
@@ -612,4 +625,8 @@ fn parse_blame(output: &str) -> Result<Vec<BlameGroup>, String> {
         });
     }
     Ok(groups)
+}
+
+fn attribute_file_unreadable(name: &str) -> String {
+    format!("working-tree attribution is unavailable while {name} is in the index but missing or unreadable in the working tree; use committed attribution")
 }

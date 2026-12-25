@@ -51,10 +51,7 @@ pub(crate) fn normalize_guarded_path(path: &Path) -> io::Result<PathBuf> {
         ));
     }
     if path.components().any(|part| part == Component::ParentDir) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "parent traversal is not allowed in a guarded path",
-        ));
+        return Err(guarded_parent_traversal());
     }
     // Win32 spelling normalization is lexical; it doesn't resolve links.
     // Verbatim paths (including lossless native names) remain unchanged.

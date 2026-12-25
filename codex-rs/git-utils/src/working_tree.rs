@@ -15,6 +15,10 @@ use crate::historical::{read_git, read_git_command, relative_git_path, relative_
 use crate::inspection::repository_root;
 use crate::operations::GitCommandControl;
 
+const INVALID_INDEX_ENTRY: &str = "invalid index entry";
+pub(crate) const INVALID_WORKING_TREE_PATH: &str = "invalid working-tree path";
+const TOO_MANY_OBSERVED_FILES: &str = "working-tree observation exceeds 10000 selected files; narrow paths";
+
 /// The watch clock excludes setup. Each capture owns two sequential
 /// controls (porcelain status then state digest). A notification just
 /// before expiry may require both its own capture and a final rescan.
@@ -99,9 +103,7 @@ pub async fn inspect_status_with_ownership_candidates(
         }
     };
     if unavailable != 0 {
-        status.push_warning(&format!(
-            "Ownership hints unavailable for {unavailable} displayed path(s); the Git status was retained."
-        ));
+        status.push_warning(&ownership_hints_unavailable(unavailable));
     }
     Ok((status, files))
 }
@@ -176,7 +178,7 @@ fn candidate_gitlinks(
     let mut collect = |args: &[&str]| {
         let listing = read_git(root, args, 8 * 1024 * 1024, control)?;
         for entry in listing.split_terminator('\0') {
-            let (header, name) = entry.split_once('\t').ok_or("invalid index entry")?;
+            let (header, name) = entry.split_once('\t').ok_or(INVALID_INDEX_ENTRY)?;
             if header.starts_with("160000 ") {
                 gitlinks.insert(name.to_owned());
             }
@@ -513,13 +515,13 @@ async fn capture(
             names.insert(name.to_owned(), kind);
             if names.len() > 10_000 {
                 return Err(
-                    "working-tree observation exceeds 10000 selected files; narrow paths".into(),
+                    TOO_MANY_OBSERVED_FILES.into(),
                 );
             }
             Ok(())
         };
         for entry in listing.split_terminator('\0') {
-            let (header, name) = entry.split_once('\t').ok_or("invalid index entry")?;
+            let (header, name) = entry.split_once('\t').ok_or(INVALID_INDEX_ENTRY)?;
             let kind = if header.starts_with("160000 ") {
                 ObservedPath::Gitlink
             } else {
@@ -611,4 +613,8 @@ pub(crate) fn hex(bytes: impl AsRef<[u8]>) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+fn ownership_hints_unavailable(unavailable: usize) -> String {
+    format!("Ownership hints unavailable for {unavailable} displayed path(s); the Git status was retained.")
 }

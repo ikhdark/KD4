@@ -2,6 +2,8 @@
 
 use std::io;
 
+const INVALID_FILTERS: &str = "walk filters require at most 64 nonempty patterns, each at most 256 UTF-8 bytes; basename patterns forbid separators and NUL; path patterns must be root-relative with / or \\ separators, no empty/dot/parent segments, colon or NUL, and ** only as a whole segment";
+
 /// Case-sensitive basename wildcards, independent of platform and gitignore.
 /// `*` matches zero or more Unicode characters; `?` matches one. Everything
 /// else is literal. File filters never prune directories needed for coverage;
@@ -76,7 +78,7 @@ impl WalkFilters {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "walk filters require at most 64 nonempty patterns, each at most 256 UTF-8 bytes; basename patterns forbid separators and NUL; path patterns must be root-relative with / or \\ separators, no empty/dot/parent segments, colon or NUL, and ** only as a whole segment",
+                INVALID_FILTERS,
             ));
         }
         Ok(())

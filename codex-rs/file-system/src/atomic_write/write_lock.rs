@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use super::symlink_target::SymlinkWritePaths;
 use super::symlink_target::resolve_symlink_write_paths;
 
+const TARGET_CHANGED: &str = "write target changed while acquiring its persistence lock; retry the edit";
+
 pub struct AtomicWriteLock {
     file: File,
 }
@@ -67,7 +69,7 @@ pub fn acquire_resolved_atomic_write_lock(
     let lock = acquire_atomic_write_lock(&paths.write_path)?;
     if resolve()?.write_path != paths.write_path {
         return Err(io::Error::other(
-            "write target changed while acquiring its persistence lock; retry the edit",
+            TARGET_CHANGED,
         ));
     }
     Ok((paths, lock))

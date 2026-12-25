@@ -55,6 +55,17 @@ pub(crate) struct WalkGitignore {
     problems: Vec<(PathUri, String)>,
 }
 
+const RULES_TOO_LARGE_OR_CHANGED: &str = "ignore-file byte budget exceeded or file changed while reading";
+const UTF16_RULES_NOT_APPLIED: &str = "UTF-16 ignore file not applied: Git reads ignore files as UTF-8, so its rules take no effect";
+
+fn case_policy_unavailable(detail: &str) -> String {
+    format!("core.ignoreCase unavailable ({detail}); falling back to directory case policy")
+}
+
+fn invalid_lines_not_applied(invalid_lines: usize, first_invalid: &str) -> String {
+    format!("{invalid_lines} invalid gitignore line(s) not applied; {first_invalid}")
+}
+
 fn ignore_error(path: &PathUri, error: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!(
         "cannot apply gitignore rules at {path}: {error}; retry without gitignore filtering for an unfiltered listing"
@@ -215,7 +226,7 @@ impl WalkGitignore {
                 Ok(None) => {
                     return Err(ignore_error(
                         &path,
-                        "ignore-file byte budget exceeded or file changed while reading",
+                        RULES_TOO_LARGE_OR_CHANGED,
                     ));
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -237,9 +248,7 @@ impl WalkGitignore {
                                 || "selected executor cannot query Git policy".to_owned(),
                                 |error| error.to_string(),
                             );
-                            self.problems.push((repository.clone(), format!(
-                                "core.ignoreCase unavailable ({detail}); falling back to directory case policy"
-                            )));
+                            self.problems.push((repository.clone(), case_policy_unavailable(&detail)));
                             None
                         }
                     };
@@ -280,7 +289,7 @@ impl WalkGitignore {
         if bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF") {
             self.problems.push((
                 path.clone(),
-                "UTF-16 ignore file not applied: Git reads ignore files as UTF-8, so its rules take no effect".into(),
+                UTF16_RULES_NOT_APPLIED.into(),
             ));
             return None;
         }
@@ -314,7 +323,7 @@ impl WalkGitignore {
         if let Some(first_invalid) = first_invalid {
             self.problems.push((
                 path.clone(),
-                format!("{invalid_lines} invalid gitignore line(s) not applied; {first_invalid}"),
+                invalid_lines_not_applied(invalid_lines, &first_invalid),
             ));
         }
         match builder.build() {

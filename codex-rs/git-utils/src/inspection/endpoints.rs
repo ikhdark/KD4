@@ -12,6 +12,8 @@ use super::DiffEndpointKind;
 use super::DiffComparison;
 use super::MergeBaseSelection;
 
+pub(super) const INVALID_MERGE_BASE: &str = "invalid merge-base identity";
+
 pub(super) fn endpoint(
     root: &Path,
     revision: String,
@@ -69,7 +71,7 @@ pub(super) fn sole_merge_base(
     let bases: Vec<&str> = ids.split_whitespace().collect();
     match bases.as_slice() {
         [oid] if valid_oid(oid) => endpoint(root, (*oid).to_string(), control),
-        [_] => Err("invalid merge-base identity".into()),
+        [_] => Err(INVALID_MERGE_BASE.into()),
         _ => Err(format!(
             "merge-base comparison requires exactly one common ancestor; found {}",
             bases.len()

@@ -15,6 +15,8 @@ use super::system_time_to_unix_ms;
 use crate::ExecutorFileSystemFuture;
 use crate::ReadDirectoryOutcome;
 
+pub(super) const ZERO_ENTRY_LIMIT: &str = "bounded directory read limit must be greater than zero";
+
 pub(super) fn read_directory_for_walk<'a>(
     path: &'a PathUri,
     max_entries: usize,
@@ -25,7 +27,7 @@ pub(super) fn read_directory_for_walk<'a>(
         if max_entries == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "bounded directory read limit must be greater than zero",
+                ZERO_ENTRY_LIMIT,
             ));
         }
         // An opaque parent can contain Unicode children too. Their labels

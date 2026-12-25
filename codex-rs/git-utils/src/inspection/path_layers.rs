@@ -17,6 +17,9 @@ use crate::operations::read::strip_git_line_ending;
 use crate::revision::valid_oid;
 use crate::operations::GitCommandControl;
 
+const LAYER_TOO_LARGE: &str = "layer view exceeds the 4096-byte per-layer limit";
+const UNMERGED_INDEX: &str = "unmerged index; inspect conflicts for separate stages";
+
 const LAYER_BYTES: usize = 4096;
 const LAYER_METADATA_BYTES: usize = 32 * 1024;
 
@@ -138,7 +141,7 @@ fn capture_path_layers(
                 third
             } else {
                 if *third != "0" {
-                    return Err("unmerged index; inspect conflicts for separate stages".into());
+                    return Err(UNMERGED_INDEX.into());
                 }
                 second
             };
@@ -157,7 +160,7 @@ fn capture_path_layers(
                     return Err("layer Git blob is unavailable".into());
                 }
                 if result.stdout.len() > LAYER_BYTES {
-                    return Err("layer view exceeds the 4096-byte per-layer limit".into());
+                    return Err(LAYER_TOO_LARGE.into());
                 }
                 LayerBytes::new(result.stdout)
             };
@@ -258,7 +261,7 @@ fn capture_raw_layer(
     }
     let metadata = file.metadata().map_err(|error| error.to_string())?;
     if metadata.len() > LAYER_BYTES as u64 {
-        return Err("layer view exceeds the 4096-byte per-layer limit".into());
+        return Err(LAYER_TOO_LARGE.into());
     }
     let mut data = Vec::with_capacity(metadata.len() as usize);
     (&file).take(LAYER_BYTES as u64 + 1).read_to_end(&mut data)

@@ -5,6 +5,9 @@ use crate::operations::read::git_diagnostic;
 use crate::operations::read::read_git;
 use crate::operations::read::read_git_command_with_input;
 
+pub(crate) const RAW_BOUNDARY_COMMIT_MISSING: &str = "missing raw boundary commit";
+const INVALID_RAW_PARENT: &str = "invalid raw commit parent";
+
 pub(crate) fn valid_oid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -65,9 +68,9 @@ pub(crate) fn read_raw_commit_parents<'a>(
             .ok_or("invalid raw commit header")?;
         let mut object_parents = Vec::new();
         for parent in object[..end].split(|byte| *byte == b'\n').filter_map(|line| line.strip_prefix(b"parent ")) {
-            let parent = std::str::from_utf8(parent).map_err(|_| "invalid raw commit parent")?;
+            let parent = std::str::from_utf8(parent).map_err(|_| INVALID_RAW_PARENT)?;
             if !valid_oid(parent) {
-                return Err("invalid raw commit parent".into());
+                return Err(INVALID_RAW_PARENT.into());
             }
             object_parents.push(parent.to_owned());
         }

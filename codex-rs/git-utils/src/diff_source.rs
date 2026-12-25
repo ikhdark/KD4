@@ -5,6 +5,8 @@ use serde::Serialize;
 use crate::revision::valid_oid;
 use crate::inspection::DiffFile;
 
+const MISSING_INDEX_IDENTITIES: &str = "missing Git index identities";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiffSourceRequest {
@@ -243,8 +245,8 @@ fn bind_block_identities(
         return Ok(());
     };
     let ids = std::str::from_utf8(ids).map_err(|_| "invalid Git index identities")?;
-    let ids = ids.split(' ').next().ok_or("missing Git index identities")?;
-    let (old_oid, new_oid) = ids.split_once("..").ok_or("missing Git index identities")?;
+    let ids = ids.split(' ').next().ok_or(MISSING_INDEX_IDENTITIES)?;
+    let (old_oid, new_oid) = ids.split_once("..").ok_or(MISSING_INDEX_IDENTITIES)?;
     for (side, oid) in [(old, old_oid), (new, new_oid)] {
         if !valid_oid(oid) {
             return Err("invalid Git patch source identity".into());

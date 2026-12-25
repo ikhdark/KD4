@@ -196,7 +196,7 @@ impl PinnedMutationTarget {
         let name = mutation_file_name(&normalized)?.to_os_string();
         let parent = normalized
             .parent()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent"))?;
+            .ok_or_else(|| missing_parent())?;
         let mut ancestors = lock_normalized_directory_chain(parent)?;
         let directory = ancestors.pop().ok_or_else(missing_guarded_root)?;
         Ok(Self {
@@ -317,7 +317,7 @@ fn mutate_file_if_matches_impl(
     let _capture = target.acquire_capture()?;
     let parent = path
         .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent"))?;
+        .ok_or_else(|| missing_parent())?;
     let mut source_endpoint = None;
     let retention = match retention {
         FileMutationRetention::PatchPublish {
@@ -658,4 +658,8 @@ unsafe extern "system" {
         length: u32,
         information_class: i32,
     ) -> NTSTATUS;
+}
+
+fn missing_parent() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "missing parent")
 }

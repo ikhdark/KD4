@@ -17,6 +17,8 @@ pub(crate) use crate::revision::valid_sha256;
 pub(crate) use crate::worktree_mode::track_worktree_file_mode;
 pub(crate) use crate::worktree_mode::worktree_is_executable;
 
+pub(crate) const PATH_MISSING_AT_COMMIT: &str = "path is missing at the resolved commit";
+
 /// Exact, unfiltered blob bytes and their immutable repository identities.
 pub struct HistoricalFile {
     pub repository_root: PathBuf,
@@ -46,7 +48,7 @@ pub async fn read_historical_file(
             "--literal-pathspecs", "ls-tree", "-l", "-z", &commit_oid, "--", &path,
         ], 32 * 1024)?;
         let Some((header, name)) = entry.strip_suffix('\0').and_then(|entry| entry.split_once('\t')) else {
-            return Err("path is missing at the resolved commit".into());
+            return Err(PATH_MISSING_AT_COMMIT.into());
         };
         let fields = header.split_ascii_whitespace().collect::<Vec<_>>();
         if name != path || fields.len() != 4 || !matches!(fields[0], "100644" | "100755") || fields[1] != "blob" || !valid_oid(fields[2]) {

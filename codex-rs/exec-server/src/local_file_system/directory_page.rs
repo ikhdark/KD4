@@ -58,7 +58,7 @@ fn directory_page_cursor_binding(path: &PathUri) -> [u8; 32] {
 }
 
 fn decode_directory_page_cursor(cursor: &str, binding: &[u8; 32]) -> io::Result<String> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid directory page cursor");
+    let invalid = codex_file_system::invalid_directory_page_cursor;
     let token = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
     let name = token.strip_prefix(binding.as_slice()).ok_or_else(invalid)?;
     if name.is_empty() || name.len() > MAX_PAGE_NAME_BYTES {

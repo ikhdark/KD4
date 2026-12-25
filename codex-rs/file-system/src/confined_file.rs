@@ -35,7 +35,7 @@ pub fn open_confined_file_with_metadata(
     open_confined_file_impl(root, path)
 }
 
-fn outside_root_error() -> io::Error {
+pub fn outside_root_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         "file resolves outside the confined root",
@@ -101,7 +101,7 @@ fn ensure_regular_file(file: File, path: &Path) -> io::Result<(File, std::fs::Me
     validate_regular_file(file, || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("path `{}` is not a regular file", path.display()),
+            not_a_regular_file(path),
         )
     })
 }
@@ -225,7 +225,7 @@ pub(crate) fn open_pinned_regular_file(
     let (file, metadata) = validate_regular_file(file, || {
         crate::directory_guard::path_mismatch(
             io::ErrorKind::InvalidInput,
-            format!("path `{}` is not a regular file", path.display()),
+            not_a_regular_file(path),
         )
     }).map_err(crate::directory_guard::non_lookup_error)?;
     if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -281,4 +281,8 @@ pub fn resolved_file_path(file: &File) -> io::Result<std::path::PathBuf> {
         capacity = written.saturating_add(1);
     };
     Ok(resolved)
+}
+
+fn not_a_regular_file(path: &Path) -> String {
+    format!("path `{}` is not a regular file", path.display())
 }

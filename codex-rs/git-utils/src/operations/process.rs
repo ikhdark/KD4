@@ -19,6 +19,9 @@ pub(crate) const DEFAULT_GIT_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 pub(crate) const GIT_STDERR_LIMIT: usize = 1024 * 1024;
 pub(crate) const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
+const OPERATION_CANCELLED: &str = "Git operation cancelled; working files may be partially changed; inspect before retrying";
+const OPERATION_TIMED_OUT: &str = "Git operation exceeded 30 seconds; working files may be partially changed; inspect before retrying";
+
 /// One deadline/cancellation owner across the subprocesses of a Git operation.
 #[derive(Clone)]
 pub(crate) struct GitCommandControl {
@@ -56,14 +59,14 @@ impl GitCommandControl {
 fn git_cancelled_error() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::Interrupted,
-        "Git operation cancelled; working files may be partially changed; inspect before retrying",
+        OPERATION_CANCELLED,
     )
 }
 
 fn git_timeout_error() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::TimedOut,
-        "Git operation exceeded 30 seconds; working files may be partially changed; inspect before retrying",
+        OPERATION_TIMED_OUT,
     )
 }
 

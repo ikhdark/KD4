@@ -60,6 +60,9 @@ pub type FileSystemResult<T> = io::Result<T>;
 pub type ExecutorFileSystemFuture<'a, T> =
     Pin<Box<dyn Future<Output = FileSystemResult<T>> + Send + 'a>>;
 
+const BOUNDED_FILE_READS_UNSUPPORTED: &str = "bounded file reads are not supported by this filesystem";
+const BOUNDED_DIRECTORY_READS_UNSUPPORTED: &str = "bounded directory reads are not implemented by this filesystem";
+
 /// The default of an operation that the backend must bring itself. It refuses, because an
 /// emulation would lose the guarantee of the operation.
 fn unsupported<'a, T: 'a>(refusal: &'static str) -> ExecutorFileSystemFuture<'a, T> {
@@ -267,7 +270,7 @@ pub trait ExecutorFileSystem: Send + Sync {
         _path: &'a PathUri,
         _max_bytes: usize,
     ) -> ExecutorFileSystemFuture<'a, Option<Vec<u8>>> {
-        unsupported("bounded file reads are not supported by this filesystem")
+        unsupported(BOUNDED_FILE_READS_UNSUPPORTED)
     }
 
     /// A bounded acquisition with optional opened-object provenance. Absence of
@@ -277,7 +280,7 @@ pub trait ExecutorFileSystem: Send + Sync {
         _path: &'a PathUri,
         _max_bytes: usize,
     ) -> ExecutorFileSystemFuture<'a, Option<(Vec<u8>, Option<std::path::PathBuf>)>> {
-        unsupported("bounded file reads are not supported by this filesystem")
+        unsupported(BOUNDED_FILE_READS_UNSUPPORTED)
     }
 
     /// Stable snapshot with opened-source identity, rejecting links in every
@@ -430,7 +433,7 @@ pub trait ExecutorFileSystem: Send + Sync {
         _path: &'a PathUri,
         _max_entries: usize,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome> {
-        unsupported("bounded directory reads are not implemented by this filesystem")
+        unsupported(BOUNDED_DIRECTORY_READS_UNSUPPORTED)
     }
 
     /// Read one bounded page; never interpret its cursor as an operational path.
@@ -450,7 +453,7 @@ pub trait ExecutorFileSystem: Send + Sync {
         _max_entries: usize,
         _include_metadata: bool,
     ) -> ExecutorFileSystemFuture<'a, ReadDirectoryOutcome<WalkDirectoryEntry>> {
-        unsupported("bounded directory reads are not implemented by this filesystem")
+        unsupported(BOUNDED_DIRECTORY_READS_UNSUPPORTED)
     }
 
     /// Bounded enumeration that pins the directory and its ancestors without

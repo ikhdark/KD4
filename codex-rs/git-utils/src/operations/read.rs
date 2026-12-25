@@ -47,10 +47,13 @@ impl Drop for ReadCancellation {
 
 const READ_TIMEOUT: &str = "Git read exceeded its 30-second deadline; no repository writes were requested";
 
+const READ_CANCELLED: &str = "Git read cancelled; no repository writes were requested";
+const REPOSITORY_NOT_TRUSTED: &str = "Git refused this repository: it is not trusted by Git's safe.directory (dubious ownership), and Git reads never override that. Only the user should add a safe.directory exception, after confirming they trust its owner.";
+
 fn git_read_control_error(error: std::io::Error) -> String {
     match error.kind() {
         std::io::ErrorKind::Interrupted => {
-            "Git read cancelled; no repository writes were requested".to_string()
+            READ_CANCELLED.to_string()
         }
         std::io::ErrorKind::TimedOut => READ_TIMEOUT.to_string(),
         _ => error.to_string(),
@@ -158,7 +161,7 @@ pub(crate) fn read_git_command_with_input(
         .map_err(git_read_control_error)?;
     if crate::info::is_dubious_ownership_stderr(output.status.success(), &output.stderr) {
         return Err(format!(
-            "Git refused this repository: it is not trusted by Git's safe.directory (dubious ownership), and Git reads never override that. Only the user should add a safe.directory exception, after confirming they trust its owner. Git: {}",
+            "{REPOSITORY_NOT_TRUSTED} Git: {}",
             git_diagnostic(&output.stderr)
         ));
     }
