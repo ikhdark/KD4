@@ -204,7 +204,7 @@ impl DynamicToolHandler {
         let mut output = if matches!(source, ToolCallSource::Direct)
             && body.iter().any(|item| matches!(item, FunctionCallOutputContentItem::InputImage { .. }))
         {
-            let image_tokens = step_context.model_output_token_limit(&session, 8_000).await;
+            let image_tokens = step_context.model_output_token_limit(&session, crate::tools::context::RESULT_TOKEN_CEILING).await;
             project_dynamic_images(body, success, image_tokens)
         } else {
             FunctionToolOutput::from_content(body, Some(success))

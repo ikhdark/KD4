@@ -38,7 +38,7 @@ pub(super) async fn resolve_limits(
         None
     };
     let hard_limit = if admit_code_mode_output || force_inline_carrier {
-        invocation.step_context.model_output_token_limit(&invocation.session, 8_000).await
+        invocation.step_context.model_output_token_limit(&invocation.session, crate::tools::context::RESULT_TOKEN_CEILING).await
     } else {
         crate::tools::context::direct_projection_limit(invocation).await
     };

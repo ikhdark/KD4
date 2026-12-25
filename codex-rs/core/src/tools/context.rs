@@ -45,6 +45,7 @@ pub use exec_result::ExecSessionCapabilities;
 pub use exec_result::ExecSilenceObservation;
 pub(crate) use aborted_output::HandlerDisposition;
 pub(crate) use crate::tools::parallel::required_terminal::RequiredToolTerminalCause;
+pub(crate) use direct_limit::RESULT_TOKEN_CEILING;
 pub(crate) use direct_limit::direct_projection_limit;
 pub(crate) use encoded_size::encoded_size_at_most;
 pub(crate) use exact_delivery::deliver_exact_or_retain;

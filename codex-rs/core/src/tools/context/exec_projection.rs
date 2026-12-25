@@ -50,7 +50,7 @@ impl ExecCommandToolOutput {
         hard_limit_cap: Option<usize>,
     ) -> OutputLimitResolution {
         let outcome = self.outcome_for_logging().for_output_limit();
-        let hard_limit = self.truncation_policy.token_budget().min(10_000);
+        let hard_limit = self.truncation_policy.token_budget().min(super::direct_limit::COMMAND_RESULT_TOKEN_CEILING);
         resolve_projected_output_limits(
             self.requested_model_output_tokens(),
             outcome,
