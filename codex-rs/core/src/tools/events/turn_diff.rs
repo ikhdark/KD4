@@ -1,8 +1,6 @@
 //! Owns updating the turn diff after a patch.
 
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::TurnDiffEvent;
-
+use crate::session::turn::send_turn_diff;
 use crate::tools::events::ToolEventCtx;
 use crate::tools::events::patch::TurnDiffTrackerUpdate;
 
@@ -39,21 +37,6 @@ pub(super) async fn update_turn_diff(ctx: ToolEventCtx<'_>, tracker_update: Turn
                 guard.take_invalidation_warning(),
             )
         };
-        if let Some(message) = invalidation_warning {
-            ctx.session
-                .send_event(
-                    ctx.turn,
-                    EventMsg::Warning(codex_protocol::protocol::WarningEvent {
-                        message: message.to_string(),
-                    }),
-                )
-                .await;
-            ctx.session.note_steering(ctx.turn, "warning", "turn_diff_notice").await;
-        }
-        if let Some(unified_diff) = unified_diff {
-            ctx.session
-                .send_event(ctx.turn, EventMsg::TurnDiff(TurnDiffEvent { unified_diff }))
-                .await;
-        }
+        send_turn_diff(ctx.session, ctx.turn, unified_diff, invalidation_warning).await;
     }
 }

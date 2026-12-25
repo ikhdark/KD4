@@ -56,6 +56,7 @@ pub(crate) use crate::session::turn::sample_readiness::reconcile_turn_progress_e
 pub(crate) use crate::session::turn::sample_readiness::reconcile_turn_progress_event_async;
 pub(crate) use prepared_prompt::ProviderReadOffers;
 pub(crate) use prepared_prompt::prompt_token_estimates;
+pub(crate) use turn_diff::send_turn_diff;
 
 pub(crate) use context_maintenance::CONTEXT_PRESSURE_KEPT_GENERATIONS;
 use pending_plan::PendingTurnPlan;
