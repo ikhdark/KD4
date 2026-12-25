@@ -68,7 +68,7 @@ fn read_command(main_cmd: &[String], path: Option<&str>) -> ParsedCommand {
 }
 
 fn is_ripgrep(head: &str) -> bool {
-    crate::command_safety::is_safe_command::RIPGREP_PROGRAMS.contains(&head) || head == "ripgrep-all"
+    crate::command_safety::is_safe_command::RIPGREP_PROGRAMS.contains(&head) || matches!(head, "ripgrep" | "ripgrep-all")
 }
 
 pub(super) fn summarize_main_tokens(main_cmd: &[String]) -> ParsedCommand {
