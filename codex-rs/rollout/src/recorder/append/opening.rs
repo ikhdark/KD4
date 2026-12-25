@@ -179,7 +179,7 @@ where
         let snapshot = compression::lock_rollout_for_write_blocking(&lock_path)?;
         if checkpoint_recipient.is_some() {
             let plain = compression::plain_rollout_path(&lock_path);
-            if plain.try_exists()? && plain.with_extension("jsonl.zst").try_exists()? {
+            if plain.try_exists()? && compression::compressed_rollout_path(&plain).try_exists()? {
                 return Err(IoError::new(ErrorKind::InvalidData, "ambiguous rollout representations"));
             }
         }

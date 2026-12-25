@@ -40,7 +40,8 @@ pub(crate) use locks::prepare_rollout_source_fence;
 pub(crate) use materialize::lock_rollout_for_append_blocking;
 pub(crate) use materialize::materialize_rollout_for_append_locked;
 pub(crate) use path::RolloutFile;
-pub(crate) use path::existing_rollout_path_blocking;
+pub(crate) use path::compressed_rollout_path;
+pub use path::existing_rollout_path_blocking;
 pub(crate) use path::file_modified_time;
 #[cfg(windows)]
 use locks::cleanup_orphan_rollout_lock;

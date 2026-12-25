@@ -16,7 +16,7 @@ pub(crate) fn parse_rollout_file_name(name: &str) -> Option<&str> {
     }
 }
 
-pub(super) fn compressed_rollout_path(path: &Path) -> PathBuf {
+pub(crate) fn compressed_rollout_path(path: &Path) -> PathBuf {
     if is_compressed_rollout_path(path) {
         return path.to_path_buf();
     }
@@ -157,6 +157,6 @@ impl RolloutFile {
 }
 
 /// Blocking counterpart of [`existing_rollout_path`] for scans already off the executor.
-pub(crate) fn existing_rollout_path_blocking(path: &Path) -> Option<PathBuf> {
+pub fn existing_rollout_path_blocking(path: &Path) -> Option<PathBuf> {
     path::try_existing_rollout_path_blocking(path).ok().flatten()
 }

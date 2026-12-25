@@ -39,7 +39,7 @@ pub(in crate::local) async fn sync_materialized_rollout_path(
         })?;
         let updated = state_db
             .patch_existing_thread_metadata(thread_id, |current| {
-                if !rollout_path.exists() && !rollout_path.with_extension("jsonl.zst").exists() {
+                if codex_rollout::existing_rollout_path_blocking(rollout_path).is_none() {
                     return;
                 }
                 current.rollout_path = rollout_path.to_path_buf();
