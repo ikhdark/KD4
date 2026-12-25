@@ -3,11 +3,9 @@
 use codex_file_system::ExecutorFileSystem;
 use codex_file_system::FileSystemDiscoveryIdentity;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use toml::Value as TomlValue;
 
 use crate::ConfigLayerSource;
 use super::ConfigLayerStack;
-use super::super::merge::merge_toml_values;
 
 /// Project-boundary evidence captured while loading a configuration snapshot.
 ///
@@ -106,15 +104,22 @@ impl ConfigLayerStack {
         self
     }
 
-    /// Resolve the boundary before project-local layers can influence it.
+    /// Resolve the boundary before project-local layers can influence it. The
+    /// loader includes the legacy managed file here too. Merging layers replaces
+    /// the marker array whole, so the highest layer that sets it decides.
     pub fn non_project_root_markers(&self) -> std::io::Result<Vec<String>> {
-        let mut merged = TomlValue::Table(toml::map::Map::new());
-        for layer in &self.layers {
-            if !layer.is_disabled() && !matches!(layer.name, ConfigLayerSource::Project { .. }) {
-                merge_toml_values(&mut merged, &layer.config);
-            }
-        }
-        Ok(crate::project_root_markers_from_config(&merged)?
+        let markers = self
+            .layers
+            .iter()
+            .rev()
+            .filter(|layer| {
+                !layer.is_disabled() && !matches!(layer.name, ConfigLayerSource::Project { .. })
+            })
+            .find(|layer| layer.config.get("project_root_markers").is_some())
+            .map(|layer| crate::project_root_markers_from_config(&layer.config))
+            .transpose()?;
+        Ok(markers
+            .flatten()
             .unwrap_or_else(crate::default_project_root_markers))
     }
 
@@ -123,29 +128,8 @@ impl ConfigLayerStack {
             .project_discovery
             .as_ref()
             .filter(|discovery| {
-                // The loader includes the legacy managed file when choosing
-                // the boundary, before it adds project-local layers.
-                let markers = self
-                    .layers
-                    .iter()
-                    .rev()
-                    .filter(|layer| {
-                        !layer.is_disabled()
-                            && !matches!(layer.name, ConfigLayerSource::Project { .. })
-                    })
-                    .find(|layer| layer.config.get("project_root_markers").is_some())
-                    .map(|layer| {
-                        crate::project_root_markers::project_root_markers_from_config(&layer.config)
-                    })
-                    .transpose();
-                match markers {
-                    Ok(markers) => {
-                        markers.flatten().unwrap_or_else(
-                            crate::project_root_markers::default_project_root_markers,
-                        ) == discovery.project_root_markers
-                    }
-                    Err(_) => false,
-                }
+                self.non_project_root_markers()
+                    .is_ok_and(|markers| markers == discovery.project_root_markers)
             })
             .cloned();
         self
