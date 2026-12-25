@@ -10,36 +10,41 @@ use super::Remaining;
 
 const MAX_OWNER_FAILURE_BYTES: usize = 2048;
 
-fn owner_failure_summary(message: &str, live_operation_count: usize) -> Value {
+fn owner_failure_summary(owner: &serde_json::Map<String, Value>) -> Value {
+    let message = owner.get("message").and_then(Value::as_str).unwrap_or_default();
     // Even if every byte needs JSON escaping, this prefix fits the envelope.
     let end = message.floor_char_boundary(message.len().min(192));
-    serde_json::json!({
+    let mut summary = serde_json::json!({
         "message": &message[..end],
         "message_truncated": end != message.len(),
         "diagnostics_omitted": true,
         "original_record": "use the previous thread, turn and call identifiers",
-        "live_operation_count": live_operation_count,
-    })
+        "live_operation_count": owner.get("live_operations")
+            .and_then(Value::as_array).map_or(0, Vec::len),
+    });
+    for key in ["code", "execution_state", "dispatch_state", "effects", "retry_safe"] {
+        if let Some(value) = owner.get(key) {
+            summary[key] = value.clone();
+        }
+    }
+    // Copy small actionable fields whole, never truncate recovery arguments.
+    // An actual preflight refusal separately carries its owner's exact handles.
+    for key in ["live_operations", "safe_next_actions", "field_errors"] {
+        if let Some(value) = owner.get(key) {
+            insert_small_field(&mut summary, key, value);
+        }
+    }
+    summary
 }
 
 pub(super) fn bounded_owner_failure(owner: &ToolFailure) -> Value {
-    if serde_json::to_writer(Remaining(MAX_OWNER_FAILURE_BYTES), owner).is_ok() {
-        return serde_json::json!(owner);
+    let full = serde_json::json!(owner);
+    match full.as_object() {
+        Some(fields) if serde_json::to_writer(Remaining(MAX_OWNER_FAILURE_BYTES), owner).is_err() => {
+            owner_failure_summary(fields)
+        }
+        _ => full,
     }
-    let mut summary = owner_failure_summary(&owner.message, owner.live_operations.len());
-    summary["code"] = serde_json::json!(owner.code);
-    summary["execution_state"] = serde_json::json!(owner.execution_state);
-    summary["effects"] = serde_json::json!(owner.effects);
-    summary["retry_safe"] = serde_json::json!(owner.retry_safe);
-    if let Some(dispatch_state) = owner.dispatch_state {
-        summary["dispatch_state"] = serde_json::json!(dispatch_state);
-    }
-    insert_small_field(&mut summary, "live_operations", &owner.live_operations);
-    insert_small_field(&mut summary, "safe_next_actions", &owner.safe_next_actions);
-    if !owner.field_errors.is_empty() {
-        insert_small_field(&mut summary, "field_errors", &owner.field_errors);
-    }
-    summary
 }
 
 fn insert_small_field(summary: &mut Value, key: &str, value: &impl Serialize) {
@@ -65,22 +70,7 @@ pub fn retry_advice_for_delivery(advisory: &Value) -> Cow<'_, Value> {
         return Cow::Borrowed(advisory);
     }
 
-    let message = owner.get("message").and_then(Value::as_str).unwrap_or_default();
-    let live_operation_count = owner.get("live_operations")
-        .and_then(Value::as_array).map_or(0, Vec::len);
-    let mut summary = owner_failure_summary(message, live_operation_count);
-    for key in ["code", "execution_state", "dispatch_state", "effects", "retry_safe"] {
-        if let Some(value) = owner.get(key) {
-            summary[key] = value.clone();
-        }
-    }
-    // Copy small actionable fields whole, never truncate recovery arguments.
-    // An actual preflight refusal separately carries its owner's exact handles.
-    for key in ["live_operations", "safe_next_actions", "field_errors"] {
-        if let Some(value) = owner.get(key) {
-            insert_small_field(&mut summary, key, value);
-        }
-    }
+    let summary = owner_failure_summary(owner);
 
     let mut previous_view: serde_json::Map<String, Value> = previous.iter()
         .filter(|(key, _)| key.as_str() != "owner_failure")
