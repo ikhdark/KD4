@@ -24,6 +24,7 @@ use tracing::warn;
 use super::BackfillDiscovery;
 use super::BackfillHeartbeat;
 use crate::metadata::backfill::memo::BackfillMemo;
+use crate::state_integration::BACKFILL_STATE_UNREADABLE;
 use super::BackfillReadScope;
 use super::BackfillReadStop;
 use crate::metadata::backfill::memo::PassRemainder;
@@ -36,6 +37,8 @@ use progress::PassProgress;
 use read_ahead::OrderedReads;
 use read_ahead::ReadsEnded;
 use rollout_settlement::settle_read;
+
+const CHECKPOINT_FAILED: &str = "failed to checkpoint backfill at";
 
 const BACKFILL_BATCH_SIZE: usize = 200;
 /// Concurrent rollout reads within one pass; capped so a cold corpus scan cannot
@@ -104,7 +107,7 @@ pub(crate) async fn backfill_sessions_until(
         Ok(state) => state,
         Err(err) => {
             warn!(target: super::LOG_TARGET,
-                "failed to read backfill state at {}: {err}",
+                "{BACKFILL_STATE_UNREADABLE} {}: {err}",
                 codex_home.display()
             );
             BackfillState::default()
@@ -206,7 +209,7 @@ pub(crate) async fn backfill_sessions_until(
                     if let Err(err) = progress.checkpoint(pass).await {
                         progress.unresolved_failures = true;
                         warn!(target: super::LOG_TARGET,
-                            "failed to checkpoint backfill at {}: {err}",
+                            "{CHECKPOINT_FAILED} {}: {err}",
                             codex_home.display()
                         );
                         break 'batches;
@@ -236,7 +239,7 @@ pub(crate) async fn backfill_sessions_until(
         if let Err(err) = progress.checkpoint(pass).await {
             progress.unresolved_failures = true;
             warn!(target: super::LOG_TARGET,
-                "failed to checkpoint backfill at {}: {err}",
+                "{CHECKPOINT_FAILED} {}: {err}",
                 codex_home.display()
             );
             break;

@@ -9,6 +9,9 @@ use codex_file_system::file_identity;
 
 use super::path;
 
+const CONFLICTING_REPRESENTATIONS: &str = "conflicting rollout representations; both copies retained";
+const NOT_AN_ORDINARY_FILE: &str = "rollout identity requires an ordinary file";
+
 /// Preflight is advisory; repeat under the physical lock before staging.
 /// A hidden sibling is not automatically safe to retire.
 pub fn rollout_files_for_deletion(plain: &Path) -> io::Result<Vec<PathBuf>> {
@@ -26,7 +29,7 @@ pub fn rollout_files_for_deletion(plain: &Path) -> io::Result<Vec<PathBuf>> {
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "conflicting rollout representations; both copies retained",
+            CONFLICTING_REPRESENTATIONS,
         ));
     }
     for (path, file) in &copies {
@@ -52,7 +55,7 @@ pub(super) fn reconcile_append_representations(plain: &Path, compressed: &Path) 
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "conflicting rollout representations; both copies retained",
+            CONFLICTING_REPRESENTATIONS,
         ));
     }
     remove_owned_rollout_file(compressed, &compressed_file)
@@ -128,7 +131,7 @@ pub fn rollout_files_same_identity(first: &Path, second: &Path) -> io::Result<bo
 fn open_regular_identity_file(path: &Path) -> io::Result<File> {
     if !std::fs::symlink_metadata(path)?.is_file() {
         return Err(io::Error::other(
-            "rollout identity requires an ordinary file",
+            NOT_AN_ORDINARY_FILE,
         ));
     }
     let mut options = std::fs::OpenOptions::new();
@@ -162,7 +165,7 @@ fn validate_regular_identity_file(file: &File) -> io::Result<()> {
     }
     if !metadata.is_file() {
         return Err(io::Error::other(
-            "rollout identity requires an ordinary file",
+            NOT_AN_ORDINARY_FILE,
         ));
     }
     Ok(())

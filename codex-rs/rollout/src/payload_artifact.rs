@@ -66,6 +66,13 @@ const MAX_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
 /// Directory beside the session collections that holds referenced bodies.
 pub(crate) const PAYLOAD_DIRECTORY: &str = "rollout-payloads";
 
+const INVALID_REFERENCE: &str = "invalid rollout payload reference";
+const HASH_MISSING: &str = "missing payload hash";
+const PAYLOAD_TOO_LARGE: &str = "rollout payload exceeds 256 MiB size limit";
+const SPOOLED_RECORD_TOO_LARGE: &str = "spooled record exceeds rollout payload size limit";
+const PAYLOAD_INCOMPLETE: &str = "rollout payload is missing, replaced, or incomplete";
+const CHECKSUM_MISMATCH: &str = "rollout payload checksum mismatch";
+
 // A manifest does not override an existing legacy JSON object. Only confirmed
 // absence selects the blocks, both at publication and at subsequent reads.
 fn plain_payload_present(plain: &Path) -> io::Result<bool> {
@@ -79,13 +86,13 @@ fn plain_payload_present(plain: &Path) -> io::Result<bool> {
 fn objects(directory: &Path, p: &serde_json::Value) -> io::Result<Vec<(PathBuf, u64)>> {
     let hash = p["sha256"]
         .as_str()
-        .ok_or_else(|| io::Error::other("missing payload hash"))?;
+        .ok_or_else(|| io::Error::other(HASH_MISSING))?;
     let size = p["bytes"]
         .as_u64()
         .ok_or_else(|| io::Error::other("missing payload length"))?;
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) || size > MAX_PAYLOAD_BYTES
     {
-        return Err(io::Error::other("invalid rollout payload reference"));
+        return Err(io::Error::other(INVALID_REFERENCE));
     }
     let plain = directory.join(format!("{hash}.json"));
     // Readers must keep the plain dependency on an inconclusive probe. Returning
@@ -182,7 +189,7 @@ pub(crate) fn validate_replay_size(item: &RolloutItem) -> io::Result<()> {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             self.0 = self.0.saturating_add(bytes.len() as u64);
             if self.0 > MAX_PAYLOAD_BYTES {
-                return Err(io::Error::other("rollout payload exceeds 256 MiB size limit"));
+                return Err(io::Error::other(PAYLOAD_TOO_LARGE));
             }
             Ok(bytes.len())
         }
@@ -207,7 +214,7 @@ pub(crate) fn store_replay(
         } else {
             replay_chunks::store(path, item, kind, timestamp.into(), format_version.into())
         };
-        return stored?.ok_or_else(|| io::Error::other("spooled record exceeds rollout payload size limit"));
+        return stored?.ok_or_else(|| io::Error::other(SPOOLED_RECORD_TOO_LARGE));
     }
     let item_type = match item {
         RolloutItem::SessionDiagnostics(_) => "session_diagnostics",
@@ -224,7 +231,7 @@ pub(crate) fn store_replay(
         Some(timestamp.into()),
         Some(format_version.into()),
     )?
-    .ok_or_else(|| io::Error::other("spooled record exceeds rollout payload size limit"))
+    .ok_or_else(|| io::Error::other(SPOOLED_RECORD_TOO_LARGE))
 }
 
 /// Append preflight for one well-formed current context replay reference: the body
@@ -236,9 +243,7 @@ pub(crate) fn enroll_replay_reference(path: &Path, line: &str) -> io::Result<()>
     for (object, bytes) in objects(&root(path), &record["payload"])? {
         let meta = std::fs::symlink_metadata(&object)?;
         if !meta.file_type().is_file() || meta.len() != bytes {
-            return Err(io::Error::other(
-                "rollout payload is missing, replaced, or incomplete",
-            ));
+            return Err(io::Error::other(PAYLOAD_INCOMPLETE));
         }
         enroll_payload_path_for_sync(path, object);
     }
@@ -267,7 +272,7 @@ impl<W: Write> Write for PayloadWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if self.bytes.saturating_add(bytes.len() as u64) > MAX_PAYLOAD_BYTES {
             self.limit_reached = true;
-            return Err(io::Error::other("rollout payload exceeds 256 MiB size limit"));
+            return Err(io::Error::other(PAYLOAD_TOO_LARGE));
         }
         let written = self.writer.write(bytes)?;
         self.bytes += written as u64;
@@ -388,7 +393,7 @@ fn verify_object(path: &Path, bytes: u64, expected: &str) -> io::Result<()> {
         hasher.update(&buffer[..count]);
     }
     if read != bytes || hex::encode(hasher.finalize()) != expected {
-        return Err(io::Error::other("rollout payload checksum mismatch"));
+        return Err(io::Error::other(CHECKSUM_MISMATCH));
     }
     Ok(())
 }
@@ -396,15 +401,11 @@ fn verify_object(path: &Path, bytes: u64, expected: &str) -> io::Result<()> {
 fn open_payload_object(path: &Path, bytes: u64) -> io::Result<std::fs::File> {
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.file_type().is_file() || metadata.len() != bytes {
-        return Err(io::Error::other(
-            "rollout payload is missing, replaced, or incomplete",
-        ));
+        return Err(io::Error::other(PAYLOAD_INCOMPLETE));
     }
     let (file, opened) = codex_file_system::open_regular_file_for_read(path)?;
     if opened.len() != bytes {
-        return Err(io::Error::other(
-            "rollout payload is missing, replaced, or incomplete",
-        ));
+        return Err(io::Error::other(PAYLOAD_INCOMPLETE));
     }
     Ok(file)
 }

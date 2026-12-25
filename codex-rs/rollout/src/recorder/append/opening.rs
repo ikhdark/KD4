@@ -222,7 +222,7 @@ where
         // write. There is no unknown semantic record to fence in that case.
         Err(error)
             if error.kind() == ErrorKind::InvalidData
-                && error.to_string() == "empty session file" => None,
+                && error.to_string() == crate::recorder::EMPTY_SESSION_FILE => None,
         result => {
             let (id, errors, partial, unresolved, _) = result?;
             Some((id, errors, partial, unresolved))
@@ -230,9 +230,9 @@ where
     };
     if let Some(expected) = expected_thread {
         let (actual, ..) = integrity
-            .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "empty session file"))?;
+            .ok_or_else(|| IoError::new(ErrorKind::InvalidData, crate::recorder::EMPTY_SESSION_FILE))?;
         if actual != Some(expected) {
-            return Err(IoError::other("resume rollout belongs to a different thread"));
+            return Err(IoError::other(crate::recorder::RESUME_THREAD_MISMATCH));
         }
     }
     // A checkpoint additionally requires canonical session metadata; the

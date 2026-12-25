@@ -36,6 +36,8 @@ use backfill_schedule::BACKFILL_REFRESH_INTERVAL;
 use backfill_schedule::BACKFILL_RESUME_DELAY;
 use backfill_schedule::spawn_backfill_refresh;
 
+pub(crate) const BACKFILL_STATE_UNREADABLE: &str = "failed to read backfill state at";
+
 const LOG_TARGET: &str = module_path!();
 
 /// Core-facing handle to the SQLite-backed state runtime.
@@ -106,7 +108,7 @@ async fn try_init_with_roots(
         Err(err) => {
             runtime.close().await;
             anyhow::bail!(
-                "failed to read backfill state at {}: {err}",
+                "{BACKFILL_STATE_UNREADABLE} {}: {err}",
                 codex_home.display()
             );
         }

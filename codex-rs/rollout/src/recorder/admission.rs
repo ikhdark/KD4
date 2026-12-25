@@ -13,6 +13,10 @@ use super::RolloutCmd;
 use super::RolloutLineRef;
 use super::RolloutRecorder;
 
+const INPUT_BATCH_TOO_LARGE: &str = "Input batch exceeds the 64 MiB rollout admission budget (four times serialized bytes plus record overhead); no items accepted. Use fewer or smaller images/text.";
+const PENDING_BUDGET_EXHAUSTED: &str = "rollout pending byte budget exhausted; no items accepted; use an explicit persistence barrier to retry retained records";
+const RECORD_ITEMS: &str = "record rollout items";
+
 /// Some records were handed to the writer before an ordered batch failed.
 /// This is a queue-ownership boundary, not a durability acknowledgement.
 #[derive(Debug, thiserror::Error)]
@@ -121,7 +125,7 @@ impl RolloutRecorder {
             .collect::<Vec<_>>();
         serialized_admission_bytes(&borrowed, items.len()).map(|_| ()).map_err(|error| {
             IoError::new(std::io::ErrorKind::InvalidInput, format!(
-                "Input batch exceeds the 64 MiB rollout admission budget (four times serialized bytes plus record overhead); no items accepted. Use fewer or smaller images/text. {error}"
+                "{INPUT_BATCH_TOO_LARGE} {error}"
             ))
         })
     }
@@ -292,7 +296,7 @@ impl RolloutRecorder {
     ) -> std::io::Result<()> {
         let mut enqueue_guard = self
             .writer_task
-            .acquire_owned_active_gate("record rollout items")
+            .acquire_owned_active_gate(RECORD_ITEMS)
             .await?;
         if matches!(origins, DiagnosticOriginSource::Captured(_))
             && self.writer_task.pending_bytes.available_permits() < admission_bytes as usize
@@ -304,7 +308,7 @@ impl RolloutRecorder {
             self.persist().await?;
             enqueue_guard = self
                 .writer_task
-                .acquire_owned_active_gate("record rollout items")
+                .acquire_owned_active_gate(RECORD_ITEMS)
                 .await?;
         }
         self.enqueue_sized_items(items.iter().cloned(), admission_bytes, origins, offset, enqueue_guard)
@@ -326,7 +330,7 @@ impl RolloutRecorder {
         // materializes records only after the byte permit has been acquired.
         let admission = Arc::new(Arc::clone(&self.writer_task.pending_bytes)
             .try_acquire_many_owned(admission_bytes)
-            .map_err(|_| IoError::other("rollout pending byte budget exhausted; no items accepted; use an explicit persistence barrier to retry retained records"))?);
+            .map_err(|_| IoError::other(PENDING_BUDGET_EXHAUSTED))?);
         let result = self
             .tx
             .send(RolloutCmd::AddItems {

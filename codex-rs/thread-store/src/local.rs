@@ -329,9 +329,7 @@ impl LocalThreadStore {
         thread_id: ThreadId,
     ) -> ThreadStoreResult<()> {
         if self.live_recorders.lock().await.contains_key(&thread_id) {
-            return Err(ThreadStoreError::InvalidRequest {
-                message: format!("thread {thread_id} already has a live local writer"),
-            });
+            return Err(live_writer_present(thread_id));
         }
         Ok(())
     }
@@ -342,9 +340,7 @@ impl LocalThreadStore {
         recorder: RolloutRecorder,
     ) -> ThreadStoreResult<RolloutRecorder> {
         match self.live_recorders.lock().await.entry(thread_id) {
-            Entry::Occupied(entry) => Err(ThreadStoreError::InvalidRequest {
-                message: format!("thread {} already has a live local writer", entry.key()),
-            }),
+            Entry::Occupied(entry) => Err(live_writer_present(*entry.key())),
             Entry::Vacant(entry) => {
                 entry.insert(LiveRecorderEntry {
                     recorder: recorder.clone(),
@@ -368,7 +364,7 @@ impl LocalThreadStore {
                 )
             {
                 return Err(ThreadStoreError::InvalidRequest {
-                    message: format!("thread {} is archived", params.thread_id),
+                    message: thread_is_archived(params.thread_id),
                 });
             }
             return read_thread::load_history_at_known_path(
@@ -464,5 +460,18 @@ impl LocalThreadStore {
             live_writer::resume_thread(&store, params).await
         })
         .await
+    }
+}
+
+/// Ends the refusal of a thread that is archived; callers match on it.
+const IS_ARCHIVED: &str = "is archived";
+
+fn thread_is_archived(thread_id: ThreadId) -> String {
+    format!("thread {thread_id} {IS_ARCHIVED}")
+}
+
+fn live_writer_present(thread_id: ThreadId) -> ThreadStoreError {
+    ThreadStoreError::InvalidRequest {
+        message: format!("thread {thread_id} already has a live local writer"),
     }
 }

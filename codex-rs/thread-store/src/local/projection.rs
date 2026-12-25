@@ -26,6 +26,7 @@ use crate::ThreadStoreResult;
 pub(super) use pagination::command_output_artifact_id;
 pub(super) use pagination::list_items;
 pub(super) use pagination::list_turns;
+pub(super) use pagination::require_positive_page_size;
 pub(super) use deferred_history::initialize_deferred;
 pub(super) use registry::existing_entry;
 pub(super) use registry::live_entry;

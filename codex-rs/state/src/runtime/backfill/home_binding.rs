@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use super::super::*;
 
+const BOUND_TO_OTHER_HOME: &str = "state database is already bound to rollout home";
+
 impl StateRuntime {
     /// Bind this database to one canonical rollout home. A separate SQLite
     /// directory is supported; using one DB as the catalog for two homes is not.
@@ -25,7 +27,7 @@ impl StateRuntime {
             .fetch_one(self.pool.as_ref())
             .await?
         {
-            anyhow::ensure!(bound == root, "state database is already bound to rollout home {bound}");
+            anyhow::ensure!(bound == root, "{BOUND_TO_OTHER_HOME} {bound}");
             return Ok(());
         }
 
@@ -34,7 +36,7 @@ impl StateRuntime {
             .fetch_one(&mut *tx)
             .await?
         {
-            anyhow::ensure!(bound == root, "state database is already bound to rollout home {bound}");
+            anyhow::ensure!(bound == root, "{BOUND_TO_OTHER_HOME} {bound}");
             tx.commit().await?;
             return Ok(());
         }

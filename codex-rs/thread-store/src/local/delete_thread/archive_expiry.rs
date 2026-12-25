@@ -15,6 +15,8 @@ use crate::local::delete_thread::staging::acquire_delete_writers;
 use crate::local::delete_thread::staging::require_staged_delete_recovery;
 use crate::local::delete_thread::staging::stage_thread_deletes_prepared;
 
+const EXPIRY_DEFERRED: &str = "archive expiry deferred";
+
 const MAX_ARCHIVE_BATCH: usize = 16;
 
 /// Use a maintenance-only store (no process-local recorder to pause). A live
@@ -98,7 +100,7 @@ async fn expire_archive_batch(
                 Ok(writers) => prepared.push((id, indexed, writers)),
                 Err(err) => tracing::warn!(
                     target: "codex_thread_store::local::delete_thread",
-                    %id, %err, "archive expiry deferred"
+                    %id, %err, "{EXPIRY_DEFERRED}"
                 ),
             }
         }
@@ -147,7 +149,7 @@ async fn expire_archive_batch(
                 Err(err) => {
                     tracing::warn!(
                         target: "codex_thread_store::local::delete_thread",
-                        %id, %err, "archive expiry deferred"
+                        %id, %err, "{EXPIRY_DEFERRED}"
                     );
                     continue;
                 }
@@ -174,7 +176,7 @@ async fn expire_archive_batch(
                     staged.rollback().await;
                     tracing::warn!(
                         target: "codex_thread_store::local::delete_thread",
-                        %id, %err, "archive expiry deferred"
+                        %id, %err, "{EXPIRY_DEFERRED}"
                     );
                 }
             }

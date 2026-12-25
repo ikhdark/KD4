@@ -9,6 +9,8 @@ use tracing::warn;
 use super::BackfillPass;
 use super::discovery::BackfillRolloutPath;
 
+const COVERAGE_NOT_WITHDRAWN: &str = "failed to withdraw invalid thread index name coverage";
+
 /// Return None when the names could not be settled; coverage is then withdrawn.
 pub(super) async fn refresh_legacy_names(
     pass: BackfillPass<'_>,
@@ -24,7 +26,7 @@ pub(super) async fn refresh_legacy_names(
         Err(error) => {
             warn!(target: crate::metadata::LOG_TARGET, %error, "thread index compatibility names remain unreadable");
             if let Err(invalidation) = runtime.invalidate_backfill_coverage(claim).await {
-                warn!(target: crate::metadata::LOG_TARGET, %invalidation, "failed to withdraw invalid thread index name coverage");
+                warn!(target: crate::metadata::LOG_TARGET, %invalidation, "{COVERAGE_NOT_WITHDRAWN}");
             }
             return None;
         }
@@ -36,7 +38,7 @@ pub(super) async fn refresh_legacy_names(
     if let Err(error) = runtime.update_backfill_legacy_names(claim, &legacy_names).await {
         warn!(target: crate::metadata::LOG_TARGET, %error, "failed to settle thread index compatibility names");
         if let Err(invalidation) = runtime.invalidate_backfill_coverage(claim).await {
-            warn!(target: crate::metadata::LOG_TARGET, %invalidation, "failed to withdraw invalid thread index name coverage");
+            warn!(target: crate::metadata::LOG_TARGET, %invalidation, "{COVERAGE_NOT_WITHDRAWN}");
         }
         return None;
     }

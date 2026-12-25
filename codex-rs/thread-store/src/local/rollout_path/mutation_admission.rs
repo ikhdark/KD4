@@ -18,9 +18,7 @@ pub(in crate::local) async fn scoped_rollout_path_async(
     let retry_root = root.clone();
     let result = tokio::task::spawn_blocking(move || scoped_rollout_path(root, &rollout_path, root_name))
         .await
-        .map_err(|err| ThreadStoreError::Internal {
-            message: format!("rollout path validation worker failed: {err}"),
-        })?;
+        .map_err(validation_worker_failed)?;
     match result {
         Ok(path) => Ok(path),
         Err(error) => {
@@ -34,9 +32,7 @@ pub(in crate::local) async fn scoped_rollout_path_async(
             }
             tokio::task::spawn_blocking(move || scoped_rollout_path(retry_root, &current, root_name))
             .await
-            .map_err(|err| ThreadStoreError::Internal {
-                message: format!("rollout path validation worker failed: {err}"),
-            })?
+            .map_err(validation_worker_failed)?
         }
     }
 }
@@ -54,21 +50,11 @@ pub(in crate::local) fn scoped_rollout_path(
             ),
         })?;
     let canonical_rollout_path =
-        std::fs::canonicalize(rollout_path).map_err(|_| ThreadStoreError::InvalidRequest {
-            message: format!(
-                "rollout path `{}` must be in {root_name} directory",
-                rollout_path.display()
-            ),
-        })?;
+        std::fs::canonicalize(rollout_path).map_err(|_| outside_directory(rollout_path, root_name))?;
     if canonical_rollout_path.starts_with(&canonical_root) {
         Ok(canonical_rollout_path)
     } else {
-        Err(ThreadStoreError::InvalidRequest {
-            message: format!(
-                "rollout path `{}` must be in {root_name} directory",
-                rollout_path.display()
-            ),
-        })
+        Err(outside_directory(rollout_path, root_name))
     }
 }
 
@@ -99,5 +85,20 @@ pub(in crate::local) fn matching_rollout_file_name(
                 display_path.display()
             ),
         })
+    }
+}
+
+fn validation_worker_failed(err: tokio::task::JoinError) -> ThreadStoreError {
+    ThreadStoreError::Internal {
+        message: format!("rollout path validation worker failed: {err}"),
+    }
+}
+
+fn outside_directory(rollout_path: &Path, root_name: &str) -> ThreadStoreError {
+    ThreadStoreError::InvalidRequest {
+        message: format!(
+            "rollout path `{}` must be in {root_name} directory",
+            rollout_path.display()
+        ),
     }
 }

@@ -34,9 +34,7 @@ pub(in crate::local) async fn sync_materialized_rollout_path(
         if !first_observation && codex_rollout::existing_rollout_path(rollout_path).await.is_none() {
             return Ok(());
         }
-        matches.map_err(|err| ThreadStoreError::Internal {
-            message: format!("failed to update thread metadata for {thread_id}: {err}"),
-        })?;
+        matches.map_err(|err| update_failed(thread_id, err))?;
         let updated = state_db
             .patch_existing_thread_metadata(thread_id, |current| {
                 if codex_rollout::existing_rollout_path_blocking(rollout_path).is_none() {
@@ -45,9 +43,7 @@ pub(in crate::local) async fn sync_materialized_rollout_path(
                 current.rollout_path = rollout_path.to_path_buf();
             })
             .await
-            .map_err(|err| ThreadStoreError::Internal {
-                message: format!("failed to update thread metadata for {thread_id}: {err}"),
-            })?;
+            .map_err(|err| update_failed(thread_id, err))?;
         if !updated {
             // The first bytes of a live writer can precede its first metadata
             // barrier, which creates the row. Its witness covers that gap and the
@@ -70,4 +66,10 @@ pub(in crate::local) async fn sync_materialized_rollout_path(
         return Err(err);
     }
     Ok(())
+}
+
+fn update_failed(thread_id: ThreadId, err: impl std::fmt::Display) -> ThreadStoreError {
+    ThreadStoreError::Internal {
+        message: format!("failed to update thread metadata for {thread_id}: {err}"),
+    }
 }

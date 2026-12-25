@@ -227,7 +227,7 @@ fn unknown_turn_error(thread_id: ThreadId, turn_id: &str) -> ThreadStoreError {
     }
 }
 
-fn require_positive_page_size(page_size: usize) -> ThreadStoreResult<()> {
+pub(in crate::local) fn require_positive_page_size(page_size: usize) -> ThreadStoreResult<()> {
     if page_size == 0 {
         return Err(ThreadStoreError::InvalidRequest {
             message: "page size must be greater than zero".to_string(),

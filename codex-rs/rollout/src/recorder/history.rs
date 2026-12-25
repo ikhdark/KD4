@@ -25,6 +25,9 @@ use super::RolloutRecorder;
 pub(crate) use record_decoder::RolloutRecordDecoder;
 use record_decoder::discard_verified_replay_capture;
 
+const UNRESOLVED_PAYLOAD_GUIDANCE: &str = " Unresolved payload artifacts are record bodies under rollout-payloads/ that are missing or failed verification; restoring those exact files restores the records.";
+const RECONSTRUCTION_GAP_GUIDANCE: &str = "A trailing partial record indicates an interrupted append; other gaps may omit interior tool results or rollback markers. Missing records may include user constraints, context, rollback markers, or tool results. Do not treat this reconstruction as complete evidence or assume external effects were undone; reconcile affected work before relying on it.";
+
 impl RolloutRecorder {
     /// Load valid records plus a bounded, synthetic reconstruction notice when
     /// operational records were skipped. Diagnostic ContextReplay snapshots are
@@ -134,7 +137,7 @@ impl RolloutRecorder {
                 (
                     "unreadable",
                     format!(", unresolved_payload_artifacts={unresolved_payloads}"),
-                    " Unresolved payload artifacts are record bodies under rollout-payloads/ that are missing or failed verification; restoring those exact files restores the records.",
+                    UNRESOLVED_PAYLOAD_GUIDANCE,
                 )
             };
             items.push(RolloutItem::ResponseItem(
@@ -143,7 +146,7 @@ impl RolloutRecorder {
                     role: "developer".to_string(),
                     content: vec![codex_protocol::models::ContentItem::InputText {
                         text: format!(
-                            "<rollout_reconstruction_gap>\nHistory is incomplete: {parse_errors} {skipped} rollout records were skipped. Integrity: malformed_records={malformed_records}, trailing_partial_records={trailing_partial_records}{payload_integrity}, complete=false.{payload_guidance} A trailing partial record indicates an interrupted append; other gaps may omit interior tool results or rollback markers. Missing records may include user constraints, context, rollback markers, or tool results. Do not treat this reconstruction as complete evidence or assume external effects were undone; reconcile affected work before relying on it.\n</rollout_reconstruction_gap>"
+                            "<rollout_reconstruction_gap>\nHistory is incomplete: {parse_errors} {skipped} rollout records were skipped. Integrity: malformed_records={malformed_records}, trailing_partial_records={trailing_partial_records}{payload_integrity}, complete=false.{payload_guidance} {RECONSTRUCTION_GAP_GUIDANCE}\n</rollout_reconstruction_gap>"
                         ),
                     }],
                     phase: None,

@@ -176,7 +176,7 @@ impl ToolManifestDictionary {
             (Cow::Borrowed(value), None)
         } else if let Some(base_hash) = &item.base_hash {
             let index = *self.hashes.get(base_hash)
-                .ok_or_else(|| format!("tool manifest base hash {base_hash} is unavailable"))?;
+                .ok_or_else(|| base_manifest_unavailable(base_hash))?;
             let base = self.resolved(index);
             let value = apply_delta(base.as_ref(), &item.added, &item.removed)?;
             (Cow::Owned(value), Some(ManifestBody::Delta {
@@ -186,7 +186,7 @@ impl ToolManifestDictionary {
             }))
         } else {
             let index = *self.hashes.get(&item.hash)
-                .ok_or_else(|| format!("tool manifest reference hash {} is unavailable", item.hash))?;
+                .ok_or_else(|| referenced_manifest_unavailable(&item.hash))?;
             self.select(item.hash.clone(), index);
             return Ok(());
         };
@@ -287,7 +287,7 @@ impl ToolManifestDictionary {
     pub fn encode_item(&mut self, item: &ToolManifestItem) -> Result<ToolManifestItem, String> {
         if item.is_reference() {
             let index = *self.hashes.get(&item.hash)
-                .ok_or_else(|| format!("tool manifest reference hash {} is unavailable", item.hash))?;
+                .ok_or_else(|| referenced_manifest_unavailable(&item.hash))?;
             self.select(item.hash.clone(), index);
             return Ok(item.clone());
         }
@@ -299,7 +299,7 @@ impl ToolManifestDictionary {
         let base_hash = item.base_hash.as_ref()
             .ok_or_else(|| "tool manifest delta has no base hash".to_string())?;
         let index = *self.hashes.get(base_hash)
-            .ok_or_else(|| format!("tool manifest base hash {base_hash} is unavailable"))?;
+            .ok_or_else(|| base_manifest_unavailable(base_hash))?;
         let base = self.resolved(index);
         let manifest = apply_delta(base.as_ref(), &item.added, &item.removed)?;
         self.encode_definition(item.hash.clone(), Cow::Owned(manifest), Some(item))
@@ -333,4 +333,12 @@ fn same_manifest_representation(left: &Value, right: &Value) -> bool {
         }
         _ => left == right,
     }
+}
+
+fn base_manifest_unavailable(hash: &str) -> String {
+    format!("tool manifest base hash {hash} is unavailable")
+}
+
+fn referenced_manifest_unavailable(hash: &str) -> String {
+    format!("tool manifest reference hash {hash} is unavailable")
 }

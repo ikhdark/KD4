@@ -7,6 +7,7 @@ use super::thread_index::MoveDirection;
 use crate::ArchiveThreadParams;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
+use codex_protocol::ThreadId;
 
 pub(super) async fn archive_thread(
     store: &LocalThreadStore,
@@ -60,9 +61,7 @@ async fn archive_thread_owned(
         .map_err(|error| ThreadStoreError::Internal {
             message: error.to_string(),
         })?;
-    require_single_logical_rollout(&copies, || format!(
-        "thread {thread_id} has multiple canonical rollouts; archive left every copy unchanged"
-    ))?;
+    require_single_logical_rollout(&copies, || multiple_canonical_rollouts(thread_id))?;
     let sessions_root = store.config.codex_home.join(codex_rollout::SESSIONS_SUBDIR);
     // Only an active copy can be archived; as in the mover, prefer plain
     // when both physical representations belong to this logical rollout.
@@ -111,9 +110,7 @@ async fn archive_thread_owned(
                     scoped_rollout_path_async(sessions_root, indexed, "sessions").await?;
                 if codex_rollout::plain_rollout_path(&canonical_indexed) != canonical_plain {
                     return Err(ThreadStoreError::Conflict {
-                        message: format!(
-                            "thread {thread_id} has multiple canonical rollouts; archive left every copy unchanged"
-                        ),
+                        message: multiple_canonical_rollouts(thread_id),
                     });
                 }
             } else {
@@ -175,3 +172,6 @@ async fn archive_thread_owned(
     index_move.settle(&archived_path).await
 }
 
+fn multiple_canonical_rollouts(thread_id: ThreadId) -> String {
+    format!("thread {thread_id} has multiple canonical rollouts; archive left every copy unchanged")
+}

@@ -24,6 +24,10 @@ use stdout_alias::AliasedCommandLine;
 use stdout_alias::CommandWithStdoutAlias;
 use stdout_alias::stdout_alias_saves_bytes;
 
+/// The `timestamp` of every rollout record.
+pub(super) const RECORD_TIMESTAMP_FORMAT: &[FormatItem] =
+    format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z");
+
 #[derive(serde::Serialize)]
 pub(super) struct RolloutLineRef<'a> {
     pub(super) timestamp: String,
@@ -36,12 +40,9 @@ pub(super) struct RolloutLineRef<'a> {
 
 impl<'a> RolloutLineRef<'a> {
     pub(super) fn new(item: &'a RolloutItem, captured_at: OffsetDateTime) -> std::io::Result<Self> {
-        let timestamp_format: &[FormatItem] = format_description!(
-            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
-        );
         let timestamp = captured_at
-            .format(timestamp_format)
-            .map_err(|e| IoError::other(format!("failed to format timestamp: {e}")))?;
+            .format(RECORD_TIMESTAMP_FORMAT)
+            .map_err(timestamp_not_formatted)?;
         Ok(Self {
             timestamp,
             format_version: CURRENT_ROLLOUT_FORMAT_VERSION,
@@ -295,4 +296,8 @@ impl JsonlWriter {
         }
         Ok(bytes)
     }
+}
+
+pub(super) fn timestamp_not_formatted(error: time::error::Format) -> IoError {
+    IoError::other(format!("failed to format timestamp: {error}"))
 }

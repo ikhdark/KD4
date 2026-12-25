@@ -95,14 +95,10 @@ pub async fn move_rollout_to_directory_with_owner(
             io::Error::new(io::ErrorKind::InvalidInput, "rollout path has no parent")
         })?;
         let plain_path =
-            std::fs::canonicalize(parent)?.join(plain_path.file_name().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "rollout path has no file name")
-            })?);
+            std::fs::canonicalize(parent)?.join(plain_path.file_name().ok_or_else(rollout_without_name)?);
         std::fs::create_dir_all(&directory)?;
         let lock_directory = std::fs::canonicalize(&directory)?;
-        let plain_destination = lock_directory.join(plain_path.file_name().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "rollout path has no file name")
-        })?);
+        let plain_destination = lock_directory.join(plain_path.file_name().ok_or_else(rollout_without_name)?);
         if plain_path == plain_destination {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -182,9 +178,7 @@ pub async fn move_rollout_to_directory_with_owner(
             drop(duplicate_handles);
             return Ok(destination);
         }
-        let file_name = source.file_name().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "rollout path has no file name")
-        })?;
+        let file_name = source.file_name().ok_or_else(rollout_without_name)?;
         std::fs::create_dir_all(&directory)?;
         let destination = directory.join(file_name);
         // Publish without clobbering a non-cooperating destination creation.
@@ -269,4 +263,8 @@ pub fn restore_staged_rollout_no_replace(stage: &Path, original: &Path) -> io::R
         ));
     }
     std::fs::remove_file(stage)
+}
+
+fn rollout_without_name() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "rollout path has no file name")
 }

@@ -7,6 +7,8 @@ use codex_rollout::RolloutConfig;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::RolloutRecorderParams;
 
+pub(super) const CWD_REQUIRED: &str = "local thread store requires a cwd";
+
 pub(super) async fn create_thread_with_repository_context(
     store: &LocalThreadStore,
     params: CreateThreadParams,
@@ -18,7 +20,7 @@ pub(super) async fn create_thread_with_repository_context(
         .cwd
         .clone()
         .ok_or_else(|| ThreadStoreError::InvalidRequest {
-            message: "local thread store requires a cwd".to_string(),
+            message: CWD_REQUIRED.to_string(),
         })?;
     let config = RolloutConfig {
         codex_home: store.config.codex_home.clone(),

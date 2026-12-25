@@ -174,9 +174,7 @@ async fn update_thread_metadata_owned(
 
     let state_db_ctx = store.state_db().await;
     if patch.name.is_some() && state_db_ctx.is_none() {
-        return Err(ThreadStoreError::Internal {
-            message: format!("sqlite state db unavailable for thread {thread_id}"),
-        });
+        return Err(state_db_unavailable(thread_id));
     }
     let live_rollout_path = live_writer::rollout_path(store, thread_id).await.ok();
     let explicit_git = explicit_git_fields(&patch);
@@ -190,9 +188,7 @@ async fn update_thread_metadata_owned(
         Some(state_db) => state_db
             .get_thread(thread_id)
             .await
-            .map_err(|err| ThreadStoreError::Internal {
-                message: format!("failed to read thread metadata for {thread_id}: {err}"),
-            })?,
+            .map_err(|err| metadata_unreadable(thread_id, err))?,
         None => None,
     };
     let resolved_rollout_path = if explicit_git.is_some() && let Some(metadata) = existing.as_ref() {
@@ -232,9 +228,7 @@ async fn update_thread_metadata_owned(
 
     let updated = if let Some(explicit_fields) = explicit_git {
         let Some(state_db) = state_db_ctx.as_ref() else {
-            return Err(ThreadStoreError::Internal {
-                message: format!("sqlite state db unavailable for thread {thread_id}"),
-            });
+            return Err(state_db_unavailable(thread_id));
         };
         // Only a changed explicit field or newly established clear needs a new record.
         // Preserve an unchanged
@@ -391,9 +385,7 @@ async fn apply_metadata_update_with_compatibility(
                 state_db
                     .get_thread(thread_id)
                     .await
-                    .map_err(|err| ThreadStoreError::Internal {
-                        message: format!("failed to read thread metadata for {thread_id}: {err}"),
-                    })?;
+                    .map_err(|err| metadata_unreadable(thread_id, err))?;
             let advance_recency_at = patch.advance_recency_at;
             if existing.is_none() && rollout_path.is_none() {
                 let resolved = resolve_rollout_path(
@@ -446,7 +438,7 @@ async fn apply_metadata_update_with_compatibility(
                     || rollout_path_archived)
             {
                 return Err(ThreadStoreError::InvalidRequest {
-                    message: format!("thread {thread_id} is archived"),
+                    message: super::thread_is_archived(thread_id),
                 });
             }
             let fallback = metadata;
@@ -455,7 +447,7 @@ async fn apply_metadata_update_with_compatibility(
             let has_existing = existing.is_some();
             let apply_patch = |metadata: &mut ThreadMetadata| {
                 if !include_archived && metadata.archived_at.is_some() {
-                    return Err(format!("thread {thread_id} is archived"));
+                    return Err(super::thread_is_archived(thread_id));
                 }
                 if let Some(rollout_path) = rollout_path {
                     metadata.rollout_path = rollout_path;
@@ -539,7 +531,7 @@ async fn apply_metadata_update_with_compatibility(
             };
             let recency = advance_recency_at.filter(|_| has_existing);
             let map_sqlite_error = |message: String| {
-                if message.contains(PROJECT_NOT_FOUND) || message.contains("is archived") {
+                if message.contains(PROJECT_NOT_FOUND) || message.contains(super::IS_ARCHIVED) {
                     ThreadStoreError::InvalidRequest { message }
                 } else if name_update {
                     ThreadStoreError::Internal {
@@ -623,4 +615,16 @@ fn needs_rollout_compatibility_update(patch: &ThreadMetadataPatch) -> bool {
 
 fn sqlite_write_error_is_best_effort(err: &ThreadStoreError) -> bool {
     matches!(err, ThreadStoreError::Internal { .. })
+}
+
+fn state_db_unavailable(thread_id: ThreadId) -> ThreadStoreError {
+    ThreadStoreError::Internal {
+        message: format!("sqlite state db unavailable for thread {thread_id}"),
+    }
+}
+
+fn metadata_unreadable(thread_id: ThreadId, err: impl std::fmt::Display) -> ThreadStoreError {
+    ThreadStoreError::Internal {
+        message: format!("failed to read thread metadata for {thread_id}: {err}"),
+    }
 }

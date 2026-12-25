@@ -59,7 +59,7 @@ impl RolloutRecorder {
                 RolloutItem::SessionMeta(_) => has_session_meta = true,
                 RolloutItem::ToolManifest(manifest) => {
                     if let Err(err) = manifests.apply(&manifest) {
-                        tracing::warn!(target: super::LOG_TARGET, %err, "failed to reconstruct persisted tool manifest");
+                        tracing::warn!(target: super::LOG_TARGET, %err, "{}", super::TOOL_MANIFEST_NOT_RECONSTRUCTED);
                     }
                 }
                 _ => {}

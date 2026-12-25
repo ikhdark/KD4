@@ -17,6 +17,31 @@ use crate::ProjectSortKey;
 use crate::ProjectsPage;
 use crate::SortDirection;
 
+/// Starts the error for a thread that has no index row; callers match on it.
+pub const THREAD_NOT_FOUND: &str = "thread not found";
+/// Starts the error for a project that does not exist; callers match on it.
+pub const PROJECT_NOT_FOUND: &str = "project not found";
+const BEFORE_PROJECT_NOT_FOUND: &str = "before project not found";
+const CANNOT_BE_MOVED: &str = "cannot be moved";
+const DELETED_PROJECT_KEY: &str = "idempotency key refers to deleted project";
+const INVALID_PROJECT_CURSOR: &str = "invalid project cursor";
+
+/// Whether `create_project` refused a key whose project was deleted.
+pub fn is_deleted_project_key_error(message: &str) -> bool {
+    message.starts_with(DELETED_PROJECT_KEY)
+}
+
+/// Whether `list_projects` refused the cursor that the caller passed.
+pub fn is_project_cursor_error(message: &str) -> bool {
+    message.starts_with(INVALID_PROJECT_CURSOR)
+}
+
+/// Whether `move_project` refused the requested position.
+pub fn is_project_move_error(message: &str) -> bool {
+    message.starts_with(BEFORE_PROJECT_NOT_FOUND)
+        || message.starts_with("project ") && message.contains(CANNOT_BE_MOVED)
+}
+
 // Keep even the widest batch (three binds per row) below SQLite's legacy 999-bind limit.
 const PROJECT_WRITE_BATCH_SIZE: usize = 256;
 
@@ -24,10 +49,6 @@ const PROJECT_SELECT: &str = "SELECT projects.*,
     (SELECT MAX(recency_at_ms) FROM threads
      WHERE project_id = projects.id AND archived = 0) AS recency_at_ms
     FROM projects";
-
-/// Callers recognize these two refusals by their text.
-pub const THREAD_NOT_FOUND: &str = "thread not found";
-pub const PROJECT_NOT_FOUND: &str = "project not found";
 
 pub fn thread_not_found(thread_id: &impl std::fmt::Display) -> String {
     format!("{THREAD_NOT_FOUND}: {thread_id}")
@@ -119,7 +140,7 @@ impl StateRuntime {
                 .await?;
             let Some(row) = row else {
                 tx.rollback().await?;
-                anyhow::bail!("idempotency key refers to deleted project: {idempotency_key}");
+                anyhow::bail!("{DELETED_PROJECT_KEY}: {idempotency_key}");
             };
             let project = project_from_row_in_tx(&mut tx, &row).await?;
             tx.commit().await?;
@@ -243,7 +264,7 @@ impl StateRuntime {
         };
         if before_project_id == Some(project_id) {
             tx.rollback().await?;
-            anyhow::bail!("project {project_id} cannot be moved before itself");
+            anyhow::bail!("project {project_id} {CANNOT_BE_MOVED} before itself");
         }
         let current = (position, project_id);
         let destination: (i64, String) = if let Some(before_id) = before_project_id {
@@ -636,7 +657,7 @@ fn parse_project_cursor(
     sort_key: ProjectSortKey,
     direction: SortDirection,
 ) -> anyhow::Result<(Option<i64>, String)> {
-    let invalid = || anyhow::anyhow!("invalid project cursor: malformed or mismatched sort anchor");
+    let invalid = || anyhow::anyhow!("{INVALID_PROJECT_CURSOR}: malformed or mismatched sort anchor");
     if cursor.len() > 128 {
         return Err(invalid());
     }

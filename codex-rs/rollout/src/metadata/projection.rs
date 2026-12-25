@@ -96,7 +96,8 @@ impl RolloutMetadataAccumulator {
     ) -> anyhow::Result<ExtractionOutcome> {
         if !self.saw_item {
             return Err(anyhow::anyhow!(
-                "empty session file: {}",
+                "{}: {}",
+                crate::recorder::EMPTY_SESSION_FILE,
                 rollout_path.display()
             ));
         }

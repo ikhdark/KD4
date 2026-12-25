@@ -9,6 +9,8 @@ use crate::ThreadStoreError;
 use crate::error::thread_store_io_error;
 use super::super::LocalThreadStore;
 
+const IDENTITY_MISMATCH: &str = "resume metadata identity mismatch";
+
 /// Canonical history is the restart receipt for deferred index facts. Repair
 /// only missing discovery facts on resume; never overwrite current settings,
 /// assignments or an explicitly cleared/custom title with an old observation.
@@ -59,7 +61,7 @@ pub(super) async fn repair_resume_discovery_metadata(
                 .map_err(thread_store_io_error)?;
             if actual != Some(id) {
                 return Err(thread_store_io_error(std::io::Error::other(
-                    "resume metadata identity mismatch",
+                    IDENTITY_MISMATCH,
                 )));
             }
             loaded = items;
@@ -70,7 +72,7 @@ pub(super) async fn repair_resume_discovery_metadata(
         };
         if builder.id != id {
             return Err(thread_store_io_error(std::io::Error::other(
-                "resume metadata identity mismatch",
+                IDENTITY_MISMATCH,
             )));
         }
         let mut facts = builder.build();

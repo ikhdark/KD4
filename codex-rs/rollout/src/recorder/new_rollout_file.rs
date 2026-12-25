@@ -1,6 +1,5 @@
 //! Owns the location chosen for a new rollout file.
 
-use std::io::Error as IoError;
 use std::path::PathBuf;
 
 use codex_protocol::ThreadId;
@@ -42,7 +41,7 @@ pub(super) fn precompute_log_file_info(
         format_description!("[year]-[month]-[day]T[hour]-[minute]-[second]");
     let date_str = timestamp
         .format(format)
-        .map_err(|e| IoError::other(format!("failed to format timestamp: {e}")))?;
+        .map_err(super::encoding::timestamp_not_formatted)?;
 
     let filename = format!("rollout-{date_str}-{conversation_id}.jsonl");
 

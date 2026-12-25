@@ -88,6 +88,7 @@ pub use policy::persisted_rollout_items;
 pub use policy::should_persist_event_msg;
 pub use recorder::DiagnosticOriginSource;
 pub use recorder::DurableRolloutAppendOutcome;
+pub use recorder::RESUME_THREAD_MISMATCH;
 pub use recorder::RolloutAppendCheckpoint;
 pub use recorder::RolloutBatchAdmissionError;
 pub use recorder::RolloutMaintenanceGuard;

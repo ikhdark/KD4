@@ -39,6 +39,8 @@ use created_thread_rollback::RollbackStagingRetry;
 use created_thread_rollback::check_rollback_staging_cutoff;
 use preflight::checked_rollout_path;
 
+const CUSTODY_MISSING: &str = "missing staged deletion custody";
+
 const MAX_RECOVERY_ENTRIES: usize = 4096;
 
 async fn require_sqlite_absent(store: &LocalThreadStore) -> ThreadStoreResult<()> {
@@ -142,7 +144,7 @@ impl StagedThreadDelete<'_> {
             .map_err(delete_recovery_error)?
             .join(ARCHIVED_SESSIONS_SUBDIR);
         let files = self.files.files.as_ref()
-            .ok_or_else(|| delete_recovery_error("missing staged deletion custody"))?;
+            .ok_or_else(|| delete_recovery_error(CUSTODY_MISSING))?;
         if files.staged_files.iter().any(|file| file.original_path.parent() != Some(archive.as_path())) {
             return Err(ThreadStoreError::InvalidRequest {
                 message: "thread subtree contains an active rollout".into(),
@@ -190,7 +192,7 @@ impl StagedThreadDelete<'_> {
         let mut custody = self.files;
         let mut committed = match tokio::task::spawn_blocking(move || {
             let Some(mut files) = custody.files.take() else {
-                return Err(delete_recovery_error("missing staged deletion custody"));
+                return Err(delete_recovery_error(CUSTODY_MISSING));
             };
             let staging = files.staging_dir.as_ref().map(|directory| directory.path().to_path_buf());
             if !database_committed && !ids.is_empty() {

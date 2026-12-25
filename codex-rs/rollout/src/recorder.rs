@@ -12,8 +12,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::models::BaseInstructions;
-use time::format_description::FormatItem;
-use time::macros::format_description;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
@@ -29,6 +27,12 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadSource;
 
 const LOG_TARGET: &str = module_path!();
+
+/// Append reopens a file that failed with exactly this text.
+pub(crate) const EMPTY_SESSION_FILE: &str = "empty session file";
+/// The rollout to resume names another thread than the caller.
+pub const RESUME_THREAD_MISMATCH: &str = "resume rollout belongs to a different thread";
+const TOOL_MANIFEST_NOT_RECONSTRUCTED: &str = "failed to reconstruct persisted tool manifest";
 
 mod admission;
 mod append;
@@ -50,7 +54,9 @@ pub use checkpointed_append::DurableRolloutAppendOutcome;
 pub use checkpointed_append::RolloutAppendCheckpoint;
 pub use checkpointed_append::append_checkpointed_session_meta;
 pub use checkpointed_append::replay_checkpointed_session_meta;
+use encoding::RECORD_TIMESTAMP_FORMAT;
 use encoding::RolloutLineRef;
+use encoding::timestamp_not_formatted;
 pub(crate) use history::RolloutRecordDecoder;
 use lifecycle::MaintenanceDecision;
 use lifecycle::RolloutLeaseCustody;
@@ -216,7 +222,7 @@ impl RolloutRecorder {
                 if let RolloutItem::ToolManifest(manifest) = &item
                     && let Err(error) = manifests.apply(manifest)
                 {
-                    warn!(%error, "failed to reconstruct persisted tool manifest");
+                    warn!(%error, "{TOOL_MANIFEST_NOT_RECONSTRUCTED}");
                 }
                 // Append preflight still verifies and enrolls every payload, but
                 // diagnostic snapshots are not part of the resumed history.
@@ -226,7 +232,7 @@ impl RolloutRecorder {
             })
             .await?;
         let (_, errors, partial_tail, unresolved_payloads) = integrity
-            .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "empty session file"))?;
+            .ok_or_else(|| IoError::new(ErrorKind::InvalidData, EMPTY_SESSION_FILE))?;
         Self::append_reconstruction_notice(&mut items, errors, partial_tail, unresolved_payloads);
         let recorder = Self::start(
             config,
@@ -267,13 +273,10 @@ impl RolloutRecorder {
                 let thread_id = log_file_info.conversation_id;
                 let started_at = log_file_info.timestamp;
 
-                let timestamp_format: &[FormatItem] = format_description!(
-                    "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
-                );
                 let timestamp = started_at
                     .to_offset(time::UtcOffset::UTC)
-                    .format(timestamp_format)
-                    .map_err(|e| IoError::other(format!("failed to format timestamp: {e}")))?;
+                    .format(RECORD_TIMESTAMP_FORMAT)
+                    .map_err(timestamp_not_formatted)?;
 
                 let session_meta = SessionMeta {
                     session_id,

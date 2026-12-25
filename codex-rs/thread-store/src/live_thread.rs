@@ -109,9 +109,7 @@ impl LiveThread {
             Self::resume_owned(thread_store, params).await
         })
         .await
-        .map_err(|error| ThreadStoreError::Internal {
-            message: format!("live thread open owner failed: {error}"),
-        })??;
+        .map_err(open_owner_failed)??;
         guard.commit();
         Ok((thread, history))
     }
@@ -121,9 +119,7 @@ impl LiveThread {
     ) -> ThreadStoreResult<Self> {
         // A dropped join handle detaches an accepted open. Its result carries
         // cleanup ownership until the caller synchronously receives the handle.
-        let (mut guard, thread) = open.await.map_err(|error| ThreadStoreError::Internal {
-            message: format!("live thread open owner failed: {error}"),
-        })??;
+        let (mut guard, thread) = open.await.map_err(open_owner_failed)??;
         guard.commit();
         Ok(thread)
     }
@@ -378,4 +374,10 @@ impl LiveThread {
         self.thread_store.live_rollout_path(self.thread_id).await
     }
 
+}
+
+fn open_owner_failed(error: tokio::task::JoinError) -> ThreadStoreError {
+    ThreadStoreError::Internal {
+        message: format!("live thread open owner failed: {error}"),
+    }
 }

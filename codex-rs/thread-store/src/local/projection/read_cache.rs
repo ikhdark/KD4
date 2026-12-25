@@ -14,7 +14,6 @@ use super::SharedLocalThreadProjection;
 use super::projection_entry;
 use super::projection_invariant_error;
 use crate::LoadThreadHistoryParams;
-use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
 /// Projections of threads without a live writer are cached only so consecutive pages avoid
@@ -249,9 +248,7 @@ async fn initialize_entry_from_store(
                 Ok(())
             })
             .await
-            .map_err(|error| ThreadStoreError::Internal {
-                message: format!("deferred thread projection initialization failed: {error}"),
-            })?;
+            .map_err(super::deferred_history::initialization_failed)?;
         }
     }
     let history = store

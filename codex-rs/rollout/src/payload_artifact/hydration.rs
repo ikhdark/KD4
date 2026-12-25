@@ -65,7 +65,7 @@ fn read_payload(
         || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
         || bytes > MAX_PAYLOAD_BYTES
     {
-        return Err(io::Error::other("invalid rollout payload reference"));
+        return Err(io::Error::other(super::INVALID_REFERENCE));
     }
     let payload = time_append_stage(timing.as_mut().map(|t| &mut t.read), || {
         read_payload_bytes(directory, sha256, bytes)
@@ -76,7 +76,7 @@ fn read_payload(
     if payload.len() as u64 != bytes
         || time_append_stage(timing.map(|t| &mut t.sha256), || digest(&payload)) != sha256
     {
-        return Err(io::Error::other("rollout payload checksum mismatch"));
+        return Err(io::Error::other(super::CHECKSUM_MISMATCH));
     }
     Ok(payload)
 }
@@ -163,7 +163,7 @@ pub(super) fn read_authenticated_payload(
             digest(&data)
         }) != sha256
         {
-            return Err(io::Error::other("rollout payload checksum mismatch"));
+            return Err(io::Error::other(super::CHECKSUM_MISMATCH));
         }
         data
     } else {

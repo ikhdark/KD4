@@ -10,6 +10,8 @@ use chrono::Utc;
 use sqlx::Sqlite;
 use std::time::Duration;
 
+const CLAIM_LOST: &str = "backfill claim ownership was lost";
+
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
@@ -169,7 +171,7 @@ RETURNING last_watermark
         .bind(&claim.token)
         .fetch_one(&mut **tx)
         .await?;
-        anyhow::ensure!(owns_claim, "backfill claim ownership was lost");
+        anyhow::ensure!(owns_claim, CLAIM_LOST);
         Ok(())
     }
 
@@ -183,14 +185,14 @@ RETURNING last_watermark
         .bind(&claim.token)
         .execute(self.pool.as_ref())
         .await?;
-        anyhow::ensure!(result.rows_affected() == 1, "backfill claim ownership was lost");
+        anyhow::ensure!(result.rows_affected() == 1, CLAIM_LOST);
         Ok(())
     }
 
     pub async fn checkpoint_backfill_claim(&self, claim: &crate::BackfillClaim, watermark: &str) -> anyhow::Result<()> {
         let result = sqlx::query("UPDATE backfill_state SET last_watermark = ?, updated_at = ? WHERE id = 1 AND status = 'running' AND claim_token = ?")
             .bind(watermark).bind(Utc::now().timestamp()).bind(&claim.token).execute(self.pool.as_ref()).await?;
-        anyhow::ensure!(result.rows_affected() == 1, "backfill claim ownership was lost");
+        anyhow::ensure!(result.rows_affected() == 1, CLAIM_LOST);
         Ok(())
     }
 
@@ -218,7 +220,7 @@ RETURNING last_watermark
         .bind(reset_watermark)
         .bind(&claim.token)
         .execute(self.pool.as_ref()).await?;
-        anyhow::ensure!(result.rows_affected() == 1, "backfill claim ownership was lost");
+        anyhow::ensure!(result.rows_affected() == 1, CLAIM_LOST);
         self.backfill_worker.notify_coverage_changed();
         Ok(())
     }
@@ -227,7 +229,7 @@ RETURNING last_watermark
         let result = sqlx::query("UPDATE backfill_state SET status = 'pending', updated_at = ?, claim_token = NULL WHERE id = 1 AND status = 'running' AND claim_token = ?")
             .bind(Utc::now().timestamp()).bind(&claim.token).execute(self.pool.as_ref()).await?;
         self.backfill_worker.forget_claim(claim);
-        anyhow::ensure!(result.rows_affected() == 1, "backfill claim ownership was lost");
+        anyhow::ensure!(result.rows_affected() == 1, CLAIM_LOST);
         Ok(())
     }
 
@@ -236,7 +238,7 @@ RETURNING last_watermark
         let result = sqlx::query("UPDATE backfill_state SET status = 'complete', last_watermark = COALESCE(?, last_watermark), last_success_at = ?, updated_at = ?, claim_token = NULL WHERE id = 1 AND status = 'running' AND claim_token = ?")
             .bind(watermark).bind(now).bind(now).bind(&claim.token).execute(self.pool.as_ref()).await?;
         self.backfill_worker.forget_claim(claim);
-        anyhow::ensure!(result.rows_affected() == 1, "backfill claim ownership was lost");
+        anyhow::ensure!(result.rows_affected() == 1, CLAIM_LOST);
         self.backfill_worker.notify_coverage_changed();
         Ok(())
     }

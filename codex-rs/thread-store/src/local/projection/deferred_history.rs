@@ -142,9 +142,7 @@ pub(in crate::local) async fn initialize_deferred(
         deferred
     })
     .await
-    .map_err(|error| ThreadStoreError::Internal {
-        message: format!("deferred thread projection initialization failed: {error}"),
-    })?;
+    .map_err(initialization_failed)?;
     let replacement = LocalThreadProjection {
         deferred: Some(deferred),
         ..Default::default()
@@ -164,4 +162,10 @@ pub(in crate::local) async fn initialize_deferred(
     };
     drop(previous);
     Ok(())
+}
+
+pub(super) fn initialization_failed(error: tokio::task::JoinError) -> ThreadStoreError {
+    ThreadStoreError::Internal {
+        message: format!("deferred thread projection initialization failed: {error}"),
+    }
 }

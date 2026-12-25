@@ -64,7 +64,7 @@ fn versions(directory: &Path, p: &serde_json::Value) -> io::Result<Vec<PayloadDe
         .extension()
         .is_some_and(|e| e == replay_chunks::SUFFIX);
     if selected_blocks {
-        let h = p["sha256"].as_str().ok_or_else(|| io::Error::other("missing payload hash"))?;
+        let h = p["sha256"].as_str().ok_or_else(|| io::Error::other(super::HASH_MISSING))?;
         out.push(PayloadDependencyVersion {
             path: directory.join(format!("{h}.json")),
             stamp: DependencyStamp::Missing,

@@ -20,6 +20,8 @@ use capacity::defer_capacity;
 use home_bookkeeping::is_home_bookkeeping;
 use home_bookkeeping::is_home_database_file;
 
+const ALIASED_PAYLOAD_STORE: &str = "aliased payload store";
+
 // Limit source traversal separately from the partitioned content-addressed pool.
 // If either inventory is incomplete, leave all payloads untouched.
 const MAX_INVENTORY_ENTRIES: usize = 1_000_000;
@@ -239,7 +241,7 @@ fn mark_tree(
                     if canonical == p {
                         mark_tree(&p, tree, depth + 1, retained, budget)?;
                     } else if canonical == payload_directory {
-                        return Err(io::Error::other("aliased payload store"));
+                        return Err(io::Error::other(ALIASED_PAYLOAD_STORE));
                     }
                 } else if name.ends_with(".jsonl") || name.ends_with(".jsonl.zst") {
                     direct(&p)?;
@@ -247,7 +249,7 @@ fn mark_tree(
                 } else if name == super::PAYLOAD_DIRECTORY
                     && fs::canonicalize(&p)? == payload_directory
                 {
-                    return Err(io::Error::other("aliased payload store"));
+                    return Err(io::Error::other(ALIASED_PAYLOAD_STORE));
                 }
             }
         }

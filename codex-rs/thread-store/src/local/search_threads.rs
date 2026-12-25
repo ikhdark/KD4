@@ -34,6 +34,7 @@ use super::list_threads::backwards_cursor_position;
 use super::list_threads::bind_cursor;
 use super::list_threads::encode_rollout_cursor;
 use super::list_threads::parse_bound_cursor;
+use super::projection::require_positive_page_size;
 use super::thread_index::require_thread_index;
 use super::thread_index::stored_thread_from_index;
 use super::search_visibility::content_thread_id;
@@ -136,11 +137,7 @@ async fn search_threads_inner(
     params: SearchThreadsParams,
     observation: &mut Option<SearchObservation>,
 ) -> ThreadStoreResult<ThreadSearchPage> {
-    if params.page_size == 0 {
-        return Err(ThreadStoreError::InvalidRequest {
-            message: "page size must be greater than zero".to_string(),
-        });
-    }
+    require_positive_page_size(params.page_size)?;
     let search_term = params.search_term.as_str();
     if search_term.is_empty() {
         return Err(ThreadStoreError::InvalidRequest {

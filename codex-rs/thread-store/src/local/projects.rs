@@ -31,7 +31,7 @@ pub(super) async fn list_projects(
         )
         .await
         .map_err(|error| {
-            if has_cursor && error.to_string().starts_with("invalid project cursor:") {
+            if has_cursor && codex_state::is_project_cursor_error(&error.to_string()) {
                 ThreadStoreError::InvalidRequest {
                     message: error.to_string(),
                 }
@@ -131,9 +131,7 @@ pub(super) async fn move_project(
         })
         .map_err(|error| {
             let message = error.to_string();
-            if message.starts_with("before project ")
-                || message.starts_with("project ") && message.contains("cannot be moved")
-            {
+            if codex_state::is_project_move_error(&message) {
                 ThreadStoreError::InvalidRequest { message }
             } else {
                 internal(message)
@@ -176,7 +174,7 @@ fn internal(error: impl std::fmt::Display) -> ThreadStoreError {
 
 fn project_idempotency_error(error: impl std::fmt::Display) -> ThreadStoreError {
     let message = error.to_string();
-    if message.starts_with("idempotency key refers to deleted project:") {
+    if codex_state::is_deleted_project_key_error(&message) {
         ThreadStoreError::InvalidRequest { message }
     } else {
         internal(message)

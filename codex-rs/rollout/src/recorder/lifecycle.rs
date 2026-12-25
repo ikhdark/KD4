@@ -11,6 +11,9 @@ use super::MAX_PENDING_ROLLOUT_BYTES;
 use super::RolloutCmd;
 use super::RolloutRecorder;
 
+const ENQUEUE_GATE_CLOSED: &str = "rollout enqueue gate is closed";
+const PAUSE_FOR_MAINTENANCE: &str = "pause for maintenance";
+
 /// Observable state for the background rollout writer task.
 pub(super) struct RolloutWriterTask {
     handle: Mutex<Option<JoinHandle<()>>>,
@@ -155,7 +158,7 @@ impl RolloutWriterTask {
         self.enqueue_gate
             .acquire()
             .await
-            .map_err(|_| IoError::other("rollout enqueue gate is closed"))
+            .map_err(|_| IoError::other(ENQUEUE_GATE_CLOSED))
     }
 
     // Blocking staging and maintenance must keep custody after caller cancellation.
@@ -166,7 +169,7 @@ impl RolloutWriterTask {
         let guard = Arc::clone(&self.enqueue_gate)
             .acquire_owned()
             .await
-            .map_err(|_| IoError::other("rollout enqueue gate is closed"))?;
+            .map_err(|_| IoError::other(ENQUEUE_GATE_CLOSED))?;
         self.ensure_active(operation)?;
         Ok(guard)
     }
@@ -287,11 +290,11 @@ impl RolloutRecorder {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let enqueue_guard = self
                 .writer_task
-                .acquire_owned_active_gate("pause for maintenance")
+                .acquire_owned_active_gate(PAUSE_FOR_MAINTENANCE)
                 .await?;
             let permit = self.tx.reserve().await.map_err(|_| {
                 self.writer_task
-                    .writer_task_failure("pause for maintenance")
+                    .writer_task_failure(PAUSE_FOR_MAINTENANCE)
             })?;
             let (decision, receiver) = oneshot::channel();
             let guard = RolloutMaintenanceGuard {
@@ -309,7 +312,7 @@ impl RolloutRecorder {
             });
             ready.await.map_err(|_| {
                 self.writer_task
-                    .writer_task_failure("pause for maintenance")
+                    .writer_task_failure(PAUSE_FOR_MAINTENANCE)
             })??;
             Ok(guard)
         })

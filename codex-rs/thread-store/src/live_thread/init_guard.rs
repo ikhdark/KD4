@@ -4,6 +4,8 @@ use tracing::warn;
 
 use super::LiveThread;
 
+const DISCARD_FAILED: &str = "failed to discard thread persistence for failed session init";
+
 /// Owns a live thread while session initialization is still fallible.
 ///
 /// If initialization returns early after persistence has been opened, dropping this guard schedules
@@ -36,7 +38,7 @@ impl LiveThreadInitGuard {
             return;
         };
         if let Err(err) = live_thread.discard().await {
-            warn!(target: super::LOG_TARGET, "failed to discard thread persistence for failed session init: {err}");
+            warn!(target: super::LOG_TARGET, "{DISCARD_FAILED}: {err}");
         }
         self.commit();
     }
@@ -53,7 +55,7 @@ impl Drop for LiveThreadInitGuard {
         };
         handle.spawn(async move {
             if let Err(err) = live_thread.discard().await {
-                warn!(target: super::LOG_TARGET, "failed to discard thread persistence for failed session init: {err}");
+                warn!(target: super::LOG_TARGET, "{DISCARD_FAILED}: {err}");
             }
         });
     }

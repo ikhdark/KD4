@@ -183,7 +183,7 @@ impl RolloutRecordDecoder {
 
     pub(crate) fn finish(&self, path: &Path) -> std::io::Result<Option<ThreadId>> {
         if !self.saw_non_empty_line {
-            return Err(IoError::new(ErrorKind::InvalidData, "empty session file"));
+            return Err(IoError::new(ErrorKind::InvalidData, crate::recorder::EMPTY_SESSION_FILE));
         }
 
         // A damaged metadata payload must not hide an otherwise usable rollout.

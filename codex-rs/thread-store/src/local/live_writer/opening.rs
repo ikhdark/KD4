@@ -168,7 +168,7 @@ async fn resume_thread_owned(
         .cwd
         .clone()
         .ok_or_else(|| ThreadStoreError::InvalidRequest {
-            message: "local thread store requires a cwd".to_string(),
+            message: super::super::create_thread::CWD_REQUIRED.to_string(),
         })?;
     let thread = async {
         if let Some(rollout_path) = params.rollout_path {
@@ -195,7 +195,7 @@ async fn resume_thread_owned(
     .await?;
     if thread.thread_id != params.thread_id {
         return Err(ThreadStoreError::InvalidRequest {
-            message: "resume rollout belongs to a different thread".to_string(),
+            message: codex_rollout::RESUME_THREAD_MISMATCH.to_string(),
         });
     }
     let rollout_path = thread

@@ -2,6 +2,8 @@ use super::StateRuntime;
 use codex_protocol::ThreadId;
 use sqlx::Row;
 
+const RUNTIME_CLOSING: &str = "state runtime is closing";
+
 /// An immutable RPC admission identity. A reserved row with no payload has an
 /// uncertain/rejected core outcome and must never authorize another execution.
 #[derive(Clone, Debug)]
@@ -44,7 +46,7 @@ impl StateRuntime {
         let pool = self.input_receipts_pool.get_or_try_init(|| async {
             anyhow::ensure!(
                 !self.pool.is_closed() && !self.is_closing(),
-                "state runtime is closing"
+                RUNTIME_CLOSING
             );
             // Admissions must survive a crash before model/tool work. EXTRA is
             // FULL in WAL and also syncs the directory in rollback-journal DELETE
@@ -57,9 +59,9 @@ impl StateRuntime {
         }).await?;
         anyhow::ensure!(
             !self.pool.is_closed() && !self.is_closing(),
-            "state runtime is closing"
+            RUNTIME_CLOSING
         );
-        pool.clone().ok_or_else(|| anyhow::anyhow!("state runtime is closing"))
+        pool.clone().ok_or_else(|| anyhow::anyhow!(RUNTIME_CLOSING))
     }
 
     /// Durable exact membership for historical mailbox acknowledgement,
