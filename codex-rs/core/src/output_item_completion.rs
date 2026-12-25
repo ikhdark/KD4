@@ -10,7 +10,6 @@ pub(crate) use recorder::OrderedResponseItemRecorder;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use codex_extension_api::ExtensionData;
 use codex_protocol::items::TurnItem;
 use tokio_util::sync::CancellationToken;
 
@@ -38,7 +37,6 @@ pub(crate) use client_publication::emit_synthetic_item_start;
 pub(crate) use client_publication::publish_deferred_final_output;
 pub(crate) use turn_items::FinalizedAssistantOutput;
 pub(crate) use turn_items::FinalizedTurnItemFacts;
-pub(crate) use turn_items::TurnItemContributorPolicy;
 pub(crate) use turn_items::finalize_non_tool_response_item;
 pub(crate) use turn_items::handle_non_tool_response_item;
 pub(crate) use turn_items::last_assistant_message_from_item;
@@ -104,7 +102,6 @@ pub(crate) struct OutputItemResult {
 pub(crate) struct HandleOutputCtx {
     pub sess: Arc<Session>,
     pub turn_context: Arc<TurnContext>,
-    pub turn_store: Arc<ExtensionData>,
     pub tool_runtime: ToolCallRuntime,
     pub cancellation_token: CancellationToken,
     pub waiting_tool_cancellation_token: CancellationToken,
@@ -278,12 +275,7 @@ pub(crate) async fn handle_output_item_done(
         }
         // No tool call: convert messages/reasoning into turn items and mark them as complete.
         Ok(None) => {
-            let finalized_turn_item = finalize_non_tool_response_item(
-                ctx.sess.as_ref(),
-                TurnItemContributorPolicy::Run(ctx.turn_store.as_ref()),
-                &item,
-            )
-            .await;
+            let finalized_turn_item = finalize_non_tool_response_item(&item);
             let finalized_facts = finalized_turn_item
                 .as_ref()
                 .map(|finalized| finalized.facts.clone());

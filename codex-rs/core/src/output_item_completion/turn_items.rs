@@ -1,6 +1,5 @@
 //! Owns converting a model response item into a finalized turn item.
 
-use codex_extension_api::ExtensionData;
 use codex_protocol::ResponseItemId;
 use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::AgentMessageItem;
@@ -9,32 +8,9 @@ use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
 use codex_turn_timing::raw_assistant_output_text_from_item;
 use tracing::debug;
-use tracing::warn;
 
 use crate::parse_turn_item;
-use crate::session::session::Session;
 use super::mailbox_deferral::defers_mailbox_delivery;
-
-pub(crate) async fn apply_turn_item_contributors(
-    sess: &Session,
-    turn_store: &ExtensionData,
-    item: &mut TurnItem,
-) {
-    let contributors = sess.services.extensions.turn_item_contributors().to_vec();
-    for contributor in contributors {
-        if let Err(err) = contributor
-            .contribute(&sess.services.thread_extension_data, turn_store, item)
-            .await
-        {
-            warn!(target: super::LOG_TARGET, "turn item contributor failed: {err}");
-        }
-    }
-}
-
-pub(crate) enum TurnItemContributorPolicy<'a> {
-    Skip,
-    Run(&'a ExtensionData),
-}
 
 #[derive(Debug)]
 pub(crate) struct FinalizedTurnItem {
@@ -49,7 +25,7 @@ pub(crate) struct FinalizedTurnItemFacts {
     pub(crate) defers_mailbox_delivery_to_next_turn: bool,
 }
 
-/// Completed, contributed client-visible output, never a streaming prefix.
+/// Completed, client-visible output, never a streaming prefix.
 #[derive(Clone, Debug)]
 pub(crate) struct FinalizedAssistantOutput {
     pub(crate) item_id: String,
@@ -67,12 +43,8 @@ pub(super) fn assistant_message_text(message: &AgentMessageItem) -> String {
         .collect()
 }
 
-pub(crate) async fn finalize_non_tool_response_item(
-    sess: &Session,
-    contributor_policy: TurnItemContributorPolicy<'_>,
-    item: &ResponseItem,
-) -> Option<FinalizedTurnItem> {
-    let turn_item = handle_non_tool_response_item(sess, contributor_policy, item).await?;
+pub(crate) fn finalize_non_tool_response_item(item: &ResponseItem) -> Option<FinalizedTurnItem> {
+    let turn_item = handle_non_tool_response_item(item)?;
     let mut assistant_output = None;
     let (last_agent_message, defers_mailbox_delivery_to_next_turn) = match &turn_item {
         TurnItem::AgentMessage(agent_message) => {
@@ -103,11 +75,7 @@ pub(crate) async fn finalize_non_tool_response_item(
     })
 }
 
-pub(crate) async fn handle_non_tool_response_item(
-    sess: &Session,
-    contributor_policy: TurnItemContributorPolicy<'_>,
-    item: &ResponseItem,
-) -> Option<TurnItem> {
+pub(crate) fn handle_non_tool_response_item(item: &ResponseItem) -> Option<TurnItem> {
     let item_type = match item {
         ResponseItem::AdditionalTools { .. } => "additional_tools",
         ResponseItem::Message { .. } => "message",
@@ -136,7 +104,7 @@ pub(crate) async fn handle_non_tool_response_item(
         | ResponseItem::Reasoning { .. }
         | ResponseItem::ImageGenerationCall { .. } => {
             let mut turn_item = parse_turn_item(item)?;
-            finalize_turn_item(sess, contributor_policy, &mut turn_item).await;
+            join_assistant_message_text(&mut turn_item);
             Some(turn_item)
         }
         ResponseItem::FunctionCallOutput { .. }
@@ -149,15 +117,8 @@ pub(crate) async fn handle_non_tool_response_item(
     }
 }
 
-pub(crate) async fn finalize_turn_item(
-    sess: &Session,
-    contributor_policy: TurnItemContributorPolicy<'_>,
-    turn_item: &mut TurnItem,
-) {
-    if let TurnItemContributorPolicy::Run(turn_store) = contributor_policy {
-        apply_turn_item_contributors(sess, turn_store, turn_item).await;
-    }
-    if let TurnItem::AgentMessage(agent_message) = &mut *turn_item {
+fn join_assistant_message_text(turn_item: &mut TurnItem) {
+    if let TurnItem::AgentMessage(agent_message) = turn_item {
         let combined = assistant_message_text(agent_message);
         agent_message.content = vec![AgentMessageContent::Text { text: combined }];
     }

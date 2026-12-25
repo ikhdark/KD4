@@ -52,7 +52,6 @@ pub(super) async fn dispatch_logical_request(
     state: &mut TurnLoopState,
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
-    turn_extension_data: &Arc<codex_extension_api::ExtensionData>,
     step_context: &Arc<StepContext>,
     recorded_input: &RecordedInputOutcome,
     generation_id: ModelGenerationId,
@@ -207,7 +206,6 @@ pub(super) async fn dispatch_logical_request(
     Box::pin(run_sampling_request(
         Arc::clone(sess),
         Arc::clone(step_context),
-        Arc::clone(turn_extension_data),
         Arc::clone(turn_diff_tracker),
         client_session,
         &responses_metadata,

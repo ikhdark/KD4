@@ -490,7 +490,6 @@ pub(crate) fn run_turn<'a>(
                 &mut state,
                 &sess,
                 &turn_context,
-                &turn_extension_data,
                 &step_context,
                 &recorded_input,
                 generation_id,

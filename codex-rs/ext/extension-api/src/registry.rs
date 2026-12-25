@@ -7,7 +7,6 @@ use crate::ThreadLifecycleContributor;
 use crate::ToolContributor;
 use crate::ToolLifecycleContributor;
 use crate::TurnInputContributor;
-use crate::TurnItemContributor;
 use crate::TurnLifecycleContributor;
 
 /// Mutable registry used while hosts register typed runtime contributions.
@@ -27,7 +26,6 @@ impl<C: Sync> Default for ExtensionRegistryBuilder<C> {
                 turn_input_contributors: Vec::new(),
                 tool_contributors: Vec::new(),
                 tool_lifecycle_contributors: Vec::new(),
-                turn_item_contributors: Vec::new(),
             },
         }
     }
@@ -82,11 +80,6 @@ impl<C: Sync> ExtensionRegistryBuilder<C> {
         self.registry.tool_lifecycle_contributors.push(contributor);
     }
 
-    /// Registers one ordered turn-item contributor.
-    pub fn turn_item_contributor(&mut self, contributor: Arc<dyn TurnItemContributor>) {
-        self.registry.turn_item_contributors.push(contributor);
-    }
-
     /// Finishes construction and returns the immutable registry.
     pub fn build(self) -> ExtensionRegistry<C> {
         self.registry
@@ -103,7 +96,6 @@ pub struct ExtensionRegistry<C: Sync> {
     turn_input_contributors: Vec<Arc<dyn TurnInputContributor>>,
     tool_contributors: Vec<Arc<dyn ToolContributor>>,
     tool_lifecycle_contributors: Vec<Arc<dyn ToolLifecycleContributor>>,
-    turn_item_contributors: Vec<Arc<dyn TurnItemContributor>>,
 }
 
 impl<C: Sync> ExtensionRegistry<C> {
@@ -145,11 +137,6 @@ impl<C: Sync> ExtensionRegistry<C> {
     /// Returns the registered tool-lifecycle contributors.
     pub fn tool_lifecycle_contributors(&self) -> &[Arc<dyn ToolLifecycleContributor>] {
         &self.tool_lifecycle_contributors
-    }
-
-    /// Returns the registered ordered turn-item contributors.
-    pub fn turn_item_contributors(&self) -> &[Arc<dyn TurnItemContributor>] {
-        &self.turn_item_contributors
     }
 }
 

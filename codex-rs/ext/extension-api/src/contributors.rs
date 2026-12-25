@@ -3,7 +3,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use codex_context_fragments::ContextualUserFragment;
-use codex_protocol::items::TurnItem;
 use codex_tools::ToolCall;
 use codex_tools::ToolExecutor;
 
@@ -327,32 +326,5 @@ pub trait ToolLifecycleContributor: Send + Sync {
     /// Called after the tool call returns, is blocked, fails, or is cancelled.
     fn on_tool_finish<'a>(&'a self, _input: ToolFinishInput<'a>) -> ToolLifecycleFuture<'a> {
         Box::pin(std::future::ready(()))
-    }
-}
-
-/// Ordered post-processing contribution for one parsed turn item.
-///
-/// Implementations may mutate the item before it is emitted and may use the
-/// explicitly exposed thread- and turn-lifetime stores when they need durable
-/// extension-private state.
-pub trait TurnItemContributor: Send + Sync {
-    fn contribute<'a>(
-        &'a self,
-        thread_store: &'a ExtensionData,
-        turn_store: &'a ExtensionData,
-        item: &'a mut TurnItem,
-    ) -> ExtensionFuture<'a, Result<(), String>>;
-
-    /// Whether this contributor may rewrite assistant message text.
-    ///
-    /// Assistant text is streamed to clients as deltas before the item completes. A
-    /// contributor that rewrites that text would make the streamed deltas disagree with the
-    /// finalized item, so the runtime buffers deltas for such items and replays them to match
-    /// the contributed text instead. Contributors that only annotate non-text fields should
-    /// override this to `false` so their items keep streaming live.
-    ///
-    /// The default is conservative: an unaudited contributor is assumed to rewrite text.
-    fn mutates_assistant_text(&self) -> bool {
-        true
     }
 }

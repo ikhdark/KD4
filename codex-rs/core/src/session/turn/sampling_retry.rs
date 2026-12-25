@@ -77,7 +77,6 @@ pub(super) struct StreamInterruptionRecovery {
 pub(super) fn run_sampling_request<'a>(
     sess: Arc<Session>,
     mut step_context: Arc<StepContext>,
-    turn_store: Arc<codex_extension_api::ExtensionData>,
     turn_diff_tracker: SharedTurnDiffTracker,
     client_session: &'a mut ModelClientSession,
     responses_metadata: &'a CodexResponsesMetadata,
@@ -247,7 +246,6 @@ pub(super) fn run_sampling_request<'a>(
                 tool_runtime.clone(),
                 Arc::clone(&sess),
                 Arc::clone(&turn_context),
-                Arc::clone(&turn_store),
                 client_session,
                 responses_metadata,
                 Arc::clone(&turn_diff_tracker),

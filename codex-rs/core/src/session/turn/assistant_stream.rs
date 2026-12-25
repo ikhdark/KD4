@@ -13,7 +13,6 @@ use codex_protocol::protocol::ReasoningContentDeltaEvent;
 use codex_protocol::protocol::ReasoningRawContentDeltaEvent;
 
 use crate::invariants::error_or_panic;
-use crate::output_item_completion::TurnItemContributorPolicy;
 use crate::output_item_completion::handle_non_tool_response_item;
 use crate::output_item_completion::raw_assistant_output_text_from_item;
 use crate::session::session::Session;
@@ -23,24 +22,13 @@ use crate::session::turn_context::TurnContext;
 pub(super) struct StreamedItem {
     active_item: Option<TurnItem>,
     active_item_is_streaming_to_client: bool,
-    defer_streamed_turn_items_for_contributors: bool,
 }
 
 impl StreamedItem {
-    pub(super) fn new(sess: &Session) -> Self {
-        // S1: only a contributor that may rewrite assistant text forces buffering. Contributors
-        // that just annotate non-text fields keep true streaming, and buffered items still replay
-        // their finalized text as a delta before completion.
-        let defer_streamed_turn_items_for_contributors = sess
-            .services
-            .extensions
-            .turn_item_contributors()
-            .iter()
-            .any(|contributor| contributor.mutates_assistant_text());
+    pub(super) fn new() -> Self {
         Self {
             active_item: None,
             active_item_is_streaming_to_client: false,
-            defer_streamed_turn_items_for_contributors,
         }
     }
 
@@ -51,18 +39,11 @@ impl StreamedItem {
         mut item: ResponseItem,
     ) {
         assign_missing_streamed_response_item_id(&mut item, /*active_item*/ None);
-        if let Some(turn_item) = handle_non_tool_response_item(
-            sess.as_ref(),
-            TurnItemContributorPolicy::Skip,
-            &item,
-        )
-        .await
-        {
+        if let Some(turn_item) = handle_non_tool_response_item(&item) {
             let mut turn_item = turn_item;
-            let stream_item_to_client = !self.defer_streamed_turn_items_for_contributors
-                && crate::output_item_completion::deferred_final_output(
-                    turn_context, &turn_item,
-                ).is_none();
+            let stream_item_to_client = crate::output_item_completion::deferred_final_output(
+                turn_context, &turn_item,
+            ).is_none();
             if stream_item_to_client
                 && let TurnItem::AgentMessage(agent_message) = &mut turn_item
                 && let Some(text) = raw_assistant_output_text_from_item(&item)

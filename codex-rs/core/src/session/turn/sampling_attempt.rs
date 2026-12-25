@@ -123,7 +123,6 @@ pub(super) fn try_run_sampling_request<'a>(
     tool_runtime: ToolCallRuntime,
     sess: Arc<Session>,
     turn_context: Arc<TurnContext>,
-    turn_store: Arc<codex_extension_api::ExtensionData>,
     client_session: &'a mut ModelClientSession,
     responses_metadata: &'a CodexResponsesMetadata,
     turn_diff_tracker: SharedTurnDiffTracker,
@@ -253,7 +252,7 @@ pub(super) fn try_run_sampling_request<'a>(
             .as_ref()
             .map(ToString::to_string)
             .unwrap_or_else(|| "default".to_string());
-        let mut streamed = StreamedItem::new(&sess);
+        let mut streamed = StreamedItem::new();
         let waiting_tool_cancellation_token = cancellation_token.child_token();
         let receiving_span = trace_span!(target: "codex_core::session::turn", "receiving_stream");
         let mut model_stream_processing_handoff: Option<TurnTimingGuard> = None;
@@ -406,7 +405,6 @@ pub(super) fn try_run_sampling_request<'a>(
                     let mut ctx = HandleOutputCtx {
                         sess: sess.clone(),
                         turn_context: turn_context.clone(),
-                        turn_store: Arc::clone(&turn_store),
                         tool_runtime: tool_runtime.clone(),
                         cancellation_token: cancellation_token.child_token(),
                         waiting_tool_cancellation_token: waiting_tool_cancellation_token.clone(),

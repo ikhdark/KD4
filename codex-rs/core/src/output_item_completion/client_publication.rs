@@ -57,7 +57,7 @@ pub(crate) async fn publish_deferred_final_output(
     }
 }
 
-/// An item that never streamed (including contributor rewrites) needs a
+/// An item that never streamed needs a
 /// synthetic start. Clients append the finalized delta to the start, so
 /// never include that same text in both notifications.
 pub(crate) async fn emit_synthetic_item_start(
