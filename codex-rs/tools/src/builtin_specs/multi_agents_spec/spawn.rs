@@ -13,6 +13,24 @@ use serde_json::Value;
 const SPAWN_AGENT_SERVICE_TIER_OVERRIDE_DESCRIPTION: &str =
     "Optional worker service tier: omit for Standard on read-only workers or to inherit the root's live tier on writable workers when supported. `default` selects Standard; `priority` selects Fast. Set only when requested; an explicit override remains local to this worker.";
 
+const SPAWN_AGENT: &str = concat!(
+    r#"Root only. Starts a worker in the shared checkout; follow the delegation policy. task_name "task_3" creates `/root/task_3`, and either name addresses it. "#,
+    "A registered task name wins over a compact UUID; use a hyphenated UUID for a concrete thread. ",
+    "The typed assignment is the worker's only input: no conversation is inherited, so put every fact and user restriction it needs in the assignment. ",
+    "Model and reasoning effort are inherited; name no role, model or effort.\n",
+    "An assignment that edits files needs a nonempty write_scope and a source_inspection criterion for a file in it. ",
+    "Never infer write authority from natural-language instructions. ",
+    "Read-only work has write_scope [] and a nonempty read_scope, and must stay free of writes, including indirect ones. ",
+    "Use report_only criteria for findings and for permitted builds, benchmarks and other checks, and ask for raw evidence and exact inputs.\n",
+    r#"Complete accepted call: {"operation":"spawn","arguments":{"task_name":"fix_parser","assignment":{"objective":"<outcome>","read_scope":[{"path":"src/parser.rs"}],"write_scope":[{"path":"src/parser.rs"}],"acceptance_criteria":[{"id":"edit","text":"<observable result>","evidence_policy":{"kind":"source_inspection","required_evidence":"inspect:src/parser.rs"}},{"id":"findings","text":"<what to report>","evidence_policy":{"kind":"report_only"}}],"stop_condition":"<when to stop>"}}}"#,
+    "\nFor several workers pass arguments.assignments, an array of these argument objects without the operation wrapper. ",
+    "Results come in input order as spawned with result, or failed with tool_failure. ",
+    "A refusal does not undo its siblings: never replay the batch or relaunch a success, and reconcile an uncertain attempt before a retry.\n",
+    "The host delivers each worker's terminal outcome to you; one that did not complete may carry only the receipt's summary, blockers and next_action. ",
+    "Take a completion up in your next substantive step, not in a round of its own. ",
+    "Overlap warnings are advisory, never proof of redundancy or completion.",
+);
+
 #[derive(Debug, Clone, Default)]
 pub struct SpawnAgentToolOptions {
     pub hide_agent_metadata: bool,
@@ -76,7 +94,7 @@ fn spawn_agent_common_properties_v2() -> BTreeMap<String, JsonSchema> {
         ("assignment".into(), typed_assignment_schema()),
         (
             "cwd".into(),
-            JsonSchema::string(Some("Optional absolute local repository directory for this child. Use it when the parent is projectless or targets another already-authorized repository. Assignment scopes remain repository-relative. Omit to inherit the selected environment's cwd. This does not add workspace roots or broaden inherited permissions.".into())),
+            JsonSchema::string(Some("Optional absolute local repository directory for this child. Use it when the parent is projectless or targets another already-authorized repository. Assignment scopes then lie in that repository. Omit to inherit the selected environment's cwd. This does not add workspace roots or broaden inherited permissions.".into())),
         ),
         (
             "service_tier".to_string(),
@@ -89,37 +107,11 @@ fn spawn_agent_common_properties_v2() -> BTreeMap<String, JsonSchema> {
 
 // Keep tool/assignment mechanics here; audit policy belongs to the base instructions,
 // and assignment guidance belongs to protocol/src/agent_execution_guidance.rs.
-fn spawn_agent_tool_description_v2(
-    usage_hint_text: Option<String>,
-) -> String {
-    let tool_description = r#"
-        Root only: agent_control/spawn with task_name "task_3" creates `/root/task_3`. The root can use either name; peers can message it by either.
-Registered leaf names take precedence over compact UUIDs; use a hyphenated UUID to select a concrete thread unambiguously.
-Every new worker receives a durable task binding and a typed task capsule as its sole structured bootstrap. No parent conversation or conversation-derived capability selection is inherited. Include relevant facts and restrictions in the assignment, bind evidence in the criteria, and use `relevant_handles` for scoped file or symbol references.
-Complete accepted worker call; replace the values and add optional fields only when needed: {"operation":"spawn","arguments":{"task_name":"fix_parser","assignment":{"objective":"<outcome>","read_scope":[{"path":"src/parser.rs","recursive":false}],"write_scope":[{"path":"src/parser.rs","recursive":false}],"acceptance_criteria":[{"id":"edit","text":"<observable result>","evidence_policy":{"kind":"source_inspection","required_evidence":"inspect:src/parser.rs"}}],"required_evidence":["inspect:src/parser.rs"],"stop_condition":"<when to stop>"}}}
-Complete accepted read-only call: {"operation":"spawn","arguments":{"task_name":"inspect_parser","assignment":{"objective":"Identify which parser path consumes the input","read_scope":[{"path":"src/parser.rs","recursive":false}],"write_scope":[],"acceptance_criteria":[{"id":"path","text":"Report the consumer and its source location","evidence_policy":{"kind":"report_only"}}],"required_evidence":[],"stop_condition":"Stop when the caller-to-consumer path is identified"}}}
-Workers inherit the root turn's active model and reasoning effort at spawn. Do not specify a role, model or effort.
-Follow the delegation policy and the applicable assignment restrictions.
-Every task requires a typed `assignment`. Include the task type, scope, exclusions, detection criteria, user restrictions, evidence, and stop condition in the contract. For a general read-only task, use a nonempty `read_scope` and `write_scope: []`; use criterion-specific evidence policies, including `report_only` for narrative findings. Writable work requires explicit write scopes and owned source-inspection evidence policies. Never infer write authority from natural-language instructions. Assign permitted worker-run builds, benchmarks and verification as additional `report_only` criteria when not covered by native input-bound evidence; ask for raw evidence and exact inputs. Native source acquisition is not semantic acceptance; root owns integration and acceptance.
-Use direct agent_control calls, never Code Mode.
-For a batch, pass arguments.assignments: a nonempty array of complete single-spawn argument objects, not operation wrappers.
-Each item goes through normal admission; results are in input order, with status spawned and result or failed and tool_failure.
-An individual refusal does not roll back siblings.
-Retain successes; never replay the whole batch or relaunch successes.
-Reconcile uncertain attempts before any retry.
-Matching spawn hooks require individual calls so each launch is checked separately.
-Integrate completions with the next substantive step/final, not an acknowledgment-only model round.
-Workers may message peers but cannot spawn children or message ancestors. The host delivers terminal outcomes to root. Completed reports can include final prose; for other typed outcomes rely on the receipt summary, blockers and next_action.
-For each worker supply `task_name` and a valid typed `assignment`; invalid contracts are rejected before execution. Workers can run commands and manage their own processes under inherited permissions, approval and validation policy. Commands are not OS-confined to assignment scopes. Keep read-only assignments free of writes, including indirect ones; route checks that write to an authorized owner. Writable workers use the scope-checked patch owner, submit native assignment-specific evidence and an exact scoped change declaration; root independently reviews acceptance. The returned assignment_id and attempt_id identify the initial attempt; overlap warnings are advisory, never redundancy or completion proof."#;
-
-    if let Some(usage_hint_text) = usage_hint_text {
-        return format!(
-            r#"
-        {tool_description}
-{usage_hint_text}"#
-        );
+fn spawn_agent_tool_description_v2(usage_hint_text: Option<String>) -> String {
+    match usage_hint_text {
+        Some(usage_hint_text) => format!("{SPAWN_AGENT}\n{usage_hint_text}"),
+        None => SPAWN_AGENT.to_owned(),
     }
-    tool_description.to_owned()
 }
 
 pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(hide_agent_metadata: bool) -> Value {

@@ -144,6 +144,16 @@ impl AcceptanceCriterion {
     }
 }
 
+/// The native evidence an assignment requires is what its criteria bind, in order and once each.
+pub fn required_evidence_of(criteria: &[AcceptanceCriterion]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    criteria.iter()
+        .filter_map(|criterion| criterion.evidence_policy.required_evidence.as_deref())
+        .filter(|required| seen.insert(*required))
+        .map(str::to_owned)
+        .collect()
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssignmentDraft {

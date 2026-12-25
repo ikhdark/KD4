@@ -8,6 +8,8 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::path::Component;
 use std::path::Path;
+use std::path::PathBuf;
+use std::path::Prefix;
 
 use crate::StoreError;
 use crate::StoreResult;
@@ -62,7 +64,7 @@ pub fn normalize_repo_scopes(
     let mut normalized = Vec::with_capacity(scopes.len());
 
     for scope in scopes {
-        let path = normalize_lexically(&scope.path)?;
+        let path = normalize_declared_path(&canonical_root, &scope.path)?;
         let path = canonical_relative_identity(&canonical_root, &path)?;
         normalized.push(RepoScope {
             path,
@@ -91,7 +93,7 @@ pub fn normalize_repo_scopes(
 
 pub fn normalize_repo_path(repo_root: &Path, path: &str) -> StoreResult<String> {
     let canonical_root = std::fs::canonicalize(repo_root)?;
-    let normalized = normalize_lexically(path)?;
+    let normalized = normalize_declared_path(&canonical_root, path)?;
     canonical_relative_identity(&canonical_root, &normalized)
 }
 
@@ -113,6 +115,76 @@ pub(crate) fn require_normalized_write_path(path: &str) -> StoreResult<()> {
         )));
     }
     Ok(())
+}
+
+/// A declared path may be absolute when it lies inside the repository, and may contain
+/// "." components: both name exactly one repository path. Traversal and any path outside
+/// the repository stay refusals. Patch endpoints do not come through here.
+fn normalize_declared_path(canonical_root: &Path, path: &str) -> StoreResult<String> {
+    let declared = Path::new(path);
+    if path.trim().is_empty() {
+        return normalize_lexically(path);
+    }
+    let inside = if declared.is_absolute() {
+        strip_repository_root(canonical_root, declared).ok_or_else(|| {
+            StoreError::InvalidScope(format!("absolute scope path is outside the repository: {path}"))
+        })?
+    } else {
+        declared.to_path_buf()
+    };
+    let named = inside.components()
+        .filter(|component| *component != Component::CurDir)
+        .collect::<PathBuf>();
+    if named.as_os_str().is_empty() {
+        return Ok(".".to_string());
+    }
+    let named = named.to_str().ok_or_else(|| {
+        StoreError::InvalidScope(format!("scope path is not valid Unicode: {path}"))
+    })?;
+    normalize_lexically(named)
+}
+
+/// Compares the root without regard to case, as callers spell drive letters and folders
+/// differently. A spelling that differs must still resolve to the same directory, because
+/// a Windows folder can be case-sensitive.
+fn strip_repository_root(canonical_root: &Path, path: &Path) -> Option<PathBuf> {
+    let mut rest = path.components();
+    let mut spelled = PathBuf::new();
+    let mut exact = true;
+    for expected in canonical_root.components() {
+        let actual = rest.next()?;
+        let same = match (expected, actual) {
+            (Component::Prefix(expected), Component::Prefix(actual)) => {
+                volume(expected.kind())? == volume(actual.kind())?
+            }
+            (Component::RootDir, Component::RootDir) => true,
+            (Component::Normal(expected), Component::Normal(actual)) => {
+                exact &= expected == actual;
+                expected == actual
+                    || expected.to_str()?.to_lowercase() == actual.to_str()?.to_lowercase()
+            }
+            _ => false,
+        };
+        if !same {
+            return None;
+        }
+        spelled.push(actual);
+    }
+    (exact || std::fs::canonicalize(&spelled).is_ok_and(|resolved| resolved == canonical_root))
+        .then(|| rest.as_path().to_path_buf())
+}
+
+/// The volume of a path prefix, the same for its ordinary and its verbatim spelling.
+fn volume(prefix: Prefix<'_>) -> Option<String> {
+    match prefix {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            Some(char::from(letter).to_ascii_lowercase().to_string())
+        }
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            Some(format!("{}/{}", server.to_str()?, share.to_str()?).to_lowercase())
+        }
+        _ => None,
+    }
 }
 
 fn normalize_lexically(path: &str) -> StoreResult<String> {
