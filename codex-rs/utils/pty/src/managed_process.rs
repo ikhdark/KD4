@@ -106,13 +106,6 @@ impl ManagedRootProcess {
         resume_process(process.as_handle(), pid, nt_resume_process(), before_resume)
     }
 
-    /// Prevent descendant launchers from escaping this root's Windows job.
-    /// Configure this before attaching and resuming the root.
-    #[cfg(windows)]
-    pub fn require_descendant_containment(&self) -> io::Result<()> {
-        self.job.require_descendant_containment()
-    }
-
     /// Bind the observation only after successful attachment of a suspended root.
     #[cfg(windows)]
     pub fn bind_contained_root(&self, root: &crate::process_observation::ObservedProcess) {
