@@ -26,11 +26,13 @@ mod types;
 
 pub use error::ThreadStoreError;
 pub use error::ThreadStoreResult;
+pub use error::unsupported_operation;
 pub use live_thread::LiveThread;
 pub use live_thread::LiveThreadInitGuard;
 pub use local::LocalThreadStore;
 pub use local::LocalThreadStoreConfig;
 pub use local::StagedThreadDelete;
+pub use local::THREAD_INDEX_BUILDING;
 pub use local::thread_mailbox_path;
 pub use thread_name::normalize_thread_name;
 pub use types::ArchiveThreadParams;

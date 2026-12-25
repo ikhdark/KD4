@@ -3,6 +3,7 @@
 use super::*;
 use codex_protocol::error::Result as CodexResult;
 use crate::session::SteerInputError;
+use crate::session::TURN_START_ID_NEEDS_INPUT;
 use crate::session::TurnInput;
 use crate::session::session::SessionSettingsUpdate;
 use codex_protocol::protocol::ThreadSettingsOverrides;
@@ -92,7 +93,7 @@ pub(in crate::session) async fn user_input_or_turn_inner(
     {
         drop(permit);
         let _ = admission.send(Err(CodexErr::InvalidRequest(
-            "turn/start input must not be empty with clientUserMessageId".into(),
+            TURN_START_ID_NEEDS_INPUT.into(),
         )));
         return;
     }

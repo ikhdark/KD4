@@ -23,6 +23,7 @@ pub use device_code_auth::prepare_device_code_login;
 pub use device_code_auth::request_device_code;
 pub use device_code_auth::run_device_code_login;
 pub use oauth_login::ServerOptions;
+pub use server::LOGIN_INCOMPLETE;
 pub use server::LoginServer;
 pub use server::ShutdownHandle;
 pub use server::run_login_server_async;

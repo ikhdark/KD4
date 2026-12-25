@@ -18,6 +18,7 @@ mod update_thread_metadata;
 
 pub use delete_thread::StagedThreadDelete;
 pub use delete_thread::thread_mailbox_path;
+pub use projects::THREAD_INDEX_BUILDING;
 
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::RolloutItem;

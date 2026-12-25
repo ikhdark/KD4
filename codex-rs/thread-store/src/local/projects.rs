@@ -12,6 +12,9 @@ use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::UpdateProjectParams;
 use crate::UpdatedProject;
+use codex_state::THREAD_NOT_FOUND;
+
+pub const THREAD_INDEX_BUILDING: &str = "thread index is still being built; retry shortly";
 
 pub(super) async fn list_projects(
     store: &LocalThreadStore,
@@ -77,10 +80,10 @@ pub(super) async fn create_project(
             // Let the transactional owner preserve existing-row and idempotent
             // successes. Only an actual missing valid ID needs a coverage error.
             if !coverage_certified
-                && error.to_string().strip_prefix("thread not found: ")
+                && error.to_string().strip_prefix(THREAD_NOT_FOUND).and_then(|rest| rest.strip_prefix(": "))
                     .is_some_and(|id| codex_protocol::ThreadId::from_string(id).is_ok())
             {
-                internal("thread index is still being built; retry shortly")
+                internal(THREAD_INDEX_BUILDING)
             } else {
                 project_idempotency_error(error)
             }

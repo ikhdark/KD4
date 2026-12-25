@@ -30,6 +30,7 @@ use crate::success_page::LoginSuccessRedirect;
 use crate::success_page::compose_success_url;
 use crate::token_exchange::exchange_code_for_tokens;
 use super::CallbackResponse;
+use super::LOGIN_INCOMPLETE;
 
 pub(super) fn callback_response(status: StatusCode, body: impl Into<Bytes>) -> CallbackResponse {
     let mut response = Response::new(Full::new(body.into()));
@@ -234,7 +235,7 @@ pub(super) async fn process_request(
             // callback, after credentials are persisted, may enable local completion.
             if !callback_completed {
                 return HandledRequest::Response(
-                    text_response(StatusCode::FORBIDDEN, "Login was not completed"),
+                    text_response(StatusCode::FORBIDDEN, LOGIN_INCOMPLETE),
                 );
             }
             let use_streamlined_success = parsed_url

@@ -34,6 +34,9 @@ pub use manifest_fallback::MarketplacePluginManifestFallback;
 use layout::supported_marketplace_manifest_path;
 use manifest_fallback::marketplace_plugin_manifest_fallback;
 
+pub const MARKETPLACE_MANIFEST_MISSING: &str =
+    "marketplace root does not contain a supported manifest";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedMarketplacePlugin {
     pub plugin_id: PluginId,
@@ -256,7 +259,7 @@ pub fn validate_marketplace_root(root: &Path) -> Result<String, MarketplaceError
     let Some(path) = find_marketplace_manifest_path(root) else {
         return Err(MarketplaceError::InvalidMarketplaceFile {
             path: root.to_path_buf(),
-            message: "marketplace root does not contain a supported manifest".to_string(),
+            message: MARKETPLACE_MANIFEST_MISSING.to_string(),
         });
     };
     let marketplace = load_raw_marketplace_manifest(&path)?;

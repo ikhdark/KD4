@@ -22,7 +22,7 @@ pub use input::{
     is_image_close_tag_text, is_image_open_tag_text, is_local_image_close_tag_text,
     is_local_image_open_tag_text, local_image_content_items_from_acquired_bytes,
     local_image_content_items_with_label_number, local_image_label_text,
-    local_image_open_tag_text_with_path, local_path_context_fits,
+    LOCAL_PATH_CONTEXT_EXCEEDED, local_image_open_tag_text_with_path, local_path_context_fits,
     attachment_locator, attachment_locators_fit, attachment_locator_estimate,
 };
 pub use permission_profiles::{

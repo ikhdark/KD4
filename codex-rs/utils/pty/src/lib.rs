@@ -35,6 +35,7 @@ pub use stdin::StdinPayload;
 pub use stdin::StdinSendError;
 pub use stdin::StdinSender;
 pub use stdin::stdin_channel;
+pub use stdin::stdin_chunk_too_large;
 
 pub use launch::NativeLaunch;
 #[cfg(windows)]
@@ -59,6 +60,7 @@ pub use process::ProcessSignal;
 pub use process::SpawnedProcess;
 pub use process::StdinCloseReceipt;
 pub use process::StdinCloseResult;
+pub use process::TERMINAL_HALF_CLOSE_REFUSED;
 /// Terminal size in character cells used for PTY spawn and resize operations.
 pub use process::TerminalSize;
 #[cfg(windows)]

@@ -50,7 +50,7 @@ pub(crate) enum UnifiedExecError {
     StdinModeRefused { message: &'static str },
     #[error("stdin admission deadline expired; no input was queued")]
     StdinQueueTimeout,
-    #[error("stdin chunk contains {actual} bytes; limit is {limit} bytes; input was not accepted")]
+    #[error("{}", codex_utils_pty::stdin_chunk_too_large(.actual, .limit))]
     StdinInputTooLarge { actual: usize, limit: usize },
     #[error(
         "stdin is closed for this session; input was not delivered. Start commands needing input with pipe_stdin=true or tty=true. A closed pipe cannot be reopened; rerunning may repeat effects."

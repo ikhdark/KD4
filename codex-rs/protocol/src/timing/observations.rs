@@ -22,7 +22,7 @@ pub mod structural;
 
 pub use async_lanes::{
     AgentJoinObservation, AgentJoinState, ClientRenderReceipt, CoreTerminalOutcome,
-    DurableRolloutSpan, Span, TerminalPhase, TerminalSpan, drain_after_normal_shutdown,
+    DurableRolloutSpan, JOURNAL_DRAIN_UNCONFIRMED, Span, TerminalPhase, TerminalSpan, drain_after_normal_shutdown,
     enqueue_runtime, prepare_runtime_async_lane, prepare_terminal_lane, record_agent_joined,
     record_core_terminal, runtime_async_enabled, terminal_enabled,
 };

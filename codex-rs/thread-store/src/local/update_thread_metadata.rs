@@ -10,6 +10,7 @@ use codex_rollout::read_session_meta_line;
 use codex_rollout::state_integration::apply_archive_hint;
 use codex_rollout::state_integration::normalize_cwd_for_state_db;
 use codex_state::ExplicitThreadGitFields;
+use codex_state::PROJECT_NOT_FOUND;
 use codex_state::ThreadGitCompatibilityRecord;
 use codex_state::ThreadMetadata;
 use codex_state::thread_metadata_codec;
@@ -538,7 +539,7 @@ async fn apply_metadata_update_with_compatibility(
             };
             let recency = advance_recency_at.filter(|_| has_existing);
             let map_sqlite_error = |message: String| {
-                if message.contains("project not found") || message.contains("is archived") {
+                if message.contains(PROJECT_NOT_FOUND) || message.contains("is archived") {
                     ThreadStoreError::InvalidRequest { message }
                 } else if name_update {
                     ThreadStoreError::Internal {

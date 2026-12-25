@@ -10,6 +10,11 @@ pub(crate) fn thread_store_io_error(err: std::io::Error) -> ThreadStoreError {
     }
 }
 
+/// What clients read when a store cannot do an operation.
+pub fn unsupported_operation(operation: &str) -> String {
+    format!("{operation} is not supported yet")
+}
+
 /// Why a thread-store operation failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ThreadStoreError {

@@ -18,6 +18,7 @@ pub use error_codes::METHOD_NOT_FOUND_ERROR_CODE;
 pub use overload::OVERLOADED_ERROR_CODE;
 pub use overload::OverloadErrorData;
 pub use overload::OverloadReason;
+pub use overload::SERVER_OVERLOADED_RETRY;
 pub use overload::overloaded_error;
 pub(crate) use request_id::MAX_JAVASCRIPT_SAFE_INTEGER;
 pub use request_id::RequestId;

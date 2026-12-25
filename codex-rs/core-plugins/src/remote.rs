@@ -92,6 +92,7 @@ pub use share::delete_remote_plugin_share;
 pub use share::list_remote_plugin_shares;
 pub use share::load_plugin_share_remote_ids_by_local_path;
 pub use share::save_remote_plugin_share;
+pub use share::share_path_mapping_failed;
 pub use share::update_remote_plugin_share_targets;
 pub use catalog_error::RemotePluginCatalogError;
 pub use marketplace_names::REMOTE_CREATED_BY_ME_MARKETPLACE_DISPLAY_NAME;

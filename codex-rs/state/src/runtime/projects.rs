@@ -25,6 +25,18 @@ const PROJECT_SELECT: &str = "SELECT projects.*,
      WHERE project_id = projects.id AND archived = 0) AS recency_at_ms
     FROM projects";
 
+/// Callers recognize these two refusals by their text.
+pub const THREAD_NOT_FOUND: &str = "thread not found";
+pub const PROJECT_NOT_FOUND: &str = "project not found";
+
+pub fn thread_not_found(thread_id: &impl std::fmt::Display) -> String {
+    format!("{THREAD_NOT_FOUND}: {thread_id}")
+}
+
+pub fn project_not_found(project_id: &impl std::fmt::Display) -> String {
+    format!("{PROJECT_NOT_FOUND}: {project_id}")
+}
+
 impl StateRuntime {
     pub async fn list_projects(
         &self,
@@ -237,7 +249,7 @@ impl StateRuntime {
         let destination: (i64, String) = if let Some(before_id) = before_project_id {
             let before_position = project_position(&mut tx, before_id)
                 .await?
-                .ok_or_else(|| anyhow::anyhow!("before project not found: {before_id}"))?;
+                .ok_or_else(|| anyhow::anyhow!("before {}", project_not_found(&before_id)))?;
             if current > (before_position, before_id) {
                 (before_position, before_id.to_string())
             } else {
@@ -436,7 +448,7 @@ async fn assign_project_threads(
                 .into_iter()
                 .collect();
             if let Some(thread_id) = chunk.iter().find(|id| !existing.contains(*id)) {
-                anyhow::bail!("thread not found: {thread_id}");
+                anyhow::bail!("{}", thread_not_found(thread_id));
             }
         }
     }

@@ -33,6 +33,7 @@ pub use local_image::local_image_open_tag_text_with_path;
 pub use local_path_context::attachment_locator;
 pub use local_path_context::attachment_locator_estimate;
 pub use local_path_context::attachment_locators_fit;
+pub use local_path_context::LOCAL_PATH_CONTEXT_EXCEEDED;
 pub use local_path_context::local_path_context_fits;
 use local_path_context::LOCAL_PATH_CONTEXT_METADATA_OMISSION;
 use local_path_context::LocalPathDemand;

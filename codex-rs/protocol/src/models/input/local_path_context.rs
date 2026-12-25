@@ -166,6 +166,10 @@ pub fn attachment_locators_fit<'a>(items: impl Iterator<Item = (&'a Path, usize)
     true
 }
 
+/// Refuses submitted documents that `local_path_context_fits` rejects.
+pub const LOCAL_PATH_CONTEXT_EXCEEDED: &str =
+    "Attachment locators exceed context budget; split the document set";
+
 /// Do not admit a preview if the shared context allocator would elide its locator.
 pub fn local_path_context_fits(items: &[UserInput]) -> bool {
     ResponseInputItem::local_path_content_fits(items.iter().filter_map(|item| match item {

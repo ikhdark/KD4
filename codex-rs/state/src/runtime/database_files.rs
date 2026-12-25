@@ -7,6 +7,10 @@ use crate::LOGS_DB_FILENAME;
 use crate::STATE_DB_FILENAME;
 use crate::telemetry::DbKind;
 
+/// Name the databases in diagnostics; callers tell them apart by these.
+pub const STATE_DB_LABEL: &str = "state DB";
+pub const LOG_DB_LABEL: &str = "log DB";
+
 #[derive(Clone, Copy)]
 pub(super) struct RuntimeDbSpec {
     pub(super) label: &'static str,
@@ -23,7 +27,7 @@ impl RuntimeDbSpec {
 }
 
 pub(super) const STATE_DB: RuntimeDbSpec = RuntimeDbSpec {
-    label: "state DB",
+    label: STATE_DB_LABEL,
     filename: STATE_DB_FILENAME,
     kind: DbKind::State,
     open_phase: "open_state",
@@ -31,7 +35,7 @@ pub(super) const STATE_DB: RuntimeDbSpec = RuntimeDbSpec {
 };
 
 pub(super) const LOGS_DB: RuntimeDbSpec = RuntimeDbSpec {
-    label: "log DB",
+    label: LOG_DB_LABEL,
     filename: LOGS_DB_FILENAME,
     kind: DbKind::Logs,
     open_phase: "open_logs",

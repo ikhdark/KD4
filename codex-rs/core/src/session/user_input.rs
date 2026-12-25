@@ -17,7 +17,7 @@ pub enum SteerInputError {
 }
 
 impl SteerInputError {
-    pub(super) fn to_error_event(&self) -> ErrorEvent {
+    pub fn to_error_event(&self) -> ErrorEvent {
         match self {
             Self::IdempotencyConflict => ErrorEvent {
                 message: "clientUserMessageId was already used with different steering contents".into(),

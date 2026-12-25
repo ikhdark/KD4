@@ -215,15 +215,17 @@ fn is_checkout_supported_share_marketplace(marketplace_name: &str) -> bool {
     )
 }
 
+pub fn share_path_mapping_failed(err: &impl std::fmt::Display) -> String {
+    format!("failed to load plugin share local path mapping: {err}")
+}
+
 fn load_share_local_paths_for_checkout(
     codex_home: &Path,
 ) -> Result<BTreeMap<String, AbsolutePathBuf>, RemotePluginCatalogError> {
     match local_paths::load_plugin_share_local_paths(codex_home) {
         Ok(paths) => Ok(paths),
         Err(err) if err.kind() == io::ErrorKind::InvalidData => Ok(BTreeMap::new()),
-        Err(err) => Err(RemotePluginCatalogError::UnexpectedResponse(format!(
-            "failed to load plugin share local path mapping: {err}"
-        ))),
+        Err(err) => Err(RemotePluginCatalogError::UnexpectedResponse(share_path_mapping_failed(&err))),
     }
 }
 

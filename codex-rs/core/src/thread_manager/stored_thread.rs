@@ -83,15 +83,17 @@ impl ThreadManagerState {
     }
 }
 
+pub fn missing_persisted_history(thread_id: &impl std::fmt::Display) -> String {
+    format!("thread {thread_id} did not include persisted history")
+}
+
 pub(super) fn stored_thread_to_initial_history(
     stored_thread: StoredThread,
     rollout_path: Option<PathBuf>,
 ) -> CodexResult<InitialHistory> {
     let thread_id = stored_thread.thread_id;
     let history = stored_thread.history.ok_or_else(|| {
-        CodexErr::Fatal(format!(
-            "thread {thread_id} did not include persisted history"
-        ))
+        CodexErr::Fatal(missing_persisted_history(&thread_id))
     })?;
     Ok(resumable_history(thread_id, history, rollout_path.or(stored_thread.rollout_path)))
 }

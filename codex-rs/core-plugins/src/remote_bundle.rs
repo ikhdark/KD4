@@ -246,6 +246,10 @@ pub async fn download_and_install_remote_plugin_bundle(
         .await
 }
 
+pub fn remote_cache_mutation_failed(error: &impl std::fmt::Display) -> String {
+    format!("failed to acquire remote plugin cache mutation: {error}")
+}
+
 async fn acquire_install_mutation(
     codex_home: &Path,
     bundle: &ValidatedRemotePluginBundle,
@@ -257,9 +261,7 @@ async fn acquire_install_mutation(
     )
     .await
     .map_err(|error| {
-        RemotePluginBundleInstallError::InvalidBundle(format!(
-            "failed to acquire remote plugin cache mutation: {error}"
-        ))
+        RemotePluginBundleInstallError::InvalidBundle(remote_cache_mutation_failed(&error))
     })
 }
 

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use tokio::sync::watch;
+pub use out_of_band::OUT_OF_BAND_LEASE_EXISTS;
 pub use out_of_band::OutOfBandElicitationLeaseId;
 pub(crate) use out_of_band::OutOfBandElicitationLeases;
 

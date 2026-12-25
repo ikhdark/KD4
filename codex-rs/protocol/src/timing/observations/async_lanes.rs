@@ -25,6 +25,9 @@ pub use terminal::{
     terminal_enabled,
 };
 
+/// Logged by the caller of `drain_after_normal_shutdown` when it returns false.
+pub const JOURNAL_DRAIN_UNCONFIRMED: &str = "runtime observation journal drain was not confirmed";
+
 // One atomic reserves the global receipt sequence and a bounded async lane
 // ticket together. A ticket orders rows even if a producer is descheduled
 // before sending. Keep the two lane cursors and close/drain bits below the sequence.

@@ -263,7 +263,7 @@ impl Session {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ThreadSettingsUpdateError {
+pub enum ThreadSettingsUpdateError {
     #[error("invalid thread settings override: {0}")]
     Invalid(#[from] codex_config::ConstraintError),
     #[error("failed to persist thread settings override: {0}")]

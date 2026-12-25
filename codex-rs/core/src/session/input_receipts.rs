@@ -8,6 +8,11 @@ use serde::Serialize;
 pub(super) use codex_protocol::user_input::InputReceiptKind as ReceiptKind;
 pub(super) use recovery::restore_interrupted_steer_artifacts;
 
+pub const TURN_START_ID_REUSED: &str =
+    "clientUserMessageId was already used with different turn/start contents";
+pub const TURN_START_ID_NEEDS_INPUT: &str =
+    "turn/start input must not be empty with clientUserMessageId";
+
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
@@ -143,7 +148,7 @@ impl Session {
                 ));
             }
             if receipt.fingerprint != fingerprint {
-                return Err(CodexErr::InvalidRequest("clientUserMessageId was already used with different turn/start contents".into()));
+                return Err(CodexErr::InvalidRequest(TURN_START_ID_REUSED.into()));
             }
             return Ok(Some(receipt.turn_id));
         }

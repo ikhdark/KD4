@@ -54,13 +54,15 @@ impl<T> fmt::Display for StdinSendError<T> {
         match self {
             Self::Closed(_) => f.write_str("channel closed"),
             Self::TooLarge { actual, limit, .. } => {
-                write!(
-                    f,
-                    "stdin chunk contains {actual} bytes; limit is {limit} bytes; input was not accepted"
-                )
+                f.write_str(&stdin_chunk_too_large(actual, limit))
             }
         }
     }
+}
+
+/// The refusal of a chunk over the limit, for callers that check the size before sending.
+pub fn stdin_chunk_too_large(actual: &impl fmt::Display, limit: &impl fmt::Display) -> String {
+    format!("stdin chunk contains {actual} bytes; limit is {limit} bytes; input was not accepted")
 }
 
 impl<T> std::error::Error for StdinSendError<T> {}

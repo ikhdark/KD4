@@ -14,6 +14,9 @@ use ts_rs::TS;
 
 use crate::protocol::v2::shared::v2_enum_from_core;
 
+const KNOWN_VARIANT_PAYLOAD_INVALID: &str = "invalid payload for known error variant";
+const SINGLE_TAGGED_VARIANT_EXPECTED: &str = "expected a single externally tagged error variant";
+
 v2_enum_from_core! {
     project;
     #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
@@ -105,14 +108,14 @@ where
             if tag == "other" || !is_known_codex_error_info_tag(tag) {
                 Ok(())
             } else {
-                Err(E::custom("invalid payload for known error variant"))
+                Err(E::custom(KNOWN_VARIANT_PAYLOAD_INVALID))
             }
         }
 
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
             let Some(first) = map.next_key::<String>()? else {
                 return Err(serde::de::Error::custom(
-                    "expected a single externally tagged error variant",
+                    SINGLE_TAGGED_VARIANT_EXPECTED,
                 ));
             };
             map.next_value::<IgnoredAny>()?;
@@ -120,7 +123,7 @@ where
                 // Preserve the distinct-key count of the previous JSON map.
                 if key != first {
                     return Err(serde::de::Error::custom(
-                        "expected a single externally tagged error variant",
+                        SINGLE_TAGGED_VARIANT_EXPECTED,
                     ));
                 }
                 map.next_value::<IgnoredAny>()?;
@@ -128,7 +131,7 @@ where
 
             // A failed known tagged variant must not fall back to Other.
             if is_known_codex_error_info_tag(&first) {
-                Err(serde::de::Error::custom("invalid payload for known error variant"))
+                Err(serde::de::Error::custom(KNOWN_VARIANT_PAYLOAD_INVALID))
             } else {
                 Ok(())
             }

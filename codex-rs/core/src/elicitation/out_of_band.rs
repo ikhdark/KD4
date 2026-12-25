@@ -9,6 +9,8 @@ use codex_protocol::error::Result as CodexResult;
 use super::ElicitationRegistration;
 use super::ElicitationService;
 
+pub const OUT_OF_BAND_LEASE_EXISTS: &str = "out-of-band elicitation lease already exists";
+
 /// Exact identity of one app-server-owned out-of-band elicitation lease.
 ///
 /// The owner is the stable transport connection id and `lease_id` is the server-issued token for
@@ -64,7 +66,7 @@ impl OutOfBandElicitationLeases {
         }
         if state.registrations.contains_key(&lease_id) {
             return Err(CodexErr::InvalidRequest(
-                "out-of-band elicitation lease already exists".to_string(),
+                OUT_OF_BAND_LEASE_EXISTS.to_string(),
             ));
         }
 

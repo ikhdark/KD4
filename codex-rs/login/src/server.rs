@@ -52,6 +52,8 @@ use oauth_callback::HandledRequest;
 use oauth_callback::callback_response;
 use oauth_callback::process_request;
 
+pub const LOGIN_INCOMPLETE: &str = "Login was not completed";
+
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
@@ -301,7 +303,7 @@ fn start_login_server(
 }
 
 fn completed_login(result: Option<LoginCallbackResult>) -> io::Result<LoginCallbackResult> {
-    result.ok_or_else(|| io::Error::other("Login was not completed"))
+    result.ok_or_else(|| io::Error::other(LOGIN_INCOMPLETE))
 }
 
 async fn wait_for_login_exit(

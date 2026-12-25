@@ -1,6 +1,7 @@
 //! Keep submitted document bytes, not a later observation of a mutable path.
 use super::*;
 use crate::session::tool_artifacts::ExactSourceError;
+use codex_protocol::models::LOCAL_PATH_CONTEXT_EXCEEDED;
 use codex_protocol::user_input::{MAX_USER_ATTACHMENT_BYTES, MAX_USER_INPUT_TEXT_CHARS};
 
 impl Session {
@@ -33,7 +34,7 @@ impl Session {
             UserInput::LocalPath { path, content } => Some((path.as_path(), content.len())),
             _ => None,
         })) {
-            return Err(CodexErr::InvalidRequest("Attachment locators exceed context budget; split the document set".into()));
+            return Err(CodexErr::InvalidRequest(LOCAL_PATH_CONTEXT_EXCEEDED.into()));
         }
         Ok(true)
     }
@@ -72,7 +73,7 @@ impl Session {
             *content = codex_protocol::models::attachment_locator(&id, canonical.exact_bytes, &canonical.sha256);
         }
         if !codex_protocol::models::local_path_context_fits(&input) {
-            return Err(CodexErr::InvalidRequest("Attachment locators exceed context budget; split the document set".into()));
+            return Err(CodexErr::InvalidRequest(LOCAL_PATH_CONTEXT_EXCEEDED.into()));
         }
         let mut previews = Vec::with_capacity(originals.len());
         for (index, canonical) in &originals {

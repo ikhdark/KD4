@@ -4,6 +4,7 @@ use super::ExplicitThreadGitFields;
 use super::metadata_preview;
 use super::spawn::thread_spawn_parent_thread_id_from_source_str;
 use crate::runtime::StateRuntime;
+use crate::runtime::projects::project_not_found;
 use chrono::DateTime;
 use chrono::Utc;
 use codex_protocol::ThreadId;
@@ -160,7 +161,7 @@ impl StateRuntime {
                 .bind(id)
                 .fetch_one(&mut *tx)
                 .await?;
-            anyhow::ensure!(exists != 0, "project not found: {id}");
+            anyhow::ensure!(exists != 0, "{}", project_not_found(&id));
         }
         if row_changed || advance_recency_at.is_some() {
             // Reuse the locked lookup unless this generic patch retargeted a

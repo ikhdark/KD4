@@ -32,6 +32,9 @@ use reconciliation::reconcile_kill;
 use released_output::drain_released_pipe_readers;
 use released_output::drain_released_pty_reader;
 
+pub const TERMINAL_HALF_CLOSE_REFUSED: &str =
+    "terminal input cannot be half-closed; pipe EOF is not Ctrl-D";
+
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
@@ -382,7 +385,7 @@ impl ProcessHandle {
     pub async fn close_stdin_ordered(&self) -> io::Result<()> {
         if self.has_pty {
             return Err(io::Error::new(io::ErrorKind::Unsupported,
-                "terminal input cannot be half-closed; pipe EOF is not Ctrl-D"));
+                TERMINAL_HALF_CLOSE_REFUSED));
         }
         self.close_stdin();
         let Some(mut receipt) = self.stdin_close_receipt.clone() else {

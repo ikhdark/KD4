@@ -7,6 +7,8 @@ use ts_rs::TS;
 
 use super::JSONRPCErrorError;
 
+pub const SERVER_OVERLOADED_RETRY: &str = "Server overloaded; retry later.";
+
 pub const OVERLOADED_ERROR_CODE: i64 = -32001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
