@@ -74,10 +74,7 @@ impl TurnTimingState {
                 if request.token_usage_physical_attempt_id.as_deref() == Some(evicted.as_str()) {
                     // This was the newest retained receipt, so no other
                     // retained attempt had usage to promote.
-                    request.token_usage_physical_attempt_id = None;
-                    request.token_usage = None;
-                    request.output_tokens = 0;
-                    request.reasoning_output_tokens = 0;
+                    request.clear_latest_token_usage();
                 }
             }
             request

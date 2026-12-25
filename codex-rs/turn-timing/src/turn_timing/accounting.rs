@@ -8,7 +8,6 @@ use std::collections::BTreeSet;
 
 use codex_protocol::protocol::SamplingAttemptUsageReceipt;
 use codex_protocol::protocol::TokenUsage;
-use codex_protocol::protocol::TurnTimingProviderTokenUsage;
 
 use super::{
     ArchiveEvent, ArchiveProducer, ModelAttemptUsage, ModelRequestTiming,
@@ -103,7 +102,7 @@ impl TurnTimingState {
         {
             // Compatibility for paths without a transport-owned receipt.
             // A generation-relative callback cannot name a physical attempt.
-            request.set_compatibility_token_usage(usage);
+            request.set_latest_token_usage(None, usage.into());
         }
     }
 
@@ -123,10 +122,7 @@ impl TurnTimingState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record(identity, usage);
         let provider_usage = usage;
-        let usage = ModelAttemptUsage {
-            receipt: TurnTimingProviderTokenUsage::from(usage),
-            output_tokens: u64::try_from(usage.output_tokens.max(0)).unwrap_or(u64::MAX),
-        };
+        let usage = ModelAttemptUsage::from(usage);
         let update = |request: &mut ModelRequestTiming| {
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 request.token_usage_by_attempt.entry(physical_attempt_id.to_owned())
@@ -135,10 +131,7 @@ impl TurnTimingState {
                 let latest = request.physical_attempt_ids.iter().rev()
                     .find(|id| request.token_usage_by_attempt.contains_key(*id));
                 if latest.is_some_and(|id| id == physical_attempt_id) {
-                    request.token_usage_physical_attempt_id = Some(physical_attempt_id.to_owned());
-                    request.reasoning_output_tokens = usage.receipt.reasoning_tokens;
-                    request.output_tokens = usage.output_tokens;
-                    request.token_usage = Some(usage.receipt.clone());
+                    request.set_latest_token_usage(Some(physical_attempt_id), usage.clone());
                 }
                 return true;
             }

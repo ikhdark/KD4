@@ -107,6 +107,15 @@ pub(super) struct ModelAttemptUsage {
     pub(super) output_tokens: u64,
 }
 
+impl From<&TokenUsage> for ModelAttemptUsage {
+    fn from(usage: &TokenUsage) -> Self {
+        Self {
+            receipt: TurnTimingProviderTokenUsage::from(usage),
+            output_tokens: u64::try_from(usage.output_tokens.max(0)).unwrap_or(u64::MAX),
+        }
+    }
+}
+
 impl ModelRequestTiming {
     pub(super) fn owns_generation(&self, index: u32) -> bool {
         self.generation_owner && self.generation_index == index
@@ -144,11 +153,19 @@ impl ModelRequestTiming {
         })
     }
 
-    pub(super) fn set_compatibility_token_usage(&mut self, usage: &TokenUsage) {
-        self.output_tokens = u64::try_from(usage.output_tokens.max(0)).unwrap_or(u64::MAX);
-        let receipt = TurnTimingProviderTokenUsage::from(usage);
-        self.reasoning_output_tokens = receipt.reasoning_tokens;
-        self.token_usage = Some(receipt);
+    /// The attempt is absent only for a callback that cannot name one.
+    pub(super) fn set_latest_token_usage(&mut self, attempt: Option<&str>, usage: ModelAttemptUsage) {
+        self.token_usage_physical_attempt_id = attempt.map(str::to_owned);
+        self.output_tokens = usage.output_tokens;
+        self.reasoning_output_tokens = usage.receipt.reasoning_tokens;
+        self.token_usage = Some(usage.receipt);
+    }
+
+    pub(super) fn clear_latest_token_usage(&mut self) {
+        self.token_usage_physical_attempt_id = None;
+        self.output_tokens = 0;
+        self.reasoning_output_tokens = 0;
+        self.token_usage = None;
     }
 
     pub(super) fn physical_attempt_count(&self) -> usize {
