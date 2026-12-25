@@ -17,9 +17,10 @@ pub(crate) use process::read_git_output;
 pub(crate) use process::run_git_output;
 pub(crate) use process::run_git_output_with_input;
 
-/// Caller-selected working directories must not inherit repository routing.
-/// Explicit index overrides are applied only after these names are removed.
-const GIT_ROUTING_ENV: &[&str] = &[
+/// Variables that point Git at another repository or inject configuration.
+/// Callers that select a working directory must not inherit them. Explicit
+/// index overrides are applied only after these names are removed.
+pub const GIT_REPOSITORY_ROUTING_ENV: &[&str] = &[
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CEILING_DIRECTORIES",
     "GIT_COMMON_DIR",
@@ -28,13 +29,9 @@ const GIT_ROUTING_ENV: &[&str] = &[
     "GIT_CONFIG_PARAMETERS",
     "GIT_DIR",
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-    "GIT_GLOB_PATHSPECS",
     "GIT_GRAFT_FILE",
-    "GIT_ICASE_PATHSPECS",
     "GIT_IMPLICIT_WORK_TREE",
     "GIT_INDEX_FILE",
-    "GIT_LITERAL_PATHSPECS",
-    "GIT_NOGLOB_PATHSPECS",
     "GIT_NAMESPACE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_PREFIX",
@@ -43,9 +40,17 @@ const GIT_ROUTING_ENV: &[&str] = &[
     "GIT_WORK_TREE",
 ];
 
+/// Variables that change how the paths given to Git are matched.
+const GIT_PATHSPEC_ENV: &[&str] = &[
+    "GIT_GLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+];
+
 pub(crate) fn configure_git_command(command: &mut Command, cwd: &Path) {
     command.current_dir(cwd);
-    for &name in GIT_ROUTING_ENV {
+    for &name in GIT_REPOSITORY_ROUTING_ENV.iter().chain(GIT_PATHSPEC_ENV) {
         command.env_remove(name);
     }
 }
