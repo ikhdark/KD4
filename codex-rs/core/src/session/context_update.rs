@@ -296,11 +296,7 @@ impl Session {
         let turn_context_item = turn_context.to_turn_context_item_async().await;
         let turn_context_changed =
             !context_snapshot_matches(represented_context_item, &turn_context_item);
-        let world_state = Arc::new(if estimate {
-            self.estimate_world_state_for_step(step_context).await
-        } else {
-            self.build_world_state_for_step(step_context).await
-        });
+        let world_state = Arc::new(self.build_world_state_for_step(step_context).await);
         let represented_fragment_digests = pending_context_baseline
             .as_ref()
             .map(|candidate| candidate.fragment_digests.as_slice())

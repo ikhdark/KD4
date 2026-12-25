@@ -11,8 +11,6 @@ mod context;
 mod mcp;
 mod prompt;
 mod thread_lifecycle;
-mod turn_input;
-mod world_state;
 
 pub use context::TurnContextContributionInput;
 pub use mcp::McpServerContribution;
@@ -20,11 +18,6 @@ pub use mcp::McpServerContributionContext;
 pub use prompt::PromptFragment;
 pub use prompt::PromptSlot;
 pub use thread_lifecycle::ThreadStartInput;
-pub use turn_input::TurnInputEnvironment;
-pub use world_state::PreviousWorldStateSection;
-pub use world_state::RenderedWorldStateFragment;
-pub use world_state::WorldStateContributionInput;
-pub use world_state::WorldStateSectionContribution;
 
 /// Boxed, sendable future returned by asynchronous extension contributors.
 pub type ExtensionFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -100,34 +93,6 @@ pub trait ContextContributor: Send + Sync {
         &'a self,
         input: TurnContextContributionInput<'a>,
     ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
-        empty_contribution((self, input))
-    }
-
-    /// Stable World State section IDs owned by this contributor.
-    ///
-    /// The list must include every section the contributor may return. The host uses it to retain
-    /// the last accepted snapshots when a contribution attempt times out, while a successful empty
-    /// contribution remains an authoritative removal.
-    fn world_state_section_ids(&self) -> &'static [&'static str] {
-        &[]
-    }
-
-    /// Read-only preview used by pre-turn context accounting.
-    ///
-    /// Estimation must not mutate extension state, consume pending work, emit events, or schedule
-    /// follow-up work. The default is valid only when `contribute_world_state` is side-effect-free;
-    /// otherwise implementations must override this method while preserving accurate accounting.
-    fn estimate_world_state<'a>(
-        &'a self,
-        input: WorldStateContributionInput<'a>,
-    ) -> ExtensionFuture<'a, Vec<WorldStateSectionContribution>> {
-        self.contribute_world_state(input)
-    }
-
-    fn contribute_world_state<'a>(
-        &'a self,
-        input: WorldStateContributionInput<'a>,
-    ) -> ExtensionFuture<'a, Vec<WorldStateSectionContribution>> {
         empty_contribution((self, input))
     }
 }

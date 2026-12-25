@@ -15,7 +15,6 @@ codex-agent-task-store = { workspace = true }
 codex-command-analysis = { workspace = true }
 codex-config = { workspace = true }
 codex-context-fragments = { workspace = true }
-codex-extension-api = { workspace = true }
 codex-file-system = { workspace = true }
 codex-git-utils = { workspace = true }
 codex-otel = { workspace = true }

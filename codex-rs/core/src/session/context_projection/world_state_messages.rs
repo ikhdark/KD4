@@ -62,8 +62,7 @@ pub(super) fn render_world_state(
             }
             (EnvironmentTimeState::ID, "user") => &mut environment_time,
             _ => {
-                // Preserve the order and authority of admitted observations,
-                // including extension withdrawals before lower-role replacements.
+                // Preserve the order and authority of admitted observations.
                 world_state_items.push(fragment.into_boxed_response_item());
                 continue;
             }

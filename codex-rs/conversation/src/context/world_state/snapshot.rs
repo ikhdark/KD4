@@ -18,9 +18,6 @@ pub struct WorldStateSnapshot {
 }
 
 impl WorldStateSnapshot {
-    pub fn rendered_extension(&self, id: &str) -> Option<&Value> {
-        self.sections.get("_codex_extension_delivery")?.get(id)
-    }
     pub fn section(&self, id: &str) -> Option<&Value> {
         self.sections.get(id).map(Arc::as_ref)
     }

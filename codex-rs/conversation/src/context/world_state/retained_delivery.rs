@@ -80,11 +80,6 @@ pub(super) fn resolve_previous<'a, T>(
     let Some(restored) = restore(snapshot, items) else {
         return (PreviousSectionState::Unknown, None);
     };
-    if section.has_retained_fragment_matcher()
-        && !message_texts(items).any(|(role, text)| section.matches_retained_fragment(role, text))
-    {
-        return (PreviousSectionState::Absent, None);
-    }
     (PreviousSectionState::Known(snapshot), Some(restored))
 }
 

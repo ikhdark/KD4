@@ -1501,7 +1501,6 @@ dependencies = [
  "codex-command-analysis",
  "codex-config",
  "codex-context-fragments",
- "codex-extension-api",
  "codex-file-system",
  "codex-git-utils",
  "codex-otel",
@@ -1777,12 +1776,10 @@ name = "codex-extension-api"
 version = "0.0.0"
 dependencies = [
  "codex-config",
- "codex-context-fragments",
  "codex-exec-server",
  "codex-protocol",
  "codex-tools",
  "codex-utils-absolute-path",
- "serde_json",
 ]
 
 [[package]]

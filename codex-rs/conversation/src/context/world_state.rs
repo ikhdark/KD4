@@ -4,7 +4,6 @@ mod agents_md;
 mod apps_instructions;
 mod environment;
 mod environment_time;
-mod extensions;
 mod merge_patch;
 mod plugins_instructions;
 mod retained_delivery;
@@ -21,15 +20,11 @@ pub use plugins_instructions::PluginsInstructionsState;
 pub use subagents::SubagentsState;
 pub use task_state::TaskState;
 
-use extensions::WorldStateContextFragment;
-use extensions::extension_source_annotation;
-use extensions::removed_extension_fragment;
 use crate::context::ContextualUserFragment;
 use codex_context_fragments::ModelContextBudget;
 use codex_context_fragments::RenderedContextFragment;
 use codex_protocol::models::ResponseItem;
 use indexmap::IndexMap;
-use serde_json::Map;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -64,15 +59,12 @@ type WorldStateFragments = Vec<(&'static str, Box<dyn ContextualUserFragment>)>;
 
 impl WorldState {
     pub fn add_section<S: WorldStateSection>(&mut self, section: S) {
-        self.add_unique_section(S::ID, section);
-    }
-
-    fn add_unique_section(&mut self, id: &'static str, section: impl ErasedWorldStateSection + 'static) {
         assert!(
-            !self.sections.contains_key(id),
-            "duplicate world-state section ID: {id}"
+            !self.sections.contains_key(S::ID),
+            "duplicate world-state section ID: {}",
+            S::ID
         );
-        self.sections.insert(id, std::sync::Arc::new(section));
+        self.sections.insert(S::ID, std::sync::Arc::new(section));
     }
 
 
@@ -133,7 +125,6 @@ impl WorldState {
     ) -> WorldStateSnapshot {
         let mut budget = ModelContextBudget::default();
         let mut sections = BTreeMap::new();
-        let mut extension_renderings = Map::new();
         let mut ordered = self.sections.iter().collect::<Vec<_>>();
         ordered.sort_by_key(|(_, section)| !section.required());
         for (id, section) in ordered {
@@ -142,65 +133,24 @@ impl WorldState {
             let SectionRender {
                 previous,
                 snapshot: prepared_snapshot,
-                fragments: mut delivery,
+                fragments: delivery,
             } = section.render_fragments(history(id));
             let rejected_snapshot = match &previous {
                 PreviousSectionState::Known(previous) => Some(*previous),
                 PreviousSectionState::Absent | PreviousSectionState::Unknown => None,
             };
-            let mut accepted_rendering = previous_snapshot
-                .and_then(|snapshot| snapshot.rendered_extension(id))
-                .cloned()
-                .or_else(|| section.retained_rendering());
-            let previously_observed = !matches!(&previous, PreviousSectionState::Absent)
-                || accepted_rendering.is_some();
-            let labeled = section.labels_extension_delivery() && !delivery.is_empty();
-            let annotation = labeled.then(|| extension_source_annotation(id));
-            let mut fallback_snapshot = None;
-            let mut required = section.required();
+            let required = section.required();
             let mut rendered = Vec::with_capacity(delivery.len());
             let mut candidate_budget = budget.clone();
             let mut fits = true;
             for fragment in &delivery {
                 let allowance = if required { usize::MAX } else { candidate_budget.remaining_bytes() };
-                let Some(text) = render_world_state_candidate(fragment.as_ref(), annotation.as_deref(), allowance) else {
+                let Some(text) = render_world_state_candidate(fragment.as_ref(), allowance) else {
                     fits = false;
                     break;
                 };
                 fits &= candidate_budget.try_take(&text);
                 rendered.push(text);
-            }
-            if !fits
-                && !required
-                && previously_observed
-                && delivery
-                    .iter()
-                    .all(|fragment| matches!(fragment.role(), "developer" | "user"))
-                && let Some((snapshot, fragment)) = section.budget_fallback()
-                && !snapshot.is_null()
-                && matches!(fragment.role(), "developer" | "user")
-                && let Some(text) = render_world_state_candidate(fragment.as_ref(), annotation.as_deref(), 1024)
-            {
-                // Only this bounded invalidation may overflow the optional allowance.
-                // Never advance to the full catalog's snapshot on fallback delivery.
-                let already_delivered = rejected_snapshot == Some(&snapshot)
-                    && accepted_rendering.as_ref().is_some_and(|old| {
-                        old["role"] == fragment.role() && old["text"] == text.as_str()
-                    });
-                fallback_snapshot = Some(snapshot);
-                delivery = if already_delivered {
-                    Vec::new()
-                } else {
-                    vec![fragment]
-                };
-                rendered = if already_delivered {
-                    Vec::new()
-                } else {
-                    vec![text]
-                };
-                required = true;
-                candidate_budget = budget.clone();
-                fits = rendered.iter().all(|text| candidate_budget.try_take(text));
             }
             let mut delivered_digest = None;
             let snapshot_advanced = if delivery
@@ -223,42 +173,11 @@ impl WorldState {
                         // request-level token limit handles overflow; optional catalogs yield.
                         budget = ModelContextBudget::new(0);
                     }
-                    if section.retains_rendered_fragment()
-                        && delivery.iter().any(|fragment| fragment.role() == "user")
-                        && let Some(previous) = accepted_rendering.as_ref()
-                            .filter(|rendering| rendering["role"] == "developer")
-                        && let Some(withdrawal) = removed_extension_fragment(id, previous)
-                    {
-                        // Like explicit source removal, revoking prior policy is
-                        // required control context, not an optional catalog excerpt.
-                        let withdrawal = WorldStateContextFragment(withdrawal);
-                        let rendered = withdrawal.render();
-                        if !budget.try_take(&rendered) {
-                            // Required revocation stays whole, but its overflow
-                            // must not leave allowance for later optional sections.
-                            budget = ModelContextBudget::new(0);
-                        }
-                        emit(
-                            id,
-                            Box::new(RenderedContextFragment::new(withdrawal.role(), rendered)),
-                        );
-                    }
                     for (fragment, rendered) in delivery.into_iter().zip(rendered) {
                         if section.records_delivery() {
                             delivered_digest = Some(delivery_digest(&rendered));
                         }
                         let role = fragment.role();
-                        if section.retains_rendered_fragment()
-                            && !accepted_rendering.as_ref().is_some_and(|old| {
-                                old["role"] == role && old["text"] == rendered.as_str()
-                            })
-                        {
-                            accepted_rendering = Some(if labeled {
-                                serde_json::json!({"role": role, "text": rendered, "source_labeled": true})
-                            } else {
-                                serde_json::json!({"role": role, "text": rendered})
-                            });
-                        }
                         emit(id, Box::new(RenderedContextFragment::new(role, rendered)));
                     }
                     true
@@ -274,11 +193,10 @@ impl WorldState {
                 continue;
             }
             let snapshot = if snapshot_advanced {
-                fallback_snapshot.or_else(|| match prepared_snapshot {
+                match prepared_snapshot {
                     PreparedSnapshot::Typed(snapshot) => snapshot,
-                    PreparedSnapshot::Deferred => section.snapshot(),
                     PreparedSnapshot::ReusePrevious => unreachable!(),
-                })
+                }
             } else {
                 rejected_snapshot.cloned()
             };
@@ -296,19 +214,7 @@ impl WorldState {
                     }
                 }
                 sections.insert((*id).to_string(), Arc::new(snapshot));
-                if section.retains_rendered_fragment()
-                    && let Some(rendering) = accepted_rendering
-                {
-                    extension_renderings.insert((*id).to_string(), rendering);
-                }
             }
-        }
-
-        if !extension_renderings.is_empty() {
-            sections.insert(
-                "_codex_extension_delivery".to_string(),
-                Arc::new(Value::Object(extension_renderings)),
-            );
         }
 
         WorldStateSnapshot { sections }
@@ -317,17 +223,15 @@ impl WorldState {
 
 fn render_world_state_candidate(
     fragment: &dyn ContextualUserFragment,
-    annotation: Option<&str>,
     max_bytes: usize,
 ) -> Option<String> {
-    let annotation = annotation.unwrap_or_default();
-    if annotation.is_empty() && max_bytes == usize::MAX {
+    if max_bytes == usize::MAX {
         return Some(fragment.render());
     }
     let (open, close) = fragment.markers();
-    let overhead = open.len() + annotation.len() + close.len();
+    let overhead = open.len() + close.len();
     let body = fragment.body_if_fits(max_bytes.checked_sub(overhead)?)?;
-    Some(format!("{open}{annotation}{body}{close}"))
+    Some(format!("{open}{body}{close}"))
 }
 
 pub use environment::{EnvironmentState, EnvironmentStatus};

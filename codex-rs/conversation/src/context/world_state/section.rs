@@ -15,7 +15,6 @@ type SectionFragments = Vec<Box<dyn ContextualUserFragment>>;
 pub(super) enum PreparedSnapshot {
     Typed(Option<Value>),
     ReusePrevious,
-    Deferred,
 }
 
 pub(super) enum SectionHistory<'a> {
@@ -33,73 +32,20 @@ pub(super) struct SectionRender<'a> {
 }
 
 pub(super) trait ErasedWorldStateSection: Send + Sync {
-    fn retains_rendered_fragment(&self) -> bool {
-        false
-    }
-
-    fn labels_extension_delivery(&self) -> bool {
-        false
-    }
-    fn retained_rendering(&self) -> Option<Value> {
-        None
-    }
     fn snapshot(&self) -> Option<Value>;
-
-    fn budget_fallback(&self) -> Option<(Value, Box<dyn ContextualUserFragment>)> {
-        None
-    }
 
     fn matches_legacy_fragment(&self, role: &str, text: &str) -> bool;
 
-    fn has_retained_fragment_matcher(&self) -> bool;
-
-    fn matches_retained_fragment(&self, role: &str, text: &str) -> bool;
-
     fn required(&self) -> bool;
 
-    fn records_delivery(&self) -> bool {
-        false
-    }
+    fn records_delivery(&self) -> bool;
 
-    fn accepts_recorded_delivery(&self, _text: &str) -> bool {
-        true
-    }
+    fn accepts_recorded_delivery(&self, text: &str) -> bool;
 
-    fn retains_snapshot(&self, _previous: &Value, _items: &[ResponseItem]) -> bool {
-        true
-    }
+    fn needs_full_history_retraction(&self, items: &[ResponseItem]) -> bool;
 
-    fn needs_full_history_retraction(&self, _items: &[ResponseItem]) -> bool {
-        false
-    }
-
-    fn render_diff(
-        &self,
-        _previous: PreviousSectionState<'_, Value>,
-    ) -> Option<Box<dyn ContextualUserFragment>> {
-        None
-    }
-
-    fn render_fragments<'a>(&self, history: SectionHistory<'a>) -> SectionRender<'a> {
-        let (previous, _) = resolve_previous(self, history, |raw, items| {
-            self.retains_snapshot(raw, items).then_some(())
-        });
-        let fragments = self
-            .render_diff(match &previous {
-                PreviousSectionState::Known(raw) => PreviousSectionState::Known(*raw),
-                PreviousSectionState::Absent => PreviousSectionState::Absent,
-                PreviousSectionState::Unknown => PreviousSectionState::Unknown,
-            })
-            .into_iter()
-            .collect();
-        SectionRender {
-            previous,
-            snapshot: PreparedSnapshot::Deferred,
-            fragments,
-        }
-    }
+    fn render_fragments<'a>(&self, history: SectionHistory<'a>) -> SectionRender<'a>;
 }
-
 impl<S: WorldStateSection> ErasedWorldStateSection for S {
     fn snapshot(&self) -> Option<Value> {
         serialize_snapshot::<S>(WorldStateSection::snapshot(self))
@@ -107,14 +53,6 @@ impl<S: WorldStateSection> ErasedWorldStateSection for S {
 
     fn matches_legacy_fragment(&self, role: &str, text: &str) -> bool {
         S::matches_legacy_fragment(role, text)
-    }
-
-    fn has_retained_fragment_matcher(&self) -> bool {
-        S::has_retained_fragment_matcher()
-    }
-
-    fn matches_retained_fragment(&self, role: &str, text: &str) -> bool {
-        S::matches_retained_fragment(role, text)
     }
 
     fn required(&self) -> bool {
@@ -224,16 +162,6 @@ pub trait WorldStateSection: Send + Sync + 'static {
     fn snapshot(&self) -> Self::Snapshot;
 
     fn matches_legacy_fragment(_role: &str, _text: &str) -> bool {
-        false
-    }
-
-    /// Whether retained history must still contain this section's rendered fragment.
-    fn has_retained_fragment_matcher() -> bool {
-        false
-    }
-
-    /// Recognizes this section's rendered fragment in retained model history.
-    fn matches_retained_fragment(_role: &str, _text: &str) -> bool {
         false
     }
 
