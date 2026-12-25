@@ -1,5 +1,6 @@
 mod callbacks;
 mod conversions;
+mod finalization;
 mod lifecycle;
 
 use std::collections::HashMap;
@@ -20,6 +21,11 @@ use self::callbacks::spawn_notification;
 use self::callbacks::spawn_tool;
 use self::conversions::output_item;
 use self::conversions::runtime_request;
+use self::finalization::Finalization;
+use self::finalization::FinalizationStep;
+use self::finalization::RuntimeCompletion;
+use self::finalization::commit_completed_cell;
+use self::finalization::rejected_completion_content;
 use self::lifecycle::CellCommand;
 pub(crate) use self::lifecycle::CellError;
 pub(crate) use self::lifecycle::CellEventFuture;
@@ -43,9 +49,6 @@ use crate::session_runtime::CellEvent;
 use crate::session_runtime::CreateCellRequest as CellRequest;
 use crate::session_runtime::ObserveMode;
 use crate::session_runtime::OutputItem;
-use crate::session_runtime::materialize_terminal_parts;
-use crate::session_runtime::output_items_resident_bytes;
-use crate::session_runtime::with_terminal_copy_budget;
 
 const STATE_CHANGE_COMPLETION_GRACE: Duration = Duration::from_millis(500);
 const DECISION_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -126,19 +129,6 @@ struct Observer {
     mode: ObserveMode,
     response_tx: ObservationSender,
 }
-
-struct RuntimeCompletion {
-    writes: HashMap<String, StoredValue>,
-    error_text: Option<String>,
-    output_loss: Option<codex_code_mode_protocol::OutputLoss>,
-}
-
-enum FinalizationStep {
-    CallbacksDrained(RuntimeCompletion),
-    Committed(Option<CellEvent>),
-}
-
-type Finalization = std::pin::Pin<Box<dyn Future<Output = FinalizationStep> + Send>>;
 
 async fn run_cell<H: CellHost>(
     host: Arc<H>,
@@ -272,43 +262,13 @@ async fn run_cell<H: CellHost>(
                             );
                             break;
                         }
-                        let pending_yield_items = pending_explicit_yield.take().map(|(item_count, _)| {
-                            let later_items = content_items.split_off(item_count);
-                            std::mem::replace(&mut content_items, later_items)
-                        });
-                        let event = CellEvent::Completed {
-                            content_items: std::mem::take(&mut content_items),
-                            error_text: completion.error_text,
-                            output_loss: completion.output_loss,
-                        };
-                        let host = Arc::clone(&host);
-                        let cell_state = Arc::clone(&cell_state);
-                        finalization = Some(Box::pin(async move {
-                            let (pending_yield, commit_yield) = match pending_yield_items {
-                                Some(items) => {
-                                    let bytes = output_items_resident_bytes(&items);
-                                    with_terminal_copy_budget(bytes, move || {
-                                        let copy = items.clone();
-                                        (Some(items), Some(copy))
-                                    }).await
-                                }
-                                None => (None, None),
-                            };
-                            let rejected = match host.commit_completion(
-                                completion.writes,
-                                event,
-                                commit_yield,
-                                cell_state,
-                            ).await {
-                                CompletionCommit::Committed => None,
-                                CompletionCommit::Rejected(event) => {
-                                    let (event, pending_yield) =
-                                        materialize_terminal_parts(event, pending_yield.map(Arc::new)).await;
-                                    Some(prepend_initial_yield(event, pending_yield))
-                                }
-                            };
-                            FinalizationStep::Committed(rejected)
-                        }));
+                        finalization = Some(commit_completed_cell(
+                            Arc::clone(&host),
+                            Arc::clone(&cell_state),
+                            completion,
+                            &mut content_items,
+                            pending_explicit_yield.take(),
+                        ));
                     }
                     FinalizationStep::Committed(rejected) => {
                         match cell_state.deliver_completion(observer.take().map(|observer| observer.response_tx)) {
@@ -581,14 +541,6 @@ fn finish_yield_delivery(
             *content_items = undelivered_items;
         }
         Err(event) => panic!("yield delivery returned an unexpected event: {event:?}"),
-    }
-}
-
-fn rejected_completion_content(event: Option<CellEvent>) -> Vec<OutputItem> {
-    match event {
-        Some(CellEvent::Completed { content_items, .. }) => content_items,
-        None => Vec::new(),
-        Some(event) => panic!("completion commit rejected an unexpected event: {event:?}"),
     }
 }
 
