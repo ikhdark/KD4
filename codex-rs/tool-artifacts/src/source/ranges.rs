@@ -113,6 +113,11 @@ const BYTE_RANGE_FORM: &str = "byte ranges require end > start";
 const BYTE_RANGE_OVER_BUDGET: &str =
     "Exact byte range and its recovery metadata cannot fit the delivery budget. Request fewer or narrower selectors; no complete-range claim was delivered.";
 
+const LARGE_FILE_NEEDS_BYTES: &str =
+    "Files over 8 MiB require bounded bytes selectors; no whole-file snapshot is acquired.";
+const SOURCE_HASH_NEEDS_SNAPSHOT: &str =
+    "if_source_hash requires a whole-file snapshot (at most 8 MiB); use if_file_revision for large-file byte pages.";
+
 pub async fn read_ranges(
     args: RangeReadOptions<'_>,
     cancellation_token: &CancellationToken,
@@ -131,9 +136,9 @@ pub async fn read_ranges(
     let missing_size = || error("missing byte-range file size".into());
     let missing_rows = || error("missing byte-range rows".into());
     let selectors = args.selectors.filter(|selectors| !selectors.is_empty())
-        .ok_or_else(|| error("Files over 8 MiB require bounded bytes selectors; no whole-file snapshot is acquired.".into()))?;
+        .ok_or_else(|| error(LARGE_FILE_NEEDS_BYTES.into()))?;
     if args.if_source_hash.is_some() {
-        return Err(error("if_source_hash requires a whole-file snapshot (at most 8 MiB); use if_file_revision for large-file byte pages.".into()));
+        return Err(error(SOURCE_HASH_NEEDS_SNAPSHOT.into()));
     }
     let mut reader = scan::Reader {
         fs, path, cancellation_token,

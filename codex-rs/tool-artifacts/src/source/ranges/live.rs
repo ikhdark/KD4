@@ -99,6 +99,9 @@ const LIVE_SELECTION_OVER_BUDGET: &str =
     "Live selection exceeds delivery capacity. Use read_file with if_file_revision; recover byte extents via range_recovery, other omitted selections individually.";
 const LIVE_METADATA_OVER_BUDGET: &str = "live selector metadata exceeds delivery capacity; split the batch";
 
+const SELECTOR_NEEDS_SNAPSHOT: &str =
+    "This selector needs a snapshot (at most 8 MiB). Use live bytes, lines, tail or literal search without enclosing; for large record sets use query_structured.";
+
 pub(super) async fn select(
     reader: &mut Reader<'_>, selectors: &[FileSelector], args: &RangeReadOptions<'_>,
     environment_id: &str,
@@ -164,7 +167,7 @@ pub(super) async fn select(
                 }
             }
             _ if !super::supports_live_text(request) => refused(request,
-                "This selector needs a snapshot (at most 8 MiB). Use live bytes, lines, tail or literal search without enclosing; for large record sets use query_structured."),
+                SELECTOR_NEEDS_SNAPSHOT),
             _ if index.refusal.is_some() => refused(request, index.refusal.as_deref().unwrap_or_default()),
             FileSelector::Exact(s @ Selector::Lines { start, end }) => {
                 match index.range(*start, *end, size) {
