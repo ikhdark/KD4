@@ -10,6 +10,7 @@ use std::io::ErrorKind;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::SystemTime;
 use super::metadata;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +30,11 @@ impl ConfiguredGitMarketplace {
             }
         }
     }
+}
+
+/// The `last_updated` value stored for a marketplace: UTC, in whole seconds.
+pub(crate) fn last_updated_timestamp(at: SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 pub(crate) fn parse_configured_git_marketplace(

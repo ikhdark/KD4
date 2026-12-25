@@ -7,6 +7,7 @@ use crate::installed_marketplaces::metadata::InstalledMarketplaceMetadata;
 use crate::installed_marketplaces::metadata::check_git_marketplace_metadata_size;
 use crate::installed_marketplaces::metadata::git_marketplace_source_identity;
 use crate::installed_marketplaces::metadata::installed_marketplace_source_identity;
+use crate::installed_marketplaces::metadata::last_updated_timestamp;
 use crate::installed_marketplaces::metadata::parse_configured_git_marketplace;
 use crate::installed_marketplaces::metadata::read_installed_marketplace_metadata;
 use crate::installed_marketplaces::metadata::write_installed_marketplace_metadata;
@@ -26,6 +27,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::SystemTime;
 use tempfile::TempDir;
 
 /// Reload the initiating operation's layers and overrides, from a blocking worker.
@@ -383,7 +385,7 @@ fn publish_marketplace_upgrade(
     let (staged_dir, activated_revision) = prepared.staged.ok_or_else(changed)?;
     let (source, ref_name) = marketplace.git_source();
 
-    let last_updated = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let last_updated = last_updated_timestamp(SystemTime::now());
     let update = MarketplaceConfigUpdate {
         last_updated: &last_updated,
         last_revision: Some(&activated_revision),
