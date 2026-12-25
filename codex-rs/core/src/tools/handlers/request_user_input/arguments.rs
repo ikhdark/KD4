@@ -1,5 +1,6 @@
 //! Owns which question arguments are accepted or repaired.
 
+use codex_protocol::request_user_input::MIN_QUESTION_OPTIONS;
 use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::tool_failure::ToolFailureCode;
 
@@ -10,6 +11,8 @@ use crate::tools::handlers::parse_function_argument_value;
 use super::artifact_handoff::ArtifactBindings;
 use super::artifact_handoff::handoff_error;
 use super::user_input_not_started;
+
+const CLIENT_SUPPLIED_OPTION: &str = "Other";
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,7 +50,37 @@ pub(super) fn parse_tool_args(
         }
         Ok(artifacts)
     }).transpose()?;
+    // Those two modes bind their options to artifacts or to a scope choice.
+    if artifact_handoff.is_none() && reduction.is_none() {
+        drop_client_supplied_option(&mut value);
+    }
     parse_user_input_with_header_fallback(value).map(|args| (args, artifact_handoff, reduction))
+}
+
+/// The client adds its own free-form "Other". One the model wrote as well would show twice,
+/// so it goes as long as a real choice remains between the others.
+fn drop_client_supplied_option(value: &mut serde_json::Value) {
+    let questions = value
+        .get_mut("questions")
+        .and_then(serde_json::Value::as_array_mut);
+    for question in questions.into_iter().flatten() {
+        let Some(options) = question
+            .get_mut("options")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        let duplicates = |option: &serde_json::Value| {
+            option
+                .get("label")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|label| label.trim().eq_ignore_ascii_case(CLIENT_SUPPLIED_OPTION))
+        };
+        let remaining = options.iter().filter(|option| !duplicates(option)).count();
+        if remaining >= MIN_QUESTION_OPTIONS {
+            options.retain(|option| !duplicates(option));
+        }
+    }
 }
 
 /// A display label must not buy a model round to regenerate the whole question.

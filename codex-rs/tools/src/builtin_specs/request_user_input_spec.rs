@@ -13,6 +13,16 @@ use std::collections::BTreeMap;
 
 pub const REQUEST_USER_INPUT_TOOL_NAME: &str = "request_user_input";
 
+const QUESTION_HEADER: &str = "Short header label shown in the UI.";
+
+fn question_options() -> String {
+    format!(
+        "Provide {MIN_QUESTION_OPTIONS}-{MAX_QUESTION_OPTIONS} meaningful, mutually exclusive choices; do not add filler options. \
+         Put the recommended option first and suffix its label with \"(Recommended)\". \
+         The client adds a free-form \"Other\" itself."
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactHandoffStatus {
@@ -41,7 +51,7 @@ pub fn create_request_user_input_tool() -> ToolSpec {
             Some(vec!["label".to_string(), "description".to_string()]),
             Some(false.into()),
         ), Some(
-            format!("Provide {MIN_QUESTION_OPTIONS}-{MAX_QUESTION_OPTIONS} meaningful, mutually exclusive choices; do not add filler options. Put the recommended option first and suffix its label with \"(Recommended)\". Do not include an \"Other\" option in this list; the client will add a free-form \"Other\" option automatically."),
+            question_options(),
         ));
     options_schema.min_items = Some(MIN_QUESTION_OPTIONS as u64);
     options_schema.max_items = Some(MAX_QUESTION_OPTIONS as u64);
@@ -61,7 +71,7 @@ pub fn create_request_user_input_tool() -> ToolSpec {
             JsonSchema {
                 max_length: Some(MAX_QUESTION_HEADER_CHARS as u64),
                 ..JsonSchema::string(Some(
-                    format!("Short header label shown in the UI ({MAX_QUESTION_HEADER_CHARS} or fewer chars)."),
+                    QUESTION_HEADER.to_string(),
                 ))
             },
         ),
