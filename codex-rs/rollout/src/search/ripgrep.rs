@@ -20,16 +20,12 @@ use crate::compression;
 use super::RolloutSearchMatches;
 use super::content_match_preview;
 use super::insert_rollout_match;
+use super::match_preview::ALTERNATE_JSON_ESCAPE;
+use super::match_preview::MULTIPLE_TEXT_FIELDS;
 pub(super) use payload_candidates::selected_payload_candidates;
 use json_stream::RipgrepMatchData;
 use json_stream::RipgrepMatchStream;
 use json_stream::RipgrepSearch;
-
-// A query may only appear after JSON decoding or assembling message parts.
-// Keep alternative slash/Unicode escapes and multi-text records as candidates;
-// the match still has to be proved against the raw text or the decoded preview.
-const ALTERNATE_JSON_ESCAPE: &str = r"\\(?:u|/)";
-const MULTIPLE_TEXT_FIELDS: &str = r#""(?:text|refusal)".*"(?:text|refusal)""#;
 
 fn add_search_patterns(command: &mut Command, json_search_term: &str) {
     command

@@ -1,4 +1,4 @@
-//! Owns the excerpt shown for a record that matches a search.
+//! Owns the excerpt shown for a record that matches a search, and which raw lines may hide one.
 
 use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::TurnItem;
@@ -14,6 +14,29 @@ use regex::Regex;
 const MATCH_CONTEXT_BEFORE_CHARS: usize = 48;
 
 const MATCH_CONTEXT_AFTER_CHARS: usize = 96;
+
+// A query may only appear after JSON decoding or assembling message parts.
+// Keep alternative slash/Unicode escapes and multi-text records as candidates;
+// the match still has to be proved against the raw text or the decoded preview.
+// These ripgrep patterns and `may_hide_match` are the same rule for plain and
+// for compressed rollouts.
+pub(super) const ALTERNATE_JSON_ESCAPE: &str = r"\\(?:u|/)";
+pub(super) const MULTIPLE_TEXT_FIELDS: &str = r#""(?:text|refusal)".*"(?:text|refusal)""#;
+
+pub(super) fn may_hide_match(line: &str) -> bool {
+    line.contains(r"\u") || line.contains(r"\/") || has_multiple_preview_fields(line)
+}
+
+fn has_multiple_preview_fields(line: &str) -> bool {
+    const TEXT: &str = r#""text""#;
+    const REFUSAL: &str = r#""refusal""#;
+    let mut fields = line.match_indices(TEXT);
+    if fields.next().is_some() {
+        fields.next().is_some() || line.contains(REFUSAL)
+    } else {
+        line.match_indices(REFUSAL).nth(1).is_some()
+    }
+}
 
 pub(super) fn content_match_preview(
     jsonl_line: &str,

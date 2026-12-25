@@ -20,6 +20,7 @@ mod ripgrep;
 use ripgrep::ripgrep_rollout_paths;
 use ripgrep::selected_payload_candidates;
 use match_preview::content_match_preview;
+use match_preview::may_hide_match;
 
 const MAX_CONCURRENT_SEARCH_READS: usize = 4;
 
@@ -301,11 +302,7 @@ async fn inspect_rollout_match(
     while let Some(line) = lines.next_line().await? {
         let line = line.as_str();
         let raw_match = query.json_matcher.is_match(line);
-        if raw_match
-            || line.contains(r"\u")
-            || line.contains(r"\/")
-            || has_multiple_preview_fields(line)
-        {
+        if raw_match || may_hide_match(line) {
             if let Some(snippet) = content_match_preview(line, &query.text_matcher) {
                 return Ok((true, Some(snippet)));
             }
@@ -329,15 +326,4 @@ fn case_insensitive_literal_regex(search_term: impl AsRef<str>) -> io::Result<Re
         .case_insensitive(true)
         .build()
         .map_err(io::Error::other)
-}
-
-fn has_multiple_preview_fields(line: &str) -> bool {
-    const TEXT: &str = r#""text""#;
-    const REFUSAL: &str = r#""refusal""#;
-    let mut fields = line.match_indices(TEXT);
-    if fields.next().is_some() {
-        fields.next().is_some() || line.contains(REFUSAL)
-    } else {
-        line.match_indices(REFUSAL).nth(1).is_some()
-    }
 }
