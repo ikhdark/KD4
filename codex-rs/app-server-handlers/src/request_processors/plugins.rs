@@ -172,7 +172,7 @@ impl PluginRequestProcessor {
         Self::clear_plugin_runtime_caches_and_spawn_refresh(thread_manager, config_manager);
     }
 
-    fn clear_plugin_runtime_caches_and_spawn_refresh(
+    pub(super) fn clear_plugin_runtime_caches_and_spawn_refresh(
         thread_manager: Arc<ThreadManager>,
         config_manager: ConfigManager,
     ) {

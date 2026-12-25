@@ -29,6 +29,7 @@ use crate::request_processors::LoginSuccessPage;
 use crate::request_processors::LoginSuccessPageBrand;
 use crate::request_processors::LogoutAccountResponse;
 use crate::request_processors::OutgoingMessageSender;
+use crate::request_processors::PluginRequestProcessor;
 use crate::request_processors::Result;
 use crate::request_processors::ServerNotification;
 use crate::request_processors::ThreadManager;
@@ -109,7 +110,7 @@ impl AccountRequestProcessor {
             plugins_manager.set_auth_mode(auth.as_ref().map(CodexAuth::auth_mode));
         let remote_plugins_changed = Self::invalidate_account_plugin_caches(&plugins_manager).await;
         if auth_mode_changed || remote_plugins_changed {
-            Self::spawn_effective_plugins_changed_task(
+            PluginRequestProcessor::clear_plugin_runtime_caches_and_spawn_refresh(
                 Arc::clone(thread_manager),
                 config_manager.clone(),
             );
@@ -126,7 +127,7 @@ impl AccountRequestProcessor {
                     &config.plugins_config_input(),
                     auth,
                     Some(Arc::new(move || {
-                        Self::spawn_effective_plugins_changed_task(
+                        PluginRequestProcessor::clear_plugin_runtime_caches_and_spawn_refresh(
                             Arc::clone(&refresh_thread_manager),
                             refresh_config_manager.clone(),
                         );
@@ -139,19 +140,6 @@ impl AccountRequestProcessor {
                 );
             }
         }
-    }
-
-    fn spawn_effective_plugins_changed_task(
-        thread_manager: Arc<ThreadManager>,
-        config_manager: ConfigManager,
-    ) {
-        tokio::spawn(async move {
-            thread_manager.plugins_manager().clear_cache();
-            if thread_manager.list_thread_ids().await.is_empty() {
-                return;
-            }
-            crate::mcp_refresh::queue_best_effort_refresh(&thread_manager, &config_manager).await;
-        });
     }
 
     async fn login_v2(
