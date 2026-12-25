@@ -23,6 +23,7 @@ use super::git_compatibility::explicit_git_fields;
 use super::git_compatibility::git_preflight_error;
 use super::rollout_path::ResolvedRolloutPath;
 use crate::local::git_compatibility::rollout_location::resolve_git_compatibility_rollout_path;
+use super::rollout_path::require_single_logical_rollout;
 use super::rollout_path::resolve_rollout_path;
 use super::rollout_path::rollout_path_is_archived;
 use super::live_writer;
@@ -204,15 +205,9 @@ async fn update_thread_metadata_owned(
             let copies = codex_rollout::find_thread_rollout_paths(&store.config.codex_home, thread_id)
                 .await
                 .map_err(git_preflight_error)?;
-            let logical_paths: std::collections::HashSet<_> = copies
-                .iter()
-                .map(|path| codex_rollout::plain_rollout_path(path))
-                .collect();
-            if logical_paths.len() > 1 {
-                return Err(ThreadStoreError::Conflict {
-                    message: format!("thread {thread_id} has multiple rollout copies"),
-                });
-            }
+            require_single_logical_rollout(&copies, || {
+                format!("thread {thread_id} has multiple rollout copies")
+            })?;
         }
         resolve_rollout_path(
             store,

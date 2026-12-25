@@ -1,5 +1,6 @@
 use super::LocalThreadStore;
 use super::rollout_path::matching_rollout_file_name;
+use super::rollout_path::require_single_logical_rollout;
 use super::rollout_path::scoped_rollout_path_async;
 use super::thread_index::IndexedRolloutMove;
 use super::thread_index::MoveDirection;
@@ -59,17 +60,9 @@ async fn archive_thread_owned(
         .map_err(|error| ThreadStoreError::Internal {
             message: error.to_string(),
         })?;
-    let logical_copies: std::collections::HashSet<_> = copies
-        .iter()
-        .map(|path| codex_rollout::plain_rollout_path(path))
-        .collect();
-    if logical_copies.len() > 1 {
-        return Err(ThreadStoreError::Conflict {
-            message: format!(
-                "thread {thread_id} has multiple canonical rollouts; archive left every copy unchanged"
-            ),
-        });
-    }
+    require_single_logical_rollout(&copies, || format!(
+        "thread {thread_id} has multiple canonical rollouts; archive left every copy unchanged"
+    ))?;
     let sessions_root = store.config.codex_home.join(codex_rollout::SESSIONS_SUBDIR);
     // Only an active copy can be archived; as in the mover, prefer plain
     // when both physical representations belong to this logical rollout.

@@ -2,6 +2,7 @@
 
 mod mutation_admission;
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
@@ -63,6 +64,21 @@ pub(super) fn rollout_path_is_archived(codex_home: &Path, path: &Path) -> bool {
         directory = parent;
     }
     directory.file_name() == Some(OsStr::new(ARCHIVED_SESSIONS_SUBDIR))
+}
+
+/// Plain and compressed spellings are one logical rollout. Refuse to pick among several.
+pub(super) fn require_single_logical_rollout(
+    copies: &[PathBuf],
+    conflict: impl FnOnce() -> String,
+) -> ThreadStoreResult<()> {
+    let logical_copies: HashSet<_> = copies
+        .iter()
+        .map(|path| codex_rollout::plain_rollout_path(path))
+        .collect();
+    if logical_copies.len() > 1 {
+        return Err(ThreadStoreError::Conflict { message: conflict() });
+    }
+    Ok(())
 }
 
 pub(super) struct ResolvedRolloutPath {
