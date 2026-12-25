@@ -56,8 +56,8 @@ pub(crate) async fn apply_spawn_agent_service_tier(
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        // Leading text matched by multi_agents_v2/spawn.rs pre_effect_settings_refusal.
-        return Err(FunctionCallError::RespondToModel(format!(
+        // Only the tier is caller-selectable, so only this is an argument error.
+        return Err(super::super::pre_effect_refusal("spawn_agent_settings", format!(
             "Service tier `{requested_service_tier}` is not supported for model `{model}`. Supported service tiers: {supported_service_tiers}"
         )));
     }

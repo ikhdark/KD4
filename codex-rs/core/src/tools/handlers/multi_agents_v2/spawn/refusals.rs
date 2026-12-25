@@ -14,15 +14,12 @@ pub(super) fn pre_effect_capability_refusal(message: impl Into<String>) -> Funct
     ))
 }
 
-/// Only the tier is caller-selectable. Inherited settings and preflight
-/// failures are not argument errors. Nothing has been admitted yet.
+/// Inherited settings and preflight failures are not argument errors; a typed
+/// refusal passes unchanged. Nothing has been admitted yet.
 pub(super) fn pre_effect_settings_refusal(error: FunctionCallError) -> FunctionCallError {
     let FunctionCallError::RespondToModel(message) = error else {
         return error;
     };
-    if message.starts_with("Service tier `") {
-        return pre_effect_refusal("spawn_agent_settings", message);
-    }
     FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::no_effects(
         codex_protocol::tool_failure::ToolFailureCode::Failed,
         message,
