@@ -201,7 +201,7 @@ pub(super) fn shorten_eager_contract(
                         Use the latest update receipt and retained plan context for revision, step_ids and unresolved obligations. \
                         A blocker receipt gives blocked_prerequisite.plan_revision, not the full checklist. \
                         For an ordinary inventory:<id> obligation without a bound proof, send inventory separately from checklist actions and resolve, using the current expected_revision and inventory: {dispositions: [{id: \"inventory:<id>\", status: \"verified\", evidence: \"<reference or concrete rationale>\"}]} (no_defect also closes; not_applicable, blocked and unverified leave it open). \
-                        For registering inventory, native or worker proof, report_blocked, measurements, or scope changes, use resolve_tool(\"update_plan\").description.".into(),
+                        For closing steps with set_plan_status and self_review, registering inventory, native or worker proof, report_blocked, measurements, or scope changes, use resolve_tool(\"update_plan\").description and the sections it lists.".into(),
     };
     is_read
 }

@@ -21,39 +21,45 @@ mod tools;
 /// The compatibility locator indexes executable helpers and native contracts.
 pub const EXEC_REFERENCE_LOCATOR: &str = exec_reference_locator!();
 
+type WorkflowContract = fn() -> serde_json::Value;
+
+/// The sections of the reference. The exec description lists the same names.
+const WORKFLOWS: [(&str, WorkflowContract); 12] = [
+    ("retained_output", output::retained_output),
+    ("source_evidence", sources::source_evidence),
+    ("file_workflows", edits::file_workflows),
+    ("processes", processes::processes),
+    ("declared_workflows", cell::declared_workflows),
+    ("projections", output::projections),
+    ("engineering", output::engineering),
+    ("source_operations", batches::source_operations),
+    ("batch_workflows", batches::batch_workflows),
+    ("cell_state", cell::cell_state),
+    ("prototypes", prototypes::prototypes),
+    ("tool_discovery", tools::tool_discovery),
+];
+
 pub fn exec_helper_index() -> String {
     static INDEX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     INDEX.get_or_init(build_exec_helper_index).clone()
 }
 
 fn build_exec_helper_index() -> String {
+    let workflows = WORKFLOWS
+        .iter()
+        .map(|(name, contract)| (name.to_string(), contract()))
+        .collect::<serde_json::Map<_, _>>();
     let index = serde_json::json!({
         "kind": "exec_helper_index",
         "schema_version": 1,
         "availability": "Helpers use the cell's currently admitted tools. This index grants no permission.",
         "tool_discovery": "Resolve the advertised group name and pass {operation, arguments} to the callable. Use its .description or .section(name) for the current native contract.",
-        "workflows": {
-            "retained_output": output::retained_output(),
-            "source_evidence": sources::source_evidence(),
-            "file_workflows": edits::file_workflows(),
-            "processes": processes::processes(),
-            "declared_workflows": cell::declared_workflows(),
-            "projections": output::projections(),
-            "engineering": output::engineering(),
-            "source_operations": batches::source_operations(),
-            "batch_workflows": batches::batch_workflows(),
-            "cell_state": cell::cell_state(),
-            "prototypes": prototypes::prototypes(),
-            "tool_discovery": tools::tool_discovery(),
-        }
+        "workflows": workflows,
     });
     format!("{index:#}\n")
 }
 
-pub fn build_exec_tool_description(
-    has_nested_exec_command: bool,
-    direct_only_tool_names: &[String],
-) -> String {
+pub fn build_exec_tool_description(has_nested_exec_command: bool) -> String {
     let (example, lifecycle) = processes::guidance(has_nested_exec_command);
     // Preserve the prompt prefix and separators across source-only section moves.
     let mut description = [
@@ -64,11 +70,11 @@ pub fn build_exec_tool_description(
         edits::PUBLICATION,
         &format!("{lifecycle}{}", cell::SETTLEMENT),
         cell::FAILURES,
-        output::LIMITS,
+        &output::limits(),
         cell::STATE,
         tools::DISCOVERY,
         "",
-        tools::HELPERS,
+        &tools::helpers(&WORKFLOWS.map(|(name, _)| name).join(", ")),
         edits::RECIPES,
         output::RECOVERY,
         sources::READS,
@@ -77,7 +83,7 @@ pub fn build_exec_tool_description(
         prototypes::GUIDANCE,
     ]
     .join("\n");
-    tools::append_contracts(&mut description, direct_only_tool_names);
+    tools::append_contracts(&mut description);
     description
 }
 

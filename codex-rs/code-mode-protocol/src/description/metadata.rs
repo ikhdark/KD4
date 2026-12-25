@@ -274,7 +274,8 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
     })
 }
 
-/// Render one model-visible contract bundle. Shared shapes are named once across
+/// Render one model-visible bundle of eager built-in contracts. Each description
+/// names the section that holds what its shortened declaration leaves out. Shared shapes are named once across
 /// tools as well as within each tool, and all aliases use the same name scope.
 /// Individual lazy descriptions remain self-contained through augment_tool_definition.
 pub fn render_code_mode_tool_bundle(definitions: &[ToolDefinition]) -> String {
@@ -316,13 +317,7 @@ pub fn render_code_mode_tool_bundle(definitions: &[ToolDefinition]) -> String {
     output.push_str("exec tool declarations:\n```ts\n");
     append_type_preamble(&mut output, result_envelope, &aliases);
     let mut declarations = Vec::with_capacity(definitions.len());
-    for (index, (definition, (input_type, output_type))) in definitions.iter().zip(types).enumerate() {
-        if fragments[index * 2].incomplete || fragments[index * 2 + 1].incomplete {
-            output.push_str(&format!(
-                "// Use resolve_tool({}) for its authoritative JSON schema; do not infer arguments from unknown.\n",
-                JsonValue::String(definition.name.clone())
-            ));
-        }
+    for (definition, (input_type, output_type)) in definitions.iter().zip(types) {
         declarations.push(render_definition_declaration(
             &definition.name,
             definition.kind.input_name(),

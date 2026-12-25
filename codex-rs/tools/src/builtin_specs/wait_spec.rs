@@ -32,7 +32,7 @@ pub fn create_wait_tool() -> ToolSpec {
     ToolSpec::Function(ResponsesApiTool {
         name: codex_code_mode_protocol::WAIT_TOOL_NAME.to_string(),
         description: format!(
-            "Resumes a genuinely live `{}` cell and returns new output or completion.\n{}",
+            "Resumes a live `{}` cell and returns its new output or completion. {}",
             codex_code_mode_protocol::PUBLIC_TOOL_NAME,
             codex_code_mode_protocol::build_wait_tool_description().trim()
         ),

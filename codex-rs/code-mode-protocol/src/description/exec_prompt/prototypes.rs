@@ -1,13 +1,6 @@
 //! Inline discovery and detailed contracts for the prototype workflows.
 
-pub(super) const GUIDANCE: &str = concat!(
-    "- Large logs: await query_structured({paths,format:'jsonl',select:{alias:'/pointer'},filter?,group_by?,measures?,correlate_by?,limit?,after?}). ",
-    "Older KD4 rollout timing objects can omit modelRequests and toolCalls; guard optional arrays before iteration or .length. ",
-    "Missing evidence is not a measured zero. ",
-    "See ",
-    exec_reference_locator!(),
-    " /workflows/prototypes for query, register_workflow/run_workflow, verify_feature, execution_evidence, revert_owned_changes and seal_workspace_build.",
-);
+pub(super) const GUIDANCE: &str = r#"- Large JSONL logs: `query_structured`. It and the workflow, evidence and build-sealing helpers are in `/workflows/prototypes`."#;
 
 pub(super) fn prototypes() -> serde_json::Value {
     serde_json::json!({

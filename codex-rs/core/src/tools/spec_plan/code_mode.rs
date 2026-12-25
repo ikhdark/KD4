@@ -30,7 +30,6 @@ fn build_code_mode_executors(
     let mut deferred_code_mode_nested_tool_specs = Vec::new();
     let mut eager_nested_tool_definitions = Vec::new();
     let read_task_eager_only = scoped_read_only_assignment;
-    let mut direct_only_tool_names = Vec::new();
     let mut has_native_exec_command = false;
     let mut has_native_apply_patch = false;
     let mut has_nested_list_files = false;
@@ -44,11 +43,7 @@ fn build_code_mode_executors(
     for executor in executors {
         let exposure = executor.exposure();
         match exposure {
-            ToolExposure::DirectModelOnly => {
-                direct_only_tool_names.push(executor.tool_name().to_string());
-                continue;
-            }
-            ToolExposure::Hidden => continue,
+            ToolExposure::DirectModelOnly | ToolExposure::Hidden => continue,
             ToolExposure::Deferred | ToolExposure::Direct => {}
         }
 
@@ -125,8 +120,6 @@ fn build_code_mode_executors(
     }
 
     phases.mark("code_mode_specs");
-    direct_only_tool_names.sort();
-    direct_only_tool_names.dedup();
     let mut eager_nested_tool_descriptions = if eager_nested_tool_definitions.is_empty() {
         Vec::new()
     } else {
@@ -179,7 +172,6 @@ fn build_code_mode_executors(
     }
     let mut code_mode_tool = create_code_mode_tool(
         has_native_exec_command,
-        &direct_only_tool_names,
         &eager_nested_tool_descriptions,
     );
     if matches!(turn_context.session_source, SessionSource::SubAgent(_))

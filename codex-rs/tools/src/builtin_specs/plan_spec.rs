@@ -10,6 +10,17 @@ use std::collections::BTreeMap;
 
 mod receipts;
 
+const UPDATE_PLAN_DESCRIPTION: &str = concat!(
+    "Update a progress checklist or pin task requirements through its existing owner. For edits choose one of plan (replace), set (status changes), inventory, or nonempty pin. Combine final status changes with resolve and the current expected_revision. If stored rows need no changes, send only nonempty resolve and the exact current expected_revision. Keep inventory separate from resolve. To report a blocker, send report_blocked with expected_revision only. At most one checklist step may be in_progress. Pins survive compaction with stable IDs, authentic input provenance and explicit states; they do not discard other requirements. Checklist statuses are model reports, not proof of task correctness. report_blocked requires expected_revision and exact native evidence; it leaves debt unresolved.",
+    "\n\n",
+    "Closing steps in Code Mode: `await set_plan_status(prior, [[index, status], ...], resolveIds?, {self_review?})`, with prior the latest plan receipt, closes verified steps and resolves the listed requirement IDs in one update. ",
+    "For planned edits the root supplies self_review. ",
+    "Pass undefined instead of resolveIds only for the checked completion of a simple checklist: require_checks passed earlier in the same cell, the review is clean and the checklist has a sole current input, which is then resolved too. ",
+    "Inspect unresolved and candidate_review.gap in the receipt before the final answer. A gap prevents that automatic resolution; address it or report the limitation without claiming a clean review. ",
+    "obligations is a summary object, not an array; iterate the unresolved IDs. ",
+    "After exact recovery, use an empty delivery retry only for an eligible retained answer.",
+);
+
 /// The same authenticated reference is returned by request_user_input.
 pub(super) fn input_reference_schema() -> JsonSchema {
     JsonSchema::object(BTreeMap::from([
@@ -353,7 +364,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
     };
     ToolSpec::Function(ResponsesApiTool {
         name: "update_plan".into(),
-        description: "Update a progress checklist or pin task requirements through its existing owner. For edits choose one of plan (replace), set (status changes), inventory, or nonempty pin. Combine final status changes with resolve and the current expected_revision. If stored rows need no changes, send only nonempty resolve and the exact current expected_revision. Keep inventory separate from resolve. To report a blocker, send report_blocked with expected_revision only. At most one checklist step may be in_progress. Pins survive compaction with stable IDs, authentic input provenance and explicit states; they do not discard other requirements. Checklist statuses are model reports, not proof of task correctness. report_blocked requires expected_revision and exact native evidence; it leaves debt unresolved.".into(),
+        description: UPDATE_PLAN_DESCRIPTION.into(),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema {
