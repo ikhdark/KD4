@@ -3,6 +3,9 @@ use super::*;
 use crate::AgentTaskBindingDraft;
 use crate::MAX_BINDING_LIMIT;
 
+const BINDING_REMOVAL_NEEDS_SEALED_ATTEMPT: &str =
+    "an agent task binding may be removed only after the current attempt is sealed";
+
 impl LocalAgentTaskStore {
     async fn bind_agent_task_impl(
         &self,
@@ -137,7 +140,7 @@ impl LocalAgentTaskStore {
         }
         if !attempt.state.is_terminal() || attempt.sealed_at.is_none() {
             return Err(StoreError::InvalidAssignment(
-                "an agent task binding may be removed only after the current attempt is sealed"
+                BINDING_REMOVAL_NEEDS_SEALED_ATTEMPT
                     .to_string(),
             ));
         }

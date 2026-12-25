@@ -181,6 +181,28 @@ pub(super) async fn assess_with_calls_observed_tx(
     ).await
 }
 
+const NATIVE_RECEIPT_MISSING: &str =
+    "missing cited successful attempt-owned native validation receipt or criterion binding";
+const NATIVE_RECEIPT_MATCHES: &str =
+    "native validation receipt matches the criterion and current source and binary revisions";
+const HISTORICAL_EXECUTION_ACCEPTED: &str =
+    "successful owned exact-command execution; historical applicability only";
+const HISTORICAL_ACQUISITION_ACCEPTED: &str =
+    "complete native source acquisition; historical applicability only";
+const CURRENT_ACQUISITION_MATCHED: &str =
+    "complete native source acquisition; current file hash matched at this observation";
+const CAPTURED_SOURCE_STALE: &str = "captured source is stale: current file hash or byte count differs";
+const CURRENT_SOURCE_UNVERIFIED: &str =
+    "current source could not be verified within the bound repository and read limits";
+
+fn historical_execution_unmet(gap: &str) -> String {
+    format!("historical validation_execution requires a cited successful owned exact-command receipt ({gap})")
+}
+
+fn source_inspection_unmet(gap: &str) -> String {
+    format!("source_inspection requires a cited, successful, owned native acquisition for the exact inspect:path obligation ({gap})")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn assess_selected_with_calls_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -272,14 +294,14 @@ async fn assess_selected_with_calls_tx(
                     }
                     _ => {
                         evidence.fixed_gap = true;
-                        Err("missing cited successful attempt-owned native validation receipt or criterion binding")
+                        Err(NATIVE_RECEIPT_MISSING)
                     }
                 };
                 assessments.push(CriterionAssessment {
                     criterion_id: criterion.id.clone(),
                     satisfied: outcome.is_ok(),
                     reason: outcome.err().unwrap_or(
-                        "native validation receipt matches the criterion and current source and binary revisions"
+                        NATIVE_RECEIPT_MATCHES
                     ).into(),
                 });
                 continue;
@@ -312,12 +334,12 @@ async fn assess_selected_with_calls_tx(
                 criterion_id: criterion.id.clone(),
                 satisfied,
                 reason: if satisfied {
-                    "successful owned exact-command execution; historical applicability only".into()
+                    HISTORICAL_EXECUTION_ACCEPTED.into()
                 } else {
                     let gap = reference_gap(assignment, attempt, requirement, result, reference,
                         cited_call_ids, allow_uncited, calls, CriterionEvidenceKind::ValidationExecution)
                         .unwrap_or_else(|| "cited call is not a successful owned run of the exact required command".into());
-                    format!("historical validation_execution requires a cited successful owned exact-command receipt ({gap})")
+                    historical_execution_unmet(&gap)
                 },
             });
             continue;
@@ -335,12 +357,12 @@ async fn assess_selected_with_calls_tx(
             && call.verified_evidence_kind() == Some(CriterionEvidenceKind::SourceInspection))
             .and_then(|call| call.evidence.validation_result.as_ref())
             .and_then(|value| serde_json::from_value::<SourceInspectionResult>(value.clone()).ok())
-            .filter(|inspection| requirement.strip_prefix("inspect:") == Some(inspection.path.as_str())
+            .filter(|inspection| requirement.strip_prefix(crate::model::INSPECTION_PREFIX) == Some(inspection.path.as_str())
                 && assignment.required_evidence.iter().any(|required| required == requirement));
         let mut satisfied = allow_uncited || result.is_some_and(|result| result.status == CriterionStatus::Passed);
         let reason = if let Some(inspection) = inspection.filter(|_| satisfied) {
             if policy.freshness == EvidenceFreshness::Historical {
-                "complete native source acquisition; historical applicability only".to_string()
+                HISTORICAL_ACQUISITION_ACCEPTED.to_string()
             } else {
                 if !fingerprints.contains_key(&inspection.path) {
                     let fingerprint = match &root {
@@ -357,15 +379,15 @@ async fn assess_selected_with_calls_tx(
                 }
                 match fingerprints.get(&inspection.path).and_then(Option::as_ref) {
                     Some((hash, bytes)) if hash == &inspection.source_sha256 && *bytes == inspection.bytes => {
-                        "complete native source acquisition; current file hash matched at this observation".into()
+                        CURRENT_ACQUISITION_MATCHED.into()
                     }
                     Some(_) => {
                         satisfied = false;
-                        "captured source is stale: current file hash or byte count differs".into()
+                        CAPTURED_SOURCE_STALE.into()
                     }
                     None => {
                         satisfied = false;
-                        "current source could not be verified within the bound repository and read limits".into()
+                        CURRENT_SOURCE_UNVERIFIED.into()
                     }
                 }
             }
@@ -381,11 +403,15 @@ async fn assess_selected_with_calls_tx(
                         "cited call {} is not a successful complete native source acquisition", call.call_id),
                     _ => "the acquired path does not match the inspect:path obligation".into(),
                 });
-            format!("source_inspection requires a cited, successful, owned native acquisition for the exact inspect:path obligation ({gap})")
+            source_inspection_unmet(&gap)
         };
         assessments.push(CriterionAssessment { criterion_id: criterion.id.clone(), satisfied, reason });
     }
     Ok((assessments, evidence))
+}
+
+fn cited_call_not_recorded(call_id: impl std::fmt::Display, attempt_id: crate::AttemptId) -> String {
+    format!("cited call {call_id} is not a recorded call of the bound attempt {attempt_id}; cite the criterion_evidence ref this attempt's call returned")
 }
 
 /// First unmet citation condition, so a rejected receipt names its correction.
@@ -418,10 +444,7 @@ fn reference_gap(
     let Some(call) = calls.iter()
         .find(|call| call.call_id == reference.call_id && call.attempt_id == attempt.attempt_id)
     else {
-        return Some(format!(
-            "cited call {} is not a recorded call of the bound attempt {}; cite the criterion_evidence ref this attempt's call returned",
-            reference.call_id, attempt.attempt_id
-        ));
+        return Some(cited_call_not_recorded(&reference.call_id, attempt.attempt_id));
     };
     if !cited_call_ids.contains(&call.call_id) {
         return Some(format!("cited call {} is missing from validation_call_ids", call.call_id));

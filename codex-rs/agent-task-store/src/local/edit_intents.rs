@@ -40,6 +40,28 @@ impl EditIntentWarning {
     pub const AUTHORITY_NOTICE: &'static str = "Declarations are not locks or overwrite permission";
 }
 
+const MAX_EDIT_INTENTS: usize = 128;
+const EDIT_INTENTS_NEED_ACTIVE_ATTEMPT: &str = "edit intents require the current active unsealed attempt";
+
+fn too_many_edit_intents() -> String {
+    format!("at most {MAX_EDIT_INTENTS} edit intents per declaration")
+}
+
+fn edit_intent_overlap_summary(overlaps: usize, active_attempts: usize) -> String {
+    format!("Advisory edit-intent overlap: {overlaps} overlaps with {active_attempts} active attempts. {}.", EditIntentWarning::AUTHORITY_NOTICE)
+}
+
+fn edit_intent_overlap_with_peer(
+    assignment_id: AssignmentId,
+    expected_attempt_id: AttemptId,
+    peer_assignment: AssignmentId,
+    peer_attempt: AttemptId,
+    path: &str,
+    warning: &str,
+) -> String {
+    format!("Advisory edit-intent overlap: assignment {assignment_id}, attempt {expected_attempt_id} and assignment {peer_assignment}, attempt {peer_attempt}: {path}. {}. {warning}", EditIntentWarning::AUTHORITY_NOTICE)
+}
+
 impl LocalAgentTaskStore {
     /// Replace this attempt's declarations (empty retires them). Selection is
     /// serialized with declaration replacement, not with filesystem mutations.
@@ -74,8 +96,8 @@ impl LocalAgentTaskStore {
         let root = context.repo_root;
         let normalization_root = root.clone();
         let intents = tokio::task::spawn_blocking(move || {
-            if intents.len() > 128 {
-                return Err(StoreError::InvalidAssignment("at most 128 edit intents per declaration".into()));
+            if intents.len() > MAX_EDIT_INTENTS {
+                return Err(StoreError::InvalidAssignment(too_many_edit_intents()));
             }
             for intent in &mut intents {
                 intent.normalize(&normalization_root)?;
@@ -95,7 +117,7 @@ impl LocalAgentTaskStore {
             || current.sealed_at.is_some()
         {
             return Err(StoreError::InvalidAssignment(
-                "edit intents require the current active unsealed attempt".into(),
+                EDIT_INTENTS_NEED_ACTIVE_ATTEMPT.into(),
             ));
         }
         let lookup_root = root.clone();
@@ -209,23 +231,12 @@ impl LocalAgentTaskStore {
             let overlaps: usize = warnings.iter().map(|warning| 1 + warning.omitted_overlaps).sum();
             append_observation_tx(
                 &mut tx, &assignment, expected_attempt_id, ObservationKind::Editing,
-                format!(
-                    "Advisory edit-intent overlap: {overlaps} overlaps with {} active attempts. {}.",
-                    warnings.len(),
-                    EditIntentWarning::AUTHORITY_NOTICE,
-                ),
+                edit_intent_overlap_summary(overlaps, warnings.len()),
                 None,
             ).await?;
         }
         for warning in &warnings {
-            let summary = format!(
-                "Advisory edit-intent overlap: assignment {assignment_id}, attempt {expected_attempt_id} and assignment {}, attempt {}: {}. {}. {}",
-                warning.assignment_id,
-                warning.attempt_id,
-                warning.declared.path,
-                EditIntentWarning::AUTHORITY_NOTICE,
-                encode(warning)?
-            );
+            let summary = edit_intent_overlap_with_peer(assignment_id, expected_attempt_id, warning.assignment_id, warning.attempt_id, &warning.declared.path, &encode(warning)?);
             let competing = load_assignment_tx(&mut tx, warning.assignment_id).await?;
             append_observation_tx(
                 &mut tx, &competing, warning.attempt_id, ObservationKind::Editing, summary, None,

@@ -9,6 +9,8 @@ mod declared_changes;
 mod host_recorded;
 mod stored_receipt;
 
+const COMPLETED_RECEIPT_HAS_BLOCKERS: &str = "completed typed receipts cannot carry unresolved blockers";
+
 impl LocalAgentTaskStore {
     pub(super) async fn submit_agent_receipt_impl(
         &self,
@@ -70,7 +72,7 @@ impl LocalAgentTaskStore {
         if draft.status == AgentStatusClaim::Completed {
             if !draft.blockers.is_empty() {
                 return Err(StoreError::CriterionResultsInvalid(
-                    "completed typed receipts cannot carry unresolved blockers".into(),
+                    COMPLETED_RECEIPT_HAS_BLOCKERS.into(),
                 ));
             }
             let admissions = load_dependency_admissions_tx(&mut transaction, assignment.assignment_id).await?;
@@ -238,6 +240,10 @@ async fn validate_receipt_citations_tx(
     Ok(())
 }
 
+const EVERY_CRITERION_ONCE: &str = "every criterion must appear exactly once";
+const ABANDONED_RECEIPT_CLAIMS: &str = "abandoned receipts cannot claim criterion results or evidence";
+const COMPLETED_RECEIPT_NEEDS_PASSES: &str = "completed receipts require every criterion to pass";
+
 fn validate_criterion_results(
     assignment: &Assignment,
     amendment: Option<&AttemptAmendment>,
@@ -259,7 +265,7 @@ fn validate_criterion_results(
     }
     if actual != expected {
         return Err(StoreError::CriterionResultsInvalid(
-            "every criterion must appear exactly once".to_string(),
+            EVERY_CRITERION_ONCE.to_string(),
         ));
     }
     if receipt.status == AgentStatusClaim::Abandoned
@@ -269,7 +275,7 @@ fn validate_criterion_results(
         })
     {
         return Err(StoreError::CriterionResultsInvalid(
-            "abandoned receipts cannot claim criterion results or evidence".into(),
+            ABANDONED_RECEIPT_CLAIMS.into(),
         ));
     }
     if receipt.status == AgentStatusClaim::Completed
@@ -279,7 +285,7 @@ fn validate_criterion_results(
             .any(|result| result.status != CriterionStatus::Passed)
     {
         return Err(StoreError::CriterionResultsInvalid(
-            "completed receipts require every criterion to pass".to_string(),
+            COMPLETED_RECEIPT_NEEDS_PASSES.to_string(),
         ));
     }
     Ok(())

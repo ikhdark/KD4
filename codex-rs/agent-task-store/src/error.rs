@@ -52,7 +52,7 @@ pub enum StoreError {
     ValidationCallImmutable(String),
     #[error("receipt references validation calls with incompatible status: {call_ids:?}")]
     ValidationCallStatusInvalid { call_ids: Vec<String> },
-    #[error("observation limit must be between 0 and 100, got {0}")]
+    #[error("observation limit must be between 0 and {max}, got {0}", max = crate::MAX_OBSERVATION_LIMIT)]
     InvalidObservationLimit(usize),
     #[error("wake watermark {0} does not belong to this root session")]
     InvalidWakeWatermark(String),
@@ -62,7 +62,7 @@ pub enum StoreError {
     RepositoryBindingMissing(AssignmentId),
     #[error("repository root does not match assignment {0}")]
     RepositoryMismatch(AssignmentId),
-    #[error("binding limit must be between 0 and 256, got {0}")]
+    #[error("binding limit must be between 0 and {max}, got {0}", max = crate::MAX_BINDING_LIMIT)]
     InvalidBindingLimit(usize),
     #[error("a retired review cannot establish an archived obligation")]
     RetiredReview,

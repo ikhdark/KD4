@@ -390,6 +390,9 @@ pub(super) async fn finish_sealed_task_tx(
     Ok(())
 }
 
+const FAILED_VERDICT_NEEDS_COMPLETED_ATTEMPT: &str =
+    "a failed review or verification verdict requires a sealed completed attempt";
+
 async fn transition_attempt_to_needs_main_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     attempt: &Attempt,
@@ -404,7 +407,7 @@ async fn transition_attempt_to_needs_main_tx(
     .await?;
     if updated.rows_affected() != 1 {
         return Err(StoreError::InvalidAssignment(
-            "a failed review or verification verdict requires a sealed completed attempt"
+            FAILED_VERDICT_NEEDS_COMPLETED_ATTEMPT
                 .to_string(),
         ));
     }

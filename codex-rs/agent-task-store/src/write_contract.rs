@@ -22,13 +22,15 @@ pub enum WriteProhibition {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceWriteOperation { Create, Update, Delete, Move }
 
+const PATHS_PROHIBITION_NEEDS_SCOPES: &str = "paths prohibition requires explicit scopes";
+
 pub fn normalize_write_prohibitions(root: &Path, values: &[WriteProhibition])
     -> StoreResult<Vec<WriteProhibition>>
 {
     values.iter().map(|value| Ok(match value {
         WriteProhibition::Paths { scopes } => {
             if scopes.is_empty() {
-                return Err(StoreError::InvalidAssignment("paths prohibition requires explicit scopes".into()));
+                return Err(StoreError::InvalidAssignment(PATHS_PROHIBITION_NEEDS_SCOPES.into()));
             }
             WriteProhibition::Paths {
                 scopes: crate::normalize_repo_scopes(root, scopes)?,
@@ -38,19 +40,25 @@ pub fn normalize_write_prohibitions(root: &Path, values: &[WriteProhibition])
     })).collect()
 }
 
+const READ_ONLY_DECLARES_NO_WRITE_SCOPE: &str = "read-only assignments cannot declare write scopes";
+const WRITABLE_NEEDS_WRITE_SCOPE: &str =
+    "writable assignments require a non-empty write_scope; omit writes for read-only work";
+const WRITABLE_NEEDS_SOURCE_INSPECTION: &str =
+    "writable assignments require owned source inspection; bind each required_evidence entry to source_inspection or additional current native syntax evidence. Other worker verification uses report_only";
+
 /// Source-write authority requires explicit scopes and an owned evidence contract.
 pub fn require_write_contract(assignment: &Assignment, amendment: Option<&AttemptAmendment>)
     -> StoreResult<()>
 {
     if assignment.capability_profile != CapabilityProfile::ScopedSourceWrite {
         if !assignment.write_scope.is_empty() {
-            return Err(StoreError::InvalidAssignment("read-only assignments cannot declare write scopes".into()));
+            return Err(StoreError::InvalidAssignment(READ_ONLY_DECLARES_NO_WRITE_SCOPE.into()));
         }
         return Ok(());
     }
     let invalid = |reason: &str| StoreError::InvalidAssignment(reason.into());
     if assignment.write_scope.is_empty() {
-        return Err(invalid("writable assignments require a non-empty write_scope; omit writes for read-only work"));
+        return Err(invalid(WRITABLE_NEEDS_WRITE_SCOPE));
     }
     let criteria = assignment.effective_criteria(amendment);
     assignment.require_evidence_bindings(&criteria)?;
@@ -66,7 +74,7 @@ pub fn require_write_contract(assignment: &Assignment, amendment: Option<&Attemp
             !(source_policy(policy) || syntax_policy(policy) || policy.kind == Kind::ReportOnly)
         })
     {
-        return Err(invalid("writable assignments require owned source inspection; bind each required_evidence entry to source_inspection or additional current native syntax evidence. Other worker verification uses report_only"));
+        return Err(invalid(WRITABLE_NEEDS_SOURCE_INSPECTION));
     }
     Ok(())
 }

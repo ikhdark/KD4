@@ -15,10 +15,13 @@ pub fn required_command_argv(requirement: &str) -> Option<Vec<String>> {
         .filter(|argv| has_nonblank_executable(argv))
 }
 
+/// What a required-evidence entry starts with when it names a file to inspect.
+pub(crate) const INSPECTION_PREFIX: &str = "inspect:";
+
 /// A source inspection must identify a file, never the repository root.
 pub(crate) fn inspection_path(requirement: &str) -> Option<&str> {
     requirement
-        .strip_prefix("inspect:")
+        .strip_prefix(INSPECTION_PREFIX)
         .filter(|path| *path != "." && is_normalized_repository_relative_scope(path))
 }
 
@@ -47,6 +50,9 @@ pub(crate) type NativeInputFingerprints = std::collections::BTreeMap<
 >;
 
 mod project;
+
+const RECEIPT_SOURCE_MISMATCH: &str =
+    "receipt source does not match the criterion; use an absolute operand for a different working directory";
 
 impl NativeCommandResult {
     pub const KIND: &'static str = "native_command_execution_v1";
@@ -77,7 +83,7 @@ impl NativeCommandResult {
             .ok_or("receipt has no supported source operand binding")?;
         let source = AbsolutePathBuf::resolve_literal_path_against_base(binding.source(), cwd);
         if source.as_path() == std::path::Path::new(&argv[0]) || !self.input_fingerprints.contains_key(source.as_path()) {
-            return Err("receipt source does not match the criterion; use an absolute operand for a different working directory");
+            return Err(RECEIPT_SOURCE_MISMATCH);
         }
         Ok(())
     }

@@ -187,7 +187,7 @@ impl LocalAgentTaskStore {
         Box::pin(async move {
             let context = validation_context(&self.pool, attempt_id).await?;
             let required = context.assignment.required_evidence;
-            if !required.iter().any(|item| item.starts_with("inspect:")) {
+            if !required.iter().any(|item| item.starts_with(crate::model::INSPECTION_PREFIX)) {
                 return Ok(None);
             }
             let root = context.repo_root;
@@ -263,7 +263,7 @@ impl LocalAgentTaskStore {
             let call = ValidationCall {
                 call_id: call_id.clone(),
                 attempt_id: start.attempt_id,
-                command_summary: format!("inspect:{}", start.path),
+                command_summary: format!("{}{}", crate::model::INSPECTION_PREFIX, start.path),
                 evidence: crate::ValidationEvidence {
                     validation_result: Some(
                         serde_json::to_value(result)
@@ -336,7 +336,7 @@ impl LocalAgentTaskStore {
             return Ok(None);
         }
         let Some(requirement) = context.assignment.required_evidence.iter().find(|requirement|
-            !requirement.starts_with("inspect:")
+            !requirement.starts_with(crate::model::INSPECTION_PREFIX)
                 && crate::required_command_argv(requirement).as_ref() == Some(&evidence.argv))
         else { return Ok(None); };
         if evidence.verify_current(&evidence.argv, &context.repo_root, &context.repo_root)

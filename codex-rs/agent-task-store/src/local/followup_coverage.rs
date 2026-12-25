@@ -113,6 +113,20 @@ async fn followup_seal_tx(
         .map_or(FollowupSeal::Deferred, |scope| FollowupSeal::Eligible(assignment.assignment_kind, scope)))
 }
 
+const FOLLOWUP_COVERAGE_DISAGREES: &str =
+    "follow-up registration and sender coverage disagree; recover the original dispatch";
+
+fn followup_consumed_evidence(
+    assignment_kind: impl std::fmt::Debug,
+    assignment_id: AssignmentId,
+    attempt_id: AttemptId,
+    message_id: &str,
+    consumed_turn_id: &str,
+    scope: impl std::fmt::Display,
+) -> String {
+    format!("{assignment_kind:?} assignment {assignment_id} attempt {attempt_id} durably consumed follow-up {message_id} in receiver turn {consumed_turn_id} before sealing a completed receipt. {scope}")
+}
+
 impl LocalAgentTaskStore {
     /// Register custody before mailbox admission. The same identity can be
     /// retried, but never rebound to a different receiver or attempt.
@@ -149,7 +163,7 @@ impl LocalAgentTaskStore {
         let fresh = inserted.rows_affected() != 0;
         if new_coverage != fresh {
             return Err(StoreError::InvalidAssignment(
-                "follow-up registration and sender coverage disagree; recover the original dispatch".into(),
+                FOLLOWUP_COVERAGE_DISAGREES.into(),
             ));
         }
         if !fresh {
@@ -305,9 +319,7 @@ impl LocalAgentTaskStore {
                     // retire a restorable observation as an immutable failure.
                     FollowupSeal::Deferred => continue,
                     FollowupSeal::Ineligible => None,
-                    FollowupSeal::Eligible(assignment_kind, scope) => Some(format!(
-                        "{assignment_kind:?} assignment {assignment_id} attempt {attempt_id} durably consumed follow-up {message_id} in receiver turn {consumed_turn_id} before sealing a completed receipt. {scope}",
-                    )),
+                    FollowupSeal::Eligible(assignment_kind, scope) => Some(followup_consumed_evidence(assignment_kind, assignment_id, attempt_id, &message_id, &consumed_turn_id, scope)),
                 };
                 results.push(FollowupSettlement {
                     assignment_id,

@@ -187,9 +187,11 @@ fn volume(prefix: Prefix<'_>) -> Option<String> {
     }
 }
 
+const EMPTY_SCOPE_PATH: &str = "scope path cannot be empty; use \".\" for the repository root";
+
 fn normalize_lexically(path: &str) -> StoreResult<String> {
     let empty_path = || StoreError::InvalidScope(
-        "scope path cannot be empty; use \".\" for the repository root".to_string(),
+        EMPTY_SCOPE_PATH.to_string(),
     );
     let absolute_path = || StoreError::InvalidScope(format!("absolute scope path is not allowed: {path}"));
     if path.trim().is_empty() {

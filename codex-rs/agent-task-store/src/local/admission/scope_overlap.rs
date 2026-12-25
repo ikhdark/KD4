@@ -23,6 +23,12 @@ fn first_scope_overlap<'scope, 'case>(
     None
 }
 
+const WRITE_CONFLICT_ACTION: &str =
+    "Run in sequence, split the declared write scopes, or have the root integrate the changes.";
+const READ_WRITE_DEPENDENCY_ACTION: &str =
+    "Coordinate the writers and recheck affected inputs after the other writer's changes.";
+const CONTRACT_OVERLAP_ACTION: &str = "Reconcile the shared contract before integrating the changes.";
+
 pub(super) async fn selective_admission_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment: &Assignment,
@@ -111,17 +117,17 @@ pub(super) async fn selective_admission_tx(
         let (kind, next_action) = if write_overlap.is_some() {
             (
                 TaskOverlapKind::WriteScopeConflict,
-                "Run in sequence, split the declared write scopes, or have the root integrate the changes.",
+                WRITE_CONFLICT_ACTION,
             )
         } else if scope_overlap {
             (
                 TaskOverlapKind::ReadWriteDependency,
-                "Coordinate the writers and recheck affected inputs after the other writer's changes.",
+                READ_WRITE_DEPENDENCY_ACTION,
             )
         } else if contract_overlap {
             (
                 TaskOverlapKind::ContractOverlap,
-                "Reconcile the shared contract before integrating the changes.",
+                CONTRACT_OVERLAP_ACTION,
             )
         } else {
             continue;

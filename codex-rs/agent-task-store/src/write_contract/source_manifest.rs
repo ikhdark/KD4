@@ -42,6 +42,16 @@ impl SourceManifest {
     }
 }
 
+const MAX_MANIFEST_DEPTH: usize = 64;
+const MANIFEST_INCLUDES_GIT_DIRECTORY: &str =
+    "source manifest includes a repository administration directory (.git); declare scopes that exclude it";
+const MANIFEST_TRAVERSAL_LIMIT_EXCEEDED: &str =
+    "source manifest exceeds cumulative traversal budget; declare narrower scopes";
+
+fn manifest_too_deep() -> String {
+    format!("source manifest exceeds the maximum depth of {MAX_MANIFEST_DEPTH}; declare narrower scopes")
+}
+
 /// Complete within the declared scopes or an error; never a partial manifest.
 /// File count, file size, cumulative bytes and cumulative discovered nodes
 /// bound both capture and memory.
@@ -69,14 +79,14 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
     let mut total = 0_u64;
     let mut buffer = [0_u8; 65536];
     while let Some((path, recursive, depth)) = pending.pop() {
-        if depth > 64 {
-            return Err(StoreError::InvalidScope("source manifest exceeds the maximum depth of 64; declare narrower scopes".into()));
+        if depth > MAX_MANIFEST_DEPTH {
+            return Err(StoreError::InvalidScope(manifest_too_deep()));
         }
         if pending.len() + entries.len() >= FILE_LIMIT {
             return Err(file_limit_exceeded());
         }
         if contains_git_directory(&path) {
-            return Err(StoreError::InvalidScope("source manifest includes a repository administration directory (.git); declare scopes that exclude it".into()));
+            return Err(StoreError::InvalidScope(MANIFEST_INCLUDES_GIT_DIRECTORY.into()));
         }
         if entries.contains_key(&path) || recursive && scanned.contains(&path) { continue; }
         let target = root.join(&path);
@@ -98,7 +108,7 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
                 let child = child?;
                 discovered += 1;
                 if discovered > NODE_LIMIT {
-                    return Err(StoreError::InvalidScope("source manifest exceeds cumulative traversal budget; declare narrower scopes".into()));
+                    return Err(StoreError::InvalidScope(MANIFEST_TRAVERSAL_LIMIT_EXCEEDED.into()));
                 }
                 if child.file_type()?.is_symlink() {
                     return Err(StoreError::InvalidScope("source manifest encountered a symlink entry".into()));
@@ -117,7 +127,7 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
         }
         let (mut file, before) = codex_file_system::open_confined_file_with_metadata(&root, &target)?;
         if !before.is_file() || before.len() > FILE_BYTES {
-            return Err(StoreError::InvalidScope(format!("source manifest file unsupported or exceeds 8 MiB: {path}")));
+            return Err(StoreError::InvalidScope(format!("source manifest file unsupported or exceeds {} MiB: {path}", FILE_BYTES / (1024 * 1024))));
         }
         let file_id = codex_file_system::file_identity(&file)?;
         let mut digest = Sha256::new();
@@ -167,17 +177,23 @@ pub(crate) fn intent_manifest(assignment: &Assignment, amendment: Option<&Attemp
     bound_manifest(assignment, amendment, assignment.write_scope.is_empty() && amendment.is_none())
 }
 
+const CORRECTION_HAS_NO_BASELINE: &str =
+    "correction attempt has no host source baseline; create a replacement assignment";
+const DISPATCH_NEEDS_SOURCE_CAPSULE: &str = "writable dispatch requires its immutable source capsule";
+const DISPATCH_HAS_NO_MANIFEST: &str =
+    "historical dispatch has no source manifest; create a replacement typed assignment";
+
 fn bound_manifest(assignment: &Assignment, amendment: Option<&AttemptAmendment>, diagnostic: bool)
     -> StoreResult<SourceManifest>
 {
     let manifest = if let Some(amendment) = amendment {
         amendment.source_manifest.clone().ok_or_else(||
-            StoreError::InvalidTaskCapsule("correction attempt has no host source baseline; create a replacement assignment".into()))?
+            StoreError::InvalidTaskCapsule(CORRECTION_HAS_NO_BASELINE.into()))?
     } else {
         let capsule: crate::TaskCapsuleV1 = serde_json::from_str(assignment.task_capsule.as_deref()
-            .ok_or_else(|| StoreError::InvalidTaskCapsule("writable dispatch requires its immutable source capsule".into()))?)?;
+            .ok_or_else(|| StoreError::InvalidTaskCapsule(DISPATCH_NEEDS_SOURCE_CAPSULE.into()))?)?;
         let manifest = capsule.source_manifest.ok_or_else(||
-            StoreError::InvalidTaskCapsule("historical dispatch has no source manifest; create a replacement typed assignment".into()))?;
+            StoreError::InvalidTaskCapsule(DISPATCH_HAS_NO_MANIFEST.into()))?;
         if capsule.assignment_id != assignment.assignment_id || capsule.workspace_manifest_hash != manifest.sha256
             || capsule.source_manifest_error.is_some() {
             return Err(StoreError::InvalidTaskCapsule("dispatch capsule identity mismatch".into()));

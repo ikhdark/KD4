@@ -171,6 +171,9 @@ pub(super) async fn load_dependency_admissions_tx(
         .into_iter().map(|body| decode(&body)).collect()
 }
 
+const DEPENDENCY_CHANGED_SINCE_ADMISSION: &str =
+    "dependency attempt or sealed receipt changed since admission; create a replacement assignment against current prerequisites";
+
 fn compare_dependency_admissions(
     dependencies: &[AssignmentId],
     captured: &[crate::DependencyAdmission],
@@ -186,7 +189,7 @@ fn compare_dependency_admissions(
             (Some(_), Some(_)) => Some(DependencyBlocker {
                 assignment_id: *dependency_id,
                 state: DependencyState::Blocked,
-                detail: "dependency attempt or sealed receipt changed since admission; create a replacement assignment against current prerequisites".into(),
+                detail: DEPENDENCY_CHANGED_SINCE_ADMISSION.into(),
             }),
             _ => Some(DependencyBlocker {
                 assignment_id: *dependency_id,
@@ -253,6 +256,8 @@ pub(super) async fn pinned_dependency_failures_tx(
     }
 }
 
+const SELF_DEPENDENCY_REFUSED: &str = "an assignment cannot depend on itself";
+
 async fn validate_direct_dependencies_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     candidate_id: AssignmentId,
@@ -269,7 +274,7 @@ async fn validate_direct_dependencies_tx(
             blockers.push(DependencyBlocker {
                 assignment_id: *dependency,
                 state: DependencyState::SelfReference,
-                detail: "an assignment cannot depend on itself".to_string(),
+                detail: SELF_DEPENDENCY_REFUSED.to_string(),
             });
             continue;
         }

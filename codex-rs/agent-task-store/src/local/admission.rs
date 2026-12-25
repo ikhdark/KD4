@@ -6,6 +6,12 @@ use super::*;
 use scope_overlap::selective_admission_tx;
 use workspace_rows::ensure_task_workspace_tx;
 
+const LAUNCH_IDENTITY_REQUIRED: &str = "launch path and name cannot be empty";
+
+fn task_name_already_bound(task_name: &str, agent_path: &str, bound: impl std::fmt::Display) -> String {
+    format!("task name `{task_name}` (agent path {agent_path}) is already bound to assignment {bound} in this root session; choose a different task name")
+}
+
 impl LocalAgentTaskStore {
     async fn create_assignment_with_admission_impl(
         &self,
@@ -122,7 +128,7 @@ impl LocalAgentTaskStore {
         let (agent_path, task_name, owner) = launch;
         if agent_path.trim().is_empty() || task_name.trim().is_empty() {
             return Err(StoreError::InvalidAssignment(
-                "launch path and name cannot be empty".into(),
+                LAUNCH_IDENTITY_REQUIRED.into(),
             ));
         }
         // A durable owner the in-memory registry no longer reserves (an
@@ -136,9 +142,7 @@ impl LocalAgentTaskStore {
         .fetch_optional(&mut *transaction)
         .await?;
         if let Some(bound) = bound {
-            return Err(StoreError::InvalidAssignment(format!(
-                "task name `{task_name}` (agent path {agent_path}) is already bound to assignment {bound} in this root session; choose a different task name"
-            )));
+            return Err(StoreError::InvalidAssignment(task_name_already_bound(&task_name, &agent_path, bound)));
         }
         // None is the unstarted phase; binding the actual thread precedes input.
         sqlx::query("INSERT INTO agent_task_bindings (assignment_id, attempt_id, root_session_id, agent_path, task_name, thread_id, bound_at, updated_at, launch_owner) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)")

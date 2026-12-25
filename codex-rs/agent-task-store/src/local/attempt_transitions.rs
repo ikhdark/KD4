@@ -1,6 +1,11 @@
 //! Apply root-authorized corrections and abandonment to the current attempt.
 use super::*;
 
+const AMENDMENT_NEEDS_SEALED_ATTEMPT: &str = "the original attempt must be sealed before amendment";
+const CORRECTION_NEEDS_CHANGES_REQUESTED: &str =
+    "a correction attempt requires a changes_requested review gate";
+const CORRECTION_NEEDS_NEW_VERDICT: &str = "correction attempt requires a new current-attempt verdict";
+
 impl LocalAgentTaskStore {
     async fn amend_agent_task_impl(
         &self,
@@ -41,12 +46,12 @@ impl LocalAgentTaskStore {
         }
         if !current.state.is_terminal() {
             return Err(StoreError::InvalidAssignment(
-                "the original attempt must be sealed before amendment".to_string(),
+                AMENDMENT_NEEDS_SEALED_ATTEMPT.to_string(),
             ));
         }
         if !gates::review_requests_changes_tx(&mut transaction, assignment_id).await? {
             return Err(StoreError::InvalidAssignment(
-                "a correction attempt requires a changes_requested review gate".to_string(),
+                CORRECTION_NEEDS_CHANGES_REQUESTED.to_string(),
             ));
         }
         amendment.source_manifest = if !assignment.write_scope.is_empty() {
@@ -109,7 +114,7 @@ impl LocalAgentTaskStore {
                 kind,
                 status: GateStatus::Pending,
                 sealed_receipt_attempt_id: None,
-                reason: "correction attempt requires a new current-attempt verdict".to_string(),
+                reason: CORRECTION_NEEDS_NEW_VERDICT.to_string(),
                 waiver_reason: None,
                 evidence_epoch: gate_epoch,
                 updated_at: gate_now,

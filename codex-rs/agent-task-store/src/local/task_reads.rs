@@ -5,6 +5,8 @@ use super::*;
 use crate::local::gates::load_current_gates_tx;
 use next_action::recommend_next_action;
 
+const RESOLVE_PENDING_GATES: &str = "resolve pending gates before completion";
+
 impl LocalAgentTaskStore {
     async fn get_agent_task_impl(
         &self,
@@ -173,7 +175,7 @@ impl LocalAgentTaskStore {
             .collect::<Vec<_>>();
         let mut actions = Vec::new();
         if pending_gates.iter().any(|kind| !kind.is_waivable()) {
-            actions.push("resolve pending gates before completion".to_string());
+            actions.push(RESOLVE_PENDING_GATES.to_string());
         }
         let dependency_admissions = load_dependency_admissions_tx(&mut transaction, assignment_id).await?;
         let dependency_blockers = dependency_authority_blockers_tx(

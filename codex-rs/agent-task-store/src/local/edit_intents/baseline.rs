@@ -28,6 +28,9 @@ pub enum EditIntentRequest {
     },
 }
 
+const BASE_REVISION_REQUIRED: &str = "edit intent needs a bounded nonempty base revision";
+const REGION_MUST_BE_INCLUSIVE: &str = "edit intent needs a valid inclusive region";
+
 impl EditIntentRequest {
     pub(super) fn normalize(&mut self, root: &Path) -> StoreResult<()> {
         let (path, region) = match self {
@@ -35,7 +38,7 @@ impl EditIntentRequest {
                 let base = &intent.base_revision;
                 if base.trim().is_empty() || base.len() > 256 || base.contains(['\0', '\r', '\n']) {
                     return Err(StoreError::InvalidAssignment(
-                        "edit intent needs a bounded nonempty base revision".into(),
+                        BASE_REVISION_REQUIRED.into(),
                     ));
                 }
                 (&mut intent.path, &intent.region)
@@ -45,11 +48,15 @@ impl EditIntentRequest {
         *path = crate::normalize_repo_path(root, path)?;
         if region.as_ref().is_some_and(|r| r.start == 0 || r.end < r.start) {
             return Err(StoreError::InvalidAssignment(
-                "edit intent needs a valid inclusive region".into(),
+                REGION_MUST_BE_INCLUSIVE.into(),
             ));
         }
         Ok(())
     }
+}
+
+fn no_dispatch_content_hash(path: impl std::fmt::Display) -> String {
+    format!("no dispatch content hash for {path}; supply an explicit base_revision")
 }
 
 pub(super) fn resolve(
@@ -86,9 +93,7 @@ pub(super) fn resolve(
                         base_revision: ABSENT_BASE_REVISION.into(),
                     },
                     DispatchBase::Unknown => {
-                        return Err(StoreError::InvalidAssignment(format!(
-                            "no dispatch content hash for {path}; supply an explicit base_revision"
-                        )));
+                        return Err(StoreError::InvalidAssignment(no_dispatch_content_hash(path)));
                     }
                 }
             }

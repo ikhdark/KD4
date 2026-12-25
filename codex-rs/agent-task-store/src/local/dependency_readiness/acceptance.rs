@@ -35,6 +35,9 @@ pub struct AcceptanceSubscription {
     targets: Vec<AcceptanceTarget>,
 }
 
+const ACCEPTANCE_TARGETS_UNIQUE_AND_SELECTED: &str =
+    "acceptance requires unique targets and nonempty criterion selections";
+
 impl LocalAgentTaskStore {
     pub async fn subscribe_acceptance(
         &self,
@@ -49,7 +52,7 @@ impl LocalAgentTaskStore {
         let mut seen = HashSet::new();
         for target in &mut targets {
             if !seen.insert(target.assignment_id) || target.criterion_ids.is_empty() {
-                return Err(StoreError::InvalidAssignment("acceptance requires unique targets and nonempty criterion selections".into()));
+                return Err(StoreError::InvalidAssignment(ACCEPTANCE_TARGETS_UNIQUE_AND_SELECTED.into()));
             }
             target.criterion_ids.sort();
             target.criterion_ids.dedup();
@@ -62,6 +65,8 @@ impl LocalAgentTaskStore {
         })
     }
 }
+
+const REPORT_ONLY_REASON: &str = "explicit report_only policy; sealed claim, not independent verification";
 
 impl AcceptanceSubscription {
     pub async fn observe(&mut self) -> StoreResult<AcceptanceReadiness> {
@@ -112,7 +117,7 @@ impl AcceptanceSubscription {
                         satisfied: receipt.as_ref().is_some_and(|receipt|
                             receipt.criterion_results.iter().any(|result|
                                 result.criterion_id == *id && result.status == CriterionStatus::Passed)),
-                        reason: "explicit report_only policy; sealed claim, not independent verification".into(),
+                        reason: REPORT_ONLY_REASON.into(),
                     })
             }).collect();
             observations.push(AcceptanceObservation { target: target.clone(), criteria: selected });

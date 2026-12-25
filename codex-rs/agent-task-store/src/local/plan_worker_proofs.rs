@@ -29,6 +29,24 @@ pub struct VerifiedPlanWorkerProof {
     pub source_bytes: u64,
 }
 
+const PROOF_NEEDS_SCOPED_WRITE: &str = "plan worker proof requires a scoped write assignment";
+const PROOF_NEEDS_CURRENT_INSPECTION: &str = "plan worker proof requires current source_inspection evidence";
+const PROOF_NEEDS_ADMITTED_INSPECTION: &str =
+    "plan worker proof requires an admitted inspect:path requirement";
+const PROOF_NEEDS_COMPLETED_ATTEMPT: &str = "plan worker proof requires a completed current attempt";
+const PROOF_NEEDS_SEALED_RECEIPT: &str = "plan worker proof requires a successful sealed receipt";
+
+fn proof_batch_size() -> String {
+    format!(
+        "plan worker proof batch requires 1–{} citations",
+        LocalAgentTaskStore::MAX_PLAN_WORKER_PROOFS,
+    )
+}
+
+fn worker_evidence_must_match(criterion_id: &str, requirement: impl std::fmt::Debug) -> String {
+    format!("{criterion_id}: worker evidence must match the exact inspection requirement {requirement:?}")
+}
+
 impl LocalAgentTaskStore {
     pub const MAX_PLAN_WORKER_PROOFS: usize = 8;
 
@@ -43,10 +61,7 @@ impl LocalAgentTaskStore {
         targets: &[PlanWorkerProofTarget],
     ) -> StoreResult<(Vec<VerifiedPlanWorkerProof>, sqlx::Transaction<'static, sqlx::Sqlite>)> {
         if targets.is_empty() || targets.len() > Self::MAX_PLAN_WORKER_PROOFS {
-            return Err(StoreError::InvalidAssignment(format!(
-                "plan worker proof batch requires 1–{} citations",
-                Self::MAX_PLAN_WORKER_PROOFS,
-            )));
+            return Err(StoreError::InvalidAssignment(proof_batch_size()));
         }
         let repository = repository_identity_async(repository_root).await?;
         source_sensitive_write(|eager| {
@@ -102,9 +117,7 @@ impl LocalAgentTaskStore {
                 &mut transaction, root_session_id, &repository, assignment_id, criterion_id, RecordAccess::Live,
             ).await?;
             if requirement != expected {
-                return Err(StoreError::CriterionResultsInvalid(format!(
-                    "{criterion_id}: worker evidence must match the exact inspection requirement {requirement:?}",
-                )));
+                return Err(StoreError::CriterionResultsInvalid(worker_evidence_must_match(criterion_id, requirement)));
             }
         }
         transaction.rollback().await?;
@@ -152,7 +165,7 @@ impl LocalAgentTaskStore {
         }
         if assignment.assignment_kind != AssignmentKind::ScopedWrite {
             return Err(StoreError::InvalidAssignment(
-                "plan worker proof requires a scoped write assignment".into(),
+                PROOF_NEEDS_SCOPED_WRITE.into(),
             ));
         }
         let root = sqlx::query_scalar::<_, String>(
@@ -186,11 +199,11 @@ impl LocalAgentTaskStore {
         let requirement = policy.required_evidence.as_ref()
             .filter(|_| policy.kind == CriterionEvidenceRequirement::SourceInspection
                 && policy.freshness == EvidenceFreshness::Current)
-            .ok_or_else(|| invalid("plan worker proof requires current source_inspection evidence"))?;
+            .ok_or_else(|| invalid(PROOF_NEEDS_CURRENT_INSPECTION))?;
         if !crate::is_inspection_requirement(requirement)
             || !assignment.required_evidence.contains(requirement)
         {
-            return Err(invalid("plan worker proof requires an admitted inspect:path requirement"));
+            return Err(invalid(PROOF_NEEDS_ADMITTED_INSPECTION));
         }
         let requirement = requirement.clone();
         Ok((assignment, attempt, requirement))
@@ -215,7 +228,7 @@ impl LocalAgentTaskStore {
                 !GateKind::ATTEMPT_SCOPED.contains(&gate.kind) && GateStatus::REJECTED.contains(&gate.status))
         {
             return Err(StoreError::InvalidAssignment(
-                "plan worker proof requires a completed current attempt".into(),
+                PROOF_NEEDS_COMPLETED_ATTEMPT.into(),
             ));
         }
         let (receipt, receipt_body) = load_receipt_tx(transaction, &attempt)
@@ -223,7 +236,7 @@ impl LocalAgentTaskStore {
             .filter(|(receipt, _)| receipt.completes_current_contract(&assignment, &attempt))
             .ok_or_else(|| {
                 StoreError::InvalidAssignment(
-                    "plan worker proof requires a successful sealed receipt".into(),
+                    PROOF_NEEDS_SEALED_RECEIPT.into(),
                 )
             })?;
 

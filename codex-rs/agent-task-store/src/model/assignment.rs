@@ -85,13 +85,21 @@ pub struct CriterionEvidencePolicy {
     pub freshness: EvidenceFreshness,
 }
 
+const REPORT_ONLY_BINDS_NOTHING: &str = "report_only cannot bind a required_evidence entry";
+const EVIDENCE_POLICY_NEEDS_BINDING: &str = "evidence policies require an exact required_evidence binding";
+const SOURCE_INSPECTION_REQUIREMENT_FORM: &str =
+    "source_inspection requires inspect:<normalized repository-relative file>";
+const VALIDATION_EXECUTION_NEEDS_ARGV: &str = "validation_execution requires exact command argv";
+const CRITERION_POLICY_NEEDS_ASSIGNMENT_ENTRY: &str =
+    "criterion policy must bind an assignment required_evidence entry";
+
 impl AcceptanceCriterion {
     fn validate_evidence_policy(&self) -> StoreResult<()> {
         let policy = &self.evidence_policy;
         if policy.kind == CriterionEvidenceRequirement::ReportOnly {
             if policy.required_evidence.is_some() {
                 return Err(StoreError::InvalidAssignment(
-                    "report_only cannot bind a required_evidence entry".into(),
+                    REPORT_ONLY_BINDS_NOTHING.into(),
                 ));
             }
             return Ok(());
@@ -101,21 +109,21 @@ impl AcceptanceCriterion {
             .as_deref()
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| StoreError::InvalidAssignment(
-                "evidence policies require an exact required_evidence binding".into(),
+                EVIDENCE_POLICY_NEEDS_BINDING.into(),
             ))?;
         match policy.kind {
             CriterionEvidenceRequirement::SourceInspection => {
                 if !is_inspection_requirement(requirement) {
                     return Err(StoreError::InvalidAssignment(
-                        "source_inspection requires inspect:<normalized repository-relative file>".into(),
+                        SOURCE_INSPECTION_REQUIREMENT_FORM.into(),
                     ));
                 }
             }
             CriterionEvidenceRequirement::ValidationExecution => {
                 let argv = required_command_argv(requirement)
-                    .filter(|_| !requirement.starts_with("inspect:"))
+                    .filter(|_| !requirement.starts_with(super::evidence::INSPECTION_PREFIX))
                     .ok_or_else(|| StoreError::InvalidAssignment(
-                        "validation_execution requires exact command argv".into(),
+                        VALIDATION_EXECUTION_NEEDS_ARGV.into(),
                     ))?;
                 if policy.freshness != EvidenceFreshness::Current
                     || !requirement.starts_with('[')
@@ -137,7 +145,7 @@ impl AcceptanceCriterion {
             && !required_evidence.contains(requirement)
         {
             return Err(StoreError::InvalidAssignment(
-                "criterion policy must bind an assignment required_evidence entry".into(),
+                CRITERION_POLICY_NEEDS_ASSIGNMENT_ENTRY.into(),
             ));
         }
         Ok(())
@@ -188,7 +196,7 @@ enum EvidenceTarget<'a> {
 
 impl<'a> EvidenceTarget<'a> {
     fn parse(required: &'a str) -> Option<Self> {
-        if required.starts_with("inspect:") {
+        if required.starts_with(super::evidence::INSPECTION_PREFIX) {
             Some(Self::Inspection(required))
         } else {
             required_command_argv(required).map(Self::Execution)
@@ -208,6 +216,8 @@ impl CriterionEvidencePolicy {
     }
 }
 
+const ACCEPTANCE_CRITERION_REQUIRED: &str = "at least one acceptance criterion is required";
+
 impl AssignmentDraft {
     pub fn normalize(self, repo_root: &Path) -> StoreResult<Assignment> {
         validate_nonempty("root_session_id", &self.root_session_id)?;
@@ -222,7 +232,7 @@ impl AssignmentDraft {
         }
         if self.acceptance_criteria.is_empty() {
             return Err(StoreError::InvalidAssignment(
-                "at least one acceptance criterion is required".to_string(),
+                ACCEPTANCE_CRITERION_REQUIRED.to_string(),
             ));
         }
         let mut criterion_ids = HashSet::new();
@@ -327,6 +337,17 @@ pub struct Assignment {
     pub created_at: DateTime<Utc>,
 }
 
+const READ_ONLY_NEEDS_READ_SCOPE: &str = "read-only assignments require a non-empty read_scope";
+const SCOPED_WRITE_NEEDS_WRITE_SCOPE: &str = "scoped writes require a non-empty write_scope";
+
+fn required_evidence_unbound(missing: impl std::fmt::Debug) -> String {
+    format!("required_evidence entry {missing:?} must bind an exact native criterion")
+}
+
+fn contract_needs_too_many_acquisitions(needed: usize) -> String {
+    format!("contract needs {needed} distinct native acquisitions; at most {} calls fit in an attempt", crate::MAX_VALIDATION_CALLS_PER_TASK)
+}
+
 impl Assignment {
     pub(crate) fn require_evidence_bindings(&self, criteria: &[AcceptanceCriterion]) -> StoreResult<()> {
         let mut bound = HashSet::new();
@@ -337,9 +358,7 @@ impl Assignment {
             }
         }
         if let Some(missing) = self.required_evidence.iter().find(|item| !bound.contains(item.as_str())) {
-            return Err(StoreError::InvalidAssignment(format!(
-                "required_evidence entry {missing:?} must bind an exact native criterion"
-            )));
+            return Err(StoreError::InvalidAssignment(required_evidence_unbound(missing)));
         }
         Ok(())
     }
@@ -355,10 +374,7 @@ impl Assignment {
         let targets = self.required_evidence.iter()
             .filter_map(|item| EvidenceTarget::parse(item)).collect::<HashSet<_>>();
         if targets.len() > crate::MAX_VALIDATION_CALLS_PER_TASK {
-            return Err(StoreError::InvalidAssignment(format!(
-                "contract needs {} distinct native acquisitions; at most {} calls fit in an attempt",
-                targets.len(), crate::MAX_VALIDATION_CALLS_PER_TASK,
-            )));
+            return Err(StoreError::InvalidAssignment(contract_needs_too_many_acquisitions(targets.len())));
         }
         Ok(())
     }
@@ -368,12 +384,12 @@ impl Assignment {
         match self.assignment_kind {
             AssignmentKind::ReadOnly => {
                 if self.read_scope.is_empty() {
-                    return invalid("read-only assignments require a non-empty read_scope");
+                    return invalid(READ_ONLY_NEEDS_READ_SCOPE);
                 }
             }
             AssignmentKind::ScopedWrite => {
                 if self.write_scope.is_empty() {
-                    return invalid("scoped writes require a non-empty write_scope");
+                    return invalid(SCOPED_WRITE_NEEDS_WRITE_SCOPE);
                 }
             }
         }
@@ -465,6 +481,10 @@ pub struct EffectiveTaskContract {
     pub stop_condition: String,
 }
 
+fn corrected_task_text(original: &str, value: &str) -> String {
+    format!("{original}\n\nCorrection (additional; original requirements still apply):\n{value}")
+}
+
 impl Assignment {
     /// Original typed obligations retain their identity and policy; corrections
     /// can append new criteria. The original assignment is never rewritten.
@@ -493,9 +513,7 @@ impl Assignment {
         match correction {
             None => original.to_owned(),
             Some(value) if value == original => original.to_owned(),
-            Some(value) => format!(
-                "{original}\n\nCorrection (additional; original requirements still apply):\n{value}"
-            ),
+            Some(value) => corrected_task_text(original, value),
         }
     }
 
@@ -513,6 +531,10 @@ impl Assignment {
             ),
         }
     }
+}
+
+fn correction_changes_original_criterion(id: &str) -> String {
+    format!("correction cannot change original criterion {id} or its evidence policy; use a new criterion id for an addition")
 }
 
 impl AttemptAmendment {
@@ -554,10 +576,7 @@ impl AttemptAmendment {
                     .find(|original| original.id == candidate.id)
                     && original != candidate
                 {
-                    return Err(StoreError::InvalidAssignment(format!(
-                        "correction cannot change original criterion {} or its evidence policy; use a new criterion id for an addition",
-                        candidate.id
-                    )));
+                    return Err(StoreError::InvalidAssignment(correction_changes_original_criterion(&candidate.id)));
                 }
             }
             self.acceptance_criteria = Some(assignment.effective_criteria(Some(self)).into_owned());

@@ -6,6 +6,8 @@ use crate::scope::normalize_repo_path_async;
 use super::host_recorded;
 use super::super::*;
 
+const READ_ONLY_DECLARES_NO_CHANGES: &str = "read-only assignments cannot declare source changes";
+
 pub(super) async fn validate_declared_changes_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment: &Assignment,
@@ -26,7 +28,7 @@ pub(super) async fn validate_declared_changes_tx(
     }
     if assignment.write_scope.is_empty() {
         if !declared.is_empty() {
-            return Err(StoreError::InvalidAssignment("read-only assignments cannot declare source changes".into()));
+            return Err(StoreError::InvalidAssignment(READ_ONLY_DECLARES_NO_CHANGES.into()));
         }
         return Ok(None);
     }
@@ -38,6 +40,22 @@ pub(super) async fn validate_declared_changes_tx(
         .await.map_err(|error| StoreError::CorruptData(error.to_string()))??;
     validate_completion_manifest_delta(Path::new(&canonical_root), assignment, attempt, &before, &after, &declared, draft)?;
     Ok(Some(after))
+}
+
+fn declared_changes_must_match_delta(expected: &[&str], declared: impl std::fmt::Debug) -> String {
+    format!("the host's record of this attempt's writes is incomplete, so declared_changes must match the observed scoped dispatch-to-handoff delta; expected {expected:?}, declared {declared:?}; this comparison does not attribute edits to a worker")
+}
+
+fn declared_changes_unobserved(unchanged: impl std::fmt::Debug, observed: impl std::fmt::Debug) -> String {
+    format!("declared changes name paths with no observed change since dispatch: {unchanged:?}; observed scoped changes are {observed:?}")
+}
+
+fn declared_changes_by_another_writer(claimed_foreign: impl std::fmt::Debug) -> String {
+    format!("receipt declares source changes not written by this attempt: {claimed_foreign:?}")
+}
+
+fn foreign_changes_note(paths: impl std::fmt::Display) -> String {
+    format!("Scoped paths changed since dispatch by another writer, not by this attempt and not declared in this receipt: {paths}")
 }
 
 fn validate_completion_manifest_delta(
@@ -93,21 +111,18 @@ fn validate_completion_manifest_delta(
         }
         if observed != declared_keys {
             let expected = changed.iter().map(|(path, _)| *path).collect::<Vec<_>>();
-            return Err(StoreError::InvalidAssignment(format!(
-                "the host's record of this attempt's writes is incomplete, so declared_changes must match the observed scoped dispatch-to-handoff delta; expected {expected:?}, declared {declared:?}; this comparison does not attribute edits to a worker")));
+            return Err(StoreError::InvalidAssignment(declared_changes_must_match_delta(&expected, declared)));
         }
         return Ok(());
     };
     let unchanged = declared.iter().filter(|path| !observed.contains(key_of(path))).collect::<Vec<_>>();
     if !unchanged.is_empty() {
-        return Err(StoreError::InvalidAssignment(format!(
-            "declared changes name paths with no observed change since dispatch: {unchanged:?}; observed scoped changes are {observed:?}")));
+        return Err(StoreError::InvalidAssignment(declared_changes_unobserved(unchanged, observed)));
     }
     let written = written.iter().map(|path| key_of(path)).collect::<BTreeSet<_>>();
     let claimed_foreign = declared.iter().filter(|path| !written.contains(key_of(path))).collect::<Vec<_>>();
     if !claimed_foreign.is_empty() {
-        return Err(StoreError::InvalidAssignment(format!(
-            "receipt declares source changes not written by this attempt: {claimed_foreign:?}")));
+        return Err(StoreError::InvalidAssignment(declared_changes_by_another_writer(claimed_foreign)));
     }
     let mut foreign = Vec::new();
     for (path, operation) in changed {
@@ -125,10 +140,7 @@ fn validate_completion_manifest_delta(
     }
     if !foreign.is_empty() {
         const LISTED: usize = 12;
-        let mut note = format!(
-            "Scoped paths changed since dispatch by another writer, not by this attempt and not declared in this receipt: {}",
-            foreign.iter().take(LISTED).copied().collect::<Vec<_>>().join(", "),
-        );
+        let mut note = foreign_changes_note(foreign.iter().take(LISTED).copied().collect::<Vec<_>>().join(", "));
         if foreign.len() > LISTED {
             note.push_str(&format!(", and {} more", foreign.len() - LISTED));
         }

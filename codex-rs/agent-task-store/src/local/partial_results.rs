@@ -6,6 +6,7 @@ use super::*;
 use serde::Deserialize;
 
 const MAX_PARTIAL_RESULT_BYTES: usize = 64 * 1024;
+const MAX_PARTIAL_RESULT_SOURCES: usize = 128;
 
 fn version_exhausted() -> StoreError {
     StoreError::InvalidAssignment("partial result version exhausted".into())
@@ -85,6 +86,16 @@ pub struct AgentPartialResult {
     pub created_at: chrono::DateTime<Utc>,
 }
 
+const FINDING_FIELDS_REQUIRED: &str =
+    "findings require unique original IDs, explicit defect/trigger/remedy, locations, positive occurrence counts and distinct retained evidence";
+
+fn partial_result_requirements(min_sources: usize) -> String {
+    format!(
+        "partial result requires nonempty summary/evidence, {min_sources}-{MAX_PARTIAL_RESULT_SOURCES} source identities with SHA-256 hashes, explicit limitations (empty allowed), and at most {} KiB of JSON",
+        MAX_PARTIAL_RESULT_BYTES / 1024,
+    )
+}
+
 impl PartialResultDraft {
     fn validate(&self, source_required: bool) -> StoreResult<()> {
         let mut ids = HashSet::new();
@@ -95,13 +106,13 @@ impl PartialResultDraft {
                 || finding.locations.is_empty() || finding.evidence.is_empty()
                 || finding.locations.iter().chain(&finding.evidence).any(|value| value.trim().is_empty())
             {
-                return Err(StoreError::InvalidAssignment("findings require unique original IDs, explicit defect/trigger/remedy, locations, positive occurrence counts and distinct retained evidence".into()));
+                return Err(StoreError::InvalidAssignment(FINDING_FIELDS_REQUIRED.into()));
             }
         }
         if self.summary.trim().is_empty()
             || self.evidence.trim().is_empty()
             || (source_required && self.sources.is_empty())
-            || self.sources.len() > 128
+            || self.sources.len() > MAX_PARTIAL_RESULT_SOURCES
             || self.limitations.iter().any(|value| value.trim().is_empty())
             || self.sources.iter().any(|source| {
                 source.identity.trim().is_empty()
@@ -111,11 +122,33 @@ impl PartialResultDraft {
             || serde_json::to_vec(self)?.len() > MAX_PARTIAL_RESULT_BYTES
         {
             return Err(StoreError::InvalidAssignment(
-                format!("partial result requires nonempty summary/evidence, {}-128 source identities with SHA-256 hashes, explicit limitations (empty allowed), and at most 64 KiB of JSON", usize::from(source_required)),
+                partial_result_requirements(usize::from(source_required)),
             ));
         }
         Ok(())
     }
+}
+
+const PARTIAL_VERSIONS_START_AT_ONE: &str = "partial result versions start at 1";
+
+fn host_partial_versions_hint(first_host_version: impl std::fmt::Display) -> String {
+    format!("; versions from {first_host_version} are host periodic rows numbered apart from a worker's own, which start at 1")
+}
+
+fn partial_version_conflict(
+    expected_version: impl std::fmt::Display,
+    current_version: impl std::fmt::Display,
+    host_hint: &str,
+) -> String {
+    format!("partial result version conflict: expected {expected_version}, current {current_version}; retrieve the retained result before publishing again{host_hint}")
+}
+
+fn provisional_partial_result_notice(
+    version: impl std::fmt::Display,
+    assignment_id: AssignmentId,
+    attempt_id: AttemptId,
+) -> String {
+    format!("Provisional partial result v{version}; retrieve with agent_task/partial_result assignment_id={assignment_id} attempt_id={attempt_id} version={version}. This is not accepted evidence or terminal completion.")
 }
 
 impl LocalAgentTaskStore {
@@ -151,16 +184,11 @@ impl LocalAgentTaskStore {
                 return Ok(latest);
             }
             let host_hint = if expected_version >= HOST_PARTIAL_VERSION_BASE {
-                format!(
-                    "; versions from {} are host periodic rows numbered apart from a worker's own, which start at 1",
-                    HOST_PARTIAL_VERSION_BASE + 1
-                )
+                host_partial_versions_hint(HOST_PARTIAL_VERSION_BASE + 1)
             } else {
                 String::new()
             };
-            return Err(StoreError::InvalidAssignment(format!(
-                "partial result version conflict: expected {expected_version}, current {current_version}; retrieve the retained result before publishing again{host_hint}",
-            )));
+            return Err(StoreError::InvalidAssignment(partial_version_conflict(expected_version, current_version, &host_hint)));
         }
         if version >= HOST_PARTIAL_VERSION_BASE {
             return Err(version_exhausted());
@@ -177,7 +205,7 @@ impl LocalAgentTaskStore {
         .await?;
         let observation = append_observation_tx(
             &mut transaction, &assignment, attempt_id, ObservationKind::PartialResult,
-            format!("Provisional partial result v{version}; retrieve with agent_task/partial_result assignment_id={} attempt_id={attempt_id} version={version}. This is not accepted evidence or terminal completion.", assignment.assignment_id),
+            provisional_partial_result_notice(version, assignment.assignment_id, attempt_id),
             None,
         ).await?;
         sqlx::query(
@@ -343,7 +371,7 @@ impl LocalAgentTaskStore {
     ) -> StoreResult<Option<AgentPartialResult>> {
         if version == Some(0) {
             return Err(StoreError::InvalidAssignment(
-                "partial result versions start at 1".into(),
+                PARTIAL_VERSIONS_START_AT_ONE.into(),
             ));
         }
         let mut transaction = self.pool.begin().await?;
