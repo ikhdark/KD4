@@ -5,13 +5,13 @@ use crate::error::ApiError;
 use crate::provider::Provider;
 use crate::telemetry::run_with_request_telemetry;
 use crate::telemetry::run_with_request_telemetry_non_idempotent;
-use codex_client::EncodedJsonBody;
-use codex_client::HttpTransport;
-use codex_client::Request;
-use codex_client::RequestBody;
-use codex_client::RequestTelemetry;
-use codex_client::Response;
-use codex_client::TransportError;
+use codex_http_client::EncodedJsonBody;
+use codex_http_client::HttpTransport;
+use codex_http_client::Request;
+use codex_http_client::RequestBody;
+use codex_http_client::RequestTelemetry;
+use codex_http_client::Response;
+use codex_http_client::TransportError;
 use http::HeaderMap;
 use http::Method;
 use serde_json::Value;
@@ -156,7 +156,7 @@ impl<T: HttpTransport> EndpointSession<T> {
                         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                             return Err(TransportError::Timeout);
                         }
-                        let result = codex_client::with_dispatch_guard(auth.dispatch_guard(), async {
+                        let result = codex_http_client::with_dispatch_guard(auth.dispatch_guard(), async {
                             if let Some(deadline) = deadline {
                                 transport
                                     .execute_with_deadline(
@@ -237,7 +237,7 @@ impl<T: HttpTransport> EndpointSession<T> {
                 let transport = &self.transport;
                 async move {
                     let req = auth.apply_auth(req).await.map_err(TransportError::from)?;
-                    codex_client::with_dispatch_guard(auth.dispatch_guard(), async {
+                    codex_http_client::with_dispatch_guard(auth.dispatch_guard(), async {
                         match deadline {
                             Some(end) if Instant::now() >= end => Err(TransportError::Timeout),
                             Some(end) => transport.execute_with_deadline(req, end, None).await,

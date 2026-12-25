@@ -3,8 +3,8 @@ use crate::endpoint::session::EndpointSession;
 use crate::endpoint::json_jobs::process_json_response;
 use crate::error::ApiError;
 use crate::provider::Provider;
-use codex_client::HttpTransport;
-use codex_client::RequestTelemetry;
+use codex_http_client::HttpTransport;
+use codex_http_client::RequestTelemetry;
 use codex_protocol::openai_models::ModelInfo;
 use http::HeaderMap;
 use http::Method;
@@ -58,7 +58,7 @@ impl<T: HttpTransport> ModelsClient<T> {
         "models"
     }
 
-    fn append_client_version_query(req: &mut codex_client::Request, client_version: &str) {
+    fn append_client_version_query(req: &mut codex_http_client::Request, client_version: &str) {
         if let Ok(mut url) = url::Url::parse(&req.url) {
             url.query_pairs_mut()
                 .append_pair("client_version", client_version);

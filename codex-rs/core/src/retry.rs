@@ -10,5 +10,5 @@ pub fn backoff(attempt: u64) -> Duration {
 
 /// Apply the caller's ceiling before jitter so saturated clients stay spread out.
 pub(crate) fn backoff_with_cap(attempt: u64, maximum: Duration) -> Duration {
-    codex_client::capped_backoff(INITIAL_DELAY, attempt.max(1), maximum.min(MAX_DELAY))
+    codex_http_client::capped_backoff(INITIAL_DELAY, attempt.max(1), maximum.min(MAX_DELAY))
 }

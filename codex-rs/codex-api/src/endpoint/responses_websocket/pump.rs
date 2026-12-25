@@ -10,7 +10,7 @@ use super::errors::websocket_dispatch_outcome_unknown;
 use super::errors::websocket_response_close_error;
 use super::silence::LinkProbe;
 use crate::error::ApiError;
-use codex_client::TransportError;
+use codex_http_client::TransportError;
 use codex_websocket_client::WebSocketConnection;
 use futures::FutureExt;
 use futures::Sink;

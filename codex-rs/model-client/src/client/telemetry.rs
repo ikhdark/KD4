@@ -13,7 +13,7 @@ use codex_api::ResponsesApiRequest;
 use codex_api::TransportError;
 use codex_api::WebsocketTelemetry;
 use codex_otel::SessionTelemetry;
-use codex_response_debug_context::telemetry_api_error_message;
+use codex_api::telemetry_api_error_message;
 use codex_turn_timing::TurnTimingState;
 use tokio_tungstenite::tungstenite::Error;
 use tokio_tungstenite::tungstenite::Message;

@@ -1,6 +1,6 @@
-use codex_client::Request;
-use codex_client::RetryOn;
-use codex_client::RetryPolicy;
+use codex_http_client::Request;
+use codex_http_client::RetryOn;
+use codex_http_client::RetryPolicy;
 use codex_model_provider_info::CHATGPT_CODEX_BASE_URL;
 use codex_model_provider_info::REQUEST_MAX_RETRIES;
 use codex_model_provider_info::STREAM_IDLE_TIMEOUT;
@@ -11,7 +11,7 @@ use url::Url;
 
 /// High-level retry configuration for a provider.
 ///
-/// This is converted into a `RetryPolicy` used by `codex-client` to drive
+/// This is converted into a `RetryPolicy` used by `codex-http-client` to drive
 /// transport-level retries for unary HTTP calls.
 #[derive(Debug, Clone)]
 pub struct RetryConfig {

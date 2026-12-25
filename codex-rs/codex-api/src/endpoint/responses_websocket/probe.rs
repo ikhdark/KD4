@@ -3,7 +3,7 @@
 use super::ResponsesWebsocketClient;
 use super::pump::WsReceiveFailure;
 use crate::error::ApiError;
-use codex_client::TransportError;
+use codex_http_client::TransportError;
 use codex_http_client::HttpClientFactory;
 use http::HeaderMap;
 use http::StatusCode;

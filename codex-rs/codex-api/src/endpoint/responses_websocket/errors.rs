@@ -2,7 +2,7 @@
 
 use crate::error::ApiError;
 use crate::responses_stream::json_headers_to_http_headers;
-use codex_client::TransportError;
+use codex_http_client::TransportError;
 use codex_protocol::error::WebsocketRecoveryReason;
 use http::HeaderMap;
 use http::StatusCode;

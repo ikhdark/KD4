@@ -1,5 +1,5 @@
 use crate::rate_limits::RateLimitError;
-use codex_client::TransportError;
+use codex_http_client::TransportError;
 use codex_http_client::RetryAfter;
 use http::StatusCode;
 use thiserror::Error;

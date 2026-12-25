@@ -17,7 +17,6 @@ test = false
 workspace = true
 
 [dependencies]
-codex-client = { workspace = true }
 anyhow = { workspace = true }
 arc-swap = { workspace = true }
 async-channel = { workspace = true }

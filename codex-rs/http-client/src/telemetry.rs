@@ -1,4 +1,6 @@
-use codex_http_client::TransportError;
+//! Owns what an observer of one HTTP operation is told.
+
+use crate::error::TransportError;
 use http::StatusCode;
 use std::time::Duration;
 
@@ -92,14 +94,14 @@ pub trait RequestTelemetry: Send + Sync {
     /// Only connector/socket-sourced endpoints; the opaque default driver
     /// emits no intervals rather than deriving them from application waits.
     fn on_transport_interval(&self, _attempt: u64,
-        _observation: codex_http_client::TransportIntervalObservation) {}
+        _observation: crate::transport::TransportIntervalObservation) {}
 
     /// Registers an independent delivery window before transport entry.
     /// Retaining the handle does not keep the interval observer itself alive.
     fn on_transport_observer_health(
         &self,
         _attempt: u64,
-        _health: &std::sync::Arc<codex_http_client::TransportObserverHealth>,
+        _health: &std::sync::Arc<crate::transport::TransportObserverHealth>,
     ) {}
 
     /// Enriches an existing phase callback, not an additional telemetry event.
@@ -107,7 +109,7 @@ pub trait RequestTelemetry: Send + Sync {
         &self,
         attempt: u64,
         observation: TransportPhaseObservation,
-        _timing: &codex_http_client::TransportTiming,
+        _timing: &crate::transport::TransportTiming,
         _headers: Option<&http::HeaderMap>,
     ) {
         self.on_transport_phase(attempt, observation);

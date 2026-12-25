@@ -1,5 +1,5 @@
-use codex_client::Request;
-use codex_client::TransportError;
+use codex_http_client::Request;
+use codex_http_client::TransportError;
 use http::HeaderMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -41,7 +41,7 @@ pub trait AuthProvider: Send + Sync {
     }
 
     /// Final request-local admission, rechecked after transport preparation.
-    fn dispatch_guard(&self) -> Option<Arc<dyn codex_client::RequestDispatchGuard>> {
+    fn dispatch_guard(&self) -> Option<Arc<dyn codex_http_client::RequestDispatchGuard>> {
         None
     }
 

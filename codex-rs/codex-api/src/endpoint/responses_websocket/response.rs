@@ -251,7 +251,7 @@ pub(super) async fn run_websocket_response_stream(
                         )));
                     }
                     Err(ResponsesEventError::Api(ApiError::Transport(
-                        codex_client::TransportError::Http {
+                        codex_http_client::TransportError::Http {
                             status: http::StatusCode::TOO_MANY_REQUESTS,
                             ..
                         },

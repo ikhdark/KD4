@@ -12,7 +12,7 @@ use codex_login::UnauthorizedRecovery;
 use codex_otel::SessionTelemetry;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
-use codex_response_debug_context::extract_response_debug_context;
+use codex_api::extract_response_debug_context;
 use codex_turn_timing::TurnTimingState;
 
 use crate::client_common::ResponseAttemptIdentity;

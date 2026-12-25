@@ -10,7 +10,6 @@ workspace = true
 [dependencies]
 codex-api = { workspace = true }
 codex-backend-client = { workspace = true }
-codex-client = { workspace = true }
 codex-config = { workspace = true }
 codex-http-client = { workspace = true }
 codex-login = { workspace = true }

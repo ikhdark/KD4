@@ -780,7 +780,6 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
- "codex-client",
  "codex-http-client",
  "codex-model-provider-info",
  "codex-protocol",
@@ -1063,7 +1062,6 @@ dependencies = [
  "clap",
  "codex-api",
  "codex-app-server-protocol-types",
- "codex-client",
  "codex-http-client",
  "codex-login",
  "codex-model-provider",
@@ -1262,22 +1260,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "codex-client"
-version = "0.0.0"
-dependencies = [
- "codex-http-client",
- "http",
- "rand 0.10.5",
- "tokio",
-]
-
-[[package]]
 name = "codex-cloud-config"
 version = "0.0.0"
 dependencies = [
  "codex-api",
  "codex-backend-client",
- "codex-client",
  "codex-config",
  "codex-http-client",
  "codex-login",
@@ -1511,7 +1498,6 @@ dependencies = [
  "codex-app-server-protocol",
  "codex-apply-patch",
  "codex-async-utils",
- "codex-client",
  "codex-code-mode",
  "codex-command-analysis",
  "codex-config",
@@ -1876,6 +1862,7 @@ dependencies = [
  "hex",
  "http",
  "opentelemetry",
+ "rand 0.10.5",
  "reqwest",
  "rustls",
  "rustls-native-certs",
@@ -2027,7 +2014,6 @@ dependencies = [
  "codex-models-manager",
  "codex-otel",
  "codex-protocol",
- "codex-response-debug-context",
  "codex-tools",
  "codex-turn-timing",
  "codex-utils-image",
@@ -2059,7 +2045,6 @@ dependencies = [
  "codex-models-manager",
  "codex-otel",
  "codex-protocol",
- "codex-response-debug-context",
  "http",
  "serde_json",
  "sha2",
@@ -2196,13 +2181,6 @@ dependencies = [
  "uuid",
  "wildmatch",
  "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "codex-response-debug-context"
-version = "0.0.0"
-dependencies = [
- "codex-api",
 ]
 
 [[package]]

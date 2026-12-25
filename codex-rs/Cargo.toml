@@ -63,7 +63,6 @@ members = [
     "prompts",
     "rollout",
     "rmcp-client",
-    "response-debug-context",
     "sandboxing",
     "stdio-to-uds",
     "otel",
@@ -85,7 +84,6 @@ members = [
     "utils/sandbox-summary",
     "utils/output-truncation",
     "utils/template",
-    "codex-client",
     "codex-api",
     "state",
     "terminal-detection",
@@ -131,7 +129,6 @@ codex-async-utils = { path = "async-utils" }
 codex-backend-client = { path = "backend-client" }
 codex-backend-openapi-models = { path = "codex-backend-openapi-models" }
 codex-chatgpt = { path = "chatgpt" }
-codex-client = { path = "codex-client" }
 codex-cloud-config = { path = "cloud-config" }
 codex-code-mode = { path = "code-mode" }
 codex-command-analysis = { path = "command-analysis" }
@@ -177,7 +174,6 @@ codex-model-client = { path = "model-client" }
 codex-process-hardening = { path = "process-hardening" }
 codex-protocol = { path = "protocol" }
 codex-prompts = { path = "prompts" }
-codex-response-debug-context = { path = "response-debug-context" }
 codex-rmcp-client = { path = "rmcp-client" }
 codex-rollout = { path = "rollout" }
 codex-sandboxing = { path = "sandboxing" }

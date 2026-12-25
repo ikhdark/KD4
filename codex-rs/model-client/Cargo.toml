@@ -21,7 +21,6 @@ codex-model-provider-info = { workspace = true }
 codex-models-manager = { workspace = true }
 codex-otel = { workspace = true }
 codex-protocol = { workspace = true }
-codex-response-debug-context = { workspace = true }
 codex-tools = { workspace = true }
 codex-turn-timing = { workspace = true }
 codex-utils-image = { workspace = true }

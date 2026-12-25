@@ -1,8 +1,10 @@
-use codex_api::ApiError;
-use codex_api::REQUEST_ID_HEADERS;
-use codex_api::TransportError;
-use codex_api::X_OPENAI_AUTHORIZATION_ERROR_HEADER;
-use codex_api::extract_x_error_json_code;
+//! Owns what telemetry may say about a failed response: request identities and an error label.
+
+use crate::X_OPENAI_AUTHORIZATION_ERROR_HEADER;
+use crate::api_bridge::extract_x_error_json_code;
+use crate::error::ApiError;
+use crate::requests::headers::REQUEST_ID_HEADERS;
+use codex_http_client::TransportError;
 
 const CF_RAY_HEADER: &str = "cf-ray";
 

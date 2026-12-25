@@ -15,7 +15,7 @@ use crate::responses::ResponseStream;
 use crate::responses::ResponsesWsRequest;
 use crate::telemetry::WebsocketTelemetry;
 use bytes::Bytes;
-use codex_client::TransportError;
+use codex_http_client::TransportError;
 use codex_http_client::EncodedJsonBody;
 use codex_protocol::openai_models::ModelCatalogHint;
 use futures::FutureExt;

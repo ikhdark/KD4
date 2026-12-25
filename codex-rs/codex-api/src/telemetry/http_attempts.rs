@@ -3,15 +3,15 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use codex_client::Request;
-use codex_client::RequestTelemetry;
-use codex_client::Response;
-use codex_client::RetryPolicy;
-use codex_client::TransportError;
-use codex_client::TransportPhase;
-use codex_client::TransportPhaseObservation;
-use codex_client::run_with_retry_non_idempotent_observed;
-use codex_client::run_with_retry_observed_until;
+use codex_http_client::Request;
+use codex_http_client::RequestTelemetry;
+use codex_http_client::Response;
+use codex_http_client::RetryPolicy;
+use codex_http_client::TransportError;
+use codex_http_client::TransportPhase;
+use codex_http_client::TransportPhaseObservation;
+use codex_http_client::run_with_retry_non_idempotent_observed;
+use codex_http_client::run_with_retry_observed_until;
 use http::StatusCode;
 use tokio::time::Instant;
 

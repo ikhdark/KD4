@@ -1,11 +1,13 @@
+//! Owns the retry loop of one HTTP operation and which failures it may replay.
+
 mod pacing;
 
 pub use self::pacing::capped_backoff;
 pub use self::pacing::paced_retry_deadline;
 use crate::telemetry::RequestTelemetry;
 use crate::telemetry::RetryBudget;
-use codex_http_client::Request;
-use codex_http_client::TransportError;
+use crate::request::Request;
+use crate::error::TransportError;
 use std::future::Future;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -130,7 +132,7 @@ where
             Ok(resp) => return Ok(resp),
             Err(err) if should_retry(&policy.retry_on, &err, attempt, policy.max_retries) => {
                 let retry_after = err.retry_after();
-                if retry_after.is_some_and(codex_http_client::RetryAfter::is_out_of_range) {
+                if retry_after.is_some_and(codex_network_types::RetryAfter::is_out_of_range) {
                     // An unbounded owner must not sleep to an approximate floor and retry early.
                     return Err(err);
                 }
@@ -140,7 +142,7 @@ where
                 let deadline = paced_retry_deadline(
                     now,
                     local_delay,
-                    retry_after.map(codex_http_client::RetryAfter::deadline),
+                    retry_after.map(codex_network_types::RetryAfter::deadline),
                     None,
                 );
                 if cutoff.is_some_and(|end| deadline >= end) {

@@ -5,7 +5,7 @@ use crate::error::ApiError;
 use crate::provider::Provider;
 use crate::responses_stream::ResponsesStreamMetadata;
 use crate::telemetry::WebsocketTelemetry;
-use codex_client::TransportError;
+use codex_http_client::TransportError;
 use codex_http_client::HttpClientFactory;
 use codex_websocket_client::WebSocketConnector;
 use http::HeaderMap;

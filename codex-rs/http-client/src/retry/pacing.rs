@@ -1,3 +1,5 @@
+//! Owns how long a retry waits.
+
 use rand::RngExt;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -48,7 +50,7 @@ pub fn paced_retry_deadline(
 
 fn saturating_deadline(now: Instant, delay: Duration) -> Instant {
     // Local pacing may saturate; an unrepresentable provider floor is rejected by the caller.
-    codex_http_client::RetryAfter::from_delay_at(delay, now).deadline()
+    codex_network_types::RetryAfter::from_delay_at(delay, now).deadline()
 }
 
 fn duration_from_nanos(nanos: u128) -> Duration {

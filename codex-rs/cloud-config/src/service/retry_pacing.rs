@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use codex_client::capped_backoff;
+use codex_http_client::capped_backoff;
 
 use crate::backend::RetryableFailureKind;
 use super::CloudConfigBundleService;

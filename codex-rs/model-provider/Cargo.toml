@@ -20,7 +20,6 @@ codex-model-provider-info = { workspace = true }
 codex-models-manager = { workspace = true }
 codex-otel = { workspace = true }
 codex-protocol = { workspace = true }
-codex-response-debug-context = { workspace = true }
 http = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

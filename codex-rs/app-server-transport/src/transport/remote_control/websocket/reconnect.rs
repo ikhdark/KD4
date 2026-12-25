@@ -1,6 +1,6 @@
 //! Owns when a stopped remote-control socket reconnects.
 
-use codex_client::capped_backoff;
+use codex_http_client::capped_backoff;
 use tracing::warn;
 
 use super::ConnectionEndReason;

@@ -235,7 +235,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
         }
         retry_state.repaired_explicit_rejection = true;
         record_decision(&err, RetryAction::WebsocketRepair,
-            Some(retry_after.map_or(Duration::ZERO, codex_client::RetryAfter::remaining_delay)));
+            Some(retry_after.map_or(Duration::ZERO, codex_http_client::RetryAfter::remaining_delay)));
         // This rejection proves the current generation was not accepted.
         // Reconnect and send full input, preserving affinity only for eviction.
         if *reason == WebsocketRecoveryReason::PreviousResponseNotFound {
@@ -270,7 +270,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
     if wait_for_connection_recovery {
         let nominal_retry_delay = retry_state.connection_retry_delay;
         let retry_delay =
-            codex_client::capped_backoff(nominal_retry_delay, 1, MAX_CONNECTION_RETRY_DELAY);
+            codex_http_client::capped_backoff(nominal_retry_delay, 1, MAX_CONNECTION_RETRY_DELAY);
         record_decision(&err, RetryAction::NetworkRecovery, Some(retry_delay));
         retry_state.connection_retries = retry_state.connection_retries.saturating_add(1);
         retry_state.emit_budget(turn_context, request);
@@ -474,7 +474,7 @@ fn response_replay_deadline(
     wait_limit: tokio::time::Instant,
 ) -> (tokio::time::Instant, Duration) {
     let now = tokio::time::Instant::now();
-    let retry_at = codex_client::paced_retry_deadline(
+    let retry_at = codex_http_client::paced_retry_deadline(
         now,
         local_delay,
         retry_after.map(RetryAfter::deadline),
@@ -491,7 +491,7 @@ fn response_stream_retry_delay(server_busy: bool, retry_count: u64) -> Duration 
     if server_busy {
         // Reuse shared jitter so simultaneous agents do not retry in lockstep
         // after a proven capacity rejection.
-        return codex_client::capped_backoff(
+        return codex_http_client::capped_backoff(
             INITIAL_CAPACITY_RETRY_DELAY,
             retry_count,
             MAX_CAPACITY_RETRY_DELAY,
