@@ -1,6 +1,5 @@
 //! Content-free owner observations that can outlive a core turn.
-//! Unlike the numeric client probe, this lane preserves exact string identities
-//! and causal references. A receipt is not a provider or paint observation.
+//! Rows preserve exact string identities and causal references. A receipt is not a provider or paint observation.
 //! Runtime-async receipts acknowledge admission only. Confirm evidence by
 //! finding the exact event in the journal; don't count a missing event as an
 //! observed outcome. Scope binding reports whether the writer was available.
@@ -10,7 +9,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
@@ -224,6 +223,12 @@ pub fn record_at(
         lane_handle.stopped.store(true, Ordering::Release);
     }
     written.map(|()| receipt)
+}
+
+/// Tells repeated operations of one process apart when they have no identity of their own.
+pub fn next_instance() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 fn rollover_enabled() -> bool {

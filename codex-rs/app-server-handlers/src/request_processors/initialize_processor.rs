@@ -33,6 +33,13 @@ const NON_ORIGINATING_CLIENT_NAMES: &[&str] = &["codex-backend"];
 const LOCAL_WATERMARK_VERSION: &str = "kd4";
 const LOCAL_WATERMARK_LABEL: &str = "Codex KD4";
 
+/// FNV-1a: tells client names apart in the log without printing them.
+fn client_info_key(name: &str) -> u64 {
+    name.bytes().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct InitializeRequestProcessor {
     outgoing: Arc<OutgoingMessageSender>,
@@ -168,7 +175,7 @@ impl InitializeRequestProcessor {
             tracing::debug!(
                 target: "codex_app_server::queue_origin_custody",
                 ?connection_id,
-                client_info_key = codex_protocol::timing::client_probe::key(&name),
+                client_info_key = client_info_key(&name),
                 "initialized queue-origin connection"
             );
         }

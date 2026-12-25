@@ -491,8 +491,8 @@ impl RemoteControlHandle {
                         "remote control identity changed before disable persistence",
                     ));
                 }
-                if let Some(probe) = &observation {
-                    probe.record(701, Some(&auth.account_id), false);
+                if let Some(observation) = &observation {
+                    observation.account_captured(&auth.account_id);
                 }
                 Ok(auth.account_id)
             },
@@ -505,9 +505,8 @@ impl RemoteControlHandle {
             },
         )?;
         let persistence = acquire_persistence_lock(&self.desired_state_persistence_lock).await;
-        if let Some(probe) = &observation {
-            probe.record(702, None, false);
-            probe.record(703, Some(&account_id), false);
+        if let Some(observation) = &observation {
+            observation.persistence_started(&account_id);
         }
         let _guards = self
             .persist_disabled_preference(
@@ -517,9 +516,8 @@ impl RemoteControlHandle {
                 persistence,
             )
             .await?;
-        if let Some(probe) = &observation {
-            probe.record(704, Some(&account_id), true);
-            probe.record(705, None, true);
+        if let Some(observation) = observation {
+            observation.committed(&account_id);
         }
         Ok(disabled)
     }

@@ -215,7 +215,7 @@ pub(super) async fn start_uninitialized(
     });
 
     Ok(InProcessClientHandle {
-        observation_id: codex_protocol::timing::client_probe::instance(),
+        observation_id: codex_protocol::timing::observations::next_instance(),
         client: InProcessClientSender { client_tx },
         event_rx,
         runtime_handle,

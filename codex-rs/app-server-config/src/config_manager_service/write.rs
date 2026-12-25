@@ -24,6 +24,7 @@ use codex_core::config::edit::ConfigEditsBuilder;
 use codex_core::config::validate_feature_requirements_for_config_toml;
 use codex_file_system::SymlinkWritePaths;
 use codex_file_system::resolve_symlink_write_paths;
+use codex_protocol::timing::observations;
 use codex_utils_absolute_path as path_utils;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde_json::Value as JsonValue;
@@ -212,13 +213,15 @@ impl ConfigManager {
             .with_edits(config_edits)
             .with_expected_version(writer_expected_version);
         let manager = self.clone();
-        let observation = codex_protocol::timing::client_probe::instance();
-        codex_protocol::timing::client_probe::record(710, observation, 0, 0, 0, [0; 4]);
+        let write_id = observations::next_instance().to_string();
+        let observation = observations::Span::start_queued(
+            "config_write", "", "", &write_id, serde_json::Value::Null);
         // Acquire the file lock and prepare the edit without holding the policy
         // or auth read fence. Recheck the epoch before committing, with the file
         // lock still held, so a policy change during staging cannot authorize it.
         let committed_config = tokio::task::spawn_blocking(move || {
-            codex_protocol::timing::client_probe::record(711, observation, 0, 0, 0, [0; 4]);
+            let _ = observations::enqueue_runtime(
+                "config_write_worker_started", "", "", &write_id, serde_json::Value::Null);
             manager.validate_policy_generation(policy_generation)?;
             let prepared = builder.prepare_blocking_with_config();
             manager.commit_config_with_current_policy(policy_generation, || {
@@ -231,7 +234,7 @@ impl ConfigManager {
             .map_err(|err| ConfigManagerError::anyhow("failed to persist config.toml", err))?;
         let committed_config = committed_config.ok_or_else(ConfigManagerError::version_conflict)?;
 
-        codex_protocol::timing::client_probe::record(712, observation, 0, 0, 0, [0; 4]);
+        observation.finish("committed", serde_json::Value::Null);
 
         // The locked writer projected the exact serialized commit as the loader
         // sees it. No unlocked or fallible reload follows.

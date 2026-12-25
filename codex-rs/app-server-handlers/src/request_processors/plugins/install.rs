@@ -10,6 +10,7 @@ use codex_core_plugins::remote::validate_remote_plugin_id;
 use codex_core_plugins::remote_bundle::RemotePluginBundleInstallError;
 use codex_plugin::PluginId;
 use codex_plugin::PluginTelemetryMetadata;
+use codex_protocol::timing::observations;
 use crate::error_code::internal_error;
 use crate::error_code::invalid_request;
 use crate::request_processors::AppSummary;
@@ -57,10 +58,9 @@ impl PluginRequestProcessor {
     ) -> Result<PluginInstallResponse, JSONRPCErrorError> {
         // This begins before config loading, which can itself wait on the
         // writer lock. Publication-only probes cannot prove this admission.
-        let observation = codex_protocol::timing::client_probe::instance();
-        if observation != 0 {
-            codex_protocol::timing::client_probe::record(720, observation, 0, 0, 0, [0; 4]);
-        }
+        let observation = observations::Span::start_queued(
+            "plugin_install", "", "", &observations::next_instance().to_string(),
+            serde_json::Value::Null);
         let PluginInstallParams {
             marketplace_path,
             remote_marketplace_name,
@@ -70,6 +70,7 @@ impl PluginRequestProcessor {
         let marketplace_path = match (marketplace_path, remote_marketplace_name) {
             (Some(marketplace_path), None) => marketplace_path,
             (None, Some(remote_marketplace_name)) => {
+                observation.finish("handed_to_remote_install", serde_json::Value::Null);
                 return self
                     .remote_plugin_install_response(remote_marketplace_name, plugin_name, install_attempt_id)
                     .await;
@@ -123,9 +124,7 @@ impl PluginRequestProcessor {
             warn!(target: "codex_app_server_handlers::request_processors::plugins", "failed to reload config after plugin install, using current config: {err:?}");
         }
 
-        if observation != 0 {
-            codex_protocol::timing::client_probe::record(721, observation, 0, 0, 0, [0; 4]);
-        }
+        observation.finish("installed", serde_json::Value::Null);
         Ok(PluginInstallResponse {
             auth_policy: result.auth_policy.into(),
             apps_needing_auth: Vec::new(),

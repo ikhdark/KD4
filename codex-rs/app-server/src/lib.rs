@@ -169,7 +169,6 @@ pub async fn run_main(
     if normal_drain {
         // Both executable entry points await run_main on the arg0-owned main
         // thread, not the spawned async supervisor.
-        codex_protocol::timing::client_probe::seal_after_normal_drain();
         if !codex_protocol::timing::observations::drain_after_normal_shutdown(Duration::from_secs(2)) {
             warn!("runtime observation journal drain was not confirmed");
         }
