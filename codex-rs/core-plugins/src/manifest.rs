@@ -1,6 +1,6 @@
 //! Parsing plugin.json and resolving its paths.
 
-mod starter_prompts;
+pub(crate) mod starter_prompts;
 
 use codex_config::HooksFile;
 use codex_plugin::find_plugin_manifest_path;

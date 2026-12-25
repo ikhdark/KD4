@@ -131,12 +131,13 @@ pub(super) fn resolve_default_prompts(
 }
 
 #[derive(Debug)]
-pub(super) enum InvalidDefaultPrompt {
+pub(crate) enum InvalidDefaultPrompt {
     Empty,
     TooLong,
 }
 
-fn normalize_default_prompt(raw: &str) -> Result<String, InvalidDefaultPrompt> {
+/// Collapses whitespace first, so the length limit counts what the user sees.
+pub(crate) fn normalize_default_prompt(raw: &str) -> Result<String, InvalidDefaultPrompt> {
     let mut prompt = String::new();
     let mut remaining = MAX_DEFAULT_PROMPT_LEN;
     for word in raw.split_whitespace() {

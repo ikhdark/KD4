@@ -1,10 +1,10 @@
 //! Owns converting a directory record into the summary shown to clients.
 
 use codex_app_server_protocol_types::PLUGIN_STARTER_PROMPT_MAX_COUNT;
-use codex_app_server_protocol_types::PLUGIN_STARTER_PROMPT_MAX_LENGTH;
 use codex_app_server_protocol_types::PluginInterface;
 use codex_plugin::PluginId;
 
+use crate::manifest::starter_prompts::normalize_default_prompt;
 use super::RemoteInstalledPlugin;
 use super::RemotePluginShareContext;
 use super::RemotePluginSummary;
@@ -19,8 +19,6 @@ use super::marketplace_names::workspace_plugin_discoverability;
 use super::share::RemotePluginSharePrincipal;
 
 const MAX_REMOTE_DEFAULT_PROMPT_COUNT: usize = PLUGIN_STARTER_PROMPT_MAX_COUNT as usize;
-
-const MAX_REMOTE_DEFAULT_PROMPT_LEN: usize = PLUGIN_STARTER_PROMPT_MAX_LENGTH as usize;
 
 pub(super) fn remote_plugin_config_id(
     plugin: &RemotePluginDirectoryItem,
@@ -129,7 +127,7 @@ fn remote_plugin_interface_to_info(plugin: &RemotePluginDirectoryItem) -> Option
             interface
                 .default_prompt
                 .as_deref()
-                .and_then(normalize_remote_default_prompt)
+                .and_then(|prompt| normalize_default_prompt(prompt).ok())
                 .map(|prompt| vec![prompt])
         });
     let result = PluginInterface {
@@ -202,19 +200,8 @@ pub(super) fn non_empty_string(value: Option<&str>) -> Option<String> {
 fn normalize_remote_default_prompts(prompts: &[String]) -> Option<Vec<String>> {
     let prompts = prompts
         .iter()
-        .filter_map(|prompt| normalize_remote_default_prompt(prompt))
+        .filter_map(|prompt| normalize_default_prompt(prompt).ok())
         .take(MAX_REMOTE_DEFAULT_PROMPT_COUNT)
         .collect::<Vec<_>>();
     (!prompts.is_empty()).then_some(prompts)
-}
-
-fn normalize_remote_default_prompt(prompt: &str) -> Option<String> {
-    let prompt = prompt.trim();
-    if prompt.is_empty()
-        || (prompt.len() > MAX_REMOTE_DEFAULT_PROMPT_LEN
-            && prompt.chars().nth(MAX_REMOTE_DEFAULT_PROMPT_LEN).is_some())
-    {
-        return None;
-    }
-    Some(prompt.to_string())
 }
