@@ -12,7 +12,6 @@ use serde::Deserialize;
 use super::EvidenceAttribution;
 use super::FORGOTTEN_COVERAGE;
 use super::collect_obtained_read_ranges;
-use super::merged_byte_ranges;
 use super::recovered_byte_range;
 use super::super::SourceDependencyV1;
 use super::super::ToolHistoryState;
@@ -21,6 +20,7 @@ use super::super::sha256;
 use super::super::source_dependency_overlaps;
 use super::super::source_locator_key;
 use super::super::textual_output_body;
+use codex_tool_artifacts::normalize_byte_ranges_with_fit;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -291,7 +291,7 @@ fn render_page(
             let (environment, uri, hash, size, legacy, representation) = identity;
             let ReadStatusSnapshotCoverage { ranges, artifacts, current, forgotten, observed } = coverage;
             let (size, current, forgotten) = (*size, *current, *forgotten);
-            let merged = merged_byte_ranges(ranges);
+            let merged = normalize_byte_ranges_with_fit(ranges.clone(), |_, _| true);
             let covered = merged.iter().map(|(start, end)| end - start).sum::<u64>();
             let mut missing = Vec::new();
             let mut end = 0;

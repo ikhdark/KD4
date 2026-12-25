@@ -4,6 +4,7 @@ mod status_page;
 
 use codex_tool_artifacts::ToolOutputSelectorResult;
 use codex_tool_artifacts::ToolOutputSelectorStatus;
+use codex_tool_artifacts::normalize_byte_ranges_with_fit;
 use serde_json::Value;
 
 pub use status_page::ReadStatusQuery;
@@ -37,19 +38,6 @@ pub(super) fn selected_parts(value: &Value) -> impl Iterator<Item = &Value> {
         .flat_map(|result| std::iter::once(result).chain(
             result["value"]["hydrated_ranges"].as_array().into_iter().flatten(),
         ))
-}
-
-fn merged_byte_ranges(ranges: &mut [(u64, u64)]) -> Vec<(u64, u64)> {
-    ranges.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::new();
-    for &(start, end) in ranges.iter() {
-        if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
-    merged
 }
 
 /// Count delivered payloads, including partial search pages; coordinates or
@@ -145,7 +133,7 @@ pub(super) fn read_evidence_fields(value: &Value, view: ReadEvidenceView) -> ser
             .unwrap_or(0),
         &mut ranges,
     );
-    let mut merged = merged_byte_ranges(&mut ranges);
+    let mut merged = normalize_byte_ranges_with_fit(ranges, |_, _| true);
     pin.insert(
         "coverage_history_complete".into(),
         serde_json::json!(value["coverage_history_complete"] != false && merged.len() <= 64),
@@ -223,7 +211,7 @@ pub(super) fn merge_recovered_selectors(ranges: &mut Vec<serde_json::Value>, inc
         }
     }
     other.extend(
-        merged_byte_ranges(&mut bytes)
+        normalize_byte_ranges_with_fit(bytes, |_, _| true)
             .into_iter()
             .map(|(start, end)| serde_json::json!({"kind":"bytes", "start":start, "end":end})),
     );

@@ -271,18 +271,7 @@ impl ReadToolOutputResult {
                 }
             }
         }
-        ranges.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        for (start, end) in ranges {
-            if let Some(last) = merged.last_mut()
-                && start <= last.1
-            {
-                last.1 = last.1.max(end);
-            } else {
-                merged.push((start, end));
-            }
-        }
-        merged
+        ranges::normalize_byte_ranges_with_fit(ranges, |_, _| true)
     }
 
     /// Evidence describes delivered coverage, never requested or merely retained bytes.
