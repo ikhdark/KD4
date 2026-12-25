@@ -406,7 +406,7 @@ fn build_cmdline(exe_os: &OsStr, args: &[impl AsRef<OsStr>]) -> anyhow::Result<V
     // caller arguments into an unsafe shell script.
     ensure!(
         !Path::new(exe_os).extension().is_some_and(is_batch_extension),
-        "ConPTY cannot execute batch argv directly; invoke cmd.exe /d /c with an explicit shell script"
+        "ConPTY {}", super::BATCH_ARGV_REFUSED
     );
     let cmd_payload_index = crate::windows_cmd_payload_index(exe_os, args);
     let mut cmdline = Vec::new();

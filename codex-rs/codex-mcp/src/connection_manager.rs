@@ -62,6 +62,7 @@ pub use tool_calls::McpOutputContractError;
 pub use tool_calls::mcp_tool_contract_matches;
 
 const PLUGIN_SERVER_DISABLED: &str = "workspace policy disabled this plugin server";
+const GRACEFUL_SHUTDOWN_FAILED: &str = "MCP client graceful shutdown failed";
 const CATALOG_REFRESHING: &str = "MCP negotiated catalog is refreshing";
 
 /// A thin wrapper around a set of running [`codex_rmcp_client::RmcpClient`] instances.
@@ -122,12 +123,12 @@ async fn shutdown_clients_with_deadline<T, G, GFut, F, FFut>(
                     if let Some(client) = graceful_clients.remove(&id)
                         && let Err(error) = result
                     {
-                        warn!("MCP client graceful shutdown failed: {error:#}");
+                        warn!("{GRACEFUL_SHUTDOWN_FAILED}: {error:#}");
                         failed_clients.push(client);
                     }
                 }
                 Err(error) => {
-                    warn!("MCP client graceful shutdown failed: {error}");
+                    warn!("{GRACEFUL_SHUTDOWN_FAILED}: {error}");
                     if let Some(client) = graceful_clients.remove(&error.id()) {
                         failed_clients.push(client);
                     }

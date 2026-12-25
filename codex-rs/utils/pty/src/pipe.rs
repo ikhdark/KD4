@@ -204,7 +204,7 @@ async fn spawn_process_with_stdin_mode(
     #[cfg(windows)]
     if Path::new(program).extension().is_some_and(crate::win::is_batch_extension) {
         anyhow::bail!(
-            "Pipe spawn cannot execute batch argv directly; invoke cmd.exe /d /c with an explicit shell script"
+            "Pipe spawn {}", crate::win::BATCH_ARGV_REFUSED
         );
     }
 

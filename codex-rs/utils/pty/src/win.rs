@@ -54,6 +54,8 @@ use winapi::um::winnt::PVOID;
 use winapi::um::winnt::TP_WAIT;
 use winapi::um::winnt::TP_WAIT_RESULT;
 
+/// Follows the name of the launcher that refuses a batch file.
+pub(crate) const BATCH_ARGV_REFUSED: &str = "cannot execute batch argv directly; invoke cmd.exe /d /c with an explicit shell script";
 const PROCESS_HANDLE_POISONED: &str = "process handle lock poisoned";
 
 const WAIT_OBJECT_0_RESULT: DWORD = 0;
