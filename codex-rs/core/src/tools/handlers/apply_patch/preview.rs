@@ -114,7 +114,7 @@ fn format_update_chunks_for_progress(chunks: &[codex_apply_patch::UpdateFileChun
             unified_diff.push('\n');
         }
         if chunk.is_end_of_file {
-            unified_diff.push_str("*** End of File");
+            unified_diff.push_str(codex_apply_patch::EOF_MARKER);
             unified_diff.push('\n');
         }
     }

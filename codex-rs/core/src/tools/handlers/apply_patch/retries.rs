@@ -4,10 +4,25 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use codex_apply_patch::ADD_FILE_MARKER;
 use codex_apply_patch::AppliedPatchDelta;
 use codex_apply_patch::ApplyPatchArgs;
+use codex_apply_patch::BEGIN_PATCH_MARKER;
+use codex_apply_patch::CHANGE_CONTEXT_MARKER;
+use codex_apply_patch::DELETE_FILE_MARKER;
+use codex_apply_patch::EMPTY_CHANGE_CONTEXT_MARKER;
+use codex_apply_patch::END_PATCH_MARKER;
+use codex_apply_patch::EOF_MARKER;
+use codex_apply_patch::EXACT_TEXT_MARKER;
+use codex_apply_patch::EXPECT_MARKER;
 use codex_apply_patch::FileRevisionGuard;
+use codex_apply_patch::GUARD_ENDPOINT_FIELD;
+use codex_apply_patch::GUARD_FILE_MARKER;
+use codex_apply_patch::GUARD_OBJECT_FIELD;
 use codex_apply_patch::Hunk;
+use codex_apply_patch::MOVE_TO_MARKER;
+use codex_apply_patch::SourceHashRef;
+use codex_apply_patch::UPDATE_FILE_MARKER;
 use codex_apply_patch::UpdateFileChunk;
 use codex_apply_patch::UpdateLineKind;
 use codex_utils_path_uri::PathUri;
@@ -139,11 +154,11 @@ fn parse_retry(input: &str) -> Result<(String, Vec<Amendment>), String> {
     // The opening line is optional: the retry header identifies the body. The
     // closing line is required, so a truncated retry is never applied.
     let header = usize::from(
-        lines.first().map(|line| line.trim_end_matches('\r')) == Some("*** Begin Patch"),
+        lines.first().map(|line| line.trim_end_matches('\r')) == Some(BEGIN_PATCH_MARKER),
     );
-    if lines.len() < header + 2 || lines.last() != Some(&"*** End Patch") {
+    if lines.len() < header + 2 || lines.last() != Some(&END_PATCH_MARKER) {
         return Err(
-            "retry requires *** Retry Patch: <patch_id> and a final *** End Patch line".into(),
+            format!("retry requires {RETRY_HEADER}<patch_id> and a final {END_PATCH_MARKER} line"),
         );
     }
     let id = lines
@@ -196,12 +211,12 @@ fn parse_retry(input: &str) -> Result<(String, Vec<Amendment>), String> {
         }
         let body = lines[start..i].join("\n");
         let body = if chunk {
-            format!("*** Update File: retained-chunk\n{body}")
+            format!("{UPDATE_FILE_MARKER}retained-chunk\n{body}")
         } else {
             body
         };
         let parsed =
-            codex_apply_patch::parse_patch(&format!("*** Begin Patch\n{body}\n*** End Patch"))
+            codex_apply_patch::parse_patch(&format!("{BEGIN_PATCH_MARKER}\n{body}\n{END_PATCH_MARKER}"))
                 .map_err(|error| error.to_string())?;
         if !parsed.revision_guards.is_empty() {
             return Err("retry amendments cannot change revision guards; submit a fresh reconciled patch".into());
@@ -247,7 +262,7 @@ pub(super) fn can_offer_retry(hunks: &[Hunk], revision_guard_mismatch: bool) -> 
 
 /// Both hook replays and user-facing amendments use the parser's retry header.
 pub(super) fn retry_input(id: &str, amendments: &str) -> String {
-    format!("*** Begin Patch\n{RETRY_HEADER}{id}\n{amendments}*** End Patch")
+    format!("{BEGIN_PATCH_MARKER}\n{RETRY_HEADER}{id}\n{amendments}{END_PATCH_MARKER}")
 }
 
 impl RetainedPatches {
@@ -480,30 +495,30 @@ impl RetainedPatches {
 }
 
 fn render_patch(hunks: &[Hunk], guards: &[FileRevisionGuard]) -> String {
-    let mut text = String::from("*** Begin Patch\n");
+    let mut text = format!("{BEGIN_PATCH_MARKER}\n");
     for guard in guards {
-        text.push_str(&format!("*** Guard File: {}\n*** Expect: ", guard.path.display()));
+        text.push_str(&format!("{GUARD_FILE_MARKER}{}\n{EXPECT_MARKER}", guard.path.display()));
         match &guard.expected_sha256 {
-            Some(hash) => text.push_str(&format!("sha256:{hash}")),
+            Some(hash) => text.push_str(&format!("{}{hash}", SourceHashRef::SCHEME)),
             None => text.push_str("absent"),
         }
         if let Some(object) = &guard.object {
-            text.push_str(&format!(" object:{object}"));
+            text.push_str(&format!("{GUARD_OBJECT_FIELD}{object}"));
         }
         if let Some(endpoint) = &guard.endpoint {
-            text.push_str(&format!(" endpoint:{}", endpoint.as_str()));
+            text.push_str(&format!("{GUARD_ENDPOINT_FIELD}{}", endpoint.as_str()));
         }
         text.push('\n');
     }
     for hunk in hunks {
         match hunk {
             Hunk::AddFile { path, contents } => {
-                text.push_str(&format!("*** Add File: {}\n", path.display()));
+                text.push_str(&format!("{ADD_FILE_MARKER}{}\n", path.display()));
                 if !contents.is_empty() && !contents.ends_with('\n') {
                     // Ordinary +lines always materialize a terminal LF. Keep the
                     // admitted bytes distinct in both retry text and its identity.
                     let encoded = serde_json::Value::String(contents.clone()).to_string();
-                    append_patch_line(&mut text, "@@ codex-text ", &encoded);
+                    append_patch_line(&mut text, EXACT_TEXT_MARKER, &encoded);
                 } else {
                     for line in contents.split_terminator('\n') {
                         append_patch_line(&mut text, "+", line);
@@ -511,21 +526,21 @@ fn render_patch(hunks: &[Hunk], guards: &[FileRevisionGuard]) -> String {
                 }
             }
             Hunk::DeleteFile { path } => {
-                text.push_str(&format!("*** Delete File: {}\n", path.display()))
+                text.push_str(&format!("{DELETE_FILE_MARKER}{}\n", path.display()))
             }
             Hunk::UpdateFile {
                 path,
                 move_path,
                 chunks,
             } => {
-                text.push_str(&format!("*** Update File: {}\n", path.display()));
+                text.push_str(&format!("{UPDATE_FILE_MARKER}{}\n", path.display()));
                 if let Some(path) = move_path {
-                    text.push_str(&format!("*** Move to: {}\n", path.display()));
+                    text.push_str(&format!("{MOVE_TO_MARKER}{}\n", path.display()));
                 }
                 for chunk in chunks {
                     match &chunk.change_context {
-                        Some(context) => append_patch_line(&mut text, "@@ ", context),
-                        None => text.push_str("@@\n"),
+                        Some(context) => append_patch_line(&mut text, CHANGE_CONTEXT_MARKER, context),
+                        None => text.push_str(&format!("{EMPTY_CHANGE_CONTEXT_MARKER}\n")),
                     }
                     if chunk.line_kinds.is_empty() {
                         // Legacy programmatic chunks have no marker provenance.
@@ -557,13 +572,13 @@ fn render_patch(hunks: &[Hunk], guards: &[FileRevisionGuard]) -> String {
                         }
                     }
                     if chunk.is_end_of_file {
-                        text.push_str("*** End of File\n");
+                        text.push_str(&format!("{EOF_MARKER}\n"));
                     }
                 }
             }
         }
     }
-    text.push_str("*** End Patch");
+    text.push_str(END_PATCH_MARKER);
     text
 }
 

@@ -3,8 +3,18 @@
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
+use codex_apply_patch::ADD_FILE_MARKER;
 use codex_apply_patch::ApplyPatchAction;
 use codex_apply_patch::ApplyPatchFileChange;
+use codex_apply_patch::CHANGE_CONTEXT_MARKER;
+use codex_apply_patch::COUNTED_REPLACE_FORM;
+use codex_apply_patch::DELETE_FILE_MARKER;
+use codex_apply_patch::END_PATCH_MARKER;
+use codex_apply_patch::EXPECT_MARKER;
+use codex_apply_patch::GUARD_ENDPOINT_FIELD;
+use codex_apply_patch::GUARD_FILE_MARKER;
+use codex_apply_patch::SourceHashRef;
+use codex_apply_patch::UPDATE_FILE_MARKER;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 
@@ -14,8 +24,6 @@ use crate::tools::sandboxing::ToolCtx;
 use super::checkout::Checkout;
 use super::checkout::portable_relative;
 use super::inventory;
-
-const END_PATCH: &str = "*** End Patch";
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,7 +90,7 @@ pub(super) async fn append_edits(
         if label.contains(['\r', '\n']) {
             return Err("invalid operation preimage guard");
         }
-        writeln!(guards, "*** Guard File: {label}\n*** Expect: sha256:{digest}")
+        writeln!(guards, "{GUARD_FILE_MARKER}{label}\n{EXPECT_MARKER}{}{digest}", SourceHashRef::SCHEME)
             .map_err(|_| "cannot encode operation preimage guard")?;
     }
     let mut suffix = String::new();
@@ -131,12 +139,12 @@ pub(super) async fn append_edits(
         if bind_endpoints {
             writeln!(
                 guards,
-                "*** Guard File: {label}\n*** Expect: sha256:{} endpoint:{}",
-                edit.source_sha256, target_uri.as_str(),
+                "{GUARD_FILE_MARKER}{label}\n{EXPECT_MARKER}{}{}{GUARD_ENDPOINT_FIELD}{}",
+                SourceHashRef::SCHEME, edit.source_sha256, target_uri.as_str(),
             ).map_err(|_| REPAIR_ENCODING_FAILED)?;
         }
         endpoints.push(target_uri);
-        writeln!(suffix, "*** Update File: {label}").map_err(|_| REPAIR_ENCODING_FAILED)?;
+        writeln!(suffix, "{UPDATE_FILE_MARKER}{label}").map_err(|_| REPAIR_ENCODING_FAILED)?;
         for change in edit.changes {
             if change.from.is_empty() || change.from == change.to || change.count != 1 {
                 return Err("invalid literal replacement");
@@ -147,7 +155,8 @@ pub(super) async fn append_edits(
                 serde_json::to_string(&change.to).map_err(|_| REPAIR_ENCODING_FAILED)?;
             writeln!(
                 suffix,
-                "@@ codex-replace 1 sha256:{}\n-{old}\n+{new}",
+                "{CHANGE_CONTEXT_MARKER}{COUNTED_REPLACE_FORM} 1 {}{}\n-{old}\n+{new}",
+                SourceHashRef::SCHEME,
                 edit.source_sha256
             )
             .map_err(|_| REPAIR_ENCODING_FAILED)?;
@@ -161,13 +170,14 @@ pub(super) async fn append_edits(
     let body = action
         .patch
         .trim_end()
-        .strip_suffix("\n*** End Patch")
+        .strip_suffix(END_PATCH_MARKER)
+        .and_then(|body| body.strip_suffix('\n'))
         .ok_or("patch cannot be extended")?;
     // Native revision guards belong after the submitted header and any user
     // guards, but before the first file hunk.
     let mut hunk_start = 0;
     for line in body.split_inclusive('\n') {
-        if ["*** Add File: ", "*** Delete File: ", "*** Update File: "]
+        if [ADD_FILE_MARKER, DELETE_FILE_MARKER, UPDATE_FILE_MARKER]
             .iter()
             .any(|marker| line.trim_start().starts_with(marker))
         {
@@ -179,7 +189,7 @@ pub(super) async fn append_edits(
         return Err("patch has no file hunks for generated guards");
     }
     let (header, hunks) = body.split_at(hunk_start);
-    let combined = format!("{header}{guards}{hunks}\n{suffix}{END_PATCH}");
+    let combined = format!("{header}{guards}{hunks}\n{suffix}{END_PATCH_MARKER}");
     let args =
         codex_apply_patch::parse_patch(&combined).map_err(|_| REPAIR_ENCODING_FAILED)?;
     let verified =

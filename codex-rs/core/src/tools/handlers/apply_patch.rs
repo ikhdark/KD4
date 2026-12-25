@@ -690,7 +690,7 @@ impl CoreToolRuntime for ApplyPatchHandler {
             drop(retained);
             return Ok(invocation);
         }
-        if original_patch != patch && original_patch.contains(" endpoint:")
+        if original_patch != patch && original_patch.contains(codex_apply_patch::GUARD_ENDPOINT_FIELD)
             && let Ok(args) = codex_apply_patch::parse_patch(&original_patch)
         {
             check_inverse(&args)?;

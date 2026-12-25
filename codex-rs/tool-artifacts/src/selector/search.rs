@@ -24,6 +24,7 @@ use crate::selector::line_index::SelectorSource;
 use crate::selector::pricing::{SelectorPartCost, SelectorResponseCost};
 use crate::selector::ranges::{invalid_selector_result, selector_range, selector_range_and_children};
 
+const SEARCH_SELECTOR_REQUIRED: &str = "search helper requires a search selector";
 const ARTIFACT_REGEX_SIZE_LIMIT: usize = 1024 * 1024;
 
 // The candidate matcher returns a static error; use the same literal in formatted refusals.
@@ -54,7 +55,7 @@ pub(crate) enum SearchBudget {
 // authenticated producer receipt, so it must not enter the count cache.
 pub(crate) fn search_argument_error(selector: &ToolOutputSelector, retained_bytes: u64) -> Option<String> {
     let ToolOutputSelector::Search { query, max_results, start_byte, .. } = selector else {
-        unreachable!("search helper requires a search selector");
+        unreachable!("{SEARCH_SELECTOR_REQUIRED}");
     };
     if query.is_empty() || query.len() > ARTIFACT_SEARCH_MAX_QUERY_BYTES {
         Some(format!("search query must contain 1..={ARTIFACT_SEARCH_MAX_QUERY_BYTES} UTF-8 bytes"))
@@ -151,7 +152,7 @@ pub(crate) fn search_logical_artifact(
                 *enclosing,
                 *exact_match_count,
             ),
-            _ => unreachable!("search helper requires a search selector"),
+            _ => unreachable!("{SEARCH_SELECTOR_REQUIRED}"),
         };
     if let Some(message) = search_argument_error(&selector, metadata.retained_bytes) {
         return invalid_selector_result(selector, message);

@@ -8,12 +8,12 @@ use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_MAX_BYTES;
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_TOOL_NAME;
 use codex_tool_artifacts::ArtifactAccess;
 use codex_tool_artifacts::ArtifactAccessReason;
+use codex_tool_artifacts::DESCENDANT_RECHECKED;
+use codex_tool_artifacts::DO_NOT_REPLAY;
+use codex_tool_artifacts::OWNERSHIP_CAVEAT;
+use codex_tool_artifacts::PRIOR_OUTPUT;
 use codex_tools::JsonToolOutput;
 use serde_json::Value;
-
-const OWNERSHIP_CAVEAT: &str = "this ownership hint does not authenticate its bytes or retention. ";
-const DO_NOT_REPLAY: &str = "Do not replay its producer.";
-const PRIOR_OUTPUT: &str = "Output already in context remains usable.";
 
 /// Audit through the same owners as recovery. This is a point-in-time access
 /// observation, not content delivery, semantic evidence or a retention lease.
@@ -85,8 +85,9 @@ pub(crate) async fn route_audit_to_readable_owner(
             format!(
                 concat!(
                     "Audit or read it through read_tool_output with source_thread_id set to the owning descendant; ",
-                    "that call re-verifies the descendant lineage. {DO_NOT_REPLAY}",
+                    "{DESCENDANT_RECHECKED} {DO_NOT_REPLAY}",
                 ),
+                DESCENDANT_RECHECKED = DESCENDANT_RECHECKED,
                 DO_NOT_REPLAY = DO_NOT_REPLAY,
             ),
             ReadToolOutputError::OwnedByOtherThread {
@@ -197,11 +198,12 @@ pub(in super::super) async fn thread_confined_artifact_error(
                     "artifact handle {artifact_id} was found in another thread ({owner_thread_id}, a descendant agent of this thread), not this one; {OWNERSHIP_CAVEAT}",
                     "Cross-thread access requires verified descendant ownership. ",
                     "To read it, call read_tool_output with source_thread_id \"{owner_thread_id}\" and artifact_id \"{artifact_id}\"; ",
-                    "that call re-verifies the descendant lineage. ",
+                    "{DESCENDANT_RECHECKED} ",
                     "{PRIOR_OUTPUT} {DO_NOT_REPLAY}",
                 ),
                 artifact_id = artifact_id,
                 owner_thread_id = owner_thread_id,
+                DESCENDANT_RECHECKED = DESCENDANT_RECHECKED,
                 OWNERSHIP_CAVEAT = OWNERSHIP_CAVEAT,
                 PRIOR_OUTPUT = PRIOR_OUTPUT,
                 DO_NOT_REPLAY = DO_NOT_REPLAY,

@@ -29,6 +29,8 @@ use crate::immutable_snapshot_cache;
 // process, polls for the lock every 50 ms, so the rest must be longer than that.
 const RETENTION_EVICTION_BATCH_TIME: std::time::Duration = std::time::Duration::from_millis(50);
 
+const REMOVAL_AMBIGUOUS: &str = "artifact removal remained ambiguous";
+
 #[derive(Debug)]
 enum InactiveRemovalOutcome {
     RemovedOrAbsent,
@@ -136,7 +138,7 @@ impl EvictionBudget {
             }
             InactiveRemovalOutcome::Active => {}
             InactiveRemovalOutcome::Ambiguous(error) => {
-                tracing::debug!(target: "codex_core::tools::command_output_artifact", %error, "artifact removal remained ambiguous");
+                tracing::debug!(target: "codex_core::tools::command_output_artifact", %error, "{REMOVAL_AMBIGUOUS}");
                 invalidate_root_after_ambiguous_failure(&token.root);
                 return false;
             }
@@ -364,7 +366,7 @@ fn enforce_retention_scan_locked_blocking(
             }
             InactiveRemovalOutcome::Active => {}
             InactiveRemovalOutcome::Ambiguous(error) => {
-                tracing::debug!(target: "codex_core::tools::command_output_artifact", %error, "artifact removal remained ambiguous");
+                tracing::debug!(target: "codex_core::tools::command_output_artifact", %error, "{REMOVAL_AMBIGUOUS}");
                 return false;
             }
         }
@@ -462,7 +464,7 @@ fn enforce_global_retention_scan_locked_blocking(
                 }
                 InactiveRemovalOutcome::Active => {}
                 InactiveRemovalOutcome::Ambiguous(error) => {
-                    tracing::debug!(target: "codex_core::tools::command_output_artifact", %error, "artifact removal remained ambiguous");
+                    tracing::debug!(target: "codex_core::tools::command_output_artifact", %error, "{REMOVAL_AMBIGUOUS}");
                     return None;
                 }
             }

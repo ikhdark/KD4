@@ -2,6 +2,7 @@
 //! deliberately not retryable: a lost observer is not evidence of no mutation.
 use crate::FunctionCallError;
 use crate::environment_selection::TurnEnvironmentSnapshot;
+use codex_apply_patch::BEGIN_PATCH_MARKER;
 use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -112,7 +113,7 @@ pub(in crate::tools::handlers) fn split(input: &str) -> Result<(Option<String>, 
     let Some(second) = lines.next() else {
         return Ok((None, input.into()));
     };
-    if first.trim_end_matches(['\r', '\n']) != "*** Begin Patch" {
+    if first.trim_end_matches(['\r', '\n']) != BEGIN_PATCH_MARKER {
         return Ok((None, input.into()));
     }
     let declaration = second
@@ -316,7 +317,7 @@ pub(in crate::tools::handlers) fn begin(
 fn mutation_binding_text(input: &str) -> Result<std::borrow::Cow<'_, str>, FunctionCallError> {
     let trimmed = input.trim_start();
     let mut lines = trimmed.lines();
-    if lines.next() == Some("*** Begin Patch") && let Some(second) = lines.next() {
+    if lines.next() == Some(BEGIN_PATCH_MARKER) && let Some(second) = lines.next() {
         if second.starts_with("*** Operation ID: ") {
             return split(input).map(|(_, patch)| std::borrow::Cow::Owned(patch));
         }

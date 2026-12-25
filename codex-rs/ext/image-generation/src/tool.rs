@@ -284,7 +284,10 @@ impl ImageGenerationTool {
             return Err(ImageFailure::CANCELLED_BEFORE_REQUEST.model_error());
         };
         let request = request.map_err(|_| FunctionCallError::RespondToModel(
-            "Image reference preparation timed out after 60 seconds; no provider request was sent.".into(),
+            format!(
+                "Image reference preparation timed out after {} seconds; no provider request was sent.",
+                REFERENCE_PREPARATION_TIMEOUT.as_secs(),
+            ),
         ))??;
         if call.cancellation_token.is_cancelled() {
             return Err(ImageFailure::CANCELLED_BEFORE_REQUEST.model_error());

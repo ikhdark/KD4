@@ -41,6 +41,8 @@ fn capture_status_error(error: std::io::Error) -> String {
     format!("failed to persist raw capture status: {error}")
 }
 
+const LOCKED_FILE_IS_OWNED: &str = "locked output file ownership";
+
 // A duplicated handle can share its lock with the retained artifact handle.
 // Keep explicit unlock ownership until the async caller accepts the worker result.
 struct LockedOutputFile(Option<File>);
@@ -51,7 +53,7 @@ impl LockedOutputFile {
         reason = "The owned handle is initialized once and taken only while consuming this wrapper"
     )]
     fn into_file(mut self) -> File {
-        self.0.take().expect("locked output file ownership")
+        self.0.take().expect(LOCKED_FILE_IS_OWNED)
     }
 }
 
@@ -84,7 +86,7 @@ async fn unlock_output_file(file: tokio::fs::File) -> std::io::Result<()> {
         let result = file
             .0
             .as_ref()
-            .expect("locked output file ownership")
+            .expect(LOCKED_FILE_IS_OWNED)
             .unlock();
         if result.is_ok() {
             drop(file.into_file());
