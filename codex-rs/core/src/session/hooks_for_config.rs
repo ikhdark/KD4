@@ -57,7 +57,7 @@ pub(in crate::session) async fn build_hooks_for_config(
     let access = plugins_manager.workspace_access();
     tokio::task::spawn_blocking(move || {
         DiscoveredHooks(
-            Hooks::new(hooks_config).with_workspace_access(access).with_host_managed_output(),
+            Hooks::new(hooks_config).with_workspace_access(access),
         )
     }).await
 }

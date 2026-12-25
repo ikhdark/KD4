@@ -78,14 +78,6 @@ impl Hooks {
         self
     }
 
-    /// Deliver complete hook outputs to a host that owns model-context admission
-    /// and durable source recovery. Standalone callers retain local spilling.
-    #[must_use]
-    pub fn with_host_managed_output(mut self) -> Self {
-        self.engine.use_host_managed_output();
-        self
-    }
-
     pub fn startup_warnings(&self) -> &[String] {
         self.engine.warnings()
     }

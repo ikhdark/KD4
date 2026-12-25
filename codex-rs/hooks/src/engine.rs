@@ -31,7 +31,6 @@ use crate::events::session_start::SessionStartRequest;
 use crate::events::stop::StopOutcome;
 use crate::events::stop::StopRequest;
 use crate::events::user_prompt_submit::UserPromptSubmitRequest;
-use crate::output_spill::HookOutputSpiller;
 use codex_config::ConfigLayerStack;
 use codex_plugin::PluginHookSource;
 use codex_protocol::ThreadId;
@@ -166,7 +165,6 @@ pub(crate) struct ClaudeHooksEngine {
     handlers: Arc<[ConfiguredHandler]>,
     warnings: Vec<String>,
     shell: CommandShell,
-    output_spiller: Option<HookOutputSpiller>,
     once_per: Arc<HashMap<String, OncePerLimit>>,
     scoped_runs: Arc<ScopedRuns>,
 }
@@ -190,7 +188,6 @@ impl ClaudeHooksEngine {
             handlers: discovered.handlers.into(),
             warnings: discovered.warnings,
             shell,
-            output_spiller: Some(HookOutputSpiller::new()),
             once_per: Arc::new(discovered.once_per),
             scoped_runs: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -207,10 +204,6 @@ impl ClaudeHooksEngine {
     pub(crate) fn with_mcp_executor(mut self, executor: Arc<dyn crate::mcp::HookMcpExecutor>) -> Self {
         self.shell.mcp_executor = Some(executor);
         self
-    }
-
-    pub(crate) fn use_host_managed_output(&mut self) {
-        self.output_spiller = None;
     }
 
     /// Shares `once_per` run history with the engine this one replaces.
@@ -314,13 +307,7 @@ impl ClaudeHooksEngine {
         let session_id = request.session_id;
         let scope_turn_id = request.scope_turn_id(turn_id.as_deref()).to_string();
         let gate = self.scoped_run_gate(session_id, &scope_turn_id);
-        let mut outcome =
-            crate::events::session_start::run(&self.handlers, &self.shell, request, turn_id, &gate)
-                .await;
-        outcome.additional_contexts = self
-            .maybe_spill_texts(session_id, outcome.additional_contexts)
-            .await;
-        outcome
+        crate::events::session_start::run(&self.handlers, &self.shell, request, turn_id, &gate).await
     }
 
     pub(crate) async fn run_pre_tool_use(
@@ -328,35 +315,16 @@ impl ClaudeHooksEngine {
         request: PreToolUseRequest,
         tool_history: impl FnOnce() -> Vec<String>,
     ) -> PreToolUseOutcome {
-        let session_id = request.session_id;
-        let gate = self.scoped_run_gate(session_id, &request.turn_id);
-        let mut outcome =
-            crate::events::pre_tool_use::run(&self.handlers, &self.shell, request, &gate, tool_history)
-                .await;
-        outcome.block_reason = self.maybe_spill_text(session_id, outcome.block_reason).await;
-        outcome.additional_contexts = self
-            .maybe_spill_texts(session_id, outcome.additional_contexts)
-            .await;
-        outcome
+        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
+        crate::events::pre_tool_use::run(&self.handlers, &self.shell, request, &gate, tool_history).await
     }
 
     pub(crate) async fn run_permission_request(
         &self,
         request: PermissionRequestRequest,
     ) -> PermissionRequestOutcome {
-        let session_id = request.session_id;
-        let gate = self.scoped_run_gate(session_id, &request.turn_id);
-        let mut outcome =
-            crate::events::permission_request::run(&self.handlers, &self.shell, request, &gate).await;
-        if let Some(spiller) = &self.output_spiller
-            && let Some(crate::events::permission_request::PermissionRequestDecision::Deny { message }) =
-                &mut outcome.decision
-        {
-            *message = spiller
-                .maybe_spill_text(session_id, std::mem::take(message))
-                .await;
-        }
-        outcome
+        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
+        crate::events::permission_request::run(&self.handlers, &self.shell, request, &gate).await
     }
 
     pub(crate) async fn run_planned_post_tool_use(
@@ -364,15 +332,7 @@ impl ClaudeHooksEngine {
         plan: PostToolUsePlan,
         request: PostToolUseRequest,
     ) -> PostToolUseOutcome {
-        let session_id = request.session_id;
-        let mut outcome = crate::events::post_tool_use::run(plan, &self.shell, request).await;
-        outcome.additional_contexts = self
-            .maybe_spill_texts(session_id, outcome.additional_contexts)
-            .await;
-        outcome.feedback_message = self
-            .maybe_spill_text(session_id, outcome.feedback_message)
-            .await;
-        outcome
+        crate::events::post_tool_use::run(plan, &self.shell, request).await
     }
 
     pub(crate) fn preview_pre_compact(&self, request: &PreCompactRequest) -> Vec<HookRunSummary> {
@@ -410,15 +370,8 @@ impl ClaudeHooksEngine {
         &self,
         request: UserPromptSubmitRequest,
     ) -> ContextInjectingHookOutcome {
-        let session_id = request.session_id;
-        let gate = self.scoped_run_gate(session_id, &request.turn_id);
-        let mut outcome =
-            crate::events::user_prompt_submit::run(&self.handlers, &self.shell, request, &gate)
-                .await;
-        outcome.additional_contexts = self
-            .maybe_spill_texts(session_id, outcome.additional_contexts)
-            .await;
-        outcome
+        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
+        crate::events::user_prompt_submit::run(&self.handlers, &self.shell, request, &gate).await
     }
 
     pub(crate) fn preview_stop(
@@ -437,16 +390,10 @@ impl ClaudeHooksEngine {
         request: StopRequest,
         dispatched_mcp_servers: &HashSet<String>,
     ) -> StopOutcome {
-        let session_id = request.session_id;
         let gate = self
-            .scoped_run_gate(session_id, &request.turn_id)
+            .scoped_run_gate(request.session_id, &request.turn_id)
             .with_terminal_mcp_servers(dispatched_mcp_servers);
-        let mut outcome =
-            crate::events::stop::run(&self.handlers, &self.shell, request, &gate).await;
-        outcome.continuation_fragments = self
-            .maybe_spill_prompt_fragments(session_id, outcome.continuation_fragments)
-            .await;
-        outcome
+        crate::events::stop::run(&self.handlers, &self.shell, request, &gate).await
     }
 
     pub(crate) fn preview_interrupt(
@@ -470,30 +417,5 @@ impl ClaudeHooksEngine {
             .scoped_run_gate(request.session_id, &request.turn_id)
             .with_terminal_mcp_servers(dispatched_mcp_servers);
         crate::events::interrupt::run(&self.handlers, &self.shell, request, &gate).await
-    }
-
-    async fn maybe_spill_texts(&self, session_id: ThreadId, texts: Vec<String>) -> Vec<String> {
-        match &self.output_spiller {
-            Some(spiller) => spiller.maybe_spill_texts(session_id, texts).await,
-            None => texts,
-        }
-    }
-
-    async fn maybe_spill_text(&self, session_id: ThreadId, text: Option<String>) -> Option<String> {
-        match (&self.output_spiller, text) {
-            (Some(spiller), Some(text)) => Some(spiller.maybe_spill_text(session_id, text).await),
-            (_, text) => text,
-        }
-    }
-
-    async fn maybe_spill_prompt_fragments(
-        &self,
-        session_id: ThreadId,
-        fragments: Vec<codex_protocol::items::HookPromptFragment>,
-    ) -> Vec<codex_protocol::items::HookPromptFragment> {
-        match &self.output_spiller {
-            Some(spiller) => spiller.maybe_spill_prompt_fragments(session_id, fragments).await,
-            None => fragments,
-        }
     }
 }
