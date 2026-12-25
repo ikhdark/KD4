@@ -147,7 +147,7 @@ impl LocalAgentTaskStore {
             .bind(encode(&attempt.created_at)?).bind(encode(&attempt.created_at)?)
             .bind(owner)
             .execute(&mut *transaction).await?;
-        admit_task_actor_tx(&mut transaction, &repository.workspace_id, &assignment, &attempt).await?;
+        admit_task_actor_tx(&mut transaction, &repository.workspace_id, &assignment, attempt).await?;
         append_observation_tx(
             &mut transaction,
             &assignment,
