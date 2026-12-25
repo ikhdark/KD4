@@ -30,6 +30,7 @@ pub use failure_history::omit_first_failure_history;
 pub use tool_names::is_command_launch_name;
 pub use tool_names::is_command_name;
 pub use tool_names::is_read_name;
+pub use tool_names::is_workspace_read_name;
 use failure_history::compact_failed_action_echoes;
 use failure_history::failure_without_effects;
 use failure_history::first_attempt_history_is_redundant;

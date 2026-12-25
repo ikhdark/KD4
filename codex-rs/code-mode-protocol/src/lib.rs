@@ -39,6 +39,7 @@ pub use output_projection::available_capture;
 pub use output_projection::is_command_launch_name;
 pub use output_projection::is_command_name;
 pub use output_projection::is_read_name;
+pub use output_projection::is_workspace_read_name;
 pub use output_projection::model_visible_error_text;
 pub use output_projection::model_visible_tool_result;
 pub use output_projection::omit_first_attempt_history;

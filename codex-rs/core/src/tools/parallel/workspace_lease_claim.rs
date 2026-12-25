@@ -150,10 +150,7 @@ impl DispatchTask {
         // outside a repository no longer take the global exclusive gate
         // one at a time. Writers still exclude them.
         workspace_admission.native_read_cohort = !post_hook_may_run
-            && (passive_poll || (matches!(
-                evidence_call.tool_name.name.as_str(),
-                "read_file" | "list_files"
-            )
+            && (passive_poll || (codex_code_mode::is_workspace_read_name(&evidence_call.tool_name.name)
             && shared_observation
             && workspace_admission_classification.source_scope_complete
             && !workspace_admission_classification.source_dependencies.is_empty())

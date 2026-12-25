@@ -91,7 +91,7 @@ pub(in crate::tools::parallel) async fn native_file_classification(
     step: &StepContext,
     reused_admission_hint: bool,
 ) -> Result<crate::tool_history::WorkspaceCallClassification, FunctionCallError> {
-    if !matches!(tool_identity, "read_file" | "list_files")
+    if !codex_code_mode::is_workspace_read_name(tool_identity)
         && !refreshes_native_command_dependencies(tool_identity)
     {
         return Ok(original);
@@ -102,7 +102,7 @@ pub(in crate::tools::parallel) async fn native_file_classification(
         conservative.source_scope_complete = false;
         return Ok(conservative);
     };
-    if !matches!(tool_identity, "read_file" | "list_files") {
+    if !codex_code_mode::is_workspace_read_name(tool_identity) {
         if !reused_admission_hint {
             // Already analyzed on the blocking lane for this invocation.
             return Ok(original);

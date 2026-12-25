@@ -18,7 +18,7 @@ pub const WORKSPACE_HANDOFF_MS: u64 =
     crate::command_outcome::DEFAULT_COMMAND_STALL_TIMEOUT_MS + NESTED_TOOL_TIMEOUT_GRACE_MS;
 
 pub fn workspace_read_admission_ms(native_name: &str) -> Option<u64> {
-    matches!(native_name, "read_file" | "list_files").then_some(WORKSPACE_HANDOFF_MS)
+    crate::is_workspace_read_name(native_name).then_some(WORKSPACE_HANDOFF_MS)
 }
 
 pub fn tool_owned_timeout_with_grace(timeout_ms: u64) -> u64 {
