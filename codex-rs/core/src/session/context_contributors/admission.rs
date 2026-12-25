@@ -11,6 +11,12 @@ use super::take_prompt_fragment_with_identity;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
+const RECOVERY_AT_ADMISSION: &str = "Exact recovery is established at admission.";
+const POLICY_INCOMPLETE: &str =
+    "Required policy INCOMPLETE: no policy excerpt was admitted. Do not proceed with actions requiring it until recovered in full.";
+const CONTRIBUTION_INCOMPLETE: &str =
+    "Context contribution INCOMPLETE: the producer still returned this source, but its body exceeded the admission budget. This is not a source removal. Recover it before relying on its contents.";
+
 impl Session {
     pub(super) async fn admit_context_contributions(
         &self,
@@ -47,7 +53,7 @@ impl Session {
                         .any(|digest| digest.key == key))
             {
                 let recovery = if estimate {
-                    "Exact recovery is established at admission.".to_string()
+                    RECOVERY_AT_ADMISSION.to_string()
                 } else {
                     match self.retain_context_source(if policy { "extension_policy" } else { "extension_context" }, serde_json::json!([
                         {"role":if fragment.slot() == PromptSlot::ContextualUser { "user" } else { "developer" },
@@ -59,11 +65,11 @@ impl Session {
                 };
                 let notice = if policy {
                     format!(
-                        "Required policy INCOMPLETE: no policy excerpt was admitted. Do not proceed with actions requiring it until recovered in full. {recovery}"
+                        "{POLICY_INCOMPLETE} {recovery}"
                     )
                 } else {
                     format!(
-                        "Context contribution INCOMPLETE: the producer still returned this source, but its body exceeded the admission budget. This is not a source removal. Recover it before relying on its contents. {recovery}"
+                        "{CONTRIBUTION_INCOMPLETE} {recovery}"
                     )
                 };
                 Some((

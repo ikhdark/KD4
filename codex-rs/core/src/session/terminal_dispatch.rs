@@ -3,6 +3,8 @@
 mod review;
 
 use super::*;
+use crate::tasks::RECORD_NOT_SAVED;
+use crate::tasks::TERMINAL_EVENTS_ONLY;
 
 pub(super) struct PreparedEventDispatch {
     terminal_source: Option<EventMsg>,
@@ -221,7 +223,7 @@ impl Session {
             let timing = match &mut msg {
                 EventMsg::TurnComplete(event) => &mut event.timing,
                 EventMsg::TurnAborted(event) => &mut event.timing,
-                _ => unreachable!("terminal publication only accepts terminal events"),
+                _ => unreachable!("{TERMINAL_EVENTS_ONLY}"),
             };
             let assessment = timing
                 .get_or_insert_with(Default::default)
@@ -230,7 +232,7 @@ impl Session {
             let already_reported = assessment
                 .verification_gaps
                 .iter()
-                .any(|gap| gap.contains("not durably saved"));
+                .any(|gap| gap.contains(RECORD_NOT_SAVED));
             if !assessment.verification_gaps.contains(&warning) {
                 assessment.verification_gaps.push(warning.clone());
             }

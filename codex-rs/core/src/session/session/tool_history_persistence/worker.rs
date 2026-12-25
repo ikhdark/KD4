@@ -1,6 +1,7 @@
 //! Drain the bounded queue in journal order and checkpoint its private mirror.
 
 use super::*;
+use crate::session::tool_history_evidence::HISTORY_METADATA;
 
 const TOOL_HISTORY_JOURNAL_COMPACTION_RECORDS: u64 = 128;
 const TOOL_HISTORY_JOURNAL_COMPACTION_BYTES: u64 = 1024 * 1024;
@@ -91,7 +92,7 @@ impl ToolHistoryPersistenceQueue {
                         },
                     };
                     let mut mutations = Vec::new();
-                    let mut description = "completed-tool history metadata";
+                    let mut description = HISTORY_METADATA;
                     {
                         let mut mirror = worker_mirror.lock().await;
                         for request in requests {

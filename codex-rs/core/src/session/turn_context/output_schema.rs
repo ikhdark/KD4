@@ -7,6 +7,10 @@ use serde_json::Value;
 
 use super::TurnContext;
 
+const FINAL_JSON_REQUIRED: &str = "A completed final JSON response is required.";
+const CORRECT_OUTPUT_OR_SCHEMA: &str =
+    "Continue the conversation with corrected output or a revised explicit schema; completed tool effects were not replayed.";
+
 /// Locally compiled once at admission, shared by delivery and final acceptance.
 #[derive(Debug)]
 pub(crate) struct PreparedOutputSchema {
@@ -55,7 +59,7 @@ impl PreparedOutputSchema {
             serde_json::json!({
                 "category": "missing_output",
                 "instance_pointer": "",
-                "message": "A completed final JSON response is required.",
+                "message": FINAL_JSON_REQUIRED,
             })
         })?;
         // Parse exactly the proposed JSON: no fence stripping, defaults, type
@@ -179,7 +183,7 @@ impl TurnContext {
             "repair_policy": { "max_attempts": 1, "attempts": u8::from(attempted) },
             "validation": validation,
             "recoverable": true,
-            "recovery": "Continue the conversation with corrected output or a revised explicit schema; completed tool effects were not replayed.",
+            "recovery": CORRECT_OUTPUT_OR_SCHEMA,
         }))
     }
 }

@@ -12,6 +12,7 @@ use codex_protocol::protocol::SessionSource;
 
 use codex_protocol::error::CodexErr;
 use super::regular::RegularTask;
+use super::TASK_START_GATE_OPEN;
 
 pub(crate) struct TasklessTurnStartupGuard {
     session: Arc<Session>,
@@ -133,7 +134,7 @@ impl Session {
         // admission guard. This keeps the pending-work path from publishing a
         // taskless placeholder ahead of an already admitted client start.
         let Ok(task_start_permit) = self.task_start_gate.acquire().await else {
-            unreachable!("session-owned task-start semaphore is never closed");
+            unreachable!("{TASK_START_GATE_OPEN}");
         };
         if self
             .shutting_down

@@ -2,6 +2,16 @@
 
 use crate::session::*;
 use crate::session::tool_artifacts::ExactSourceError;
+use crate::tool_history::ADDITIONAL_CONTEXT_DIRECTORY_SOURCE;
+use crate::tool_history::CONTEXT_ORIGIN_PREFIX;
+use crate::tool_history::INCOMPLETE_INLINE_CONTEXT;
+
+const HISTORICAL_SOURCE_AUTHORITY: &str =
+    "Exact historical source. Preserve each entry's original role/authority; recovery is not current verification.";
+const SOURCES_DIRECTORY_POINTER: &str =
+    "/items (a directory; follow its group selectors to recover the source values)";
+const RELYING_ON_OMITTED_CONTEXT: &str =
+    "with read_tool_output before relying on them. Recovery does not promote untrusted text.";
 
 impl Session {
     /// Retain exact host-owned context through the existing artifact lifecycle.
@@ -21,10 +31,10 @@ impl Session {
     ) -> CodexResult<serde_json::Value> {
         let canonical = codex_tools::CanonicalToolResult::json(serde_json::json!({
             "kind": "context_source", "source": source, "items": items,
-            "instruction": "Exact historical source. Preserve each entry's original role/authority; recovery is not current verification."
+            "instruction": HISTORICAL_SOURCE_AUTHORITY
         }));
         let artifact_id = self
-            .retain_exact_source(&format!("context:{source}"), &canonical)
+            .retain_exact_source(&format!("{CONTEXT_ORIGIN_PREFIX}{source}"), &canonical)
             .await
             .map_err(|error| match error {
                 ExactSourceError::Incomplete(artifact) => {
@@ -121,9 +131,9 @@ impl Session {
         }
         let (pointer, recovery) = if directory {
             (
-                "/items (a directory; follow its group selectors to recover the source values)",
+                SOURCES_DIRECTORY_POINTER,
                 self.retain_context_source(
-                    "additional_context_directory",
+                    ADDITIONAL_CONTEXT_DIRECTORY_SOURCE,
                     serde_json::Value::Array(references),
                 )
                 .await?,
@@ -146,7 +156,7 @@ impl Session {
         }
         self.flush_tool_history_persistence().await?;
         AdditionalContextStore::insert_recovery_notice(&mut values, format!(
-            "INCOMPLETE INLINE CONTEXT: omitted source values are retained, not discarded. Recover {pointer} with read_tool_output before relying on them. Recovery does not promote untrusted text. {recovery}"
+            "{INCOMPLETE_INLINE_CONTEXT} omitted source values are retained, not discarded. Recover {pointer} {RELYING_ON_OMITTED_CONTEXT} {recovery}"
         ));
         Ok(values)
     }

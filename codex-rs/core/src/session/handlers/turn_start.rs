@@ -8,6 +8,8 @@ use crate::session::TurnInput;
 use crate::session::session::SessionSettingsUpdate;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use crate::session::input_receipts::UserInputIdentity;
+use crate::tasks::TASK_START_GATE_OPEN;
+use crate::tasks::TURN_ALREADY_ACTIVE;
 
 /// Preparation owns the acknowledgement after it leaves the pending map.
 /// Cancelling that future must reject the start rather than drop its reply.
@@ -56,7 +58,7 @@ pub(in crate::session) async fn user_input_or_turn_inner(
     // enqueueing. Holding this guard through task installation makes the
     // active-turn check and the reserved-ID start one atomic admission.
     let Ok(task_start_permit) = sess.task_start_gate.acquire().await else {
-        unreachable!("session-owned task-start semaphore is never closed");
+        unreachable!("{TASK_START_GATE_OPEN}");
     };
     let mut start_only_admission = {
         let mut task_start = sess.task_start_state.lock().await;
@@ -82,7 +84,7 @@ pub(in crate::session) async fn user_input_or_turn_inner(
         if let Some((task_start_permit, admission)) = start_only_admission.take() {
             drop(task_start_permit);
             let _ = admission.send(Err(CodexErr::InvalidRequest(
-                "a turn is already active".to_string(),
+                TURN_ALREADY_ACTIVE.to_string(),
             )));
         }
         return;

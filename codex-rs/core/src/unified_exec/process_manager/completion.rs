@@ -15,6 +15,9 @@ use tokio::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+const COMPLETION_BOOKKEEPING_PENDING: &str =
+    "Process exited; completion bookkeeping is pending. Poll the retained session; do not rerun the command.";
+
 /// What a response takes from the process itself, and nothing collected yet.
 /// Each path adds what it collected and whether a handle remains.
 #[allow(clippy::too_many_arguments)]
@@ -88,7 +91,7 @@ pub(super) async fn finish_exited_process_result(
                         if let Ok(response) = &mut result
                             && response.process_id.is_some()
                         {
-                            let notice = "Process exited; completion bookkeeping is pending. Poll the retained session; do not rerun the command.";
+                            let notice = COMPLETION_BOOKKEEPING_PENDING;
                             // The handler and its caller both finish an exited
                             // process; the second bounded wait must not repeat it.
                             if !response

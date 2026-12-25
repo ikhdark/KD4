@@ -5,6 +5,10 @@ use tracing::warn;
 use crate::session::Session;
 use crate::session::turn_context::TurnContext;
 
+const NO_TOOL_OUTPUT_TEXT: &str = "No recorded tool output text is available for this checkpoint.";
+const HOST_CHECKPOINT_MEANING: &str =
+    "Host-synthesized from the newest recorded tool outputs; not worker analysis, not accepted evidence, not a receipt.";
+
 impl Session {
     pub(super) async fn checkpoint_worker_progress(&self, turn_context: &TurnContext, update_context: bool) {
         let coordinator = self.services.agent_control.task_coordinator();
@@ -79,7 +83,7 @@ impl Session {
                         }
                     }
                     if sources.is_empty() {
-                        evidence.push_str("No recorded tool output text is available for this checkpoint.");
+                        evidence.push_str(NO_TOOL_OUTPUT_TEXT);
                     }
                     let draft = codex_agent_task_store::PartialResultDraft {
                         summary: format!(
@@ -88,7 +92,7 @@ impl Session {
                         evidence,
                         sources,
                         limitations: vec![
-                            "Host-synthesized from the newest recorded tool outputs; not worker analysis, not accepted evidence, not a receipt.".to_string(),
+                            HOST_CHECKPOINT_MEANING.to_string(),
                         ],
                         findings: Vec::new(),
                     };

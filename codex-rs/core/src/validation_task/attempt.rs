@@ -5,6 +5,9 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::sandboxing::ToolCtx;
 use super::reservation_owner;
 
+const VALIDATION_MAY_HAVE_STARTED: &str =
+    "Validation already crossed the possible-start boundary for this call; retain its result or resume its live process instead of relaunching.";
+
 // A preliminary lookup only. Recheck the state under the checkpoint guard before launch.
 fn policy_attempt_owner(ctx: &ToolCtx) -> Option<String> {
     let owner = reservation_owner(&ctx.session, &ctx.turn, &ctx.call_id);
@@ -47,7 +50,7 @@ pub(crate) async fn begin_policy_attempt(ctx: &ToolCtx) -> Result<(), Validation
     let budget = &ctx.turn.full_suite_budget;
     let checkpoint = budget.owned_checkpoint_guard().await;
     if budget.started_for(&owner) {
-        return Err(ValidationAdmissionError::Other("Validation already crossed the possible-start boundary for this call; retain its result or resume its live process instead of relaunching.".into()));
+        return Err(ValidationAdmissionError::Other(VALIDATION_MAY_HAVE_STARTED.into()));
     }
     if !budget.reserved_for(&owner) {
         return Ok(());

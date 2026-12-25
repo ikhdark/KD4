@@ -5,6 +5,11 @@ use codex_apply_patch::AppliedPatchFileChange;
 
 use super::TurnDiffTracker;
 
+const DIFF_PARTIAL: &str =
+    "Tracked diff is partial or unavailable; review individual patch receipts and current files.";
+const DIFF_TOO_LARGE: &str =
+    "Tracked diff exceeds the snapshot limit; review individual patch receipts.";
+
 pub(super) struct OwnedPatchOperation {
     sequence: u64,
     environment_id: String,
@@ -199,9 +204,9 @@ impl TurnDiffTracker {
     /// snapshot. Never drain UI deltas or silently drop a different environment.
     pub(crate) fn review_snapshot(&self, environment: &str, max_bytes: usize) -> Result<String, String> {
         self.ensure_exact_diff(None).map_err(|_| {
-            "Tracked diff is partial or unavailable; review individual patch receipts and current files.".to_owned()
+            DIFF_PARTIAL.to_owned()
         })?;
-        let too_large = || "Tracked diff exceeds the snapshot limit; review individual patch receipts.".to_owned();
+        let too_large = || DIFF_TOO_LARGE.to_owned();
         let mut files = Vec::new();
         let mut remaining = max_bytes;
         for ((_, left), diff) in &self.rendered_diffs {

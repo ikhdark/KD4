@@ -17,6 +17,20 @@ use codex_protocol::protocol::TurnTimingToolCall;
 use codex_protocol::timing::TurnTimingBlockingInterval;
 use codex_protocol::timing::TurnTimingTimeline;
 
+const OBSERVED_PREFIX_ONLY: &str =
+    "Those totals are only the observed prefix, not the final duration. The tail after that checkpoint and process-loss time remain unknown; this is not a valid complete timing profile.";
+const NO_PHASE_TOTALS: &str =
+    "Recovered partial timing contains only retained request evidence. Duration, completion time, and unrecorded phases remain unknown; this is not a valid complete timing profile.";
+const IN_FLIGHT_HEADING: &str =
+    "\n\nIn flight at the last retained timing checkpoint (not a crash-time inventory):";
+const RETAINED_COUNTS_MEANING: &str =
+    " Logical-generation totals come only from retained checkpoints; without one they remain unknown (the zero counter is not proof of no generations). Reconstructed request counters are observed lower bounds, not complete lifetime counts.";
+const AFTER_LAST_CHECKPOINT: &str =
+    "\nCheckpoints are written at model requests. Calls started after the last checkpoint, including the final step, may be absent; listed calls may have finished afterward. Reuse retained results before repeating work.";
+const NONE_RECORDED: &str = " none recorded; this is not proof that no work was running.";
+const COMPLETE_ROWS_LOCATION: &str =
+    "Complete retained rows remain in the aborted turn's rollout timing.";
+
 /// Recover only recorded evidence. Missing timestamps and incomplete requests
 /// remain unknown; this must never masquerade as a complete terminal profile.
 pub(crate) fn lost_turn_recovery(items: &[RolloutItem], start: usize) -> (String, TurnTiming) {
@@ -136,18 +150,18 @@ pub(crate) fn lost_turn_recovery(items: &[RolloutItem], start: usize) -> (String
     timing.completed_at_unix_ms = None;
     let mut notice = match timing_observed_at {
         Some(observed_at) => format!(
-            "Recovered partial timing includes recorded phase totals through Unix millisecond {observed_at}, plus retained sampling identities and any attributable token usage. Those totals are only the observed prefix, not the final duration. The tail after that checkpoint and process-loss time remain unknown; this is not a valid complete timing profile."
+            "Recovered partial timing includes recorded phase totals through Unix millisecond {observed_at}, plus retained sampling identities and any attributable token usage. {OBSERVED_PREFIX_ONLY}"
         ),
         None => String::from(
-            "Recovered partial timing contains only retained request evidence. Duration, completion time, and unrecorded phases remain unknown; this is not a valid complete timing profile.",
+            NO_PHASE_TOTALS,
         ),
     };
     notice.push_str(
-        "\n\nIn flight at the last retained timing checkpoint (not a crash-time inventory):",
+        IN_FLIGHT_HEADING,
     );
-    notice.push_str(" Logical-generation totals come only from retained checkpoints; without one they remain unknown (the zero counter is not proof of no generations). Reconstructed request counters are observed lower bounds, not complete lifetime counts.");
+    notice.push_str(RETAINED_COUNTS_MEANING);
     append_in_flight_calls(&mut notice, &timing.tool_calls);
-    notice.push_str("\nCheckpoints are written at model requests. Calls started after the last checkpoint, including the final step, may be absent; listed calls may have finished afterward. Reuse retained results before repeating work.");
+    notice.push_str(AFTER_LAST_CHECKPOINT);
     (notice, timing)
 }
 
@@ -212,12 +226,12 @@ fn append_in_flight_calls(notice: &mut String, calls: &[TurnTimingToolCall]) {
         shown += 1;
     }
     if in_flight == 0 {
-        notice.push_str(" none recorded; this is not proof that no work was running.");
+        notice.push_str(NONE_RECORDED);
     } else if in_flight != shown {
         use std::fmt::Write;
         let _ = write!(
             notice,
-            "\nShowing {shown} of {in_flight} recorded calls; {} omitted from this notice. Complete retained rows remain in the aborted turn's rollout timing.",
+            "\nShowing {shown} of {in_flight} recorded calls; {} omitted from this notice. {COMPLETE_ROWS_LOCATION}",
             in_flight - shown,
         );
     }

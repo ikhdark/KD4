@@ -1,6 +1,16 @@
 use super::*;
 use crate::agent::control::MailboxTaskMessage;
 use crate::session::mailbox_storage::MailboxSaveOutcome;
+use crate::session::received_agent_mail::FOLLOWUP_TASK_STORE_UNAVAILABLE;
+
+const PROGRESS_IDENTITY_REQUIRED: &str =
+    "progress requires an identified, queue-only snapshot with nonempty task_id/attempt_id (at most 256 bytes) and an exact JavaScript integer revision";
+const ADMISSION_BACKLOG_FULL: &str =
+    "session mailbox admission backlog is full; retry after pending admissions finish";
+const FOLLOWUP_ATTEMPT_INACTIVE: &str =
+    "follow-up's admitted typed attempt is no longer active; recover the current task before sending a correction";
+const PROGRESS_IDENTITIES_FULL: &str =
+    "mailbox progress identity capacity reached; no existing revision watermark was discarded; send nonreplaceable information without progress metadata";
 
 impl InputQueue {
     pub(crate) async fn enqueue_mailbox_communication(
@@ -29,11 +39,11 @@ impl InputQueue {
                 || progress.revision > (1_u64 << 53) - 1)
         {
             return Err(codex_protocol::error::CodexErr::InvalidRequest(
-                "progress requires an identified, queue-only snapshot with nonempty task_id/attempt_id (at most 256 bytes) and an exact JavaScript integer revision".into(),
+                PROGRESS_IDENTITY_REQUIRED.into(),
             ));
         }
         let staging_full = || codex_protocol::error::CodexErr::InvalidRequest(
-            "session mailbox admission backlog is full; retry after pending admissions finish".into(),
+            ADMISSION_BACKLOG_FULL.into(),
         );
         let item_permit = Arc::clone(&self.mailbox_staging_items)
             .try_acquire_owned()
@@ -138,7 +148,7 @@ impl InputQueue {
         let _active_typed_followup = match qualification {
             Some(result) => Some(result.map_err(io::Error::other)?.ok_or_else(|| {
                 codex_protocol::error::CodexErr::InvalidRequest(
-                    "follow-up's admitted typed attempt is no longer active; recover the current task before sending a correction".into(),
+                    FOLLOWUP_ATTEMPT_INACTIVE.into(),
                 )
             })?),
             None => None,
@@ -155,7 +165,7 @@ impl InputQueue {
             && mailbox.progress_revisions.len() >= self.max_seen_mailbox_communication_ids
         {
             return Err(codex_protocol::error::CodexErr::InvalidRequest(
-                "mailbox progress identity capacity reached; no existing revision watermark was discarded; send nonreplaceable information without progress metadata".into(),
+                PROGRESS_IDENTITIES_FULL.into(),
             ));
         }
         if let Some(index) = progress_index
@@ -312,7 +322,7 @@ impl InputQueue {
             for (message_id, turn) in typed_turns {
                 if let (Some(turn), Some(attempt)) = (turn, storage.snapshot.typed_followups.get(&message_id)) {
                     let store = session.services.agent_control.task_coordinator().store()
-                        .ok_or_else(|| io::Error::other("task store unavailable for recorded typed follow-up"))?;
+                        .ok_or_else(|| io::Error::other(FOLLOWUP_TASK_STORE_UNAVAILABLE))?;
                     store.confirm_followup_consumption(&id.to_string(), attempt.assignment_id,
                                                        attempt.attempt_id, message_id.as_str(), &turn)
                         .await.map_err(io::Error::other)?;

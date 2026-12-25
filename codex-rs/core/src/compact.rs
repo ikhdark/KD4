@@ -9,6 +9,7 @@ mod recovery;
 pub(crate) mod remote;
 
 pub use history::content_items_to_text;
+pub(crate) use recovery::UNREAD_TOOL_OUTPUT_KIND;
 pub(crate) use history::compaction_context_message;
 pub(crate) use history::has_authoritative_task_state_context;
 pub(crate) use history::insert_compaction_initial_context;

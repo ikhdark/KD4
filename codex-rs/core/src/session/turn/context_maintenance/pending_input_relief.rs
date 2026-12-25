@@ -22,6 +22,7 @@ use super::run_auto_compact;
 use super::soft_limit_deferral::FINAL_ANSWER_TOKEN_RESERVE;
 use super::soft_limit_deferral::can_defer_compaction_once;
 use super::super::planning_failure_with_timing;
+use crate::session::turn::pending_plan::MAINTENANCE_OBSERVATION;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::session::turn) enum PendingInputMaintenance {
@@ -78,7 +79,7 @@ pub(in crate::session::turn) async fn run_pending_input_pre_sampling_compact(
             completed_tool_history_projection = turn_context.config.completed_tool_history_projection,
             projected_tokens = projected_prompt_pressure.total_tokens,
             tail_tokens,
-            "pending-turn maintenance observation"
+            "{MAINTENANCE_OBSERVATION}"
         );
         return Ok(PendingInputMaintenance::DeferSoftLimit);
     }
@@ -115,7 +116,7 @@ pub(in crate::session::turn) async fn run_pending_input_pre_sampling_compact(
             scope = ?turn_context.config.model_auto_compact_token_limit_scope,
             soft_limit = ?input_limit,
             full_limit = ?token_status.full_context_window_limit,
-            "pending-turn maintenance observation"
+            "{MAINTENANCE_OBSERVATION}"
         );
         return Err(planning_failure_with_timing(
             turn_context,
@@ -151,7 +152,7 @@ pub(in crate::session::turn) async fn run_pending_input_pre_sampling_compact(
         scoped_floor_tokens = pending_scope_floor_tokens,
         projected_tokens = projected_prompt_pressure.total_tokens,
         projected_scoped_tokens = projected_prompt_pressure.auto_compact_scope_tokens,
-        "pending-turn maintenance observation"
+        "{MAINTENANCE_OBSERVATION}"
     );
     run_auto_compact(
         sess,

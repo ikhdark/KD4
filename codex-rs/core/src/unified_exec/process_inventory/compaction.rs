@@ -9,6 +9,10 @@ use crate::tools::context::ExecCommandToolOutput;
 use super::observation::ObservationStatus;
 use super::super::UnifiedExecProcessManager;
 
+const HANDLE_IN_RECEIPT: &str = "originating exec_command or manage_process/interact receipt";
+const OUTPUT_IN_RECEIPT: &str = "retained terminal receipt; use existing output recovery";
+const LAUNCH_RESERVED: &str = "launch reserved; execution and result publication not established";
+
 const INVENTORY_ID: &str = "msg_sctx_process_inventory";
 /// One line: the inventory follows as JSON after the first line break.
 const PROCESSES_AT_COMPACTION: &str = concat!(
@@ -90,7 +94,7 @@ impl UnifiedExecProcessManager {
                 "exit_code": state.has_exited.then_some(state.exit_code).flatten(),
                 "raw_output_artifact_id": artifact_id.map(|id| id.to_string()),
                 "raw_output_artifact_error": artifact_error,
-                "recovery": "originating exec_command or manage_process/interact receipt",
+                "recovery": HANDLE_IN_RECEIPT,
                 "initial_call_active": entry.initial_exec_command_active.load(std::sync::atomic::Ordering::Acquire),
             }));
         }
@@ -113,14 +117,14 @@ impl UnifiedExecProcessManager {
                 "shutdown": shutdown,
                 "exit_code": output.exit_code,
                 "raw_output_artifact_id": artifact_id.map(|id| id.to_string()),
-                "recovery": "retained terminal receipt; use existing output recovery",
+                "recovery": OUTPUT_IN_RECEIPT,
             }));
         }
         for id in &store.reserved_process_ids {
             if !store.processes.contains_key(id) {
                 entries.push(serde_json::json!({
                     "session_id": id, "status": ObservationStatus::Uncertain,
-                    "reason": "launch reserved; execution and result publication not established",
+                    "reason": LAUNCH_RESERVED,
                 }));
             }
         }

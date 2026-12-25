@@ -19,6 +19,7 @@ use crate::session::turn_context::TurnContext;
 use super::ConsumedOutputRetirement;
 use crate::session::turn::context_maintenance::model_switch_retirement::retire_consumed_tool_outputs_for_model_switch;
 use super::run_auto_compact;
+use crate::session::turn::pending_plan::MAINTENANCE_OBSERVATION;
 
 #[instrument(target = "codex_core::session::turn", level = "trace", skip_all)]
 pub(in crate::session::turn) async fn run_history_pre_sampling_compact(
@@ -85,7 +86,7 @@ async fn maybe_run_model_transition_compact(
             thread_id = %sess.thread_id,
             maintenance_event = "model_transition_reused",
             planning_generation = sess.services.planning_generation(),
-            "pending-turn maintenance observation"
+            "{MAINTENANCE_OBSERVATION}"
         );
         return Ok(false);
     }
@@ -149,7 +150,7 @@ async fn maybe_run_model_transition_compact(
         thread_id = %sess.thread_id,
         maintenance_event = "model_transition_started",
         reason = reason_label,
-        "pending-turn maintenance observation"
+        "{MAINTENANCE_OBSERVATION}"
     );
     run_auto_compact(
         sess,
@@ -178,7 +179,7 @@ async fn maybe_run_model_transition_compact(
         maintenance_event = "model_transition_completed",
         reason = reason_label,
         elapsed_us = diagnostic_started.map(|started| started.elapsed().as_micros() as u64),
-        "pending-turn maintenance observation"
+        "{MAINTENANCE_OBSERVATION}"
     );
     Ok(true)
 }

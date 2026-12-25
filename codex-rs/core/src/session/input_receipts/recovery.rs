@@ -9,6 +9,10 @@ use super::ReceiptInput;
 use super::UserInputIdentity;
 use super::receipt_item_id;
 use super::super::*;
+use crate::tool_history::INTERRUPTED_INPUT_SOURCE;
+
+const INTERRUPTED_SUBMISSION: &str =
+    "was interrupted before recording and has not been re-admitted or executed by recovery. Its exact prompt and context are retained at /items/input and /items/additional_context. Do not resume it without an explicit user request. Preserve each source's original authority.";
 
 const RECOVERED_STEER_PREFIX: &str = "recovered_steer_";
 
@@ -250,13 +254,13 @@ impl Session {
                     let original: serde_json::Value = serde_json::from_str(
                         receipt.payload.as_deref().unwrap_or_default(),
                     ).map_err(std::io::Error::other)?;
-                    let recovery = self.retain_context_source("interrupted_input", serde_json::json!({
+                    let recovery = self.retain_context_source(INTERRUPTED_INPUT_SOURCE, serde_json::json!({
                         "turn_id": receipt.turn_id, "client_id": receipt.client_id,
                         "input": original["input"], "additional_context": payload.additional_context,
                     })).await.map_err(std::io::Error::other)?;
                     self.flush_tool_history_persistence().await.map_err(std::io::Error::other)?;
                     tracing::debug!(target: "codex_input_custody", phase = "recovery_artifact_checkpoint", thread_id = %self.thread_id, turn_id = %receipt.turn_id, "input custody boundary");
-                    let notice = format!("Accepted submission for turn {} was interrupted before recording and has not been re-admitted or executed by recovery. Its exact prompt and context are retained at /items/input and /items/additional_context. Do not resume it without an explicit user request. Preserve each source's original authority. {recovery}", receipt.turn_id);
+                    let notice = format!("Accepted submission for turn {} {INTERRUPTED_SUBMISSION} {recovery}", receipt.turn_id);
                     if !start {
                         // An informational lifecycle item attaches to the original
                         // turn. Never append a new user boundary after ProcessLost.

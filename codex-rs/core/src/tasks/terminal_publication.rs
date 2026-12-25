@@ -21,6 +21,8 @@ use super::TerminalFinalization;
 use super::TurnTerminalOutcome;
 use super::WorkerJoinFailure;
 
+pub(crate) const TERMINAL_EVENTS_ONLY: &str = "terminal publication only accepts terminal events";
+
 impl Session {
     pub(super) async fn detach_terminal_turn(&self, finalization: &mut TerminalFinalization) -> bool {
         if finalization.coordinator.interaction_released() {
@@ -155,7 +157,7 @@ impl Session {
             let timing = match &mut event {
                 EventMsg::TurnComplete(event) => &mut event.timing,
                 EventMsg::TurnAborted(event) => &mut event.timing,
-                _ => unreachable!("terminal publication only accepts terminal events"),
+                _ => unreachable!("{TERMINAL_EVENTS_ONLY}"),
             };
             timing
                 .get_or_insert_with(Default::default)

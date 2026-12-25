@@ -5,6 +5,11 @@ use codex_protocol::tool_failure::ToolFailureCode;
 use codex_protocol::tool_failure::ToolOperationHandle;
 use super::super::UnifiedExecProcessManager;
 
+const BUILD_WAIT_EXPIRED: &str =
+    "This request already owns a matching managed build whose collection wait expired. No replacement was started; collect the original handle.";
+const RESUME_BUILD_WAIT: &str =
+    "Resume the original await_command observations or use the owner-issued manage_process/interact handle; do not restart the build.";
+
 // The process manager supplies thread ownership; the turn's request id
 // remains stable across its Code Mode cells without joining unrelated turns.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,13 +65,13 @@ impl UnifiedExecProcessManager {
         handles.sort_unstable_by_key(|(id, _)| *id);
         let mut failure = ToolFailure::no_effects(
             ToolFailureCode::RequiredOperationBlocked,
-            "This request already owns a matching managed build whose collection wait expired. No replacement was started; collect the original handle.",
+            BUILD_WAIT_EXPIRED,
         );
         failure.live_operations = handles.into_iter().map(|(session_id, incarnation)| {
             ToolOperationHandle::process_collection(session_id, incarnation)
         }).collect();
         failure.safe_next_actions = vec![
-            "Resume the original await_command observations or use the owner-issued manage_process/interact handle; do not restart the build.".into(),
+            RESUME_BUILD_WAIT.into(),
         ];
         Some(failure)
     }

@@ -8,10 +8,10 @@ use self::matching::matches_legacy_external_context;
 
 const MAX_ADDITIONAL_CONTEXT_VALUE_BYTES: usize = 4_000;
 const MAX_ADDITIONAL_CONTEXT_SOURCE_LABEL_BYTES: usize = 1_536;
-const APPLICATION_CONTEXT_OPEN: &str = "<application_context source=\"";
+pub const APPLICATION_CONTEXT_OPEN: &str = "<application_context source=\"";
 const APPLICATION_CONTEXT_BODY_START: &str = "\" kind=\"application\">\n";
 const APPLICATION_CONTEXT_CLOSE: &str = "\n</application_context>";
-const EXTERNAL_CONTEXT_OPEN: &str = "<external_context source=\"";
+pub const EXTERNAL_CONTEXT_OPEN: &str = "<external_context source=\"";
 const EXTERNAL_CONTEXT_BODY_START: &str = "\" kind=\"untrusted\">\n";
 const EXTERNAL_CONTEXT_CLOSE: &str = "\n</external_context>";
 

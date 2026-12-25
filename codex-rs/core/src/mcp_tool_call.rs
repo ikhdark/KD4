@@ -52,6 +52,10 @@ use request_metadata::mcp_tool_metadata_from_tool_info;
 use telemetry::McpToolCallSpanFields;
 use telemetry::mcp_tool_call_span;
 
+const TOOL_NO_LONGER_AVAILABLE: &str = "MCP tool is no longer available; no tool was executed";
+const PROVIDER_AUTHORITY_CHANGED: &str =
+    "MCP provider authority changed during approval; no tool was executed. Request fresh consent.";
+
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
@@ -307,7 +311,7 @@ async fn execute_approved_mcp_tool_call(
                 live.as_ref()
                     .map(changed_mcp_contract_message)
                     .unwrap_or_else(|| {
-                        "MCP tool is no longer available; no tool was executed".to_string()
+                        TOOL_NO_LONGER_AVAILABLE.to_string()
                     }),
                 McpFailure::new(
                     ToolFailureCode::StaleInput,
@@ -323,7 +327,7 @@ async fn execute_approved_mcp_tool_call(
         != current_metadata.authority.as_ref()
     {
         return McpToolCallOutcome::skipped(
-            "MCP provider authority changed during approval; no tool was executed. Request fresh consent.".into(),
+            PROVIDER_AUTHORITY_CHANGED.into(),
             McpFailure::new(
                 ToolFailureCode::PermissionDenied,
                 McpFailurePhase::AuthorityChangedDuringApproval,

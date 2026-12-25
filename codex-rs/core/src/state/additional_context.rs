@@ -11,11 +11,13 @@ use indexmap::IndexSet;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
+use crate::tool_history::ADDITIONAL_CONTEXT_RECOVERY_SOURCE;
+use codex_context_fragments::APPLICATION_CONTEXT_OPEN;
+use codex_context_fragments::EXTERNAL_CONTEXT_OPEN;
 
 const ADDITIONAL_CONTEXT_AGGREGATE_BYTE_BUDGET: usize = 160_000;
 const ADDITIONAL_CONTEXT_MAX_ITEMS: usize = 256;
 const CONTROL_BYTES: usize = 1024;
-const RECOVERY_SOURCE: &str = "__codex_additional_context_recovery__";
 const TOMBSTONE: &str = "This source's previous additional-context value is obsolete (previous_value_obsolete=\"true\"). It is no longer available; do not treat earlier values from this source as current. Any replacement follows separately.";
 const ADDITIONAL_CONTEXT_RESET_SOURCE: &str = "__codex_additional_context_reset__";
 const ADDITIONAL_CONTEXT_RESET: &str = "Additional context snapshot replaced. All previously supplied additional context values are obsolete (previous_value_obsolete=\"true\"). Only additional-context entries following this reset in the current update remain available. Do not infer omitted values from earlier messages.";
@@ -62,12 +64,12 @@ impl AdditionalContextStore {
         values: &mut IndexMap<String, AdditionalContextEntry>,
         notice: String,
     ) {
-        let mut key = RECOVERY_SOURCE.to_string();
+        let mut key = ADDITIONAL_CONTEXT_RECOVERY_SOURCE.to_string();
         for index in 0.. {
             if !values.contains_key(&key) {
                 break;
             }
-            key = format!("{RECOVERY_SOURCE}{index}");
+            key = format!("{ADDITIONAL_CONTEXT_RECOVERY_SOURCE}{index}");
         }
         values.shift_insert(
             0,
@@ -439,7 +441,7 @@ impl<'a> EffectiveContext<'a> {
 fn source_and_body(text: &str) -> Option<(&str, &str)> {
     let text = text.trim();
     let (source, rest, open, close) =
-        if let Some(rest) = text.strip_prefix("<application_context source=\"") {
+        if let Some(rest) = text.strip_prefix(APPLICATION_CONTEXT_OPEN) {
             let (source, rest) = rest.split_once('"')?;
             (
                 source,
@@ -449,7 +451,7 @@ fn source_and_body(text: &str) -> Option<(&str, &str)> {
             )
         } else {
             let (source, rest) = text
-                .strip_prefix("<external_context source=\"")?
+                .strip_prefix(EXTERNAL_CONTEXT_OPEN)?
                 .split_once('"')?;
             (
                 source,

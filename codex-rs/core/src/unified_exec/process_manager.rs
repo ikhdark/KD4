@@ -74,6 +74,11 @@ use startup_cleanup::PendingProcessToTerminate;
 use startup_delivery::PendingStartupCompletion;
 use startup_delivery::StartupBegin;
 
+const STARTUP_CLEANUP_PENDING: &str =
+    "unified exec startup cleanup remains pending; do not rerun automatically";
+const COMPLETION_BEING_RECORDED: &str =
+    "Process exited; command completion is still being recorded. Do not rerun the command.";
+
 const INITIAL_OUTPUT_QUIET_PERIOD: Duration = Duration::from_millis(250);
 
 impl UnifiedExecProcessManager {
@@ -175,7 +180,7 @@ impl UnifiedExecProcessManager {
             let cleanup_error = match cleanup {
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => Some(format!("unified exec startup cleanup failed: {error}")),
-                Err(_) => Some("unified exec startup cleanup remains pending; do not rerun automatically".into()),
+                Err(_) => Some(STARTUP_CLEANUP_PENDING.into()),
             };
             if let Some(cleanup_error) = cleanup_error {
                 match &mut result {
@@ -510,7 +515,7 @@ impl UnifiedExecProcessManager {
             hook_command: Some(request.hook_command.clone()),
             tool_cwd: hook_cwd,
             repair_notice: completion_pending.then(|| {
-                "Process exited; command completion is still being recorded. Do not rerun the command.".into()
+                COMPLETION_BEING_RECORDED.into()
             }),
             ..process_response(
                 &process,

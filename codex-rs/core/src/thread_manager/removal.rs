@@ -1,6 +1,9 @@
 use super::*;
 use crate::agent::AgentTreeClosingGuard;
 
+const DURABLE_INDEX_REQUIRED: &str =
+    "descendant coverage is unavailable; archive or delete requires a durable index";
+
 /// Owned admission fence. Dropping before the durable commit restores admission;
 /// after commit, UUIDs stay retired for this manager's lifetime.
 pub struct ThreadRemovalGuard {
@@ -85,7 +88,7 @@ impl ThreadManager {
         // must not orphan descendants missing from an incomplete index.
         let store = self.state.state_db().ok_or_else(|| {
             CodexErr::InvalidRequest(
-                "descendant coverage is unavailable; archive or delete requires a durable index"
+                DURABLE_INDEX_REQUIRED
                     .to_string(),
             )
         })?;
@@ -114,7 +117,7 @@ impl ThreadManager {
     ) -> CodexResult<(ThreadRemovalGuard, Vec<Vec<ThreadId>>)> {
         let store = self.state.state_db().ok_or_else(|| {
             CodexErr::InvalidRequest(
-                "descendant coverage is unavailable; archive or delete requires a durable index"
+                DURABLE_INDEX_REQUIRED
                     .to_string(),
             )
         })?;

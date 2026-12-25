@@ -27,6 +27,11 @@ use super::request_context::record_developer_steering;
 const ANSWER_DEFERRED: &str = "Final answer deferred: a check you started has no result yet";
 const COLLECT_PENDING_CHECK: &str = "Collect it through that handle, do not start it again; if it delivers no result, report it as pending.";
 
+const RETURN_CORRECTED_JSON: &str = concat!(
+    "Return only the corrected JSON. Keep the schema's types and constraints; do not coerce values. ",
+    "This is the only repair.",
+);
+
 fn rejected_completion_result(defer_pending_input: bool) -> TurnTaskResult {
     TurnTaskResult {
         stop_cause: None,
@@ -133,12 +138,7 @@ pub(super) async fn repair_rejected_schema(
                     turn_context,
                     "schema_repair",
                     format!(
-                        concat!(
-                            "Final response validation failed: {}\n",
-                            "Return only the corrected JSON. Keep the schema's types and constraints; do not coerce values. ",
-                            "This is the only repair.",
-                        ),
-                        validation,
+                        "Final response validation failed: {validation}\n{RETURN_CORRECTED_JSON}",
                     ),
                 ).await?;
                 request_repair_generation(state, Some(GenerationRequestDisposition::repair(

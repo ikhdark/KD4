@@ -8,6 +8,7 @@ use tracing::warn;
 use crate::config::resolve_tool_suggest_config_from_layer_stack;
 use crate::session::hooks_for_config::build_hooks_for_config;
 use super::super::*;
+use super::CONFIGURATION_UPDATE_GATE_OPEN;
 
 enum RuntimeRefresh<'a> {
     UserLayer,
@@ -65,7 +66,7 @@ impl Session {
         // Serialize refreshes with environment/profile updates while preparing
         // the hooks that will be published with this configuration.
         let Ok(_refresh_guard) = self.configuration_update_lock.acquire().await else {
-            unreachable!("configuration update semaphore is never closed");
+            unreachable!("{CONFIGURATION_UPDATE_GATE_OPEN}");
         };
         if let RuntimeRefresh::Queued(request) = &source
             && !self.lock_pending_mcp_server_refresh_config().await.as_ref()

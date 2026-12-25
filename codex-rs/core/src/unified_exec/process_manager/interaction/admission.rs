@@ -22,6 +22,11 @@ use super::WriteStdinObservation;
 use super::WriteStdinRequest;
 use super::poll_stdin_before;
 
+const ACKNOWLEDGE_NEEDS_PIPE: &str =
+    "acknowledge_only requires piped stdin, not a terminal; input was not delivered";
+const TERMINAL_HAS_NO_EOF: &str =
+    "terminal input cannot be half-closed; use pipe_stdin=true with tty=false, not Ctrl-D";
+
 /// Sole ownership of a process's interaction, for as long as this is held.
 pub(super) struct AdmittedInteraction {
     _interaction_guard: OwnedMutexGuard<()>,
@@ -193,12 +198,12 @@ impl UnifiedExecProcessManager {
         }
         if request.acknowledge_only && prepared_handles.tty {
             return Err(UnifiedExecError::StdinModeRefused {
-                message: "acknowledge_only requires piped stdin, not a terminal; input was not delivered",
+                message: ACKNOWLEDGE_NEEDS_PIPE,
             });
         }
         if request.close_stdin && prepared_handles.tty {
             return Err(UnifiedExecError::StdinModeRefused {
-                message: "terminal input cannot be half-closed; use pipe_stdin=true with tty=false, not Ctrl-D",
+                message: TERMINAL_HAS_NO_EOF,
             });
         }
         if !request.input.is_empty() && locked_process.has_exited() {

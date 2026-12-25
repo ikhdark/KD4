@@ -3,6 +3,9 @@ use tokio::sync::mpsc;
 
 mod worker;
 
+const SEQUENCE_OVERFLOWED: &str = "tool-history persistence sequence overflowed";
+const WORKER_CLOSED: &str = "tool-history persistence worker is closed";
+
 const TOOL_HISTORY_PENDING_COMMANDS: usize = 128;
 const TOOL_HISTORY_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
@@ -67,9 +70,9 @@ impl std::fmt::Display for ToolHistoryPersistenceEnqueueError {
                 formatter.write_str("completed-tool history is read-only for this session")
             }
             Self::SequenceOverflow => {
-                formatter.write_str("tool-history persistence sequence overflowed")
+                formatter.write_str(SEQUENCE_OVERFLOWED)
             }
-            Self::WorkerClosed => formatter.write_str("tool-history persistence worker is closed"),
+            Self::WorkerClosed => formatter.write_str(WORKER_CLOSED),
         }
     }
 }
@@ -103,9 +106,9 @@ impl std::fmt::Display for ToolHistoryPersistenceError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SequenceOverflow => {
-                formatter.write_str("tool-history persistence sequence overflowed")
+                formatter.write_str(SEQUENCE_OVERFLOWED)
             }
-            Self::WorkerClosed => formatter.write_str("tool-history persistence worker is closed"),
+            Self::WorkerClosed => formatter.write_str(WORKER_CLOSED),
             Self::Persistence(message) => formatter.write_str(message),
         }
     }

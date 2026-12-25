@@ -5,6 +5,8 @@ use codex_protocol::error::Result as CodexResult;
 
 use super::CodexThread;
 
+const TEARDOWN_UNCONFIRMED: &str = "no confirmed runtime teardown";
+
 /// A generation can be safe to replace even though its loop did not exit cleanly.
 pub(crate) enum StoppedThreadRetirement {
     Orderly,
@@ -67,14 +69,14 @@ impl CodexThread {
         // A failed loop can exit before it hands off shutdown at all.
         // Closed/empty trackers and an absent writer are not receipts.
         let observed = session.shutdown_observation()
-            .ok_or_else(|| "no confirmed runtime teardown".to_string())?;
+            .ok_or_else(|| TEARDOWN_UNCONFIRMED.to_string())?;
         let receipt = match observed {
             ShutdownObservation::Complete => StoppedThreadRetirement::Orderly,
             ShutdownObservation::Pending(_) => StoppedThreadRetirement::ConfirmedAfterDeadline,
             ShutdownObservation::Failed(error) => return Err(error),
         };
         if !session.terminal_tasks.is_closed() || !session.persistence_tasks.is_closed() {
-            return Err("no confirmed runtime teardown".to_string());
+            return Err(TEARDOWN_UNCONFIRMED.to_string());
         }
         session.terminal_tasks.wait().await;
         session.wait_for_ordered_history_commits().await;

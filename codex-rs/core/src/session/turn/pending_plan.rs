@@ -53,6 +53,8 @@ use prompt_pressure::estimate_pending_additional_context_tokens;
 use prompt_pressure::estimate_pending_tokens;
 use prompt_pressure::projected_prompt_pressure;
 
+pub(super) const MAINTENANCE_OBSERVATION: &str = "pending-turn maintenance observation";
+
 async fn join_recommendations_and_mcp<A, B>(
     recommendations: impl Future<Output = A> + Send,
     mcp_tools: impl Future<Output = B> + Send,
@@ -419,7 +421,7 @@ fn stabilize_pending_turn_plan<'a>(
                 maintenance_event = "plan_ready",
                 planning_generation = plan.planning_generation,
                 completed_model_transition = completed_model_transition.is_some(),
-                "pending-turn maintenance observation"
+                "{MAINTENANCE_OBSERVATION}"
             );
             return Ok(plan);
         }
@@ -582,7 +584,7 @@ pub(super) async fn commit_pending_turn_plan(
                 current_generation = sess.services.planning_generation(),
                 completed_model_transition = completed_model_transition.is_some(),
                 planning_iterations,
-                "pending-turn maintenance observation"
+                "{MAINTENANCE_OBSERVATION}"
             );
             turn_context
                 .turn_timing_state

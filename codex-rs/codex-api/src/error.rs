@@ -6,6 +6,7 @@ use codex_protocol::error::websocket_rejected_text;
 use http::StatusCode;
 use thiserror::Error;
 
+
 #[derive(Debug, Error)]
 pub enum ApiError {
     #[error(transparent)]

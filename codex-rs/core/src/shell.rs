@@ -5,6 +5,9 @@ use serde::Serialize;
 use std::path::PathBuf;
 use tokio_util::task::TaskTracker;
 
+const LOGIN_SHELL_DISABLED: &str =
+    "login shell is disabled by config; omit `login` or set it to false.";
+
 type LocalShellResolution = futures::future::Shared<
     futures::future::BoxFuture<'static, Result<std::sync::Arc<Shell>, std::sync::Arc<String>>>,
 >;
@@ -61,7 +64,7 @@ pub(crate) fn resolve_use_login_shell(
 ) -> Result<bool, String> {
     if !allow_login_shell && login == Some(true) {
         return Err(
-            "login shell is disabled by config; omit `login` or set it to false.".to_string(),
+            LOGIN_SHELL_DISABLED.to_string(),
         );
     }
     Ok(login.unwrap_or(allow_login_shell))

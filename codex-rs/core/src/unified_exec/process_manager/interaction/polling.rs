@@ -14,6 +14,12 @@ use tokio_util::sync::CancellationToken;
 use tokio::time::Duration;
 use tokio::time::Instant;
 
+const EOF_AFTER_EXIT: &str = "EOF was not sent because the process already exited.";
+const EXITED_WITH_OUTPUT_PENDING: &str = "Process exited; output or completion may remain pending.";
+const RUNNING_AT_OBSERVATION: &str = "Process was still running at observation.";
+const CLOSE_NOT_DISPATCHED: &str = "EOF was not sent; the close was not dispatched.";
+const INPUT_NOT_DISPATCHED: &str = "Input was not delivered; the interaction was not dispatched.";
+
 impl UnifiedExecProcessManager {
     pub(super) fn finished_stdin_response(
         store: &ProcessStore,
@@ -21,7 +27,7 @@ impl UnifiedExecProcessManager {
     ) -> Option<Result<ExecCommandToolOutput, UnifiedExecError>> {
         let mut response = store.finished_response(request)?;
         if request.close_stdin && let Ok(output) = &mut response {
-            output.error = Some("EOF was not sent because the process already exited.".into());
+            output.error = Some(EOF_AFTER_EXIT.into());
         }
         Some(response)
     }
@@ -36,14 +42,14 @@ impl UnifiedExecProcessManager {
         let process_exited = handles.process.has_exited();
         let exit_code = handles.process.exit_code();
         let state = if process_exited {
-            "Process exited; output or completion may remain pending."
+            EXITED_WITH_OUTPUT_PENDING
         } else {
-            "Process was still running at observation."
+            RUNNING_AT_OBSERVATION
         };
         let error = if request.close_stdin {
-            Some("EOF was not sent; the close was not dispatched.".to_string())
+            Some(CLOSE_NOT_DISPATCHED.to_string())
         } else if !request.input.is_empty() {
-            Some("Input was not delivered; the interaction was not dispatched.".to_string())
+            Some(INPUT_NOT_DISPATCHED.to_string())
         } else {
             None
         };

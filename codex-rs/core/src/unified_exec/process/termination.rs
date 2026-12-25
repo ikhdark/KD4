@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use super::UnifiedExecProcess;
 use tokio::time::Duration;
+use codex_utils_pty::TREE_SHUTDOWN_UNCONFIRMED;
 
 const CONFIRMED_TERMINATION_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -152,7 +153,7 @@ impl UnifiedExecProcess {
         if !process_handle.termination_is_confirmed() {
             self.finish_termination();
             return Err(UnifiedExecError::process_failed(
-                codex_utils_pty::TREE_SHUTDOWN_UNCONFIRMED.to_string(),
+                TREE_SHUTDOWN_UNCONFIRMED.to_string(),
             ));
         }
         let native_exit_code = process_handle.exit_code();

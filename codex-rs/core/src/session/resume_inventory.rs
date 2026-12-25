@@ -32,6 +32,14 @@ use process_records::ProcessHandles;
 use work_graph::WorkGraph;
 use outstanding::summarize_outstanding;
 
+const NARROW_WITH_RESUME_FILTER: &str = "Narrow the selection with resume_filter.";
+const INVENTORY_POPULATION: &str =
+    "retained durable command lifecycle/process checkpoints and unmatched prior-turn invocations, current process owner, and history/command artifact references; omitted historical records and unrecorded effects remain unknown";
+const INVENTORY_CONSISTENCY: &str =
+    "non_atomic_point_in_time; no output consumed, content examined, control granted, termination inferred or work restarted";
+const INVENTORY_USE: &str =
+    "Use original owner-issued handles/capabilities and retained evidence recipes. Missing/stale ownership is not exit, failure, non-execution or permission to retry. Live Code Mode cells are not reconstructed from script text; use their originating exec/wait owner.";
+
 pub(crate) fn inspection(filter: Value) -> Value {
     json!({"tool": "read_file", "arguments": {"path": LOCATOR, "resume_filter": filter}})
 }
@@ -93,7 +101,7 @@ impl<W: io::Write> InventoryWriter<W> {
         serde_json::to_writer_pretty(&mut *self, value).map_err(|error| {
             if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
                 format!(
-                    "Resume inventory incomplete: selection exceeds the {RESUME_INVENTORY_MAX_BYTES}-byte snapshot budget; no inventory snapshot was produced. Narrow the selection with resume_filter."
+                    "Resume inventory incomplete: selection exceeds the {RESUME_INVENTORY_MAX_BYTES}-byte snapshot budget; no inventory snapshot was produced. {NARROW_WITH_RESUME_FILTER}"
                 )
             } else {
                 error.to_string()
@@ -311,8 +319,8 @@ impl Session {
             "kind": "resume_state_inventory", "version": 1,
             "observed_at": chrono::Utc::now().to_rfc3339(),
             "selection": filter, "unfiltered_durable_operations": total_operations,
-            "scope": "retained durable command lifecycle/process checkpoints and unmatched prior-turn invocations, current process owner, and history/command artifact references; omitted historical records and unrecorded effects remain unknown",
-            "observation": "non_atomic_point_in_time; no output consumed, content examined, control granted, termination inferred or work restarted",
+            "scope": INVENTORY_POPULATION,
+            "observation": INVENTORY_CONSISTENCY,
             "rollout_parse_errors": parse_errors, "rollout_parse_complete": parse_errors == 0,
             "counts": {"durable_operations": records.len(),
                 "durable_commands": records.iter().filter(|record| record["kind"] == DurableOrigin::Command.kind()).count(),
@@ -322,7 +330,7 @@ impl Session {
                 "unresolved_invocations": unresolved_invocations.len(), "evidence_references": evidence.len()},
             "operations": records, "current_process_owner": owners,
             "retained_evidence": evidence, "unresolved_invocations": unresolved_invocations,
-            "recovery": "Use original owner-issued handles/capabilities and retained evidence recipes. Missing/stale ownership is not exit, failure, non-execution or permission to retry. Live Code Mode cells are not reconstructed from script text; use their originating exec/wait owner.",
+            "recovery": INVENTORY_USE,
         });
         // Keep the complete immutable inventory recoverable, but default to
         // bounded identities and exact pointers, never historical output bodies.

@@ -5,6 +5,9 @@ use codex_protocol::items::McpToolCallStatus;
 use codex_protocol::items::TurnItem;
 use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
 
+const EVENT_PREVIEW_TRUNCATED: &str =
+    "event preview truncated; this event does not contain the original result or certify its retention";
+
 const MCP_TOOL_CALL_EVENT_RESULT_MAX_BYTES: usize = DEFAULT_OUTPUT_BYTES_CAP;
 
 fn truncate_mcp_tool_result_for_event(
@@ -40,7 +43,7 @@ fn truncate_mcp_tool_result_for_event(
             }
             let preview = serde_json::json!({
                 "content": content, "structuredContent": structured, "_meta": meta,
-                "notice": "event preview truncated; this event does not contain the original result or certify its retention",
+                "notice": EVENT_PREVIEW_TRUNCATED,
             })
             .to_string();
             Ok(CallToolResult {

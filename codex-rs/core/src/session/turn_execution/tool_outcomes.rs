@@ -24,6 +24,9 @@ use std::collections::BTreeSet;
 use super::action_identity::canonical_tool_action;
 use super::action_identity::tool_name_matches;
 
+const NO_STRUCTURED_RECOVERY: &str =
+    "owner supplied no structured recovery; inspect the retained diagnostic";
+
 pub(super) fn is_validation_policy_refusal(signal: Option<&Value>) -> bool {
     signal.is_some_and(|signal| signal["validation_policy_refusal"] == true)
 }
@@ -260,7 +263,7 @@ pub(super) fn unstructured_failure_recovery(text: &str) -> Value {
     serde_json::json!({
         "blocker": bounded_validation_detail(text),
         "supported_alternative": null,
-        "recovery_evidence": "owner supplied no structured recovery; inspect the retained diagnostic",
+        "recovery_evidence": NO_STRUCTURED_RECOVERY,
     })
 }
 

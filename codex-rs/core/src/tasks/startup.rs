@@ -29,6 +29,11 @@ use codex_protocol::error::Result as CodexResult;
 use super::SessionTask;
 use super::TasklessTurnStartupGuard;
 use super::WorkerDoneNotifier;
+use crate::session::THREAD_SHUTTING_DOWN;
+
+pub(crate) const TASK_START_GATE_OPEN: &str = "session-owned task-start semaphore is never closed";
+pub(crate) const TURN_ALREADY_ACTIVE: &str = "a turn is already active";
+const START_RESERVATION_LOST: &str = "turn start reservation was lost before task installation";
 
 impl Session {
     pub async fn spawn_task<T: SessionTask>(
@@ -57,7 +62,7 @@ impl Session {
         manual_compact: Option<&crate::session::ManualCompactAdmission>,
     ) -> CodexResult<()> {
         let Ok(task_start_permit) = self.task_start_gate.acquire().await else {
-            unreachable!("session-owned task-start semaphore is never closed");
+            unreachable!("{TASK_START_GATE_OPEN}");
         };
         // Claim the compaction before the first irreversible replacement effect.
         // Stop either revokes a queued compaction or joins this dispatch under
@@ -128,7 +133,7 @@ impl Session {
                     if active_turn.task.is_some() || active_turn.terminal.is_some() =>
                 {
                     return Err(CodexErr::InvalidRequest(
-                        "a turn is already active".to_string(),
+                        TURN_ALREADY_ACTIVE.to_string(),
                     ));
                 }
                 Some(active_turn)
@@ -149,7 +154,7 @@ impl Session {
                         self.clear_taskless_placeholder(reservation).await;
                     }
                     return Err(CodexErr::Fatal(
-                        "turn start reservation was lost before task installation".to_string(),
+                        START_RESERVATION_LOST.to_string(),
                     ));
                 }
             }
@@ -162,7 +167,7 @@ impl Session {
         {
             startup_guard.recover().await;
             return Err(CodexErr::InvalidRequest(
-                "the thread is shutting down".to_string(),
+                THREAD_SHUTTING_DOWN.to_string(),
             ));
         }
         let agent_execution_guard = match self.services.agent_control.execution_guard_for_task(
@@ -213,7 +218,7 @@ impl Session {
         else {
             startup_guard.recover().await;
             return Err(CodexErr::Fatal(
-                "turn start reservation was lost before task installation".to_string(),
+                START_RESERVATION_LOST.to_string(),
             ));
         };
         // The queue snapshot may have lost its sole wake after reservation.
@@ -273,7 +278,7 @@ impl Session {
             'install: {
                 if !reservation_is_current {
                     break 'install Err(CodexErr::Fatal(
-                        "turn start reservation was lost before task installation".into(),
+                        START_RESERVATION_LOST.into(),
                     ));
                 }
                 let Some(turn) = active.as_mut() else {
@@ -303,7 +308,7 @@ impl Session {
                     break 'install Err(CodexErr::TurnAborted);
                 }
                 if self.shutting_down.load(Ordering::Acquire) {
-                    break 'install Err(CodexErr::InvalidRequest("the thread is shutting down".into()));
+                    break 'install Err(CodexErr::InvalidRequest(THREAD_SHUTTING_DOWN.into()));
                 }
                 // Last check after every await: a revoked wake cannot install
                 // a worker or publish speculative validation. A winning
@@ -451,7 +456,7 @@ impl Session {
         // rollback may own that permit long after its caller stops waiting.
         self.services.agent_control.registry().resource_locks.fence_session(self);
         let Ok(_task_start_permit) = self.task_start_gate.acquire().await else {
-            unreachable!("session-owned task-start semaphore is never closed");
+            unreachable!("{TASK_START_GATE_OPEN}");
         };
     }
 }

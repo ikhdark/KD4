@@ -16,6 +16,10 @@ use crate::agent::task_coordinator::TypedFollowupAttempt;
 
 use super::session::SessionStorageOwnership;
 
+const RECEIVER_IDENTITY_CHANGED: &str = "durable mailbox receiver rollout identity changed";
+const HISTORY_BACKFILL_FAILED: &str = "mailbox history backfill failed; using receiver rollout";
+const MAILBOX_PATH_HAS_NO_PARENT: &str = "mailbox path has no parent";
+
 // Includes the bounded live mailbox, the transferred prefix, and dedup IDs for
 // coalesced progress. Refuse new work rather than evict unrecorded envelopes.
 const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
@@ -205,7 +209,7 @@ impl MailboxStorage {
             })()),
         ).await?;
         if thread != Some(self.id) {
-            return Err(io::Error::other("durable mailbox receiver rollout identity changed"));
+            return Err(io::Error::other(RECEIVER_IDENTITY_CHANGED));
         }
         if !found && errors != 0 {
             return Err(io::Error::other("mailbox history lookup could not rule out a duplicate"));
@@ -312,7 +316,7 @@ impl MailboxStorage {
                 let mut prepare = || -> io::Result<Option<Vec<String>>> {
                     if let RolloutItem::SessionMeta(meta) = &item {
                         if meta.meta.id != thread {
-                            return Err(io::Error::other("durable mailbox receiver rollout identity changed"));
+                            return Err(io::Error::other(RECEIVER_IDENTITY_CHANGED));
                         }
                         source_matched = true;
                     }
@@ -363,7 +367,7 @@ impl MailboxStorage {
                         && let Some(index) = index
                         && let Err(error) = index.index_mailbox_history(thread, &batch).await
                     {
-                        tracing::warn!(%error, "mailbox history backfill failed; using receiver rollout");
+                        tracing::warn!(%error, "{HISTORY_BACKFILL_FAILED}");
                         index_failed.store(true, Ordering::Relaxed);
                     }
                     Ok(())
@@ -371,14 +375,14 @@ impl MailboxStorage {
             },
         ).await?;
         if thread_id != Some(thread) {
-            return Err(io::Error::other("durable mailbox receiver rollout identity changed"));
+            return Err(io::Error::other(RECEIVER_IDENTITY_CHANGED));
         }
         if errors != 0 || index_failed.load(Ordering::Relaxed) {
             self.history_index = None;
         } else if let Some(index) = index
             && let Err(error) = index.index_mailbox_history(thread, &batch).await
         {
-            tracing::warn!(%error, "mailbox history backfill failed; using receiver rollout");
+            tracing::warn!(%error, "{HISTORY_BACKFILL_FAILED}");
             self.history_index = None;
         }
         Ok(facts)
@@ -456,7 +460,7 @@ impl MailboxStorage {
 
 #[cfg(not(windows))]
 fn sync_mailbox_parent(path: &Path) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| io::Error::other("mailbox path has no parent"))?;
+    let parent = path.parent().ok_or_else(|| io::Error::other(MAILBOX_PATH_HAS_NO_PARENT))?;
     std::fs::File::open(parent)?.sync_all()
 }
 
@@ -468,7 +472,7 @@ fn sync_mailbox_parent(path: &Path) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
 
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    let parent = path.parent().ok_or_else(|| io::Error::other("mailbox path has no parent"))?;
+    let parent = path.parent().ok_or_else(|| io::Error::other(MAILBOX_PATH_HAS_NO_PARENT))?;
     let result = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)

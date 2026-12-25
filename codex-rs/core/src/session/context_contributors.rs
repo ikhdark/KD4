@@ -7,6 +7,8 @@ mod admission;
 pub(super) mod collection;
 mod retention;
 
+const SOURCE_COUNT_FITS: &str = "context source count fits usize";
+
 /// The fragment's identity across turns, its place in the prompt, and its text.
 pub(super) type RenderedFragment = (String, PromptSlot, String);
 
@@ -79,10 +81,10 @@ pub(super) fn context_contribution_index(producer: usize, fragment: usize) -> us
     // contributor times out or an earlier fragment fails admission.
     let sum = producer
         .checked_add(fragment)
-        .expect("context source count fits usize");
+        .expect(SOURCE_COUNT_FITS);
     let pair = sum
         .checked_mul(sum + 1)
-        .expect("context source count fits usize")
+        .expect(SOURCE_COUNT_FITS)
         / 2
         + fragment;
     // Always odd: the even half belonged to turn-scoped context, and stored

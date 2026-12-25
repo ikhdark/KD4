@@ -9,6 +9,9 @@ use serde::Serialize;
 use super::compaction_context_message;
 use super::response_item_text_tokens;
 
+const RECEIPT_SERIALIZES: &str = "compaction omission receipt must serialize";
+const RECOVER_EXACT_TEXT: &str = "Recover exact text from the compaction recovery artifact.";
+
 const COMPACT_TEXT_OMISSION_MARKER: &str = "codex_local_compaction_text_omission";
 pub(in crate::compact) const COMPACT_TEXT_RECEIPT_MAX_TOKENS: usize = 1024;
 
@@ -147,7 +150,7 @@ pub(super) fn retain_omission_receipts(
         })
         .chain(new_receipts.into_iter().map(|(index, receipt)| {
             let text = serde_json::to_string(&receipt)
-                .unwrap_or_else(|error| panic!("compaction omission receipt must serialize: {error:?}"));
+                .unwrap_or_else(|error| panic!("{RECEIPT_SERIALIZES}: {error:?}"));
             (
                 index,
                 bound_omission_receipt_tokens(&text),
@@ -204,7 +207,7 @@ pub(super) fn retain_omission_receipts(
                     // them directly into the recovery archive, without reparsing.
                     overflow.push(
                         serde_json::to_value(receipt)
-                            .unwrap_or_else(|error| panic!("compaction omission receipt must serialize: {error:?}")),
+                            .unwrap_or_else(|error| panic!("{RECEIPT_SERIALIZES}: {error:?}")),
                     );
                 }
             }
@@ -227,7 +230,7 @@ fn omission_aggregate(omitted_messages: usize) -> String {
         "unresolved": true,
         "additional_omitted_messages": omitted_messages,
         "artifact_id": serde_json::Value::Null,
-        "instruction": "Recover exact text from the compaction recovery artifact.",
+        "instruction": RECOVER_EXACT_TEXT,
     })
     .to_string()
 }

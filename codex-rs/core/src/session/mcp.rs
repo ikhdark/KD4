@@ -3,6 +3,7 @@ use crate::mcp::McpRuntimeProjection;
 use codex_exec_server::ResolvedSelectedCapabilityRoot;
 use codex_mcp::McpStartupOrigin;
 use codex_protocol::approvals::ElicitationReplyFailure;
+use crate::state::MCP_PROJECTION_GATE_OPEN;
 
 mod elicitation;
 
@@ -215,7 +216,7 @@ impl Session {
                 .await;
             let expected_runtime = {
                 let Ok(_guard) = self.services.mcp_projection_lock.acquire().await else {
-                    unreachable!("MCP projection semaphore is never closed");
+                    unreachable!("{MCP_PROJECTION_GATE_OPEN}");
                 };
                 let current = self.services.latest_mcp_runtime();
                 if !Arc::ptr_eq(&current, &expected_runtime) {
@@ -390,7 +391,7 @@ impl Session {
             .set_elicitations_auto_deny(expected_runtime.manager().elicitations_auto_deny());
 
         let Ok(projection_guard) = self.services.mcp_projection_lock.acquire().await else {
-            unreachable!("MCP projection semaphore is never closed");
+            unreachable!("{MCP_PROJECTION_GATE_OPEN}");
         };
         let mut pending = if request.is_some() {
             Some(self.lock_pending_mcp_server_refresh_config().await)
@@ -488,7 +489,7 @@ impl Session {
                 mcp_projection.plugins_available = expected_runtime.plugins_available();
             }
             let Ok(_guard) = self.services.mcp_projection_lock.acquire().await else {
-                unreachable!("MCP projection semaphore is never closed");
+                unreachable!("{MCP_PROJECTION_GATE_OPEN}");
             };
             if Arc::ptr_eq(&self.services.latest_mcp_runtime(), &expected_runtime) {
                 return (mcp_projection, expected_runtime);

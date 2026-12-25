@@ -3,6 +3,11 @@ use tracing::info;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::warn;
+use crate::session::rollout_persistence::PERSISTENCE_UNCONFIRMED;
+use crate::session::tool_history_evidence::HISTORY_CHECKPOINT_FAILED;
+
+const ABORT_TASK_FAILED: &str = "shutdown abort task failed";
+const CLEANUP_TASK_FAILED: &str = "runtime cleanup task failed";
 
 async fn cancel_startup_work(sess: &Arc<Session>) {
     sess.startup_timing.record_session_cancellation();
@@ -79,7 +84,7 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) -> RuntimeShut
     });
     let abort = match tokio::time::timeout_at(terminal_deadline, &mut abort).await {
         Ok(Ok(())) => Ok(None),
-        Ok(Err(error)) => Err(format!("shutdown abort task failed: {error}")),
+        Ok(Err(error)) => Err(format!("{ABORT_TASK_FAILED}: {error}")),
         Err(_) => Ok(Some(abort)),
     };
     sess.services.turn_environments.shutdown();
@@ -153,7 +158,7 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) -> RuntimeShut
     };
     let services = match observed {
         Ok(result) => ShutdownServicesObservation::Complete(
-            result.map_err(|error| format!("runtime cleanup task failed: {error}")),
+            result.map_err(|error| format!("{CLEANUP_TASK_FAILED}: {error}")),
         ),
         Err(_) => ShutdownServicesObservation::Pending(services),
     };
@@ -257,7 +262,7 @@ pub(super) async fn shutdown_thread_persistence(
             // successfully. Join the exact handle left by the observer.
             let abort_result = match abort {
                 Ok(Some(abort)) => abort.await.map_err(|error| {
-                    format!("shutdown abort task failed: {error}")
+                    format!("{ABORT_TASK_FAILED}: {error}")
                 }),
                 Ok(None) => Ok(()),
                 Err(error) => Err(error),
@@ -276,7 +281,7 @@ pub(super) async fn shutdown_thread_persistence(
                 ShutdownServicesObservation::Complete(result) => result,
                 ShutdownServicesObservation::Pending(task) => task
                     .await
-                    .map_err(|error| format!("runtime cleanup task failed: {error}")),
+                    .map_err(|error| format!("{CLEANUP_TASK_FAILED}: {error}")),
             };
             let runtime_failure = match cleanup {
                 Ok(ShutdownServices { processes, code_mode }) => {
@@ -321,7 +326,7 @@ pub(super) async fn shutdown_thread_persistence(
                     Ok(())
                 } else {
                     sess.tool_history_persistence.shutdown().await
-                        .map_err(|error| format!("completed-tool history checkpoint failed: {error}"))
+                        .map_err(|error| format!("{HISTORY_CHECKPOINT_FAILED}: {error}"))
                 };
                 history_retired = history.is_ok();
                 let writer_retirement = async {
@@ -368,7 +373,7 @@ pub(super) async fn shutdown_thread_persistence(
                     };
                     let result = if result.is_ok() {
                         match sess.rollout_durability_error.lock().await.as_ref() {
-                            Some(error) => Err(format!("session persistence unconfirmed: {error}")),
+                            Some(error) => Err(format!("{PERSISTENCE_UNCONFIRMED}: {error}")),
                             None => Ok(()),
                         }
                     } else {

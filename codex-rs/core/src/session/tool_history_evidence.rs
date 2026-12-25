@@ -1,6 +1,13 @@
 use super::*;
 use codex_code_mode::ToolHistoryPersistence;
 
+pub(super) const RECONCILIATION_GATE_OPEN: &str =
+    "session-owned tool-history reconciliation semaphore is never closed";
+const PREPARED_ATTEMPT: &str = "prepared an operation attempt";
+const EVIDENCE_NOT_PREPARED: &str = "could not prepare tool-history evidence for admission";
+pub(super) const HISTORY_METADATA: &str = "completed-tool history metadata";
+pub(super) const HISTORY_CHECKPOINT_FAILED: &str = "completed-tool history checkpoint failed";
+
 async fn prepare_evidence_mutation(
     mutation: crate::tool_history::ToolHistoryMutation,
     failure: &'static str,
@@ -41,7 +48,7 @@ impl Session {
         source: crate::tool_history::SourceInspectionOrigin,
     ) -> CodexResult<()> {
         let Ok(_permit) = self.tool_history_reconciliation_gate.acquire().await else {
-            unreachable!("session-owned tool-history reconciliation semaphore is never closed");
+            unreachable!("{RECONCILIATION_GATE_OPEN}");
         };
         let mutation = crate::tool_history::ToolHistoryMutation::BindSourceInspectionOrigin {
             artifact_id,
@@ -93,12 +100,12 @@ impl Session {
         };
         let (command, retained_bytes) = session::ToolHistoryPersistenceCommand::charge_mutation(mutation.clone());
         let Ok(_permit) = self.tool_history_reconciliation_gate.acquire().await else {
-            unreachable!("session-owned tool-history reconciliation semaphore is never closed");
+            unreachable!("{RECONCILIATION_GATE_OPEN}");
         };
         let mut writer = self.tool_history_persistence.writer().await;
         let mut state = self.state.lock().await;
         let crate::tool_history::ToolHistoryMutation::RecordOperationAttempt { attempt } = &mutation else {
-            unreachable!("prepared an operation attempt");
+            unreachable!("{PREPARED_ATTEMPT}");
         };
         let mut advisory = state.tool_history_state_ref().operation_attempt_advisory(attempt).delivery;
         // Preserve admission ordering, but a journal refusal must not erase
@@ -109,7 +116,7 @@ impl Session {
             Ok(()) => (ToolHistoryPersistence::Queued, None),
             Err(error) => {
                 let crate::tool_history::ToolHistoryMutation::RecordOperationAttempt { attempt } = &mut mutation else {
-                    unreachable!("prepared an operation attempt");
+                    unreachable!("{PREPARED_ATTEMPT}");
                 };
                 attempt.mark_persistence_unavailable();
                 (ToolHistoryPersistence::Unavailable, Some(error))
@@ -120,7 +127,7 @@ impl Session {
         if let Some(error) = failure {
             advisory["restart_protection"] = serde_json::json!("not_confirmed");
             let crate::tool_history::ToolHistoryMutation::RecordOperationAttempt { attempt } = &mutation else {
-                unreachable!("prepared an operation attempt");
+                unreachable!("{PREPARED_ATTEMPT}");
             };
             tracing::warn!(target: "codex_core::session", {
                 event.name = "operation_attempt_persistence_failed",
@@ -143,7 +150,7 @@ impl Session {
         call_id: Option<&str>,
     ) {
         let Ok(_permit) = self.tool_history_reconciliation_gate.acquire().await else {
-            unreachable!("session-owned tool-history reconciliation semaphore is never closed");
+            unreachable!("{RECONCILIATION_GATE_OPEN}");
         };
         let mutation = crate::tool_history::ToolHistoryMutation::InvalidateSourceDependencies {
             affected_paths,
@@ -169,20 +176,20 @@ impl Session {
             candidate: Box::new(candidate),
         };
         let Some((command, retained_bytes)) = prepare_evidence_mutation(
-            mutation, "could not prepare tool-history evidence for admission",
+            mutation, EVIDENCE_NOT_PREPARED,
         ).await else {
             return;
         };
         let Ok(_reconciliation_permit) = self.tool_history_reconciliation_gate.acquire().await
         else {
-            unreachable!("session-owned tool-history reconciliation semaphore is never closed");
+            unreachable!("{RECONCILIATION_GATE_OPEN}");
         };
         let mut persistence_writer = self.tool_history_persistence.writer().await;
         let mutation = command.as_mutation();
         let mut state = self.state.lock().await;
         state.apply_tool_history_mutation(mutation);
         if let Err(err) =
-            persistence_writer.enqueue_prepared_mutation(command, retained_bytes, "completed-tool history metadata")
+            persistence_writer.enqueue_prepared_mutation(command, retained_bytes, HISTORY_METADATA)
         {
             tracing::warn!(target: "codex_core::session",
                 "failed to enqueue completed-tool history metadata; in-memory state is not durable: {err}"
@@ -197,7 +204,7 @@ impl Session {
         selectors: Vec<serde_json::Value>,
     ) {
         let Ok(_permit) = self.tool_history_reconciliation_gate.acquire().await else {
-            unreachable!("session-owned tool-history reconciliation semaphore is never closed");
+            unreachable!("{RECONCILIATION_GATE_OPEN}");
         };
         let mutation = crate::tool_history::ToolHistoryMutation::RecordArtifactRecovery {
             artifact_id: artifact_id.clone(),
@@ -239,7 +246,7 @@ impl Session {
     ) {
         if observations.is_empty() { return; }
         let Ok(_permit) = self.tool_history_reconciliation_gate.acquire().await else {
-            unreachable!("session-owned tool-history reconciliation semaphore is never closed");
+            unreachable!("{RECONCILIATION_GATE_OPEN}");
         };
         for observation in observations {
             let mutation = crate::tool_history::ToolHistoryMutation::RegisterWorkspaceEvidence { observation };
@@ -266,12 +273,12 @@ impl Session {
             output,
         };
         let Some((command, retained_bytes)) = prepare_evidence_mutation(
-            mutation, "could not prepare tool-history evidence for admission",
+            mutation, EVIDENCE_NOT_PREPARED,
         ).await else {
             return;
         };
         let Ok(_permit) = self.tool_history_reconciliation_gate.acquire().await else {
-            unreachable!("session-owned tool-history reconciliation semaphore is never closed");
+            unreachable!("{RECONCILIATION_GATE_OPEN}");
         };
         let mut persistence_writer = self.tool_history_persistence.writer().await;
         let mutation = command.as_mutation();
@@ -288,7 +295,7 @@ impl Session {
     pub(crate) async fn register_non_workspace_code_mode_call(&self, call_id: String) {
         let Ok(_reconciliation_permit) = self.tool_history_reconciliation_gate.acquire().await
         else {
-            unreachable!("session-owned tool-history reconciliation semaphore is never closed");
+            unreachable!("{RECONCILIATION_GATE_OPEN}");
         };
         let mutation =
             crate::tool_history::ToolHistoryMutation::RegisterNonWorkspaceCodeModeCall { call_id };
@@ -311,7 +318,7 @@ impl Session {
             .checkpoint()
             .await
             .map_err(|error| {
-                CodexErr::Fatal(format!("completed-tool history checkpoint failed: {error}"))
+                CodexErr::Fatal(format!("{HISTORY_CHECKPOINT_FAILED}: {error}"))
             })
     }
 
@@ -328,7 +335,7 @@ impl Session {
         let Ok(reconciliation_permit) = Arc::clone(&self.tool_history_reconciliation_gate)
             .acquire_owned().await
         else {
-            unreachable!("session-owned tool-history reconciliation semaphore is never closed");
+            unreachable!("{RECONCILIATION_GATE_OPEN}");
         };
         let Some(session) = self.self_weak.upgrade() else { return };
         let (call_ids, retired_failure_pins) = {

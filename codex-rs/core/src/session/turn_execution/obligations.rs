@@ -18,6 +18,11 @@ pub(crate) use plan_settlement::load_plan_validation_receipt;
 pub(crate) use plan_settlement::observe_plan_validation;
 pub(crate) use plan_settlement::verify_plan_validation_receipt;
 
+const FINISH_INDEPENDENT_WORK: &str =
+    "report_blocked requires the current plan revision and every still-unresolved ID; finish independent work first";
+const PREREQUISITE_NOT_RESERVED: &str =
+    "report_blocked requires an unresolved accepted user request explicitly declaring that only the user can provide this exact prerequisite and it must not be created or substituted";
+
 #[derive(Clone)]
 struct MissingPrerequisiteRead {
     receipt_call_id: String,
@@ -388,7 +393,7 @@ pub(crate) async fn report_blocked_prerequisite(
     let mut current_ids = plan.obligations.unresolved.clone();
     current_ids.sort_unstable();
     if current_ids.is_empty() || args.obligation_ids != current_ids || plan.revision != expected_revision {
-        return Err("report_blocked requires the current plan revision and every still-unresolved ID; finish independent work first".into());
+        return Err(FINISH_INDEPENDENT_WORK.into());
     }
     if current_ids.iter().any(|id| {
         plan.requirement_texts
@@ -412,7 +417,7 @@ pub(crate) async fn report_blocked_prerequisite(
         })
     });
     if !source_names_prerequisite {
-        return Err("report_blocked requires an unresolved accepted user request explicitly declaring that only the user can provide this exact prerequisite and it must not be created or substituted".into());
+        return Err(PREREQUISITE_NOT_RESERVED.into());
     }
     let primary = invocation.step_context.environments.primary();
     let owner = turn.extension_data.get::<ObligationPrerequisites>()

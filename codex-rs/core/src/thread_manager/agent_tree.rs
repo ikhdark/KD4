@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) const AGENT_GRAPH_UNAVAILABLE: &str = "durable agent graph backend unavailable";
+
 impl ThreadManagerState {
     /// List parent-child edges for currently loaded thread-spawn agents.
     pub(crate) async fn reconciled_agent_subtree(
@@ -121,7 +123,7 @@ impl ThreadManagerState {
         let mut children = HashMap::<ThreadId, Vec<ThreadId>>::new();
         if use_durable_graph {
             let store = self.state_db().ok_or_else(|| {
-                CodexErr::Fatal("durable agent graph backend unavailable".into())
+                CodexErr::Fatal(AGENT_GRAPH_UNAVAILABLE.into())
             })?;
             let edges = store.list_indexed_reconciled_thread_spawn_edges(root, |parent| {
                 graph.children.get(&parent).into_iter().flatten()

@@ -9,6 +9,8 @@ use serde_json::Value;
 
 use crate::session::McpRuntimeSnapshot;
 
+const OUTPUT_COLLECTION_TIMED_OUT: &str = "MCP hook timed out while collecting output";
+
 pub(crate) struct CoreHookMcpExecutor {
     pub(crate) runtime: Arc<ArcSwapOption<McpRuntimeSnapshot>>,
     pub(crate) thread_id: ThreadId,
@@ -34,7 +36,7 @@ impl HookMcpExecutor for CoreHookMcpExecutor {
             let mut text = String::new();
             for content in &result.content {
                 if tokio::time::Instant::now() >= call.wall_deadline {
-                    bail!("MCP hook timed out while collecting output");
+                    bail!(OUTPUT_COLLECTION_TIMED_OUT);
                 }
                 if content.get("type").and_then(Value::as_str) == Some("text")
                     && let Some(part) = content.get("text").and_then(Value::as_str)
@@ -52,7 +54,7 @@ impl HookMcpExecutor for CoreHookMcpExecutor {
                 }
             }
             if tokio::time::Instant::now() >= call.wall_deadline {
-                bail!("MCP hook timed out while collecting output");
+                bail!(OUTPUT_COLLECTION_TIMED_OUT);
             }
             if result.is_error == Some(true) {
                 bail!("MCP tool returned an error: {text}");

@@ -18,6 +18,8 @@ use crate::tasks::TurnTerminalOutcome;
 use crate::tasks::failed_turn_agents::failed_turn_stops_agents;
 use tracing::trace;
 
+const WORKER_STILL_RUNNING: &str = "turn worker has not stopped after forced cancellation";
+
 const GRACEFUL_INTERRUPTION_MARGIN: Duration = Duration::from_millis(250);
 
 const GRACEFUL_INTERRUPTION_TIMEOUT: Duration =
@@ -60,7 +62,7 @@ pub(super) async fn abort_worker_and_wait(task: &RunningTask) {
     {
         // Tokio cannot interrupt synchronous code. Tool admission is already
         // sealed, so this worker must not hold terminal publication hostage.
-        warn!(target: super::LOG_TARGET, turn_id = %task.turn_context.sub_id, "turn worker has not stopped after forced cancellation");
+        warn!(target: super::LOG_TARGET, turn_id = %task.turn_context.sub_id, "{WORKER_STILL_RUNNING}");
     }
 }
 
@@ -125,7 +127,7 @@ pub(super) async fn quiesce_turn_tasks(task: &mut RunningTask, wait_for_worker: 
         // Tokio cannot interrupt synchronous code. Tool admission is already
         // sealed, so unconfirmed shutdown must not hold terminalization hostage.
         if wait_for_worker && !task.worker_done.load(Ordering::Acquire) {
-            warn!(target: super::LOG_TARGET, turn_id = %task.turn_context.sub_id, "turn worker has not stopped after forced cancellation");
+            warn!(target: super::LOG_TARGET, turn_id = %task.turn_context.sub_id, "{WORKER_STILL_RUNNING}");
         }
         if !task.auxiliary_tasks.is_empty() {
             warn!(target: super::LOG_TARGET, turn_id = %task.turn_context.sub_id, "turn auxiliary tasks have not stopped after forced cancellation");

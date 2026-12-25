@@ -11,6 +11,10 @@ use crate::context_manager::ContextManager;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
+pub(in crate::session) const CONTRIBUTION_KEY_PREFIX: &str = "turn-contributor:";
+const CONTRIBUTOR_UNAVAILABLE: &str =
+    "is temporarily unavailable, not authoritatively empty. No accepted same-scope contribution is retained.";
+
 pub(in crate::session) struct ContributedContext {
     pub(in crate::session) rendered_turn_context_fragments: Vec<RenderedFragment>,
     /// Notices for contributors that neither answered nor left accepted context.
@@ -36,12 +40,12 @@ impl Session {
         let mut all_retained = Vec::new();
         let batches = self.poll_context_contributors(estimate).await;
         for (producer, batch) in batches.into_iter().enumerate() {
-            let prefix = format!("turn-contributor:{CONTRIBUTION_SCOPE}:{producer}:");
+            let prefix = format!("{CONTRIBUTION_KEY_PREFIX}{CONTRIBUTION_SCOPE}:{producer}:");
             let Some(batch) = batch else {
                 let retained = retained_contributions(&prefix, retention_digests, retained_history);
                 if retained.is_empty() {
                     unavailable_items.push((PromptSlot::SeparateDeveloper, format!(
-                        "Context contributor {CONTRIBUTION_SCOPE}:{producer} is temporarily unavailable, not authoritatively empty. No accepted same-scope contribution is retained."
+                        "Context contributor {CONTRIBUTION_SCOPE}:{producer} {CONTRIBUTOR_UNAVAILABLE}"
                     )));
                 }
                 all_retained.extend(retained);

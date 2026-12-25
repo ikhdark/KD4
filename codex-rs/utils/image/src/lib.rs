@@ -19,7 +19,6 @@ pub const MAX_DIMENSION: u32 = 2048;
 /// so bound their size before processing.
 pub const MAX_PROMPT_IMAGE_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_METADATA_BYTES: u64 = 16 * 1024 * 1024;
-
 mod container;
 pub mod error;
 mod prompt_encoding;

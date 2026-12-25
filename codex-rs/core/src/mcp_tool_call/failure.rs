@@ -9,6 +9,17 @@ use codex_protocol::tool_failure::ToolFailureCode;
 
 use super::telemetry::McpCallMetricOutcome;
 
+const CANCELLED_AFTER_DISPATCH: &str =
+    "MCP tool call cancellation requested; remote completion status is unknown";
+const CANCELLED_BEFORE_DISPATCH: &str =
+    "MCP tool call aborted by user before dispatch; the remote tool was not invoked";
+const NOT_DISPATCHED: &str = "MCP tools/call was not dispatched.";
+const DISPATCH_ATTEMPTED: &str =
+    "MCP dispatch was attempted; remote completion and effects are unknown.";
+const RESPONSE_RECEIVED: &str = "MCP responded, but the failure does not establish remote effects.";
+const RECONCILE_BEFORE_RETRY: &str =
+    "Check the originating MCP operation and reconcile external state before retrying. Do not automatically replay it.";
+
 #[derive(Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum McpFailureState {
@@ -77,12 +88,12 @@ impl McpFailure {
     pub(super) fn cancelled(dispatched: bool) -> (&'static str, Self) {
         if dispatched {
             (
-                "MCP tool call cancellation requested; remote completion status is unknown",
+                CANCELLED_AFTER_DISPATCH,
                 Self::new(ToolFailureCode::Cancelled, McpFailurePhase::CancelledAfterDispatchAttempt),
             )
         } else {
             (
-                "MCP tool call aborted by user before dispatch; the remote tool was not invoked",
+                CANCELLED_BEFORE_DISPATCH,
                 Self::new(ToolFailureCode::Cancelled, McpFailurePhase::CancelledBeforeDispatch),
             )
         }
@@ -92,23 +103,23 @@ impl McpFailure {
         let dispatch = self.phase.dispatch();
         let mut failure = match dispatch {
             McpFailureState::NotAdmitted => {
-                let mut failure = ToolFailure::no_effects(self.code, "MCP tools/call was not dispatched.");
+                let mut failure = ToolFailure::no_effects(self.code, NOT_DISPATCHED);
                 failure.dispatch_state = Some(ToolDispatchState::NotAdmitted);
                 failure
             }
             McpFailureState::DispatchAttempted => ToolFailure::new(
                 self.code,
-                "MCP dispatch was attempted; remote completion and effects are unknown.",
+                DISPATCH_ATTEMPTED,
             ),
             McpFailureState::ResponseReceived => ToolFailure::new(
                 self.code,
-                "MCP responded, but the failure does not establish remote effects.",
+                RESPONSE_RECEIVED,
             )
             .with_completed_execution(),
         };
         if failure.effects == codex_protocol::tool_failure::ToolEffectsState::Unknown {
             failure.safe_next_actions = vec![
-                "Check the originating MCP operation and reconcile external state before retrying. Do not automatically replay it.".into(),
+                RECONCILE_BEFORE_RETRY.into(),
             ];
         }
         // This identity is for reconciliation; the adapter has no remote

@@ -12,6 +12,8 @@ pub const TURN_START_ID_REUSED: &str =
     "clientUserMessageId was already used with different turn/start contents";
 pub const TURN_START_ID_NEEDS_INPUT: &str =
     "turn/start input must not be empty with clientUserMessageId";
+pub(crate) const SUBMISSION_OWNED_BY_OTHER_TURN: &str =
+    "client submission already belongs to another turn";
 
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
@@ -193,7 +195,7 @@ impl Session {
         let db = self.receipt_db()?;
         let Some(receipt) = db.input_receipt(self.thread_id, ReceiptKind::Start.as_str(), "", client_id).await.map_err(std::io::Error::other)? else { return Ok(None); };
         if receipt.turn_id != turn_id {
-            return Err(CodexErr::InvalidRequest("client submission already belongs to another turn".into()));
+            return Err(CodexErr::InvalidRequest(SUBMISSION_OWNED_BY_OTHER_TURN.into()));
         }
         let (payload, item_id_suffix) = self.receipt_payload(&receipt, input, additional_context)?;
         db.accept_input_receipt(self.thread_id, ReceiptKind::Start.as_str(), "", client_id, turn_id, &payload).await.map_err(std::io::Error::other)?;

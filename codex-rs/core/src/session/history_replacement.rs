@@ -3,6 +3,7 @@ use crate::rollout::instruction_turns::rollback_target_turn_id;
 use codex_protocol::protocol::CompactedItem;
 use codex_protocol::protocol::ThreadRolledBackEvent;
 use std::sync::atomic::AtomicBool;
+use super::conversation_history::DURABLE_HISTORY_GATE_CLOSED;
 
 /// What a replacement history was made from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +71,7 @@ impl Session {
         let commit_permit = Arc::clone(&self.durable_history_commit_gate)
             .acquire_owned()
             .await
-            .map_err(|_| std::io::Error::other("durable history commit gate is closed"))?;
+            .map_err(|_| std::io::Error::other(DURABLE_HISTORY_GATE_CLOSED))?;
         let live_thread = self.live_thread();
         live_thread.flush().await.map_err(|err| {
             std::io::Error::other(format!("failed to flush thread persistence for rollback replay: {err}"))
@@ -156,7 +157,7 @@ impl Session {
                 .acquire()
                 .await
                 .map_err(|_| {
-                    CodexErr::Fatal("durable history commit gate is closed".to_string())
+                    CodexErr::Fatal(DURABLE_HISTORY_GATE_CLOSED.to_string())
                 })?;
             let tool_history_io_permit = if turn_context.config.completed_tool_history_projection {
                 Some(session.acquire_tool_history_io_permit().await?)

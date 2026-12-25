@@ -9,6 +9,9 @@ use super::digest_context_fragments;
 use crate::context_manager::ContextManager;
 use crate::session::session::Session;
 
+const PRIOR_BODY_NOT_RETAINED: &str =
+    "Source temporarily unavailable and its prior body is no longer retained. This is not successful deletion; do not infer the missing instructions.";
+
 /// Returns nothing when no accepted contribution under `prefix` is known.
 pub(super) fn retained_contributions(
     prefix: &str,
@@ -60,7 +63,7 @@ pub(super) fn retained_contributions(
             });
         let (slot, text) = retained.unwrap_or_else(|| (PromptSlot::SeparateDeveloper,
             crate::stable_context::turn_contribution_text(index,
-                "Source temporarily unavailable and its prior body is no longer retained. This is not successful deletion; do not infer the missing instructions.")));
+                PRIOR_BODY_NOT_RETAINED)));
         retained_contributions.push((digest.key.clone(), slot, text));
     }
     retained_contributions

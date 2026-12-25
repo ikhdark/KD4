@@ -8,6 +8,8 @@ use codex_protocol::protocol::ThreadSettingsSnapshot;
 use std::fmt::Debug;
 use tracing::warn;
 
+const CONFIGURATION_UPDATE_GATE_OPEN: &str = "configuration update semaphore is never closed";
+
 impl Session {
     pub(crate) async fn thread_settings_applied_event(&self) -> EventMsg {
         let snapshot = {
@@ -114,7 +116,7 @@ impl Session {
             || updates.workspace_roots.is_some()
         {
             let Ok(refresh_guard) = self.configuration_update_lock.acquire().await else {
-                unreachable!("configuration update semaphore is never closed");
+                unreachable!("{CONFIGURATION_UPDATE_GATE_OPEN}");
             };
             Some(refresh_guard)
         } else {

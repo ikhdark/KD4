@@ -15,6 +15,7 @@ use developer_guidance::developer_guidance;
 use fragment_identity::fingerprint_fragments;
 use world_state_messages::WorldStateMessages;
 use world_state_messages::render_world_state;
+use super::context_contributors::collection::CONTRIBUTION_KEY_PREFIX;
 
 impl Session {
     pub(super) async fn build_context_candidate(
@@ -148,10 +149,10 @@ impl Session {
             || represented_digests.is_some_and(|represented| {
                 !represented
                     .iter()
-                    .filter(|digest| !digest.key.starts_with("turn-contributor:"))
+                    .filter(|digest| !digest.key.starts_with(CONTRIBUTION_KEY_PREFIX))
                     .eq(fragment_digests
                         .iter()
-                        .filter(|digest| !digest.key.starts_with("turn-contributor:")))
+                        .filter(|digest| !digest.key.starts_with(CONTRIBUTION_KEY_PREFIX)))
             });
         if !full_context_required {
             // Typed settings and world state have their own delta paths. Poll live

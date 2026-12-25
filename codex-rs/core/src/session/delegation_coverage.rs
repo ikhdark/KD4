@@ -3,6 +3,12 @@ use codex_verification::delegation::Settlement;
 use std::sync::Arc;
 use tracing::debug;
 use tracing::warn;
+use super::conversation_history::HISTORY_GATE_CLOSED;
+
+const FOLLOWUP_NEVER_QUEUED: &str =
+    "The follow-up never entered the mailbox; no instruction was delegated.";
+const DISPATCH_FAILED_BEFORE_LAUNCH: &str =
+    "The dispatch returned an error before any worker launched; nothing was delegated.";
 
 /// Reconciliation transfers custody, never semantic acceptance.
 fn delegation_settlement(task: &codex_agent_task_store::AgentTask) -> Option<String> {
@@ -449,7 +455,7 @@ impl Session {
         turn_id: Option<&str>,
     ) -> std::io::Result<(tokio::sync::SemaphorePermit<'_>, crate::plan_store::PlanScopeInputs)> {
         let guard = self.durable_history_commit_gate.acquire().await
-            .map_err(|_| std::io::Error::other("history commit gate is closed"))?;
+            .map_err(|_| std::io::Error::other(HISTORY_GATE_CLOSED))?;
         let mut inputs = {
             let state = self.state.lock().await;
             let items = state.history.raw_items();
@@ -476,12 +482,12 @@ impl UnlaunchedDispatch {
             let staged = if followup.is_some() {
                 store.stage_unlaunched_followup(
                     &turn_id, &call_id,
-                    "The follow-up never entered the mailbox; no instruction was delegated.",
+                    FOLLOWUP_NEVER_QUEUED,
                 ).await?
             } else {
                 store.stage_unlaunched_delegation(
                     &turn_id, &call_id,
-                    "The dispatch returned an error before any worker launched; nothing was delegated.",
+                    DISPATCH_FAILED_BEFORE_LAUNCH,
                 ).await?.1
             };
             session.publish_delegation_coverage(staged, None).await?;

@@ -5,6 +5,9 @@ use crate::state::PendingUserInput;
 use crate::state::UserInputDismissal;
 use crate::state::UserInputOutcome;
 use codex_protocol::protocol::RequestUserInputEvent;
+use super::conversation_history::HISTORY_GATE_CLOSED;
+
+const NO_PENDING_USER_INPUT: &str = "No pending user input found for reply_id:";
 
 impl Session {
     pub(crate) async fn request_user_input_with_outcome(
@@ -148,7 +151,7 @@ impl Session {
         let (pending, terminal, turn_context, in_flight) = {
             let active = self.active_turn.lock().await;
             let Some(at) = active.as_ref() else {
-                warn!(target: "codex_core::session", "No pending user input found for reply_id: {reply_id}");
+                warn!(target: "codex_core::session", "{NO_PENDING_USER_INPUT} {reply_id}");
                 return;
             };
             // Terminalization takes the task under this same lock. A newly
@@ -162,7 +165,7 @@ impl Session {
                 return;
             }
             let Some(pending) = ts.remove_matching_user_input(active_id, reply_id, call_id) else {
-                warn!(target: "codex_core::session", "No pending user input found for reply_id: {reply_id}");
+                warn!(target: "codex_core::session", "{NO_PENDING_USER_INPUT} {reply_id}");
                 return;
             };
             if pending.tx_response.is_closed() {
@@ -241,7 +244,7 @@ impl Session {
                     std::task::Poll::Ready(result) => result,
                     std::task::Poll::Pending => gate.await,
                 }
-                .map_err(|_| std::io::Error::other("history commit gate is closed"))?;
+                .map_err(|_| std::io::Error::other(HISTORY_GATE_CLOSED))?;
                 if may_record_decision
                     && let Some(item) = user_decision::AcceptedUserDecision::snapshot(
                         // A call-id-less reply may name a per-prompt key, not the turn.

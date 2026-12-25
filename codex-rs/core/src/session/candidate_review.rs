@@ -11,6 +11,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+const COMMAND_MUTATION_INTENT: &str =
+    "Command mutation intent was observed. Check its effects separately; the review manifest covers tracked paths only.";
+const WORKER_COVERAGE_PENDING: &str =
+    "Worker coverage is pending or unavailable; reconcile the exact attempts.";
+const CANDIDATE_CHANGED_DURING_REVIEW: &str =
+    "Input or workspace activity changed during root self-review. Recheck the final candidate.";
+const REQUIREMENTS_CHANGED: &str =
+    "Requirements changed after root self-review. Check the revised scope.";
+const REPEATED_DEFECTS: &str =
+    "Two consecutive reviews found new defects on the same path. Reassess the cause and simplify the repair or raise a material decision.";
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SelfReview {
@@ -438,14 +449,14 @@ pub(crate) async fn observe_update(
         last.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     });
     if revision.command_intent != 0 {
-        notices.push("Command mutation intent was observed. Check its effects separately; the review manifest covers tracked paths only.".into());
+        notices.push(COMMAND_MUTATION_INTENT.into());
     }
     let mut gap = if turn.extension_data.get::<Inherited>().is_some_and(|i| i.work.missing_baseline) {
         Some("The resumed plan has no complete pre-restart root edit inventory.".to_owned())
     } else if revision.command_intent != 0 {
         Some("A mutating command supplied no authoritative endpoint inventory.".to_owned())
     } else if paths.unavailable {
-        Some("Worker coverage is pending or unavailable; reconcile the exact attempts.".to_owned())
+        Some(WORKER_COVERAGE_PENDING.to_owned())
     } else if root_files.is_none() {
         Some("Endpoint coverage is incomplete; the host cannot identify all candidate effects.".to_owned())
     } else {
@@ -474,7 +485,7 @@ pub(crate) async fn observe_update(
         });
     if current != revision || changed {
         candidate = None;
-        gap = Some("Input or workspace activity changed during root self-review. Recheck the final candidate.".into());
+        gap = Some(CANDIDATE_CHANGED_DURING_REVIEW.into());
     }
     let publish = submitted.is_some();
     let record = if let Some(review) = submitted {
@@ -490,7 +501,7 @@ pub(crate) async fn observe_update(
         if let Some(previous) = &prior {
             let old = &previous.record;
             if !lineage.same_review_scope(&previous.lineage) {
-                gap.get_or_insert_with(|| "Requirements changed after root self-review. Check the revised scope.".into());
+                gap.get_or_insert_with(|| REQUIREMENTS_CHANGED.into());
             }
             if let (Some(before), Some(after)) = (&old.candidate, &candidate) {
                 let mut changed = BTreeSet::new();
@@ -527,7 +538,7 @@ pub(crate) async fn observe_update(
             gap.get_or_insert_with(|| "Root self-review has no complete candidate manifest.".into());
         }
         if entry.repeated {
-            notices.push("Two consecutive reviews found new defects on the same path. Reassess the cause and simplify the repair or raise a material decision.".into());
+            notices.push(REPEATED_DEFECTS.into());
         }
         let outcome = match entry.review.verdict {
             ReviewVerdict::Clean => "clean",

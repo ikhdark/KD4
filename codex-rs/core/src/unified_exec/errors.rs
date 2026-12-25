@@ -1,6 +1,8 @@
 use codex_utils_path_uri::PathUri;
 use thiserror::Error;
 
+const PROCESS_FAILED: &str = "Unified exec process failed";
+
 #[derive(Debug, Error)]
 pub(crate) enum UnifiedExecError {
     #[error("Failed to create unified exec process: {message}")]
@@ -22,9 +24,9 @@ pub(crate) enum UnifiedExecError {
     CancelledBeforeLaunch,
     #[error("unified exec process limit ({limit}) reached; all slots are active, reserved, or awaiting output recovery; command was not started")]
     ProcessCapacity { limit: usize },
-    #[error("Unified exec process failed: {message}")]
+    #[error("{PROCESS_FAILED}: {message}")]
     ProcessFailed { message: String },
-    #[error("Unified exec process failed: {message}")]
+    #[error("{PROCESS_FAILED}: {message}")]
     ProcessFailedWithOutput {
         message: String,
         output: Box<crate::tools::context::ExecCommandToolOutput>,

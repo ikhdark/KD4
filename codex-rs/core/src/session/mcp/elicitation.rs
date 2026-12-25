@@ -7,6 +7,8 @@ use codex_protocol::mcp_approval_meta::APPROVAL_KIND_TOOL_SUGGESTION as MCP_ELIC
 use codex_protocol::mcp_approval_meta::TOOL_NAME_KEY as MCP_ELICITATION_TOOL_NAME_KEY;
 use serde_json::Map;
 
+const TURN_ELICITATION_PREFIX: &str = "codex-turn-elicitation-";
+
 const TOOL_SUGGESTION_ACTION_INSTALL: &str = "install";
 const TOOL_SUGGESTION_ACTION_KEY: &str = "suggest_type";
 const TOOL_SUGGESTION_TOOL_ID_KEY: &str = "tool_id";
@@ -32,7 +34,7 @@ impl Session {
         let codex_protocol::mcp::RequestId::String(token) = request_id else {
             return None;
         };
-        if !token.starts_with("codex-turn-elicitation-") {
+        if !token.starts_with(TURN_ELICITATION_PREFIX) {
             return None;
         }
         let lifetimes = self.turn_mcp_elicitation_lifetimes.lock()
@@ -75,7 +77,7 @@ impl Session {
 
         // Provider and delegated request IDs can be reused in later turns.
         // The response route names this exact registration instead.
-        let token = format!("codex-turn-elicitation-{}", uuid::Uuid::new_v4());
+        let token = format!("{TURN_ELICITATION_PREFIX}{}", uuid::Uuid::new_v4());
         let request_id = RequestId::String(token.clone().into());
         let (tx_response, rx_response) = oneshot::channel();
         let (owner, cleanup, originating_turn_state, prev_entry, _elicitation) = {
@@ -190,7 +192,7 @@ impl Session {
     ) -> anyhow::Result<()> {
         let turn_owned = matches!(&id,
             rmcp::model::NumberOrString::String(value)
-                if value.starts_with("codex-turn-elicitation-"));
+                if value.starts_with(TURN_ELICITATION_PREFIX));
         let entry = {
             let active = self.active_turn.lock().await;
             if turn_owned && let Some(at) = active.as_ref() {

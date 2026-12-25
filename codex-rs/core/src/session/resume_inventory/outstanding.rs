@@ -9,6 +9,11 @@ use crate::unified_exec::process_inventory::ObservationStatus;
 use super::ResumeInventoryFilter;
 use super::process_records::OperationOutcome;
 
+const UNFILTERED_VIEW: &str =
+    "unfiltered view lists only references held by an unfinished operation or live owner, still being written, or with an unconfirmed recorded identity; counts.evidence_references includes every reference";
+const OMITTED_ROWS_RECOVERY: &str =
+    "Use read_tool_output on this read's retained artifact with the exact JSON pointers above. For remaining rows use structured selectors over /operations, /unresolved_invocations, /current_process_owner or /retained_evidence; do not reconstruct the inventory to page it. Counts include omitted rows. No new control authority is granted.";
+
 pub(super) fn summarize_outstanding(
     filter: Option<&ResumeInventoryFilter>,
     total_operations: usize,
@@ -74,9 +79,9 @@ pub(super) fn summarize_outstanding(
         "rollout_parse_complete": inventory["rollout_parse_complete"],
         "operations": operations, "unresolved_invocations": invocations,
         "retained_evidence": evidence,
-        "retained_evidence_selection": "unfiltered view lists only references held by an unfinished operation or live owner, still being written, or with an unconfirmed recorded identity; counts.evidence_references includes every reference",
+        "retained_evidence_selection": UNFILTERED_VIEW,
         "current_process_owner": owners, "limit_per_group": 32,
-        "recovery": "Use read_tool_output on this read's retained artifact with the exact JSON pointers above. For remaining rows use structured selectors over /operations, /unresolved_invocations, /current_process_owner or /retained_evidence; do not reconstruct the inventory to page it. Counts include omitted rows. No new control authority is granted.",
+        "recovery": OMITTED_ROWS_RECOVERY,
     });
     if !call_arguments.is_empty() {
         inventory["outstanding"]["call_arguments"] = json!(call_arguments.iter().enumerate().take(8)

@@ -1,6 +1,10 @@
 //! Owns recording a message this agent received.
 
 use crate::session::*;
+use crate::session::conversation_history::DURABLE_HISTORY_GATE_CLOSED;
+
+pub(super) const FOLLOWUP_TASK_STORE_UNAVAILABLE: &str =
+    "task store unavailable for recorded typed follow-up";
 
 impl Session {
     pub(crate) async fn discard_stale_followup(
@@ -61,7 +65,7 @@ impl Session {
                 .durable_history_commit_gate
                 .acquire()
                 .await
-                .map_err(|_| std::io::Error::other("durable history commit gate is closed"))?;
+                .map_err(|_| std::io::Error::other(DURABLE_HISTORY_GATE_CLOSED))?;
             // A forced stop can recover a clone while this retained commit
             // settles. Check its shared outcome under the same history fence.
             if mail.is_recorded() {
@@ -119,7 +123,7 @@ impl Session {
                             std::io::Error::other("recorded typed follow-up has no message ID")
                         })?;
                         let store = session.services.agent_control.task_coordinator().store()
-                            .ok_or_else(|| std::io::Error::other("task store unavailable for recorded typed follow-up"))?;
+                            .ok_or_else(|| std::io::Error::other(FOLLOWUP_TASK_STORE_UNAVAILABLE))?;
                         // If this update fails, leave the envelope for
                         // startup reconciliation and do not redeliver it.
                         store.confirm_followup_consumption(

@@ -1,5 +1,10 @@
 use crate::plugins::PluginCapabilitySummary;
 
+const PLUGIN_CONNECTORS: &str =
+    "- This plugin declares app connectors. Check the current app catalog for availability and authorization; the declaration alone grants neither.";
+const PLUGIN_CAPABILITY_USE: &str =
+    "Use relevant plugin capabilities only when available and authorized.";
+
 // Manifest labels must stay inside a single inline code span.
 fn breaks_inline_code(value: &str) -> bool {
     value.contains(['`', '\u{2028}', '\u{2029}']) || value.chars().any(char::is_control)
@@ -32,7 +37,7 @@ pub(crate) fn render_explicit_plugin_instructions(
 
     if !plugin.app_connector_ids.is_empty() {
         lines.push(
-            "- This plugin declares app connectors. Check the current app catalog for availability and authorization; the declaration alone grants neither.".to_string(),
+            PLUGIN_CONNECTORS.to_string(),
         );
     }
 
@@ -40,7 +45,7 @@ pub(crate) fn render_explicit_plugin_instructions(
         return None;
     }
 
-    lines.push("Use relevant plugin capabilities only when available and authorized.".to_string());
+    lines.push(PLUGIN_CAPABILITY_USE.to_string());
 
     Some(lines.join("\n"))
 }

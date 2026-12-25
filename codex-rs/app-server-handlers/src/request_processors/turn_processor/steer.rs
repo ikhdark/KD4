@@ -25,13 +25,11 @@ use super::super::internal_error;
 use super::super::invalid_request;
 
 fn steer_input_error(err: SteerInputError) -> (JSONRPCErrorError, Option<AnalyticsJsonRpcError>) {
-    let message = err.to_error_event().message;
+    let message = err.message();
     let (data, error_type) = match err {
-        SteerInputError::ReceiptUnavailable { message } => return (internal_error(message), None),
-        SteerInputError::IdempotencyConflict => return (
-            invalid_request(message), None,
-        ),
-        SteerInputError::AdditionalContextUnavailable { message } => {
+        SteerInputError::ReceiptUnavailable { .. } => return (internal_error(message), None),
+        SteerInputError::IdempotencyConflict => return (invalid_request(message), None),
+        SteerInputError::AdditionalContextUnavailable { .. } => {
             return (internal_error(message), None);
         }
         SteerInputError::NoActiveTurn(_) => (

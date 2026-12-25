@@ -7,6 +7,7 @@ use codex_protocol::protocol::Submission;
 use codex_protocol::user_input::UserInput;
 use indexmap::IndexMap;
 use std::collections::HashMap;
+use crate::session::SUBMISSION_OWNED_BY_OTHER_TURN;
 
 impl CodexThread {
     /// Identity of the currently installed worker, not a lagging event projection.
@@ -135,7 +136,7 @@ impl CodexThread {
     ) -> CodexResult<()> {
         let owner = self.codex.session.reserve_start_receipt_with_mode(client_id, fingerprint, turn_id, /*replay_only*/ true).await?;
         if owner != turn_id {
-            return Err(CodexErr::InvalidRequest("client submission already belongs to another turn".into()));
+            return Err(CodexErr::InvalidRequest(SUBMISSION_OWNED_BY_OTHER_TURN.into()));
         }
         Ok(())
     }

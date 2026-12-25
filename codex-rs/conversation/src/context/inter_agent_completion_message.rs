@@ -2,6 +2,8 @@ use codex_protocol::AgentPath;
 
 use super::ContextualUserFragment;
 
+pub const FINAL_ANSWER_HEADER: &str = "Message Type: FINAL_ANSWER\n";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterAgentCompletionMessage {
     task_name: AgentPath,
@@ -50,7 +52,7 @@ impl ContextualUserFragment for InterAgentCompletionMessage {
 
     fn body(&self) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Owned(format!(
-            "Message Type: FINAL_ANSWER\nTask name: {}\nSender: {}\n{}{WORKER_OUTPUT_NOTICE}\nPayload:\n{}",
+            "{FINAL_ANSWER_HEADER}Task name: {}\nSender: {}\n{}{WORKER_OUTPUT_NOTICE}\nPayload:\n{}",
             self.task_name,
             self.sender,
             self.receipt

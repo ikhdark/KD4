@@ -10,6 +10,11 @@ use serde_json::json;
 
 use super::super::Session;
 
+const HISTORICAL_ENDPOINTS_MEANING: &str =
+    "Historical endpoint indices only, including superseded work. Check live state; no authorization, attribution across gaps or semantic approval.";
+const RECORDED_EFFECTS_MEANING: &str =
+    "Recent recorded effects in rollout order, not execution order or current source. Null digest means absent. Equal hashes do not establish continuous ownership. Only explicit requirement/validation edges are linked.";
+
 // Reconstruct from native effects, never proposed edits or model summaries.
 // Keep only recent endpoints, not a second copy of the rollout's source bodies.
 #[derive(Default)]
@@ -86,11 +91,11 @@ impl WorkGraph {
             "pointer": "/work_graph", "recent_endpoints": self.patches.len(),
             "omitted_endpoints": self.omitted, "uncertain_publications": self.uncertain,
             "preimage_gaps": gaps, "plan": null,
-            "scope": "Historical endpoint indices only, including superseded work. Check live state; no authorization, attribution across gaps or semantic approval."
+            "scope": HISTORICAL_ENDPOINTS_MEANING
         });
         let mut graph = json!({
             "endpoints": self.patches, "preimage_gaps": gaps, "plan": null,
-            "scope": "Recent recorded effects in rollout order, not execution order or current source. Null digest means absent. Equal hashes do not establish continuous ownership. Only explicit requirement/validation edges are linked."
+            "scope": RECORDED_EFFECTS_MEANING
         });
         if let Some(mut plan) = session.services.plan_store.execution_snapshot().await {
             super::super::turn_execution::observe_plan_validation(session, turn, &mut plan).await;

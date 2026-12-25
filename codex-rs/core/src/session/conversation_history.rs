@@ -3,6 +3,9 @@ use crate::image_preparation::prepare_response_items;
 use crate::image_preparation::response_items_need_preparation;
 use crate::context_manager::missing_call_outputs;
 
+pub(super) const HISTORY_GATE_CLOSED: &str = "history commit gate is closed";
+pub(super) const DURABLE_HISTORY_GATE_CLOSED: &str = "durable history commit gate is closed";
+
 fn response_item_needs_turn_id(item: &ResponseItem) -> bool {
     !matches!(
         item,
@@ -143,7 +146,7 @@ impl Session {
         let commit_permit = match admitted {
             Ok(permit) => permit,
             Err(_) => {
-                return Err(std::io::Error::other("history commit gate is closed"));
+                return Err(std::io::Error::other(HISTORY_GATE_CLOSED));
             }
         };
         let persistence_timing_guard = turn_context
@@ -211,7 +214,7 @@ impl Session {
                 .durable_history_commit_gate
                 .acquire()
                 .await
-                .map_err(|_| std::io::Error::other("history commit gate is closed"))?;
+                .map_err(|_| std::io::Error::other(HISTORY_GATE_CLOSED))?;
             let mut staged = {
                 let state = session.state.lock().await;
                 if state.additional_context.is_current(&values) {
@@ -338,7 +341,7 @@ impl Session {
                     .durable_history_commit_gate
                     .acquire()
                     .await
-                    .map_err(|_| std::io::Error::other("durable history commit gate is closed"))?;
+                    .map_err(|_| std::io::Error::other(DURABLE_HISTORY_GATE_CLOSED))?;
                 let turn_id = turn_context.sub_id.clone();
                 let no_deferred_context = post_tool_context_call_id.is_none();
                 let (commit_key, recovered_items, prepared) =

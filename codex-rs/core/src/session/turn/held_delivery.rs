@@ -24,6 +24,17 @@ use super::generation_budget::ForcedTerminalReason;
 use super::loop_state::TurnLoopState;
 use super::request_context::record_developer_steering;
 
+const STALE_VALIDATION_HOLDS_DELIVERY: &str = concat!(
+    "Native final delivery is held: a retained validation receipt does not verify the current inputs. ",
+    "Keep the affected inventory IDs unresolved until current evidence is available.",
+);
+const OPEN_PLAN_HOLDS_DELIVERY: &str = concat!(
+    "Native final delivery is held by open plan obligations. ",
+    "If the exact result is still final and the evidence already supports closing the remaining obligations, make only the native plan status update now (with no prose or cell output). ",
+    "The runtime can publish the original result after reconciliation. ",
+    "If evidence is missing, facts changed, or interpretation is needed, continue normally; do not close obligations just to release the result.",
+);
+
 /// Tool-owned final text held for one ordinary plan-only reconciliation.
 pub(super) struct BlockedNativeDelivery {
     pub(super) result: AuthoritativeWaitOwnerResult,
@@ -62,17 +73,9 @@ pub(super) async fn announce_held_delivery(
 ) -> CodexResult<()> {
     if next_delivery_proof.is_some() {
         let notice = if turn_execution.plan_snapshot().is_some_and(|plan| !plan.stale_validation_ids.is_empty()) {
-            concat!(
-                "Native final delivery is held: a retained validation receipt does not verify the current inputs. ",
-                "Keep the affected inventory IDs unresolved until current evidence is available.",
-            )
+            STALE_VALIDATION_HOLDS_DELIVERY
         } else {
-            concat!(
-                "Native final delivery is held by open plan obligations. ",
-                "If the exact result is still final and the evidence already supports closing the remaining obligations, make only the native plan status update now (with no prose or cell output). ",
-                "The runtime can publish the original result after reconciliation. ",
-                "If evidence is missing, facts changed, or interpretation is needed, continue normally; do not close obligations just to release the result.",
-            )
+            OPEN_PLAN_HOLDS_DELIVERY
         };
         record_developer_steering(sess, turn_context, "delivery_held", notice.into()).await?;
     }

@@ -15,6 +15,16 @@ use crate::context::HookAdditionalContext;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
+const STARTUP_CONTEXT_ITEM_ID_BASE: &str = "msg_startup_context";
+const STARTUP_CONTEXT_ITEM_ID_PREFIX: &str = "msg_startup_context_";
+const HOOK_FRAGMENTS_OMITTED: &str =
+    "whole hook fragment(s) due to the context budget; no partial instructions were admitted. ";
+const RECOVER_BEFORE_ACTING: &str =
+    "Recover the exact source before acting on it; preserve its original role/authority.";
+const RECOVERY_LOCATOR_TOO_LARGE: &str =
+    "Recovery locator exceeds the control limit; context remains unresolved.";
+const HOOK_CONTEXT_UNRECOVERED: &str = "Recovery unavailable; the missing context remains unresolved.";
+
 pub(crate) async fn record_additional_contexts(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
@@ -44,7 +54,7 @@ pub(super) async fn record_session_start_additional_contexts(
             let mut item = ContextualUserFragment::into(HookAdditionalContext::new(text));
             if let ResponseItem::Message { id, .. } = &mut item {
                 *id = Some(codex_protocol::ResponseItemId::with_suffix(
-                    "msg_startup_context",
+                    STARTUP_CONTEXT_ITEM_ID_BASE,
                     index,
                 ));
             }
@@ -97,7 +107,7 @@ pub(crate) fn dedupe_existing_developer_contexts(
             if let Some(id) = id {
                 latest_by_id.insert(id, item);
             }
-            if id.as_ref().is_none_or(|id| !id.as_str().starts_with("msg_startup_context_")) {
+            if id.as_ref().is_none_or(|id| !id.as_str().starts_with(STARTUP_CONTEXT_ITEM_ID_PREFIX)) {
                 latest_legacy = Some(item);
             }
         }
@@ -205,7 +215,7 @@ async fn retain_omitted_hook_source(
 ) -> (String, bool) {
     // Never hold the turn admission lock across artifact storage or event emission.
     let prefix = format!(
-        "Omitted {omitted} whole hook fragment(s) due to the context budget; no partial instructions were admitted. "
+        "Omitted {omitted} {HOOK_FRAGMENTS_OMITTED}"
     );
     let items = Value::Array(items);
     let recovery = match sess.retain_context_source_ref(source, &items).await {
@@ -221,17 +231,17 @@ async fn retain_omitted_hook_source(
     let (notice, recoverable) = match recovery {
         Ok(recovery) => {
             let notice = format!(
-                "{prefix}Recover the exact source before acting on it; preserve its original role/authority. Recovery: {recovery}"
+                "{prefix}{RECOVER_BEFORE_ACTING} Recovery: {recovery}"
             );
             if notice.len() <= HOOK_CONTEXT_CONTROL_BYTES {
                 (notice, true)
             } else {
-                (format!("{prefix}Recovery locator exceeds the control limit; context remains unresolved."), false)
+                (format!("{prefix}{RECOVERY_LOCATOR_TOO_LARGE}"), false)
             }
         }
         Err(error) => {
             tracing::warn!(target: "codex_core::hook_runtime", %error, source, "could not retain omitted hook context in the fallback spool");
-            (format!("{prefix}Recovery unavailable; the missing context remains unresolved."), false)
+            (format!("{prefix}{HOOK_CONTEXT_UNRECOVERED}"), false)
         }
     };
     sess.send_event(

@@ -4,6 +4,8 @@ use super::*;
 use super::input_receipts::ReceiptKind;
 use codex_protocol::protocol::NonSteerableTurnKind;
 
+pub(crate) const THREAD_SHUTTING_DOWN: &str = "the thread is shutting down";
+
 #[derive(Debug, PartialEq)]
 pub enum SteerInputError {
     NoActiveTurn(Vec<UserInput>),
@@ -17,51 +19,69 @@ pub enum SteerInputError {
 }
 
 impl SteerInputError {
-    pub fn to_error_event(&self) -> ErrorEvent {
+    /// The refusal as both the error event and the `turn/steer` response state it.
+    pub fn message(&self) -> String {
         match self {
-            Self::IdempotencyConflict => ErrorEvent {
-                message: "clientUserMessageId was already used with different steering contents".into(),
-                codex_error_info: Some(CodexErrorInfo::BadRequest),
-            },
-            Self::ReceiptUnavailable { message } => ErrorEvent {
-                message: message.clone(),
-                codex_error_info: Some(CodexErrorInfo::InternalServerError),
-            },
-            Self::AdditionalContextUnavailable { message } => ErrorEvent {
-                message: message.clone(),
-                codex_error_info: Some(CodexErrorInfo::InternalServerError),
-            },
-            Self::NoActiveTurn(_) => ErrorEvent {
-                message: "no active turn to steer".to_string(),
-                codex_error_info: Some(CodexErrorInfo::BadRequest),
-            },
-            Self::ExpectedTurnMismatch { expected, actual } => ErrorEvent {
-                message: format!("expected active turn id `{expected}` but found `{actual}`"),
-                codex_error_info: Some(CodexErrorInfo::BadRequest),
-            },
+            Self::IdempotencyConflict => {
+                "clientUserMessageId was already used with different steering contents".into()
+            }
+            Self::ReceiptUnavailable { message }
+            | Self::AdditionalContextUnavailable { message } => message.clone(),
+            Self::NoActiveTurn(_) => "no active turn to steer".into(),
+            Self::ExpectedTurnMismatch { expected, actual } => {
+                format!("expected active turn id `{expected}` but found `{actual}`")
+            }
             Self::ActiveTurnNotSteerable { turn_kind } => {
                 let turn_kind_label = match turn_kind {
                     NonSteerableTurnKind::Review => "review",
                     NonSteerableTurnKind::Compact => "compact",
                 };
+                format!("cannot steer a {turn_kind_label} turn")
+            }
+            Self::EmptyInput => "input must not be empty".into(),
+            Self::PendingInputLimitExceeded { max_items, max_bytes } => format!(
+                "pending input limit exceeded (maximum {max_items} items or {max_bytes} bytes)"
+            ),
+        }
+    }
+
+    pub(super) fn to_error_event(&self) -> ErrorEvent {
+        let message = self.message();
+        match self {
+            Self::IdempotencyConflict => ErrorEvent {
+                message,
+                codex_error_info: Some(CodexErrorInfo::BadRequest),
+            },
+            Self::ReceiptUnavailable { .. } => ErrorEvent {
+                message,
+                codex_error_info: Some(CodexErrorInfo::InternalServerError),
+            },
+            Self::AdditionalContextUnavailable { .. } => ErrorEvent {
+                message,
+                codex_error_info: Some(CodexErrorInfo::InternalServerError),
+            },
+            Self::NoActiveTurn(_) => ErrorEvent {
+                message,
+                codex_error_info: Some(CodexErrorInfo::BadRequest),
+            },
+            Self::ExpectedTurnMismatch { .. } => ErrorEvent {
+                message,
+                codex_error_info: Some(CodexErrorInfo::BadRequest),
+            },
+            Self::ActiveTurnNotSteerable { turn_kind } => {
                 ErrorEvent {
-                    message: format!("cannot steer a {turn_kind_label} turn"),
+                    message,
                     codex_error_info: Some(CodexErrorInfo::ActiveTurnNotSteerable {
                         turn_kind: *turn_kind,
                     }),
                 }
             }
             Self::EmptyInput => ErrorEvent {
-                message: "input must not be empty".to_string(),
+                message,
                 codex_error_info: Some(CodexErrorInfo::BadRequest),
             },
-            Self::PendingInputLimitExceeded {
-                max_items,
-                max_bytes,
-            } => ErrorEvent {
-                message: format!(
-                    "pending input limit exceeded (maximum {max_items} items or {max_bytes} bytes)"
-                ),
+            Self::PendingInputLimitExceeded { .. } => ErrorEvent {
+                message,
                 codex_error_info: Some(CodexErrorInfo::ServerOverloaded),
             },
         }
@@ -184,7 +204,7 @@ impl Session {
     ) -> Result<String, SteerInputError> {
         let _receipt_gate = if key.is_some() { Some(self.input_receipt_gate.lock().await) } else { None };
         if key.is_some() && self.shutting_down.load(Ordering::Acquire) {
-            return Err(SteerInputError::ReceiptUnavailable { message: "the thread is shutting down".into() });
+            return Err(SteerInputError::ReceiptUnavailable { message: THREAD_SHUTTING_DOWN.into() });
         }
         let fingerprint = if key.is_some() {
             crate::CodexThread::steer_input_fingerprint(&input, &additional_context, &responsesapi_client_metadata)
@@ -206,7 +226,7 @@ impl Session {
             let active = self.active_turn.lock().await;
             if self.shutting_down.load(Ordering::Acquire) {
                 return Err(SteerInputError::ReceiptUnavailable {
-                    message: "the thread is shutting down".into(),
+                    message: THREAD_SHUTTING_DOWN.into(),
                 });
             }
             let Some(active_turn) = active.as_ref() else {
@@ -294,7 +314,7 @@ impl Session {
         let active = self.active_turn.lock().await;
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(SteerInputError::ReceiptUnavailable {
-                message: "the thread is shutting down".into(),
+                message: THREAD_SHUTTING_DOWN.into(),
             });
         }
         let Some(active_turn) = active.as_ref() else {
@@ -341,7 +361,7 @@ impl Session {
                     // Once reservation starts, its existing owner must publish it.
                     if self.shutting_down.load(Ordering::Acquire) {
                         return Err(SteerInputError::ReceiptUnavailable {
-                            message: "the thread is shutting down".into(),
+                            message: THREAD_SHUTTING_DOWN.into(),
                         });
                     }
                     if let (Some(db), Some(receipt)) = (&db, &receipt) {

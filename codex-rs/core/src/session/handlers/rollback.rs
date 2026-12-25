@@ -10,6 +10,7 @@ use codex_protocol::protocol::ThreadRolledBackEvent;
 
 use crate::session::session::Session;
 use super::default_turn_or_report;
+use crate::tasks::TASK_START_GATE_OPEN;
 
 pub async fn thread_rollback(
     sess: &Arc<Session>,
@@ -32,7 +33,7 @@ pub async fn thread_rollback(
     // Automatic idle work can start outside the submission loop. Keep admission
     // through snapshot loading and transfer it to the cancellation-shielded commit.
     let Ok(task_start_permit) = Arc::clone(&sess.task_start_gate).acquire_owned().await else {
-        unreachable!("session-owned task-start semaphore is never closed");
+        unreachable!("{TASK_START_GATE_OPEN}");
     };
     let has_active_turn = { sess.active_turn.lock().await.is_some() };
     if has_active_turn {

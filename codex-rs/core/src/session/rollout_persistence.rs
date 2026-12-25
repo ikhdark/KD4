@@ -2,6 +2,9 @@ use super::*;
 
 pub(super) mod checkpoint_coverage;
 
+pub(super) const PERSISTENCE_UNCONFIRMED: &str = "session persistence unconfirmed";
+const REPLAY_CAPTURE_TASK_FAILED: &str = "context replay capture task failed";
+
 impl Session {
     /// Flush rollout writes and return the final durability-barrier result.
     #[instrument(target = "codex_core::session", name = "session.flush_rollout", level = "trace", skip_all)]
@@ -27,7 +30,7 @@ impl Session {
         let outcome = self.rollout_durability_error.try_lock()
             .map_err(|_| "session durable barrier remains pending".to_string())?;
         match outcome.as_ref() {
-            Some(error) => Err(format!("session persistence unconfirmed: {error}")),
+            Some(error) => Err(format!("{PERSISTENCE_UNCONFIRMED}: {error}")),
             None => Ok(()),
         }
     }
@@ -304,7 +307,7 @@ impl Session {
                 });
                 return Box::pin(async move {
                     task.await.map_err(|error| {
-                        CodexErr::Fatal(format!("context replay capture task failed: {error}"))
+                        CodexErr::Fatal(format!("{REPLAY_CAPTURE_TASK_FAILED}: {error}"))
                     })?
                 });
             }
@@ -409,7 +412,7 @@ impl Session {
                 physical_attempt_id: capture.identity.attempt.physical_attempt_id,
                 capture: retained.into(),
             })
-        }).await.map_err(|error| CodexErr::Fatal(format!("context replay capture task failed: {error}")))?
+        }).await.map_err(|error| CodexErr::Fatal(format!("{REPLAY_CAPTURE_TASK_FAILED}: {error}")))?
             .map_err(|error| CodexErr::Fatal(format!("context replay capture serialization failed: {error}")))?;
         // Preparation can overlap the marker, but the body must not reach the
         // journal until the marker is durable. A dropped sender denies publication.

@@ -12,6 +12,11 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::TurnContextItem;
 
+const FRIENDLY_STYLE: &str =
+    "Be warm, collaborative, and candid. Keep momentum while explaining decisions clearly; never trade truthfulness for agreement.";
+const PRAGMATIC_STYLE: &str =
+    "Be concise, direct, and engineering-focused. State assumptions, tradeoffs, and next actions only when they change what the user should do; avoid filler.";
+
 pub(crate) fn render_permissions(
     next: &TurnContext,
     exec_policy: &Policy,
@@ -105,10 +110,10 @@ fn generic_personality_message(personality: Personality) -> Option<&'static str>
     match personality {
         Personality::None => None,
         Personality::Friendly => Some(
-            "Be warm, collaborative, and candid. Keep momentum while explaining decisions clearly; never trade truthfulness for agreement.",
+            FRIENDLY_STYLE,
         ),
         Personality::Pragmatic => Some(
-            "Be concise, direct, and engineering-focused. State assumptions, tradeoffs, and next actions only when they change what the user should do; avoid filler.",
+            PRAGMATIC_STYLE,
         ),
     }
 }

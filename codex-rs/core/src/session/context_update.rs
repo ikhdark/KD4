@@ -2,6 +2,10 @@ use super::*;
 use super::step_context::StepContextTimer;
 use codex_protocol::protocol::AcceptedAttemptProvenance;
 use codex_protocol::protocol::TurnContextProvenance;
+use super::context_contributors::collection::CONTRIBUTION_KEY_PREFIX;
+use super::conversation_history::HISTORY_GATE_CLOSED;
+
+const UNCONDITIONAL_COMMIT_STALE: &str = "unconditional context commit was stale";
 
 /// One immutable context projection prepared for both pre-turn accounting and the eventual
 /// history commit. The planning generation is validated while this value is committed, so a
@@ -331,10 +335,10 @@ impl Session {
         let turn_contributions_changed = represented_fragment_digests.is_some_and(|represented| {
             !represented
                 .iter()
-                .filter(|digest| digest.key.starts_with("turn-contributor:"))
+                .filter(|digest| digest.key.starts_with(CONTRIBUTION_KEY_PREFIX))
                 .eq(fragment_digests
                     .iter()
-                    .filter(|digest| digest.key.starts_with("turn-contributor:")))
+                    .filter(|digest| digest.key.starts_with(CONTRIBUTION_KEY_PREFIX)))
         });
         let (mut context_items, baseline) = if should_inject_full_context {
             let baseline = ContextBaselineCandidate::full(
@@ -377,7 +381,7 @@ impl Session {
             .into_iter()
             .flatten()
             .filter(|digest| {
-                digest.key.starts_with("turn-contributor:")
+                digest.key.starts_with(CONTRIBUTION_KEY_PREFIX)
                     && !baseline.fragment_digests
                         .iter()
                         .any(|current| current.key == digest.key)
@@ -452,7 +456,7 @@ impl Session {
         let prepared = self.prepare_context_update(step_context).await;
         self.commit_prepared_context_update(prepared, None, false)
             .await?
-            .ok_or_else(|| std::io::Error::other("unconditional context commit was stale"))
+            .ok_or_else(|| std::io::Error::other(UNCONDITIONAL_COMMIT_STALE))
     }
 
     /// History-only injection establishes initial context only while no turn
@@ -467,7 +471,7 @@ impl Session {
         let prepared = self.prepare_context_update(step_context).await;
         self.commit_prepared_context_update(prepared, None, true)
             .await?
-            .ok_or_else(|| std::io::Error::other("unconditional context commit was stale"))
+            .ok_or_else(|| std::io::Error::other(UNCONDITIONAL_COMMIT_STALE))
             .map(|_| ())
     }
 
@@ -515,7 +519,7 @@ impl Session {
                 .durable_history_commit_gate
                 .acquire()
                 .await
-                .map_err(|_| std::io::Error::other("history commit gate is closed"))?;
+                .map_err(|_| std::io::Error::other(HISTORY_GATE_CLOSED))?;
             let PreparedContextUpdate {
                 turn_context,
                 world_state,

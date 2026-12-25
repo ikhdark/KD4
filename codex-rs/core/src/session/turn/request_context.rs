@@ -16,6 +16,17 @@ use crate::session::session::Session;
 use crate::session::step_context::McpToolSnapshot;
 use crate::session::turn_context::TurnContext;
 use crate::tools::ToolRouter;
+use codex_conversation::context_manager::TURN_ADVICE_ITEM_ID_BASE;
+
+const RECONCILE_OPEN_CHECKLIST: &str =
+    "Reconcile with the accepted input, not the superseded decision.";
+const PENDING_COLLECTIONS_OWNERSHIP: &str =
+    "Keep the original owners; a pending collection does not establish a live process.";
+const MCP_CATALOG_UNAVAILABLE: &str = concat!(
+    "The MCP tool catalog was temporarily unavailable when this notice was recorded. ",
+    "This does not mean no MCP tools are configured and is not evidence of availability on later requests. ",
+    "Continue independent local work; if needed, retry discovery on a subsequent step or report the unavailable capability.",
+);
 
 pub(super) fn developer_message(text: String) -> ResponseItem {
     ContextualUserFragment::into(RenderedContextFragment::new("developer", text))
@@ -174,14 +185,14 @@ pub(super) async fn record_sampling_interventions(
     if notices.contains(&Notice::UserSteering) {
         if let Some(plan) = prior {
             text.push_str(&format!(
-                "\nOpen checklist revision {}: {} unresolved, {} stale check bindings. Reconcile with the accepted input, not the superseded decision.",
+                "\nOpen checklist revision {}: {} unresolved, {} stale check bindings. {RECONCILE_OPEN_CHECKLIST}",
                 plan.revision, plan.obligations.unresolved.len(), plan.stale_validation_ids.len(),
             ));
         }
         let pending = execution.pending_command_process_ids();
         if !pending.is_empty() {
             text.push_str(&format!(
-                "\n{} pending collections (first process IDs: {:?}). Keep the original owners; a pending collection does not establish a live process.",
+                "\n{} pending collections (first process IDs: {:?}). {PENDING_COLLECTIONS_OWNERSHIP}",
                 pending.len(), &pending[..pending.len().min(8)],
             ));
         }
@@ -196,7 +207,7 @@ pub(super) async fn record_sampling_interventions(
         text.push_str(&summary);
     }
     let mut item = developer_message(text);
-    item.set_id(Some(codex_protocol::ResponseItemId::new("msg_turn_advice")));
+    item.set_id(Some(codex_protocol::ResponseItemId::new(TURN_ADVICE_ITEM_ID_BASE)));
     sess.record_conversation_items(turn, &[item]).await?;
     for notice in notices {
         sess.note_steering(turn, "developer_message", notice.kind()).await;
@@ -260,11 +271,7 @@ pub(super) async fn record_sampling_notices(
             sess,
             turn,
             MCP_CATALOG_NOTICE,
-            ContextNoticeUpdate::Upsert(concat!(
-                "The MCP tool catalog was temporarily unavailable when this notice was recorded. ",
-                "This does not mean no MCP tools are configured and is not evidence of availability on later requests. ",
-                "Continue independent local work; if needed, retry discovery on a subsequent step or report the unavailable capability.",
-            )),
+            ContextNoticeUpdate::Upsert(MCP_CATALOG_UNAVAILABLE),
         )
         .await?;
     }

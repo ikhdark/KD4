@@ -29,6 +29,20 @@ use super::TurnContext;
 use super::prepared_prompt::project_provider_read_outputs;
 use super::prepared_prompt::provider_read_indexes;
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
+use crate::compact::UNREAD_TOOL_OUTPUT_KIND;
+
+const EVIDENCE_WITH_ANOTHER_OWNER: &str =
+    "Recover the original evidence through its owning thread, or provide another authoritative source.";
+const EVIDENCE_WRITER_ACTIVE: &str =
+    "Wait for the existing writer to settle, then recover the original evidence.";
+const EVIDENCE_ACCESS_FAILED: &str =
+    "Resolve the artifact access or I/O failure with its owner, then recover the original evidence.";
+const EVIDENCE_TOO_LARGE: &str =
+    "Recover the exact evidence in bounded selections before requesting a tool-disabled answer.";
+const EVIDENCE_REFUSED: &str =
+    "Do not use the refused evidence; recover it from a verified owner or another authoritative source.";
+const EXACT_SELECTION_INCLUDED: &str =
+    "Exact selected bytes were included from the retained snapshot for this tool-disabled request. The original bounded read receipt is unchanged.";
 
 #[derive(Default)]
 pub(crate) struct TerminalReadDelivery {
@@ -72,15 +86,15 @@ impl RecoveryCause {
     fn next_action(self) -> &'static str {
         match self {
             Self::MissingSnapshot =>
-                "Recover the original evidence through its owning thread, or provide another authoritative source.",
+                EVIDENCE_WITH_ANOTHER_OWNER,
             Self::SnapshotStillWriting =>
-                "Wait for the existing writer to settle, then recover the original evidence.",
+                EVIDENCE_WRITER_ACTIVE,
             Self::UnreadableSnapshot =>
-                "Resolve the artifact access or I/O failure with its owner, then recover the original evidence.",
+                EVIDENCE_ACCESS_FAILED,
             Self::DeliveryBudgetExceeded =>
-                "Recover the exact evidence in bounded selections before requesting a tool-disabled answer.",
+                EVIDENCE_TOO_LARGE,
             _ =>
-                "Do not use the refused evidence; recover it from a verified owner or another authoritative source.",
+                EVIDENCE_REFUSED,
         }
     }
 }
@@ -460,7 +474,7 @@ pub(super) async fn project(
         packet.insert(
             "delivery_note".into(),
             json!(
-                "Exact selected bytes were included from the retained snapshot for this tool-disabled request. The original bounded read receipt is unchanged."
+                EXACT_SELECTION_INCLUDED
             ),
         );
         packet.remove("recovery");
@@ -485,7 +499,7 @@ pub(super) async fn project(
             };
             // A full read is already usable. Only inspect the compaction
             // owner's typed locator, not arbitrary tool output or plan pins.
-            if !original.contains("compaction_unread_tool_output")
+            if !original.contains(UNREAD_TOOL_OUTPUT_KIND)
                 || hydrated
                     .iter()
                     .any(|(id, body, _)| *id == call_id.as_str() && *body == original)
@@ -495,7 +509,7 @@ pub(super) async fn project(
             let Ok(pin) = serde_json::from_str::<Value>(original) else {
                 continue;
             };
-            if pin["kind"] != "compaction_unread_tool_output" {
+            if pin["kind"] != UNREAD_TOOL_OUTPUT_KIND {
                 continue;
             }
             let full = recover_compacted_read(

@@ -4,6 +4,9 @@ use super::*;
 use codex_tool_artifacts::ArtifactAccess;
 use codex_tools::CanonicalToolResult;
 use crate::tools::command_output_artifact::CanonicalOutputArtifact;
+use super::tool_history_evidence::RECONCILIATION_GATE_OPEN;
+
+const HISTORY_NOT_DURABLE: &str = "completed-tool history is not durable";
 
 /// Why `Session::retain_exact_source` kept nothing. Callers own the error text.
 pub(crate) enum ExactSourceError {
@@ -52,7 +55,7 @@ impl Session {
             .drain()
             .await
             .map_err(|error| {
-                CodexErr::Fatal(format!("completed-tool history is not durable: {error}"))
+                CodexErr::Fatal(format!("{HISTORY_NOT_DURABLE}: {error}"))
             })?;
         let io_permit = self.tool_history_io_gate.acquire().await.map_err(|error| {
             CodexErr::Fatal(format!("completed-tool history I/O gate closed: {error}"))
@@ -64,7 +67,7 @@ impl Session {
         self.tool_history_persistence
             .check_failure()
             .map_err(|error| {
-                CodexErr::Fatal(format!("completed-tool history is not durable: {error}"))
+                CodexErr::Fatal(format!("{HISTORY_NOT_DURABLE}: {error}"))
             })
     }
 
@@ -93,7 +96,7 @@ impl Session {
         sha256: String,
     ) -> CodexResult<()> {
         let Ok(_permit) = self.tool_history_reconciliation_gate.acquire().await else {
-            unreachable!("session-owned tool-history reconciliation semaphore is never closed");
+            unreachable!("{RECONCILIATION_GATE_OPEN}");
         };
         crate::tools::command_output_artifact::protect_active_tool_history_artifact(
             self.codex_home().await.as_path(),
@@ -140,7 +143,7 @@ impl Session {
         mut artifact: crate::tools::command_output_artifact::CanonicalOutputArtifact,
     ) -> crate::tools::command_output_artifact::CanonicalOutputArtifact {
         let Ok(_permit) = self.tool_history_reconciliation_gate.acquire().await else {
-            unreachable!("session-owned tool-history reconciliation semaphore is never closed");
+            unreachable!("{RECONCILIATION_GATE_OPEN}");
         };
         if artifact.complete
             && let Some(id) = artifact.artifact_id()

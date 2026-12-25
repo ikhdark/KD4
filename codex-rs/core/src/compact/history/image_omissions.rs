@@ -5,11 +5,13 @@ use codex_protocol::models::ResponseItem;
 
 use crate::stable_context::is_trusted_stable_context_item;
 
+const OMITTED_IMAGE_COUNT: &str = " Omitted image count: ";
+
 const COMPACT_IMAGE_OMISSION_MARKER: &str =
     "[codex-local-compaction omitted user images: limits exceeded]";
 
 pub(in crate::compact) fn compaction_image_omission_marker(count: usize) -> String {
-    format!("{COMPACT_IMAGE_OMISSION_MARKER} Omitted image count: {count}.")
+    format!("{COMPACT_IMAGE_OMISSION_MARKER}{OMITTED_IMAGE_COUNT}{count}.")
 }
 
 pub(super) fn image_omission_count(item: &ResponseItem) -> Option<usize> {
@@ -27,7 +29,7 @@ pub(super) fn image_omission_count(item: &ResponseItem) -> Option<usize> {
 
 pub(in crate::compact) fn parse_image_omission_count(text: &str) -> Option<usize> {
     text.strip_prefix(COMPACT_IMAGE_OMISSION_MARKER)?
-        .strip_prefix(" Omitted image count: ")?
+        .strip_prefix(OMITTED_IMAGE_COUNT)?
         .strip_suffix('.')?
         .parse()
         .ok()

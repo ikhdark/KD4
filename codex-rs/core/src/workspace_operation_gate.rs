@@ -16,6 +16,14 @@ use crate::scoped_workspace_gate::ScopedWorkspaceGate;
 use crate::scoped_workspace_gate::WorkspaceLease;
 use crate::tools::tool_dispatch_trace::observe_resource_wait;
 
+const NOTHING_PATCHED: &str = "No files were changed by this attempt";
+const NO_HOLDER_ATTRIBUTED: &str =
+    " No current holder is attributed to a tool call. A holder may have released the gate, or the patch footprint could not be revalidated before the deadline.";
+const HOLDER_IS_ANOTHER_SESSION: &str =
+    " A holder call that is not one of yours belongs to another session or agent using the same gate.";
+const WAIT_FOR_HOLDER: &str =
+    " Wait for a conflicting active operation to finish before retrying; do not restart it or bypass the workspace lock.";
+
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum WorkspaceIdentity {
@@ -133,7 +141,7 @@ pub(crate) async fn acquire_patch_additions_with_timeout(
         _ => {
             discovery_record.finish(ToolLifecycleWakeReason::Timeout);
             return Err(format!(
-                "apply_patch: workspace discovery timed out after {} seconds before reaching the patch gate. No files were changed by this attempt; check that the workspace filesystem is responsive before retrying.",
+                "apply_patch: workspace discovery timed out after {} seconds before reaching the patch gate. {NOTHING_PATCHED}; check that the workspace filesystem is responsive before retrying.",
                 PATCH_GATE_TIMEOUT.as_secs()
             ));
         }
@@ -176,11 +184,11 @@ pub(crate) async fn acquire_patch_additions_with_timeout(
 fn patch_wait_timeout_message(gate: &ScopedWorkspaceGate) -> String {
     let (count, holders) = gate.holders(PATCH_GATE_HOLDER_LIMIT);
     let mut message = format!(
-        "apply_patch: workspace gate admission timed out ({} seconds including discovery). No files were changed by this attempt.",
+        "apply_patch: workspace gate admission timed out ({} seconds including discovery). {NOTHING_PATCHED}.",
         PATCH_GATE_TIMEOUT.as_secs(),
     );
     if holders.is_empty() {
-        message.push_str(" No current holder is attributed to a tool call. A holder may have released the gate, or the patch footprint could not be revalidated before the deadline.");
+        message.push_str(NO_HOLDER_ATTRIBUTED);
     } else {
         for holder in &holders {
             let mode = if holder.shared { "shared" } else { "exclusive" };
@@ -195,17 +203,17 @@ fn patch_wait_timeout_message(gate: &ScopedWorkspaceGate) -> String {
             message.push_str(&format!(" {} more holders omitted.", count - holders.len()));
         }
         message.push_str(
-            " A holder call that is not one of yours belongs to another session or agent using the same gate.",
+            HOLDER_IS_ANOTHER_SESSION,
         );
         message.push_str(
-            " Wait for a conflicting active operation to finish before retrying; do not restart it or bypass the workspace lock.",
+            WAIT_FOR_HOLDER,
         );
     }
     message
 }
 
 fn patch_identity_error(error: impl std::fmt::Display) -> String {
-    format!("apply_patch: could not identify the local workspace: {error}. No files were changed by this attempt.")
+    format!("apply_patch: could not identify the local workspace: {error}. {NOTHING_PATCHED}.")
 }
 
 /// Treating a failed marker lookup as a non-repository could open a second

@@ -5,6 +5,12 @@ use codex_tool_artifacts::HistoricalAuthenticity;
 
 use crate::session::*;
 use crate::session::tool_artifacts::recorded_identity_match;
+use crate::tool_history::ARTIFACT_DIRECTORY_SOURCE;
+
+const ARTIFACT_IDENTITY_MISMATCH: &str =
+    "Do not use this handle as the recorded artifact. Preserve both identities and original selectors; use already delivered evidence or resolve the mismatch with the storage owner. Do not replay the producer.";
+const PINS_IN_DIRECTORY: &str =
+    "Older references and check results are in directory; read its /items only when needed. Retaining this directory does not retain or deliver its referenced content.";
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,7 +58,7 @@ impl Session {
                 "recorded_identity_unavailable"
             }.into();
             check["recovery"] = serde_json::json!({
-                "instruction": "Do not use this handle as the recorded artifact. Preserve both identities and original selectors; use already delivered evidence or resolve the mismatch with the storage owner. Do not replay the producer.",
+                "instruction": ARTIFACT_IDENTITY_MISMATCH,
             });
             if mismatch { IdentityMatch::Mismatched } else { IdentityMatch::Unknown }
         } else if comparison.is_none() {
@@ -99,8 +105,8 @@ impl Session {
                         .await;
                 }
             }
-            payload["directory"] = self.retain_context_source("artifact_directory", pins).await?;
-            payload["instruction"] = format!("{} Older references and check results are in directory; read its /items only when needed. Retaining this directory does not retain or deliver its referenced content.", payload["instruction"].as_str().unwrap_or_default()).into();
+            payload["directory"] = self.retain_context_source(ARTIFACT_DIRECTORY_SOURCE, pins).await?;
+            payload["instruction"] = format!("{} {PINS_IN_DIRECTORY}", payload["instruction"].as_str().unwrap_or_default()).into();
             while codex_utils_string::approx_token_count(&payload.to_string())
                 > crate::tool_history::COMPACTION_ARTIFACT_PIN_TOKEN_BUDGET
             {

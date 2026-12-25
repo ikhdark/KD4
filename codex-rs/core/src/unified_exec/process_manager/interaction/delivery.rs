@@ -13,6 +13,15 @@ use super::PreparedProcessHandles;
 use super::WriteStdinRequest;
 use super::poll_stdin_before;
 
+const PIPE_DRAIN_TIMED_OUT: &str =
+    "close requested but pipe drain exceeded the yield deadline; the process remains available";
+const INTERRUPT_UNCONFIRMED: &str =
+    "interrupt delivery was not confirmed before the yield deadline; the signal was not retried and the session remains available";
+const STDIN_UNCONFIRMED: &str =
+    "stdin delivery was not confirmed before the yield deadline; do not resend automatically";
+const STDIN_CLOSED: &str =
+    "Input was not delivered because stdin closed. The process exit does not acknowledge this interaction.";
+
 const INTERRUPT: &str = "\u{3}";
 
 pub(super) struct StdinMutation<'a> {
@@ -70,11 +79,11 @@ impl UnifiedExecProcessManager {
         }
         if request.close_stdin {
             write.ok_or_else(|| UnifiedExecError::CloseStdin {
-                message: "close requested but pipe drain exceeded the yield deadline; the process remains available".into(),
+                message: PIPE_DRAIN_TIMED_OUT.into(),
             })??;
         } else if interrupt {
             write.ok_or_else(|| UnifiedExecError::process_failed(
-                "interrupt delivery was not confirmed before the yield deadline; the signal was not retried and the session remains available".to_string(),
+                INTERRUPT_UNCONFIRMED.to_string(),
             ))??;
         } else {
             let write = match write {
@@ -92,7 +101,7 @@ impl UnifiedExecProcessManager {
                         .fail_process_with_message(
                             process_id,
                             process,
-                            "stdin delivery was not confirmed before the yield deadline; do not resend automatically".to_string(),
+                            STDIN_UNCONFIRMED.to_string(),
                             FailureOutputContext::for_stdin(prepared_handles, request),
                             prepared_handles.terminal_tasks.as_ref(),
                             failure_handback_bound(request.nested_deadline),
@@ -107,7 +116,7 @@ impl UnifiedExecProcessManager {
                     let status = tokio::time::timeout_at(bound, self.refresh_process_state(process_id, process)).await.ok();
                     if matches!(status, Some(ProcessStatus::Exited(_))) {
                         input_error = Some(match err {
-                            UnifiedExecError::StdinClosed => "Input was not delivered because stdin closed. The process exit does not acknowledge this interaction.".to_string(),
+                            UnifiedExecError::StdinClosed => STDIN_CLOSED.to_string(),
                             error @ UnifiedExecError::StdinInputTooLarge { .. } => {
                                 format!("{error}. The process exit does not acknowledge this interaction.")
                             }

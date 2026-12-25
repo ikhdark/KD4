@@ -33,6 +33,8 @@ use super::SessionTask;
 use super::SessionTaskResult;
 use crate::session::session::Session;
 
+const TIMED_OUT_BEFORE_START: &str = "command timed out before starting";
+
 const USER_SHELL_TIMEOUT_MS: u64 = 60 * 60 * 1000; // 1 hour
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,7 +143,7 @@ pub(crate) async fn execute_user_shell_command(
             biased;
             _ = cancellation_token.cancelled() => Err("command aborted by user before starting".into()),
             _ = tokio::time::sleep(Duration::from_millis(USER_SHELL_TIMEOUT_MS)) => {
-                Err("command timed out before starting".into())
+                Err(TIMED_OUT_BEFORE_START.into())
             }
             result = starting.wait_until_ready() => result.map_err(crate::tools::handlers::environment_startup_error),
         };
@@ -229,7 +231,7 @@ pub(crate) async fn execute_user_shell_command(
         }
         Err(UserShellExecError::TimedOut) => {
             let output = failed_shell_output(
-                "command timed out before starting".to_string(),
+                TIMED_OUT_BEFORE_START.to_string(),
                 exec_started_at.elapsed(),
                 /*timed_out*/ true,
             );

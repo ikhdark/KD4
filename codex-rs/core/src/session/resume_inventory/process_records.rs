@@ -8,6 +8,11 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+const HISTORICAL_EXIT_MEANING: &str =
+    "Historical exit/output-drain evidence does not establish complete retained capture or current artifact availability.";
+const REUSED_TERMINAL_EVIDENCE: &str =
+    "Durable terminal evidence reused; no live handle was queried. Recover output through the original artifact owner; exit does not prove complete capture or delivery.";
+
 #[derive(Clone, Copy)]
 pub(super) enum DurableOrigin {
     ProcessCheckpoint,
@@ -503,9 +508,9 @@ impl Session {
                 "owner_thread_id": null, "artifact_id": artifact_id,
                 "capture_complete": false, "missing_bytes": null, "retained_bytes": null,
                 "retrieval_availability": codex_tool_artifacts::RetrievalAvailability::Unknown,
-                "missing_bytes_reason": "Historical exit/output-drain evidence does not establish complete retained capture or current artifact availability.",
+                "missing_bytes_reason": HISTORICAL_EXIT_MEANING,
             },
-            "notice": "Durable terminal evidence reused; no live handle was queried. Recover output through the original artifact owner; exit does not prove complete capture or delivery.",
+            "notice": REUSED_TERMINAL_EVIDENCE,
         });
         if sandbox_denied {
             result["tool_failure"] = json!(recorded_sandbox_denial_failure());

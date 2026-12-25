@@ -13,6 +13,13 @@ use super::super::SamplingRequestSettledState;
 use super::super::TurnExecutionControl;
 use super::SamplingConvergenceDecision;
 
+const OWNER_IS_TERMINAL: &str =
+    "The authoritative owner is terminal and its state is unchanged. Complete now from the existing owner result; do not call another tool.";
+const OWNER_IS_BLOCKED: &str =
+    "The authoritative owner is blocked and requires main-agent action. Do not repeat the unchanged wait. Act on the blocker now, or truthfully report it if no in-scope action can resolve it.";
+const WAIT_STAYS_SUPPRESSED: &str =
+    "The unchanged authoritative wait remains suppressed because its blocker was already surfaced. Use another action to resolve the blocker or finish the remaining work; report it if no in-scope recovery exists.";
+
 const RECENT_CYCLE_LIMIT: usize = 32;
 
 // The first words name the notice in recorded sessions.
@@ -151,7 +158,7 @@ impl TurnExecutionControl {
                     SamplingConvergenceDecision {
                         continuation: ContinuationDisposition::TerminalCompletionRequired,
                         directive: Some(
-                            "The authoritative owner is terminal and its state is unchanged. Complete now from the existing owner result; do not call another tool."
+                            OWNER_IS_TERMINAL
                                 .to_string(),
                         ),
                         proven_loop_activated: false,
@@ -177,7 +184,7 @@ impl TurnExecutionControl {
                     SamplingConvergenceDecision {
                         continuation: ContinuationDisposition::ModelRequired,
                         directive: Some(
-                            "The authoritative owner is blocked and requires main-agent action. Do not repeat the unchanged wait. Act on the blocker now, or truthfully report it if no in-scope action can resolve it."
+                            OWNER_IS_BLOCKED
                                 .to_string(),
                         ),
                         proven_loop_activated: false,
@@ -199,7 +206,7 @@ impl TurnExecutionControl {
             return SamplingConvergenceDecision {
                 continuation: ContinuationDisposition::ModelRequired,
                 directive: Some(
-                    "The unchanged authoritative wait remains suppressed because its blocker was already surfaced. Use another action to resolve the blocker or finish the remaining work; report it if no in-scope recovery exists."
+                    WAIT_STAYS_SUPPRESSED
                         .to_string(),
                 ),
                 proven_loop_activated: true,

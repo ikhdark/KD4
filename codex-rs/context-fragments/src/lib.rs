@@ -9,8 +9,10 @@ mod rendered;
 pub mod user_context;
 mod user_turn;
 
+pub use additional_context::APPLICATION_CONTEXT_OPEN;
 pub use additional_context::AdditionalContextDeveloperFragment;
 pub use additional_context::AdditionalContextUserFragment;
+pub use additional_context::EXTERNAL_CONTEXT_OPEN;
 pub use budget::MAX_MODEL_CONTEXT_TOKENS;
 pub use budget::ModelContextBudget;
 pub use code_mode_notification::is_code_mode_notification_id;

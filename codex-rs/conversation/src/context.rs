@@ -41,6 +41,7 @@ pub use hook_additional_context::HookAdditionalContext;
 pub use image_generation_instructions::IMAGE_WORKFLOW_LOCATOR;
 pub use image_generation_instructions::extension_image_generation_output_hint;
 pub use image_generation_instructions::image_generation_workflow;
+pub use inter_agent_completion_message::FINAL_ANSWER_HEADER;
 pub use inter_agent_completion_message::InterAgentCompletionMessage;
 pub use internal_model_context::InternalContextSource;
 pub use internal_model_context::InternalModelContextFragment;

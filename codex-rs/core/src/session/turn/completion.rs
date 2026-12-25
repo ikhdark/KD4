@@ -33,6 +33,23 @@ use codex_protocol::protocol::SurfacedToolResult;
 use super::held_delivery::BlockedNativeDelivery;
 use super::loop_state::TurnLoopState;
 
+const UNCERTAIN_EDIT_ATTRIBUTION: &str =
+    "Do not attribute uncertain edits to this turn or treat this as proof that these files were unchanged.";
+const PATH_INVENTORY_SERIALIZES: &str = "path inventory is JSON serializable";
+const HOOK_MAY_HAVE_CHANGED_WORKSPACE: &str =
+    "A Stop/SubagentStop hook may have changed workspace state. Earlier validation does not cover effects outside the re-observed inputs. The hook was not replayed to verify its effects.";
+const CHECK_WITHOUT_RESULT: &str =
+    "A check started in this turn had no result when the answer was sent.";
+const REVIEWED_WORK_CHANGED: &str =
+    "The reviewed work changed before this answer was sent. The review does not cover its current state.";
+const WORK_CHANGED_AFTER_ANSWER: &str =
+    "The work changed after this answer was written. The answer and earlier checks may not cover its current state.";
+const COMPILATION_INPUTS_CHANGED: &str =
+    "Named compilation inputs changed since admission. The result does not verify the current revision.";
+const COMPILATION_RECHECK_INCOMPLETE: &str = "Compilation input recheck was incomplete.";
+const TEST_FILES_CHANGED: &str =
+    "Files matching test naming conventions were modified or deleted; review possible changes to expectations or execution policy. Test changes were not confirmed:";
+
 /// Attribution uncertainty applies to all content, not just existing tests.
 fn uncertain_content_advisory(paths: &[String]) -> Option<String> {
     let paths = paths.iter().fold(std::collections::BTreeMap::new(), |mut unique, path| {
@@ -45,8 +62,8 @@ fn uncertain_content_advisory(paths: &[String]) -> Option<String> {
         unique
     }).into_values().collect::<Vec<_>>();
     (!paths.is_empty()).then(|| format!(
-        "File-content before/after attribution is uncertain: {}. Do not attribute uncertain edits to this turn or treat this as proof that these files were unchanged.",
-        serde_json::to_string(&paths).unwrap_or_else(|error| panic!("path inventory is JSON serializable: {error:?}"))
+        "File-content before/after attribution is uncertain: {}. {UNCERTAIN_EDIT_ATTRIBUTION}",
+        serde_json::to_string(&paths).unwrap_or_else(|error| panic!("{PATH_INVENTORY_SERIALIZES}: {error:?}"))
     ))
 }
 
@@ -129,7 +146,7 @@ async fn assess_completion_state(
     let hook_may_have_changed_state = hook.mutation_receipt.is_some();
     let hook_gap = hook_may_have_changed_state.then(|| {
         // Matching proof inputs cannot establish the absence of other effects.
-        "A Stop/SubagentStop hook may have changed workspace state. Earlier validation does not cover effects outside the re-observed inputs. The hook was not replayed to verify its effects.".to_string()
+        HOOK_MAY_HAVE_CHANGED_WORKSPACE.to_string()
     });
     let mut assessment = execution.completion_assessment(mutation_revision, hook_gap);
     assessment.advisories.extend(hook.failure.clone());
@@ -146,7 +163,7 @@ async fn assess_completion_state(
     }
     if execution.has_pending_validation_for_stop() {
         assessment.verification_gaps.push(
-            "A check started in this turn had no result when the answer was sent.".into(),
+            CHECK_WITHOUT_RESULT.into(),
         );
     }
     assessment.advisories.extend(crate::tools::reruns::completion_notes(sess, turn_context, tracker).await);
@@ -177,9 +194,9 @@ async fn assess_completion_state(
     }
     // The answer is still delivered. A hook's own effects are already named above.
     let moved = if stale_delivery {
-        Some("The reviewed work changed before this answer was sent. The review does not cover its current state.")
+        Some(REVIEWED_WORK_CHANGED)
     } else if work_moved && !hook_may_have_changed_state {
-        Some("The work changed after this answer was written. The answer and earlier checks may not cover its current state.")
+        Some(WORK_CHANGED_AFTER_ANSWER)
     } else {
         None
     };
@@ -196,11 +213,11 @@ async fn assess_completion_state(
         ).await;
         if !drift.changes.is_empty() {
             assessment.advisories.push(
-                "Named compilation inputs changed since admission. The result does not verify the current revision.".into(),
+                COMPILATION_INPUTS_CHANGED.into(),
             );
         }
         if drift.incomplete {
-            assessment.advisories.push("Compilation input recheck was incomplete.".into());
+            assessment.advisories.push(COMPILATION_RECHECK_INCOMPLETE.into());
         }
     }
     if let Some(advisory) = changed_tests_advisory(&changed_tests.changed) {
@@ -208,9 +225,9 @@ async fn assess_completion_state(
     }
     if !changed_tests.possible.is_empty() {
         assessment.advisories.push(format!(
-            "Files matching test naming conventions were modified or deleted; review possible changes to expectations or execution policy. Test changes were not confirmed: {}.",
+            "{TEST_FILES_CHANGED} {}.",
             serde_json::to_string(&changed_tests.possible)
-                .unwrap_or_else(|error| panic!("path inventory is JSON serializable: {error:?}"))
+                .unwrap_or_else(|error| panic!("{PATH_INVENTORY_SERIALIZES}: {error:?}"))
         ));
     }
     if let Some(advisory) = incomplete_test_evidence_advisory(&changed_tests.incomplete) {

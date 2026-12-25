@@ -43,6 +43,8 @@ use tokio::sync::Mutex;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) const MCP_PROJECTION_GATE_OPEN: &str = "MCP projection semaphore is never closed";
+
 pub(crate) struct SessionServices {
     /// The sole atomically published MCP runtime generation.
     pub(crate) mcp_runtime: Arc<ArcSwapOption<McpRuntimeSnapshot>>,
@@ -270,7 +272,7 @@ impl SessionServices {
             .mcp_projection_lock
             .acquire()
             .await
-            .expect("MCP projection semaphore is never closed");
+            .expect(MCP_PROJECTION_GATE_OPEN);
         self.mcp_startup_cancellation_token.lock().await.cancel();
         let mut managers = lock_recovering_poison(&self.mcp_shutdown_managers).clone();
         if let Some(runtime) = self.mcp_runtime.load_full() {

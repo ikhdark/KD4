@@ -18,6 +18,11 @@ use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ResponseItem;
 use codex_tools::CanonicalToolResult;
 use codex_utils_output_truncation::approx_token_count;
+use crate::stable_context::UNSETTLED_TOOLS_ITEM_ID_BASE;
+
+const UNSETTLED_TOOLS_INSTRUCTION: &str =
+    "Missing or ambiguous results do not establish execution, success or rollback. Check retained evidence and actual state before considering retry.";
+pub(crate) const UNREAD_TOOL_OUTPUT_KIND: &str = "compaction_unread_tool_output";
 
 pub(crate) async fn prepare_remote_task_input_checkpoint(
     sess: &Session,
@@ -105,10 +110,10 @@ fn retain_unknown_tool_outcomes(source: &[ResponseItem], retained: &mut Vec<Resp
         "unresolved_count": count,
         "omitted_count": count - operations.len(),
         "operations": operations,
-        "instruction": "Missing or ambiguous results do not establish execution, success or rollback. Check retained evidence and actual state before considering retry.",
+        "instruction": UNSETTLED_TOOLS_INSTRUCTION,
     }).to_string();
     retained.push(ResponseItem::Message {
-        id: Some(codex_protocol::ResponseItemId::new("msg_sctx_unsettled_tools")),
+        id: Some(codex_protocol::ResponseItemId::new(UNSETTLED_TOOLS_ITEM_ID_BASE)),
         role: "developer".into(),
         content: vec![ContentItem::InputText { text }],
         phase: None,
@@ -223,7 +228,7 @@ pub(crate) async fn bound_compaction_tool_outputs(
             serde_json::json!({"items": [&items[index]]}),
         )).await?;
         let pin = serde_json::json!({
-            "kind": "compaction_unread_tool_output",
+            "kind": UNREAD_TOOL_OUTPUT_KIND,
             "unresolved": true,
             "effects_state": "unknown",
             "outcome_unknown": true,

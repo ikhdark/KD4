@@ -1,4 +1,9 @@
 use super::*;
+use crate::stable_context::UNSETTLED_TOOLS_ITEM_ID_BASE;
+use crate::tool_history::UNSETTLED_TOOLS_LOCATOR_PREFIX;
+
+const UNSETTLED_TOOLS_GUIDANCE: &str =
+    "Handler return is not durable result delivery. These retained invocations have no available durable result; they may or may not have executed. Inspect affected targets before retrying. Null environment means the resolved environment was not recorded. Arguments are deliberately redacted. If omitted_count is nonzero, use read_file with the recovery_path and omit environment_id; this reads retained history, never repeats an operation.";
 
 /// Recovery is derived from the existing durable invocation/result stream, not
 /// handler-return notifications. A crash after effects but before result append
@@ -14,14 +19,14 @@ pub(in crate::session) fn unsettled_tool_recovery_notice(
     }
     Some(ResponseItem::Message {
         id: Some(codex_protocol::ResponseItemId::new(
-            "msg_sctx_unsettled_tools",
+            UNSETTLED_TOOLS_ITEM_ID_BASE,
         )),
         role: "developer".into(),
         phase: None,
         internal_chat_message_metadata_passthrough: None,
         content: vec![ContentItem::InputText {
             text: format!(
-                "<unsettled_tool_recovery>\n{page}\nHandler return is not durable result delivery. These retained invocations have no available durable result; they may or may not have executed. Inspect affected targets before retrying. Null environment means the resolved environment was not recorded. Arguments are deliberately redacted. If omitted_count is nonzero, use read_file with the recovery_path and omit environment_id; this reads retained history, never repeats an operation.\n</unsettled_tool_recovery>",
+                "<unsettled_tool_recovery>\n{page}\n{UNSETTLED_TOOLS_GUIDANCE}\n</unsettled_tool_recovery>",
             ),
         }],
     })
@@ -37,7 +42,7 @@ pub(in crate::session) fn unsettled_tool_recovery_page(
     let next = offset.saturating_add(operations.len());
     serde_json::json!({"operations": operations, "unresolved_count": count,
         "offset": offset, "omitted_count": count.saturating_sub(next),
-        "recovery_path": (next < count).then(|| format!("context:unsettled-tools/{next}"))})
+        "recovery_path": (next < count).then(|| format!("{UNSETTLED_TOOLS_LOCATOR_PREFIX}{next}"))})
 }
 
 /// A stable world-state baseline may not write TurnContext before live work.

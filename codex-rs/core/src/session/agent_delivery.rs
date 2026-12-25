@@ -8,6 +8,13 @@ use crate::agent::status::is_final;
 use crate::agent_communication::AgentCommunicationContext;
 use crate::agent_communication::AgentCommunicationKind;
 
+const COMPLETION_STATE_NOT_RETAINED: &str =
+    "failed to retain parent completion delivery recovery state";
+const INTERRUPTED_EFFECTS: &str = "turn interrupted; partial effects may remain.";
+const PEER_MAIL_STILL_QUEUED: &str =
+    "non-progress peer messages still queued; receiver use not established. Recover /pending_peer_mail in Full result recovery before integration.";
+const RECOVER_CHILD_OUTCOME: &str = "to recover the retained outcome; do not re-execute the child.";
+
 impl Session {
     pub(super) async fn terminal_dispatch_status(
         &self,
@@ -87,7 +94,7 @@ impl Session {
             if let Some(binding) = turn_context.agent_task_binding.get().and_then(Option::as_ref) {
                 if let Err(error) = task_coordinator
                     .record_host_completion_observation(binding, self.thread_id, &turn_context.sub_id,
-                        format!("Host terminal boundary for turn {}: turn interrupted; partial effects may remain.", turn_context.sub_id), None).await
+                        format!("Host terminal boundary for turn {}: {INTERRUPTED_EFFECTS}", turn_context.sub_id), None).await
                 {
                     warn!(target: "codex_core::session", %error, "failed to retain interrupted host terminal boundary");
                     return false;
@@ -233,7 +240,7 @@ impl Session {
                 diagnostics.push('\n');
             }
             diagnostics.push_str(&format!(
-                "{} non-progress peer messages still queued; receiver use not established. Recover /pending_peer_mail in Full result recovery before integration.",
+                "{} {PEER_MAIL_STILL_QUEUED}",
                 peers.len(),
             ));
         }
@@ -270,7 +277,7 @@ impl Session {
                         )
                         .await
                 {
-                    warn!(target: "codex_core::session", %recovery_error, "failed to retain parent completion delivery recovery state");
+                    warn!(target: "codex_core::session", %recovery_error, "{COMPLETION_STATE_NOT_RETAINED}");
                 }
                 return false;
             }
@@ -302,7 +309,7 @@ impl Session {
                 .and_then(Option::as_ref)
             {
                 let summary = format!(
-                    "Automatic completion delivery to parent {parent_thread_id} failed. Read agent_task({{\"operation\":\"get\",\"arguments\":{{\"assignment_id\":\"{}\",\"attempt_id\":\"{}\"}}}}) to recover the retained outcome; do not re-execute the child.",
+                    "Automatic completion delivery to parent {parent_thread_id} failed. Read agent_task({{\"operation\":\"get\",\"arguments\":{{\"assignment_id\":\"{}\",\"attempt_id\":\"{}\"}}}}) {RECOVER_CHILD_OUTCOME}",
                     binding.assignment_id, binding.attempt_id,
                 );
                 if let Err(error) = self
@@ -318,7 +325,7 @@ impl Session {
                     )
                     .await
                 {
-                    warn!(target: "codex_core::session", %error, "failed to retain parent completion delivery recovery state");
+                    warn!(target: "codex_core::session", %error, "{COMPLETION_STATE_NOT_RETAINED}");
                 }
             }
             return false;
