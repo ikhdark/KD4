@@ -41,7 +41,6 @@ members = [
     "http-client",
     "exec",
     "file-system",
-    "exec-server-protocol",
     "exec-server",
     "execpolicy",
     "ext/builtins",
@@ -145,7 +144,6 @@ codex-runtime-config = { path = "runtime-config" }
 codex-core-plugins = { path = "core-plugins" }
 codex-exec = { path = "exec" }
 codex-file-system = { path = "file-system" }
-codex-exec-server-protocol = { path = "exec-server-protocol" }
 codex-exec-server = { path = "exec-server" }
 codex-execpolicy = { path = "execpolicy" }
 codex-extension-api = { path = "ext/extension-api" }

@@ -69,7 +69,7 @@ pub(crate) async fn capture(
 /// non-UTF-8 cwd would panic every tool call. A UTF-8 path keeps its exact
 /// string form (existing configuration digests are unchanged); any other path
 /// becomes a distinct escaped-debug identity.
-fn path_json(path: &std::path::Path) -> serde_json::Value {
+pub(super) fn path_json(path: &std::path::Path) -> serde_json::Value {
     match path.to_str() {
         Some(text) => serde_json::Value::String(text.to_owned()),
         None => serde_json::json!({ "non_utf8_path": format!("{path:?}") }),

@@ -1657,14 +1657,11 @@ name = "codex-exec-server"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
- "codex-exec-server-protocol",
  "codex-file-system",
  "codex-git-utils",
  "codex-protocol",
  "codex-utils-absolute-path",
  "codex-utils-path-uri",
- "serde",
- "serde_json",
  "sha2",
  "thiserror 2.0.21",
  "tokio",
@@ -1672,13 +1669,6 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.101.0",
-]
-
-[[package]]
-name = "codex-exec-server-protocol"
-version = "0.0.0"
-dependencies = [
- "serde",
 ]
 
 [[package]]

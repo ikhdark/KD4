@@ -214,7 +214,8 @@ impl<'a> IncludedContent<'a> {
                     && object.get("effective_capabilities").is_some_and(Value::is_object);
                 if spawn_capabilities {
                     // Prefer the whole literal snapshot. Per-assignment revisions
-                    // can differ even when the backend report is identical.
+                    // can differ even when the backend report is identical. Only
+                    // history from before the report was dropped still carries one.
                     let snapshot = &mut object["effective_capabilities"];
                     let text = snapshot.to_string();
                     let mut origin = location.clone();

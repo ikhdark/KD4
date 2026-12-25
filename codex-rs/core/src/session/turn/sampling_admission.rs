@@ -264,7 +264,6 @@ pub(super) async fn prepare_callback(
                     codex_file_system::FileSystemSandboxContext::default(),
                     crate::tools::handlers::backend_capabilities::turn_configuration(&turn_context)
                         .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?,
-                    codex_exec_server::CapabilityQuery::default(),
                     true,
                     &cancellation_token,
                 )

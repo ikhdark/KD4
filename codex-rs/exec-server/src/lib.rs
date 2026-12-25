@@ -1,4 +1,3 @@
-mod capabilities;
 mod environment;
 mod error;
 mod executable_lookup;
@@ -6,8 +5,6 @@ mod local_file_system;
 mod regular_file;
 mod resolved_capability;
 mod runtime_paths;
-
-use codex_exec_server_protocol as protocol;
 
 pub use codex_file_system::CopyOptions;
 pub use codex_file_system::CreateDirectoryOptions;
@@ -50,9 +47,5 @@ pub use local_file_system::LocalFileSystem;
 pub use codex_file_system::is_guarded_path_mismatch;
 pub use codex_file_system::is_patch_parent_recovery_required;
 pub use local_file_system::MAX_READ_FILE_BYTES;
-pub use protocol::CapabilityManifest;
-pub use protocol::CapabilityQuery;
-pub use protocol::CapabilityReport;
-pub use protocol::CapabilitySupport;
 pub use resolved_capability::ResolvedSelectedCapabilityRoot;
 pub use runtime_paths::ExecServerRuntimePaths;

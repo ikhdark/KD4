@@ -67,6 +67,6 @@ pub(crate) async fn worker_startup_preflight(
             approval_policy: config.permissions.approval_policy.value(),
             validation_mode: config.validation_mode,
         })?,
-        codex_exec_server::CapabilityQuery::default(), true, cancellation,
+        true, cancellation,
     ).await
 }

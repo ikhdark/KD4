@@ -64,25 +64,8 @@ impl Environment {
             .map_err(|error| ExecServerError::Protocol(error.to_string()))
     }
 
-    /// Fresh advisory support from the local owners, never an admission decision.
-    pub async fn capability_report(
-        &self,
-        query: crate::CapabilityQuery,
-    ) -> Result<crate::CapabilityReport, ExecServerError> {
-        query.validate().map_err(|error| ExecServerError::Protocol(error.into()))?;
-        use crate::protocol::*;
-        let methods = [
-            EXEC_METHOD, EXEC_OWNED_METHOD, EXEC_READ_METHOD, EXEC_WRITE_METHOD,
-            EXEC_CLOSE_STDIN_METHOD, EXEC_SIGNAL_METHOD, EXEC_TERMINATE_METHOD,
-            CAPABILITY_MANIFEST_METHOD, LOOKUP_EXECUTABLE_METHOD,
-            LOOKUP_EXECUTABLES_METHOD, FS_LOOKUP_BATCH_METHOD,
-            FS_READ_FILE_METHOD, FS_READ_FILE_BOUNDED_METHOD, FS_READ_FILE_RANGE_METHOD,
-            FS_CHECKSUM_FILE_METHOD, FS_WRITE_FILE_METHOD, FS_CREATE_DIRECTORY_METHOD,
-            FS_GET_METADATA_METHOD, FS_CANONICALIZE_METHOD, FS_READ_DIRECTORY_METHOD,
-            FS_WALK_METHOD, FS_REMOVE_METHOD, FS_COPY_METHOD, FS_MUTATE_FILE_IF_MATCHES_METHOD,
-        ].into_iter().map(str::to_string).collect();
-        let manifest = crate::capabilities::manifest(&self.runtime_paths, "codex-native", methods, false)?;
-        Ok(crate::CapabilityReport::new(Some(manifest), query))
+    pub fn runtime_paths(&self) -> &ExecServerRuntimePaths {
+        &self.runtime_paths
     }
 
     /// Opaque identity used to scope reusable approvals to this instance.

@@ -1,21 +1,24 @@
 //! Owns the revision that identifies a turn's effective configuration.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
-use codex_exec_server::CapabilityQuery;
 use serde_json::json;
 use sha2::Digest;
 
 use crate::FunctionCallError;
+use crate::tools::operation_history::path_json;
+
+/// Stable for this process, so a restart changes every revision.
+static PROCESS_INSTANCE: LazyLock<uuid::Uuid> = LazyLock::new(uuid::Uuid::new_v4);
 
 /// One identity owner for discovery, startup admission and generation rechecks.
-/// The real filesystem operation enforces permissions; the manifest never does.
+/// The real filesystem operation enforces permissions; the snapshot never does.
 pub(crate) async fn effective_snapshot(
     environment: &crate::session::turn_context::TurnEnvironment,
     cwd: &codex_utils_path_uri::PathUri,
     sandbox: codex_exec_server::FileSystemSandboxContext,
     configuration: serde_json::Value,
-    query: CapabilityQuery,
     validate_workspace: bool,
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> Result<serde_json::Value, FunctionCallError> {
@@ -28,10 +31,8 @@ pub(crate) async fn effective_snapshot(
                 return Err(FunctionCallError::RespondToModel("workspace preflight requires an accessible directory".into()));
             }
         }
-        let capabilities = environment.environment.capability_report(query).await
-            .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
         let configuration = json!({
-            "backend_revision": capabilities.manifest.as_ref().map(|manifest| &manifest.revision),
+            "backend_revision": backend_revision(environment.environment.runtime_paths())?,
             "environment_id": environment.environment_id,
             "owner_id": environment.owner_id(), "cwd": cwd,
             "sandbox": sandbox, "effective": configuration,
@@ -43,7 +44,7 @@ pub(crate) async fn effective_snapshot(
             "configuration_revision":configuration_revision,
             "effective_configuration": configuration,
             "workspace_checked": validate_workspace,
-            "advisory_only":true, "capabilities":capabilities,
+            "advisory_only":true,
         }))
     };
     tokio::select! {
@@ -51,6 +52,22 @@ pub(crate) async fn effective_snapshot(
         _ = cancellation.cancelled() => Err(FunctionCallError::RespondToModel("capability preflight cancelled".into())),
         result = work => result,
     }
+}
+
+/// Binds this process, its version, its directory and the helper it launches.
+fn backend_revision(
+    runtime_paths: &codex_exec_server::ExecServerRuntimePaths,
+) -> Result<String, FunctionCallError> {
+    let cwd = std::env::current_dir()
+        .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
+    configuration_identity(&json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "process_instance": *PROCESS_INSTANCE,
+        "operating_system": std::env::consts::OS,
+        "architecture": std::env::consts::ARCH,
+        "cwd": path_json(&cwd),
+        "helper_executable": path_json(runtime_paths.codex_self_exe.as_path()),
+    }))
 }
 
 fn configuration_identity(value: &impl serde::Serialize) -> Result<String, FunctionCallError> {
