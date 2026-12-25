@@ -6,6 +6,10 @@ mod command_scope;
 pub use command_scope::CommandScope;
 pub use command_scope::check_only;
 pub use command_scope::command_scope;
+pub(crate) use command_scope::cargo_verb_runs;
+pub(crate) use command_scope::is_cargo;
+pub(crate) use command_scope::is_interpreter;
+pub(crate) use command_scope::tool_name;
 
 /// Maximum authority of a recorded disposition. Even a current, authentic
 /// binding never establishes semantic correctness or integrated acceptance.

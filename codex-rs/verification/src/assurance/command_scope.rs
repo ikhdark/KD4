@@ -11,32 +11,71 @@ pub enum CommandScope {
     StaticAnalysis,
     Git,
     Launcher,
+    /// Cargo asked about packages or itself, without building anything.
+    CargoQuery,
+    /// Cargo builds repository code and runs it.
+    CargoRun,
+    /// A language runtime given a script or inline code.
+    Interpreter,
     Unclassified,
 }
 
 pub fn check_only(program: &str, args: &[String]) -> bool {
-    command_scope(program, args) != CommandScope::Unclassified
-}
-
-pub fn command_scope(program: &str, args: &[String]) -> CommandScope {
     use CommandScope::*;
 
+    match command_scope(program, args) {
+        Compilation | Syntax | StaticAnalysis | Git | Launcher | CargoQuery => true,
+        CargoRun | Interpreter | Unclassified => false,
+    }
+}
+
+/// The lowercase name a program path starts, without a Windows program extension.
+pub(crate) fn tool_name(program: &str) -> String {
     let name = program
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or_default()
         .trim_end_matches(['.', ' '])
         .to_ascii_lowercase();
-    let tool = name
-        .rsplit_once('.')
-        .map_or(name.as_str(), |(stem, ext)| match ext {
-            "exe" | "cmd" | "bat" | "com" => stem,
-            _ => name.as_str(),
-        });
+    match name.rsplit_once('.') {
+        Some((stem, "exe" | "cmd" | "bat" | "com")) => stem.to_owned(),
+        _ => name,
+    }
+}
+
+pub(crate) fn is_cargo(tool: &str) -> bool {
+    matches!(tool, "cargo" | "cargo-real")
+}
+
+/// Whether a Cargo verb builds repository code and then runs it.
+pub(crate) fn cargo_verb_runs(verb: &str) -> bool {
+    cargo_verb_tests(verb) || matches!(verb, "run" | "r" | "fuzz")
+}
+
+fn cargo_verb_tests(verb: &str) -> bool {
+    matches!(verb, "bench" | "test" | "t" | "nextest")
+}
+
+fn is_python(tool: &str) -> bool {
+    tool == "py"
+        || tool
+            .strip_prefix("python")
+            .is_some_and(|suffix| suffix.bytes().all(|c| c.is_ascii_digit() || c == b'.'))
+}
+
+pub(crate) fn is_interpreter(tool: &str) -> bool {
+    is_python(tool) || matches!(tool, "node" | "deno" | "bun" | "ruby" | "php" | "lua")
+}
+
+pub fn command_scope(program: &str, args: &[String]) -> CommandScope {
+    use CommandScope::*;
+
+    let tool = tool_name(program);
+    let tool = tool.as_str();
     let first = args.first().map(String::as_str);
     match tool {
         "git" | "git-diff" | "git-status" | "git-log" | "git-show" | "git-rev-parse" => Git,
-        "cargo" | "cargo-real" => cargo_scope(args),
+        _ if is_cargo(tool) => cargo_scope(args),
         "rustc" | "rustdoc" | "tsc" | "vue-tsc" | "javac" | "kotlinc" | "cl" | "clang"
         | "clang++" | "clang-cl" | "cc" | "c++" | "gcc" | "g++" | "csc" | "msbuild" | "ninja"
         | "sccache" | "ccache" => Compilation,
@@ -51,13 +90,7 @@ pub fn command_scope(program: &str, args: &[String]) -> CommandScope {
         "go" if first.is_some_and(|arg| arg.starts_with("-C")) => Launcher,
         "dotnet" if matches!(first, Some("build" | "publish" | "msbuild")) => Compilation,
         "cmake" if first == Some("--build") => Compilation,
-        "py" | "python" => python_scope(args),
-        _ if tool
-            .strip_prefix("python")
-            .is_some_and(|suffix| suffix.bytes().all(|c| c.is_ascii_digit() || c == b'.')) =>
-        {
-            python_scope(args)
-        }
+        _ if is_python(tool) => python_scope(args),
         "just" | "make" | "task" | "npm" | "pnpm" | "yarn" | "bun" => {
             let target = match first {
                 Some("run" | "run-script") => args.get(1).map(String::as_str),
@@ -70,7 +103,7 @@ pub fn command_scope(program: &str, args: &[String]) -> CommandScope {
                 ) => Compilation,
                 Some("check" | "lint" | "fmt-check" | "clippy") => StaticAnalysis,
                 Some("exec" | "x" | "dlx" | "run-lane") => Launcher,
-                _ if tool == "bun" => Unclassified,
+                _ if tool == "bun" => Interpreter,
                 // A package script, recipe or command selected after global
                 // options is not an authenticated application identity.
                 _ => Launcher,
@@ -80,6 +113,7 @@ pub fn command_scope(program: &str, args: &[String]) -> CommandScope {
         // owner. The wrapper itself is not the bound application's identity.
         "env" | "exec" | "command" | "time" | "rustup" | "uv" | "npx" | "bunx" | "powershell"
         | "pwsh" | "cmd" | "sh" | "bash" | "zsh" => Launcher,
+        _ if is_interpreter(tool) => Interpreter,
         _ => Unclassified,
     }
 }
@@ -101,20 +135,17 @@ fn cargo_scope(args: &[String]) -> CommandScope {
             {
                 let _ = args.next();
             }
+            "--version" | "-V" => return CargoQuery,
             arg if arg.starts_with(['+', '-']) => {}
             "build" | "b" | "check" | "c" | "rustc" | "rustdoc" | "doc" => return Compilation,
             "clippy" | "fmt" | "shear" | "fix" => return StaticAnalysis,
-            "bench" | "test" | "t" | "nextest" => {
-                return if args
+            "metadata" | "tree" | "fetch" | "update" | "search" | "info" | "clean" | "add"
+            | "remove" | "vendor" | "pkgid" => return CargoQuery,
+            verb if cargo_verb_tests(verb)
+                && args.by_ref()
                     .take_while(|arg| *arg != "--")
-                    .any(|arg| arg == "--no-run")
-                {
-                    Compilation
-                } else {
-                    Unclassified
-                };
-            }
-            "run" | "r" | "fuzz" => return Unclassified,
+                    .any(|arg| arg == "--no-run") => return Compilation,
+            verb if cargo_verb_runs(verb) => return CargoRun,
             _ => return Launcher,
         }
     }
@@ -128,7 +159,7 @@ fn node_scope(args: &[String]) -> CommandScope {
     while let Some(arg) = args.next() {
         match arg {
             "--check" | "-c" => return Syntax,
-            "--" => return args.next().map_or(Unclassified, node_script),
+            "--" => return args.next().map_or(Interpreter, node_script),
             "-" | "-e" | "--eval" | "-p" | "--print" => break,
             "--run" => return Launcher,
             flag if flag.starts_with("--run=") => return Launcher,
@@ -148,7 +179,7 @@ fn node_scope(args: &[String]) -> CommandScope {
             script => return node_script(script),
         }
     }
-    Unclassified
+    Interpreter
 }
 
 fn node_script(script: &str) -> CommandScope {
@@ -166,7 +197,7 @@ fn node_script(script: &str) -> CommandScope {
     {
         CommandScope::StaticAnalysis
     } else {
-        CommandScope::Unclassified
+        CommandScope::Interpreter
     }
 }
 
@@ -195,7 +226,7 @@ fn python_scope(args: &[String]) -> CommandScope {
                         Some("py_compile" | "compileall") => Compilation,
                         Some("json.tool") => Syntax,
                         Some("mypy" | "pylint" | "ruff") => StaticAnalysis,
-                        _ => Unclassified,
+                        _ => Interpreter,
                     };
                 }
             }
@@ -207,5 +238,5 @@ fn python_scope(args: &[String]) -> CommandScope {
             }
         }
     }
-    Unclassified
+    Interpreter
 }

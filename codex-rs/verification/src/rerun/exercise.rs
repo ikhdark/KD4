@@ -4,7 +4,11 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::assurance::CommandScope;
+use crate::assurance::cargo_verb_runs;
 use crate::assurance::command_scope;
+use crate::assurance::is_cargo;
+use crate::assurance::is_interpreter;
+use crate::assurance::tool_name;
 
 /// What a command shows about repository code.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -45,21 +49,6 @@ fn script(path: &str) -> bool {
     )
 }
 
-fn tool(program: &str) -> String {
-    Path::new(program)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-}
-
-fn interpreter(tool: &str) -> bool {
-    matches!(
-        tool,
-        "node" | "deno" | "bun" | "python" | "python3" | "py" | "ruby" | "php" | "lua"
-    )
-}
-
 /// Installed tools that read files and never run them.
 fn reader(tool: &str) -> bool {
     matches!(
@@ -72,24 +61,25 @@ pub fn exercise(command: &[String], cwd: &Path) -> Exercise {
     let Some((program, args)) = command.split_first() else {
         return Exercise::None;
     };
-    let tool = tool(program);
+    let tool = tool_name(program);
     match command_scope(program, args) {
         CommandScope::Compilation
         | CommandScope::Syntax
         | CommandScope::StaticAnalysis
-        | CommandScope::Git => return Exercise::None,
+        | CommandScope::Git
+        | CommandScope::CargoQuery => return Exercise::None,
         CommandScope::Launcher => return launcher(&tool, args),
+        CommandScope::CargoRun => return Exercise::Source,
+        CommandScope::Interpreter => {
+            let file = args.iter().find(|arg| !arg.starts_with('-') && script(arg));
+            // Inline code can import repository modules without naming them here.
+            return file.map_or(Exercise::Unknown, |file| Exercise::File {
+                path: cwd.join(file),
+                built: false,
+            });
+        }
         CommandScope::Unclassified if reader(&tool) => return Exercise::None,
-        CommandScope::Unclassified if tool == "cargo" => return Exercise::Source,
         CommandScope::Unclassified => {}
-    }
-    if interpreter(&tool) {
-        let file = args.iter().find(|arg| !arg.starts_with('-') && script(arg));
-        // Inline code can import repository modules without naming them here.
-        return file.map_or(Exercise::Unknown, |file| Exercise::File {
-            path: cwd.join(file),
-            built: false,
-        });
     }
     let mut path = cwd.join(program);
     if path.extension().is_none() {
@@ -108,31 +98,6 @@ fn launcher(tool: &str, args: &[String]) -> Exercise {
     match tool {
         "cmd" | "pwsh" | "powershell" | "sh" | "bash" | "zsh" | "env" | "exec" | "command"
         | "time" | "rustup" => {}
-        "cargo" => {
-            let packages = |arg: &String| {
-                matches!(
-                    arg.as_str(),
-                    "metadata"
-                        | "tree"
-                        | "fetch"
-                        | "update"
-                        | "search"
-                        | "info"
-                        | "clean"
-                        | "add"
-                        | "remove"
-                        | "vendor"
-                        | "pkgid"
-                        | "--version"
-                        | "-V"
-                )
-            };
-            return if args.iter().any(packages) {
-                Exercise::None
-            } else {
-                Exercise::Unknown
-            };
-        }
         _ => return Exercise::Unknown,
     }
     let words = args
@@ -141,18 +106,19 @@ fn launcher(tool: &str, args: &[String]) -> Exercise {
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>();
     let runs = words.iter().enumerate().any(|(at, word)| {
-        let name = self::tool(word);
+        let name = tool_name(word);
         let next = words.get(at + 1).copied().unwrap_or_default();
         extension(word) == "exe"
-            && !matches!(name.as_str(), "git" | "cargo" | "rustc")
+            && !is_cargo(&name)
+            && !matches!(name.as_str(), "git" | "rustc")
             && !reader(&name)
             || script(word)
-            || interpreter(&name)
+            || is_interpreter(&name)
             || matches!(
                 name.as_str(),
                 "npm" | "npx" | "pnpm" | "yarn" | "just" | "make" | "dotnet"
             )
-            || name == "cargo" && matches!(next, "run" | "r" | "test" | "t" | "nextest" | "bench")
+            || is_cargo(&name) && cargo_verb_runs(next)
     });
     if runs {
         Exercise::Unknown
