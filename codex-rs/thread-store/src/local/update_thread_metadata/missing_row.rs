@@ -7,12 +7,12 @@ use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionSource;
 use codex_rollout::read_session_meta_line;
 use codex_rollout::state_integration::apply_archive_hint;
+use codex_rollout::state_integration::normalize_cwd_for_state_db;
 use codex_state::ThreadMetadataBuilder;
 
 use crate::ThreadMetadataPatch;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
-use super::normalize_cwd;
 use super::super::LocalThreadStore;
 
 pub(super) async fn metadata_for_missing_sqlite_row(
@@ -35,7 +35,7 @@ pub(super) async fn metadata_for_missing_sqlite_row(
                 message: format!("rollout identity mismatch: expected {thread_id}, found {}", metadata.id),
             });
         }
-        metadata.cwd = normalize_cwd(metadata.cwd);
+        metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);
         apply_archive_hint(&mut metadata.archived_at, archived_only, metadata.updated_at);
         return Ok(metadata);
     }
@@ -55,7 +55,7 @@ pub(super) async fn metadata_for_missing_sqlite_row(
     builder.agent_nickname = patch.agent_nickname.clone().flatten();
     builder.agent_role = patch.agent_role.clone().flatten();
     builder.agent_path = patch.agent_path.clone().flatten();
-    builder.cwd = patch.cwd.clone().map(normalize_cwd).unwrap_or_default();
+    builder.cwd = patch.cwd.as_deref().map(normalize_cwd_for_state_db).unwrap_or_default();
     builder.cli_version = patch.cli_version.clone();
     let mut metadata = builder.build();
     apply_archive_hint(&mut metadata.archived_at, archived_only, metadata.updated_at);

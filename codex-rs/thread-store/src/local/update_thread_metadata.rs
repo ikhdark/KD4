@@ -2,14 +2,13 @@
 
 mod missing_row;
 
-use std::path::PathBuf;
-
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::RolloutLine;
 use codex_rollout::read_session_meta_line;
 use codex_rollout::state_integration::apply_archive_hint;
+use codex_rollout::state_integration::normalize_cwd_for_state_db;
 use codex_state::ExplicitThreadGitFields;
 use codex_state::ThreadGitCompatibilityRecord;
 use codex_state::ThreadMetadata;
@@ -514,7 +513,7 @@ async fn apply_metadata_update_with_compatibility(
                     metadata.agent_path = agent_path;
                 }
                 if let Some(cwd) = patch.cwd {
-                    metadata.cwd = normalize_cwd(cwd);
+                    metadata.cwd = normalize_cwd_for_state_db(&cwd);
                 }
                 if let Some(cli_version) = patch.cli_version {
                     metadata.cli_version = cli_version;
@@ -629,8 +628,4 @@ fn needs_rollout_compatibility_update(patch: &ThreadMetadataPatch) -> bool {
 
 fn sqlite_write_error_is_best_effort(err: &ThreadStoreError) -> bool {
     matches!(err, ThreadStoreError::Internal { .. })
-}
-
-fn normalize_cwd(cwd: PathBuf) -> PathBuf {
-    codex_utils_absolute_path::normalize_for_path_comparison(cwd.as_path()).unwrap_or(cwd)
 }
