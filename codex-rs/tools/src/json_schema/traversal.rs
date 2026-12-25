@@ -23,7 +23,7 @@ pub(crate) const VOCABULARY_CHILD_KEYS: [&str; 16] = [
     "unevaluatedProperties",
     "contains",
     "propertyNames",
-    CONTENT_SCHEMA_KEY,
+    "contentSchema",
     "not",
     "if",
     "then",
@@ -32,8 +32,6 @@ pub(crate) const VOCABULARY_CHILD_KEYS: [&str; 16] = [
     "anyOf",
     "oneOf",
 ];
-
-pub(super) const CONTENT_SCHEMA_KEY: &str = "contentSchema";
 
 // The keys below are the subset that tool input schemas can represent.
 

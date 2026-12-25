@@ -7,7 +7,6 @@ use serde_json::Value as JsonValue;
 
 use super::JsonSchemaType;
 use super::schema_type_from_str;
-use super::traversal::CONTENT_SCHEMA_KEY;
 use super::traversal::VOCABULARY_CHILD_KEYS;
 use super::traversal::VOCABULARY_TABLE_KEYS;
 
@@ -106,9 +105,7 @@ fn normalize_schema_keywords(value: &mut JsonValue) {
                 }
             }
         }
-        // A schema inside contentSchema keeps its producer's order: normalizing
-        // it would change the bytes of tool schemas that are already in prompts.
-        for keyword in VOCABULARY_CHILD_KEYS.into_iter().filter(|key| *key != CONTENT_SCHEMA_KEY) {
+        for keyword in VOCABULARY_CHILD_KEYS {
             if let Some(child) = map.get_mut(keyword) {
                 if let JsonValue::Array(children) = child {
                     for child in children {
