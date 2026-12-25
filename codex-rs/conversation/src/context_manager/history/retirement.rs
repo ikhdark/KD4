@@ -11,11 +11,12 @@ use sha2::Sha256;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// Newest generations whose reasoning a context-pressure retirement keeps in
-/// the sampling projection; matches proactive retirement's inline outputs
-/// (`CONTEXT_PRESSURE_KEPT_GENERATIONS`). Failed-summary retirement keeps fewer
-/// outputs inline but writes the same checkpoint, so it keeps this window too.
-const PRESSURE_RETIREMENT_KEPT_REASONING_GENERATIONS: usize = 3;
+/// Newest generations that a context-pressure retirement keeps as the active
+/// working set: the outputs they first consumed stay inline, and their reasoning
+/// stays in the sampling projection. Failed-summary retirement keeps fewer
+/// outputs inline but writes the same checkpoint, so its reasoning keeps this
+/// window too.
+pub const CONTEXT_PRESSURE_KEPT_GENERATIONS: usize = 3;
 const MAX_REASONING_RECEIPTS_PER_CHECKPOINT: usize = 128;
 
 impl ContextManager {
@@ -71,7 +72,7 @@ impl ContextManager {
         generations.push_back(record);
         // Empty spans still count toward the working set, but do not need to
         // survive after they age out of it. Nonempty spans are bounded by history.
-        let old = generations.len().saturating_sub(PRESSURE_RETIREMENT_KEPT_REASONING_GENERATIONS);
+        let old = generations.len().saturating_sub(CONTEXT_PRESSURE_KEPT_GENERATIONS);
         if old > 0 && let Some(index) = generations.iter().take(old).position(|entry| entry.start == entry.end) {
             generations.remove(index);
         }
@@ -89,7 +90,7 @@ impl ContextManager {
             return lifecycle;
         }
         let eligible = self.completed_reasoning_generations.len()
-            .saturating_sub(PRESSURE_RETIREMENT_KEPT_REASONING_GENERATIONS);
+            .saturating_sub(CONTEXT_PRESSURE_KEPT_GENERATIONS);
         if eligible == 0 {
             return lifecycle;
         }

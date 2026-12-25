@@ -15,6 +15,7 @@ mod token_accounting;
 mod tool_call_class;
 
 pub use recording::truncate_function_output_payload;
+pub use retirement::CONTEXT_PRESSURE_KEPT_GENERATIONS;
 
 use crate::context_manager::history::sampling_continuation::SamplingProjectionCacheEntry;
 pub use crate::context_manager::history::restored_images::restored_user_image_projection;

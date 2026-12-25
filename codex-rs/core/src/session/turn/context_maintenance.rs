@@ -54,9 +54,7 @@ pub(super) struct ProjectedPromptPressure {
     pub(super) auto_compact_scope_tokens: i64,
 }
 
-/// Outputs first consumed by the newest generations stay inline as the active
-/// working set when consumed results are retired under context pressure.
-pub(crate) const CONTEXT_PRESSURE_KEPT_GENERATIONS: usize = 3;
+pub(crate) use codex_conversation::context_manager::CONTEXT_PRESSURE_KEPT_GENERATIONS;
 
 /// Whether a compaction may first retire consumed tool results to their
 /// recovery pins, which costs no model request.

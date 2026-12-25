@@ -5,6 +5,7 @@ mod turn_advice;
 
 pub use estimates::estimate_image_bytes;
 pub use estimates::estimate_item_token_count;
+pub use history::CONTEXT_PRESSURE_KEPT_GENERATIONS;
 pub use history::ContextManager;
 pub use history::PreparedPromptInput;
 pub use history::SamplingHistoryExtent;
