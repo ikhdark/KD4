@@ -5,6 +5,11 @@ use serde_json::Value;
 
 use super::wrap_property;
 
+// Shape only: the selected runtime still owns its platform rules and
+// normalizes native paths. POSIX, drive-rooted, UNC and device paths are
+// permitted here; a drive-relative path is never absolute on either OS.
+const ABSOLUTE: &str = r"^(?:/|[A-Za-z]:[\\/]|\\\\(?:[^\\/]+)[\\/](?:[^\\/]+))";
+
 /// Rejects ordinary dot segments in an absolute path. Native verbatim paths keep theirs.
 fn dot_segments() -> Value {
     serde_json::json!({
@@ -19,11 +24,10 @@ fn dot_segments() -> Value {
     })
 }
 
-/// The source path of a hook. Unlike the paths below, its UNC form may name a
-/// server without a share.
+/// The source path of a hook.
 pub(super) fn hook_source_path() -> Value {
     serde_json::json!({
-        "pattern": r"^(?:/|[A-Za-z]:[\\/]|\\\\[^\\/]+(?:[\\/][^\\/]+|$))",
+        "pattern": ABSOLUTE,
         "not": dot_segments(),
         "description": "Absolute output path without ordinary dot segments. The producer normalizes paths on its native platform and preserves native verbatim syntax."
     })
@@ -32,10 +36,6 @@ pub(super) fn hook_source_path() -> Value {
 pub(super) fn constrain_path_contract(name: &str, object: &mut Map<String, Value>) {
     use serde_json::json;
 
-    // Shape only: the selected runtime still owns its platform rules and
-    // normalizes native paths. POSIX, drive-rooted, UNC and device paths are
-    // permitted here; a drive-relative path is never absolute on either OS.
-    const ABSOLUTE: &str = r"^(?:/|[A-Za-z]:[\\/]|\\\\(?:[^\\/]+)[\\/](?:[^\\/]+))";
     let fields: &[&str] = match name {
         "ThreadStartParams" | "ThreadResumeParams" | "ThreadForkParams" | "TurnStartParams" => {
             wrap_property(object, "runtimeWorkspaceRoots", json!({
