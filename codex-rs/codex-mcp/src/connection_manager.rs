@@ -61,6 +61,9 @@ pub use tool_calls::McpInputContractError;
 pub use tool_calls::McpOutputContractError;
 pub use tool_calls::mcp_tool_contract_matches;
 
+const PLUGIN_SERVER_DISABLED: &str = "workspace policy disabled this plugin server";
+const CATALOG_REFRESHING: &str = "MCP negotiated catalog is refreshing";
+
 /// A thin wrapper around a set of running [`codex_rmcp_client::RmcpClient`] instances.
 pub struct McpConnectionManager {
     clients: HashMap<String, AsyncManagedClient>,
@@ -343,7 +346,7 @@ impl McpConnectionManager {
     ) -> Result<(), McpServerCollectionError> {
         let diagnostic = |message| McpServerCollectionError::new(server_name.to_owned(), message);
         if !self.tool_plugin_provenance.admits(server_name) {
-            return Err(diagnostic("workspace policy disabled this plugin server"));
+            return Err(diagnostic(PLUGIN_SERVER_DISABLED));
         }
         let client = self.clients.get(server_name)
             .ok_or_else(|| diagnostic("MCP tool startup is unavailable"))?;
@@ -524,7 +527,7 @@ impl McpConnectionManager {
             .client_by_name(server)
             .await?
             .current_catalog()
-            .ok_or_else(|| anyhow!("MCP negotiated catalog is refreshing"))?
+            .ok_or_else(|| anyhow!(CATALOG_REFRESHING))?
             .server_supports_sandbox_state_meta_capability)
     }
 

@@ -337,15 +337,17 @@ impl AsyncManagedClient {
     }
 }
 
+const STARTUP_FAILED: &str = "MCP startup failed";
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub(crate) enum StartupOutcomeError {
     #[error("MCP startup cancelled")]
     Cancelled,
-    #[error("MCP startup failed: {error}")]
+    #[error("{}: {error}", STARTUP_FAILED)]
     InvalidConfiguration { error: String },
     // We can't store the original error here because anyhow::Error doesn't implement
     // `Clone`.
-    #[error("MCP startup failed: {error}")]
+    #[error("{}: {error}", STARTUP_FAILED)]
     Failed {
         error: String,
         is_timeout: bool,

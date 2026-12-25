@@ -26,6 +26,9 @@ use serde_json::Value as JsonValue;
 use tokio::task::JoinSet;
 use tracing::warn;
 
+const COLLECTION_DEADLINE_EXPIRED: &str = "collection deadline expired";
+const COLLECTION_ITEM_LIMIT_REACHED: &str = "collection item limit reached; retry the unconsumed page";
+
 const MAX_MCP_SERVER_COLLECTION_ERROR_CHARS: usize = 240;
 const MAX_MCP_COLLECTION_PAGES: usize = 100;
 const MAX_MCP_COLLECTION_ITEMS: usize = 10_000;
@@ -68,14 +71,14 @@ where
     let mut completed_pages = 0;
     let failure = loop {
         if !admitted() {
-            return Err(anyhow!("workspace policy disabled this plugin server"));
+            return Err(anyhow!(super::PLUGIN_SERVER_DISABLED));
         }
         if completed_pages == MAX_MCP_COLLECTION_PAGES {
             break "collection page limit reached".to_string();
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            break "collection deadline expired".to_string();
+            break COLLECTION_DEADLINE_EXPIRED.to_string();
         }
         let params = cursor
             .clone()
@@ -84,10 +87,10 @@ where
         let (page_items, next) = match page {
             Ok(Ok(page)) => page,
             Ok(Err(error)) => break sanitize_server_collection_error(error),
-            Err(_) => break "collection deadline expired".to_string(),
+            Err(_) => break COLLECTION_DEADLINE_EXPIRED.to_string(),
         };
         if items.len().saturating_add(page_items.len()) > MAX_MCP_COLLECTION_ITEMS {
-            break "collection item limit reached; retry the unconsumed page".to_string();
+            break COLLECTION_ITEM_LIMIT_REACHED.to_string();
         }
         let stop = stop_after_page(&page_items);
         items.extend(page_items);
@@ -345,7 +348,7 @@ impl McpConnectionManager {
                     .map_err(|err| anyhow!("server unavailable: {err}"))?;
                 let catalog = managed
                     .current_catalog()
-                    .ok_or_else(|| anyhow!("MCP negotiated catalog is refreshing"))?;
+                    .ok_or_else(|| anyhow!(super::CATALOG_REFRESHING))?;
                 if !catalog.server_supports_resources_capability {
                     return Ok(None);
                 }

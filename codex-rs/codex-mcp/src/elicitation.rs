@@ -42,6 +42,9 @@ pub(crate) use response_policy::elicitation_is_rejected_by_policy;
 use response_policy::can_auto_accept_elicitation;
 use response_policy::validate_form_response;
 
+const UNSUPPORTED_FORM_SCHEMA: &str = "invalid or unsupported MCP elicitation form schema";
+const METADATA_NOT_SERIALIZABLE: &str = "failed to serialize MCP elicitation metadata";
+
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
@@ -228,7 +231,7 @@ impl ElicitationRequestRouter {
             .ok_or_else(|| anyhow!("elicitation request not found"))?
             .0
             .send(response)
-            .map_err(|e| anyhow!("failed to send elicitation response: {e:?}"))
+            .map_err(elicitation_response_undelivered)
     }
 }
 
@@ -355,7 +358,7 @@ impl ElicitationRequestManager {
                         let requested_schema = serde_json::to_value(requested_schema)
                             .context("failed to serialize MCP elicitation schema")?;
                         check_input_schema(&requested_schema)
-                            .context("invalid or unsupported MCP elicitation form schema")?;
+                            .context(UNSUPPORTED_FORM_SCHEMA)?;
                         if auto_accept {
                             return Ok(ElicitationResponse {
                                 action: ElicitationAction::Accept,
@@ -367,7 +370,7 @@ impl ElicitationRequestManager {
                             meta: meta
                                 .map(serde_json::to_value)
                                 .transpose()
-                                .context("failed to serialize MCP elicitation metadata")?,
+                                .context(METADATA_NOT_SERIALIZABLE)?,
                             message,
                             requested_schema,
                         }
@@ -381,7 +384,7 @@ impl ElicitationRequestManager {
                         meta: meta
                             .map(serde_json::to_value)
                             .transpose()
-                            .context("failed to serialize MCP elicitation metadata")?,
+                            .context(METADATA_NOT_SERIALIZABLE)?,
                         message,
                         url,
                         elicitation_id,
@@ -410,7 +413,7 @@ impl ElicitationRequestManager {
                             .should_validate_formats(true)
                             .with_retriever(NoExternalSchemaRetrieval)
                             .build(requested_schema)
-                            .map_err(|_| anyhow!("invalid or unsupported MCP elicitation form schema"))?,
+                            .map_err(|_| anyhow!(UNSUPPORTED_FORM_SCHEMA))?,
                     ),
                     ElicitationRequest::Url { .. } | ElicitationRequest::OpenAiForm { .. } => None,
                 };
@@ -478,3 +481,8 @@ impl ElicitationRequestManager {
 
 type ResponderMap =
     HashMap<(String, RequestId), (oneshot::Sender<ElicitationResponse>, CancellationToken)>;
+
+/// The waiter for this elicitation is gone, so its response reached nobody.
+pub fn elicitation_response_undelivered(response: impl std::fmt::Debug) -> anyhow::Error {
+    anyhow!("failed to send elicitation response: {response:?}")
+}

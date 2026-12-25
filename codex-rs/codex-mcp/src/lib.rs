@@ -12,6 +12,7 @@ pub use elicitation::ElicitationLifecycle;
 pub use elicitation::ElicitationRequestRouter;
 pub use elicitation::StartupElicitationHandler;
 pub use elicitation::StartupElicitationRoute;
+pub use elicitation::elicitation_response_undelivered;
 pub use resource_client::McpResourceReadResult;
 pub use rmcp_client::DEFAULT_TOOL_TIMEOUT;
 pub use rmcp_client::MCP_SANDBOX_STATE_META_CAPABILITY;

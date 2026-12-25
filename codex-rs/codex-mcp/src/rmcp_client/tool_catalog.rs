@@ -386,13 +386,9 @@ where
     ))
 }
 
-fn add_plugin_provenance_to_tool(tool: &mut ToolInfo, plugin_names: &[String]) {
-    tool.plugin_display_names = plugin_names.to_vec();
-    if plugin_names.is_empty() {
-        return;
-    }
-
-    let plugin_source_note = if plugin_names.len() == 1 {
+/// Added to the description of every tool that a plugin server offers.
+fn plugin_source_note(plugin_names: &[String]) -> String {
+    if plugin_names.len() == 1 {
         format!("This tool is part of plugin `{}`.", plugin_names[0])
     } else {
         format!(
@@ -403,7 +399,16 @@ fn add_plugin_provenance_to_tool(tool: &mut ToolInfo, plugin_names: &[String]) {
                 .collect::<Vec<_>>()
                 .join(", ")
         )
-    };
+    }
+}
+
+fn add_plugin_provenance_to_tool(tool: &mut ToolInfo, plugin_names: &[String]) {
+    tool.plugin_display_names = plugin_names.to_vec();
+    if plugin_names.is_empty() {
+        return;
+    }
+
+    let plugin_source_note = plugin_source_note(plugin_names);
     let description = tool
         .tool
         .description

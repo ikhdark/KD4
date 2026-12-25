@@ -209,7 +209,7 @@ impl Session {
         if let Some(tx_response) = entry {
             tx_response
                 .send(reply)
-                .map_err(|e| anyhow::anyhow!("failed to send elicitation response: {e:?}"))?;
+                .map_err(codex_mcp::elicitation_response_undelivered)?;
             return Ok(());
         }
 

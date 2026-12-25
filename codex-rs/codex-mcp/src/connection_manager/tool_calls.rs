@@ -12,6 +12,8 @@ use anyhow::anyhow;
 use codex_protocol::mcp::CallToolResult;
 use codex_rmcp_client::ToolCallObservation;
 
+const HOOK_TIMED_OUT: &str = "MCP hook timed out; remote effects may be unknown";
+
 /// Arguments did not match the selected MCP tool's wire contract.
 #[derive(Debug, thiserror::Error)]
 #[error("MCP tool `{server}/{tool}` requires object arguments matching its advertised input schema; no call was sent")]
@@ -98,7 +100,7 @@ impl McpConnectionManager {
         workspace_access: Option<&tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy>>,
     ) -> Result<CallToolResult> {
         if tokio::time::Instant::now() >= deadline {
-            return Err(anyhow!("MCP hook timed out; remote effects may be unknown"));
+            return Err(anyhow!(HOOK_TIMED_OUT));
         }
         let wall_timed_out = AtomicBool::new(false);
         let hook_admitted = || workspace_access.is_none_or(|access| access.borrow().enabled);
@@ -121,7 +123,7 @@ impl McpConnectionManager {
                 // Publish the cause before dropping the call. Ordinary callers
                 // dropping this future never set the flag.
                 wall_timed_out.store(true, Ordering::Relaxed);
-                Err(anyhow!("MCP hook timed out; remote effects may be unknown"))
+                Err(anyhow!(HOOK_TIMED_OUT))
             }
             result = &mut operation => result,
         }
@@ -155,7 +157,7 @@ impl McpConnectionManager {
             let wrapper = &self.clients[server];
             let live = self.with_server_metadata(wrapper.prepare_tool_for_model(contract.clone()));
             if !mcp_tool_contract_matches(expected, &live) {
-                return Err(anyhow!("MCP tool contract for `{server}/{tool}` changed since authorization; no call was sent. Refresh discovery before retrying"));
+                return Err(anyhow!(contract_changed(server, tool)));
             }
         }
         // The two contracts are independent, so the output one compiles while
@@ -215,11 +217,7 @@ impl McpConnectionManager {
             .into_iter()
             .map(serde_json::to_value)
             .collect::<std::result::Result<Vec<_>, _>>()
-            .with_context(|| {
-                format!(
-                    "MCP tool `{server}/{tool}` completed but its content could not be encoded; the call was sent. Check its effects before retrying"
-                )
-            })?;
+            .with_context(|| content_not_encodable(server, tool))?;
 
         let response = CallToolResult {
             content,
@@ -245,4 +243,12 @@ pub fn mcp_tool_contract_matches(sampled: &ToolInfo, live: &ToolInfo) -> bool {
     sampled.server_name == live.server_name
         && sampled.supports_parallel_tool_calls == live.supports_parallel_tool_calls
         && sampled.tool == live.tool
+}
+
+fn contract_changed(server: &str, tool: &str) -> String {
+    format!("MCP tool contract for `{server}/{tool}` changed since authorization; no call was sent. Refresh discovery before retrying")
+}
+
+fn content_not_encodable(server: &str, tool: &str) -> String {
+    format!("MCP tool `{server}/{tool}` completed but its content could not be encoded; the call was sent. Check its effects before retrying")
 }
