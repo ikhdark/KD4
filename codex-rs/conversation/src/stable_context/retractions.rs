@@ -75,7 +75,7 @@ pub fn retractable_markers(history: &[ResponseItem]) -> Vec<&'static str> {
                     }
                 }
             }
-            StableItemState::Ambiguous(kinds) => {
+            StableItemState::Ambiguous(kinds, _) => {
                 for (slot, _, present) in &mut slots {
                     if kinds.contains(&slot.kind()) {
                         // Unknown effective value: retain an explicit retraction.
@@ -104,7 +104,7 @@ pub fn disabled_builtin_retractions(
                     latest.insert(section.entry.slot, section.entry);
                 }
             }
-            StableItemState::Ambiguous(kinds) => ambiguous.extend(kinds),
+            StableItemState::Ambiguous(kinds, _) => ambiguous.extend(kinds),
         }
     }
     let personality_reset = PersonalitySpecInstructions::reset().render();

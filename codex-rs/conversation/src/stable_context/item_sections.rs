@@ -53,7 +53,10 @@ pub(super) fn stable_item_signature(item: &ResponseItem) -> Option<Vec<StableIte
 
 pub(super) enum StableItemState<'a> {
     Parsed(Vec<StableItemSection<'a>>),
-    Ambiguous(HashSet<StableContextKind>),
+    /// A mixed or ambiguous message stays whole. Fail open for its kinds, not
+    /// for independent, well-formed instruction sources. The sections found
+    /// beside the ambiguity remain available for measurement.
+    Ambiguous(HashSet<StableContextKind>, Vec<StableItemSection<'a>>),
 }
 
 pub(super) fn classify_stable_item(item: &ResponseItem) -> StableItemState<'_> {
@@ -106,8 +109,11 @@ pub(super) fn classify_stable_item(item: &ResponseItem) -> StableItemState<'_> {
         });
         content_index += consumed;
     }
+    // Splitting a registered fragment away from images or output text would
+    // alter its model-visible structure. Ordinary assistant/image history
+    // names no kind and remains eligible for projection.
     if ambiguous && !kinds.is_empty() {
-        StableItemState::Ambiguous(kinds)
+        StableItemState::Ambiguous(kinds, signature)
     } else {
         StableItemState::Parsed(signature)
     }

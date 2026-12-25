@@ -73,7 +73,7 @@ fn filter_unchanged_sections(
                     }
                 }
             }
-            StableItemState::Ambiguous(kinds) => {
+            StableItemState::Ambiguous(kinds, _) => {
                 pending_slots.retain(|slot| !kinds.contains(&slot.kind()));
             }
         }
@@ -97,7 +97,7 @@ fn filter_unchanged_sections(
                     }
                     latest.insert(slot, section.entry);
                 },
-                StableItemState::Ambiguous(kinds) => latest.retain(|slot, _| !kinds.contains(&slot.kind())),
+                StableItemState::Ambiguous(kinds, _) => latest.retain(|slot, _| !kinds.contains(&slot.kind())),
             }
             if has_repository_diff {
                 latest.remove(&StableContextSlot::Repository);

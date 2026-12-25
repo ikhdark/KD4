@@ -32,9 +32,8 @@ pub use manifest::StableContextManifest;
 pub use manifest::short_hash;
 
 use classification::StablePayload;
-use classification::classify_stable_text;
-use classification::is_legacy_repository_observation;
-use classification::known_open_marker_kind;
+use crate::stable_context::item_sections::StableItemState;
+use crate::stable_context::item_sections::classify_stable_item;
 use projection::project_items;
 use manifest::component_from_text;
 use manifest::semantic_id;
@@ -268,7 +267,6 @@ fn project_stable_context_inner(
     Option<StableContextManifest>,
 ) {
     let mut occurrences = Vec::new();
-    let mut ambiguous = false;
     let mut ambiguous_kinds = HashSet::new();
     let mut latest_real_user = None;
     let mut user_insertion_by_turn = HashMap::<&str, usize>::new();
@@ -277,83 +275,24 @@ fn project_stable_context_inner(
         let ResponseItem::Message { role, content, .. } = item else {
             continue;
         };
-        let trusted_stable_context = is_trusted_stable_context_item(item);
-        let occurrence_start = occurrences.len();
-        let mut ambiguous_item = false;
-        let mut contains_stable = false;
-        let mut contains_ordinary_user_content = false;
-        let mut contains_unprojectable = false;
-        let mut content_index = 0;
-        while let Some(content_item) = content.get(content_index) {
-            let ContentItem::InputText { text } = content_item else {
-                contains_unprojectable = true;
-                contains_ordinary_user_content = true;
-                content_index += 1;
-                continue;
-            };
-            let classification = if !trusted_stable_context {
-                None
-            } else {
-                classify_stable_text(role, text)
-            };
-            if trusted_stable_context && let Some(classification) = classification {
-                contains_stable = true;
-                let payload_content_index = match classification.payload {
-                    StablePayload::Inline | StablePayload::Removed => None,
-                    StablePayload::FollowingText => {
-                        let Some(ContentItem::InputText { .. }) = content.get(content_index + 1)
-                        else {
-                            ambiguous = true;
-                            ambiguous_item = true;
-                            ambiguous_kinds.insert(classification.slot.kind());
-                            contains_ordinary_user_content = true;
-                            content_index += 1;
-                            continue;
-                        };
-                        Some(content_index + 1)
-                    }
-                };
-                occurrences.push(Occurrence {
-                    item_index,
-                    content_index,
-                    payload_content_index,
-                    slot: classification.slot,
-                    explicitly_removed: classification.payload == StablePayload::Removed,
-                });
-                content_index += 1 + usize::from(payload_content_index.is_some());
-            } else if trusted_stable_context
-                && !is_legacy_repository_observation(role, text)
-                && let Some(kind) = known_open_marker_kind(text)
-            {
-                ambiguous = true;
-                ambiguous_item = true;
-                ambiguous_kinds.insert(kind);
-                contains_ordinary_user_content = true;
-                content_index += 1;
-            } else {
-                contains_ordinary_user_content = true;
-                content_index += 1;
+        let sections = match classify_stable_item(item) {
+            StableItemState::Parsed(sections) => sections,
+            StableItemState::Ambiguous(kinds, sections) => {
+                ambiguous_kinds.extend(kinds);
+                sections
             }
-        }
-        // Splitting a registered fragment away from images or output text
-        // would alter its model-visible structure. Ordinary assistant/image
-        // history remains eligible for projection.
-        if contains_stable && contains_unprojectable {
-            ambiguous = true;
-            ambiguous_item = true;
-        }
-        if ambiguous_item {
-            // A mixed/ambiguous message stays whole. Fail open for its kinds,
-            // not for independent, well-formed instruction sources.
-            ambiguous_kinds.extend(
-                occurrences[occurrence_start..]
-                    .iter()
-                    .map(|item| item.slot.kind()),
-            );
-        }
+        };
+        occurrences.extend(sections.into_iter().map(|section| Occurrence {
+            item_index,
+            content_index: section.content.start,
+            payload_content_index: (section.entry.payload_state == StablePayload::FollowingText)
+                .then_some(section.content.start + 1),
+            slot: section.entry.slot,
+            explicitly_removed: section.entry.payload_state == StablePayload::Removed,
+        }));
         if role == "user"
-            && contains_ordinary_user_content
-            && !trusted_stable_context
+            && !content.is_empty()
+            && !is_trusted_stable_context_item(item)
             && codex_context_fragments::is_user_turn_boundary(item)
         {
             latest_real_user = Some(item_index);
@@ -363,6 +302,7 @@ fn project_stable_context_inner(
         }
     }
 
+    let ambiguous = !ambiguous_kinds.is_empty();
     let target_fail_open = target == StableContextTarget::FailOpen;
     let mut retained_ambiguous = Vec::new();
     if ambiguous && target == StableContextTarget::Sampling {
