@@ -1,8 +1,6 @@
 //! Listing remote marketplaces with their installed state.
 
 use super::GlobalRemotePluginCatalogObservation;
-use super::REMOTE_GLOBAL_MARKETPLACE_DISPLAY_NAME;
-use super::REMOTE_GLOBAL_MARKETPLACE_NAME;
 use super::REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_DISPLAY_NAME;
 use super::REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_NAME;
 use super::REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_DISPLAY_NAME;
@@ -300,8 +298,8 @@ pub async fn fetch_openai_curated_remote_collection_marketplace(
     )?;
 
     build_remote_marketplace(
-        REMOTE_GLOBAL_MARKETPLACE_NAME,
-        REMOTE_GLOBAL_MARKETPLACE_DISPLAY_NAME,
+        scope.marketplace_name(),
+        scope.marketplace_display_name(),
         &directory_plugins,
         &installed_plugins,
         /*include_installed_only*/ false,

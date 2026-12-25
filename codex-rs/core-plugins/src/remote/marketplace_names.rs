@@ -43,9 +43,9 @@ pub enum RemoteMarketplaceSource {
 impl RemoteMarketplaceSource {
     pub(super) fn marketplace_names(self) -> &'static [&'static str] {
         match self {
-            Self::Global => &[REMOTE_GLOBAL_MARKETPLACE_NAME],
-            Self::CreatedByMeRemote => &[REMOTE_CREATED_BY_ME_MARKETPLACE_NAME],
-            Self::WorkspaceDirectory => &[REMOTE_WORKSPACE_MARKETPLACE_NAME],
+            Self::Global => const { &[RemotePluginScope::Global.marketplace_name()] },
+            Self::CreatedByMeRemote => const { &[RemotePluginScope::User.marketplace_name()] },
+            Self::WorkspaceDirectory => const { &[RemotePluginScope::Workspace.marketplace_name()] },
             Self::SharedWithMe => &[
                 REMOTE_WORKSPACE_SHARED_WITH_ME_PRIVATE_MARKETPLACE_NAME,
                 REMOTE_WORKSPACE_SHARED_WITH_ME_UNLISTED_MARKETPLACE_NAME,
@@ -73,7 +73,7 @@ impl RemotePluginScope {
         }
     }
 
-    pub(super) fn marketplace_name(self) -> &'static str {
+    pub(super) const fn marketplace_name(self) -> &'static str {
         match self {
             Self::Global => REMOTE_GLOBAL_MARKETPLACE_NAME,
             Self::User => REMOTE_CREATED_BY_ME_MARKETPLACE_NAME,
@@ -81,7 +81,7 @@ impl RemotePluginScope {
         }
     }
 
-    pub(super) fn marketplace_display_name(self) -> &'static str {
+    pub(super) const fn marketplace_display_name(self) -> &'static str {
         match self {
             Self::Global => REMOTE_GLOBAL_MARKETPLACE_DISPLAY_NAME,
             Self::User => REMOTE_CREATED_BY_ME_MARKETPLACE_DISPLAY_NAME,
@@ -94,10 +94,11 @@ pub(super) fn remote_plugin_canonical_marketplace_name(
     plugin: &RemotePluginDirectoryItem,
 ) -> Result<&'static str, RemotePluginCatalogError> {
     match plugin.scope {
-        RemotePluginScope::Global => Ok(REMOTE_GLOBAL_MARKETPLACE_NAME),
-        RemotePluginScope::User => Ok(REMOTE_CREATED_BY_ME_MARKETPLACE_NAME),
-        RemotePluginScope::Workspace => match workspace_plugin_discoverability(plugin)? {
-            RemotePluginShareDiscoverability::Listed => Ok(REMOTE_WORKSPACE_MARKETPLACE_NAME),
+        scope @ (RemotePluginScope::Global | RemotePluginScope::User) => {
+            Ok(scope.marketplace_name())
+        }
+        scope @ RemotePluginScope::Workspace => match workspace_plugin_discoverability(plugin)? {
+            RemotePluginShareDiscoverability::Listed => Ok(scope.marketplace_name()),
             RemotePluginShareDiscoverability::Private
             | RemotePluginShareDiscoverability::Unlisted => {
                 Ok(REMOTE_WORKSPACE_SHARED_WITH_ME_MARKETPLACE_NAME)
@@ -119,16 +120,16 @@ pub(super) fn workspace_plugin_discoverability(
 
 pub(super) const REMOTE_INSTALLED_MARKETPLACE_DISPLAY_ORDER: [(&str, &str); 6] = [
     (
-        REMOTE_GLOBAL_MARKETPLACE_NAME,
-        REMOTE_GLOBAL_MARKETPLACE_DISPLAY_NAME,
+        RemotePluginScope::Global.marketplace_name(),
+        RemotePluginScope::Global.marketplace_display_name(),
     ),
     (
-        REMOTE_CREATED_BY_ME_MARKETPLACE_NAME,
-        REMOTE_CREATED_BY_ME_MARKETPLACE_DISPLAY_NAME,
+        RemotePluginScope::User.marketplace_name(),
+        RemotePluginScope::User.marketplace_display_name(),
     ),
     (
-        REMOTE_WORKSPACE_MARKETPLACE_NAME,
-        REMOTE_WORKSPACE_MARKETPLACE_DISPLAY_NAME,
+        RemotePluginScope::Workspace.marketplace_name(),
+        RemotePluginScope::Workspace.marketplace_display_name(),
     ),
     (
         REMOTE_WORKSPACE_SHARED_WITH_ME_MARKETPLACE_NAME,
