@@ -2,11 +2,26 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
-use std::process::Stdio;
 use std::time::Duration;
-use std::time::Instant;
+
+use codex_utils_pty::captured_command::BlockingRun;
+use codex_utils_pty::captured_command::CaptureFailure;
+use codex_utils_pty::captured_command::CapturePolicy;
+use codex_utils_pty::captured_command::HelperAdmission;
+use codex_utils_pty::captured_command::HelperConsole;
+use codex_utils_pty::captured_command::HelperDescendants;
+use codex_utils_pty::captured_command::run_blocking;
 
 pub const PWSH_NAME: &str = "pwsh";
+
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const VERSION_PROBE_POLICY: CapturePolicy = CapturePolicy {
+    stdout_limit: 64 * 1024,
+    stderr_limit: None,
+    admission: HelperAdmission::Uncounted,
+    console: HelperConsole::Hidden,
+    descendants: HelperDescendants::OutliveExit(|_| true),
+};
 
 /// Classify the executable name, not a shell selection or a trust decision.
 pub fn is_pwsh_executable(path: impl AsRef<Path>) -> bool {
@@ -59,43 +74,24 @@ fn is_local_drive_path(path: &Path) -> bool {
 pub fn resolve_pwsh() -> io::Result<PathBuf> {
     let executable = installed_pwsh_path()?;
     let mut command = Command::new(&executable);
-    command
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = command.spawn().map_err(|error| {
+    command.arg("--version");
+    let run = BlockingRun { timeout: Some(VERSION_PROBE_TIMEOUT), ..Default::default() };
+    let output = run_blocking(&mut command, &VERSION_PROBE_POLICY, run).map_err(|failure| {
+        let action = match failure {
+            CaptureFailure::Spawn(_) => "start",
+            _ => "verify",
+        };
+        let error = match failure {
+            CaptureFailure::TimedOut { .. } => {
+                io::Error::new(io::ErrorKind::TimedOut, "version probe timed out")
+            }
+            failure => io::Error::from(failure),
+        };
         io::Error::new(
             error.kind(),
-            format!("could not start PowerShell 7 at {}: {error}", executable.display()),
+            format!("could not {action} PowerShell 7 at {}: {error}", executable.display()),
         )
     })?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            status => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let error = status.err().unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::TimedOut, "version probe timed out")
-                });
-                return Err(io::Error::new(
-                    error.kind(),
-                    format!("could not verify PowerShell 7 at {}: {error}", executable.display()),
-                ));
-            }
-        }
-    }
-    let output = child.wait_with_output()?;
     if !output.status.success()
         || !String::from_utf8_lossy(&output.stdout).trim().starts_with("PowerShell 7.")
     {

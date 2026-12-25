@@ -54,6 +54,7 @@ codex-stdio-to-uds = { workspace = true }
 codex-terminal-detection = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
 codex-utils-build-info = { workspace = true }
+codex-utils-pty = { workspace = true }
 crossterm = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
@@ -64,7 +65,6 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 supports-color = { workspace = true }
 sys-locale = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = [
     "io-std",
     "macros",
@@ -88,3 +88,4 @@ windows-sys = { workspace = true, features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { workspace = true }
+tempfile = { workspace = true }

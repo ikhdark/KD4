@@ -1218,6 +1218,7 @@ dependencies = [
  "codex-utils-absolute-path",
  "codex-utils-build-info",
  "codex-utils-cli",
+ "codex-utils-pty",
  "codex-utils-string",
  "crossterm",
  "hex",

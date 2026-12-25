@@ -1,6 +1,5 @@
 //! Owns running a diagnostic command under a deadline.
 
-use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
@@ -8,7 +7,24 @@ use tokio::time::timeout;
 use std::ffi::OsStr;
 use std::process::Command;
 use std::process::Output;
-use std::time::Instant;
+
+use codex_utils_pty::captured_command::BlockingRun;
+use codex_utils_pty::captured_command::CaptureFailure;
+use codex_utils_pty::captured_command::CapturePolicy;
+use codex_utils_pty::captured_command::HelperAdmission;
+use codex_utils_pty::captured_command::HelperConsole;
+use codex_utils_pty::captured_command::HelperDescendants;
+use codex_utils_pty::captured_command::run_blocking;
+
+const DIAGNOSTIC_OUTPUT_LIMIT: u64 = 64 * 1024;
+
+const DIAGNOSTIC_POLICY: CapturePolicy = CapturePolicy {
+    stdout_limit: DIAGNOSTIC_OUTPUT_LIMIT,
+    stderr_limit: Some(DIAGNOSTIC_OUTPUT_LIMIT),
+    admission: HelperAdmission::Uncounted,
+    console: HelperConsole::Shared,
+    descendants: HelperDescendants::OutliveExit(|_| true),
+};
 
 pub(in crate::doctor) async fn command_output_with_timeout(
     mut command: tokio::process::Command,
@@ -84,66 +100,15 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    use std::io::Seek;
-    use std::io::SeekFrom;
-    const MAX_OUTPUT: u64 = 64 * 1024;
-    let run = || -> std::io::Result<Result<Output, String>> {
-        let mut stdout = tempfile::tempfile()?;
-        let mut stderr = tempfile::tempfile()?;
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(stdout.try_clone()?)
-            .stderr(stderr.try_clone()?)
-            .spawn()?;
-        let start = Instant::now();
-        let status = (|| -> std::io::Result<Result<std::process::ExitStatus, String>> {
-            loop {
-                let too_large =
-                    stdout.metadata()?.len() > MAX_OUTPUT || stderr.metadata()?.len() > MAX_OUTPUT;
-                if start.elapsed() >= timeout || too_large {
-                    return Ok(Err(if too_large {
-                        "diagnostic command output limit exceeded".to_string()
-                    } else {
-                        format!(
-                            "diagnostic command {program:?} timed out after {} ms",
-                            timeout.as_millis()
-                        )
-                    }));
-                }
-                if let Some(status) = child.try_wait()? {
-                    return Ok(Ok(status));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        })();
-        let status = match status {
-            Ok(Ok(status)) => status,
-            Ok(Err(err)) => {
-                let _ = child.kill();
-                child.wait()?;
-                return Ok(Err(err));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                child.wait()?;
-                return Err(err);
-            }
-        };
-        stdout.seek(SeekFrom::Start(0))?;
-        stderr.seek(SeekFrom::Start(0))?;
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        stdout.take(MAX_OUTPUT + 1).read_to_end(&mut out)?;
-        stderr.take(MAX_OUTPUT + 1).read_to_end(&mut err)?;
-        if out.len() as u64 > MAX_OUTPUT || err.len() as u64 > MAX_OUTPUT {
-            return Ok(Err("diagnostic command output limit exceeded".to_string()));
-        }
-        Ok(Ok(Output {
-            status,
-            stdout: out,
-            stderr: err,
-        }))
-    };
-    run().map_err(|err| err.to_string())?
+    let mut command = Command::new(program);
+    command.args(args);
+    let run = BlockingRun { timeout: Some(timeout), ..Default::default() };
+    run_blocking(&mut command, &DIAGNOSTIC_POLICY, run).map_err(|failure| match failure {
+        CaptureFailure::TimedOut { .. } => format!(
+            "diagnostic command {program:?} timed out after {} ms",
+            timeout.as_millis()
+        ),
+        CaptureFailure::LimitExceeded { .. } => "diagnostic command output limit exceeded".to_string(),
+        failure => failure.to_string(),
+    })
 }
