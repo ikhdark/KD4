@@ -350,8 +350,6 @@ impl UnifiedExecProcessManager {
         ).await?;
         if let Some(error) = input_error {
             response.error = Some(error);
-            response.validation_receipt_id = None;
-            response.criterion_evidence = None;
         }
         Ok(response)
     }
