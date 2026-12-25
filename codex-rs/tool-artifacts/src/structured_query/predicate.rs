@@ -67,7 +67,7 @@ impl Predicate {
                         .size_limit(MIB)
                         .dfa_size_limit(MIB)
                         .build()
-                        .map_err(|error| invalid_query_regex(error))?,
+                        .map_err(invalid_query_regex)?,
                 );
                 paths.insert(pointer.clone());
             }

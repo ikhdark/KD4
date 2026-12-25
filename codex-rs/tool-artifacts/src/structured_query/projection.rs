@@ -85,7 +85,7 @@ fn alias_returned_container(alias: &str, first: impl std::fmt::Display) -> Strin
 }
 
 fn alias_too_large(alias: &str, first: impl std::fmt::Display, bytes: usize) -> String {
-    format!("select alias {alias} at line {first} returned {bytes} UTF-8 bytes (maximum {}); use {{op:'prefix',pointer,n:160}} for a preview or {{op:'byte_len',pointer}} for the size", MAX_SCALAR_BYTES)
+    format!("select alias {alias} at line {first} returned {bytes} UTF-8 bytes (maximum {MAX_SCALAR_BYTES}); use {{op:'prefix',pointer,n:160}} for a preview or {{op:'byte_len',pointer}} for the size")
 }
 
 pub(super) fn project_fields(
