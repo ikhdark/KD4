@@ -177,6 +177,17 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
         .then_some(Value::Object(projected))
 }
 
+/// Whether `printed_tool_result` may rewrite an object this tool returned. The
+/// runtime asks before it registers a lazy display, so name a tool here when
+/// it gains a projection.
+pub fn has_display_projection(tool: &ToolName) -> bool {
+    tool.namespace.is_some() || tool.name.starts_with("mcp__")
+        || is_read_name(&tool.name) || is_command_name(&tool.name)
+        || matches!(tool.name.as_str(), "update_plan" | "apply_patch" | "inspect_files" | "list_files"
+            | "get_agent_task" | "submit_agent_receipt" | "mcp_resources" | "list_mcp_resources"
+            | "read_mcp_resource")
+}
+
 /// Code Mode printing may use references that are not native schema fields.
 /// Keep the native result and direct response's selector-binding contract intact.
 pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {

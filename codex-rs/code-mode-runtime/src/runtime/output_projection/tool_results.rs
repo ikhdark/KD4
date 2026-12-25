@@ -113,12 +113,7 @@ pub(in crate::runtime) fn tool_result_to_v8<'s>(
     // All structured native results retain extraction identity; only the
     // existing eligible envelopes acquire lazy display recipes.
     let read_tool = codex_code_mode_protocol::is_read_name(&tool.name);
-    let presentation = raw.is_object()
-        && (tool.namespace.is_some() || tool.name.starts_with("mcp__")
-            || read_tool || codex_code_mode_protocol::is_command_name(&tool.name)
-            || matches!(tool.name.as_str(), "update_plan" | "apply_patch" | "inspect_files" | "list_files"
-                | "get_agent_task" | "submit_agent_receipt" | "mcp_resources" | "list_mcp_resources"
-                | "read_mcp_resource"));
+    let presentation = raw.is_object() && codex_code_mode_protocol::has_display_projection(tool);
     let native_owner = tool.namespace.is_none() && scope.get_slot::<RuntimeState>()
         .is_some_and(|state| state.enabled_tools.native_index(&tool.name).is_some());
     let native = json_to_v8(scope, &serde_json::json!({
