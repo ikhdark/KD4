@@ -1,12 +1,17 @@
 //! Owns the scalar projections a query can select.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
 
+use super::Fields;
 use super::Result;
+
+const MAX_SCALAR_BYTES: usize = 8192;
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -73,4 +78,30 @@ pub(super) fn project(expr: &Expression, row: &Value) -> Result<Value> {
             }
         }
     })
+}
+
+pub(super) fn project_fields(
+    select: &BTreeMap<String, Expression>,
+    row: &Value,
+    first: usize,
+) -> Result<Fields> {
+    let mut fields = Fields::new();
+    for (alias, expr) in select {
+        let v = project(expr, row)?;
+        if v.is_object() || v.is_array() {
+            return Err(format!(
+                "select alias {alias} at line {first} returned a container; point to a scalar field or array element"
+            ));
+        }
+        if let Some(s) = v.as_str()
+            && s.len() > MAX_SCALAR_BYTES
+        {
+            return Err(format!(
+                "select alias {alias} at line {first} returned {} UTF-8 bytes (maximum {}); use {{op:'prefix',pointer,n:160}} for a preview or {{op:'byte_len',pointer}} for the size",
+                s.len(), MAX_SCALAR_BYTES
+            ));
+        }
+        fields.insert(alias.clone(), v);
+    }
+    Ok(fields)
 }
