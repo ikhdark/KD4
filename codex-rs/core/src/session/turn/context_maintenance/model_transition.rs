@@ -129,7 +129,7 @@ async fn maybe_run_model_transition_compact(
                     .model_info
                     .auto_compact_token_limit()
                     .unwrap_or(i64::MAX);
-                active_context_tokens > new_auto_compact_limit
+                active_context_tokens >= new_auto_compact_limit
                     || active_context_tokens >= new_context_window
             }
             AutoCompactTokenLimitScope::BodyAfterPrefix => active_context_tokens >= new_context_window,
