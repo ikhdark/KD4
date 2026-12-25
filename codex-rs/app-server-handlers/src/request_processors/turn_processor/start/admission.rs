@@ -186,6 +186,8 @@ impl TurnRequestProcessor {
                 "turn/start rejected: thread has an active turn");
             self.track_error_response(request_id, /*error_type*/ None);
         })?;
+        // Core can release interaction before the listener consumes its terminal
+        // event. Retire only a claim proven terminal, never a pending preparation.
         if let Some(previous) = self
             .thread_state_manager
             .pending_turn_start_id(thread_id)

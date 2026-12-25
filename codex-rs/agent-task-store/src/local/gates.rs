@@ -389,6 +389,8 @@ pub(super) async fn load_current_gates_tx(
     current_attempt: &Attempt,
 ) -> Result<Vec<AgentGate>, StoreError> {
     let mut gates = gates::load_gates_tx(transaction, assignment_id).await?;
+    // Sealed verdicts authorize exactly the attempt recorded in history.
+    // This also fails closed for corrections persisted by older runtimes.
     for gate in &mut gates {
         if GateKind::ATTEMPT_SCOPED.contains(&gate.kind)
             && gate.status.is_sealed()
