@@ -8,34 +8,42 @@ use std::collections::BTreeSet;
 
 use super::MAX_TOOL_SEARCH_LIMIT;
 
+const TOOL_SEARCH_QUERY_DESCRIPTION: &str =
+    "Short capability terms or exact tool names. +term requires positive callable evidence unless it is a known source-only label. Source-only labels constrain matches but never count toward callable evidence. source:<canonical namespace> (also +source:) restricts membership to that namespace (scope tokens appear in the source catalog; shared namespaces may contain several connectors). At most one scope; omit it for broad discovery. Name-only batches return available exact tools and report unknown snake_case names; wholly unknown name lookups fail. Mixed capability queries retain identifiers as task terms, not fuzzy callable aliases. Must not exceed 4,096 UTF-8 bytes.";
+
+fn tool_search_limit_description(default_limit: impl std::fmt::Display) -> String {
+    format!(
+        "Maximum number of relevant tools to return and activate. \
+        Weak matches return names only, without activation; refine the query or resolve an exact name. \
+        Must be an integer from 1 through {MAX_TOOL_SEARCH_LIMIT}. \
+        Defaults to {default_limit}, except an entire query uniquely identifying one callable defaults to that callable only. \
+        An explicit limit preserves broader requests."
+    )
+}
+
+fn tool_search_description() -> String {
+    format!(
+        "# Tool discovery\n\nSearches deferred tool metadata with BM25. Discovery runs inside exec: matches can be resolved and invoked in the same cell when their arguments are already known, and activated capabilities stay available inside exec. Discovery never adds top-level tools. Inside exec, an exact deferred-tool name may be resolved and called without a prior search; the router resolves and activates that registered capability atomically.\n\nRepeated discovery is allowed. Reuse a previous enumeration only when it was complete and the catalog version, query (including limit), scope, and permissions match. Failed or incomplete discovery remains retryable; refine the query or increase the limit for omitted matches, and resolve exact names for omitted contracts.\n\nAvailable sources are listed in the latest <tool_search_sources> context message, not in this stable contract. Use `{TOOL_SEARCH_TOOL_NAME}` to discover or disambiguate deferred capabilities. For MCP tool discovery, always use `{TOOL_SEARCH_TOOL_NAME}` instead of `mcp_resources`."
+    )
+}
+
 pub(crate) fn create_tool_search_tool(default_limit: usize) -> ToolSpec {
     let properties = BTreeMap::from([
         (
             "query".to_string(),
-            JsonSchema::string(Some(
-                "Short capability terms or exact tool names. +term requires positive callable evidence unless it is a known source-only label. Source-only labels constrain matches but never count toward callable evidence. source:<canonical namespace> (also +source:) restricts membership to that namespace (scope tokens appear in the source catalog; shared namespaces may contain several connectors). At most one scope; omit it for broad discovery. Name-only batches return available exact tools and report unknown snake_case names; wholly unknown name lookups fail. Mixed capability queries retain identifiers as task terms, not fuzzy callable aliases. Must not exceed 4,096 UTF-8 bytes."
-                    .to_string(),
-            )),
+            JsonSchema::string(Some(TOOL_SEARCH_QUERY_DESCRIPTION.to_string())),
         ),
         (
             "limit".to_string(),
             JsonSchema {
                 minimum: Some(serde_json::Number::from(1_u64)),
                 maximum: Some(serde_json::Number::from(MAX_TOOL_SEARCH_LIMIT)),
-                ..JsonSchema::integer(Some(format!(
-                    "Maximum number of relevant tools to return and activate. \
-                    Weak matches return names only, without activation; refine the query or resolve an exact name. \
-                    Must be an integer from 1 through {MAX_TOOL_SEARCH_LIMIT}. \
-                    Defaults to {default_limit}, except an entire query uniquely identifying one callable defaults to that callable only. \
-                    An explicit limit preserves broader requests."
-                )))
+                ..JsonSchema::integer(Some(tool_search_limit_description(default_limit)))
             },
         ),
     ]);
 
-    let description = format!(
-        "# Tool discovery\n\nSearches deferred tool metadata with BM25. Discovery runs inside exec: matches can be resolved and invoked in the same cell when their arguments are already known, and activated capabilities stay available inside exec. Discovery never adds top-level tools. Inside exec, an exact deferred-tool name may be resolved and called without a prior search; the router resolves and activates that registered capability atomically.\n\nRepeated discovery is allowed. Reuse a previous enumeration only when it was complete and the catalog version, query (including limit), scope, and permissions match. Failed or incomplete discovery remains retryable; refine the query or increase the limit for omitted matches, and resolve exact names for omitted contracts.\n\nAvailable sources are listed in the latest <tool_search_sources> context message, not in this stable contract. Use `{TOOL_SEARCH_TOOL_NAME}` to discover or disambiguate deferred capabilities. For MCP tool discovery, always use `{TOOL_SEARCH_TOOL_NAME}` instead of `mcp_resources`."
-    );
+    let description = tool_search_description();
     ToolSpec::ToolSearch {
         execution: codex_tools::CodeModeToolSearchStatus::EXECUTION.to_string(),
         description,

@@ -9,6 +9,58 @@ use serde_json::Number;
 use super::ITEM_LANGUAGES;
 use super::SYNTAX_ERROR_HELP;
 
+const READ_TOOL_OUTPUT_OUTPUT_SOURCE_THREAD_ID_DESCRIPTION: &str =
+    "Explicit self or verified descendant artifact owner; retain this argument on subsequent selections/continuations.";
+const READ_TOOL_OUTPUT_OUTPUT_CANONICAL_SHA256_DESCRIPTION: &str =
+    "Canonical snapshot digest, or null when the raw command log reader cannot supply a digest. A raw command log remains historically unverified even when it has a digest.";
+const READ_TOOL_OUTPUT_OUTPUT_HISTORICAL_AUTHENTICITY_DESCRIPTION: &str =
+    "Whether retained bytes match a producer-time digest. Independent of complete delivery, full capture, or current workspace freshness. Missing legacy receipts are unverified.";
+const READ_TOOL_OUTPUT_OUTPUT_SELECTION_STATUS_DESCRIPTION: &str =
+    "Requested-page delivery, not transport success or whole-file coverage. Partial and failed batches retain all successful siblings.";
+const READ_TOOL_OUTPUT_OUTPUT_RETAINED_ARTIFACT_COMPLETE_DESCRIPTION: &str =
+    "All canonical snapshot bytes are retained (decoded UTF-8 for UTF-16 read_file sources). This does not imply original encoded bytes are retained or the requested selection was delivered.";
+const READ_TOOL_OUTPUT_OUTPUT_DELIVERED_SELECTION_COMPLETE_DESCRIPTION: &str =
+    "All requested selectors were delivered completely; legacy complete has the same meaning.";
+const READ_TOOL_OUTPUT_OUTPUT_CRITERION_EVIDENCE_DESCRIPTION: &str =
+    "Durable source_inspection evidence reference for the original active typed attempt's exact inspect:path obligation, after all exact native snapshot bytes were acquired and the authorized current file matched its hash. Also discoverable in agent_task/get's result.task.validation_calls (without attempt_id). Search hydration, listings and retained bytes alone are not acquisition; this is not semantic correctness or a continuing freshness guarantee.";
+const READ_TOOL_OUTPUT_OUTPUT_INSPECTION_PROOF_ERROR_DESCRIPTION: &str =
+    "The native selection remains usable, but source-inspection proof could not be published (for example, the source changed or persistence failed). Never interpret this as an acquisition receipt.";
+const READ_TOOL_OUTPUT_OUTPUT_REMAINING_SELECTORS_DESCRIPTION: &str =
+    "Exact unfinished selections across all original owners, excluding delivered fragments. Keep artifact_id and source_thread_id; never rerun the producer. A search cursor for a new page is not automatically widened into this selection.";
+const READ_TOOL_OUTPUT_OUTPUT_PAGE_SELECTORS_DESCRIPTION: &str =
+    "First up to eight independent pages of the unconsumed selector. Fetch in parallel; selector still describes the full remainder.";
+const READ_TOOL_OUTPUT_OUTPUT_VALUE_DESCRIPTION: &str =
+    "Exact selected JSON value, search_result, tail metadata (lines_returned, first_line_partial, last_line_unterminated, requested_lines_complete, window_bytes), or a structured page: rows [{row,value}], errors [{row,message}], malformed_rows and rows_scanned counts, rows_exhausted, coverage_complete. Structured values are projections, not exact source-byte acquisition; continuation resumes the same selection at the next unconsumed input row. A full JSONL page can carry a continuation when an EOF probe cannot confirm exhaustion; reading that row may still fail on the continuation.";
+const READ_TOOL_OUTPUT_OUTPUT_MATCH_COUNT_COMPLETE_DESCRIPTION: &str =
+    "For regex and bounded literal pages, false means total_matches and remaining_match_count are lower bounds from bounded lookahead, not full-source counts. Literal searches count exactly by default; exact_match_count:false permits bounded counting. Independent of source coverage and page delivery.";
+const READ_TOOL_OUTPUT_OUTPUT_COVERAGE_COMPLETE_DESCRIPTION: &str =
+    "The original source is fully retained. False means zero matches cannot establish absence; counts describe only retained bytes from start_byte.";
+const READ_TOOL_OUTPUT_OUTPUT_SEARCH_EXHAUSTED_DESCRIPTION: &str =
+    "No matches remain after this page within retained source. Independent of requested-page complete and coverage_complete.";
+const READ_TOOL_OUTPUT_OUTPUT_PAGE_SHORTENED_DESCRIPTION: &str =
+    "The match page was shortened for delivery. Resume at the search continuation, not the original cursor.";
+const READ_TOOL_OUTPUT_OUTPUT_MISSING_CONTEXT_DESCRIPTION: &str =
+    "Undelivered context for returned match coordinates. Recover these ranges on the same snapshot; a search continuation advances past those matches.";
+const READ_TOOL_OUTPUT_OUTPUT_ENCLOSING_COMPLETE_DESCRIPTION: &str =
+    "When enclosing was requested, all enclosing sections for returned hits were resolved and hydrated. False never claims ordinary context is a complete item.";
+const READ_TOOL_OUTPUT_OUTPUT_QUALIFIED_NAME_DESCRIPTION: &str =
+    "Absent for enclosure-only items such as anonymous callbacks.";
+const READ_TOOL_OUTPUT_OUTPUT_UTF16_SLICES_DESCRIPTION: &str =
+    "Code Mode only. Optional when hits share context or UTF-8 and UTF-16 differ. Each match maps to [result_index, hydrated_range_index or null, start_utf16, end_utf16] on this response. Use results[i].value.hydrated_ranges[j].text.slice(start,end), or results[i].text when j is null. Byte offsets remain canonical.";
+const READ_TOOL_OUTPUT_OUTPUT_SHARED_DESCRIPTION: &str =
+    "The exact bytes are contained in a text or data_base64 canonical_range in an earlier result of this same response. Slice that evidence by byte offset; no further read is needed. Overlapping contexts may be split into byte selectors. This never refers to another response or to a shared reference without bytes.";
+
+fn enclosing_item_description() -> String {
+    format!(
+        concat!(
+            "With enclosing:true, the smallest {ITEM_LANGUAGES} item containing the hit; ",
+            "parser-derived, not type resolution. ",
+            "Absent for imports and hits outside any item.",
+        ),
+        ITEM_LANGUAGES = ITEM_LANGUAGES,
+    )
+}
+
 pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) -> serde_json::Value {
     // Invalid selectors are echoed in error results, so output coordinates must
     // describe the parsed unsigned values without imposing input validity bounds.
@@ -28,18 +80,18 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
         "type": "object",
         "properties": {
             "artifact_id": {"type": "string"},
-            "source_thread_id": {"type": "string", "description": "Explicit self or verified descendant artifact owner; retain this argument on subsequent selections/continuations."},
-            "canonical_sha256": {"type": ["string", "null"], "description": "Canonical snapshot digest, or null when the raw command log reader cannot supply a digest. A raw command log remains historically unverified even when it has a digest."},
-            "historical_authenticity": {"type": "string", "enum": HistoricalAuthenticity::ALL, "description": "Whether retained bytes match a producer-time digest. Independent of complete delivery, full capture, or current workspace freshness. Missing legacy receipts are unverified."},
+            "source_thread_id": {"type": "string", "description": READ_TOOL_OUTPUT_OUTPUT_SOURCE_THREAD_ID_DESCRIPTION},
+            "canonical_sha256": {"type": ["string", "null"], "description": READ_TOOL_OUTPUT_OUTPUT_CANONICAL_SHA256_DESCRIPTION},
+            "historical_authenticity": {"type": "string", "enum": HistoricalAuthenticity::ALL, "description": READ_TOOL_OUTPUT_OUTPUT_HISTORICAL_AUTHENTICITY_DESCRIPTION},
             "canonical_bytes": {"type": "integer", "minimum": 0},
             "retained_bytes": {"type": "integer", "minimum": 0},
             "complete": {"type": "boolean"},
-            "selection_status": {"type": "string", "enum": SelectionStatus::ALL, "description": "Requested-page delivery, not transport success or whole-file coverage. Partial and failed batches retain all successful siblings."},
-            "retained_artifact_complete": {"type": "boolean", "description": "All canonical snapshot bytes are retained (decoded UTF-8 for UTF-16 read_file sources). This does not imply original encoded bytes are retained or the requested selection was delivered."},
-            "delivered_selection_complete": {"type": "boolean", "description": "All requested selectors were delivered completely; legacy complete has the same meaning."},
+            "selection_status": {"type": "string", "enum": SelectionStatus::ALL, "description": READ_TOOL_OUTPUT_OUTPUT_SELECTION_STATUS_DESCRIPTION},
+            "retained_artifact_complete": {"type": "boolean", "description": READ_TOOL_OUTPUT_OUTPUT_RETAINED_ARTIFACT_COMPLETE_DESCRIPTION},
+            "delivered_selection_complete": {"type": "boolean", "description": READ_TOOL_OUTPUT_OUTPUT_DELIVERED_SELECTION_COMPLETE_DESCRIPTION},
             "criterion_evidence": {
                 "type": "object",
-                "description": "Durable source_inspection evidence reference for the original active typed attempt's exact inspect:path obligation, after all exact native snapshot bytes were acquired and the authorized current file matched its hash. Also discoverable in agent_task/get's result.task.validation_calls (without attempt_id). Search hydration, listings and retained bytes alone are not acquisition; this is not semantic correctness or a continuing freshness guarantee.",
+                "description": READ_TOOL_OUTPUT_OUTPUT_CRITERION_EVIDENCE_DESCRIPTION,
                 "properties": {
                     "call_id": {"type": "string"}, "workspace_id": {"type": "string"},
                     "evidence_epoch": {"type": "integer", "minimum": 0},
@@ -48,7 +100,7 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                 "required": ["call_id", "workspace_id", "evidence_epoch", "kind"],
                 "additionalProperties": false
             },
-            "inspection_proof_error": {"type": "string", "description": "The native selection remains usable, but source-inspection proof could not be published (for example, the source changed or persistence failed). Never interpret this as an acquisition receipt."},
+            "inspection_proof_error": {"type": "string", "description": READ_TOOL_OUTPUT_OUTPUT_INSPECTION_PROOF_ERROR_DESCRIPTION},
             "unavailable_ranges": {"type": "array", "items": {"$ref": "#/$defs/range"}},
             "results": {"type": "array", "items": {"$ref": "#/$defs/result"}},
             "continuation_stop": {
@@ -58,9 +110,9 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                     "reason": {"type": "string", "enum": ContinuationStopReason::ALL},
                     "selector": {"anyOf": [{"$ref": "#/$defs/selector"}, {"type": "null"}]},
                     "resumable": {"type": "boolean"},
-                    "remaining_selectors": {"type": "array", "items": {"$ref": "#/$defs/selector"}, "description": "Exact unfinished selections across all original owners, excluding delivered fragments. Keep artifact_id and source_thread_id; never rerun the producer. A search cursor for a new page is not automatically widened into this selection."},
+                    "remaining_selectors": {"type": "array", "items": {"$ref": "#/$defs/selector"}, "description": READ_TOOL_OUTPUT_OUTPUT_REMAINING_SELECTORS_DESCRIPTION},
                     "message": {"type": "string"},
-                    "page_selectors": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/selector"}, "description": "First up to eight independent pages of the unconsumed selector. Fetch in parallel; selector still describes the full remainder."}
+                    "page_selectors": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/selector"}, "description": READ_TOOL_OUTPUT_OUTPUT_PAGE_SELECTORS_DESCRIPTION}
                 },
                 "required": ["version", "reason", "selector", "resumable", "remaining_selectors"],
                 "additionalProperties": false
@@ -85,7 +137,7 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                     "exact_bytes": {"type": "integer", "minimum": 0},
                     "canonical_range": {"$ref": "#/$defs/range"},
                     "text": {"type": "string"},
-                    "value": {"description": "Exact selected JSON value, search_result, tail metadata (lines_returned, first_line_partial, last_line_unterminated, requested_lines_complete, window_bytes), or a structured page: rows [{row,value}], errors [{row,message}], malformed_rows and rows_scanned counts, rows_exhausted, coverage_complete. Structured values are projections, not exact source-byte acquisition; continuation resumes the same selection at the next unconsumed input row. A full JSONL page can carry a continuation when an EOF probe cannot confirm exhaustion; reading that row may still fail on the continuation."},
+                    "value": {"description": READ_TOOL_OUTPUT_OUTPUT_VALUE_DESCRIPTION},
                     "data_base64": {"type": "string"},
                     "subdivision_plan": {
                         "type": "object",
@@ -110,16 +162,16 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                 "properties": {
                     "query": {"type": "string"},
                     "regex": {"type": "boolean"},
-                    "match_count_complete": {"type": "boolean", "description": "For regex and bounded literal pages, false means total_matches and remaining_match_count are lower bounds from bounded lookahead, not full-source counts. Literal searches count exactly by default; exact_match_count:false permits bounded counting. Independent of source coverage and page delivery."},
+                    "match_count_complete": {"type": "boolean", "description": READ_TOOL_OUTPUT_OUTPUT_MATCH_COUNT_COMPLETE_DESCRIPTION},
                     "start_byte": {"type": "integer", "minimum": 0},
-                    "coverage_complete": {"type": "boolean", "description": "The original source is fully retained. False means zero matches cannot establish absence; counts describe only retained bytes from start_byte."},
+                    "coverage_complete": {"type": "boolean", "description": READ_TOOL_OUTPUT_OUTPUT_COVERAGE_COMPLETE_DESCRIPTION},
                     "total_matches": {"type": "integer", "minimum": 0},
                     "matches_returned": {"type": "integer", "minimum": 0},
                     "remaining_match_count": {"type": "integer", "minimum": 0},
-                    "search_exhausted": {"type": "boolean", "description": "No matches remain after this page within retained source. Independent of requested-page complete and coverage_complete."},
-                    "page_shortened": {"const": true, "description": "The match page was shortened for delivery. Resume at the search continuation, not the original cursor."},
-                    "missing_context": {"type": "array", "items": {"$ref": "#/$defs/selector"}, "description": "Undelivered context for returned match coordinates. Recover these ranges on the same snapshot; a search continuation advances past those matches."},
-                    "enclosing_complete": {"type": "boolean", "description": "When enclosing was requested, all enclosing sections for returned hits were resolved and hydrated. False never claims ordinary context is a complete item."},
+                    "search_exhausted": {"type": "boolean", "description": READ_TOOL_OUTPUT_OUTPUT_SEARCH_EXHAUSTED_DESCRIPTION},
+                    "page_shortened": {"const": true, "description": READ_TOOL_OUTPUT_OUTPUT_PAGE_SHORTENED_DESCRIPTION},
+                    "missing_context": {"type": "array", "items": {"$ref": "#/$defs/selector"}, "description": READ_TOOL_OUTPUT_OUTPUT_MISSING_CONTEXT_DESCRIPTION},
+                    "enclosing_complete": {"type": "boolean", "description": READ_TOOL_OUTPUT_OUTPUT_ENCLOSING_COMPLETE_DESCRIPTION},
                     "matches": {
                         "type": "array",
                         "items": {
@@ -131,16 +183,9 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                                 "end_byte": {"type": "integer", "minimum": 0},
                                 "enclosing_item": {
                                     "type": "object",
-                                    "description": format!(
-                                        concat!(
-                                            "With enclosing:true, the smallest {ITEM_LANGUAGES} item containing the hit; ",
-                                            "parser-derived, not type resolution. ",
-                                            "Absent for imports and hits outside any item.",
-                                        ),
-                                        ITEM_LANGUAGES = ITEM_LANGUAGES,
-                                    ),
+                                    "description": enclosing_item_description(),
                                     "properties": {
-                                        "qualified_name": {"type": "string", "description": "Absent for enclosure-only items such as anonymous callbacks."}, "kind": {"type": "string"},
+                                        "qualified_name": {"type": "string", "description": READ_TOOL_OUTPUT_OUTPUT_QUALIFIED_NAME_DESCRIPTION}, "kind": {"type": "string"},
                                         "start_line": {"type": "integer", "minimum": 1},
                                         "end_line": {"type": "integer", "minimum": 1},
                                         "syntax_error": {"const": true, "description": SYNTAX_ERROR_HELP}
@@ -155,7 +200,7 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                     },
                     "utf16_slices": {
                         "type": "object",
-                        "description": "Code Mode only. Optional when hits share context or UTF-8 and UTF-16 differ. Each match maps to [result_index, hydrated_range_index or null, start_utf16, end_utf16] on this response. Use results[i].value.hydrated_ranges[j].text.slice(start,end), or results[i].text when j is null. Byte offsets remain canonical.",
+                        "description": READ_TOOL_OUTPUT_OUTPUT_UTF16_SLICES_DESCRIPTION,
                         "properties": {
                             "columns": {"type": "array", "items": {"type":"string"}},
                             "in_match_order": {"type":"array", "items":{"type":"array","minItems":4,"maxItems":4,"items":{"type":["integer","null"],"minimum":0}}}
@@ -171,7 +216,7 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                                 "selector": {"$ref": "#/$defs/selector"},
                                 "canonical_range": {"$ref": "#/$defs/range"},
                                 "exact_bytes": {"type": "integer", "minimum": 0},
-                                "shared": {"type": "boolean", "enum": [true], "description": "The exact bytes are contained in a text or data_base64 canonical_range in an earlier result of this same response. Slice that evidence by byte offset; no further read is needed. Overlapping contexts may be split into byte selectors. This never refers to another response or to a shared reference without bytes."},
+                                "shared": {"type": "boolean", "enum": [true], "description": READ_TOOL_OUTPUT_OUTPUT_SHARED_DESCRIPTION},
                                 "text": {"type": "string"},
                                 "data_base64": {"type": "string"}
                             },

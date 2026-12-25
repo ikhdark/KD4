@@ -10,6 +10,59 @@ use super::DEFAULT_MAX_COMMITS;
 use super::LayerEncoding;
 use super::default_limits;
 
+const GIT_DIFF_BASE_DESCRIPTION: &str =
+    "Base commit revision, resolved once to an immutable commit/tree; required for revision comparisons.";
+const GIT_DIFF_HEAD_DESCRIPTION: &str =
+    "Head commit revision, resolved once; by default the diff is base tree to head tree.";
+const GIT_DIFF_PATHS_DESCRIPTION: &str =
+    "Literal, case-sensitive repository-root-relative file/directory paths; omitted means all tracked changes. Paths matching nothing at either endpoint are listed in unmatched_paths. For ranges, limits endpoint diff only, never commit selection.";
+const GIT_DIFF_TRAVERSAL_DESCRIPTION: &str =
+    "Default all_parents. History only: selects base..head reachability traversal; merges included once, no per-commit diffs/statistics are summed.";
+const GIT_DIFF_COMPARISON_DESCRIPTION: &str =
+    "Required. staged: captured HEAD (or unborn empty tree) to live index; unstaged: live index to working tree; revisions: explicit base/head commit trees. Never combines staged and unstaged.";
+const GIT_DIFF_LITERAL_HISTORY_DESCRIPTION: &str =
+    "Opt-in Git text patch history for one case-sensitive literal of 1–256 UTF-8 bytes, no CR/LF/NUL. Requires comparison:revisions, head and 1–64 literal paths, without base or diff/history options other than max_commits (1–100, default 50). Counts added and deleted matching lines, not occurrences or context. Uses Git path-limited history, no merge diffs or rename following; refuses ambiguous or shallow history.";
+const GIT_DIFF_INCLUDE_HISTORY_DESCRIPTION: &str =
+    "Default false. With comparison:revisions and explicit base/head, also summarize base..head commits, ancestry/merge bases and shallow-history uncertainty. Returns the commit-range result with endpoint_diff separate from reachability history; paths limit only that diff. Enables traversal/max_commits, excludes source_ranges, and defaults max_patch_bytes/max_files to 8192/30 instead of 16384/50. Reversions can have commits but no endpoint changes; statistics are never summed across commits.";
+const GIT_DIFF_USE_MERGE_BASE_DESCRIPTION: &str =
+    "Default false. For revisions without include_history, compare the sole common ancestor tree to the captured head tree. Returns the original requested base as merge_base_selection.requested_base; from identifies the ancestor. Shallow, unrelated, ambiguous or unavailable ancestry is refused; no fetches.";
+const GIT_DIFF_SELECT_AFTER_RENAMES_DESCRIPTION: &str =
+    "Default false. For revisions without include_history and with paths, detect renames across the full captured diff before selecting literal old or new endpoints. Full capture limits still apply; displayed totals and source ranges describe selected files.";
+const GIT_DIFF_CONTEXT_LINES_DESCRIPTION: &str =
+    "Surrounding lines per hunk side; default 3. An explicitly requested patch uses the same context.";
+const GIT_DIFF_SOURCE_RANGE_MAX_BYTES_DESCRIPTION: &str =
+    "Maximum combined old/new source text bytes; default 16384. Whole hunks only, at most 1000 returned; omitted ranges remain explicitly incomplete. Independent of max_patch_bytes.";
+const GIT_DIFF_IF_DIFF_SHA256_DESCRIPTION: &str =
+    "Optional diff_sha256 from a previous patch-bearing inspect_git/diff with identical paths/context. Metadata-only identities cannot guard source ranges. Refuse stale coordinates if any captured content, endpoint commit or metadata differs. Omit only when requesting newly resolved hunks rather than reusing prior coordinates.";
+const GIT_DIFF_LAYER_VIEW_DESCRIPTION: &str =
+    "Default false. Opt in to the exact file layer observation using comparison:staged and one paths entry instead of diff options. Returns exact UTF-8 text or hex and SHA-256 as read (including CRLF); committed and index layers include Git OID/mode. Missing layers are null. Regular files only, up to 4096 bytes per layer. Non-atomic; observation checks may refuse detected changes. Git administrative/nested paths and unmerged entries are refused.";
+const GIT_DIFF_LAYER_ENCODING_DESCRIPTION: &str =
+    "Layer view only. Default utf8_or_hex: data_encoding identifies lossless data_utf8 or data_hex. Request hex to keep data_hex for all layers.";
+const GIT_DIFF_COMPACT_LAYER_CONTENTS_DESCRIPTION: &str =
+    "Layer view only. Default false. Put each exact body once in layer_contents; each non-null layer links to its body with a zero-based content_index and retains its own identity and byte count. layer_encoding still controls body encoding.";
+const GIT_DIFF_IF_LAYER_SHA256_DESCRIPTION: &str =
+    "Optional observation_sha256 from a prior layer_view of the same exact path. Refuse a changed observation; this is not an atomic snapshot token.";
+const GIT_DIFF_PURPOSE: &str =
+    "Inspect one explicit Git comparison: staged, unstaged, or two immutable revisions. For staged with exactly one literal path, layer_view:true is a separate non-atomic observation of committed, index and raw worktree contents, including untracked or missing layers. For revisions, use_merge_base:true selects the sole common ancestor instead of the supplied base as the left diff endpoint; it cannot be combined with include_history. For revisions, include_history:true also returns the base..head commit-range summary with endpoint_diff separate from commit history; traversal/max_commits apply only to history. Otherwise optional source_ranges resolves hunks into exact old/new source text and line ranges with configurable context from the SAME Git capture, binding each side to its path/mode/blob OID, including deletions and renames. Zero line_count denotes an anchor, not a source line. Working-tree blob IDs identify captured normalized content, not stored/recoverable objects or current raw bytes. diff_sha256 binds the full capture even when returned patch/files are truncated. A metadata_only capture has null total_patch_bytes and patch_truncated and cannot guard source ranges. Use source_ranges.if_diff_sha256 with matching paths/context and a patch-bearing capture to reject stale coordinates. Binary/non-UTF-8/non-regular source ranges remain explicitly unavailable; pure renames/mode changes have no source hunks. Coverage is only changed lines with context, never complete behavioral review or read_file history/retention credit. Returns comparison endpoints, status/modes/raw OIDs, rename similarity, binary flags and exact Git patch hunks; never reconstructs diffs from turn patch tracking.";
+
+fn max_patch_bytes_description(default_patch: impl std::fmt::Display) -> String {
+    format!("Maximum returned patch text bytes; default {default_patch}, or 0 with source_ranges. Hex patches carry half as many raw bytes. 0 does not return a patch; without source_ranges it captures metadata only. A truncated patch is an exact prefix and may end mid-hunk.")
+}
+
+fn max_files_description(default_files: impl std::fmt::Display) -> String {
+    format!("Maximum file records returned; default {default_files}. Totals cover the full selected endpoint diff, even if records/patch are truncated.")
+}
+
+fn max_commits_description() -> String {
+    format!("History only: maximum topologically ordered commit records returned; default {DEFAULT_MAX_COMMITS}. total_commits is separate.")
+}
+
+fn git_diff_description(purpose: impl std::fmt::Display) -> String {
+    format!(
+        "{purpose} Ordinary diffs exclude untracked files. Mutable index/working-tree endpoints are observations, not coherent snapshots or content identities; raw all-zero OIDs mean unavailable. Unstaged comparisons cover checked-out submodule commits, not dirty submodule work trees. Patch data is an exact prefix, UTF-8 where possible or hex to preserve non-UTF-8 bytes. Full selected totals remain separate from explicit file/patch/commit truncation; bounded stderr warnings keep their start and end, including Git's rename-limit diagnostics, and mark omitted bytes. Rename detection uses 50% similarity and a 1000-candidate limit. Git's built-in EOL/encoding normalization is preserved, but configured clean/process filters, external diff and textconv are disabled. Local full-disk-read environments only. No fetches or repository writes. Unsupported/missing history, conflicts, non-UTF-8 paths, timeout or capture above 8 MiB fail explicitly, never as no changes. An oversized direct result returns a retained output receipt. Retention recovers the exact returned observation, not bytes or records beyond the requested capture limits; capture_limit_guidance identifies alternatives for truncated observations."
+    )
+}
+
 pub(super) fn create_git_inspection_tool() -> ToolSpec {
     let (default_patch, default_files) = default_limits(false);
     let bounded = |minimum: i32, maximum: i32, description: String| JsonSchema {
@@ -18,37 +71,35 @@ pub(super) fn create_git_inspection_tool() -> ToolSpec {
         ..JsonSchema::integer(Some(description))
     };
     let mut properties = BTreeMap::from([
-        ("base".to_string(), JsonSchema::string(Some("Base commit revision, resolved once to an immutable commit/tree; required for revision comparisons.".into()))),
-        ("head".to_string(), JsonSchema::string(Some("Head commit revision, resolved once; by default the diff is base tree to head tree.".into()))),
+        ("base".to_string(), JsonSchema::string(Some(GIT_DIFF_BASE_DESCRIPTION.into()))),
+        ("head".to_string(), JsonSchema::string(Some(GIT_DIFF_HEAD_DESCRIPTION.into()))),
         ("paths".to_string(), JsonSchema {
             max_items: Some(64),
-            ..JsonSchema::array(JsonSchema::string(None), Some("Literal, case-sensitive repository-root-relative file/directory paths; omitted means all tracked changes. Paths matching nothing at either endpoint are listed in unmatched_paths. For ranges, limits endpoint diff only, never commit selection.".into()))
+            ..JsonSchema::array(JsonSchema::string(None), Some(GIT_DIFF_PATHS_DESCRIPTION.into()))
         }),
-        ("max_patch_bytes".to_string(), bounded(0, 131_072, format!("Maximum returned patch text bytes; default {default_patch}, or 0 with source_ranges. Hex patches carry half as many raw bytes. 0 does not return a patch; without source_ranges it captures metadata only. A truncated patch is an exact prefix and may end mid-hunk."))),
-        ("max_files".to_string(), bounded(1, 1000, format!("Maximum file records returned; default {default_files}. Totals cover the full selected endpoint diff, even if records/patch are truncated."))),
+        ("max_patch_bytes".to_string(), bounded(0, 131_072, max_patch_bytes_description(default_patch))),
+        ("max_files".to_string(), bounded(1, 1000, max_files_description(default_files))),
     ]);
-    properties.insert("traversal".to_string(), JsonSchema::string_enum(RangeTraversal::ALL.map(|value| json!(value)).into(), Some("Default all_parents. History only: selects base..head reachability traversal; merges included once, no per-commit diffs/statistics are summed.".into())));
-    properties.insert("max_commits".to_string(), bounded(1, 1000, format!("History only: maximum topologically ordered commit records returned; default {DEFAULT_MAX_COMMITS}. total_commits is separate.")));
-    properties.insert("comparison".to_string(), JsonSchema::string_enum(DiffComparison::ALL.map(|value| json!(value)).into(), Some("Required. staged: captured HEAD (or unborn empty tree) to live index; unstaged: live index to working tree; revisions: explicit base/head commit trees. Never combines staged and unstaged.".into())));
-    properties.insert("literal_history".to_string(), JsonSchema::string(Some("Opt-in Git text patch history for one case-sensitive literal of 1–256 UTF-8 bytes, no CR/LF/NUL. Requires comparison:revisions, head and 1–64 literal paths, without base or diff/history options other than max_commits (1–100, default 50). Counts added and deleted matching lines, not occurrences or context. Uses Git path-limited history, no merge diffs or rename following; refuses ambiguous or shallow history.".into())));
-    properties.insert("include_history".to_string(), JsonSchema::boolean(Some("Default false. With comparison:revisions and explicit base/head, also summarize base..head commits, ancestry/merge bases and shallow-history uncertainty. Returns the commit-range result with endpoint_diff separate from reachability history; paths limit only that diff. Enables traversal/max_commits, excludes source_ranges, and defaults max_patch_bytes/max_files to 8192/30 instead of 16384/50. Reversions can have commits but no endpoint changes; statistics are never summed across commits.".into())));
-    properties.insert("use_merge_base".to_string(), JsonSchema::boolean(Some("Default false. For revisions without include_history, compare the sole common ancestor tree to the captured head tree. Returns the original requested base as merge_base_selection.requested_base; from identifies the ancestor. Shallow, unrelated, ambiguous or unavailable ancestry is refused; no fetches.".into())));
-    properties.insert("select_after_renames".to_string(), JsonSchema::boolean(Some("Default false. For revisions without include_history and with paths, detect renames across the full captured diff before selecting literal old or new endpoints. Full capture limits still apply; displayed totals and source ranges describe selected files.".into())));
+    properties.insert("traversal".to_string(), JsonSchema::string_enum(RangeTraversal::ALL.map(|value| json!(value)).into(), Some(GIT_DIFF_TRAVERSAL_DESCRIPTION.into())));
+    properties.insert("max_commits".to_string(), bounded(1, 1000, max_commits_description()));
+    properties.insert("comparison".to_string(), JsonSchema::string_enum(DiffComparison::ALL.map(|value| json!(value)).into(), Some(GIT_DIFF_COMPARISON_DESCRIPTION.into())));
+    properties.insert("literal_history".to_string(), JsonSchema::string(Some(GIT_DIFF_LITERAL_HISTORY_DESCRIPTION.into())));
+    properties.insert("include_history".to_string(), JsonSchema::boolean(Some(GIT_DIFF_INCLUDE_HISTORY_DESCRIPTION.into())));
+    properties.insert("use_merge_base".to_string(), JsonSchema::boolean(Some(GIT_DIFF_USE_MERGE_BASE_DESCRIPTION.into())));
+    properties.insert("select_after_renames".to_string(), JsonSchema::boolean(Some(GIT_DIFF_SELECT_AFTER_RENAMES_DESCRIPTION.into())));
     properties.insert("source_ranges".to_string(), JsonSchema::object(BTreeMap::from([
-        ("context_lines".into(), bounded(0, 100, "Surrounding lines per hunk side; default 3. An explicitly requested patch uses the same context.".into())),
-        ("max_bytes".into(), bounded(0, 131_072, "Maximum combined old/new source text bytes; default 16384. Whole hunks only, at most 1000 returned; omitted ranges remain explicitly incomplete. Independent of max_patch_bytes.".into())),
-        ("if_diff_sha256".into(), JsonSchema::string(Some("Optional diff_sha256 from a previous patch-bearing inspect_git/diff with identical paths/context. Metadata-only identities cannot guard source ranges. Refuse stale coordinates if any captured content, endpoint commit or metadata differs. Omit only when requesting newly resolved hunks rather than reusing prior coordinates.".into()))),
+        ("context_lines".into(), bounded(0, 100, GIT_DIFF_CONTEXT_LINES_DESCRIPTION.into())),
+        ("max_bytes".into(), bounded(0, 131_072, GIT_DIFF_SOURCE_RANGE_MAX_BYTES_DESCRIPTION.into())),
+        ("if_diff_sha256".into(), JsonSchema::string(Some(GIT_DIFF_IF_DIFF_SHA256_DESCRIPTION.into()))),
     ]), None, Some(false.into())));
-    properties.insert("layer_view".into(), JsonSchema::boolean(Some("Default false. Opt in to the exact file layer observation using comparison:staged and one paths entry instead of diff options. Returns exact UTF-8 text or hex and SHA-256 as read (including CRLF); committed and index layers include Git OID/mode. Missing layers are null. Regular files only, up to 4096 bytes per layer. Non-atomic; observation checks may refuse detected changes. Git administrative/nested paths and unmerged entries are refused.".into())));
-    properties.insert("layer_encoding".into(), JsonSchema::string_enum(vec![json!(LayerEncoding::Utf8OrHex), json!(LayerEncoding::Hex)], Some("Layer view only. Default utf8_or_hex: data_encoding identifies lossless data_utf8 or data_hex. Request hex to keep data_hex for all layers.".into())));
-    properties.insert("compact_layer_contents".into(), JsonSchema::boolean(Some("Layer view only. Default false. Put each exact body once in layer_contents; each non-null layer links to its body with a zero-based content_index and retains its own identity and byte count. layer_encoding still controls body encoding.".into())));
-    properties.insert("if_layer_sha256".into(), JsonSchema::string(Some("Optional observation_sha256 from a prior layer_view of the same exact path. Refuse a changed observation; this is not an atomic snapshot token.".into())));
-    let purpose = "Inspect one explicit Git comparison: staged, unstaged, or two immutable revisions. For staged with exactly one literal path, layer_view:true is a separate non-atomic observation of committed, index and raw worktree contents, including untracked or missing layers. For revisions, use_merge_base:true selects the sole common ancestor instead of the supplied base as the left diff endpoint; it cannot be combined with include_history. For revisions, include_history:true also returns the base..head commit-range summary with endpoint_diff separate from commit history; traversal/max_commits apply only to history. Otherwise optional source_ranges resolves hunks into exact old/new source text and line ranges with configurable context from the SAME Git capture, binding each side to its path/mode/blob OID, including deletions and renames. Zero line_count denotes an anchor, not a source line. Working-tree blob IDs identify captured normalized content, not stored/recoverable objects or current raw bytes. diff_sha256 binds the full capture even when returned patch/files are truncated. A metadata_only capture has null total_patch_bytes and patch_truncated and cannot guard source ranges. Use source_ranges.if_diff_sha256 with matching paths/context and a patch-bearing capture to reject stale coordinates. Binary/non-UTF-8/non-regular source ranges remain explicitly unavailable; pure renames/mode changes have no source hunks. Coverage is only changed lines with context, never complete behavioral review or read_file history/retention credit. Returns comparison endpoints, status/modes/raw OIDs, rename similarity, binary flags and exact Git patch hunks; never reconstructs diffs from turn patch tracking.";
+    properties.insert("layer_view".into(), JsonSchema::boolean(Some(GIT_DIFF_LAYER_VIEW_DESCRIPTION.into())));
+    properties.insert("layer_encoding".into(), JsonSchema::string_enum(vec![json!(LayerEncoding::Utf8OrHex), json!(LayerEncoding::Hex)], Some(GIT_DIFF_LAYER_ENCODING_DESCRIPTION.into())));
+    properties.insert("compact_layer_contents".into(), JsonSchema::boolean(Some(GIT_DIFF_COMPACT_LAYER_CONTENTS_DESCRIPTION.into())));
+    properties.insert("if_layer_sha256".into(), JsonSchema::string(Some(GIT_DIFF_IF_LAYER_SHA256_DESCRIPTION.into())));
+    let purpose = GIT_DIFF_PURPOSE;
     ToolSpec::Function(ResponsesApiTool {
         name: "git_diff".into(),
-        description: format!(
-            "{purpose} Ordinary diffs exclude untracked files. Mutable index/working-tree endpoints are observations, not coherent snapshots or content identities; raw all-zero OIDs mean unavailable. Unstaged comparisons cover checked-out submodule commits, not dirty submodule work trees. Patch data is an exact prefix, UTF-8 where possible or hex to preserve non-UTF-8 bytes. Full selected totals remain separate from explicit file/patch/commit truncation; bounded stderr warnings keep their start and end, including Git's rename-limit diagnostics, and mark omitted bytes. Rename detection uses 50% similarity and a 1000-candidate limit. Git's built-in EOL/encoding normalization is preserved, but configured clean/process filters, external diff and textconv are disabled. Local full-disk-read environments only. No fetches or repository writes. Unsupported/missing history, conflicts, non-UTF-8 paths, timeout or capture above 8 MiB fail explicitly, never as no changes. An oversized direct result returns a retained output receipt. Retention recovers the exact returned observation, not bytes or records beyond the requested capture limits; capture_limit_guidance identifies alternatives for truncated observations."
-        ),
+        description: git_diff_description(purpose),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema::object(properties, Some(vec!["comparison".into()]), Some(false.into())),
