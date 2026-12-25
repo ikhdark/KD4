@@ -6,8 +6,6 @@ mod user_instructions;
 
 pub use capabilities::AgentSpawnFuture;
 pub use capabilities::AgentSpawner;
-pub use capabilities::ExtensionEventSink;
-pub use capabilities::NoopExtensionEventSink;
 pub use codex_context_fragments::ContextualUserFragment;
 pub use codex_protocol::models::ResponseItem;
 pub use codex_tools::ConversationHistory;

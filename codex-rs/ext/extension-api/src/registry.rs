@@ -2,9 +2,7 @@ use std::sync::Arc;
 
 use crate::ConfigContributor;
 use crate::ContextContributor;
-use crate::ExtensionEventSink;
 use crate::McpServerContributor;
-use crate::NoopExtensionEventSink;
 use crate::ThreadLifecycleContributor;
 use crate::TokenUsageContributor;
 use crate::ToolContributor;
@@ -20,21 +18,8 @@ pub struct ExtensionRegistryBuilder<C: Sync> {
 
 impl<C: Sync> Default for ExtensionRegistryBuilder<C> {
     fn default() -> Self {
-        Self::with_event_sink(Arc::new(NoopExtensionEventSink))
-    }
-}
-
-impl<C: Sync> ExtensionRegistryBuilder<C> {
-    /// Creates an empty registry builder.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates an empty registry builder with a host-provided event sink.
-    pub fn with_event_sink(event_sink: Arc<dyn ExtensionEventSink>) -> Self {
         Self {
             registry: ExtensionRegistry {
-                event_sink,
                 thread_lifecycle_contributors: Vec::new(),
                 turn_lifecycle_contributors: Vec::new(),
                 config_contributors: Vec::new(),
@@ -48,10 +33,12 @@ impl<C: Sync> ExtensionRegistryBuilder<C> {
             },
         }
     }
+}
 
-    /// Returns the host event sink to pass into extension constructors.
-    pub fn event_sink(&self) -> Arc<dyn ExtensionEventSink> {
-        self.registry.event_sink()
+impl<C: Sync> ExtensionRegistryBuilder<C> {
+    /// Creates an empty registry builder.
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Registers one thread-lifecycle contributor.
@@ -115,7 +102,6 @@ impl<C: Sync> ExtensionRegistryBuilder<C> {
 
 /// Immutable typed registry produced after extensions are installed.
 pub struct ExtensionRegistry<C: Sync> {
-    event_sink: Arc<dyn ExtensionEventSink>,
     thread_lifecycle_contributors: Vec<Arc<dyn ThreadLifecycleContributor<C>>>,
     turn_lifecycle_contributors: Vec<Arc<dyn TurnLifecycleContributor>>,
     config_contributors: Vec<Arc<dyn ConfigContributor<C>>>,
@@ -129,11 +115,6 @@ pub struct ExtensionRegistry<C: Sync> {
 }
 
 impl<C: Sync> ExtensionRegistry<C> {
-    /// Returns the host event sink retained by this registry.
-    pub fn event_sink(&self) -> Arc<dyn ExtensionEventSink> {
-        Arc::clone(&self.event_sink)
-    }
-
     /// Returns the registered thread-lifecycle contributors.
     pub fn thread_lifecycle_contributors(&self) -> &[Arc<dyn ThreadLifecycleContributor<C>>] {
         &self.thread_lifecycle_contributors

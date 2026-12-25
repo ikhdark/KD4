@@ -12,7 +12,6 @@ use std::sync::atomic::AtomicBool;
 
 use crate::attestation::app_server_attestation_provider;
 use crate::config_manager::ConfigManager;
-use crate::extensions::app_server_extension_event_sink;
 use crate::extensions::thread_extensions;
 use crate::fs_watch::FsWatchManager;
 use crate::outgoing_message::ConnectionId;
@@ -246,7 +245,6 @@ impl MessageProcessor {
                 session_source.clone(),
                 environment_manager,
                 thread_extensions(
-                    app_server_extension_event_sink(outgoing.clone(), thread_state_manager.clone()),
                     BuiltinExtensionDependencies {
                         auth_manager: auth_manager.clone(),
                         environment_manager: Arc::clone(&environment_manager_for_extensions),

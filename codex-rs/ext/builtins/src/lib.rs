@@ -14,7 +14,7 @@ pub struct BuiltinExtensionDependencies {
 
 /// Installs every built-in extension supported by the core runtime.
 ///
-/// Hosts supply capabilities and their own event sink, but do not maintain
+/// Hosts supply capabilities, but do not maintain
 /// independent lists of built-in extensions.
 pub fn install_builtin_extensions(
     builder: &mut ExtensionRegistryBuilder<Config>,
