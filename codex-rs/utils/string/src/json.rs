@@ -1,9 +1,20 @@
-//! JSON serialization helpers for output that must remain parseable as JSON
+//! JSON string costs, and serialization helpers for output that must remain parseable as JSON
 //! while staying safe for ASCII-only transports.
 
 use std::io;
 
 use serde::Serialize;
+
+/// Bytes that one UTF-8 byte of a string costs beyond itself once the string is
+/// written as JSON by `serde_json`, which escapes only what JSON requires.
+#[inline]
+pub fn json_escape_extra_bytes(byte: u8) -> usize {
+    match byte {
+        b'"' | b'\\' | b'\x08' | b'\t' | b'\n' | b'\x0c' | b'\r' => 1,
+        0..=31 => 5,
+        _ => 0,
+    }
+}
 
 struct AsciiJsonFormatter;
 

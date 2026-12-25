@@ -43,11 +43,7 @@ fn control_json_string_bytes(text: &str, limit: usize) -> Option<usize> {
     }
     let mut bytes = text.len() + 2;
     for byte in text.bytes() {
-        bytes += match byte {
-            b'"' | b'\\' | b'\x08' | b'\t' | b'\n' | b'\x0c' | b'\r' => 1,
-            0..=31 => 5,
-            _ => 0,
-        };
+        bytes += codex_utils_string::json_escape_extra_bytes(byte);
         if bytes > limit {
             return None;
         }

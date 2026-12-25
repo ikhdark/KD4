@@ -41,11 +41,9 @@ impl SearchHydration {
             let cost = *body_costs.entry((range.start, range.end)).or_insert_with(|| {
                 let exact = &snapshot[range.start as usize..range.end as usize];
                 if std::str::from_utf8(exact).is_ok() {
-                    let escaped = exact.iter().map(|byte| match byte {
-                        b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
-                        0..=31 => 6,
-                        _ => 1,
-                    }).sum::<usize>();
+                    let escaped = exact.iter()
+                        .map(|byte| 1 + codex_utils_string::json_escape_extra_bytes(*byte))
+                        .sum::<usize>();
                     (true, escaped)
                 } else {
                     (false, exact.len().div_ceil(3).saturating_mul(4))

@@ -9,6 +9,7 @@ pub use escape::json_pointer_segment;
 pub use escape::xml_attribute;
 pub use escape::xml_text;
 pub use escape::xml_text_len;
+pub use json::json_escape_extra_bytes;
 pub use json::to_ascii_json_string;
 pub use truncate::TokenCountEstimate;
 pub use truncate::approx_bytes_for_tokens;

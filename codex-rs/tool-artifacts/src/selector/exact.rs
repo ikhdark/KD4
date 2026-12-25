@@ -152,11 +152,7 @@ pub(crate) fn exact_script_fragment_price(
     let fits = envelope <= budget && if utf8 {
         let mut wire_bytes = bytes.len();
         bytes.iter().all(|byte| {
-            wire_bytes += match byte {
-                b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 1,
-                0..=31 => 5,
-                _ => 0,
-            };
+            wire_bytes += codex_utils_string::json_escape_extra_bytes(*byte);
             wire_bytes <= remaining
         })
     } else {
