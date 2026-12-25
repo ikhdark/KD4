@@ -16,6 +16,7 @@ use crate::ToolDefinition;
 pub use output_budgets::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
 pub use output_budgets::MAX_NESTED_COMMAND_OUTPUT_TOKENS;
 pub use output_budgets::MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
+pub use output_budgets::nested_result_budget;
 pub use tool_deadlines::DEFAULT_TOOL_TIMEOUT_MS;
 pub use tool_deadlines::MAX_TOOL_TIMEOUT_MS;
 pub use tool_deadlines::NESTED_TOOL_TIMEOUT_GRACE_MS;

@@ -12,11 +12,11 @@ use crate::tools::registry::output_projection::fragments::canonical_line_ranges;
 /// result's envelope and the script's own status lines.
 const CELL_RECOVERY_PAGE_RESERVE_TOKENS: usize = 2_000;
 
-/// Pages one `cell_recovery` read delivers together: a nested result keeps 4/5
+/// Pages one `cell_recovery` read delivers together: a nested result's share
 /// of the exec ceiling, less the reserve for its envelope. A notice names at
 /// most this many and leaves the rest to `continuation`.
 const CELL_RECOVERY_MAX_PAGES: usize = {
-    let pages = (codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL * 4 / 5
+    let pages = (codex_code_mode::nested_result_budget(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
         - CELL_RECOVERY_PAGE_RESERVE_TOKENS)
         / (codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL
             - CELL_RECOVERY_PAGE_RESERVE_TOKENS);
