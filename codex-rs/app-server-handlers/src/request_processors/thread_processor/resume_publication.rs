@@ -171,6 +171,8 @@ impl ThreadRequestProcessor {
         if dynamic_tool_executor
             && !self.outgoing.register_dynamic_tool_owner(thread_id, connection_id).await
         {
+            // Registration fails only for a connection that can no longer get a reply. Another
+            // client may have attached meanwhile, so idle unloading owns the thread from here.
             return Ok(());
         }
         // Setup is now committed. Keep the exact thread's delivery
