@@ -28,16 +28,7 @@ pub(crate) use source_fence::prepare_request_source_fence;
 pub(crate) use source_fence::rollout_source_version;
 use crate::metadata::backfill::discovery::BackfillDiscovery;
 use crate::metadata::backfill::lease_heartbeat::BackfillHeartbeat;
-use crate::metadata::backfill::memo::BackfillMemoEntry;
-use crate::metadata::backfill::memo::BackfillMemoOutcome;
-use crate::metadata::backfill::memo::BackfillMemoStatus;
 use crate::metadata::backfill::memo::apply_backfill_memo_updates;
-use crate::metadata::backfill::rollout_read::BackfillRead;
-use crate::metadata::backfill::rollout_read::finish_backfill_read;
-use crate::metadata::backfill::rollout_read::start_backfill_read;
-use projection::file_modified_time_utc;
-use source_fence::backfill_source_version;
-use source_fence::prepare_reconciliation_source_fence;
 
 const LOG_TARGET: &str = module_path!();
 

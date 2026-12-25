@@ -1,46 +1,41 @@
 //! Runs one leased backfill pass.
 
+mod claim_end;
 pub(super) mod discovery;
 pub(super) mod lease_heartbeat;
+mod legacy_names;
 pub(super) mod memo;
 mod pass_metrics;
+mod progress;
+mod read_ahead;
 pub(super) mod rollout_read;
+mod rollout_settlement;
 
-use crate::state_integration::normalize_cwd_for_state_db;
 use codex_state::BackfillState;
-use codex_state::BackfillStats;
 use codex_state::BackfillStatus;
-use codex_state::DB_ERROR_METRIC;
 use codex_state::DB_METRIC_BACKFILL_DURATION_MS;
-use futures::StreamExt;
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use tracing::info;
 use tracing::warn;
 
 use super::BackfillDiscovery;
 use super::BackfillHeartbeat;
 use crate::metadata::backfill::memo::BackfillMemo;
-use super::BackfillMemoEntry;
-use super::BackfillMemoOutcome;
-use super::BackfillMemoStatus;
-use super::BackfillRead;
 use super::BackfillReadScope;
 use super::BackfillReadStop;
 use crate::metadata::backfill::memo::PassRemainder;
 use super::apply_backfill_memo_updates;
-use super::backfill_source_version;
-use super::file_modified_time_utc;
-use super::finish_backfill_read;
-use super::prepare_reconciliation_source_fence;
-use super::start_backfill_read;
-use memo::observed_outcome;
+use claim_end::end_claim;
+use legacy_names::refresh_legacy_names;
 use pass_metrics::finish_backfill_timer;
 use pass_metrics::report_pass;
+use progress::PassProgress;
+use read_ahead::OrderedReads;
+use read_ahead::ReadsEnded;
+use rollout_settlement::settle_read;
 
 const BACKFILL_BATCH_SIZE: usize = 200;
 /// Concurrent rollout reads within one pass; capped so a cold corpus scan cannot
@@ -49,6 +44,28 @@ const MAX_CONCURRENT_BACKFILL_READS: usize = 8;
 
 /// How much a killed worker can lose. Short processes must still add up to full coverage.
 const BACKFILL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// When a pass stops admitting work.
+#[derive(Clone, Copy)]
+struct PassLimit<'a> {
+    read_stop: &'a BackfillReadStop,
+    stop_at: tokio::time::Instant,
+}
+
+impl PassLimit<'_> {
+    fn reached(&self) -> bool {
+        self.read_stop.requested() || tokio::time::Instant::now() >= self.stop_at
+    }
+}
+
+/// One claimed pass, as every step sees it.
+#[derive(Clone, Copy)]
+struct BackfillPass<'a> {
+    runtime: &'a codex_state::StateRuntime,
+    codex_home: &'a Path,
+    claim: &'a codex_state::BackfillClaim,
+    limit: PassLimit<'a>,
+}
 
 /// Backfill rollout metadata into SQLite under the shared worker lease.
 ///
@@ -68,7 +85,7 @@ pub(crate) async fn backfill_sessions_until(
         abandoned: Arc::new(AtomicBool::new(false)),
             speculative_cancel: None,
     });
-    let mut should_stop = || read_scope.0.requested() || tokio::time::Instant::now() >= stop_at;
+    let limit = PassLimit { read_stop: &read_scope.0, stop_at };
     memo.last_pass = None;
     let metric_client = codex_otel::global();
     let timer = metric_client
@@ -121,12 +138,13 @@ pub(crate) async fn backfill_sessions_until(
         last_watermark: claim.last_watermark.clone(),
         ..Default::default()
     };
+    let pass = BackfillPass { runtime, codex_home, claim: &claim, limit };
 
     let discovery = match &mut memo.discovery {
         Some(discovery) if discovery.home == codex_home => discovery,
         slot => slot.insert(BackfillDiscovery::new(codex_home)),
     };
-    let completed = discovery.advance(&mut should_stop).await;
+    let completed = discovery.advance(&mut || limit.reached()).await;
     if discovery.failed {
         // Discovery could have missed paths before the old ordered checkpoint.
         // Drop the partial view and restart once the supported roots can be read.
@@ -151,9 +169,8 @@ pub(crate) async fn backfill_sessions_until(
         }
         return finish_early(timer).await;
     };
-    let mut unresolved_failures = false;
     let mut rollout_paths = discovery.paths.into_values().collect::<Vec<_>>();
-    if !unresolved_failures {
+    {
         // Rollouts that moved or disappeared are read again under their new paths.
         let discovered = rollout_paths
             .iter()
@@ -166,83 +183,28 @@ pub(crate) async fn backfill_sessions_until(
         rollout_paths.retain(|entry| entry.watermark.as_str() > last_watermark);
     }
 
-    let mut stats = BackfillStats {
-        scanned: 0,
-        upserted: 0,
-        failed: 0,
-    };
-    let mut contiguous_watermark = backfill_state.last_watermark.clone();
-    let mut checkpointed_watermark = backfill_state.last_watermark.clone();
-    let mut checkpoint = async |contiguous: Option<&str>| -> anyhow::Result<()> {
-        if let Some(watermark) = contiguous
-            && checkpointed_watermark.as_deref() != Some(watermark)
-        {
-            runtime.checkpoint_backfill_claim(&claim, watermark).await?;
-            checkpointed_watermark = Some(watermark.to_owned());
-        }
-        Ok(())
-    };
-    let mut last_checkpoint = std::time::Instant::now();
-    let mut stopped = false;
-    let mut report = BackfillPassReport::default();
-    let mut payload_gaps = 0usize;
-    let mut coverage_revoked = false;
-    let mut memo_updates: Vec<(PathBuf, Option<BackfillMemoEntry>)> = Vec::new();
+    let mut progress = PassProgress::resume_from(backfill_state.last_watermark.clone());
     let parallelism = std::thread::available_parallelism()
         .map_or(2, |threads| threads.get() / 2)
         .clamp(2, MAX_CONCURRENT_BACKFILL_READS);
     'batches: for batch in rollout_paths.chunks(BACKFILL_BATCH_SIZE) {
-        // The legacy names file is an input to the existing background pass,
-        // never to list/search. Refresh fallback names for known IDs even when
-        // their rollout bytes are unchanged.
-        let ids = batch.iter().filter_map(|rollout| rollout.filename_id).collect::<HashSet<_>>();
-        let mut names = match crate::session_index::find_thread_names_by_ids(codex_home, &ids).await {
-            Ok(names) => names,
-            Err(error) => {
-                warn!(target: super::LOG_TARGET, %error, "thread index compatibility names remain unreadable");
-                if let Err(invalidation) = runtime.invalidate_backfill_coverage(&claim).await {
-                    warn!(target: super::LOG_TARGET, %invalidation, "failed to withdraw invalid thread index name coverage");
-                }
-                unresolved_failures = true;
-                break 'batches;
-            }
-        };
-        let legacy_names = ids
-            .into_iter()
-            .map(|id| (id, names.remove(&id)))
-            .collect::<HashMap<_, _>>();
-        if let Err(error) = runtime.update_backfill_legacy_names(&claim, &legacy_names).await {
-            warn!(target: super::LOG_TARGET, %error, "failed to settle thread index compatibility names");
-            if let Err(invalidation) = runtime.invalidate_backfill_coverage(&claim).await {
-                warn!(target: super::LOG_TARGET, %invalidation, "failed to withdraw invalid thread index name coverage");
-            }
-            unresolved_failures = true;
+        let Some(legacy_names) = refresh_legacy_names(pass, batch).await else {
+            progress.unresolved_failures = true;
             break 'batches;
-        }
+        };
         {
             // Reading is independent per rollout and dominates a pass. Results
             // still apply strictly in watermark order below.
-            let memo_view = &*memo;
-            let mut unread = batch.iter().enumerate();
-            let mut attempts = futures::stream::FuturesUnordered::new();
-            let mut ready = HashMap::new();
-            let mut attempt_cancels = HashMap::<usize, Arc<AtomicBool>>::new();
-            let deadline = tokio::time::sleep_until(stop_at);
-            tokio::pin!(deadline);
-            let mut soft_overrun = false;
-            // Refill from out-of-order completions while the earliest read runs,
-            // but cap the combined in-flight/completed window independently of
-            // history size. Only the read stage owns concurrent futures.
-            let read_ahead = parallelism * 2;
+            let mut reads = OrderedReads::new(pass, batch, memo, parallelism);
             for (index, rollout) in batch.iter().enumerate() {
-                if should_stop() {
-                    stopped = true;
+                if limit.reached() {
+                    progress.stopped = true;
                     break 'batches;
                 }
-                if last_checkpoint.elapsed() >= BACKFILL_CHECKPOINT_INTERVAL {
-                    last_checkpoint = std::time::Instant::now();
-                    if let Err(err) = checkpoint(contiguous_watermark.as_deref()).await {
-                        unresolved_failures = true;
+                if progress.last_checkpoint.elapsed() >= BACKFILL_CHECKPOINT_INTERVAL {
+                    progress.last_checkpoint = std::time::Instant::now();
+                    if let Err(err) = progress.checkpoint(pass).await {
+                        progress.unresolved_failures = true;
                         warn!(target: super::LOG_TARGET,
                             "failed to checkpoint backfill at {}: {err}",
                             codex_home.display()
@@ -250,226 +212,29 @@ pub(crate) async fn backfill_sessions_until(
                         break 'batches;
                     }
                 }
-                let (attempt, buffered) = loop {
-                    while attempts.len() < parallelism
-                        && attempts.len() + ready.len() < read_ahead
-                        && ((attempts.is_empty() && ready.is_empty()) || !should_stop())
-                        && let Some((next_index, next)) = unread.next()
-                    {
-                        let start =
-                            start_backfill_read(runtime, next, memo_view, &read_scope.0).await;
-                        if read_scope.0.requested() {
-                            stopped = true;
-                            break 'batches;
-                        }
-                        let mut stop = read_scope.0.clone();
-                        let cancel = Arc::new(AtomicBool::new(false));
-                        stop.speculative_cancel = Some(cancel.clone());
-                        attempt_cancels.insert(next_index, cancel);
-                        attempts.push(async move {
-                            let attempt = finish_backfill_read(start, next, stop).await;
-                            (next_index, attempt)
-                        });
-                    }
-                    if let Some(attempt) = ready.remove(&index) {
-                        break (attempt, true);
-                    }
-                    let completed = tokio::select! {
-                        biased;
-                        () = &mut deadline, if !soft_overrun => {
-                            soft_overrun = true;
-                            for (&pending_index, cancel) in &attempt_cancels {
-                                if pending_index != index {
-                                    cancel.store(true, Ordering::Relaxed);
-                                }
-                            }
-                            tracing::debug!(target: super::LOG_TARGET,
-                                "rollout backfill soft budget elapsed; settling only its ordered head"
-                            );
-                            continue;
-                        }
-                        completed = attempts.next() => completed,
-                    };
-                    // A cancelled scan did not observe the whole rollout: do not
-                    // count it as a failure or advance the watermark past it.
-                    if read_scope.0.requested() {
-                        stopped = true;
+                let read = match reads.next_in_order(index).await {
+                    Ok(read) => read,
+                    Err(ReadsEnded::Stopped) => {
+                        progress.stopped = true;
                         break 'batches;
                     }
-                    let Some((finished_index, attempt)) = completed else {
-                        unresolved_failures = true;
-                        warn!(target: super::LOG_TARGET, "backfill read queue exhausted before its next ordered result");
+                    Err(ReadsEnded::Exhausted) => {
+                        progress.unresolved_failures = true;
                         break 'batches;
-                    };
-                    attempt_cancels.remove(&finished_index);
-                    if finished_index == index {
-                        break (attempt, false);
-                    }
-                    if !soft_overrun {
-                        ready.insert(finished_index, attempt);
                     }
                 };
-                // Read-ahead can leave a completed result waiting behind other
-                // paths. Recheck identity at application, not in the read task.
-                let recheck_source = match &attempt {
-                    BackfillRead::Read { start, .. } => Some(&start.source_version),
-                    BackfillRead::Unchanged { source_version, .. } if buffered => {
-                        Some(source_version)
-                    }
-                    _ => None,
-                };
-                let mut attempt = if let Some(source_version) = recheck_source
-                    && source_version.stamp.is_some()
-                    && !backfill_source_version(&rollout.path)
-                        .await
-                        .is_ok_and(|current| current == *source_version)
+                if settle_read(pass, &mut progress, rollout, read, &legacy_names, metric_client.as_ref())
+                    .await
+                    .is_break()
                 {
-                    BackfillRead::SourceUnavailable
-                } else {
-                    attempt
-                };
-                if read_scope.0.requested() {
-                    stopped = true;
                     break 'batches;
-                }
-                stats.scanned = stats.scanned.saturating_add(1);
-                let mut remembered = None;
-                let metadata_gap = match &mut attempt {
-                    BackfillRead::Unchanged { status, .. } => *status != BackfillMemoStatus::Settled,
-                    BackfillRead::Read { start, extraction } => {
-                        remembered = observed_outcome(
-                            extraction.as_deref(),
-                            start.gap_dependencies.take(),
-                        );
-                        remembered.as_ref().is_some_and(|outcome| {
-                            !matches!(outcome, BackfillMemoOutcome::Settled)
-                        })
-                    }
-                    BackfillRead::SourceUnavailable | BackfillRead::AuthorityUnavailable => false,
-                };
-                // Revoke before publishing a provisional row, not at the end of a
-                // potentially long pass. Readers may otherwise trust incomplete lineage.
-                if metadata_gap && !coverage_revoked {
-                    if let Err(err) = runtime.invalidate_backfill_coverage(&claim).await {
-                        stats.failed = stats.failed.saturating_add(1);
-                        unresolved_failures = true;
-                        warn!(target: super::LOG_TARGET, "failed to invalidate incomplete thread index coverage: {err}");
-                        break 'batches;
-                    }
-                    coverage_revoked = true;
-                }
-                let (source_version, expected, extraction) = match attempt {
-                    BackfillRead::SourceUnavailable | BackfillRead::AuthorityUnavailable => {
-                        memo_updates.push((rollout.path.clone(), None));
-                        stats.failed = stats.failed.saturating_add(1);
-                        unresolved_failures = true;
-                        continue;
-                    }
-                    // Re-reading unchanged inputs reproduces the same outcome, so keep it.
-                    BackfillRead::Unchanged { status, .. } => {
-                        report.unchanged = report.unchanged.saturating_add(1);
-                        if status != BackfillMemoStatus::Settled {
-                            if status == BackfillMemoStatus::PayloadGap {
-                                payload_gaps = payload_gaps.saturating_add(1);
-                            }
-                            stats.failed = stats.failed.saturating_add(1);
-                            unresolved_failures = true;
-                        }
-                        if !unresolved_failures {
-                            contiguous_watermark = Some(rollout.watermark.clone());
-                        }
-                        continue;
-                    }
-                    BackfillRead::Read { start, extraction } => (
-                        start.source_version, start.expected, extraction,
-                    ),
-                };
-                report.extracted = report.extracted.saturating_add(1);
-                match extraction {
-                    Ok(outcome) => {
-                        if outcome.parse_errors > 0
-                            && let Some(ref metric_client) = metric_client
-                        {
-                            let metric_client = metric_client.clone();
-                            let parse_errors = outcome.parse_errors as i64;
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = metric_client.counter(
-                                    DB_ERROR_METRIC,
-                                    parse_errors,
-                                    &[("stage", "backfill_sessions")],
-                                );
-                            })
-                            .await;
-                        }
-                        let parent_thread_id = outcome.parent_thread_id;
-                        let mut metadata = outcome.metadata;
-                        metadata.legacy_name = legacy_names.get(&metadata.id).cloned().flatten();
-                        metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);
-                        if rollout.archived && metadata.archived_at.is_none() {
-                            let fallback_archived_at = metadata.updated_at;
-                            metadata.archived_at = file_modified_time_utc(&rollout.path)
-                                .await
-                                .or(Some(fallback_archived_at));
-                        }
-                        let reconciled = match prepare_reconciliation_source_fence(
-                            source_version.state_version.clone(),
-                            source_version.stamp.clone(),
-                        )
-                        .await
-                        {
-                            Ok(source_fence) => runtime.reconcile_backfill_thread_metadata(
-                                &claim,
-                                &metadata,
-                                expected.as_ref(),
-                                source_fence,
-                                parent_thread_id,
-                            )
-                            .await,
-                            Err(error) => Err(error),
-                        };
-                        if let Err(err) = reconciled {
-                            warn!(target: super::LOG_TARGET, "failed to reconcile rollout {}: {err}", rollout.path.display());
-                            // A failed write cannot settle even a complete extraction.
-                            remembered = None;
-                        } else {
-                            stats.upserted = stats.upserted.saturating_add(1);
-                        }
-                    }
-                    Err(err) => {
-                        warn!(target: super::LOG_TARGET,
-                            "failed to extract rollout {}: {err}",
-                            rollout.path.display()
-                        );
-                    }
-                }
-                let settled = matches!(remembered, Some(BackfillMemoOutcome::Settled));
-                if matches!(remembered, Some(BackfillMemoOutcome::PayloadGap(_))) {
-                    payload_gaps = payload_gaps.saturating_add(1);
-                }
-                memo_updates.push((
-                    rollout.path.clone(),
-                    remembered.filter(|_| source_version.stamp.is_some()).map(|outcome| {
-                        BackfillMemoEntry {
-                            source: source_version,
-                            outcome,
-                            observed_at: std::time::Instant::now(),
-                        }
-                    }),
-                ));
-                if settled {
-                    if !unresolved_failures {
-                        contiguous_watermark = Some(rollout.watermark.clone());
-                    }
-                } else {
-                    stats.failed = stats.failed.saturating_add(1);
-                    unresolved_failures = true;
                 }
             }
         }
-        apply_backfill_memo_updates(memo, &mut memo_updates);
+        apply_backfill_memo_updates(memo, &mut progress.memo_updates);
 
-        if let Err(err) = checkpoint(contiguous_watermark.as_deref()).await {
-            unresolved_failures = true;
+        if let Err(err) = progress.checkpoint(pass).await {
+            progress.unresolved_failures = true;
             warn!(target: super::LOG_TARGET,
                 "failed to checkpoint backfill at {}: {err}",
                 codex_home.display()
@@ -477,54 +242,21 @@ pub(crate) async fn backfill_sessions_until(
             break;
         }
     }
-    apply_backfill_memo_updates(memo, &mut memo_updates);
-    stopped |= read_scope.0.requested();
+    apply_backfill_memo_updates(memo, &mut progress.memo_updates);
+    progress.stopped |= read_scope.0.requested();
     // A stopped run skipped its batch checkpoint; save the contiguous progress so the next
     // claim resumes after it instead of rescanning the batch.
-    if stopped
-        && let Err(err) = checkpoint(contiguous_watermark.as_deref()).await
+    if progress.stopped
+        && let Err(err) = progress.checkpoint(pass).await
     {
         warn!(target: super::LOG_TARGET,
             "failed to checkpoint stopped backfill at {}: {err}",
             codex_home.display()
         );
     }
-    stopped |= read_scope.0.requested();
-    // Dropped queue entries may still own a blocking scan. Stop those before
-    // handing back the claim or awaiting final metric emission.
-    read_scope.0.abandon();
-    drop(heartbeat);
-    if unresolved_failures || stopped {
-        // Source version/fence races need retry, but aren't evidence that the
-        // earlier certificate became invalid. Verified gaps withdrew it above.
-        if stopped {
-            info!(target: super::LOG_TARGET,
-                "state db backfill paused at {}; a later worker resumes from its checkpoint",
-                codex_home.display()
-            );
-        }
-        if let Err(err) = runtime.release_backfill_claim(&claim).await {
-            warn!(target: super::LOG_TARGET,
-                "failed to release incomplete backfill at {}: {err}",
-                codex_home.display()
-            );
-        }
-    } else if let Err(err) = runtime
-        .complete_backfill_claim(&claim, contiguous_watermark.as_deref())
-        .await
-    {
-        unresolved_failures = true;
-        warn!(target: super::LOG_TARGET,
-            "failed to mark backfill complete at {}: {err}",
-            codex_home.display()
-        );
-        if let Err(pending_err) = runtime.release_backfill_claim(&claim).await {
-            warn!(target: super::LOG_TARGET,
-                "failed to release backfill after completion error at {}: {pending_err}",
-                codex_home.display()
-            );
-        }
-    }
+    progress.stopped |= read_scope.0.requested();
+    end_claim(pass, heartbeat, &mut progress).await;
+    let PassProgress { stats, report, payload_gaps, unresolved_failures, stopped, .. } = progress;
     // Provisional rows are usable for listing, not proof of complete lineage.
     if !stopped && payload_gaps != memo.reported_payload_gaps {
         memo.reported_payload_gaps = payload_gaps;
